@@ -37,10 +37,10 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
 
   List<Color> _scaleColors(QingyaPalette c) => [
         c.surfaceSubtle,
-        Color.lerp(c.surfaceSubtle, c.primary, c.isDark ? 0.34 : 0.28)!,
-        Color.lerp(c.surfaceSubtle, c.primary, c.isDark ? 0.58 : 0.52)!,
-        Color.lerp(c.primary, c.primaryDark, 0.30)!,
-        c.primaryDark,
+        Color.lerp(c.surfaceSubtle, c.done, c.isDark ? 0.30 : 0.25)!,
+        Color.lerp(c.surfaceSubtle, c.done, c.isDark ? 0.52 : 0.48)!,
+        Color.lerp(c.surfaceSubtle, c.done, c.isDark ? 0.76 : 0.74)!,
+        c.done,
       ];
 
   int _scaleCap(Iterable<int> values) {
@@ -145,23 +145,14 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
 
     return DashboardCard(
       title: '活跃日历',
-      subtitle: _activeTip ?? '近 $weeks 周每日消耗强度',
-      trailing: Wrap(
-        spacing: 6,
-        runSpacing: 4,
-        children: [
-          _StatChip(label: '活跃', value: '$activeDays 天'),
-          _StatChip(
-            label: '连续',
-            value: '$streak 天',
-            highlight: streak >= 3,
-          ),
-          if (widget.isDesktop && peakUsage > 0)
-            _StatChip(
-              label: '峰值日',
-              value: formatTokens(peakUsage, empty: '0'),
-            ),
-        ],
+      subtitle: _activeTip ?? '近 $weeks 周每日消耗强度 · 点击有数据日期查看会话',
+      trailing: Text(
+        '活跃 $activeDays 天 · 连续 $streak 天${widget.isDesktop && peakUsage > 0 ? ' · 峰值 ${formatTokens(peakUsage, empty: '0')}' : ''}',
+        style: TextStyle(
+          fontSize: 11.5,
+          color: c.textSecondary,
+          fontFeatures: kTabularFigures,
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -295,7 +286,7 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
                                                       ),
                                                       borderRadius:
                                                           BorderRadius.circular(
-                                                        cell >= 14 ? 4 : 3,
+                                                        cell >= 14 ? 3 : 2,
                                                       ),
                                                       border: hovered
                                                           ? Border.all(
@@ -425,52 +416,6 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
                 style: TextStyle(fontSize: 10.5, color: c.textTertiary),
               ),
             ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _StatChip extends StatelessWidget {
-  const _StatChip({
-    required this.label,
-    required this.value,
-    this.highlight = false,
-  });
-
-  final String label;
-  final String value;
-  final bool highlight;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.qingya;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
-      decoration: BoxDecoration(
-        color: highlight ? c.primarySoft : c.surfaceSubtle,
-        borderRadius: BorderRadius.circular(7),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 10.5,
-              color: highlight ? c.primary : c.textTertiary,
-            ),
-          ),
-          const SizedBox(width: 4),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w700,
-              color: highlight ? c.primary : c.textPrimary,
-              fontFeatures: kTabularFigures,
-            ),
           ),
         ],
       ),

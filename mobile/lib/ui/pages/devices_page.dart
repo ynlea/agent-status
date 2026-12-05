@@ -1389,6 +1389,100 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
     }
   }
 
+  Future<void> _handleRemoteStatusConfig(Machine? machine) async {
+    final client = _restClient();
+    if (client == null) {
+      _showSnack('演示模式或未配置服务，无法调整状态接入配置', isError: true);
+      return;
+    }
+    setState(() {
+      _remoteBusy = true;
+      _remoteHint = '正在读取设备状态监控与 Hook/插件接入状态…';
+    });
+    try {
+      final getCmd = await client.runMonitorCommand(
+        machineId: widget.machineId,
+        type: 'get_status_config',
+        timeout: const Duration(seconds: 30),
+      );
+      if (!mounted) return;
+      if (!getCmd.isSuccess || getCmd.resultMap == null) {
+        _showSnack(
+          '读取状态接入配置失败：${getCmd.errorMessage.isEmpty ? getCmd.status : getCmd.errorMessage}',
+          isError: true,
+        );
+        return;
+      }
+      final current = MonitorStatusConfig.fromJson(getCmd.resultMap!);
+      setState(() {
+        _remoteBusy = false;
+        _remoteHint = null;
+      });
+      final draft = await showDialog<_RemoteStatusConfigDraft>(
+        context: context,
+        builder: (ctx) => _RemoteStatusConfigDialog(
+          machineName: machine?.machineName ?? widget.machineId,
+          initial: current,
+        ),
+      );
+      if (draft == null || !mounted) return;
+
+      setState(() {
+        _remoteBusy = true;
+        _remoteHint = '正在下发状态监控与 Hook/插件配置…';
+      });
+      final setupCmd = await client.runMonitorCommand(
+        machineId: widget.machineId,
+        type: 'setup_status_hooks',
+        payload: {
+          'status_disabled_agents': draft.disabledAgents,
+          'status_modes': draft.statusModes,
+          'clear_status_modes': true,
+          if (draft.installAll) 'install_all': true,
+          if (draft.installAgents.isNotEmpty)
+            'install_agents': draft.installAgents,
+          if (draft.uninstallAgents.isNotEmpty)
+            'uninstall_agents': draft.uninstallAgents,
+        },
+        timeout: const Duration(seconds: 60),
+      );
+      if (!mounted) return;
+      if (setupCmd.isSuccess) {
+        final after = setupCmd.resultMap != null
+            ? MonitorStatusConfig.fromJson(setupCmd.resultMap!)
+            : null;
+        final okCount =
+            after?.results.where((r) => r.ok && r.action != 'skip').length ?? 0;
+        final failCount = after?.results.where((r) => !r.ok).length ?? 0;
+        if (failCount > 0) {
+          final firstErr = after!.results.firstWhere((r) => !r.ok);
+          _showSnack(
+            '状态配置已保存（成功 $okCount 项，失败 $failCount 项：${firstErr.agent} ${firstErr.message}）',
+            isError: true,
+          );
+        } else if (okCount > 0) {
+          _showSnack('状态接入配置已生效（已更新 $okCount 个代理的 Hook/插件）');
+        } else {
+          _showSnack('状态监控配置已生效并写入远程 monitor.json');
+        }
+      } else {
+        _showSnack(
+          '下发状态接入配置失败：${setupCmd.errorMessage.isEmpty ? setupCmd.status : setupCmd.errorMessage}',
+          isError: true,
+        );
+      }
+    } catch (e) {
+      _showSnack('状态接入配置失败：$e', isError: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _remoteBusy = false;
+          _remoteHint = null;
+        });
+      }
+    }
+  }
+
   Future<void> _handleRemoteRescan() async {
     final client = _restClient();
     if (client == null) {
@@ -1673,6 +1767,20 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                           icon: const Icon(Icons.tune_rounded, size: 16),
                           label: const Text(
                             '采集配置',
+                            style: TextStyle(fontSize: 12.5),
+                          ),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(0, 36),
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                          ),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: (!online || _remoteBusy)
+                              ? null
+                              : () => _handleRemoteStatusConfig(machine),
+                          icon: const Icon(Icons.hub_outlined, size: 16),
+                          label: const Text(
+                            '状态接入',
                             style: TextStyle(fontSize: 12.5),
                           ),
                           style: OutlinedButton.styleFrom(
@@ -2338,6 +2446,327 @@ class _RemoteUsageConfigDialogState extends State<_RemoteUsageConfigDialog> {
                 disabledAgents: list,
                 wslMode: _wslMode,
                 resetCursors: _resetCursors,
+              ),
+            );
+          },
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(0, 38),
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+          ),
+          child: const Text('保存并下发'),
+        ),
+      ],
+    );
+  }
+}
+
+class _RemoteStatusConfigDraft {
+  const _RemoteStatusConfigDraft({
+    required this.disabledAgents,
+    required this.statusModes,
+    required this.installAgents,
+    required this.uninstallAgents,
+    required this.installAll,
+  });
+
+  final List<String> disabledAgents;
+  final Map<String, String> statusModes;
+  final List<String> installAgents;
+  final List<String> uninstallAgents;
+  final bool installAll;
+}
+
+class _RemoteStatusConfigDialog extends StatefulWidget {
+  const _RemoteStatusConfigDialog({
+    required this.machineName,
+    required this.initial,
+  });
+
+  final String machineName;
+  final MonitorStatusConfig initial;
+
+  @override
+  State<_RemoteStatusConfigDialog> createState() =>
+      _RemoteStatusConfigDialogState();
+}
+
+class _RemoteStatusConfigDialogState extends State<_RemoteStatusConfigDialog> {
+  late final Map<String, String> _modes;
+  late final Set<String> _installSet;
+  late final Set<String> _uninstallSet;
+  bool _onlyInstalled = true;
+  bool _installAll = false;
+
+  static const _modeOptions = <(String, String)>[
+    ('auto', '自动'),
+    ('hook', '仅 Hook/插件'),
+    ('file', '仅文件'),
+    ('off', '关闭'),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _modes = {};
+    for (final a in widget.initial.agents) {
+      _modes[a.agent] = a.disabled ? 'off' : (a.mode.isEmpty ? 'auto' : a.mode);
+    }
+    _installSet = {};
+    _uninstallSet = {};
+    final anyInstalled = widget.initial.agents.any((a) => a.installed);
+    _onlyInstalled = anyInstalled;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final visibleAgents = widget.initial.agents
+        .where((a) => !_onlyInstalled || a.installed || a.hookInstalled)
+        .toList();
+
+    return AlertDialog(
+      title: Text('多代理状态接入 · ${widget.machineName}'),
+      content: SizedBox(
+        width: 600,
+        height: 460,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '独立于用量采集配置：可按代理切换监控模式，并为支持 Hook/插件的代理一键安装或卸载（写入前自动备份原配置）。',
+              style: TextStyle(fontSize: 12, color: c.textSecondary, height: 1.4),
+            ),
+            if (widget.initial.markersDir.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                '本地信号目录：${widget.initial.markersDir}',
+                style: TextStyle(fontSize: 11, color: c.textTertiary),
+              ),
+            ],
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                FilterChip(
+                  label: Text(
+                    '仅看已检测到 (${widget.initial.agents.where((a) => a.installed || a.hookInstalled).length})',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  selected: _onlyInstalled,
+                  onSelected: (v) => setState(() => _onlyInstalled = v),
+                ),
+                const SizedBox(width: 8),
+                FilterChip(
+                  label: const Text(
+                    '一键接入全部已检测代理',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  selected: _installAll,
+                  onSelected: (v) => setState(() => _installAll = v),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: ListView.separated(
+                itemCount: visibleAgents.length,
+                separatorBuilder: (_, __) => Divider(height: 1, color: c.divider),
+                itemBuilder: (ctx, idx) {
+                  final a = visibleAgents[idx];
+                  final curMode = _modes[a.agent] ?? 'auto';
+                  final wantInstall = _installSet.contains(a.agent);
+                  final wantUninstall = _uninstallSet.contains(a.agent);
+
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  AgentBadge(agent: a.agent, compact: true),
+                                  Text(
+                                    a.installed ? '已探测' : '未探测',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: a.installed
+                                          ? c.done
+                                          : c.textTertiary,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  if (a.supportsHook)
+                                    Text(
+                                      a.hookInstalled ? '· 已接入' : '· 未接入',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: a.hookInstalled
+                                            ? c.primary
+                                            : c.textSecondary,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    )
+                                  else
+                                    Text(
+                                      '· 只读自动',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: c.textTertiary,
+                                      ),
+                                    ),
+                                  for (final cap in a.capabilities)
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 1.5,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: c.surfaceSubtle,
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        cap,
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          color: c.textSecondary,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                              if (a.note.isNotEmpty) ...[
+                                const SizedBox(height: 3),
+                                Text(
+                                  a.note,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: c.textTertiary,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 98,
+                          child: DropdownButtonHideUnderline(
+                            child: DropdownButton<String>(
+                              isExpanded: true,
+                              isDense: true,
+                              value: _modeOptions.any((e) => e.$1 == curMode)
+                                  ? curMode
+                                  : 'auto',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: c.textPrimary,
+                              ),
+                              items: [
+                                for (final (val, label) in _modeOptions)
+                                  DropdownMenuItem(
+                                    value: val,
+                                    child: Text(label),
+                                  ),
+                              ],
+                              onChanged: (v) {
+                                if (v != null) {
+                                  setState(() => _modes[a.agent] = v);
+                                }
+                              },
+                            ),
+                          ),
+                        ),
+                        if (a.supportsHook) ...[
+                          const SizedBox(width: 6),
+                          if (!a.hookInstalled)
+                            ActionChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text(
+                                wantInstall ? '待安装' : '接入',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: wantInstall
+                                      ? c.primary
+                                      : c.textPrimary,
+                                ),
+                              ),
+                              onPressed: () {
+                                setState(() {
+                                  if (wantInstall) {
+                                    _installSet.remove(a.agent);
+                                  } else {
+                                    _installSet.add(a.agent);
+                                    _uninstallSet.remove(a.agent);
+                                  }
+                                });
+                              },
+                            )
+                          else
+                            ActionChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text(
+                                wantUninstall ? '待卸载' : '卸载',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: wantUninstall
+                                      ? c.confirm
+                                      : c.textSecondary,
+                                ),
+                              ),
+                              onPressed: () {
+                                setState(() {
+                                  if (wantUninstall) {
+                                    _uninstallSet.remove(a.agent);
+                                  } else {
+                                    _uninstallSet.add(a.agent);
+                                    _installSet.remove(a.agent);
+                                  }
+                                });
+                              },
+                            ),
+                        ],
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          style: TextButton.styleFrom(foregroundColor: c.textSecondary),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final disabled = <String>[];
+            final modesOut = <String, String>{};
+            _modes.forEach((agent, mode) {
+              if (mode == 'off') {
+                disabled.add(agent);
+              } else if (mode != 'auto') {
+                modesOut[agent] = mode;
+              }
+            });
+            disabled.sort();
+            Navigator.of(context).pop(
+              _RemoteStatusConfigDraft(
+                disabledAgents: disabled,
+                statusModes: modesOut,
+                installAgents: _installSet.toList()..sort(),
+                uninstallAgents: _uninstallSet.toList()..sort(),
+                installAll: _installAll,
               ),
             );
           },

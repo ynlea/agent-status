@@ -1,7 +1,6 @@
 package monitor
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -195,133 +194,72 @@ func TestScanPiIdleRevive(t *testing.T) {
 	}
 }
 
-func TestScanPiExtStateKeepsUnflushedSession(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	dir := t.TempDir()
+// TestPiMarkerAppearsBeforeFileCreated: a pi plugin marker reports working
+// before pi has flushed its session jsonl file.
+func TestPiMarkerAppearsBeforeFileCreated(t *testing.T) {
+	markersDir := t.TempDir()
+	piDir := t.TempDir()
 	now := time.Now().UTC()
-	writePiExtState(t, map[string]*piExtSessionState{
-		"pending-session": {
-			State:       apitypes.StateWorking,
-			UpdatedAt:   now.Add(-time.Second),
-			DisplayName: "正在执行",
-			Cwd:         "/tmp/pending",
-			Message:     "等待 pi 写入会话文件",
-		},
-	})
-
-	sessions, err := ScanPi(dir)
-	if err != nil {
+	if _, err := WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:       "pi",
+		SessionID:   "pending-session",
+		DisplayName: "正在执行",
+		State:       apitypes.StateWorking,
+		Confidence:  apitypes.ConfidenceExact,
+		Cwd:         "/tmp/pending",
+		Message:     "等待 pi 写入会话文件",
+		Source:      "pi-plugin",
+		UpdatedAt:   now.Add(-time.Second),
+	}); err != nil {
 		t.Fatal(err)
 	}
+	cfg := &Config{MarkersDir: markersDir, PiSessionsDir: piDir}
+	eng := NewStateEngine(cfg, nil)
+	eng.nowFn = func() time.Time { return now }
+
+	sessions := eng.Snapshot()
 	if len(sessions) != 1 {
-		t.Fatalf("want extension-only session, got %d: %+v", len(sessions), sessions)
+		t.Fatalf("want plugin-only session, got %d: %+v", len(sessions), sessions)
 	}
 	got := sessions[0]
-	if got.SessionID != "pending-session" || got.State != apitypes.StateWorking || got.Source != "pi-ext" {
-		t.Fatalf("unexpected extension-only session: %+v", got)
+	if got.SessionID != "pending-session" || got.State != apitypes.StateWorking || got.Source != "pi-plugin" || got.Confidence != apitypes.ConfidenceExact {
+		t.Fatalf("unexpected plugin-only session: %+v", got)
 	}
 }
 
-func writePiExtState(t *testing.T, sessions map[string]*piExtSessionState) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Join(os.Getenv("HOME"), ".agent-status"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := json.Marshal(struct {
-		Sessions map[string]*piExtSessionState `json:"sessions"`
-	}{Sessions: sessions})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(piExtStatePath(), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// TestScanPiExtStateOverridesIdle: an ext-reported idle (session ended) must
-// win over the file scan's working inference inside the staleness window.
-func TestScanPiExtStateOverridesIdle(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	dir := t.TempDir()
+// TestPiMarkerOverridesPassiveFileWorking: a fresh exact marker reporting idle/done
+// must override passive jsonl file mtime inference.
+func TestPiMarkerOverridesPassiveFileWorking(t *testing.T) {
+	markersDir := t.TempDir()
+	piDir := t.TempDir()
 	now := time.Now().UTC()
-	p := writePiSessionFile(t, dir, "s.jsonl",
+	p := writePiSessionFile(t, piDir, "s.jsonl",
 		piSessionContent("/tmp/demo", "ext-session", "", "task", "done", now.Add(-time.Minute)))
 	past := now.Add(-time.Minute)
 	if err := os.Chtimes(p, past, past); err != nil {
 		t.Fatal(err)
 	}
-	writePiExtState(t, map[string]*piExtSessionState{
-		"ext-session": {
-			State:     apitypes.StateIdle,
-			UpdatedAt: now.Add(-30 * time.Second),
-			Cwd:       "/tmp/demo",
-			Message:   "",
-		},
-	})
-
-	sessions, err := ScanPi(dir)
-	if err != nil {
+	if _, err := WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:      "pi",
+		SessionID:  "ext-session",
+		State:      apitypes.StateDone,
+		Confidence: apitypes.ConfidenceExact,
+		Cwd:        "/tmp/demo",
+		Source:     "pi-plugin",
+		UpdatedAt:  now.Add(-30 * time.Second),
+	}); err != nil {
 		t.Fatal(err)
 	}
+
+	cfg := &Config{MarkersDir: markersDir, PiSessionsDir: piDir}
+	eng := NewStateEngine(cfg, nil)
+	eng.nowFn = func() time.Time { return now }
+
+	sessions := eng.Snapshot()
 	if len(sessions) != 1 {
-		t.Fatalf("want 1 session, got %d", len(sessions))
+		t.Fatalf("want 1 session, got %d: %+v", len(sessions), sessions)
 	}
-	if s := sessions[0]; s.State != apitypes.StateIdle {
-		t.Fatalf("ext idle must override scan working, got %s", s.State)
-	}
-}
-
-// TestScanPiExtStateExpired: an ext state older than the trust window falls
-// back to file inference.
-func TestScanPiExtStateExpired(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	dir := t.TempDir()
-	now := time.Now().UTC()
-	writePiSessionFile(t, dir, "s.jsonl",
-		piSessionContent("/tmp/demo", "exp-session", "", "task", "done", now.Add(-time.Minute)))
-	writePiExtState(t, map[string]*piExtSessionState{
-		"exp-session": {
-			State:     apitypes.StateIdle,
-			UpdatedAt: now.Add(-10 * time.Minute),
-		},
-	})
-
-	sessions, err := ScanPi(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(sessions) != 1 {
-		t.Fatalf("want 1 session, got %d", len(sessions))
-	}
-	if s := sessions[0]; s.State != apitypes.StateWorking {
-		t.Fatalf("expired ext state must not override, got %s", s.State)
-	}
-}
-
-// TestScanPiExtStatePreventsIdleDrop: an ext-managed session is exempt from
-// the 24h idle drop even when its file looks ancient.
-func TestScanPiExtStatePreventsIdleDrop(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	dir := t.TempDir()
-	now := time.Now().UTC()
-	p := writePiSessionFile(t, dir, "s.jsonl",
-		piSessionContent("/tmp/demo", "keep-session", "", "task", "done", now.Add(-25*time.Hour)))
-	past := now.Add(-25 * time.Hour)
-	if err := os.Chtimes(p, past, past); err != nil {
-		t.Fatal(err)
-	}
-	writePiExtState(t, map[string]*piExtSessionState{
-		"keep-session": {
-			State:     apitypes.StateIdle,
-			UpdatedAt: now.Add(-time.Minute),
-		},
-	})
-
-	sessions, err := ScanPi(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(sessions) != 1 {
-		t.Fatalf("ext-managed session must survive idle drop, got %d", len(sessions))
+	if s := sessions[0]; s.State != apitypes.StateDone || s.Confidence != apitypes.ConfidenceExact {
+		t.Fatalf("marker done must override passive working, got %+v", s)
 	}
 }

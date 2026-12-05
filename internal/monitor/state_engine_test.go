@@ -1,0 +1,283 @@
+package monitor
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/ynlea/agent-status/pkg/apitypes"
+)
+
+func TestStateEngineCodexPermissionFusionWithRolloutOutput(t *testing.T) {
+	markersDir := t.TempDir()
+	codexDir := t.TempDir()
+	now := time.Now().UTC()
+
+	// Write a Codex rollout whose thread_id is "thread-abc-123".
+	rolloutPath := filepath.Join(codexDir, "rollout-2026-04-10T10-00-00-thread-abc-123.jsonl")
+	t1 := now.Add(-40 * time.Second).Format(time.RFC3339Nano)
+	t2 := now.Add(-30 * time.Second).Format(time.RFC3339Nano)
+	rollout := `{"timestamp":"` + t1 + `","type":"session_meta","payload":{"id":"thread-abc-123","cwd":"/work/repo"}}` + "\n" +
+		`{"timestamp":"` + t2 + `","type":"event_msg","payload":{"type":"user_message","message":"运行构建"}}` + "\n"
+	if err := os.WriteFile(rolloutPath, []byte(rollout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hook emits PermissionRequest at t=-20s -> confirm.
+	if _, err := WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:           "codex",
+		SessionID:       "thread-abc-123",
+		State:           apitypes.StateConfirm,
+		Confidence:      apitypes.ConfidenceExact,
+		AttentionReason: "等待命令审批",
+		PID:             1111,
+		UpdatedAt:       now.Add(-20 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &Config{MarkersDir: markersDir, CodexSessionsDir: codexDir}
+	eng := NewStateEngine(cfg, nil)
+	eng.isPIDAlive = func(int) bool { return true }
+	eng.nowFn = func() time.Time { return now }
+
+	snap := eng.Snapshot()
+	if len(snap) != 1 {
+		t.Fatalf("want 1 fused codex session (no duplicate), got %d: %+v", len(snap), snap)
+	}
+	if snap[0].State != apitypes.StateConfirm || snap[0].AttentionReason != "等待命令审批" {
+		t.Fatalf("expected fused confirm before approval, got %+v", snap[0])
+	}
+
+	// User approves in terminal -> Codex writes function_call_output at t=-5s (NO PermissionResolved hook).
+	t3 := now.Add(-5 * time.Second).Format(time.RFC3339Nano)
+	rollout += `{"timestamp":"` + t3 + `","type":"response_item","payload":{"type":"function_call_output","output":"ok"}}` + "\n"
+	if err := os.WriteFile(rolloutPath, []byte(rollout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	snap = eng.Snapshot()
+	if len(snap) != 1 {
+		t.Fatalf("want 1 fused codex session, got %d", len(snap))
+	}
+	if snap[0].State != apitypes.StateWorking || snap[0].AttentionReason != "" {
+		t.Fatalf("expected rollout tool output to resolve confirm -> working, got %+v", snap[0])
+	}
+}
+
+func TestStateEnginePIDLivenessAndWSLCrossBoundary(t *testing.T) {
+	nativeMarkers := t.TempDir()
+	wslHome := t.TempDir()
+	wslMarkers := filepath.Join(wslHome, ".agent-status", "markers")
+	now := time.Now().UTC()
+
+	// Native marker with dead PID -> should flip immediately to idle.
+	if _, err := WriteMarkerAtomic(nativeMarkers, MarkerEntry{
+		Agent:           "claude",
+		SessionID:       "dead-native",
+		State:           apitypes.StateConfirm,
+		AttentionReason: "等待命令审批",
+		PID:             99999,
+		UpdatedAt:       now.Add(-5 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// WSL marker with non-host PID -> must NOT be killed by Windows/host PID check; uses 10m staleness.
+	if _, err := WriteMarkerAtomic(wslMarkers, MarkerEntry{
+		Agent:     "claude",
+		SessionID: "live-wsl",
+		State:     apitypes.StateWorking,
+		PID:       88888,
+		UpdatedAt: now.Add(-5 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &Config{
+		MarkersDir:       nativeMarkers,
+		wslHomesOverride: []string{wslHome},
+	}
+	eng := NewStateEngine(cfg, nil)
+	eng.isPIDAlive = func(pid int) bool { return false }
+	eng.nowFn = func() time.Time { return now }
+
+	snap := eng.Snapshot()
+	byID := map[string]apitypes.Session{}
+	for _, s := range snap {
+		byID[s.SessionID] = s
+	}
+	if byID["dead-native"].State != apitypes.StateIdle || byID["dead-native"].AttentionReason != "" {
+		t.Fatalf("dead native PID should become idle, got %+v", byID["dead-native"])
+	}
+	if byID["live-wsl"].State != apitypes.StateWorking {
+		t.Fatalf("cross-boundary WSL marker within 10m should remain working, got %+v", byID["live-wsl"])
+	}
+
+	// Past 10m cross-boundary staleness -> idle.
+	eng.nowFn = func() time.Time { return now.Add(7 * time.Minute) }
+	snap = eng.Snapshot()
+	for _, s := range snap {
+		if s.SessionID == "live-wsl" && s.State != apitypes.StateIdle {
+			t.Fatalf("cross-boundary WSL marker past 10m should flip idle, got %+v", s)
+		}
+	}
+}
+
+func TestStateEngineUniversalSubagentFoldingAndDecoupledConfig(t *testing.T) {
+	markersDir := t.TempDir()
+	now := time.Now().UTC()
+
+	// Root Claude session is working; child subagent is waiting for confirm.
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:     "claude",
+		SessionID: "root-c",
+		State:     apitypes.StateWorking,
+		UpdatedAt: now.Add(-10 * time.Second),
+	})
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:           "claude",
+		SessionID:       "child-c",
+		ParentSessionID: "root-c",
+		DisplayName:     "worker-1",
+		State:           apitypes.StateConfirm,
+		AttentionReason: "等待命令审批",
+		UpdatedAt:       now.Add(-2 * time.Second),
+	})
+	// OpenCode session disabled in usage_disabled_agents MUST still show in status!
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:     "opencode",
+		SessionID: "oc-1",
+		State:     apitypes.StateWorking,
+		UpdatedAt: now.Add(-5 * time.Second),
+	})
+	// Gemini disabled in status_modes=off MUST be hidden from status!
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:     "gemini",
+		SessionID: "gem-off",
+		State:     apitypes.StateWorking,
+		UpdatedAt: now.Add(-5 * time.Second),
+	})
+
+	cfg := &Config{
+		MarkersDir:          markersDir,
+		UsageDisabledAgents: []string{"opencode"},
+		StatusModes:         map[string]string{"gemini": StatusModeOff},
+	}
+	eng := NewStateEngine(cfg, nil)
+	eng.isPIDAlive = func(int) bool { return true }
+	eng.nowFn = func() time.Time { return now }
+
+	snap := eng.Snapshot()
+	byID := map[string]apitypes.Session{}
+	for _, s := range snap {
+		byID[s.SessionID] = s
+	}
+	if byID["root-c"].State != apitypes.StateConfirm || byID["root-c"].AttentionReason != "等待命令审批" {
+		t.Fatalf("expected child confirm + attention_reason folded into root-c, got %+v", byID["root-c"])
+	}
+	if byID["child-c"].ParentSessionID != "root-c" {
+		t.Fatalf("expected child-c kept for detail tree, got %+v", byID["child-c"])
+	}
+	if _, ok := byID["oc-1"]; !ok {
+		t.Fatalf("usage_disabled_agents must NOT disable status monitoring for opencode")
+	}
+	if _, ok := byID["gem-off"]; ok {
+		t.Fatalf("status_modes=off must hide gemini from status snapshot")
+	}
+}
+
+func TestClineFamilyUIMessagesFourStates(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().UTC()
+	tsMs := now.Add(-15 * time.Second).UnixMilli()
+
+	writeTask := func(taskID, jsonBody string) {
+		dir := filepath.Join(root, taskID)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "ui_messages.json"), []byte(jsonBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeTask("t-confirm", `[{"ts":`+itoa64(tsMs)+`,"type":"say","say":"task","text":"修复构建"},{"ts":`+itoa64(tsMs+1000)+`,"type":"ask","ask":"command","text":"npm test"}]`)
+	writeTask("t-working", `[{"ts":`+itoa64(tsMs)+`,"type":"say","say":"task","text":"重构 API"},{"ts":`+itoa64(tsMs+1000)+`,"type":"say","say":"api_req_started","text":"{\"request\":\"hi\"}"}]`)
+	writeTask("t-done", `[{"ts":`+itoa64(tsMs)+`,"type":"say","say":"task","text":"写文档"},{"ts":`+itoa64(tsMs+1000)+`,"type":"ask","ask":"completion_result","text":"全部已完成"}]`)
+	writeTask("t-idle", `[{"ts":`+itoa64(tsMs)+`,"type":"say","say":"task","text":"旧任务"},{"ts":`+itoa64(tsMs+1000)+`,"type":"ask","ask":"resume_task"}]`)
+
+	sessions := scanClineFamilyStates("cline", []string{root}, now)
+	byID := map[string]apitypes.Session{}
+	for _, s := range sessions {
+		byID[s.SessionID] = s
+	}
+	if byID["t-confirm"].State != apitypes.StateConfirm || byID["t-confirm"].AttentionReason != "等待命令审批" || byID["t-confirm"].Confidence != apitypes.ConfidenceExact {
+		t.Fatalf("t-confirm unexpected: %+v", byID["t-confirm"])
+	}
+	if byID["t-working"].State != apitypes.StateWorking || byID["t-working"].Confidence != apitypes.ConfidenceExact {
+		t.Fatalf("t-working unexpected: %+v", byID["t-working"])
+	}
+	if byID["t-done"].State != apitypes.StateDone || byID["t-done"].LastAssistantMessage != "全部已完成" {
+		t.Fatalf("t-done unexpected: %+v", byID["t-done"])
+	}
+	if byID["t-idle"].State != apitypes.StateIdle {
+		t.Fatalf("t-idle unexpected: %+v", byID["t-idle"])
+	}
+}
+
+func TestPassiveSQLiteWALNeverEmitsFakeDoneOrConfirm(t *testing.T) {
+	zedDir := t.TempDir()
+	dbPath := filepath.Join(zedDir, "threads.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, summary TEXT, updated_at TEXT)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO threads VALUES ('zed-active', '正在改代码', ?)`, time.Now().UTC().Add(-20*time.Second).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO threads VALUES ('zed-quiet', '半小时前的对话', ?)`, time.Now().UTC().Add(-30*time.Minute).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	cfg := &Config{
+		MarkersDir: t.TempDir(),
+		UsageDirs:  map[string]string{"zed": zedDir},
+	}
+	eng := NewStateEngine(cfg, nil)
+	snap := eng.Snapshot()
+	byID := map[string]apitypes.Session{}
+	for _, s := range snap {
+		byID[s.SessionID] = s
+	}
+	if byID["zed-active"].State != apitypes.StateWorking || byID["zed-active"].Confidence != apitypes.ConfidenceInferred {
+		t.Fatalf("zed-active unexpected: %+v", byID["zed-active"])
+	}
+	if byID["zed-quiet"].State != apitypes.StateIdle || byID["zed-quiet"].Confidence != apitypes.ConfidenceInferred {
+		t.Fatalf("zed-quiet must flip to idle (NEVER done!), got %+v", byID["zed-quiet"])
+	}
+}
+
+func itoa64(v int64) string {
+	return time.UnixMilli(v).UTC().Format("1700000000000")[0:0] + func() string {
+		if v == 0 {
+			return "0"
+		}
+		var buf [24]byte
+		i := len(buf)
+		for v > 0 {
+			i--
+			buf[i] = byte('0' + v%10)
+			v /= 10
+		}
+		return string(buf[i:])
+	}()
+}

@@ -25,7 +25,12 @@ type Config struct {
 	CodexSessionsDir string `json:"codex_sessions_dir,omitempty"`
 	// PiSessionsDir overrides default ~/.pi/agent/sessions
 	PiSessionsDir string `json:"pi_sessions_dir,omitempty"`
-	StateFile string `json:"state_file,omitempty"`
+	// MarkersDir stores local per-session atomic marker files (default ~/.agent-status/markers).
+	MarkersDir string `json:"markers_dir,omitempty"`
+	// StatusDisabledAgents disables status monitoring for listed agent slugs (decoupled from usage_disabled_agents).
+	StatusDisabledAgents []string `json:"status_disabled_agents,omitempty"`
+	// StatusModes overrides status monitoring mode per agent: auto (default) | hook | file | off.
+	StatusModes map[string]string `json:"status_modes,omitempty"`
 	// ReportIntervalSec heartbeat when no changes
 	ReportIntervalSec int `json:"report_interval_sec,omitempty"`
 	// CodexFileWatch enables real-time watching of ordinary Codex rollout files (default true).
@@ -106,9 +111,9 @@ func LoadConfig(path string) (*Config, error) {
 	if c.ReportIntervalSec <= 0 {
 		c.ReportIntervalSec = 60
 	}
-	if c.StateFile == "" {
+	if c.MarkersDir == "" {
 		home, _ := os.UserHomeDir()
-		c.StateFile = filepath.Join(home, ".agent-status", "claude-sessions.json")
+		c.MarkersDir = filepath.Join(home, ".agent-status", "markers")
 	}
 	if c.CodexSessionsDir == "" {
 		home, _ := os.UserHomeDir()
@@ -295,6 +300,195 @@ func (c *Config) ApplyUsageUpdate(disabled *[]string, wslMode *string, dirs map[
 	return c.UsageConfigSnapshot()
 }
 
+// Status mode constants for per-agent status monitoring.
+const (
+	StatusModeAuto = "auto"
+	StatusModeHook = "hook"
+	StatusModeFile = "file"
+	StatusModeOff  = "off"
+)
+
+// NormalizeStatusMode normalizes a status mode string to auto|hook|file|off.
+func NormalizeStatusMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case StatusModeHook, "plugin":
+		return StatusModeHook
+	case StatusModeFile, "passive":
+		return StatusModeFile
+	case StatusModeOff, "disabled", "none":
+		return StatusModeOff
+	default:
+		return StatusModeAuto
+	}
+}
+
+// EffectiveMarkersDir returns the native local markers directory.
+func (c *Config) EffectiveMarkersDir() string {
+	if c != nil {
+		c.mu.RLock()
+		dir := strings.TrimSpace(c.MarkersDir)
+		c.mu.RUnlock()
+		if dir != "" {
+			if paths := splitExpandedPaths(dir); len(paths) > 0 {
+				return paths[0]
+			}
+			return filepath.Clean(dir)
+		}
+	}
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		return filepath.Join(".agent-status", "markers")
+	}
+	return filepath.Join(home, ".agent-status", "markers")
+}
+
+// MarkerRoot describes one marker directory scanned by StateEngine.
+type MarkerRoot struct {
+	Dir           string
+	CrossBoundary bool // true for Windows reading WSL Linux ~/.agent-status/markers
+}
+
+// MarkersDirs returns native and (on Windows / WSL) cross-boundary marker roots.
+func (c *Config) MarkersDirs() []MarkerRoot {
+	nativeDir := c.EffectiveMarkersDir()
+	var wslHomes []string
+	if c != nil {
+		if len(c.wslHomesOverride) > 0 {
+			wslHomes = c.wslHomesOverride
+		} else if c.usageAutoDiscover {
+			wslHomes = discoverWSLHomes()
+		}
+	}
+	mode := c.EffectiveWSLMode()
+	if len(wslHomes) == 0 || mode == WSLModeNativeOnly {
+		return []MarkerRoot{{Dir: nativeDir, CrossBoundary: false}}
+	}
+	var wslRoots []MarkerRoot
+	seen := map[string]struct{}{}
+	for _, wh := range wslHomes {
+		d := filepath.Clean(filepath.Join(wh, ".agent-status", "markers"))
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		wslRoots = append(wslRoots, MarkerRoot{Dir: d, CrossBoundary: true})
+	}
+	if mode == WSLModeWSLOnly {
+		return wslRoots
+	}
+	out := make([]MarkerRoot, 0, 1+len(wslRoots))
+	if mode == WSLModeWSLFirst {
+		out = append(out, wslRoots...)
+		out = append(out, MarkerRoot{Dir: nativeDir, CrossBoundary: false})
+	} else {
+		out = append(out, MarkerRoot{Dir: nativeDir, CrossBoundary: false})
+		out = append(out, wslRoots...)
+	}
+	return out
+}
+
+// StatusAgentDisabled reports whether status monitoring is disabled for agent (decoupled from usage_disabled_agents).
+func (c *Config) StatusAgentDisabled(agent string) bool {
+	if c == nil {
+		return false
+	}
+	want := strings.ToLower(strings.TrimSpace(agent))
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, item := range c.StatusDisabledAgents {
+		if strings.ToLower(strings.TrimSpace(item)) == want {
+			return true
+		}
+	}
+	for k, v := range c.StatusModes {
+		if strings.ToLower(strings.TrimSpace(k)) == want && NormalizeStatusMode(v) == StatusModeOff {
+			return true
+		}
+	}
+	return false
+}
+
+// StatusAgentMode returns effective status mode for agent: auto|hook|file|off.
+func (c *Config) StatusAgentMode(agent string) string {
+	if c == nil {
+		return StatusModeAuto
+	}
+	want := strings.ToLower(strings.TrimSpace(agent))
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, item := range c.StatusDisabledAgents {
+		if strings.ToLower(strings.TrimSpace(item)) == want {
+			return StatusModeOff
+		}
+	}
+	for k, v := range c.StatusModes {
+		if strings.ToLower(strings.TrimSpace(k)) == want {
+			return NormalizeStatusMode(v)
+		}
+	}
+	return StatusModeAuto
+}
+
+// ApplyStatusUpdate atomically applies remote status config changes in memory.
+func (c *Config) ApplyStatusUpdate(disabled *[]string, modes map[string]string, clearModes bool) ([]string, map[string]string) {
+	if c == nil {
+		return []string{}, map[string]string{}
+	}
+	c.mu.Lock()
+	if disabled != nil {
+		seen := make(map[string]struct{}, len(*disabled))
+		next := make([]string, 0, len(*disabled))
+		for _, item := range *disabled {
+			v := strings.ToLower(strings.TrimSpace(item))
+			if v == "" {
+				continue
+			}
+			if _, dup := seen[v]; dup {
+				continue
+			}
+			seen[v] = struct{}{}
+			next = append(next, v)
+		}
+		sort.Strings(next)
+		c.StatusDisabledAgents = next
+	}
+	if clearModes {
+		c.StatusModes = nil
+	}
+	if len(modes) > 0 {
+		if c.StatusModes == nil {
+			c.StatusModes = make(map[string]string, len(modes))
+		}
+		for k, v := range modes {
+			key := strings.ToLower(strings.TrimSpace(k))
+			if key == "" {
+				continue
+			}
+			norm := NormalizeStatusMode(v)
+			if norm == StatusModeAuto {
+				delete(c.StatusModes, key)
+			} else {
+				c.StatusModes[key] = norm
+			}
+		}
+	}
+	outDisabled := append([]string{}, c.StatusDisabledAgents...)
+	outModes := make(map[string]string, len(c.StatusModes))
+	for k, v := range c.StatusModes {
+		outModes[k] = v
+	}
+	c.mu.Unlock()
+	return outDisabled, outModes
+}
+
+// StatusDataRoots resolves local data/session roots for status monitoring, completely independent of usage_disabled_agents.
+func (c *Config) StatusDataRoots(agent string) []string {
+	if c == nil || c.StatusAgentDisabled(agent) {
+		return nil
+	}
+	return c.resolveAgentRoots(agent)
+}
+
 // UsageRoots resolves candidate scan roots for agent.
 // Explicit UsageDirs overrides win; legacy Claude/Codex/Pi fields keep compatibility;
 // default OS/env roots are auto-discovered when loaded via LoadConfig.
@@ -303,6 +497,10 @@ func (c *Config) UsageRoots(agent string) []string {
 	if c == nil || c.UsageAgentDisabled(agent) {
 		return nil
 	}
+	return c.resolveAgentRoots(agent)
+}
+
+func (c *Config) resolveAgentRoots(agent string) []string {
 	want := strings.ToLower(strings.TrimSpace(agent))
 	if override := c.UsageDirOverride(want); len(override) > 0 {
 		return override

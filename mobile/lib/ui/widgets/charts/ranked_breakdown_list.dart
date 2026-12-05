@@ -3,8 +3,10 @@ import 'package:flutter/material.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
+import '../../shell/responsive_layout.dart';
 
-/// 带占比进度条与展开细项的排行列表（模型 / 设备 / 渠道 / 项目通用）。
+/// 方案 A（Vercel Analytics 风格）全宽水平占比条形排行表：
+/// 去掉卡片套卡片与重复环图，每行用 1px 细底线分隔 + 轻量背景进度底槽 + 右对齐等宽数据列。
 class RankedBreakdownList extends StatefulWidget {
   const RankedBreakdownList({
     super.key,
@@ -32,7 +34,7 @@ class _RankedBreakdownListState extends State<RankedBreakdownList> {
   (String, String?) _parseLabel(UsageBreakdownGroup g) {
     final key = g.key.isEmpty ? 'unknown' : g.key;
     if (widget.groupBy == 'agent') {
-      return (agentDisplayName(key), null);
+      return (agentDisplayName(key), key);
     }
     if (widget.groupBy == 'session') {
       final meta = g.sessionMeta;
@@ -69,7 +71,7 @@ class _RankedBreakdownListState extends State<RankedBreakdownList> {
       final norm = path.replaceAll('\\', '/');
       final segs = norm.split('/').where((e) => e.isNotEmpty).toList();
       final shortPath = segs.isEmpty ? path : segs.last;
-      return ('$shortPath · $host', path == '未知项目' ? null : path);
+      return (shortPath, path == '未知项目' ? host : '$host · $path');
     }
     return (key, null);
   }
@@ -77,9 +79,10 @@ class _RankedBreakdownListState extends State<RankedBreakdownList> {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final wide = isWideLayout(context);
     if (widget.groups.isEmpty) {
       return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 20),
+        padding: const EdgeInsets.symmetric(vertical: 28),
         child: Center(
           child: Text(
             '暂无分组明细',
@@ -101,9 +104,98 @@ class _RankedBreakdownListState extends State<RankedBreakdownList> {
     final palette = c.chartSeries;
 
     return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (wide)
+          Container(
+            padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+            decoration: BoxDecoration(
+              border: Border(bottom: BorderSide(color: c.border)),
+            ),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 28,
+                  child: Text(
+                    '#',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: c.textTertiary,
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: Text(
+                    switch (widget.groupBy) {
+                      'model' => '模型',
+                      'agent' => '代理渠道',
+                      'machine' => '设备',
+                      'project' => '项目目录',
+                      'session' => '会话',
+                      _ => '名称',
+                    },
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: c.textTertiary,
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 92,
+                  child: Text(
+                    '真实用量',
+                    textAlign: TextAlign.right,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: c.textTertiary,
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 62,
+                  child: Text(
+                    '占比',
+                    textAlign: TextAlign.right,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: c.textTertiary,
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 82,
+                  child: Text(
+                    '估算费用',
+                    textAlign: TextAlign.right,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: c.textTertiary,
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 68,
+                  child: Text(
+                    '命中率',
+                    textAlign: TextAlign.right,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: c.textTertiary,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 44),
+              ],
+            ),
+          ),
         for (var i = 0; i < list.length; i++) ...[
-          if (i > 0) const SizedBox(height: 8),
+          if (i > 0) Divider(height: 1, color: c.divider),
           Builder(
             builder: (_) {
               final item = list[i];
@@ -118,8 +210,9 @@ class _RankedBreakdownListState extends State<RankedBreakdownList> {
               } else {
                 rowColor = palette[i % palette.length];
               }
-              return _RankedRow(
+              return _VercelRankedRow(
                 rank: i + 1,
+                wide: wide,
                 color: rowColor,
                 title: label.$1,
                 subtitle: label.$2,
@@ -153,9 +246,10 @@ class _RankedBreakdownListState extends State<RankedBreakdownList> {
   }
 }
 
-class _RankedRow extends StatelessWidget {
-  const _RankedRow({
+class _VercelRankedRow extends StatefulWidget {
+  const _VercelRankedRow({
     required this.rank,
+    required this.wide,
     required this.color,
     required this.title,
     required this.subtitle,
@@ -170,6 +264,7 @@ class _RankedRow extends StatelessWidget {
   });
 
   final int rank;
+  final bool wide;
   final Color color;
   final String title;
   final String? subtitle;
@@ -183,191 +278,402 @@ class _RankedRow extends StatelessWidget {
   final VoidCallback? onDrillDown;
 
   @override
+  State<_VercelRankedRow> createState() => _VercelRankedRowState();
+}
+
+class _VercelRankedRowState extends State<_VercelRankedRow> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    return Material(
-      color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.65 : 0.55),
-      borderRadius: BorderRadius.circular(8),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(8),
-        onTap: onToggle,
-        child: Container(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: c.border.withValues(alpha: 0.7)),
+    final ratio = widget.barRatio.clamp(0.015, 1.0);
+    final action = widget.onOpenDetail ?? widget.onDrillDown;
+
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: widget.onToggle,
+            hoverColor: Colors.transparent,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 110),
+              color: _hovered
+                  ? c.surfaceSubtle.withValues(alpha: 0.72)
+                  : Colors.transparent,
+              padding: EdgeInsets.symmetric(
+                horizontal: widget.wide ? 8 : 4,
+                vertical: widget.wide ? 9 : 10,
+              ),
+              child: widget.wide
+                  ? _buildDesktopRow(c, ratio, action)
+                  : _buildMobileRow(c, ratio, action),
+            ),
           ),
-          padding: const EdgeInsets.fromLTRB(12, 9, 10, 9),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
+          if (widget.expanded)
+            Container(
+              color: c.surfaceSubtle.withValues(alpha: 0.45),
+              padding: EdgeInsets.fromLTRB(
+                widget.wide ? 36 : 12,
+                8,
+                widget.wide ? 12 : 10,
+                10,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Wrap(
+                    spacing: 16,
+                    runSpacing: 6,
+                    children: [
+                      _Kv(
+                        '新增输入',
+                        formatTokens(widget.metrics.inputTokens, empty: '0'),
+                      ),
+                      _Kv(
+                        '输出',
+                        formatTokens(widget.metrics.outputTokens, empty: '0'),
+                      ),
+                      if (widget.metrics.reasoningTokens > 0)
+                        _Kv(
+                          '推理',
+                          formatTokens(
+                            widget.metrics.reasoningTokens,
+                            empty: '0',
+                          ),
+                        ),
+                      _Kv(
+                        '缓存命中',
+                        formatTokens(widget.metrics.cacheHitTokens, empty: '0'),
+                      ),
+                      _Kv(
+                        '缓存写入',
+                        formatTokens(
+                          widget.metrics.cacheWriteTokens,
+                          empty: '0',
+                        ),
+                      ),
+                      _Kv('事件数', '${widget.metrics.eventCount}'),
+                      if (widget.sessionMeta != null &&
+                          widget.sessionMeta!.durationSec > 0)
+                        _Kv(
+                          '耗时',
+                          formatDurationSeconds(
+                            widget.sessionMeta!.durationSec,
+                          ),
+                        ),
+                      if (widget.sessionMeta != null &&
+                          widget.sessionMeta!.turnCount > 0)
+                        _Kv('轮次', '${widget.sessionMeta!.turnCount}'),
+                      if (widget.sessionMeta != null &&
+                          widget.sessionMeta!.subagentCount > 0)
+                        _Kv('子代理', '${widget.sessionMeta!.subagentCount}'),
+                    ],
+                  ),
+                  if (widget.sessionMeta != null &&
+                      widget.sessionMeta!.cwd.trim().isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      widget.sessionMeta!.cwd.trim(),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                        color: c.textTertiary,
+                      ),
+                    ),
+                  ],
+                  if (action != null) ...[
+                    const SizedBox(height: 6),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton.icon(
+                        onPressed: action,
+                        style: TextButton.styleFrom(
+                          foregroundColor: c.textPrimary,
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                        ),
+                        icon: Icon(
+                          widget.onOpenDetail != null
+                              ? Icons.open_in_new_rounded
+                              : Icons.arrow_outward_rounded,
+                          size: 13,
+                        ),
+                        label: Text(
+                          widget.onOpenDetail != null
+                              ? '打开会话详情'
+                              : '查看关联历史会话',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDesktopRow(
+    QingyaPalette c,
+    double ratio,
+    VoidCallback? action,
+  ) {
+    return Row(
+      children: [
+        SizedBox(
+          width: 28,
+          child: Text(
+            '${widget.rank}',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w500,
+              color: c.textTertiary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+        ),
+        // 名称 + 内嵌背景占比底槽（Vercel Analytics 风格）
+        Expanded(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final barW = (constraints.maxWidth * ratio).clamp(6.0, constraints.maxWidth);
+              return Stack(
+                alignment: Alignment.centerLeft,
                 children: [
                   Container(
-                    width: 20,
-                    height: 20,
+                    width: barW,
+                    height: 30,
                     decoration: BoxDecoration(
-                      color: color.withValues(alpha: 0.16),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    alignment: Alignment.center,
-                    child: Text(
-                      '$rank',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w800,
-                        color: color,
-                        fontFeatures: kTabularFigures,
+                      color: widget.color.withValues(
+                        alpha: c.isDark ? 0.14 : 0.08,
+                      ),
+                      borderRadius: BorderRadius.circular(5),
+                      border: Border(
+                        left: BorderSide(color: widget.color, width: 2),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 9),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    child: Row(
                       children: [
-                        Text(
-                          title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            color: c.textPrimary,
-                          ),
-                        ),
-                        if (subtitle != null)
-                          Text(
-                            subtitle!,
+                        Flexible(
+                          child: Text(
+                            widget.title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 10.5,
-                              color: c.textTertiary,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: c.textPrimary,
                             ),
                           ),
+                        ),
+                        if (widget.subtitle != null &&
+                            widget.subtitle!.isNotEmpty) ...[
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              widget.subtitle!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: c.textTertiary,
+                              ),
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Text(
-                        formatTokens(metrics.realUsage, empty: '0'),
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w800,
-                          color: c.textPrimary,
-                          fontFeatures: kTabularFigures,
-                        ),
-                      ),
-                      Text(
-                        '${(share * 100).toStringAsFixed(1)}% · ${formatUsd(metrics.estimatedCostUsd, priced: metrics.priced)}',
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          color: c.textSecondary,
-                          fontFeatures: kTabularFigures,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(width: 4),
-                  Icon(
-                    expanded
-                        ? Icons.expand_less_rounded
-                        : Icons.expand_more_rounded,
-                    size: 16,
-                    color: c.textTertiary,
-                  ),
                 ],
-              ),
-              const SizedBox(height: 8),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(999),
-                child: LinearProgressIndicator(
-                  value: barRatio.clamp(0.02, 1.0),
-                  minHeight: 5,
-                  backgroundColor: c.border.withValues(alpha: 0.65),
-                  valueColor: AlwaysStoppedAnimation<Color>(color),
-                ),
-              ),
-              if (expanded) ...[
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 14,
-                  runSpacing: 6,
-                  children: [
-                    _Kv('新增输入', formatTokens(metrics.inputTokens, empty: '0')),
-                    _Kv('输出', formatTokens(metrics.outputTokens, empty: '0')),
-                    if (metrics.reasoningTokens > 0)
-                      _Kv('推理', formatTokens(metrics.reasoningTokens, empty: '0')),
-                    _Kv('缓存命中', formatTokens(metrics.cacheHitTokens, empty: '0')),
-                    _Kv('缓存写入', formatTokens(metrics.cacheWriteTokens, empty: '0')),
-                    _Kv('命中率', formatPercent(metrics.cacheHitRate)),
-                    _Kv('事件数', '${metrics.eventCount}'),
-                    if (sessionMeta != null && sessionMeta!.durationSec > 0)
-                      _Kv('耗时', formatDurationSeconds(sessionMeta!.durationSec)),
-                    if (sessionMeta != null && sessionMeta!.turnCount > 0)
-                      _Kv('轮次', '${sessionMeta!.turnCount}'),
-                    if (sessionMeta != null && sessionMeta!.subagentCount > 0)
-                      _Kv('子代理', '${sessionMeta!.subagentCount}'),
-                  ],
-                ),
-                if (onOpenDetail != null || onDrillDown != null) ...[
-                  const SizedBox(height: 8),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton.icon(
-                      onPressed: onOpenDetail ?? onDrillDown,
-                      style: TextButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 4,
-                        ),
-                      ),
-                      icon: Icon(
-                        onOpenDetail != null
-                            ? Icons.open_in_new_rounded
-                            : Icons.filter_alt_outlined,
-                        size: 13,
-                      ),
-                      label: Text(
-                        onOpenDetail != null ? '查看会话详情' : '查看关联历史会话',
-                        style: const TextStyle(fontSize: 11.5),
+              );
+            },
+          ),
+        ),
+        const SizedBox(width: 12),
+        SizedBox(
+          width: 92,
+          child: Text(
+            formatTokens(widget.metrics.realUsage, empty: '0'),
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: c.textPrimary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+        ),
+        SizedBox(
+          width: 62,
+          child: Text(
+            '${(widget.share * 100).toStringAsFixed(1)}%',
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              fontSize: 12,
+              color: c.textSecondary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+        ),
+        SizedBox(
+          width: 82,
+          child: Text(
+            formatUsd(
+              widget.metrics.estimatedCostUsd,
+              priced: widget.metrics.priced,
+            ),
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              fontSize: 12.5,
+              color: c.textSecondary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+        ),
+        SizedBox(
+          width: 68,
+          child: Text(
+            formatPercent(widget.metrics.cacheHitRate),
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              fontSize: 12,
+              color: c.textTertiary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+        ),
+        SizedBox(
+          width: 44,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              if (action != null)
+                Tooltip(
+                  message:
+                      widget.onOpenDetail != null ? '查看会话详情' : '筛选关联历史会话',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(5),
+                    onTap: action,
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.arrow_outward_rounded,
+                        size: 14,
+                        color: _hovered ? c.textPrimary : c.textTertiary,
                       ),
                     ),
                   ),
-                ],
-                if (sessionMeta != null && sessionMeta!.cwd.trim().isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.folder_outlined,
-                        size: 12,
-                        color: c.textTertiary,
-                      ),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        child: Text(
-                          sessionMeta!.cwd.trim(),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ],
+                ),
+              Icon(
+                widget.expanded
+                    ? Icons.expand_less_rounded
+                    : Icons.expand_more_rounded,
+                size: 15,
+                color: c.textTertiary,
+              ),
             ],
           ),
         ),
-      ),
+      ],
+    );
+  }
+
+  Widget _buildMobileRow(
+    QingyaPalette c,
+    double ratio,
+    VoidCallback? action,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Container(
+              width: 3,
+              height: 14,
+              decoration: BoxDecoration(
+                color: widget.color,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  if (widget.subtitle != null && widget.subtitle!.isNotEmpty)
+                    Text(
+                      widget.subtitle!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        color: c.textTertiary,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  formatTokens(widget.metrics.realUsage, empty: '0'),
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: c.textPrimary,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+                Text(
+                  '${(widget.share * 100).toStringAsFixed(1)}% · ${formatUsd(widget.metrics.estimatedCostUsd, priced: widget.metrics.priced)}',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    color: c.textSecondary,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(2),
+          child: LinearProgressIndicator(
+            value: ratio,
+            minHeight: 3,
+            backgroundColor: c.surfaceSubtle,
+            valueColor: AlwaysStoppedAnimation<Color>(widget.color),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -392,7 +698,7 @@ class _Kv extends StatelessWidget {
           v,
           style: TextStyle(
             fontSize: 11,
-            fontWeight: FontWeight.w700,
+            fontWeight: FontWeight.w600,
             color: c.textPrimary,
             fontFeatures: kTabularFigures,
           ),

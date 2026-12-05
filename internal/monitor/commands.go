@@ -81,12 +81,15 @@ type CommandController struct {
 	Cfg    *Config
 	Rep    *Reporter
 	Usage  *UsageSyncer
+	State  *StateEngine
 	Logger *slog.Logger
 
 	// OnRequestRestart 在 self_update 成功后触发，用于通知主进程优雅退出并由托管器拉起新版本。
 	OnRequestRestart func()
 	// SelfUpdateExecPath 仅测试用：覆盖 os.Executable() 目标路径。
 	SelfUpdateExecPath string
+	// SetupOptsForTest 仅测试用：覆盖 setup/detect 的主目录与二进制路径。
+	SetupOptsForTest *SetupOptions
 	// SyncRescanForTest 仅测试用：让 rescan_usage / update_usage_config 同步完成扫描再返回结果。
 	SyncRescanForTest bool
 

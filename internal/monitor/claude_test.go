@@ -1,50 +1,46 @@
 package monitor
 
 import (
-	"path/filepath"
 	"testing"
+	"time"
 )
 
-// Hook bridges other than Claude Code (DeepSeek Harness) set ev.Agent so their
-// sessions are not reported as claude sessions.
-func TestClaudeHookAgentOverride(t *testing.T) {
-	cs, err := LoadClaudeState(filepath.Join(t.TempDir(), "state.json"))
+func TestHookEngineAgentOverride(t *testing.T) {
+	markersDir := t.TempDir()
+	ev, ok := NormalizeHookPayload("dsh", "", map[string]interface{}{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "dsh-s1",
+		"cwd":             "/tmp/work",
+		"user_prompt":     "hi",
+	}, 1234)
+	if !ok {
+		t.Fatal("expected normalized event")
+	}
+	entry, err := ApplyNormalizedHookToMarkers(markersDir, ev, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "UserPromptSubmit",
-		SessionID:     "dsh-s1",
-		Cwd:           "/tmp/work",
-		UserPrompt:    "hi",
-		Agent:         "dsh",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.Agent != "dsh" {
-		t.Fatalf("agent=%q want dsh", sess.Agent)
-	}
-	if sess.Source != "dsh-hook" {
-		t.Fatalf("source=%q want dsh-hook", sess.Source)
+	if entry.Agent != "dsh" || entry.Source != "dsh-hook" {
+		t.Fatalf("agent=%q source=%q want dsh/dsh-hook", entry.Agent, entry.Source)
 	}
 }
 
-func TestClaudeHookAgentDefaultsToClaude(t *testing.T) {
-	cs, err := LoadClaudeState(filepath.Join(t.TempDir(), "state.json"))
+func TestHookEngineAgentDefaultsToClaude(t *testing.T) {
+	markersDir := t.TempDir()
+	ev, ok := NormalizeHookPayload("", "", map[string]interface{}{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "s1",
+		"cwd":             "/tmp/work",
+		"user_prompt":     "hi",
+	}, 1234)
+	if !ok {
+		t.Fatal("expected normalized event")
+	}
+	entry, err := ApplyNormalizedHookToMarkers(markersDir, ev, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "UserPromptSubmit",
-		SessionID:     "s1",
-		Cwd:           "/tmp/work",
-		UserPrompt:    "hi",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.Agent != "claude" || sess.Source != "claude-hook" {
-		t.Fatalf("agent=%q source=%q want claude/claude-hook", sess.Agent, sess.Source)
+	if entry.Agent != "claude" || entry.Source != "claude-hook" {
+		t.Fatalf("agent=%q source=%q want claude/claude-hook", entry.Agent, entry.Source)
 	}
 }

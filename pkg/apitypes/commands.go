@@ -12,6 +12,8 @@ const (
 	CommandTypeUpdateUsageConfig = "update_usage_config"
 	CommandTypeRescanUsage       = "rescan_usage"
 	CommandTypeGetUsageConfig    = "get_usage_config"
+	CommandTypeGetStatusConfig   = "get_status_config"
+	CommandTypeSetupStatusHooks  = "setup_status_hooks"
 
 	CommandStatusQueued    = "queued"
 	CommandStatusRunning   = "running"
@@ -25,7 +27,8 @@ const (
 func ValidMonitorCommandType(t string) bool {
 	switch t {
 	case CommandTypeSelfUpdate, CommandTypeUpdateUsageConfig,
-		CommandTypeRescanUsage, CommandTypeGetUsageConfig:
+		CommandTypeRescanUsage, CommandTypeGetUsageConfig,
+		CommandTypeGetStatusConfig, CommandTypeSetupStatusHooks:
 		return true
 	default:
 		return false
@@ -49,14 +52,20 @@ func CommandTerminal(status string) bool {
 
 // CommandPayload carries monitor remote-ops parameters.
 type CommandPayload struct {
-	TargetVersion       string            `json:"target_version,omitempty"`
-	DownloadURL         string            `json:"download_url,omitempty"`
-	SHA256              string            `json:"sha256,omitempty"`
-	UsageDisabledAgents *[]string         `json:"usage_disabled_agents,omitempty"`
-	UsageWSLMode        *string           `json:"usage_wsl_mode,omitempty"`
-	UsageDirs           map[string]string `json:"usage_dirs,omitempty"`
-	ClearUsageDirs      bool              `json:"clear_usage_dirs,omitempty"`
-	ResetCursors        bool              `json:"reset_cursors,omitempty"`
+	TargetVersion        string            `json:"target_version,omitempty"`
+	DownloadURL          string            `json:"download_url,omitempty"`
+	SHA256               string            `json:"sha256,omitempty"`
+	UsageDisabledAgents  *[]string         `json:"usage_disabled_agents,omitempty"`
+	UsageWSLMode         *string           `json:"usage_wsl_mode,omitempty"`
+	UsageDirs            map[string]string `json:"usage_dirs,omitempty"`
+	ClearUsageDirs       bool              `json:"clear_usage_dirs,omitempty"`
+	ResetCursors         bool              `json:"reset_cursors,omitempty"`
+	StatusDisabledAgents *[]string         `json:"status_disabled_agents,omitempty"`
+	StatusModes          map[string]string `json:"status_modes,omitempty"`
+	ClearStatusModes     bool              `json:"clear_status_modes,omitempty"`
+	InstallAgents        []string          `json:"install_agents,omitempty"`
+	UninstallAgents      []string          `json:"uninstall_agents,omitempty"`
+	InstallAll           bool              `json:"install_all,omitempty"`
 }
 
 // MachineCommand is a queued remote action for one machine.

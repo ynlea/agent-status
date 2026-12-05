@@ -81,6 +81,63 @@ func (p *CommandController) runMonitorCommand(cmd apitypes.MachineCommand) (stri
 		})
 		return string(raw), err
 
+	case apitypes.CommandTypeGetStatusConfig:
+		opts := SetupOptions{}
+		if p.SetupOptsForTest != nil {
+			opts = *p.SetupOptsForTest
+		}
+		snap := BuildStatusConfigSnapshot(p.Cfg, opts, nil)
+		raw, err := json.Marshal(snap)
+		return string(raw), err
+
+	case apitypes.CommandTypeSetupStatusHooks:
+		opts := SetupOptions{}
+		if p.SetupOptsForTest != nil {
+			opts = *p.SetupOptsForTest
+		}
+		if cmd.Payload.StatusDisabledAgents != nil || len(cmd.Payload.StatusModes) > 0 || cmd.Payload.ClearStatusModes {
+			disabled, modes := p.Cfg.ApplyStatusUpdate(
+				cmd.Payload.StatusDisabledAgents,
+				cmd.Payload.StatusModes,
+				cmd.Payload.ClearStatusModes,
+			)
+			if cfgPath := strings.TrimSpace(p.Cfg.ConfigPath); cfgPath != "" {
+				if err := persistStatusConfigToFile(cfgPath, disabled, modes); err != nil {
+					return "", fmt.Errorf("persist status config: %w", err)
+				}
+			}
+		}
+		var results []apitypes.MonitorStatusOpResult
+		installSet := map[string]struct{}{}
+		if cmd.Payload.InstallAll {
+			for _, info := range DetectStatusAgents(p.Cfg, opts) {
+				if info.Installed && info.SupportsHook && !info.Disabled {
+					installSet[info.Agent] = struct{}{}
+				}
+			}
+		}
+		for _, a := range cmd.Payload.InstallAgents {
+			if slug := sanitizeAgentSlug(a); slug != "unknown" {
+				installSet[slug] = struct{}{}
+			}
+		}
+		for _, spec := range allAgentSpecs {
+			if _, ok := installSet[spec.Slug]; ok {
+				results = append(results, SetupStatusAgent(spec.Slug, opts))
+			}
+		}
+		for _, a := range cmd.Payload.UninstallAgents {
+			if slug := sanitizeAgentSlug(a); slug != "unknown" {
+				results = append(results, UninstallStatusAgent(slug, opts))
+			}
+		}
+		if p.State != nil {
+			p.State.Reload()
+		}
+		snap := BuildStatusConfigSnapshot(p.Cfg, opts, results)
+		raw, err := json.Marshal(snap)
+		return string(raw), err
+
 	case apitypes.CommandTypeSelfUpdate:
 		return p.executeSelfUpdate(cmd.Payload)
 
@@ -109,6 +166,37 @@ func persistUsageConfigToFile(cfgPath string, snap apitypes.MonitorUsageConfigSn
 		delete(rawMap, "usage_dirs")
 	} else {
 		rawMap["usage_dirs"] = snap.UsageDirs
+	}
+	out, err := json.MarshalIndent(rawMap, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		return err
+	}
+	tmp := cfgPath + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, cfgPath)
+}
+
+func persistStatusConfigToFile(cfgPath string, disabled []string, modes map[string]string) error {
+	rawMap := map[string]interface{}{}
+	if data, err := os.ReadFile(cfgPath); err == nil {
+		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+		_ = json.Unmarshal(data, &rawMap)
+	}
+	if len(disabled) == 0 {
+		delete(rawMap, "status_disabled_agents")
+	} else {
+		rawMap["status_disabled_agents"] = disabled
+	}
+	if len(modes) == 0 {
+		delete(rawMap, "status_modes")
+	} else {
+		rawMap["status_modes"] = modes
 	}
 	out, err := json.MarshalIndent(rawMap, "", "  ")
 	if err != nil {

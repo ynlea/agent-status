@@ -276,6 +276,13 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
+        title: '跳转到 调用记录',
+        subtitle: '/records · requests · events · logs',
+        icon: Icons.receipt_long_rounded,
+        onSelect: () => closeAnd(() => navCtx.go('/records')),
+      ),
+      _PaletteItem(
+        kind: _PaletteItemKind.action,
         title: '跳转到 系统设置',
         subtitle: '/settings',
         icon: Icons.tune_rounded,

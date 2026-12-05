@@ -51,23 +51,33 @@ func (s SessionState) Color() string {
 	}
 }
 
+// Confidence values indicate how a session state was determined.
+const (
+	ConfidenceExact    = "exact"
+	ConfidenceInferred = "inferred"
+)
+
 type Session struct {
 	MachineID   string       `json:"machine_id"`
 	MachineName string       `json:"machine_name,omitempty"`
-	Agent       string       `json:"agent"` // codex | claude
+	Agent       string       `json:"agent"`
 	SessionID   string       `json:"session_id"`
 	DisplayName string       `json:"display_name"`
 	State       SessionState `json:"state"`
-	Message     string       `json:"message,omitempty"`
+	// Confidence is "exact" (hook/plugin/structured lifecycle) or "inferred" (passive file/WAL mtime).
+	Confidence string `json:"confidence,omitempty"`
+	// AttentionReason explains why a session is waiting in confirm state (e.g. 等待命令审批).
+	AttentionReason string `json:"attention_reason,omitempty"`
+	Message         string `json:"message,omitempty"`
 	// Cwd is the full project path for the session (absolute when available).
 	Cwd string `json:"cwd,omitempty"`
 	// LastAssistantMessage is the latest agent-visible text (full, not truncated).
 	LastAssistantMessage string `json:"last_assistant_message,omitempty"`
-	// ParentSessionID links Codex subagent rows to their root session_id.
+	// ParentSessionID links subagent rows to their root session_id.
 	// Empty means this row is a root session (shown in the main list).
 	ParentSessionID string `json:"parent_session_id,omitempty"`
-	// Source is the monitor channel that produced this session:
-	// codex-file-watch | codex-file | claude-hook
+	// Source is the monitor channel that produced this session
+	// (e.g. claude-hook, codex-file-watch, opencode-plugin, cline-task-log, zed-passive).
 	Source    string    `json:"source,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 	// StartedAt is set once when the session row is first inserted; not overwritten on upsert.
@@ -144,7 +154,16 @@ const (
 	WSMonitorCommand   = "monitor_command"   // server → monitor: leased command payload
 	WSMonitorHello     = "monitor_hello"     // monitor → server (optional)
 	WSCommandAvailable = "command_available" // optional notify
+	WSUsageUpdated     = "usage_updated"     // server → app: new usage events persisted
 )
+
+// UsageUpdatedPayload is pushed over /api/v1/ws whenever new usage events are accepted.
+type UsageUpdatedPayload struct {
+	MachineID string    `json:"machine_id"`
+	Agents    []string  `json:"agents,omitempty"`
+	Accepted  int       `json:"accepted"`
+	At        time.Time `json:"at"`
+}
 
 type NotificationPayload struct {
 	MachineID   string `json:"machine_id"`
@@ -155,6 +174,8 @@ type NotificationPayload struct {
 	// ParentSessionID mirrors Session so clients keep subagent hierarchy on notify path.
 	ParentSessionID string       `json:"parent_session_id,omitempty"`
 	State           SessionState `json:"state"`
+	Confidence      string       `json:"confidence,omitempty"`
+	AttentionReason string       `json:"attention_reason,omitempty"`
 	Color           string       `json:"color"`
 	Message         string       `json:"message,omitempty"`
 	At              time.Time    `json:"at"`

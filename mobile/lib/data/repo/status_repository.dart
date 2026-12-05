@@ -6,6 +6,7 @@ import '../../domain/models.dart';
 import '../api/rest_client.dart';
 import '../api/ws_client.dart';
 import '../prefs/settings_store.dart';
+import 'usage_events_repository.dart';
 
 class StatusSnapshot {
   const StatusSnapshot({
@@ -252,6 +253,23 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
           m,
         ];
         state = state.copyWith(machines: machines, connected: true);
+      } else if (type == 'usage_updated') {
+        final machineId = '${payload['machine_id'] ?? ''}'.trim();
+        final rawAccepted = payload['accepted'];
+        final accepted = rawAccepted is num ? rawAccepted.toInt() : 1;
+        final rawAgents = payload['agents'];
+        final agents = rawAgents is List
+            ? rawAgents
+                .map((e) => '$e'.trim().toLowerCase())
+                .where((e) => e.isNotEmpty)
+                .toList()
+            : const <String>[];
+        _ref.read(usageEventsRepositoryProvider.notifier).onUsageUpdated(
+              machineId: machineId,
+              agents: agents,
+              accepted: accepted,
+            );
+        state = state.copyWith(connected: true);
       } else if (type == 'notification') {
         // 状态推送也写进列表，避免只靠 20s 轮询才看到变化。
         // 必须保留 parent / cwd 等字段，否则会把 subagent 冲成“假主会话”。
@@ -276,6 +294,10 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
           final parentFromPayload =
               '${payload['parent_session_id'] ?? ''}'.trim();
           final displayFromPayload = '${payload['display_name'] ?? ''}'.trim();
+          final nextState = sessionStateFrom('${payload['state'] ?? ''}');
+          final confFromPayload = '${payload['confidence'] ?? ''}'.trim();
+          final reasonFromPayload =
+              '${payload['attention_reason'] ?? ''}'.trim();
           _upsertSession(
             Session(
               machineId: machineId,
@@ -286,7 +308,15 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
                   : (existing?.displayName.isNotEmpty == true
                       ? existing!.displayName
                       : sessionId),
-              state: sessionStateFrom('${payload['state'] ?? ''}'),
+              state: nextState,
+              confidence: confFromPayload.isNotEmpty
+                  ? confFromPayload
+                  : (existing?.confidence ?? ''),
+              attentionReason: nextState == SessionState.confirm
+                  ? (reasonFromPayload.isNotEmpty
+                      ? reasonFromPayload
+                      : (existing?.attentionReason ?? ''))
+                  : '',
               // 状态通知可能不带 message（如 pi 的 done）；保留已有提示词，
               // 避免播报/卡片把 working 的提示词冲成空。
               message: '${payload['message'] ?? ''}'.isNotEmpty

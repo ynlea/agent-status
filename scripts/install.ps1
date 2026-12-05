@@ -619,21 +619,17 @@ function Init-Agents {
     Write-Host '  ╰──────────────────────────────────────────────────────╯' -ForegroundColor Magenta
 
     if ($claudeOk) {
-        Write-Info '初始化 Claude Code hooks...'
+        Write-Info '初始化已探测代理的状态监控 hooks/插件...'
         try {
-            $out = & $mon --init --claude --config $cfg 2>&1 | Out-String
+            $out = & $mon setup --all --config $cfg 2>&1 | Out-String
             if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw $out }
-            $settings = Join-Path $claudeDir 'settings.json'
-            if ($out -match '设置文件=([^\s]+)') { $settings = $Matches[1] }
-            $added = if ($out -match '新增事件数=(\d+)') { $Matches[1] } else { '0' }
-            $updated = if ($out -match '更新事件数=(\d+)') { $Matches[1] } else { '0' }
-            Write-PathLine '设置文件' $settings
-            Write-Ok ("Claude hooks 已配置  新增 {0} · 更新 {1}" -f $added, $updated)
+            Write-Ok '多代理状态接入已完成（可用 agent-status-monitor setup --detect 查看详情）'
         } catch {
-            Write-Warn "Claude hooks 初始化失败: $_"
+            Write-Warn "多代理状态接入初始化失败: $_"
         }
     } else {
-        Write-Info '跳过 Claude hooks（未检测到 Claude Code）'
+        try { & $mon setup --all --config $cfg 2>&1 | Out-Null } catch {}
+        Write-Info '已完成多代理自动探测与状态接入'
     }
     if ($codexOk) {
         Write-Info 'Codex 走文件监听，无需额外 hooks'
@@ -960,7 +956,7 @@ function Remove-ClaudeHooks {
             $kept = @()
             foreach ($h in @($g.hooks)) {
                 $cmd = [string]$h.command
-                if ($cmd -match 'agent-status-monitor' -and $cmd -match 'claude-hook') {
+                if ($cmd -match 'agent-status-monitor' -and ($cmd -match ' hook --agent ' -or $cmd -match 'claude-hook')) {
                     $changed++
                     continue
                 }

@@ -18,13 +18,17 @@ import 'responsive_layout.dart';
 class _NavDestination {
   const _NavDestination({
     required this.label,
+    this.shortLabel,
     required this.icon,
     required this.activeIcon,
   });
 
   final String label;
+  final String? shortLabel;
   final IconData icon;
   final IconData activeIcon;
+
+  String get compactLabel => shortLabel ?? label;
 }
 
 const _destinations = <_NavDestination>[
@@ -47,6 +51,12 @@ const _destinations = <_NavDestination>[
     label: '用量',
     icon: Icons.bar_chart_outlined,
     activeIcon: Icons.bar_chart_rounded,
+  ),
+  _NavDestination(
+    label: '调用记录',
+    shortLabel: '记录',
+    icon: Icons.receipt_long_outlined,
+    activeIcon: Icons.receipt_long_rounded,
   ),
   _NavDestination(
     label: '设置',
@@ -702,19 +712,19 @@ class _SidebarTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final fg = selected ? c.primary : c.textSecondary;
+    final fg = selected ? c.textPrimary : c.textSecondary;
 
     final tile = Padding(
-      padding: const EdgeInsets.only(bottom: 3),
+      padding: const EdgeInsets.only(bottom: 2),
       child: Material(
-        color: selected ? c.primarySoft : Colors.transparent,
-        borderRadius: BorderRadius.circular(8),
+        color: selected ? c.surfaceSubtle : Colors.transparent,
+        borderRadius: BorderRadius.circular(6),
         child: InkWell(
-          borderRadius: BorderRadius.circular(8),
-          hoverColor: selected ? c.primarySoft : c.surfaceHover,
+          borderRadius: BorderRadius.circular(6),
+          hoverColor: c.surfaceSubtle.withValues(alpha: 0.7),
           onTap: onTap,
           child: SizedBox(
-            height: 36,
+            height: 34,
             child: Padding(
               padding: EdgeInsets.symmetric(horizontal: collapsed ? 0 : 10),
               child: Row(
@@ -828,7 +838,7 @@ class _MobileNavItem extends StatelessWidget {
                 AnimatedContainer(
                   duration: const Duration(milliseconds: 140),
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
+                    horizontal: 10,
                     vertical: 4,
                   ),
                   decoration: BoxDecoration(
@@ -869,7 +879,7 @@ class _MobileNavItem extends StatelessWidget {
             ),
             const SizedBox(height: 2),
             Text(
-              destination.label,
+              destination.compactLabel,
               style: TextStyle(
                 fontSize: 10.5,
                 fontWeight: selected ? FontWeight.w700 : FontWeight.w500,

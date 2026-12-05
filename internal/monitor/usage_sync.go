@@ -52,6 +52,16 @@ type UsageSyncer struct {
 	path  string
 	// codexRootIndex maps root thread id → rollout path; rebuilt each SyncOnce tick.
 	codexRootIndex map[string]string
+
+	// notifyCh receives real-time activity hints (hook/plugin/file change) to trigger debounced incremental sync.
+	notifyCh chan struct{}
+	// LiveDebounce coalesces bursty live activity before syncing (default 1.2s).
+	LiveDebounce time.Duration
+	// LiveDiscoverCooldown bounds how often live events trigger directory discovery (default 15s).
+	LiveDiscoverCooldown time.Duration
+	// FastCheckInterval checks known files via cheap Stat between periodic ticks (default 5s).
+	FastCheckInterval time.Duration
+	lastLiveDiscover  time.Time
 }
 
 func NewUsageSyncer(cfg *Config, rep *Reporter, logger *slog.Logger) *UsageSyncer {
@@ -63,7 +73,16 @@ func NewUsageSyncer(cfg *Config, rep *Reporter, logger *slog.Logger) *UsageSynce
 		home, _ := os.UserHomeDir()
 		path = filepath.Join(home, ".agent-status", "usage-cursors.json")
 	}
-	u := &UsageSyncer{Cfg: cfg, Rep: rep, Logger: logger, path: path}
+	u := &UsageSyncer{
+		Cfg:                  cfg,
+		Rep:                  rep,
+		Logger:               logger,
+		path:                 path,
+		notifyCh:             make(chan struct{}, 1),
+		LiveDebounce:         1200 * time.Millisecond,
+		LiveDiscoverCooldown: 15 * time.Second,
+		FastCheckInterval:    5 * time.Second,
+	}
 	u.state.Files = map[string]fileCursor{}
 	u.state.HermesTotals = map[string]hermesBaseline{}
 	u.state.CumulativeTotals = map[string]hermesBaseline{}
@@ -770,12 +789,51 @@ func (u *UsageSyncer) discoverFiles() bool {
 	return changed
 }
 
-// RunLoop periodic usage sync.
+// NotifyActivity wakes RunLoop to perform a debounced real-time incremental usage sync.
+// Non-blocking and safe for high-frequency calls from StateEngine.
+func (u *UsageSyncer) NotifyActivity() {
+	if u == nil || u.notifyCh == nil {
+		return
+	}
+	select {
+	case u.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+// markLiveDiscoverIfDue allows directory discovery on live activity at most once per cooldown
+// so newly created session log files appear within seconds without walking trees on every hook.
+func (u *UsageSyncer) markLiveDiscoverIfDue(now time.Time) {
+	cooldown := u.LiveDiscoverCooldown
+	if cooldown <= 0 {
+		cooldown = 15 * time.Second
+	}
+	u.mu.Lock()
+	if u.lastLiveDiscover.IsZero() || now.Sub(u.lastLiveDiscover) >= cooldown {
+		u.lastLiveDiscover = now
+		u.state.LastDiscoverUnix = 0
+	}
+	u.mu.Unlock()
+}
+
+// RunLoop runs event-driven real-time usage sync + fast Stat checks + periodic fallback.
 func (u *UsageSyncer) RunLoop(stop <-chan struct{}) {
 	interval := time.Duration(u.Cfg.UsageIntervalSec) * time.Second
 	if interval <= 0 {
 		interval = time.Minute
 	}
+	fastInterval := u.FastCheckInterval
+	if fastInterval <= 0 {
+		fastInterval = 5 * time.Second
+	}
+	if fastInterval > interval {
+		fastInterval = interval
+	}
+	debounce := u.LiveDebounce
+	if debounce <= 0 {
+		debounce = 1200 * time.Millisecond
+	}
+
 	if err := u.SyncOnce(); err != nil {
 		u.Logger.Warn("用量首次同步失败", "错误", err)
 	} else {
@@ -783,16 +841,63 @@ func (u *UsageSyncer) RunLoop(stop <-chan struct{}) {
 		u.Logger.Info("用量同步完成",
 			"回填完成", backfillDone,
 			"文件数", fileCount,
+			"快速检测秒", int(fastInterval.Seconds()),
 			"扫描间隔秒", int(interval.Seconds()),
 			"发现间隔秒", int(u.discoverInterval().Seconds()),
 		)
 	}
+
+	fastTicker := time.NewTicker(fastInterval)
+	defer fastTicker.Stop()
 	t := time.NewTicker(interval)
 	defer t.Stop()
+
+	var debounceTimer *time.Timer
+	var debounceC <-chan time.Time
+	stopDebounce := func() {
+		if debounceTimer != nil {
+			if !debounceTimer.Stop() {
+				select {
+				case <-debounceTimer.C:
+				default:
+				}
+			}
+			debounceTimer = nil
+			debounceC = nil
+		}
+	}
+	defer stopDebounce()
+
 	for {
 		select {
 		case <-stop:
 			return
+		case <-u.notifyCh:
+			// 合并连续的钩子/文件事件，在 1.2s 防抖后立刻增量上报。
+			if debounceTimer == nil {
+				debounceTimer = time.NewTimer(debounce)
+				debounceC = debounceTimer.C
+			} else {
+				if !debounceTimer.Stop() {
+					select {
+					case <-debounceTimer.C:
+					default:
+					}
+				}
+				debounceTimer.Reset(debounce)
+			}
+		case <-debounceC:
+			debounceTimer = nil
+			debounceC = nil
+			u.markLiveDiscoverIfDue(time.Now().UTC())
+			if err := u.SyncOnce(); err != nil {
+				u.Logger.Warn("用量实时同步失败", "错误", err)
+			}
+		case <-fastTicker.C:
+			// 轻量级 Stat 快速巡检：无增长文件不打开也不写盘，有新增立即上报。
+			if err := u.SyncOnce(); err != nil {
+				u.Logger.Warn("用量快速同步失败", "错误", err)
+			}
 		case <-t.C:
 			if err := u.SyncOnce(); err != nil {
 				u.Logger.Warn("用量定时同步失败", "错误", err)

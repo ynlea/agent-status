@@ -5,29 +5,29 @@ import '../domain/models.dart';
 
 /// 浅色静态别名，兼容旧引用；新组件请统一使用 `context.qingya`。
 class QingyaColors {
-  static const scaffold = Color(0xFFFAFAFB);
+  static const scaffold = Color(0xFFFAFAFA);
   static const card = Color(0xFFFFFFFF);
-  static const primary = Color(0xFF4F5BD5);
-  static const primaryDark = Color(0xFF3D48B8);
-  static const primarySoft = Color(0xFFEEF0FD);
-  static const device = Color(0xFF4F5BD5);
-  static const deviceSoft = Color(0xFFEEF0FD);
-  static const textPrimary = Color(0xFF111318);
-  static const textSecondary = Color(0xFF4E5565);
+  static const primary = Color(0xFF0070F3);
+  static const primaryDark = Color(0xFF0059C8);
+  static const primarySoft = Color(0xFFEFF6FF);
+  static const device = Color(0xFF0070F3);
+  static const deviceSoft = Color(0xFFEFF6FF);
+  static const textPrimary = Color(0xFF09090B);
+  static const textSecondary = Color(0xFF52525B);
   static const confirm = Color(0xFFDC2626);
   static const confirmSoft = Color(0xFFFEF2F2);
   static const working = Color(0xFFD97706);
   static const workingSoft = Color(0xFFFFFBEB);
-  static const done = Color(0xFF16A34A);
-  static const doneSoft = Color(0xFFF0FDF4);
-  static const idle = Color(0xFF64748B);
-  static const idleSoft = Color(0xFFF1F5F9);
-  static const online = Color(0xFF16A34A);
-  static const offline = Color(0xFF94A3B8);
-  static const divider = Color(0xFFEEF0F4);
-  static const navInactive = Color(0xFF64748B);
-  static const shadow = Color(0x080F172A);
-  static const border = Color(0xFFE4E7EC);
+  static const done = Color(0xFF10B981);
+  static const doneSoft = Color(0xFFECFDF5);
+  static const idle = Color(0xFF71717A);
+  static const idleSoft = Color(0xFFF4F4F5);
+  static const online = Color(0xFF10B981);
+  static const offline = Color(0xFFA1A1AA);
+  static const divider = Color(0xFFF0F0F3);
+  static const navInactive = Color(0xFF71717A);
+  static const shadow = Color(0x00000000);
+  static const border = Color(0xFFE4E4E7);
 }
 
 /// 现代精致仪表盘语义色板（深浅双主题同等精修）。
@@ -193,83 +193,83 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
 
   static const light = QingyaPalette(
     brightness: Brightness.light,
-    scaffold: Color(0xFFFAFAFB),
+    scaffold: Color(0xFFFAFAFA),
     card: Color(0xFFFFFFFF),
-    surfaceSubtle: Color(0xFFF4F5F7),
-    surfaceHover: Color(0xFFECEEF2),
-    primary: Color(0xFF4F5BD5),
-    primaryDark: Color(0xFF3D48B8),
-    primarySoft: Color(0xFFEEF0FD),
-    device: Color(0xFF4F5BD5),
-    deviceSoft: Color(0xFFEEF0FD),
-    textPrimary: Color(0xFF111318),
-    textSecondary: Color(0xFF4E5565),
-    textTertiary: Color(0xFF848C9C),
-    confirm: Color(0xFFDC2626),
-    confirmSoft: Color(0xFFFEF2F2),
+    surfaceSubtle: Color(0xFFF4F4F5),
+    surfaceHover: Color(0xFFECECEF),
+    primary: Color(0xFF0070F3),
+    primaryDark: Color(0xFF0059C8),
+    primarySoft: Color(0xFFEFF6FF),
+    device: Color(0xFF0070F3),
+    deviceSoft: Color(0xFFEFF6FF),
+    textPrimary: Color(0xFF09090B),
+    textSecondary: Color(0xFF52525B),
+    textTertiary: Color(0xFF71717A),
+    confirm: Color(0xFFE5484D),
+    confirmSoft: Color(0xFFFFF0F0),
     working: Color(0xFFD97706),
     workingSoft: Color(0xFFFFFBEB),
-    done: Color(0xFF16A34A),
-    doneSoft: Color(0xFFF0FDF4),
-    idle: Color(0xFF64748B),
-    idleSoft: Color(0xFFF1F5F9),
-    online: Color(0xFF16A34A),
-    offline: Color(0xFF94A3B8),
-    divider: Color(0xFFEEF0F4),
-    navInactive: Color(0xFF64748B),
-    shadow: Color(0x080F172A),
-    border: Color(0xFFE4E7EC),
-    switchTrackOff: Color(0xFFD0D5DD),
+    done: Color(0xFF10B981),
+    doneSoft: Color(0xFFECFDF5),
+    idle: Color(0xFF71717A),
+    idleSoft: Color(0xFFF4F4F5),
+    online: Color(0xFF10B981),
+    offline: Color(0xFFA1A1AA),
+    divider: Color(0xFFF0F0F3),
+    navInactive: Color(0xFF71717A),
+    shadow: Color(0x00000000),
+    border: Color(0xFFE4E4E7),
+    switchTrackOff: Color(0xFFD4D4D8),
     bubbleFill: Color(0xFFFFFFFF),
     agentClaude: Color(0xFFD97757),
     agentClaudeSoft: Color(0xFFFDF2EE),
-    agentCodex: Color(0xFF0F9D7A),
+    agentCodex: Color(0xFF10B981),
     agentCodexSoft: Color(0xFFECFDF5),
-    agentOpencode: Color(0xFF2563EB),
-    agentOpencodeSoft: Color(0xFFEFF6FF),
-    agentPi: Color(0xFF7C3AED),
+    agentOpencode: Color(0xFF0284C7),
+    agentOpencodeSoft: Color(0xFFF0F9FF),
+    agentPi: Color(0xFF8B5CF6),
     agentPiSoft: Color(0xFFF5F3FF),
-    chartRose: Color(0xFFDB2777),
+    chartRose: Color(0xFFEC4899),
   );
 
   static const dark = QingyaPalette(
     brightness: Brightness.dark,
-    scaffold: Color(0xFF090A0D),
-    card: Color(0xFF111318),
-    surfaceSubtle: Color(0xFF171A21),
-    surfaceHover: Color(0xFF1E222B),
-    primary: Color(0xFF6E7BF2),
-    primaryDark: Color(0xFF8C97F8),
-    primarySoft: Color(0xFF1D213B),
-    device: Color(0xFF6E7BF2),
-    deviceSoft: Color(0xFF1D213B),
-    textPrimary: Color(0xFFE6E8EE),
-    textSecondary: Color(0xFF969EAE),
-    textTertiary: Color(0xFF646C7C),
+    scaffold: Color(0xFF09090B),
+    card: Color(0xFF111113),
+    surfaceSubtle: Color(0xFF18181B),
+    surfaceHover: Color(0xFF222226),
+    primary: Color(0xFF3B82F6),
+    primaryDark: Color(0xFF60A5FA),
+    primarySoft: Color(0xFF172554),
+    device: Color(0xFF3B82F6),
+    deviceSoft: Color(0xFF172554),
+    textPrimary: Color(0xFFFAFAFA),
+    textSecondary: Color(0xFFA1A1AA),
+    textTertiary: Color(0xFF71717A),
     confirm: Color(0xFFF87171),
-    confirmSoft: Color(0xFF2A1519),
-    working: Color(0xFFFBBF24),
-    workingSoft: Color(0xFF2A2212),
+    confirmSoft: Color(0xFF2A1416),
+    working: Color(0xFFF59E0B),
+    workingSoft: Color(0xFF271E0F),
     done: Color(0xFF34D399),
-    doneSoft: Color(0xFF10281E),
-    idle: Color(0xFF64748B),
-    idleSoft: Color(0xFF191D26),
+    doneSoft: Color(0xFF0E261E),
+    idle: Color(0xFF71717A),
+    idleSoft: Color(0xFF18181B),
     online: Color(0xFF34D399),
-    offline: Color(0xFF525A69),
-    divider: Color(0xFF1C2029),
-    navInactive: Color(0xFF6B7280),
+    offline: Color(0xFF52525B),
+    divider: Color(0xFF1F1F23),
+    navInactive: Color(0xFF71717A),
     shadow: Color(0x00000000),
-    border: Color(0xFF232732),
-    switchTrackOff: Color(0xFF2D3342),
-    bubbleFill: Color(0xFF171A21),
+    border: Color(0xFF27272A),
+    switchTrackOff: Color(0xFF3F3F46),
+    bubbleFill: Color(0xFF18181B),
     agentClaude: Color(0xFFE58C6F),
-    agentClaudeSoft: Color(0xFF2B1D19),
+    agentClaudeSoft: Color(0xFF291A16),
     agentCodex: Color(0xFF34D399),
-    agentCodexSoft: Color(0xFF112922),
-    agentOpencode: Color(0xFF60A5FA),
-    agentOpencodeSoft: Color(0xFF142338),
+    agentCodexSoft: Color(0xFF0F261F),
+    agentOpencode: Color(0xFF38BDF8),
+    agentOpencodeSoft: Color(0xFF102432),
     agentPi: Color(0xFFA78BFA),
-    agentPiSoft: Color(0xFF221C38),
+    agentPiSoft: Color(0xFF211A36),
     chartRose: Color(0xFFF472B6),
   );
 
@@ -591,12 +591,12 @@ class QingyaTheme {
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
-          backgroundColor: p.primary,
-          foregroundColor: Colors.white,
-          minimumSize: const Size.fromHeight(46),
+          backgroundColor: p.textPrimary,
+          foregroundColor: p.card,
+          minimumSize: const Size.fromHeight(44),
           shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-          textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+          textStyle: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
@@ -604,8 +604,8 @@ class QingyaTheme {
           foregroundColor: p.textPrimary,
           side: BorderSide(color: p.border),
           shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-          textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+          textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
         ),
       ),
       segmentedButtonTheme: SegmentedButtonThemeData(
