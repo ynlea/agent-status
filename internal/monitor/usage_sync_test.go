@@ -325,3 +325,69 @@ func TestUsageSyncerStartupDiscoversNewAgentDir(t *testing.T) {
 		t.Fatal("expected startup tick to discover the new pi dir and report usage")
 	}
 }
+
+func TestUsageSyncerNotifyActivityTriggersDebouncedLiveUpload(t *testing.T) {
+	root := t.TempDir()
+	claudeDir := filepath.Join(root, "claude", "proj-live")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var uploaded atomic.Int64
+	doneCh := make(chan struct{}, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/usage/report" {
+			var req apitypes.UsageReportRequest
+			if json.NewDecoder(r.Body).Decode(&req) == nil && len(req.Events) > 0 {
+				uploaded.Add(int64(len(req.Events)))
+				select {
+				case doneCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	cfg := &Config{
+		ServerURL:         ts.URL,
+		Key:               "k",
+		MachineID:         "m-live",
+		MachineName:       "m-live",
+		ClaudeProjectsDir: filepath.Join(root, "claude"),
+		CodexSessionsDir:  filepath.Join(root, "codex-empty"),
+		PiSessionsDir:     filepath.Join(root, "pi-empty"),
+		UsageStateFile:    filepath.Join(root, "cursors.json"),
+		UsageIntervalSec:  60,
+		UsageDiscoverSec:  600,
+	}
+	us := NewUsageSyncer(cfg, NewReporter(cfg), nil)
+	us.LiveDebounce = 40 * time.Millisecond
+	us.LiveDiscoverCooldown = 10 * time.Millisecond
+	us.FastCheckInterval = 10 * time.Second
+
+	stop := make(chan struct{})
+	defer close(stop)
+	go us.RunLoop(stop)
+
+	// 等待首次启动同步完成（此时目录为空）。
+	time.Sleep(60 * time.Millisecond)
+
+	// 写入全新会话日志，并模拟状态引擎触发 NotifyActivity。
+	newLog := filepath.Join(claudeDir, "sess-new.jsonl")
+	line := `{"type":"assistant","sessionId":"sess-new","timestamp":"2026-12-05T12:00:00Z","message":{"id":"msg_live_1","model":"claude-sonnet-4-6","usage":{"input_tokens":120,"output_tokens":40}}}` + "\n"
+	if err := os.WriteFile(newLog, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	us.NotifyActivity()
+
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected debounced live usage upload within 2s, uploaded=%d", uploaded.Load())
+	}
+	if uploaded.Load() != 1 {
+		t.Fatalf("uploaded=%d want 1", uploaded.Load())
+	}
+}

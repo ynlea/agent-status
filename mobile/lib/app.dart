@@ -12,6 +12,7 @@ import 'ui/desktop/desktop_host.dart';
 import 'ui/pages/devices_page.dart';
 import 'ui/pages/home_page.dart';
 import 'ui/pages/island_preview_page.dart';
+import 'ui/pages/request_records_page.dart';
 import 'ui/pages/session_detail_page.dart';
 import 'ui/pages/sessions_page.dart';
 import 'ui/pages/settings_page.dart';
@@ -116,7 +117,16 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 4: 设置
+          // 4: 单次调用记录
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/records',
+                builder: (_, __) => const RequestRecordsPage(),
+              ),
+            ],
+          ),
+          // 5: 设置
           StatefulShellBranch(
             routes: [
               GoRoute(

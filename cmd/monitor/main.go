@@ -20,12 +20,14 @@ import (
 )
 
 type sessionSnap struct {
-	Agent       string
-	SessionID   string
-	DisplayName string
-	State       apitypes.SessionState
-	Message     string
-	Source      string
+	Agent           string
+	SessionID       string
+	DisplayName     string
+	State           apitypes.SessionState
+	Confidence      string
+	AttentionReason string
+	Message         string
+	Source          string
 }
 
 func sessionKey(s apitypes.Session) string {
@@ -35,13 +37,27 @@ func sessionKey(s apitypes.Session) string {
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	if len(os.Args) >= 2 && os.Args[1] == "claude-hook" {
-		os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
-		if err := runClaudeHook(logger); err != nil {
-			logger.Error("Claude Hook 处理失败", "错误", err)
-			os.Exit(1)
+	if len(os.Args) >= 2 {
+		switch os.Args[1] {
+		case "hook":
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+			runHookSubcommand()
+			return
+		case "setup":
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+			if err := runSetupSubcommand(logger); err != nil {
+				logger.Error("状态接入配置失败", "错误", err)
+				os.Exit(1)
+			}
+			return
+		case "doctor":
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+			if err := runDoctorSubcommand(); err != nil {
+				logger.Error("诊断执行失败", "错误", err)
+				os.Exit(1)
+			}
+			return
 		}
-		return
 	}
 
 	cfgPath := flag.String("config", envOr("AGENT_STATUS_MONITOR_CONFIG", "monitor.json"), "config path")
@@ -53,10 +69,8 @@ func main() {
 	pairName := flag.String("name", "", "optional machine display name used with -pair")
 	pairMachineID := flag.String("machine-id", "", "optional machine id used with -pair")
 	pairStart := flag.Bool("start", false, "keep running monitor after -pair completes")
-	initLocal := flag.Bool("init", false, "initialize local integrations")
-	initClaude := flag.Bool("claude", false, "configure Claude Code Hooks; requires --init")
-	claudeSettings := flag.String("claude-settings", defaultClaudeSettingsPath(), "Claude Code settings.json path")
 	flag.Parse()
+
 	if *showVersion {
 		fmt.Println(buildinfo.Version)
 		return
@@ -81,30 +95,6 @@ func main() {
 			return
 		}
 	}
-	if *initLocal || *initClaude {
-		if !*initLocal || !*initClaude {
-			logger.Error("初始化参数不完整，请使用 --init --claude")
-			os.Exit(2)
-		}
-		executable, err := resolveHookExecutable()
-		if err != nil {
-			logger.Error("无法确定 Claude Hook 调用的监控端二进制", "错误", err)
-			os.Exit(2)
-		}
-		result, err := configureClaudeHooks(*claudeSettings, executable, *cfgPath)
-		if err != nil {
-			logger.Error("配置 Claude Code Hooks 失败", "错误", err)
-			os.Exit(1)
-		}
-		logger.Info("Claude Code Hooks 配置完成",
-			"设置文件", result.SettingsPath,
-			"钩子命令", result.Command,
-			"新增事件数", result.Added,
-			"更新事件数", result.Updated,
-			"备份文件", result.BackupPath,
-		)
-		return
-	}
 
 	cfg, err := monitor.LoadConfig(*cfgPath)
 	if err != nil {
@@ -120,28 +110,20 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var fileSrc *monitor.CodexFileSource
-	if cfg.FileWatchEnabled() {
-		fileSrc = monitor.NewCodexFileSource(cfg.CodexSessionsDir, logger, monitor.CodexFileWatchOptions{})
-		if err := fileSrc.Start(ctx); err != nil {
-			logger.Warn("Codex 会话文件监听启动失败，将使用定时扫描", "错误", err)
-			fileSrc = nil
-		} else {
-			defer fileSrc.Stop()
-		}
-	}
+	engine := monitor.NewStateEngine(cfg, logger)
 
 	if *printOnly {
-		sessions, err := collect(cfg, fileSrc)
-		if err != nil {
-			logger.Error("采集会话状态失败", "错误", err)
-			os.Exit(1)
-		}
+		sessions := engine.Snapshot()
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(sessions)
 		return
 	}
+
+	if err := engine.Start(ctx); err != nil {
+		logger.Warn("状态引擎监听初始化部分降级", "错误", err)
+	}
+	defer engine.Stop()
 
 	rep := monitor.NewReporter(cfg)
 	prev := map[string]sessionSnap{}
@@ -150,7 +132,7 @@ func main() {
 	doReport := func(reason string) {
 		reportMu.Lock()
 		defer reportMu.Unlock()
-		if err := reportOnce(logger, cfg, rep, prev, fileSrc); err != nil {
+		if err := reportOnce(logger, engine, rep, prev); err != nil {
 			logger.Warn("上报会话状态失败", "原因", reason, "错误", err)
 		}
 	}
@@ -169,8 +151,8 @@ func main() {
 	logger.Info("监控端已启动",
 		"服务地址", cfg.ServerURL,
 		"机器名称", cfg.MachineName,
-		"启用 Codex 文件监听", fileSrc != nil && fileSrc.Ready(),
-		"启用文件扫描兜底", true,
+		"本地信号目录", cfg.EffectiveMarkersDir(),
+		"启用 Codex 文件监听", engine.CodexWatchReady(),
 		"定时上报秒数", cfg.ReportIntervalSec,
 		"启用用量采集", cfg.UsageScanEnabled(),
 		"用量扫描秒数", cfg.UsageIntervalSec,
@@ -186,11 +168,12 @@ func main() {
 		go us.RunLoop(ctx.Done())
 	}
 
-	// 监测端远程运维命令通道（self_update / update_usage_config / rescan_usage / get_usage_config）。
+	// 监测端远程运维命令通道（self_update / usage config / status config & hooks）。
 	cc := &monitor.CommandController{
 		Cfg:              cfg,
 		Rep:              rep,
 		Usage:            us,
+		State:            engine,
 		Logger:           logger,
 		OnRequestRestart: cancel,
 	}
@@ -205,24 +188,7 @@ func main() {
 	// initial + event-driven + periodic fallback
 	doReport("startup")
 
-	changes := make(chan struct{}, 1)
-	if fileSrc != nil {
-		source := fileSrc.Changes()
-		go func() {
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-source:
-					select {
-					case changes <- struct{}{}:
-					default:
-					}
-				}
-			}
-		}()
-	}
-
+	changes := engine.Changes()
 	for {
 		select {
 		case <-stop:
@@ -232,7 +198,7 @@ func main() {
 			logger.Info("监控端收到重启/退出指令，正在优雅退出")
 			return
 		case <-changes:
-			// coalesce bursty filesystem events
+			// coalesce bursty marker / filesystem events
 			time.Sleep(150 * time.Millisecond)
 			for {
 				select {
@@ -243,60 +209,17 @@ func main() {
 				break
 			}
 			doReport("实时事件")
+			if us != nil {
+				us.NotifyActivity()
+			}
 		case <-ticker.C:
 			doReport("interval")
 		}
 	}
 }
 
-func collect(cfg *monitor.Config, fileSrc *monitor.CodexFileSource) ([]apitypes.Session, error) {
-	var codex []apitypes.Session
-	if fileSrc != nil && fileSrc.Ready() {
-		codex = fileSrc.Snapshot()
-	} else {
-		var err error
-		codex, err = monitor.ScanCodex(cfg.CodexSessionsDir)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for i := range codex {
-		if codex[i].Source == "" {
-			codex[i].Source = "codex-file"
-		}
-	}
-
-	sessions := make([]apitypes.Session, 0, len(codex)+8)
-	sessions = append(sessions, codex...)
-	cs, err := monitor.LoadClaudeState(cfg.StateFile)
-	if err != nil {
-		return nil, err
-	}
-	for _, s := range cs.List() {
-		if s.Source == "" {
-			s.Source = "claude-hook"
-		}
-		sessions = append(sessions, s)
-	}
-	// pi sessions: non-invasive file scan of ~/.pi/agent/sessions.
-	piSessions, err := monitor.ScanPi(cfg.PiSessionsDir)
-	if err != nil {
-		return nil, err
-	}
-	for _, s := range piSessions {
-		if s.Source == "" {
-			s.Source = "pi-file"
-		}
-		sessions = append(sessions, s)
-	}
-	return sessions, nil
-}
-
-func reportOnce(logger *slog.Logger, cfg *monitor.Config, rep *monitor.Reporter, prev map[string]sessionSnap, fileSrc *monitor.CodexFileSource) error {
-	sessions, err := collect(cfg, fileSrc)
-	if err != nil {
-		return err
-	}
+func reportOnce(logger *slog.Logger, engine *monitor.StateEngine, rep *monitor.Reporter, prev map[string]sessionSnap) error {
+	sessions := engine.Snapshot()
 	if err := rep.Report(sessions); err != nil {
 		return err
 	}
@@ -314,12 +237,14 @@ func logSessionDiffs(logger *slog.Logger, prev map[string]sessionSnap, sessions 
 		}
 		sourceCount[src]++
 		curr[sessionKey(s)] = sessionSnap{
-			Agent:       s.Agent,
-			SessionID:   s.SessionID,
-			DisplayName: s.DisplayName,
-			State:       s.State,
-			Message:     s.Message,
-			Source:      src,
+			Agent:           s.Agent,
+			SessionID:       s.SessionID,
+			DisplayName:     s.DisplayName,
+			State:           s.State,
+			Confidence:      s.Confidence,
+			AttentionReason: s.AttentionReason,
+			Message:         s.Message,
+			Source:          src,
 		}
 	}
 
@@ -329,9 +254,7 @@ func logSessionDiffs(logger *slog.Logger, prev map[string]sessionSnap, sessions 
 		}
 		logger.Info("会话基线已建立",
 			"会话数", len(curr),
-			"Codex 文件监听", sourceCount["codex-file-watch"],
-			"Codex 文件扫描", sourceCount["codex-file"],
-			"Claude Hook", sourceCount["claude-hook"],
+			"来源分布", sourceCount,
 		)
 		return
 	}
@@ -345,11 +268,13 @@ func logSessionDiffs(logger *slog.Logger, prev map[string]sessionSnap, sessions 
 				"会话标识", now.SessionID,
 				"显示名称", now.DisplayName,
 				"状态", now.State,
+				"可信度", now.Confidence,
+				"确认原因", now.AttentionReason,
 				"说明", now.Message,
 			)
 			continue
 		}
-		if old.State != now.State || old.DisplayName != now.DisplayName || old.Message != now.Message || old.Source != now.Source {
+		if old.State != now.State || old.DisplayName != now.DisplayName || old.Message != now.Message || old.Source != now.Source || old.AttentionReason != now.AttentionReason {
 			logger.Info("会话状态已变化",
 				"来源", now.Source,
 				"代理", now.Agent,
@@ -357,7 +282,8 @@ func logSessionDiffs(logger *slog.Logger, prev map[string]sessionSnap, sessions 
 				"显示名称", now.DisplayName,
 				"原状态", old.State,
 				"新状态", now.State,
-				"原来源", old.Source,
+				"可信度", now.Confidence,
+				"确认原因", now.AttentionReason,
 				"说明", now.Message,
 			)
 		}
@@ -382,53 +308,151 @@ func logSessionDiffs(logger *slog.Logger, prev map[string]sessionSnap, sessions 
 	}
 }
 
-func runClaudeHook(logger *slog.Logger) error {
-	cfgPath := flag.String("config", envOr("AGENT_STATUS_MONITOR_CONFIG", "monitor.json"), "config path")
-	// Hook bridges other than Claude Code (DeepSeek Harness) reuse this
-	// subcommand; they pass --agent so sessions are not reported as claude.
-	agent := flag.String("agent", "claude", "reporting agent name")
-	flag.Parse()
+// runHookSubcommand implements `agent-status-monitor hook --agent <slug> [--event <name>]`.
+// Strictly fail-open: writes local atomic marker only (<10ms, zero network I/O, zero secrets),
+// emits agent-required stdout (e.g. `{}` for antigravity), and always exits 0.
+func runHookSubcommand() {
+	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
+	cfgPath := fs.String("config", envOr("AGENT_STATUS_MONITOR_CONFIG", "monitor.json"), "config path")
+	agent := fs.String("agent", "claude", "reporting agent slug")
+	event := fs.String("event", "", "optional explicit hook event name")
+	markersDirFlag := fs.String("markers-dir", "", "optional markers directory override")
+	_ = fs.Parse(os.Args[1:])
 
-	statePath := ""
-	if cfg, err := monitor.LoadConfig(*cfgPath); err == nil {
-		statePath = cfg.StateFile
-	} else {
-		home, _ := os.UserHomeDir()
-		statePath = home + "/.agent-status/claude-sessions.json"
-		logger.Debug("未加载监控配置，使用默认 Claude 状态路径", "错误", err)
-	}
-
-	var raw map[string]interface{}
-	if err := json.NewDecoder(os.Stdin).Decode(&raw); err != nil {
-		return fmt.Errorf("stdin json: %w", err)
-	}
-	ev := monitor.HookEventFromMap(raw)
-	if strings.TrimSpace(*agent) != "" {
-		ev.Agent = *agent
-	}
-	cs, err := monitor.LoadClaudeState(statePath)
-	if err != nil {
-		return err
-	}
-	sess, err := cs.ApplyHookEvent(ev)
-	if err != nil {
-		return err
-	}
-	if cfg, err := monitor.LoadConfig(*cfgPath); err == nil {
-		rep := monitor.NewReporter(cfg)
-		sessions, _ := collect(cfg, nil)
-		if err := rep.Report(sessions); err != nil {
-			logger.Warn("Claude Hook 上报失败", "错误", err)
+	markersDir := strings.TrimSpace(*markersDirFlag)
+	if markersDir == "" {
+		if cfg, err := monitor.LoadConfig(*cfgPath); err == nil {
+			markersDir = cfg.EffectiveMarkersDir()
 		} else {
-			logger.Info("Claude Hook 已上报",
-				"来源", sess.Source,
-				"代理", sess.Agent,
-				"会话标识", sess.SessionID,
-				"显示名称", sess.DisplayName,
-				"状态", sess.State,
-				"说明", sess.Message,
-			)
+			home, _ := os.UserHomeDir()
+			markersDir = filepath.Join(home, ".agent-status", "markers")
 		}
+	}
+	_, _ = monitor.ProcessHookCommand(*agent, *event, markersDir, os.Stdin, os.Stdout, 0)
+}
+
+func runSetupSubcommand(logger *slog.Logger) error {
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	cfgPath := fs.String("config", envOr("AGENT_STATUS_MONITOR_CONFIG", "monitor.json"), "config path")
+	detectOnly := fs.Bool("detect", false, "detect installed agents and hook status without writing")
+	allFlag := fs.Bool("all", false, "install/uninstall hooks & plugins for all detected supported agents")
+	agentFlag := fs.String("agent", "", "comma-separated agent slugs to install/uninstall (e.g. claude,codex,opencode)")
+	uninstallFlag := fs.Bool("uninstall", false, "remove managed hooks/plugins cleanly")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		return err
+	}
+
+	cfg, _ := monitor.LoadConfig(*cfgPath)
+	opts := monitor.SetupOptions{}
+
+	if *detectOnly || (!*allFlag && strings.TrimSpace(*agentFlag) == "") {
+		snap := monitor.BuildStatusConfigSnapshot(cfg, opts, nil)
+		if *jsonOut {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(snap)
+		}
+		fmt.Printf("本地信号目录: %s\n", snap.MarkersDir)
+		fmt.Printf("%-14s %-14s %-8s %-10s %s\n", "代理", "通道类型", "已安装", "Hook/插件", "说明")
+		for _, a := range snap.Agents {
+			inst := "否"
+			if a.Installed {
+				inst = "是"
+			}
+			hookStr := "只读自动"
+			if a.SupportsHook {
+				if a.HookInstalled {
+					hookStr = "已接入"
+				} else {
+					hookStr = "未接入"
+				}
+			}
+			fmt.Printf("%-14s %-14s %-8s %-10s %s\n", a.Agent, a.Paradigm, inst, hookStr, a.Note)
+		}
+		return nil
+	}
+
+	var targets []string
+	if *allFlag {
+		for _, a := range monitor.DetectStatusAgents(cfg, opts) {
+			if !a.SupportsHook {
+				continue
+			}
+			if *uninstallFlag {
+				if a.HookInstalled {
+					targets = append(targets, a.Agent)
+				}
+			} else if a.Installed {
+				targets = append(targets, a.Agent)
+			}
+		}
+	} else {
+		for _, part := range strings.Split(*agentFlag, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				targets = append(targets, s)
+			}
+		}
+	}
+
+	results := make([]apitypes.MonitorStatusOpResult, 0, len(targets))
+	for _, slug := range targets {
+		var res apitypes.MonitorStatusOpResult
+		if *uninstallFlag {
+			res = monitor.UninstallStatusAgent(slug, opts)
+		} else {
+			res = monitor.SetupStatusAgent(slug, opts)
+		}
+		results = append(results, res)
+	}
+
+	if *jsonOut {
+		snap := monitor.BuildStatusConfigSnapshot(cfg, opts, results)
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(snap)
+	}
+	if len(results) == 0 {
+		logger.Info("未匹配到需要操作的代理")
+		return nil
+	}
+	for _, r := range results {
+		status := "成功"
+		if !r.OK {
+			status = "失败"
+		}
+		fmt.Printf("[%s] %s (%s): %s", status, r.Agent, r.Action, r.Message)
+		if r.ConfigPath != "" {
+			fmt.Printf(" -> %s", r.ConfigPath)
+		}
+		if r.BackupPath != "" {
+			fmt.Printf(" (备份: %s)", r.BackupPath)
+		}
+		fmt.Println()
+	}
+	return nil
+}
+
+func runDoctorSubcommand() error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	cfgPath := fs.String("config", envOr("AGENT_STATUS_MONITOR_CONFIG", "monitor.json"), "config path")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		return err
+	}
+	cfg, _ := monitor.LoadConfig(*cfgPath)
+	rep := monitor.RunStatusDoctor(cfg, monitor.SetupOptions{})
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+	fmt.Printf("监控端诊断结果: ok=%v\n", rep.OK)
+	fmt.Printf("二进制路径: %s (存在=%v)\n", rep.BinaryPath, rep.BinaryExists)
+	fmt.Printf("信号目录:   %s (可写=%v, 往返校验=%v)\n", rep.MarkersDir, rep.MarkersWritable, rep.MarkerRoundTrip)
+	fmt.Printf("已探测代理: %d 个 (已接入 Hook/插件: %d 个)\n", rep.InstalledAgents, rep.HookedAgents)
+	for _, w := range rep.Warnings {
+		fmt.Printf("提示: %s\n", w)
 	}
 	return nil
 }

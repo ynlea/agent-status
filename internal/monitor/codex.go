@@ -12,9 +12,31 @@ import (
 	"github.com/ynlea/agent-status/pkg/apitypes"
 )
 
+// CodexSessionMeta bundles a derived Codex session with thread/tool-output timestamps
+// needed by StateEngine to fuse Codex hooks (e.g. PermissionRequest) with rollout logs.
+type CodexSessionMeta struct {
+	Session          apitypes.Session
+	ThreadID         string
+	LastToolOutputAt time.Time
+}
+
 // ScanCodex walks rollout-*.jsonl under sessions root and derives session states
 // from structured Codex events (task_started / task_complete / tool calls).
 func ScanCodex(root string) ([]apitypes.Session, error) {
+	metas, err := ScanCodexWithMeta(root)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]apitypes.Session, len(metas))
+	for i, m := range metas {
+		out[i] = m.Session
+	}
+	return out, nil
+}
+
+// ScanCodexWithMeta returns finalized Codex sessions together with thread IDs and
+// last tool-output timestamps for multi-signal reconciliation.
+func ScanCodexWithMeta(root string) ([]CodexSessionMeta, error) {
 	if root == "" {
 		return nil, nil
 	}
@@ -35,21 +57,41 @@ func ScanCodex(root string) ([]apitypes.Session, error) {
 		}
 		return nil
 	})
-	return finalizeCodexSessions(items), err
+	return finalizeCodexSessionsWithMeta(items), err
 }
 
 // codexSessionItem is one rollout file's derived session plus thread meta for parent attach.
 type codexSessionItem struct {
-	sess           apitypes.Session
-	threadID       string
-	parentThreadID string
-	isSubagent     bool
+	sess             apitypes.Session
+	threadID         string
+	parentThreadID   string
+	isSubagent       bool
+	lastToolOutputAt time.Time
 }
 
 // finalizeCodexSessions attaches parent_session_id then folds root states.
 // Scan and file-watch Snapshot share this path so hierarchy does not drift.
 func finalizeCodexSessions(items []codexSessionItem) []apitypes.Session {
-	return foldCodexRootStates(attachCodexParents(items))
+	metas := finalizeCodexSessionsWithMeta(items)
+	out := make([]apitypes.Session, len(metas))
+	for i, m := range metas {
+		out[i] = m.Session
+	}
+	return out
+}
+
+func finalizeCodexSessionsWithMeta(items []codexSessionItem) []CodexSessionMeta {
+	attached := attachCodexParents(items)
+	folded := foldCodexRootStates(attached)
+	out := make([]CodexSessionMeta, len(folded))
+	for i := range folded {
+		out[i] = CodexSessionMeta{
+			Session:          folded[i],
+			ThreadID:         items[i].threadID,
+			LastToolOutputAt: items[i].lastToolOutputAt,
+		}
+	}
+	return out
 }
 
 // attachCodexParents maps subagent parent_thread_id → root reported SessionID (filename stem).
@@ -81,60 +123,9 @@ func attachCodexParents(items []codexSessionItem) []apitypes.Session {
 	return out
 }
 
-// foldCodexRootStates raises root state/updated_at from its children (confirm > working > done > idle).
-// Child rows keep their own state for detail view.
+// foldCodexRootStates delegates to the universal FoldSubagentStates engine.
 func foldCodexRootStates(sessions []apitypes.Session) []apitypes.Session {
-	if len(sessions) == 0 {
-		return sessions
-	}
-	childrenByParent := make(map[string][]int)
-	for i, s := range sessions {
-		if s.ParentSessionID == "" {
-			continue
-		}
-		childrenByParent[s.ParentSessionID] = append(childrenByParent[s.ParentSessionID], i)
-	}
-	if len(childrenByParent) == 0 {
-		return sessions
-	}
-	out := make([]apitypes.Session, len(sessions))
-	copy(out, sessions)
-	for i := range out {
-		root := &out[i]
-		if root.ParentSessionID != "" {
-			continue
-		}
-		kids := childrenByParent[root.SessionID]
-		if len(kids) == 0 {
-			continue
-		}
-		best := root.State
-		latest := root.UpdatedAt
-		var childHint string
-		for _, ci := range kids {
-			ch := sessions[ci]
-			if ch.State.Priority() > best.Priority() {
-				best = ch.State
-			}
-			if ch.UpdatedAt.After(latest) {
-				latest = ch.UpdatedAt
-			}
-			if childHint == "" {
-				name := strings.TrimSpace(ch.DisplayName)
-				if name != "" {
-					childHint = name
-				}
-			}
-		}
-		root.State = best
-		if !latest.IsZero() {
-			root.UpdatedAt = latest
-		}
-		if strings.TrimSpace(root.Message) == "" && childHint != "" {
-			root.Message = "子任务: " + childHint
-		}
-	}
-	return out
+	return FoldSubagentStates(sessions)
 }
 
 type codexLine struct {
@@ -144,13 +135,15 @@ type codexLine struct {
 }
 
 type codexRolloutState struct {
-	sessionID     string
-	display       string
-	state         apitypes.SessionState
-	message       string
-	lastAssistant string
-	lastEvent     time.Time
-	cwd           string
+	sessionID        string
+	display          string
+	state            apitypes.SessionState
+	attentionReason  string
+	message          string
+	lastAssistant    string
+	lastEvent        time.Time
+	lastToolOutputAt time.Time
+	cwd              string
 	// Thread meta from session_meta (parent attach / subagent display).
 	threadID       string
 	parentThreadID string
@@ -215,10 +208,12 @@ func (s *codexRolloutState) applyLine(line string, fallback time.Time) {
 	switch pt {
 	case "task_started":
 		s.state = apitypes.StateWorking
+		s.attentionReason = ""
 		s.message = preferMessage(s.message, "task_started")
 		s.lastEvent = ts
 	case "user_message":
 		s.state = apitypes.StateWorking
+		s.attentionReason = ""
 		if sum := ShortSummary(extractCodexUserText(payload), defaultSummaryRunes); sum != "" {
 			s.message = sum
 		} else {
@@ -228,12 +223,18 @@ func (s *codexRolloutState) applyLine(line string, fallback time.Time) {
 	case "custom_tool_call", "function_call", "mcp_tool_call", "exec_command_begin", "patch_apply_begin":
 		if s.state != apitypes.StateConfirm {
 			s.state = apitypes.StateWorking
+			s.attentionReason = ""
 			s.message = preferMessage(s.message, shortToolMsg(pt, payload))
 		}
 		s.lastEvent = ts
 	case "custom_tool_call_output", "function_call_output", "reasoning", "agent_message":
-		if s.state != apitypes.StateConfirm {
+		// 工具输出或后续推理出现说明之前的审批已被处理（Codex 没有独立的 PermissionResolved 钩子）。
+		if ts.After(s.lastToolOutputAt) {
+			s.lastToolOutputAt = ts
+		}
+		if s.state != apitypes.StateConfirm || pt == "custom_tool_call_output" || pt == "function_call_output" {
 			s.state = apitypes.StateWorking
+			s.attentionReason = ""
 			// Prefer real assistant text already captured; keep event label only as fallback.
 			if s.lastAssistant == "" {
 				s.message = preferMessage(s.message, pt)
@@ -242,15 +243,24 @@ func (s *codexRolloutState) applyLine(line string, fallback time.Time) {
 		s.lastEvent = ts
 	case "task_complete":
 		s.state = apitypes.StateDone
+		s.attentionReason = ""
+		if ts.After(s.lastToolOutputAt) {
+			s.lastToolOutputAt = ts
+		}
 		s.message = preferMessage(s.message, "task_complete")
 		s.lastEvent = ts
 	case "turn_aborted":
 		s.state = apitypes.StateIdle
+		s.attentionReason = ""
+		if ts.After(s.lastToolOutputAt) {
+			s.lastToolOutputAt = ts
+		}
 		s.message = preferMessage(s.message, "turn_aborted")
 		s.lastEvent = ts
 	case "exec_approval_request", "apply_patch_approval_request", "request_user_input",
 		"user_input_request", "elicitation_request":
 		s.state = apitypes.StateConfirm
+		s.attentionReason = codexAttentionReason(pt)
 		s.message = preferMessage(s.message, pt)
 		s.lastEvent = ts
 	default:
@@ -260,6 +270,7 @@ func (s *codexRolloutState) applyLine(line string, fallback time.Time) {
 			if label == "" {
 				label = row.Type
 			}
+			s.attentionReason = codexAttentionReason(label)
 			s.message = preferMessage(s.message, label)
 			s.lastEvent = ts
 		}
@@ -426,11 +437,20 @@ func (s codexRolloutState) session(fileMod, now time.Time) (apitypes.Session, bo
 	if !s.lastEvent.IsZero() {
 		updated = s.lastEvent.UTC()
 	}
+	reason := ""
+	if state == apitypes.StateConfirm {
+		reason = s.attentionReason
+		if reason == "" {
+			reason = "等待确认"
+		}
+	}
 	return apitypes.Session{
 		Agent:                "codex",
 		SessionID:            s.sessionID,
 		DisplayName:          display,
 		State:                state,
+		Confidence:           apitypes.ConfidenceExact,
+		AttentionReason:      reason,
 		Message:              message,
 		Cwd:                  s.cwd,
 		LastAssistantMessage: s.lastAssistant,
@@ -439,12 +459,27 @@ func (s codexRolloutState) session(fileMod, now time.Time) (apitypes.Session, bo
 	}, true
 }
 
+func codexAttentionReason(eventType string) string {
+	low := strings.ToLower(strings.TrimSpace(eventType))
+	switch {
+	case strings.Contains(low, "exec_approval"):
+		return "等待命令审批"
+	case strings.Contains(low, "patch_approval"):
+		return "等待补丁审批"
+	case strings.Contains(low, "user_input"), strings.Contains(low, "elicitation"):
+		return "等待用户提问"
+	default:
+		return "等待权限审批"
+	}
+}
+
 func (s codexRolloutState) toItem(sess apitypes.Session) codexSessionItem {
 	return codexSessionItem{
-		sess:           sess,
-		threadID:       s.threadID,
-		parentThreadID: s.parentThreadID,
-		isSubagent:     s.isSubagent,
+		sess:             sess,
+		threadID:         s.threadID,
+		parentThreadID:   s.parentThreadID,
+		isSubagent:       s.isSubagent,
+		lastToolOutputAt: s.lastToolOutputAt,
 	}
 }
 

@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qingya/data/repo/release_provider.dart';
 import 'package:qingya/data/repo/session_history_repository.dart';
+import 'package:qingya/data/repo/usage_events_repository.dart';
 import 'package:qingya/domain/agent_meta.dart';
 import 'package:qingya/domain/formatters.dart';
 import 'package:qingya/domain/models.dart';
@@ -227,5 +228,137 @@ void main() {
     final cleared = base.copyWith(clearCustomDate: true);
     expect(cleared.hasCustomDate, isFalse);
     expect(cleared.customFrom, isNull);
+  });
+
+  test('UsageEventsPage, UsageEventItem, formatDurationMs, and demo filter work cleanly', () {
+    expect(formatDurationMs(0), '—');
+    expect(formatDurationMs(420), '420ms');
+    expect(formatDurationMs(1850), '1.85s');
+    expect(formatDurationMs(12400), '12.4s');
+    expect(formatDurationMs(72000), '1m 12s');
+
+    final page = UsageEventsPage.fromJson({
+      'total': 128,
+      'limit': 50,
+      'has_more': true,
+      'next_cursor': 'abc123',
+      'summary': {
+        'input_tokens': 1000,
+        'output_tokens': 500,
+        'cache_hit_tokens': 4000,
+        'real_usage': 5500,
+        'event_count': 128,
+        'estimated_cost_usd': 1.23,
+        'priced': true,
+      },
+      'items': [
+        {
+          'dedupe_key': 'm1:claude:msg1',
+          'machine_id': 'm1',
+          'machine_name': '工作站',
+          'agent': 'claude',
+          'model': 'claude-sonnet-4-6',
+          'session_id': 's1',
+          'session_title': '排查请求记录',
+          'cwd': '/work/agent-status',
+          'occurred_at': '2026-12-01T10:00:00Z',
+          'input_tokens': 500,
+          'output_tokens': 200,
+          'cache_write_tokens': 1000,
+          'cache_write_1h_tokens': 300,
+          'cache_hit_tokens': 3000,
+          'real_usage': 4700,
+          'cache_hit_rate': 0.6667,
+          'estimated_cost_usd': 0.015,
+          'cost_source': 'reported',
+          'priced': true,
+          'prompt_tier': 1,
+          'duration_ms': 1420,
+          'is_turn_start': true,
+        },
+      ],
+    });
+    expect(page.total, 128);
+    expect(page.hasMore, isTrue);
+    expect(page.nextCursor, 'abc123');
+    expect(page.summary?.eventCount, 128);
+    expect(page.items.length, 1);
+    final ev = page.items.first;
+    expect(ev.cacheWrite5mTokens, 700);
+    expect(ev.shortProject, 'agent-status');
+    expect(ev.costSource, 'reported');
+    expect(ev.toUsageMetrics().realUsage, 4700);
+
+    final demo = demoUsageEventsPage(
+      const UsageEventsQueryState(range: UsageEventsRange.all, agent: 'codex'),
+    );
+    expect(demo.items, isNotEmpty);
+    expect(demo.items.every((e) => e.agent == 'codex'), isTrue);
+  });
+
+  test('Session confidence/attentionReason and MonitorStatusConfig parse cleanly', () {
+    final sConfirm = Session.fromJson({
+      'machine_id': 'm1',
+      'agent': 'claude',
+      'session_id': 's1',
+      'display_name': 'proj',
+      'state': 'confirm',
+      'confidence': 'exact',
+      'attention_reason': '等待命令审批',
+      'message': '运行单测',
+    });
+    expect(sConfirm.state, SessionState.confirm);
+    expect(sConfirm.confidence, 'exact');
+    expect(sConfirm.attentionReason, '等待命令审批');
+    expect(sConfirm.isInferred, isFalse);
+
+    final sInferred = Session.fromJson({
+      'machine_id': 'm1',
+      'agent': 'zed',
+      'session_id': 'z1',
+      'display_name': 'zed-proj',
+      'state': 'working',
+      'confidence': 'inferred',
+      'message': '改样式',
+    });
+    expect(sInferred.isInferred, isTrue);
+
+    final statusCfg = MonitorStatusConfig.fromJson({
+      'version': 'v0.3.0',
+      'os': 'linux',
+      'arch': 'amd64',
+      'markers_dir': '/home/dev/.agent-status/markers',
+      'status_disabled_agents': ['zed'],
+      'status_modes': {'codex': 'file'},
+      'agents': [
+        {
+          'agent': 'claude',
+          'paradigm': 'hook',
+          'installed': true,
+          'hook_installed': true,
+          'supports_hook': true,
+          'supports_confirm': true,
+          'supports_done': true,
+          'supports_subagent': true,
+          'mode': 'auto',
+          'capabilities': ['Hook 事件', '待确认', '完成态', '子代理'],
+        },
+      ],
+      'results': [
+        {
+          'agent': 'claude',
+          'action': 'install',
+          'ok': true,
+          'message': '已配置 11 个生命周期 Hook',
+        },
+      ],
+    });
+    expect(statusCfg.markersDir, '/home/dev/.agent-status/markers');
+    expect(statusCfg.statusDisabledAgents, ['zed']);
+    expect(statusCfg.statusModes['codex'], 'file');
+    expect(statusCfg.agents.length, 1);
+    expect(statusCfg.agents.first.hookInstalled, isTrue);
+    expect(statusCfg.results.length, 1);
+    expect(statusCfg.results.first.ok, isTrue);
   });
 }

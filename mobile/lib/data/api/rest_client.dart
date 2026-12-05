@@ -243,6 +243,41 @@ class RestClient {
     );
   }
 
+  /// 游标分页拉取多设备、多渠道单次调用记录明细。
+  Future<UsageEventsPage> fetchUsageEvents({
+    DateTime? from,
+    DateTime? to,
+    String? machineId,
+    String? agent,
+    String? model,
+    String? sessionId,
+    String? query,
+    int limit = 50,
+    String? cursor,
+  }) async {
+    final q = <String, String>{
+      'limit': '$limit',
+    };
+    if (from != null) q['from'] = from.toUtc().toIso8601String();
+    if (to != null) q['to'] = to.toUtc().toIso8601String();
+    if (machineId != null && machineId.isNotEmpty) q['machine_id'] = machineId;
+    if (agent != null && agent.isNotEmpty) q['agent'] = agent;
+    if (model != null && model.isNotEmpty) q['model'] = model;
+    if (sessionId != null && sessionId.isNotEmpty) q['session_id'] = sessionId;
+    if (query != null && query.trim().isNotEmpty) q['q'] = query.trim();
+    if (cursor != null && cursor.isNotEmpty) q['cursor'] = cursor;
+    final res = await http
+        .get(
+          _u('/api/v1/usage/events').replace(queryParameters: q),
+          headers: _headers,
+        )
+        .timeout(const Duration(seconds: 25));
+    _ensureOk(res);
+    return UsageEventsPage.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
+  }
+
   Future<String> enqueueCommand({
     required String machineId,
     required String app,

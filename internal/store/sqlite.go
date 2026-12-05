@@ -170,6 +170,8 @@ CREATE TABLE IF NOT EXISTS session_projects (
 	_, _ = s.db.Exec(`ALTER TABLE machines ADD COLUMN name_locked INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN started_at TEXT`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN parent_session_id TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN confidence TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN attention_reason TEXT NOT NULL DEFAULT ''`)
 	// 扩展用量事件列：子代理归并、1h 缓存写、工具实报费用、长上下文档位、耗时与轮次。
 	_, _ = s.db.Exec(`ALTER TABLE usage_events ADD COLUMN parent_session_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE usage_events ADD COLUMN cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0`)
@@ -178,6 +180,7 @@ CREATE TABLE IF NOT EXISTS session_projects (
 	_, _ = s.db.Exec(`ALTER TABLE usage_events ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE usage_events ADD COLUMN is_turn_start INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_usage_parent_sid ON usage_events(machine_id, agent, parent_session_id)`)
+	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_usage_at_key ON usage_events(occurred_at DESC, dedupe_key DESC)`)
 	// 扩展模型价表列：1h 缓存写与长上下文阶梯价。
 	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN cache_write_1h_per_mtok REAL NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN long_ctx_threshold INTEGER NOT NULL DEFAULT 0`)
@@ -1015,22 +1018,21 @@ VALUES(?,?,?,?,?,?,?,?,?)
 			changed = append(changed, sess)
 		}
 		_, err = tx.Exec(`
-INSERT INTO sessions(machine_id, agent, session_id, machine_name, display_name, state, message, cwd, last_assistant_message, parent_session_id, started_at, updated_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+INSERT INTO sessions(machine_id, agent, session_id, machine_name, display_name, state, confidence, attention_reason, message, cwd, last_assistant_message, parent_session_id, started_at, updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
   machine_name=excluded.machine_name,
   display_name=excluded.display_name,
   state=excluded.state,
+  confidence=excluded.confidence,
+  attention_reason=excluded.attention_reason,
   message=excluded.message,
   cwd=CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE sessions.cwd END,
   last_assistant_message=CASE WHEN excluded.last_assistant_message != '' THEN excluded.last_assistant_message ELSE sessions.last_assistant_message END,
   parent_session_id=excluded.parent_session_id,
   started_at=excluded.started_at,
   updated_at=excluded.updated_at
-`, sess.MachineID, sess.Agent, sess.SessionID, sess.MachineName, sess.DisplayName, string(sess.State), sess.Message, sess.Cwd, sess.LastAssistantMessage, sess.ParentSessionID, startedSQL, sess.UpdatedAt.Format(time.RFC3339Nano))
-		if err != nil {
-			return nil, false
-		}
+`, sess.MachineID, sess.Agent, sess.SessionID, sess.MachineName, sess.DisplayName, string(sess.State), sess.Confidence, sess.AttentionReason, sess.Message, sess.Cwd, sess.LastAssistantMessage, sess.ParentSessionID, startedSQL, sess.UpdatedAt.Format(time.RFC3339Nano))
 		if err != nil {
 			return nil, false
 		}
@@ -1179,9 +1181,9 @@ func (s *SQLiteStore) ListSessions(machineID string) []apitypes.Session {
 	var rows *sql.Rows
 	var err error
 	if machineID == "" {
-		rows, err = s.rdb().Query(`SELECT machine_id, agent, session_id, machine_name, display_name, state, message, COALESCE(cwd,''), COALESCE(last_assistant_message,''), COALESCE(parent_session_id,''), COALESCE(started_at,''), updated_at FROM sessions`)
+		rows, err = s.rdb().Query(`SELECT machine_id, agent, session_id, machine_name, display_name, state, COALESCE(confidence,''), COALESCE(attention_reason,''), message, COALESCE(cwd,''), COALESCE(last_assistant_message,''), COALESCE(parent_session_id,''), COALESCE(started_at,''), updated_at FROM sessions`)
 	} else {
-		rows, err = s.rdb().Query(`SELECT machine_id, agent, session_id, machine_name, display_name, state, message, COALESCE(cwd,''), COALESCE(last_assistant_message,''), COALESCE(parent_session_id,''), COALESCE(started_at,''), updated_at FROM sessions WHERE machine_id=?`, machineID)
+		rows, err = s.rdb().Query(`SELECT machine_id, agent, session_id, machine_name, display_name, state, COALESCE(confidence,''), COALESCE(attention_reason,''), message, COALESCE(cwd,''), COALESCE(last_assistant_message,''), COALESCE(parent_session_id,''), COALESCE(started_at,''), updated_at FROM sessions WHERE machine_id=?`, machineID)
 	}
 	if err != nil {
 		return nil
@@ -1191,7 +1193,7 @@ func (s *SQLiteStore) ListSessions(machineID string) []apitypes.Session {
 	for rows.Next() {
 		var sess apitypes.Session
 		var st, parentID, started, updated string
-		if err := rows.Scan(&sess.MachineID, &sess.Agent, &sess.SessionID, &sess.MachineName, &sess.DisplayName, &st, &sess.Message, &sess.Cwd, &sess.LastAssistantMessage, &parentID, &started, &updated); err != nil {
+		if err := rows.Scan(&sess.MachineID, &sess.Agent, &sess.SessionID, &sess.MachineName, &sess.DisplayName, &st, &sess.Confidence, &sess.AttentionReason, &sess.Message, &sess.Cwd, &sess.LastAssistantMessage, &parentID, &started, &updated); err != nil {
 			continue
 		}
 		sess.State = apitypes.SessionState(st)

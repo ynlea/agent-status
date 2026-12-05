@@ -467,3 +467,303 @@ func TestCORSPreflightAndHeaders(t *testing.T) {
 		t.Fatalf("gzip check failed: status=%d ce=%q", res2.StatusCode, res2.Header.Get("Content-Encoding"))
 	}
 }
+
+func TestUsageEventsHTTP(t *testing.T) {
+	srv := &Server{
+		Key:   "dev-secret",
+		Store: store.NewMemory(50),
+		Hub:   NewHub(),
+	}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// 未鉴权拒绝
+	res, err := http.Get(ts.URL + "/api/v1/usage/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth status=%d want 401", res.StatusCode)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	body := map[string]interface{}{
+		"machine_id":   "m1",
+		"machine_name": "desk-linux",
+		"platform":     "linux",
+		"reported_at":  now.Format(time.RFC3339),
+		"events": []map[string]interface{}{
+			{
+				"dedupe_key":       "ev-1",
+				"agent":            "claude",
+				"model":            "claude-sonnet-4-6",
+				"session_id":       "sess-1",
+				"session_title":    "接口联调",
+				"cwd":              "/work/demo",
+				"occurred_at":      now.Add(-2 * time.Minute).Format(time.RFC3339),
+				"input_tokens":     1000,
+				"output_tokens":    300,
+				"cache_hit_tokens": 4000,
+				"duration_ms":      1200,
+				"is_turn_start":    true,
+			},
+			{
+				"dedupe_key":       "ev-2",
+				"agent":            "codex",
+				"model":            "gpt-5-4",
+				"session_id":       "sess-2",
+				"session_title":    "前端列表",
+				"cwd":              "/work/demo",
+				"occurred_at":      now.Add(-1 * time.Minute).Format(time.RFC3339),
+				"input_tokens":     2000,
+				"output_tokens":    500,
+				"reasoning_tokens": 400,
+				"cache_hit_tokens": 8000,
+			},
+		},
+	}
+	raw, _ := json.Marshal(body)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/usage/report", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer dev-secret")
+	req.Header.Set("Content-Type", "application/json")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("report status=%d", res.StatusCode)
+	}
+
+	// 首页 limit=1
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/usage/events?limit=1", nil)
+	req.Header.Set("Authorization", "Bearer dev-secret")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p1 apitypes.UsageEventsResponse
+	_ = json.NewDecoder(res.Body).Decode(&p1)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || len(p1.Items) != 1 || !p1.HasMore || p1.NextCursor == "" || p1.Total == nil || *p1.Total != 2 || p1.Summary == nil || p1.Summary.EventCount != 2 {
+		t.Fatalf("unexpected page1: status=%d resp=%+v", res.StatusCode, p1)
+	}
+	if p1.Items[0].Agent != "codex" || p1.Items[0].MachineName != "desk-linux" {
+		t.Fatalf("unexpected newest event: %+v", p1.Items[0])
+	}
+
+	// 游标翻页
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/usage/events?limit=1&cursor="+p1.NextCursor, nil)
+	req.Header.Set("Authorization", "Bearer dev-secret")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p2 apitypes.UsageEventsResponse
+	_ = json.NewDecoder(res.Body).Decode(&p2)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || len(p2.Items) != 1 || p2.HasMore || p2.Items[0].Agent != "claude" || p2.Items[0].DurationMs != 1200 {
+		t.Fatalf("unexpected page2: status=%d resp=%+v", res.StatusCode, p2)
+	}
+
+	// 非法游标返回 400
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/usage/events?cursor=bad_cursor", nil)
+	req.Header.Set("Authorization", "Bearer dev-secret")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid cursor status=%d want 400", res.StatusCode)
+	}
+}
+
+func TestSubagentDoneSuppressesNotificationAndStatusCommandsEnqueue(t *testing.T) {
+	srv := &Server{Store: store.NewMemory(50), Hub: NewHub(), Key: "dev-secret"}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// 连接 WebSocket 客户端监听广播事件。
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws"
+	hdr := http.Header{}
+	hdr.Set("Authorization", "Bearer dev-secret")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer conn.Close()
+
+	now := time.Now().UTC()
+	reportBody, _ := json.Marshal(apitypes.ReportRequest{
+		MachineID: "m1", MachineName: "linux-box", Platform: "linux", ReportedAt: now,
+		Sessions: []apitypes.Session{
+			{
+				Agent:           "claude",
+				SessionID:       "root-1",
+				DisplayName:     "proj",
+				State:           apitypes.StateConfirm,
+				Confidence:      apitypes.ConfidenceExact,
+				AttentionReason: "等待命令审批",
+				UpdatedAt:       now,
+			},
+			{
+				Agent:           "claude",
+				SessionID:       "child-1",
+				ParentSessionID: "root-1",
+				DisplayName:     "sub",
+				State:           apitypes.StateDone,
+				Confidence:      apitypes.ConfidenceExact,
+				UpdatedAt:       now,
+			},
+		},
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/report", bytes.NewReader(reportBody))
+	req.Header.Set("Authorization", "Bearer dev-secret")
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("report status=%d", res.StatusCode)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+	var rootNotify *apitypes.NotificationPayload
+	childDoneNotified := false
+	childUpsertSeen := false
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+		var env struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(data, &env) != nil {
+			continue
+		}
+		switch env.Type {
+		case apitypes.WSSessionUpsert:
+			var sess apitypes.Session
+			if json.Unmarshal(env.Payload, &sess) == nil && sess.SessionID == "child-1" {
+				childUpsertSeen = true
+			}
+		case apitypes.WSNotification:
+			var n apitypes.NotificationPayload
+			if json.Unmarshal(env.Payload, &n) == nil {
+				if n.SessionID == "root-1" {
+					cp := n
+					rootNotify = &cp
+				}
+				if n.SessionID == "child-1" && n.State == apitypes.StateDone {
+					childDoneNotified = true
+				}
+			}
+		}
+	}
+	if !childUpsertSeen {
+		t.Fatalf("expected child session_upsert broadcast for detail tree")
+	}
+	if childDoneNotified {
+		t.Fatalf("subagent done must NOT broadcast standalone notification")
+	}
+	if rootNotify == nil || rootNotify.Confidence != apitypes.ConfidenceExact || rootNotify.AttentionReason != "等待命令审批" {
+		t.Fatalf("expected root notification with confidence & attention_reason, got %+v", rootNotify)
+	}
+
+	// 验证新增的两个远程状态运维命令可以入队。
+	for _, cmdType := range []string{apitypes.CommandTypeGetStatusConfig, apitypes.CommandTypeSetupStatusHooks} {
+		enqBody, _ := json.Marshal(apitypes.EnqueueCommandRequest{
+			App:  apitypes.CommandAppMonitor,
+			Type: cmdType,
+			Payload: apitypes.CommandPayload{
+				InstallAgents: []string{"claude"},
+			},
+		})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/machines/m1/commands", bytes.NewReader(enqBody))
+		req.Header.Set("Authorization", "Bearer dev-secret")
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("enqueue %s status=%d", cmdType, res.StatusCode)
+		}
+	}
+}
+
+func TestUsageReportBroadcastsWSUsageUpdated(t *testing.T) {
+	srv := &Server{Store: store.NewMemory(50), Hub: NewHub(), Key: "dev-secret"}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws"
+	hdr := http.Header{}
+	hdr.Set("Authorization", "Bearer dev-secret")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer conn.Close()
+
+	postUsage := func(key string) {
+		body, _ := json.Marshal(apitypes.UsageReportRequest{
+			MachineID: "m-live",
+			Events: []apitypes.UsageEvent{
+				{
+					DedupeKey:    key,
+					Agent:        "claude",
+					Model:        "claude-sonnet-4-6",
+					SessionID:    "s-live",
+					OccurredAt:   time.Now().UTC(),
+					InputTokens:  100,
+					OutputTokens: 50,
+				},
+			},
+		})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/usage/report", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer dev-secret")
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("usage report status=%d", res.StatusCode)
+		}
+	}
+
+	// 新事件应广播 usage_updated；重复事件（accepted=0）不广播噪音。
+	postUsage("live-ev-1")
+	postUsage("live-ev-1")
+
+	_ = conn.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+	var got []apitypes.UsageUpdatedPayload
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+		var env struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(data, &env) == nil && env.Type == apitypes.WSUsageUpdated {
+			var p apitypes.UsageUpdatedPayload
+			if json.Unmarshal(env.Payload, &p) == nil {
+				got = append(got, p)
+			}
+		}
+	}
+	if len(got) != 1 || got[0].MachineID != "m-live" || got[0].Accepted != 1 || len(got[0].Agents) != 1 || got[0].Agents[0] != "claude" {
+		t.Fatalf("unexpected usage_updated broadcasts: %+v", got)
+	}
+}

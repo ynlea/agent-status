@@ -93,381 +93,288 @@ func TestScanCodexDropsColdIdle(t *testing.T) {
 	}
 }
 
+func applyTestClaudeHook(t *testing.T, markersDir string, raw map[string]interface{}, at time.Time) MarkerEntry {
+	t.Helper()
+	ev, ok := NormalizeHookPayload("claude", "", raw, 4242)
+	if !ok {
+		t.Fatalf("failed to normalize hook payload: %+v", raw)
+	}
+	entry, err := ApplyNormalizedHookToMarkers(markersDir, ev, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entry
+}
+
 func TestClaudeHookPermission(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	cs, err := LoadClaudeState(path)
-	if err != nil {
-		t.Fatal(err)
+	markersDir := t.TempDir()
+	entry := applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "PermissionRequest",
+		"session_id":      "s1",
+		"cwd":             "/tmp/work",
+		"tool_name":       "Bash",
+	}, time.Now().UTC())
+	if entry.State != apitypes.StateConfirm {
+		t.Fatalf("state=%s", entry.State)
 	}
-	sess, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "PermissionRequest",
-		SessionID:     "s1",
-		Cwd:           "/tmp/work",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.State != apitypes.StateConfirm {
-		t.Fatalf("state=%s", sess.State)
+	if entry.AttentionReason != "等待命令审批" {
+		t.Fatalf("attention_reason=%q want 等待命令审批", entry.AttentionReason)
 	}
 }
 
 func TestClaudeHookSessionStartStaysIdleUntilPrompt(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	cs, err := LoadClaudeState(path)
-	if err != nil {
-		t.Fatal(err)
+	markersDir := t.TempDir()
+	now := time.Now().UTC()
+	entry := applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "SessionStart",
+		"session_id":      "s1",
+		"cwd":             "/tmp/work",
+	}, now)
+	if entry.State != apitypes.StateIdle {
+		t.Fatalf("SessionStart state=%s want idle", entry.State)
 	}
-	sess, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "SessionStart",
-		SessionID:     "s1",
-		Cwd:           "/tmp/work",
-	})
-	if err != nil {
-		t.Fatal(err)
+	entry = applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "s1",
+		"cwd":             "/tmp/work",
+		"user_prompt":     "整理通知里的提示词和会话目录\n第二行",
+	}, now.Add(time.Second))
+	if entry.State != apitypes.StateWorking {
+		t.Fatalf("UserPromptSubmit state=%s want working", entry.State)
 	}
-	if sess.State != apitypes.StateIdle {
-		t.Fatalf("SessionStart state=%s want idle", sess.State)
+	if entry.Message != "整理通知里的提示词和会话目录" {
+		t.Fatalf("summary=%q", entry.Message)
 	}
-	sess, err = cs.ApplyHookEvent(HookEvent{
-		HookEventName: "UserPromptSubmit",
-		SessionID:     "s1",
-		Cwd:           "/tmp/work",
-		UserPrompt:    "整理通知里的提示词和会话目录\n第二行",
-	})
-	if err != nil {
-		t.Fatal(err)
+	entry = applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "Stop",
+		"session_id":      "s1",
+		"cwd":             "/tmp/work",
+	}, now.Add(2*time.Second))
+	if entry.State != apitypes.StateDone {
+		t.Fatalf("Stop state=%s want done", entry.State)
 	}
-	if sess.State != apitypes.StateWorking {
-		t.Fatalf("UserPromptSubmit state=%s want working", sess.State)
-	}
-	if sess.Message != "整理通知里的提示词和会话目录" {
-		t.Fatalf("summary=%q", sess.Message)
-	}
-	sess, err = cs.ApplyHookEvent(HookEvent{
-		HookEventName: "Stop",
-		SessionID:     "s1",
-		Cwd:           "/tmp/work",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.State != apitypes.StateDone {
-		t.Fatalf("Stop state=%s want done", sess.State)
-	}
-	if sess.Message != "整理通知里的提示词和会话目录" {
-		t.Fatalf("Stop should keep summary, got %q", sess.Message)
+	if entry.Message != "整理通知里的提示词和会话目录" {
+		t.Fatalf("Stop should keep summary, got %q", entry.Message)
 	}
 }
 
 func TestClaudeIdleNotificationDoesNotOverwriteDone(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	cs, err := LoadClaudeState(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "UserPromptSubmit",
-		SessionID:     "s-done",
-		Cwd:           "/tmp/work",
-		UserPrompt:    "修登录超时",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sess, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "Stop",
-		SessionID:     "s-done",
-		Cwd:           "/tmp/work",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.State != apitypes.StateDone {
-		t.Fatalf("after Stop state=%s", sess.State)
+	markersDir := t.TempDir()
+	now := time.Now().UTC()
+	applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "s-done",
+		"cwd":             "/tmp/work",
+		"user_prompt":     "修登录超时",
+	}, now)
+	entry := applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "Stop",
+		"session_id":      "s-done",
+		"cwd":             "/tmp/work",
+	}, now.Add(time.Second))
+	if entry.State != apitypes.StateDone {
+		t.Fatalf("after Stop state=%s", entry.State)
 	}
 	// Claude often fires Notification(idle_prompt) after a turn ends — must stay done.
-	sess, err = cs.ApplyHookEvent(HookEvent{
-		HookEventName:    "Notification",
-		SessionID:        "s-done",
-		Cwd:              "/tmp/work",
-		NotificationType: "idle_prompt",
-		Message:          "Claude is waiting for your input",
-	})
-	if err != nil {
-		t.Fatal(err)
+	entry = applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name":   "Notification",
+		"session_id":        "s-done",
+		"cwd":               "/tmp/work",
+		"notification_type": "idle_prompt",
+		"message":           "Claude is waiting for your input",
+	}, now.Add(2*time.Second))
+	if entry.State != apitypes.StateDone {
+		t.Fatalf("idle notification overwrote done → %s", entry.State)
 	}
-	if sess.State != apitypes.StateDone {
-		t.Fatalf("idle notification overwrote done → %s", sess.State)
-	}
-	if sess.Message != "修登录超时" {
-		t.Fatalf("summary lost: %q", sess.Message)
+	if entry.Message != "修登录超时" {
+		t.Fatalf("summary lost: %q", entry.Message)
 	}
 	// Real permission notifications still go confirm.
-	sess, err = cs.ApplyHookEvent(HookEvent{
-		HookEventName:    "Notification",
-		SessionID:        "s-done",
-		Cwd:              "/tmp/work",
-		NotificationType: "permission_prompt",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.State != apitypes.StateConfirm {
-		t.Fatalf("permission notification state=%s want confirm", sess.State)
+	entry = applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name":   "Notification",
+		"session_id":        "s-done",
+		"cwd":               "/tmp/work",
+		"notification_type": "permission_prompt",
+	}, now.Add(3*time.Second))
+	if entry.State != apitypes.StateConfirm {
+		t.Fatalf("permission notification state=%s want confirm", entry.State)
 	}
 }
 
 func TestClaudePermissionThenToolRestoresWorking(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	cs, err := LoadClaudeState(path)
-	if err != nil {
-		t.Fatal(err)
+	markersDir := t.TempDir()
+	now := time.Now().UTC()
+	applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "s-perm",
+		"cwd":             "/tmp/work",
+		"user_prompt":     "改代码",
+	}, now)
+	entry := applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "PermissionRequest",
+		"session_id":      "s-perm",
+		"cwd":             "/tmp/work",
+		"permission_mode": "default",
+		"tool_name":       "Bash",
+	}, now.Add(time.Second))
+	if entry.State != apitypes.StateConfirm {
+		t.Fatalf("PermissionRequest state=%s want confirm", entry.State)
 	}
-	if _, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "UserPromptSubmit",
-		SessionID:     "s-perm",
-		Cwd:           "/tmp/work",
-		UserPrompt:    "改代码",
-	}); err != nil {
-		t.Fatal(err)
+	entry = applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "PreToolUse",
+		"session_id":      "s-perm",
+		"cwd":             "/tmp/work",
+		"tool_name":       "Bash",
+	}, now.Add(2*time.Second))
+	if entry.State != apitypes.StateWorking {
+		t.Fatalf("PreToolUse state=%s want working", entry.State)
 	}
-	sess, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName:  "PermissionRequest",
-		SessionID:      "s-perm",
-		Cwd:            "/tmp/work",
-		PermissionMode: "default",
-		ToolName:       "Bash",
-	})
-	if err != nil {
-		t.Fatal(err)
+	if entry.Message != "改代码" {
+		t.Fatalf("summary lost: %q", entry.Message)
 	}
-	if sess.State != apitypes.StateConfirm {
-		t.Fatalf("PermissionRequest state=%s want confirm", sess.State)
-	}
-	// Auto-allow / user approve → tool starts → working again (not sticky 待确认).
-	sess, err = cs.ApplyHookEvent(HookEvent{
-		HookEventName: "PreToolUse",
-		SessionID:     "s-perm",
-		Cwd:           "/tmp/work",
-		ToolName:      "Bash",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.State != apitypes.StateWorking {
-		t.Fatalf("PreToolUse state=%s want working", sess.State)
-	}
-	if sess.Message != "改代码" {
-		t.Fatalf("summary lost: %q", sess.Message)
+	if entry.AttentionReason != "" {
+		t.Fatalf("attention_reason should clear after confirm, got %q", entry.AttentionReason)
 	}
 }
 
 func TestClaudeBypassPermissionStaysWorking(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	cs, err := LoadClaudeState(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "UserPromptSubmit",
-		SessionID:     "s-bypass",
-		Cwd:           "/tmp/work",
-		UserPrompt:    "继续",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sess, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName:  "PermissionRequest",
-		SessionID:      "s-bypass",
-		Cwd:            "/tmp/work",
-		PermissionMode: "bypassPermissions",
-		ToolName:       "Bash",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.State != apitypes.StateWorking {
-		t.Fatalf("bypass PermissionRequest state=%s want working", sess.State)
+	markersDir := t.TempDir()
+	now := time.Now().UTC()
+	applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "s-bypass",
+		"cwd":             "/tmp/work",
+		"user_prompt":     "继续",
+	}, now)
+	entry := applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "PermissionRequest",
+		"session_id":      "s-bypass",
+		"cwd":             "/tmp/work",
+		"permission_mode": "bypassPermissions",
+		"tool_name":       "Bash",
+	}, now.Add(time.Second))
+	if entry.State != apitypes.StateWorking {
+		t.Fatalf("bypass PermissionRequest state=%s want working", entry.State)
 	}
 }
 
 func TestClaudeCancelReasonGoesIdle(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	cs, err := LoadClaudeState(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "UserPromptSubmit",
-		SessionID:     "s-cancel",
-		Cwd:           "/tmp/work",
-		UserPrompt:    "长任务",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sess, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "Stop",
-		SessionID:     "s-cancel",
-		Cwd:           "/tmp/work",
-		Reason:        "user_interrupt",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.State != apitypes.StateIdle {
-		t.Fatalf("cancel Stop state=%s want idle", sess.State)
+	markersDir := t.TempDir()
+	now := time.Now().UTC()
+	applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "s-cancel",
+		"cwd":             "/tmp/work",
+		"user_prompt":     "长任务",
+	}, now)
+	entry := applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "Stop",
+		"session_id":      "s-cancel",
+		"cwd":             "/tmp/work",
+		"reason":          "user_interrupt",
+	}, now.Add(time.Second))
+	if entry.State != apitypes.StateIdle {
+		t.Fatalf("cancel Stop state=%s want idle", entry.State)
 	}
 }
 
 func TestClaudeWorkingTimeoutClearsZombie(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	cs, err := LoadClaudeState(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "UserPromptSubmit",
-		SessionID:     "s-zombie",
-		Cwd:           "/tmp/work",
-		UserPrompt:    "卡住了",
-	}); err != nil {
-		t.Fatal(err)
-	}
+	markersDir := t.TempDir()
+	now := time.Now().UTC()
+	applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "s-zombie",
+		"cwd":             "/tmp/work",
+		"user_prompt":     "卡住了",
+	}, now.Add(-20*time.Minute))
 
-	// Within 45m window: still working.
-	s := cs.Sessions["s-zombie"]
-	s.UpdatedAt = time.Now().UTC().Add(-20 * time.Minute)
-	cs.Sessions["s-zombie"] = s
-	_ = cs.saveLocked()
-	list := cs.List()
-	var found bool
-	for _, item := range list {
-		if item.SessionID == "s-zombie" {
-			found = true
-			if item.State != apitypes.StateWorking {
-				t.Fatalf("20m working state=%s want working", item.State)
-			}
-		}
-	}
-	if !found {
-		t.Fatal("expected working session still listed")
+	cfg := &Config{MarkersDir: markersDir}
+	eng := NewStateEngine(cfg, nil)
+	eng.isPIDAlive = func(int) bool { return true }
+	eng.nowFn = func() time.Time { return now }
+
+	list := eng.Snapshot()
+	if len(list) != 1 || list[0].State != apitypes.StateWorking {
+		t.Fatalf("20m working got %+v want working", list)
 	}
 
 	// Beyond 45m: zombie → idle.
-	s = cs.Sessions["s-zombie"]
-	s.State = apitypes.StateWorking
-	s.UpdatedAt = time.Now().UTC().Add(-50 * time.Minute)
-	cs.Sessions["s-zombie"] = s
-	_ = cs.saveLocked()
-	list = cs.List()
-	found = false
-	for _, item := range list {
-		if item.SessionID == "s-zombie" {
-			found = true
-			if item.State != apitypes.StateIdle {
-				t.Fatalf("zombie state=%s want idle", item.State)
-			}
-		}
-	}
-	if !found {
-		t.Fatal("expected zombie session still listed as idle")
+	eng.nowFn = func() time.Time { return now.Add(30 * time.Minute) }
+	list = eng.Snapshot()
+	if len(list) != 1 || list[0].State != apitypes.StateIdle {
+		t.Fatalf("50m zombie got %+v want idle", list)
 	}
 }
 
 func TestClaudeSubagentStopAndToolFailure(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	cs, err := LoadClaudeState(path)
-	if err != nil {
-		t.Fatal(err)
+	markersDir := t.TempDir()
+	now := time.Now().UTC()
+	applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "s-sub",
+		"cwd":             "/tmp/work",
+		"user_prompt":     "子任务",
+	}, now)
+	entry := applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "PostToolUseFailure",
+		"session_id":      "s-sub",
+		"cwd":             "/tmp/work",
+	}, now.Add(time.Second))
+	if entry.State != apitypes.StateWorking {
+		t.Fatalf("PostToolUseFailure state=%s want working", entry.State)
 	}
-	if _, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "UserPromptSubmit",
-		SessionID:     "s-sub",
-		Cwd:           "/tmp/work",
-		UserPrompt:    "子任务",
-	}); err != nil {
-		t.Fatal(err)
+	entry = applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "SubagentStop",
+		"session_id":      "s-sub",
+		"cwd":             "/tmp/work",
+	}, now.Add(2*time.Second))
+	if entry.State != apitypes.StateDone {
+		t.Fatalf("SubagentStop state=%s want done", entry.State)
 	}
-	sess, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "PostToolUseFailure",
-		SessionID:     "s-sub",
-		Cwd:           "/tmp/work",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.State != apitypes.StateWorking {
-		t.Fatalf("PostToolUseFailure state=%s want working", sess.State)
-	}
-	sess, err = cs.ApplyHookEvent(HookEvent{
-		HookEventName: "SubagentStop",
-		SessionID:     "s-sub",
-		Cwd:           "/tmp/work",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.State != apitypes.StateDone {
-		t.Fatalf("SubagentStop state=%s want done", sess.State)
-	}
-	sess, err = cs.ApplyHookEvent(HookEvent{
-		HookEventName: "UserPromptSubmit",
-		SessionID:     "s-sub-cancel",
-		Cwd:           "/tmp/work",
-		UserPrompt:    "取消子任务",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sess, err = cs.ApplyHookEvent(HookEvent{
-		HookEventName: "SubagentStop",
-		SessionID:     "s-sub-cancel",
-		Cwd:           "/tmp/work",
-		Reason:        "user_cancel",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.State != apitypes.StateIdle {
-		t.Fatalf("cancel SubagentStop state=%s want idle", sess.State)
+	applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "s-sub-cancel",
+		"cwd":             "/tmp/work",
+		"user_prompt":     "取消子任务",
+	}, now)
+	entry = applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "SubagentStop",
+		"session_id":      "s-sub-cancel",
+		"cwd":             "/tmp/work",
+		"reason":          "user_cancel",
+	}, now.Add(time.Second))
+	if entry.State != apitypes.StateIdle {
+		t.Fatalf("cancel SubagentStop state=%s want idle", entry.State)
 	}
 }
 
 func TestClaudeStopNeverShowsStoppedLabel(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	cs, err := LoadClaudeState(path)
-	if err != nil {
-		t.Fatal(err)
+	markersDir := t.TempDir()
+	entry := applyTestClaudeHook(t, markersDir, map[string]interface{}{
+		"hook_event_name": "Stop",
+		"session_id":      "s2",
+		"cwd":             "/tmp/work",
+	}, time.Now().UTC())
+	if entry.State != apitypes.StateDone {
+		t.Fatalf("state=%s", entry.State)
 	}
-	// No prior summary: Stop must not leave message="stopped"
-	sess, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName: "Stop",
-		SessionID:     "s2",
-		Cwd:           "/tmp/work",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.State != apitypes.StateDone {
-		t.Fatalf("state=%s", sess.State)
-	}
-	if sess.Message == "stopped" || sess.Message == "停止" {
-		t.Fatalf("message should not be stopped label, got %q", sess.Message)
+	if entry.Message == "stopped" || entry.Message == "停止" {
+		t.Fatalf("message should not be stopped label, got %q", entry.Message)
 	}
 }
 
 func TestClaudeHookEventFromMapCamelCase(t *testing.T) {
-	ev := HookEventFromMap(map[string]interface{}{
+	ev, ok := NormalizeHookPayload("claude", "", map[string]interface{}{
 		"hookEventName": "UserPromptSubmit",
 		"sessionId":     "s3",
 		"cwd":           "/tmp/proj",
 		"userPrompt":    "修登录超时",
-	})
-	if ev.HookEventName != "UserPromptSubmit" || ev.SessionID != "s3" {
+	}, 999)
+	if !ok || ev.Kind != EventTurnStart || ev.SessionID != "s3" {
 		t.Fatalf("ev=%+v", ev)
 	}
-	if ev.promptText() != "修登录超时" {
-		t.Fatalf("promptText=%q", ev.promptText())
+	if ev.PromptText != "修登录超时" {
+		t.Fatalf("PromptText=%q", ev.PromptText)
 	}
 }
 
@@ -478,22 +385,14 @@ func TestClaudeTranscriptFallback(t *testing.T) {
 	if err := os.WriteFile(tr, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, "state.json")
-	cs, err := LoadClaudeState(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sess, err := cs.ApplyHookEvent(HookEvent{
-		HookEventName:  "UserPromptSubmit",
-		SessionID:      "s4",
-		Cwd:            "/tmp/work",
-		TranscriptPath: tr,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.Message != "编译一份release的apk" {
-		t.Fatalf("message=%q", sess.Message)
+	entry := applyTestClaudeHook(t, filepath.Join(dir, "markers"), map[string]interface{}{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "s4",
+		"cwd":             "/tmp/work",
+		"transcript_path": tr,
+	}, time.Now().UTC())
+	if entry.Message != "编译一份release的apk" {
+		t.Fatalf("message=%q", entry.Message)
 	}
 }
 

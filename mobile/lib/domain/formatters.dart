@@ -79,6 +79,17 @@ String formatDurationSeconds(int seconds) {
   return remHours == 0 ? '${days}d' : '${days}d ${remHours}h';
 }
 
+/// 按毫秒格式化单次调用耗时：`420ms` / `1.8s` / `1m 12s`。
+String formatDurationMs(int ms) {
+  if (ms <= 0) return '—';
+  if (ms < 1000) return '${ms}ms';
+  if (ms < 60000) {
+    final sec = ms / 1000.0;
+    return sec >= 10 ? '${sec.toStringAsFixed(1)}s' : '${sec.toStringAsFixed(2)}s';
+  }
+  return formatDurationSeconds((ms + 500) ~/ 1000);
+}
+
 /// 持续时长：`<1m` / `Nm` / `Nh Nm` / `Nd`；无开始时间返回 `—`。
 String formatDurationShort(DateTime? startedAt, {DateTime? now}) {
   if (startedAt == null) return '—';
@@ -114,6 +125,25 @@ String formatClockTime(DateTime? time) {
   final h = l.hour.toString().padLeft(2, '0');
   final m = l.minute.toString().padLeft(2, '0');
   return '$h:$m';
+}
+
+String formatClockTimeWithSeconds(DateTime? time) {
+  if (time == null) return '--:--:--';
+  final l = time.toLocal();
+  final h = l.hour.toString().padLeft(2, '0');
+  final m = l.minute.toString().padLeft(2, '0');
+  final s = l.second.toString().padLeft(2, '0');
+  return '$h:$m:$s';
+}
+
+String formatDateTimeCompact(DateTime? time, {bool includeYear = false}) {
+  if (time == null) return '—';
+  final l = time.toLocal();
+  final y = l.year.toString().padLeft(4, '0');
+  final mo = l.month.toString().padLeft(2, '0');
+  final d = l.day.toString().padLeft(2, '0');
+  final t = formatClockTimeWithSeconds(l);
+  return includeYear ? '$y-$mo-$d $t' : '$mo-$d $t';
 }
 
 String platformDisplayName(String? platform) {

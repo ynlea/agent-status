@@ -241,3 +241,66 @@ func TestSQLiteParentSessionID(t *testing.T) {
 		t.Fatalf("child parent=%q", byID["child"].ParentSessionID)
 	}
 }
+
+func TestSQLiteConfidenceAndAttentionReason(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "conf.db")
+	s, err := NewSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	now := time.Now().UTC()
+	_, _ = s.ApplyReport(apitypes.ReportRequest{
+		MachineID: "m1", MachineName: "dev", Platform: "linux", ReportedAt: now,
+		Sessions: []apitypes.Session{
+			{
+				Agent:           "claude",
+				SessionID:       "s-confirm",
+				DisplayName:     "proj",
+				State:           apitypes.StateConfirm,
+				Confidence:      apitypes.ConfidenceExact,
+				AttentionReason: "等待命令审批",
+				UpdatedAt:       now,
+			},
+			{
+				Agent:       "zed",
+				SessionID:   "s-inferred",
+				DisplayName: "zed-proj",
+				State:       apitypes.StateWorking,
+				Confidence:  apitypes.ConfidenceInferred,
+				UpdatedAt:   now,
+			},
+		},
+	})
+	list := s.ListSessions("m1")
+	byID := map[string]apitypes.Session{}
+	for _, sess := range list {
+		byID[sess.SessionID] = sess
+	}
+	if byID["s-confirm"].Confidence != apitypes.ConfidenceExact || byID["s-confirm"].AttentionReason != "等待命令审批" {
+		t.Fatalf("unexpected confirm session: %+v", byID["s-confirm"])
+	}
+	if byID["s-inferred"].Confidence != apitypes.ConfidenceInferred || byID["s-inferred"].AttentionReason != "" {
+		t.Fatalf("unexpected inferred session: %+v", byID["s-inferred"])
+	}
+
+	// 退出 confirm 后 attention_reason 应被清空。
+	_, _ = s.ApplyReport(apitypes.ReportRequest{
+		MachineID: "m1", MachineName: "dev", Platform: "linux", ReportedAt: now.Add(time.Second),
+		Sessions: []apitypes.Session{
+			{
+				Agent:       "claude",
+				SessionID:   "s-confirm",
+				DisplayName: "proj",
+				State:       apitypes.StateWorking,
+				Confidence:  apitypes.ConfidenceExact,
+				UpdatedAt:   now.Add(time.Second),
+			},
+		},
+	})
+	list = s.ListSessions("m1")
+	if len(list) != 1 || list[0].AttentionReason != "" || list[0].State != apitypes.StateWorking {
+		t.Fatalf("expected attention_reason cleared: %+v", list)
+	}
+}

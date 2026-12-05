@@ -114,6 +114,30 @@ class SessionCard extends StatelessWidget {
                               ],
                             ),
                             SizedBox(height: compact ? 6 : 7),
+                            if (isUrgent &&
+                                session.attentionReason.trim().isNotEmpty) ...[
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: stateColor.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: Text(
+                                  session.attentionReason.trim(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: stateColor,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 5),
+                            ],
                             Text(
                               session.title,
                               maxLines: compact ? 1 : 2,
@@ -156,6 +180,14 @@ class SessionCard extends StatelessWidget {
                                 icon: Icons.account_tree_outlined,
                                 label: '$subagentCount 子会话',
                                 accent: c.primary,
+                              ),
+                            ],
+                            if (session.isInferred) ...[
+                              const SizedBox(width: 10),
+                              _MetaTag(
+                                icon: Icons.visibility_outlined,
+                                label: '文件推断',
+                                accent: c.textTertiary,
                               ),
                             ],
                             const Spacer(),

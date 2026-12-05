@@ -8,6 +8,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/repo/history_repository.dart';
 import '../../data/repo/status_repository.dart';
+import '../../data/repo/usage_events_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
@@ -195,9 +196,31 @@ class SessionDetailPage extends ConsumerWidget {
                     ),
                   ),
                   const Spacer(),
-                  if (!isHistoricalOnly)
-                    StateBadge(state: state, compact: true)
-                  else
+                  if (!isHistoricalOnly) ...[
+                    StateBadge(state: state, compact: true),
+                    if (session?.isInferred == true) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.surfaceSubtle,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: c.border),
+                        ),
+                        child: Text(
+                          '文件推断',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ] else
                     Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 7,
@@ -219,6 +242,43 @@ class SessionDetailPage extends ConsumerWidget {
                     ),
                   const SizedBox(width: 6),
                   AgentBadge(agent: session?.agent ?? agent, compact: true),
+                  if (eventCount > 0) ...[
+                    const SizedBox(width: 4),
+                    Tooltip(
+                      message: '查看此会话的每次调用记录',
+                      child: IconButton(
+                        onPressed: () {
+                          final targetAgent = session?.agent ??
+                              (meta?.agent.isNotEmpty == true
+                                  ? meta!.agent
+                                  : agent);
+                          if (embedded) {
+                            final stack = QingyaDrawerStack.maybeOf(context);
+                            if (stack != null) {
+                              stack.closeAll();
+                            } else {
+                              Navigator.of(context).pop();
+                            }
+                          }
+                          navigateToRequestRecords(
+                            context,
+                            ref,
+                            range: UsageEventsRange.all,
+                            machineId: machineId,
+                            agent: targetAgent,
+                            sessionId: sessionId,
+                            sessionLabel: title,
+                          );
+                        },
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          Icons.receipt_long_outlined,
+                          size: 17,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
                   if (embedded) ...[
                     const SizedBox(width: 6),
                     IconButton(
@@ -273,6 +333,44 @@ class SessionDetailPage extends ConsumerWidget {
                                   height: 1.35,
                                 ),
                               ),
+                              if (state == SessionState.confirm &&
+                                  (session?.attentionReason ?? '')
+                                      .trim()
+                                      .isNotEmpty) ...[
+                                const SizedBox(height: 8),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: c.confirmSoft,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(
+                                      color: c.confirm.withValues(alpha: 0.35),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.notification_important_rounded,
+                                        size: 14,
+                                        color: c.confirm,
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        '待确认原因：${session!.attentionReason.trim()}',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: c.confirm,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
                               const SizedBox(height: 10),
                               _MetaLine(
                                 icon: Icons.computer_rounded,

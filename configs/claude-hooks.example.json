@@ -1,12 +1,12 @@
 {
+  "_comment": "推荐使用 `agent-status-monitor setup --agent claude` 自动安全合并并备份；本文件为手动参考示例。",
   "hooks": {
     "SessionStart": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --config /path/to/monitor.json",
-            "async": true
+            "command": "/path/to/agent-status-monitor hook --agent claude --event SessionStart"
           }
         ]
       }
@@ -16,8 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --config /path/to/monitor.json",
-            "async": true
+            "command": "/path/to/agent-status-monitor hook --agent claude --event UserPromptSubmit"
           }
         ]
       }
@@ -27,8 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --config /path/to/monitor.json",
-            "async": true
+            "command": "/path/to/agent-status-monitor hook --agent claude --event PreToolUse"
           }
         ]
       }
@@ -38,8 +36,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --config /path/to/monitor.json",
-            "async": true
+            "command": "/path/to/agent-status-monitor hook --agent claude --event PostToolUse"
           }
         ]
       }
@@ -49,8 +46,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --config /path/to/monitor.json",
-            "async": true
+            "command": "/path/to/agent-status-monitor hook --agent claude --event PostToolUseFailure"
           }
         ]
       }
@@ -60,8 +56,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --config /path/to/monitor.json",
-            "async": true
+            "command": "/path/to/agent-status-monitor hook --agent claude --event PermissionRequest"
           }
         ]
       }
@@ -71,8 +66,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --config /path/to/monitor.json",
-            "async": true
+            "command": "/path/to/agent-status-monitor hook --agent claude --event Notification"
           }
         ]
       }
@@ -82,19 +76,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --config /path/to/monitor.json",
-            "async": true
-          }
-        ]
-      }
-    ],
-    "StopFailure": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --config /path/to/monitor.json",
-            "async": true
+            "command": "/path/to/agent-status-monitor hook --agent claude --event Stop"
           }
         ]
       }
@@ -104,8 +86,17 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --config /path/to/monitor.json",
-            "async": true
+            "command": "/path/to/agent-status-monitor hook --agent claude --event SubagentStop"
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/agent-status-monitor hook --agent claude --event StopFailure"
           }
         ]
       }
@@ -115,8 +106,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --config /path/to/monitor.json",
-            "async": true
+            "command": "/path/to/agent-status-monitor hook --agent claude --event SessionEnd"
           }
         ]
       }

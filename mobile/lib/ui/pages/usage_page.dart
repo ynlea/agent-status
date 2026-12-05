@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/repo/session_history_repository.dart';
 import '../../data/repo/status_repository.dart';
+import '../../data/repo/usage_events_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
@@ -13,17 +14,19 @@ import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/charts/activity_heatmap_card.dart';
 import '../widgets/charts/cache_efficiency_gauge.dart';
-import '../widgets/charts/donut_distribution_chart.dart';
 import '../widgets/charts/ranked_breakdown_list.dart';
-import '../widgets/charts/token_composition_bar.dart';
 import '../widgets/charts/usage_trend_chart.dart';
+import '../widgets/common/brand_mark.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/empty_state.dart';
 import 'session_detail_page.dart';
 
-/// 成本与效率分析中心（v3）：
-/// 顶部吸顶全局筛选条（时间窗 / 设备 / 26 渠道）+ 4 KPI + 令牌构成条 +
-/// 趋势与缓存表盘 + 五维分布排行与 24 周热力图（全面支持点击联动下钻历史会话）。
+/// 成本与效率分析中心（方案 A · Vercel / Stripe 极简观测台）：
+/// - 单行吸顶精简工具条（标题 + 分段式时间切换 + 设备/渠道筛选 + 刷新）
+/// - 4 格一体化细线大数字指标带（MetricStrip）
+/// - 8:4 主视觉双栏：大趋势主图 + 缓存与令牌构成一体化面板（去除仪表盘与冗余令牌条卡）
+/// - 全宽水平占比条形排行表（去除重复环图，支持五维切换与下钻历史会话）
+/// - 24 周极简活跃日历
 class UsagePage extends ConsumerStatefulWidget {
   const UsagePage({super.key});
 
@@ -37,7 +40,8 @@ class _UsagePageState extends ConsumerState<UsagePage> {
   }
 
   void _openSessionMeta(UsageSessionMeta meta) {
-    final title = meta.title.trim().isNotEmpty ? meta.title.trim() : meta.sessionId;
+    final title =
+        meta.title.trim().isNotEmpty ? meta.title.trim() : meta.sessionId;
     if (isWideLayout(context)) {
       unawaited(
         showQingyaDetailDrawer(
@@ -145,15 +149,6 @@ class _UsagePageState extends ConsumerState<UsagePage> {
     );
   }
 
-  String _presetLabel(UsageRangePreset p) => switch (p) {
-        UsageRangePreset.today => '今天',
-        UsageRangePreset.day1 => '近24h',
-        UsageRangePreset.day7 => '近7天',
-        UsageRangePreset.day30 => '近30天',
-        UsageRangePreset.all => '全部',
-        UsageRangePreset.custom => '自定义',
-      };
-
   Future<void> _pickCustom(UsageQueryState q) async {
     final now = DateTime.now();
     final from = await showDatePicker(
@@ -179,87 +174,6 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         customTo: DateTime(to.year, to.month, to.day, 23, 59, 59),
       ),
     );
-  }
-
-  List<DonutSlice> _buildBreakdownSlices(
-    QingyaPalette c,
-    List<UsageBreakdownGroup> groups,
-    String groupBy,
-  ) {
-    if (groups.isEmpty) return const [];
-    final palette = c.chartSeries;
-    final top = groups.take(5).toList();
-    final rest = groups.skip(5).toList();
-    final slices = <DonutSlice>[];
-
-    String shortLabel(UsageBreakdownGroup g) {
-      final key = g.key;
-      if (groupBy == 'agent') return agentDisplayName(key);
-      if (groupBy == 'session') {
-        final meta = g.sessionMeta;
-        if (meta != null && meta.title.trim().isNotEmpty) {
-          return meta.title.trim();
-        }
-        if (key.contains('\x1f')) {
-          final parts = key.split('\x1f');
-          if (parts.isNotEmpty && parts.last.trim().isNotEmpty) {
-            return parts.last.trim();
-          }
-        }
-        if (meta != null && meta.sessionId.trim().isNotEmpty) {
-          return meta.sessionId.trim();
-        }
-      }
-      if (groupBy == 'project' && key.contains('\x1f')) {
-        final parts = key.split('\x1f');
-        final path = parts.length > 1 ? parts[1] : key;
-        final segs = path
-            .replaceAll('\\', '/')
-            .split('/')
-            .where((e) => e.isNotEmpty)
-            .toList();
-        return segs.isEmpty ? path : segs.last;
-      }
-      return key.isEmpty ? 'unknown' : key;
-    }
-
-    for (var i = 0; i < top.length; i++) {
-      final g = top[i];
-      final Color sliceColor;
-      if (groupBy == 'agent') {
-        sliceColor = c.agentColor(g.key);
-      } else if (groupBy == 'session' &&
-          g.sessionMeta != null &&
-          g.sessionMeta!.agent.isNotEmpty) {
-        sliceColor = c.agentColor(g.sessionMeta!.agent);
-      } else {
-        sliceColor = palette[i % palette.length];
-      }
-      slices.add(
-        DonutSlice(
-          key: g.key,
-          label: shortLabel(g),
-          value: g.metrics.realUsage.toDouble(),
-          color: sliceColor,
-          formattedValue: formatTokens(g.metrics.realUsage, empty: '0'),
-        ),
-      );
-    }
-    if (rest.isNotEmpty) {
-      final sum = rest.fold<int>(0, (acc, g) => acc + g.metrics.realUsage);
-      if (sum > 0) {
-        slices.add(
-          DonutSlice(
-            key: '__other__',
-            label: '其他 (${rest.length})',
-            value: sum.toDouble(),
-            color: c.idle,
-            formattedValue: formatTokens(sum, empty: '0'),
-          ),
-        );
-      }
-    }
-    return slices;
   }
 
   @override
@@ -292,9 +206,138 @@ class _UsagePageState extends ConsumerState<UsagePage> {
       slots: q.trendSlots(),
     );
     final groups = snap.breakdown?.groups ?? const <UsageBreakdownGroup>[];
-    final slices = _buildBreakdownSlices(c, groups, q.groupBy);
 
-    // 吸顶全局筛选头（滚看长图表时不丢失时间窗、设备与渠道上下文）
+    final rangeToggle = SegmentedToggle<UsageRangePreset>(
+      compact: true,
+      value: q.preset,
+      options: const [
+        (UsageRangePreset.today, '今天'),
+        (UsageRangePreset.day1, '24h'),
+        (UsageRangePreset.day7, '7天'),
+        (UsageRangePreset.day30, '30天'),
+        (UsageRangePreset.all, '全部'),
+      ],
+      onChanged: (p) => _apply(q.copyWith(preset: p)),
+    );
+
+    final customBtn = Tooltip(
+      message: '自定义日期范围',
+      child: Material(
+        color: q.preset == UsageRangePreset.custom ? c.textPrimary : c.card,
+        borderRadius: BorderRadius.circular(6),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(6),
+          onTap: () => _pickCustom(q),
+          child: Container(
+            height: 29,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(
+                color: q.preset == UsageRangePreset.custom
+                    ? c.textPrimary
+                    : c.border,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.date_range_rounded,
+                  size: 13.5,
+                  color: q.preset == UsageRangePreset.custom
+                      ? c.card
+                      : c.textSecondary,
+                ),
+                if (q.preset == UsageRangePreset.custom) ...[
+                  const SizedBox(width: 4),
+                  Text(
+                    '自定义',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: c.card,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final machineFilter = _UsagePopupFilter<String>(
+      icon: Icons.dns_outlined,
+      value: machineValue,
+      items: [
+        const ('', '全部设备'),
+        for (final mac in machines) (mac.machineId, mac.machineName),
+      ],
+      onChanged: (v) {
+        if (v.isEmpty) {
+          _apply(q.copyWith(clearMachine: true));
+        } else {
+          _apply(q.copyWith(machineId: v));
+        }
+      },
+    );
+
+    final agentFilter = _UsagePopupFilter<String>(
+      icon: Icons.hub_outlined,
+      value: agentValue,
+      items: [
+        const ('', '全部渠道'),
+        for (final agent in agentOptions) (agent, agentDisplayName(agent)),
+      ],
+      onChanged: (v) {
+        if (v.isEmpty) {
+          _apply(q.copyWith(clearAgent: true));
+        } else {
+          _apply(q.copyWith(agent: v));
+        }
+      },
+    );
+
+    final refreshBtn = SizedBox(
+      width: 30,
+      height: 29,
+      child: Material(
+        color: c.card,
+        borderRadius: BorderRadius.circular(6),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(6),
+          onTap: snap.loading
+              ? null
+              : () => ref
+                  .read(usageRepositoryProvider.notifier)
+                  .refresh(forceNetwork: true),
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: c.border),
+            ),
+            alignment: Alignment.center,
+            child: snap.loading
+                ? SizedBox(
+                    width: 13,
+                    height: 13,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: c.textPrimary,
+                    ),
+                  )
+                : Icon(
+                    Icons.refresh_rounded,
+                    size: 15,
+                    color: c.textSecondary,
+                  ),
+          ),
+        ),
+      ),
+    );
+
+    // 单行超薄吸顶工具条（桌面端把标题与所有过滤收进一行，最大化留白给数据）
     Widget stickyHeader() => Container(
           decoration: BoxDecoration(
             color: c.card,
@@ -305,101 +348,84 @@ class _UsagePageState extends ConsumerState<UsagePage> {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 1400),
               child: Padding(
-                padding: EdgeInsets.fromLTRB(
-                  wide ? 22 : 14,
-                  wide ? 12 : 10,
-                  wide ? 22 : 14,
-                  10,
+                padding: EdgeInsets.symmetric(
+                  horizontal: wide ? 24 : 14,
+                  vertical: wide ? 10 : 9,
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    PageTopBar(
-                      title: '用量分析',
-                      subtitle: wide
-                          ? '实报费用优先 · 5m/1h 缓存与长上下文阶梯价 · 图表支持下钻历史会话'
-                          : null,
-                      loading: snap.loading,
-                      onRefresh: () => ref
-                          .read(usageRepositoryProvider.notifier)
-                          .refresh(forceNetwork: true),
-                      trailing: snap.fromCache
-                          ? Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 4,
+                child: expanded
+                    ? Row(
+                        children: [
+                          Text(
+                            '用量分析',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                              color: c.textPrimary,
+                              letterSpacing: -0.3,
+                            ),
+                          ),
+                          if (snap.fromCache) ...[
+                            const SizedBox(width: 8),
+                            Text(
+                              '缓存',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: c.textTertiary,
                               ),
-                              decoration: BoxDecoration(
-                                color: c.surfaceSubtle,
-                                borderRadius: BorderRadius.circular(6),
-                                border: Border.all(color: c.border),
-                              ),
-                              child: Text(
-                                '本地缓存',
+                            ),
+                          ],
+                          const Spacer(),
+                          rangeToggle,
+                          const SizedBox(width: 6),
+                          customBtn,
+                          const SizedBox(width: 8),
+                          machineFilter,
+                          const SizedBox(width: 6),
+                          agentFilter,
+                          const SizedBox(width: 6),
+                          refreshBtn,
+                        ],
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            children: [
+                              if (!wide) ...[
+                                const QingyaBrandMark(size: 22),
+                                const SizedBox(width: 8),
+                              ],
+                              Text(
+                                '用量分析',
                                 style: TextStyle(
-                                  fontSize: 11,
-                                  color: c.textSecondary,
+                                  fontSize: 16.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: c.textPrimary,
+                                  letterSpacing: -0.3,
                                 ),
                               ),
-                            )
-                          : null,
-                    ),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        for (final preset in UsageRangePreset.values)
-                          FilterPill(
-                            label: _presetLabel(preset),
-                            selected: q.preset == preset,
-                            onTap: () {
-                              if (preset == UsageRangePreset.custom) {
-                                _pickCustom(q);
-                              } else {
-                                _apply(q.copyWith(preset: preset));
-                              }
-                            },
+                              const Spacer(),
+                              refreshBtn,
+                            ],
                           ),
-                        const SizedBox(width: 4),
-                        _UsagePopupFilter<String>(
-                          icon: Icons.dns_outlined,
-                          value: machineValue,
-                          items: [
-                            const ('', '全部设备'),
-                            for (final mac in machines)
-                              (mac.machineId, mac.machineName),
-                          ],
-                          onChanged: (v) {
-                            if (v.isEmpty) {
-                              _apply(q.copyWith(clearMachine: true));
-                            } else {
-                              _apply(q.copyWith(machineId: v));
-                            }
-                          },
-                        ),
-                        _UsagePopupFilter<String>(
-                          icon: Icons.hub_outlined,
-                          value: agentValue,
-                          items: [
-                            const ('', '全部渠道'),
-                            for (final agent in agentOptions)
-                              (agent, agentDisplayName(agent)),
-                          ],
-                          onChanged: (v) {
-                            if (v.isEmpty) {
-                              _apply(q.copyWith(clearAgent: true));
-                            } else {
-                              _apply(q.copyWith(agent: v));
-                            }
-                          },
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+                          const SizedBox(height: 8),
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                rangeToggle,
+                                const SizedBox(width: 6),
+                                customBtn,
+                                const SizedBox(width: 6),
+                                machineFilter,
+                                const SizedBox(width: 6),
+                                agentFilter,
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
               ),
             ),
           ),
@@ -408,8 +434,8 @@ class _UsagePageState extends ConsumerState<UsagePage> {
     Widget buildBody() {
       if (snap.loading && m == null) {
         return const Padding(
-          padding: EdgeInsets.all(48),
-          child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+          padding: EdgeInsets.all(64),
+          child: Center(child: CircularProgressIndicator(strokeWidth: 1.8)),
         );
       }
       if (snap.error != null && m == null) {
@@ -431,62 +457,63 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         );
       }
 
-      final tokenSpark = [
-        for (final p in trendPoints) p.metrics.realUsage.toDouble(),
-      ];
-      final costSpark = [
-        for (final p in trendPoints) p.metrics.estimatedCostUsd ?? 0.0,
-      ];
-      final hitSpark = [
-        for (final p in trendPoints) (p.metrics.cacheHitRate ?? 0.0) * 100.0,
-      ];
-      final eventSpark = [
-        for (final p in trendPoints) p.metrics.eventCount.toDouble(),
-      ];
-
-      final kpis = <Widget>[
-        KpiMetricCard(
-          label: '真实用量',
-          value: formatTokens(m.realUsage, empty: '0'),
-          icon: Icons.toll_rounded,
-          accent: c.primary,
-          sparkline: tokenSpark,
-          subtext: '${formatCompactInt(m.realUsage)} tokens',
-        ),
-        KpiMetricCard(
-          label: '估算费用',
-          value: formatUsd(m.estimatedCostUsd, priced: m.priced),
-          icon: Icons.payments_outlined,
-          accent: c.agentOpencode,
-          sparkline: costSpark,
-          subtext: m.priced ? '实报优先 + 公开价估算' : '含未定价模型',
-        ),
-        KpiMetricCard(
-          label: '缓存命中率',
-          value: formatPercent(m.cacheHitRate),
-          icon: Icons.bolt_rounded,
-          accent: c.done,
-          progress: m.cacheHitRate,
-          sparkline: hitSpark,
-          subtext: '命中 ${formatTokens(m.cacheHitTokens, empty: '0')}',
-        ),
-        KpiMetricCard(
-          label: '调用事件',
-          value: formatCompactInt(m.eventCount),
-          icon: Icons.layers_outlined,
-          accent: c.agentPi,
-          sparkline: eventSpark,
-          sparklineAsBar: true,
-          subtext:
-              '入 ${formatTokens(m.inputTokens, empty: '0')} · 出 ${formatTokens(m.outputTotal, empty: '0')}',
-        ),
-      ];
+      final metricStrip = MetricStrip(
+        items: [
+          MetricStripItem(
+            label: '真实用量',
+            value: formatTokens(m.realUsage, empty: '0'),
+            accent: c.primary,
+            subtext: '${formatCompactInt(m.realUsage)} tokens',
+          ),
+          MetricStripItem(
+            label: '估算费用',
+            value: formatUsd(m.estimatedCostUsd, priced: m.priced),
+            accent: c.agentOpencode,
+            badge: m.priced ? null : '部分未定价',
+            subtext: m.priced ? '实报优先 + 公开价估算' : '其余按已定价模型汇总',
+          ),
+          MetricStripItem(
+            label: '缓存命中率',
+            value: formatPercent(m.cacheHitRate),
+            accent: c.done,
+            progress: m.cacheHitRate,
+            subtext: '命中 ${formatTokens(m.cacheHitTokens, empty: '0')}',
+          ),
+          MetricStripItem(
+            label: '调用事件',
+            value: formatCompactInt(m.eventCount),
+            accent: c.agentPi,
+            badge: '查看明细 ›',
+            subtext:
+                '入 ${formatTokens(m.inputTokens, empty: '0')} · 出 ${formatTokens(m.outputTotal, empty: '0')}',
+            onTap: () {
+              final mappedRange = switch (q.preset) {
+                UsageRangePreset.today => UsageEventsRange.today,
+                UsageRangePreset.day1 => UsageEventsRange.day1,
+                UsageRangePreset.day7 => UsageEventsRange.day7,
+                UsageRangePreset.day30 => UsageEventsRange.day30,
+                UsageRangePreset.all => UsageEventsRange.all,
+                UsageRangePreset.custom => UsageEventsRange.custom,
+              };
+              navigateToRequestRecords(
+                context,
+                ref,
+                range: mappedRange,
+                customFrom: q.customFrom,
+                customTo: q.customTo,
+                machineId: q.machineId ?? '',
+                agent: q.agent ?? '',
+              );
+            },
+          ),
+        ],
+      );
 
       final trendCard = UsageTrendChartCard(
         title: q.trendByHour
-            ? '用量趋势（按小时）'
-            : (q.trendBucketed ? '用量趋势（分桶）' : '用量趋势（按天）'),
-        subtitle: snap.fromCache ? '展示本地缓存 · 可点右上角刷新' : '已按本地时区对齐 · 支持堆叠流与缩放',
+            ? '消耗趋势 · 按小时'
+            : (q.trendBucketed ? '消耗趋势 · 分桶' : '消耗趋势 · 按天'),
+        subtitle: null,
         points: trendPoints,
         height: expanded ? 256 : 220,
         expandHeight: expanded,
@@ -497,90 +524,24 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         expandHeight: expanded,
       );
 
-      final heatmapCard = ActivityHeatmapCard(
-        data: snap.heatmap,
-        isDesktop: wide,
-        onSelectDay: (day, _) => _drillDownDay(day, q),
-      );
-
       final groupToggle = SegmentedToggle<String>(
         compact: true,
         value: q.groupBy,
         options: const [
-          ('session', '会话'),
           ('model', '模型'),
           ('agent', '渠道'),
+          ('session', '会话'),
           ('project', '项目'),
           ('machine', '设备'),
         ],
         onChanged: (v) => _apply(q.copyWith(groupBy: v)),
       );
 
-      final groupLabel = switch (q.groupBy) {
-        'model' => '按模型',
-        'machine' => '按设备',
-        'agent' => '按渠道',
-        'project' => '按项目',
-        'session' => '按会话',
-        _ => q.groupBy,
-      };
-
-      final donutDistributionCard = DashboardCard(
-        title: '多维占比分布',
-        subtitle: '点击或悬停分片查看占比',
-        trailing: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
-          decoration: BoxDecoration(
-            color: c.primarySoft,
-            borderRadius: BorderRadius.circular(6),
-          ),
-          child: Text(
-            groupLabel,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w700,
-              color: c.primary,
-            ),
-          ),
-        ),
-        expandChild: true,
-        child: Center(
-          child: DonutDistributionChart(
-            slices: slices,
-            centerTitle: '总消耗',
-            centerValue: formatTokens(m.realUsage, empty: '0'),
-            size: 162,
-          ),
-        ),
-      );
-
-      final rankedListCard = DashboardCard(
-        title: '消耗排行明细',
-        subtitle: q.groupBy == 'session'
-            ? '共 ${groups.length} 个主会话 · 展开后可直达会话详情'
-            : '共 ${groups.length} 项 · 展开可查看细项并筛选关联历史会话',
-        trailing: groupToggle,
-        expandChild: true,
-        child: SingleChildScrollView(
-          physics: const BouncingScrollPhysics(),
-          child: RankedBreakdownList(
-            groups: groups,
-            groupBy: q.groupBy,
-            onOpenSession: (g) {
-              if (g.sessionMeta != null) {
-                _openSessionMeta(g.sessionMeta!);
-              }
-            },
-            onDrillDown: (g) => _drillDownGroup(g, q, machines),
-          ),
-        ),
-      );
-
       final breakdownCard = DashboardCard(
-        title: '多维分布与排行',
+        title: '分布排行',
         subtitle: q.groupBy == 'session'
-            ? '共 ${groups.length} 个主会话 · 子代理已自动归并'
-            : '共 ${groups.length} 项 · 展开可下钻关联历史会话',
+            ? '共 ${groups.length} 个主会话 · 子代理已自动归并，点击行可展开或直达详情'
+            : '共 ${groups.length} 项 · 点击行展开令牌构成，点右上箭头下钻历史会话',
         trailing: wide ? groupToggle : null,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -592,15 +553,6 @@ class _UsagePageState extends ConsumerState<UsagePage> {
               ),
               const SizedBox(height: 12),
             ],
-            DonutDistributionChart(
-              slices: slices,
-              centerTitle: '总消耗',
-              centerValue: formatTokens(m.realUsage, empty: '0'),
-              size: wide ? 148 : 124,
-            ),
-            const SizedBox(height: 16),
-            Divider(height: 1, color: c.divider),
-            const SizedBox(height: 12),
             RankedBreakdownList(
               groups: groups,
               groupBy: q.groupBy,
@@ -615,78 +567,32 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         ),
       );
 
+      final heatmapCard = ActivityHeatmapCard(
+        data: snap.heatmap,
+        isDesktop: wide,
+        onSelectDay: (day, _) => _drillDownDay(day, q),
+      );
+
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (expanded)
-            SizedBox(
-              height: 116,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (var i = 0; i < kpis.length; i++) ...[
-                    if (i > 0) const SizedBox(width: 12),
-                    Expanded(child: kpis[i]),
-                  ],
-                ],
-              ),
-            )
-          else
-            Column(
-              children: [
-                SizedBox(
-                  height: 110,
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Expanded(child: kpis[0]),
-                      const SizedBox(width: 10),
-                      Expanded(child: kpis[1]),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 10),
-                SizedBox(
-                  height: 110,
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Expanded(child: kpis[2]),
-                      const SizedBox(width: 10),
-                      Expanded(child: kpis[3]),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          const SizedBox(height: 12),
-          TokenCompositionCard(metrics: m),
-          const SizedBox(height: 14),
+          metricStrip,
+          const SizedBox(height: 16),
           if (expanded) ...[
             SizedBox(
-              height: 396,
+              height: 368,
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Expanded(flex: 8, child: trendCard),
-                  const SizedBox(width: 14),
+                  const SizedBox(width: 16),
                   Expanded(flex: 4, child: cacheCard),
                 ],
               ),
             ),
-            const SizedBox(height: 14),
-            SizedBox(
-              height: 396,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(flex: 7, child: rankedListCard),
-                  const SizedBox(width: 14),
-                  Expanded(flex: 5, child: donutDistributionCard),
-                ],
-              ),
-            ),
-            const SizedBox(height: 14),
+            const SizedBox(height: 16),
+            breakdownCard,
+            const SizedBox(height: 16),
             heatmapCard,
           ] else ...[
             trendCard,
@@ -706,10 +612,10 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         parent: BouncingScrollPhysics(),
       ),
       padding: EdgeInsets.fromLTRB(
-        wide ? 22 : 14,
-        14,
-        wide ? 22 : 14,
-        28,
+        wide ? 24 : 14,
+        16,
+        wide ? 24 : 14,
+        32,
       ),
       child: Align(
         alignment: Alignment.topCenter,
@@ -731,7 +637,7 @@ class _UsagePageState extends ConsumerState<UsagePage> {
               child: wide
                   ? scrollBody
                   : RefreshIndicator(
-                      color: c.primary,
+                      color: c.textPrimary,
                       onRefresh: () => ref
                           .read(usageRepositoryProvider.notifier)
                           .refresh(forceNetwork: true),
@@ -775,13 +681,13 @@ class _UsagePopupFilter<T> extends StatelessWidget {
         for (final (v, text) in items)
           PopupMenuItem<T>(
             value: v,
-            height: 36,
+            height: 34,
             child: Row(
               children: [
                 if (v == value)
-                  Icon(Icons.check_rounded, size: 15, color: c.primary)
+                  Icon(Icons.check_rounded, size: 14, color: c.textPrimary)
                 else
-                  const SizedBox(width: 15),
+                  const SizedBox(width: 14),
                 const SizedBox(width: 8),
                 Flexible(
                   child: Text(
@@ -790,8 +696,8 @@ class _UsagePopupFilter<T> extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 12.5,
                       fontWeight:
-                          v == value ? FontWeight.w700 : FontWeight.w500,
-                      color: v == value ? c.primary : c.textPrimary,
+                          v == value ? FontWeight.w600 : FontWeight.w400,
+                      color: c.textPrimary,
                     ),
                   ),
                 ),
@@ -800,32 +706,33 @@ class _UsagePopupFilter<T> extends StatelessWidget {
           ),
       ],
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        height: 29,
+        padding: const EdgeInsets.symmetric(horizontal: 9),
         decoration: BoxDecoration(
-          color: c.surfaceSubtle,
-          borderRadius: BorderRadius.circular(8),
+          color: c.card,
+          borderRadius: BorderRadius.circular(6),
           border: Border.all(color: c.border),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 14, color: c.textSecondary),
+            Icon(icon, size: 13.5, color: c.textTertiary),
             const SizedBox(width: 5),
             ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 112),
+              constraints: const BoxConstraints(maxWidth: 108),
               child: Text(
                 label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   fontSize: 12,
-                  fontWeight: FontWeight.w600,
+                  fontWeight: FontWeight.w500,
                   color: c.textPrimary,
                 ),
               ),
             ),
-            const SizedBox(width: 3),
-            Icon(Icons.expand_more_rounded, size: 15, color: c.textTertiary),
+            const SizedBox(width: 2),
+            Icon(Icons.expand_more_rounded, size: 14, color: c.textTertiary),
           ],
         ),
       ),

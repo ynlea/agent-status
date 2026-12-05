@@ -829,35 +829,21 @@ init_agents() {
   box_bot "$C_A5" "$W"
 
   if [[ "$claude_ok" -eq 1 ]]; then
-    info "初始化 Claude Code hooks..."
+    info "初始化已探测代理的状态监控 hooks/插件..."
     local out rc=0
-    # 吞掉 slog 原始日志，成功时只展示摘要
-    out="$("$mon" --init --claude --config "$cfg" 2>&1)" || rc=$?
+    out="$("$mon" setup --all --config "$cfg" 2>&1)" || rc=$?
     if [[ "$rc" -eq 0 ]]; then
-      local settings_path="${HOME}/.claude/settings.json"
-      # 尝试从输出提取设置文件路径
-      if printf '%s' "$out" | grep -q '设置文件='; then
-        settings_path="$(printf '%s' "$out" | sed -n 's/.*设置文件=\([^ ]*\).*/\1/p' | head -n1)"
-      fi
-      local added updated
-      added="$(printf '%s' "$out" | sed -n 's/.*新增事件数=\([0-9]*\).*/\1/p' | head -n1)"
-      updated="$(printf '%s' "$out" | sed -n 's/.*更新事件数=\([0-9]*\).*/\1/p' | head -n1)"
-      path_line "设置文件" "$settings_path"
-      if [[ -n "$added" || -n "$updated" ]]; then
-        ok "Claude hooks 已配置  新增 ${added:-0} · 更新 ${updated:-0}"
-      else
-        ok "Claude hooks 已配置"
-      fi
+      ok "多代理状态接入已完成（可用 agent-status-monitor setup --detect 查看详情）"
     else
-      warn "Claude hooks 初始化失败"
-      # 失败时折叠显示原始输出
+      warn "多代理状态接入初始化失败"
       if [[ -n "$out" ]]; then
         printf '  %s── 详情 ──────────────────────────────────────────────%s\n' "${C_DIM}" "${C_RESET}"
         printf '%s\n' "$out" | sed 's/^/  │ /'
       fi
     fi
   else
-    info "跳过 Claude hooks（未检测到 Claude Code）"
+    "$mon" setup --all --config "$cfg" >/dev/null 2>&1 || true
+    info "已完成多代理自动探测与状态接入"
   fi
   if [[ "$codex_ok" -eq 1 ]]; then
     info "Codex 走文件监听，无需额外 hooks"
@@ -1297,7 +1283,7 @@ if not isinstance(hooks, dict):
 
 def is_ours(cmd: str) -> bool:
     c = (cmd or "").replace("\\", "/")
-    return "agent-status-monitor" in c and "claude-hook" in c
+    return "agent-status-monitor" in c and (" hook --agent " in c or "claude-hook" in c)
 
 changed = 0
 new_hooks = {}

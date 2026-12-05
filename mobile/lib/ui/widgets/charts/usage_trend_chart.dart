@@ -281,21 +281,18 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
       };
 
   List<String> _orderedAgents() {
-    const known = ['claude', 'codex', 'pi', 'opencode'];
-    final present = <String>{};
+    final totals = <String, double>{};
     for (final p in widget.points) {
       for (final e in p.byAgent.entries) {
-        if (e.value.realUsage > 0 || e.value.eventCount > 0) {
-          present.add(e.key);
+        final v = e.value.realUsage.toDouble();
+        if (v > 0 || e.value.eventCount > 0) {
+          totals[e.key] = (totals[e.key] ?? 0) + v;
         }
       }
     }
-    return [
-      for (final a in known)
-        if (present.contains(a)) a,
-      for (final a in present)
-        if (!known.contains(a)) a,
-    ];
+    final list = totals.keys.toList()
+      ..sort((a, b) => (totals[b] ?? 0).compareTo(totals[a] ?? 0));
+    return list.take(6).toList();
   }
 
   ({double total, double peak, double avg, int activeSlots}) _computeStats() {
@@ -354,16 +351,26 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
       subtitle: widget.subtitle,
       expandChild: widget.expandHeight,
       trailing: widget.allowControls
-          ? SegmentedToggle<UsageTrendStyle>(
-              compact: true,
-              value: effectiveStyle,
-              options: [
-                const (UsageTrendStyle.area, '面积'),
-                const (UsageTrendStyle.bar, '柱状'),
-                if (canStack) const (UsageTrendStyle.stackedArea, '堆叠流'),
-                if (canStack) const (UsageTrendStyle.stackedAgent, '堆叠柱'),
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (widget.points.isNotEmpty) ...[
+                  Text(
+                    '峰值 ${_formatVal(stats.peak)} · 均值 ${_formatVal(stats.avg)}',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: c.textTertiary,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                ],
+                _ChartStyleIconToggle(
+                  value: effectiveStyle,
+                  canStack: canStack,
+                  onChanged: (v) => setState(() => _style = v),
+                ),
               ],
-              onChanged: (v) => setState(() => _style = v),
             )
           : null,
       child: Column(
@@ -371,60 +378,42 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
         mainAxisSize: widget.expandHeight ? MainAxisSize.max : MainAxisSize.min,
         children: [
           if (widget.allowControls) ...[
-            Row(
-              children: [
-                Expanded(
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        FilterPill(
-                          label: '真实用量',
-                          selected: _metric == UsageTrendMetric.tokens,
-                          onTap: () =>
-                              setState(() => _metric = UsageTrendMetric.tokens),
-                        ),
-                        const SizedBox(width: 6),
-                        FilterPill(
-                          label: '估算费用',
-                          selected: _metric == UsageTrendMetric.cost,
-                          onTap: () =>
-                              setState(() => _metric = UsageTrendMetric.cost),
-                        ),
-                        const SizedBox(width: 6),
-                        FilterPill(
-                          label: '事件数',
-                          selected: _metric == UsageTrendMetric.events,
-                          onTap: () =>
-                              setState(() => _metric = UsageTrendMetric.events),
-                        ),
-                        const SizedBox(width: 6),
-                        FilterPill(
-                          label: '缓存命中率',
-                          selected: _metric == UsageTrendMetric.hitRate,
-                          onTap: () => setState(
-                            () => _metric = UsageTrendMetric.hitRate,
-                          ),
-                        ),
-                      ],
+            // 极简下划线指标切换条（Vercel 风格，取代成排边框药丸）
+            Container(
+              decoration: BoxDecoration(
+                border: Border(bottom: BorderSide(color: c.divider)),
+              ),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    _UnderlineMetricTab(
+                      label: '真实用量',
+                      selected: _metric == UsageTrendMetric.tokens,
+                      onTap: () =>
+                          setState(() => _metric = UsageTrendMetric.tokens),
                     ),
-                  ),
+                    _UnderlineMetricTab(
+                      label: '估算费用',
+                      selected: _metric == UsageTrendMetric.cost,
+                      onTap: () =>
+                          setState(() => _metric = UsageTrendMetric.cost),
+                    ),
+                    _UnderlineMetricTab(
+                      label: '调用事件',
+                      selected: _metric == UsageTrendMetric.events,
+                      onTap: () =>
+                          setState(() => _metric = UsageTrendMetric.events),
+                    ),
+                    _UnderlineMetricTab(
+                      label: '缓存命中率',
+                      selected: _metric == UsageTrendMetric.hitRate,
+                      onTap: () =>
+                          setState(() => _metric = UsageTrendMetric.hitRate),
+                    ),
+                  ],
                 ),
-                if (widget.points.isNotEmpty) ...[
-                  const SizedBox(width: 10),
-                  _StatInlineBadge(
-                    label: '峰值',
-                    value: _formatVal(stats.peak),
-                    accent: accent,
-                  ),
-                  const SizedBox(width: 6),
-                  _StatInlineBadge(
-                    label: '均值',
-                    value: _formatVal(stats.avg),
-                    accent: c.textSecondary,
-                  ),
-                ],
-              ],
+              ),
             ),
             const SizedBox(height: 10),
           ],
@@ -525,27 +514,20 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
             yValueMapper: (p, _) => p.valueOf(_metric),
             splineType: SplineType.monotonic,
             borderColor: accent,
-            borderWidth: 2.4,
+            borderWidth: 1.8,
             borderDrawMode: BorderDrawMode.top,
             gradient: LinearGradient(
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
-              stops: const [0.0, 0.58, 1.0],
+              stops: const [0.0, 0.72, 1.0],
               colors: [
-                accent.withValues(alpha: c.isDark ? 0.36 : 0.25),
-                accent.withValues(alpha: c.isDark ? 0.11 : 0.07),
+                accent.withValues(alpha: c.isDark ? 0.22 : 0.14),
+                accent.withValues(alpha: c.isDark ? 0.05 : 0.03),
                 accent.withValues(alpha: 0.0),
               ],
             ),
-            markerSettings: MarkerSettings(
-              isVisible: widget.points.length <= 14,
-              width: 6,
-              height: 6,
-              color: c.card,
-              borderColor: accent,
-              borderWidth: 2,
-            ),
-            animationDuration: 520,
+            markerSettings: const MarkerSettings(isVisible: false),
+            animationDuration: 360,
           ),
         ],
       UsageTrendStyle.bar => [
@@ -554,17 +536,10 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
             dataSource: widget.points,
             xValueMapper: (p, _) => p.label,
             yValueMapper: (p, _) => p.valueOf(_metric),
-            width: 0.6,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(6)),
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                accent,
-                accent.withValues(alpha: c.isDark ? 0.58 : 0.68),
-              ],
-            ),
-            animationDuration: 460,
+            width: 0.56,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(3)),
+            color: accent.withValues(alpha: c.isDark ? 0.88 : 0.85),
+            animationDuration: 340,
           ),
         ],
       UsageTrendStyle.stackedArea => [
@@ -575,17 +550,17 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
               xValueMapper: (p, _) => p.label,
               yValueMapper: (p, _) => p.agentValueOf(agent, _metric),
               borderColor: c.agentColor(agent),
-              borderWidth: 1.8,
+              borderWidth: 1.5,
               borderDrawMode: BorderDrawMode.top,
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
                 colors: [
-                  c.agentColor(agent).withValues(alpha: c.isDark ? 0.42 : 0.34),
-                  c.agentColor(agent).withValues(alpha: c.isDark ? 0.09 : 0.06),
+                  c.agentColor(agent).withValues(alpha: c.isDark ? 0.30 : 0.22),
+                  c.agentColor(agent).withValues(alpha: 0.02),
                 ],
               ),
-              animationDuration: 520,
+              animationDuration: 360,
             ),
         ],
       UsageTrendStyle.stackedAgent => [
@@ -595,12 +570,12 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
               dataSource: widget.points,
               xValueMapper: (p, _) => p.label,
               yValueMapper: (p, _) => p.agentValueOf(agents[i], _metric),
-              width: 0.62,
+              width: 0.56,
               color: c.agentColor(agents[i]),
               borderRadius: i == agents.length - 1
-                  ? const BorderRadius.vertical(top: Radius.circular(5))
+                  ? const BorderRadius.vertical(top: Radius.circular(3))
                   : BorderRadius.zero,
-              animationDuration: 460,
+              animationDuration: 340,
             ),
         ],
     };
@@ -639,7 +614,6 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
           majorGridLines: MajorGridLines(
             color: c.divider,
             width: 1,
-            dashArray: const [4, 4],
           ),
           axisLabelFormatter: (AxisLabelRenderDetails details) =>
               ChartAxisLabel(
@@ -685,44 +659,109 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
   }
 }
 
-class _StatInlineBadge extends StatelessWidget {
-  const _StatInlineBadge({
+class _UnderlineMetricTab extends StatelessWidget {
+  const _UnderlineMetricTab({
     required this.label,
-    required this.value,
-    required this.accent,
+    required this.selected,
+    required this.onTap,
   });
 
   final String label;
-  final String value;
-  final Color accent;
+  final bool selected;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    return InkWell(
+      onTap: onTap,
+      hoverColor: Colors.transparent,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(2, 4, 2, 8),
+        margin: const EdgeInsets.only(right: 18),
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(
+              color: selected ? c.textPrimary : Colors.transparent,
+              width: 1.8,
+            ),
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: selected ? c.textPrimary : c.textTertiary,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ChartStyleIconToggle extends StatelessWidget {
+  const _ChartStyleIconToggle({
+    required this.value,
+    required this.canStack,
+    required this.onChanged,
+  });
+
+  final UsageTrendStyle value;
+  final bool canStack;
+  final ValueChanged<UsageTrendStyle> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final options = <(UsageTrendStyle, IconData, String)>[
+      (UsageTrendStyle.area, Icons.show_chart_rounded, '曲线面积'),
+      (UsageTrendStyle.bar, Icons.bar_chart_rounded, '柱状图'),
+      if (canStack)
+        (UsageTrendStyle.stackedAgent, Icons.stacked_bar_chart_rounded, '按渠道堆叠'),
+    ];
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+      padding: const EdgeInsets.all(2),
       decoration: BoxDecoration(
         color: c.surfaceSubtle,
-        borderRadius: BorderRadius.circular(7),
-        border: Border.all(color: c.border.withValues(alpha: 0.8)),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: c.border),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(
-            label,
-            style: TextStyle(fontSize: 10, color: c.textTertiary),
-          ),
-          const SizedBox(width: 4),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w700,
-              color: accent,
-              fontFeatures: kTabularFigures,
+          for (final (style, icon, tip) in options)
+            Tooltip(
+              message: tip,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(4),
+                onTap: () {
+                  if (style != value) onChanged(style);
+                },
+                child: Container(
+                  width: 26,
+                  height: 24,
+                  decoration: BoxDecoration(
+                    color: (value == style ||
+                            (style == UsageTrendStyle.stackedAgent &&
+                                value == UsageTrendStyle.stackedArea))
+                        ? c.card
+                        : Colors.transparent,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  alignment: Alignment.center,
+                  child: Icon(
+                    icon,
+                    size: 14,
+                    color: (value == style ||
+                            (style == UsageTrendStyle.stackedAgent &&
+                                value == UsageTrendStyle.stackedArea))
+                        ? c.textPrimary
+                        : c.textTertiary,
+                  ),
+                ),
+              ),
             ),
-          ),
         ],
       ),
     );

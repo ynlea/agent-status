@@ -8,7 +8,7 @@ import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 import 'brand_mark.dart';
 
-/// 统一数据卡片容器：14px 圆角 + 1px 细描边 + 克制漫反射投影；支持等高拉伸。
+/// 极简观测台数据面板（Vercel 风格）：8px 利落圆角 + 1px 细描边 + 零投影。
 class DashboardCard extends StatelessWidget {
   const DashboardCard({
     super.key,
@@ -20,6 +20,7 @@ class DashboardCard extends StatelessWidget {
     this.backgroundColor,
     this.borderColor,
     this.expandChild = false,
+    this.headerDivider = false,
   });
 
   final Widget child;
@@ -30,6 +31,7 @@ class DashboardCard extends StatelessWidget {
   final Color? backgroundColor;
   final Color? borderColor;
   final bool expandChild;
+  final bool headerDivider;
 
   @override
   Widget build(BuildContext context) {
@@ -38,17 +40,8 @@ class DashboardCard extends StatelessWidget {
       padding: padding,
       decoration: BoxDecoration(
         color: backgroundColor ?? c.card,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(8),
         border: Border.all(color: borderColor ?? c.border),
-        boxShadow: c.isDark
-            ? null
-            : [
-                BoxShadow(
-                  color: c.shadow,
-                  blurRadius: 10,
-                  offset: const Offset(0, 2),
-                ),
-              ],
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -68,9 +61,10 @@ class DashboardCard extends StatelessWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
                             color: c.textPrimary,
+                            letterSpacing: -0.2,
                           ),
                         ),
                         if (subtitle != null && subtitle!.isNotEmpty) ...[
@@ -89,16 +83,232 @@ class DashboardCard extends StatelessWidget {
                     ),
                   ),
                 if (trailing != null) ...[
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 10),
                   trailing!,
                 ],
               ],
             ),
-            const SizedBox(height: 12),
+            if (headerDivider) ...[
+              const SizedBox(height: 12),
+              Divider(height: 1, color: c.divider),
+              const SizedBox(height: 12),
+            ] else
+              const SizedBox(height: 12),
           ],
           if (expandChild) Expanded(child: child) else child,
         ],
       ),
+    );
+  }
+}
+
+/// 方案 A 核心组件：Vercel / Stripe 一体化细线大数字指标带（无冗余图标盒，用 1px 细线分隔）。
+class MetricStripItem {
+  const MetricStripItem({
+    required this.label,
+    required this.value,
+    this.subtext,
+    this.badge,
+    this.badgeColor,
+    this.badgeBg,
+    this.accent,
+    this.progress,
+    this.onTap,
+  });
+
+  final String label;
+  final String value;
+  final String? subtext;
+  final String? badge;
+  final Color? badgeColor;
+  final Color? badgeBg;
+  final Color? accent;
+  final double? progress;
+  final VoidCallback? onTap;
+}
+
+class MetricStrip extends StatelessWidget {
+  const MetricStrip({
+    super.key,
+    required this.items,
+  });
+
+  final List<MetricStripItem> items;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final wide = isWideLayout(context);
+
+    Widget buildCell(MetricStripItem item) {
+      final inner = Padding(
+        padding: EdgeInsets.fromLTRB(
+          wide ? 18 : 14,
+          wide ? 15 : 12,
+          wide ? 18 : 14,
+          wide ? 14 : 11,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                if (item.accent != null) ...[
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: item.accent,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                Expanded(
+                  child: Text(
+                    item.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                ),
+                if (item.badge != null && item.badge!.isNotEmpty) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 1.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: item.badgeBg ?? c.surfaceSubtle,
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: Text(
+                      item.badge!,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: kTabularFigures,
+                        color: item.badgeColor ?? c.textSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              item.value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: wide ? 28 : 22,
+                fontWeight: FontWeight.w700,
+                color: c.textPrimary,
+                height: 1.08,
+                letterSpacing: -0.9,
+                fontFeatures: kTabularFigures,
+              ),
+            ),
+            const SizedBox(height: 7),
+            if (item.progress != null) ...[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(2),
+                child: LinearProgressIndicator(
+                  value: item.progress!.clamp(0.0, 1.0),
+                  minHeight: 2.5,
+                  backgroundColor: c.surfaceSubtle,
+                  valueColor: AlwaysStoppedAnimation<Color>(
+                    item.accent ?? c.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 5),
+            ],
+            Text(
+              (item.subtext != null && item.subtext!.isNotEmpty)
+                  ? item.subtext!
+                  : ' ',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                color: c.textTertiary,
+                fontFeatures: kTabularFigures,
+              ),
+            ),
+          ],
+        ),
+      );
+
+      if (item.onTap == null) return inner;
+      return Material(
+        color: Colors.transparent,
+        child: InkWell(
+          hoverColor: c.surfaceSubtle.withValues(alpha: 0.7),
+          onTap: item.onTap,
+          child: inner,
+        ),
+      );
+    }
+
+    if (wide || items.length <= 2) {
+      return Container(
+        decoration: BoxDecoration(
+          color: c.card,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: c.border),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < items.length; i++) ...[
+                if (i > 0) Container(width: 1, color: c.divider),
+                Expanded(child: buildCell(items[i])),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    // 移动端：干净的 2×2 细线拼格
+    final rows = <Widget>[];
+    for (var i = 0; i < items.length; i += 2) {
+      if (i > 0) rows.add(Divider(height: 1, color: c.divider));
+      final first = items[i];
+      final second = i + 1 < items.length ? items[i + 1] : null;
+      rows.add(
+        IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(child: buildCell(first)),
+              if (second != null) ...[
+                Container(width: 1, color: c.divider),
+                Expanded(child: buildCell(second)),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+    return Container(
+      decoration: BoxDecoration(
+        color: c.card,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: c.border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(children: rows),
     );
   }
 }
@@ -569,7 +779,7 @@ class AgentBadge extends StatelessWidget {
   }
 }
 
-/// 通用圆角分段切换条（用于时间跨度、图表形态、维度切换等）。
+/// 通用圆角分段切换条（Vercel / Linear 风格：凹陷灰底 + 高对比纯白/纯黑激活块）。
 class SegmentedToggle<T> extends StatelessWidget {
   const SegmentedToggle({
     super.key,
@@ -591,7 +801,7 @@ class SegmentedToggle<T> extends StatelessWidget {
       padding: const EdgeInsets.all(2),
       decoration: BoxDecoration(
         color: c.surfaceSubtle,
-        borderRadius: BorderRadius.circular(9),
+        borderRadius: BorderRadius.circular(7),
         border: Border.all(color: c.border),
       ),
       child: Row(
@@ -599,35 +809,29 @@ class SegmentedToggle<T> extends StatelessWidget {
         children: [
           for (final (key, label) in options)
             InkWell(
-              borderRadius: BorderRadius.circular(7),
+              borderRadius: BorderRadius.circular(5),
               onTap: () {
                 if (key != value) onChanged(key);
               },
               child: AnimatedContainer(
-                duration: const Duration(milliseconds: 140),
+                duration: const Duration(milliseconds: 120),
                 padding: EdgeInsets.symmetric(
                   horizontal: compact ? 8 : 10,
-                  vertical: compact ? 4 : 5,
+                  vertical: compact ? 3.5 : 4.5,
                 ),
                 decoration: BoxDecoration(
                   color: key == value ? c.card : Colors.transparent,
-                  borderRadius: BorderRadius.circular(7),
-                  boxShadow: key == value
-                      ? [
-                          BoxShadow(
-                            color: c.shadow,
-                            blurRadius: 4,
-                            offset: const Offset(0, 1),
-                          ),
-                        ]
-                      : null,
+                  borderRadius: BorderRadius.circular(5),
+                  border: key == value
+                      ? Border.all(color: c.border.withValues(alpha: 0.9))
+                      : Border.all(color: Colors.transparent),
                 ),
                 child: Text(
                   label,
                   style: TextStyle(
                     fontSize: compact ? 11 : 12,
                     fontWeight:
-                        key == value ? FontWeight.w700 : FontWeight.w500,
+                        key == value ? FontWeight.w600 : FontWeight.w500,
                     color: key == value ? c.textPrimary : c.textSecondary,
                   ),
                 ),
@@ -639,7 +843,7 @@ class SegmentedToggle<T> extends StatelessWidget {
   }
 }
 
-/// 轻巧筛选胶囊。
+/// 极简黑白高对比筛选胶囊（Vercel 风格）。
 class FilterPill extends StatelessWidget {
   const FilterPill({
     super.key,
@@ -660,19 +864,18 @@ class FilterPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.qingya;
     return Material(
-      color: selected ? c.primarySoft : c.card,
-      borderRadius: BorderRadius.circular(8),
+      color: selected ? c.textPrimary : c.card,
+      borderRadius: BorderRadius.circular(6),
       child: InkWell(
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(6),
+        hoverColor: selected ? null : c.surfaceSubtle,
         onTap: onTap,
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(6),
             border: Border.all(
-              color: selected
-                  ? c.primary.withValues(alpha: 0.45)
-                  : c.border,
+              color: selected ? c.textPrimary : c.border,
             ),
           ),
           child: Row(
@@ -693,8 +896,8 @@ class FilterPill extends StatelessWidget {
                 label,
                 style: TextStyle(
                   fontSize: 12,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                  color: selected ? c.primary : c.textSecondary,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected ? c.card : c.textSecondary,
                 ),
               ),
               if (count != null) ...[
@@ -703,9 +906,11 @@ class FilterPill extends StatelessWidget {
                   '$count',
                   style: TextStyle(
                     fontSize: 11,
-                    fontWeight: FontWeight.w700,
+                    fontWeight: FontWeight.w600,
                     fontFeatures: kTabularFigures,
-                    color: selected ? c.primary : c.textTertiary,
+                    color: selected
+                        ? c.card.withValues(alpha: 0.78)
+                        : c.textTertiary,
                   ),
                 ),
               ],

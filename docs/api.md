@@ -258,7 +258,7 @@ Pre-shared key required on all routes. Used for monitor remote management comman
 
 ### App
 
-- `POST /api/v1/machines/{id}/commands` — enqueue monitor remote management command (`get_usage_config` / `update_usage_config` / `rescan_usage` / `self_update`)
+- `POST /api/v1/machines/{id}/commands` — enqueue monitor remote management command (`get_usage_config` / `update_usage_config` / `rescan_usage` / `get_status_config` / `setup_status_hooks` / `self_update`)
 - `GET /api/v1/commands/{id}` — poll status (`queued|running|succeeded|failed|timed_out|cancelled`) and `result_json`
 
 ## Token Usage Statistics (v1)
@@ -267,6 +267,7 @@ Pre-shared key required on all routes. Used for monitor remote management comman
 - `GET /api/v1/usage/summary` — aggregated token volume & USD cost estimate (`from`, `to`, optional `machine_id`, `agent`, `model`). Applies provider-reported cost priority, 5m vs 1h cache-write pricing, and `>128k` / `>200k` long-context tiered rates.
 - `GET /api/v1/usage/breakdown` — grouped breakdown (`group_by`: `model` | `agent` | `machine` | `project` | `session` | `day` | `hour` | `day_agent` | `hour_agent`). When `group_by=session`, subagents are rolled up into their root session and each group includes `session_meta` (`title`, `cwd`, `duration_sec`, `turn_count`, `subagent_count`, `first_at`, `last_at`).
 - `GET /api/v1/usage/session` — per-session token & cost detail (automatically rolls in child events matching `parent_session_id`), returning durable `meta` (`machine_name`, `title`, `cwd`, `first_at`, `last_at`, `duration_sec`, `turn_count`, `subagent_count`, `parent_session_id`, `models`), `summary`, `models`, `subagents` breakdown, and bucketed `series`.
+- `GET /api/v1/usage/events` — cursor-paginated per-call usage records across devices and channels (`from`, `to`, `machine_id`, `agent`, `model`, `session_id`, `q`, `limit` default 50 max 200, opaque `cursor`). Initial page (empty cursor) also returns `total` and filtered `summary`; each item includes token breakdown, `cache_hit_rate`, `estimated_cost_usd`, `cost_source` (`reported|estimated|unpriced`), `prompt_tier`, `duration_ms`, and resolved `machine_name` / `session_title` / `cwd`.
 - `GET /api/v1/sessions/history` — paginated full historical sessions index backed by SQLite `WAL` materialized `session_rollups` + `FTS5 trigram` search. Query params: `q` (title / cwd / session_id / machine / model), `machine_id`, `agent`, `from` / `to` (RFC3339), `sort` (`last_at` | `real_usage` | `cost` | `duration`), `rollup_subagents` (`true` default | `false`), `limit` (default 30, max 100), `offset`. Returns `{ items, total, limit, offset, has_more }`.
 
 Pricing sync on server (`cmd/server`):
@@ -294,6 +295,14 @@ Uses `/api/v1/machines/{id}/commands`, `/api/v1/monitor/ws`, `/api/v1/commands/p
 - `get_usage_config` — returns current monitor `version`, `os`, `arch`, `usage_enabled`, `usage_disabled_agents`, `usage_wsl_mode`, and `usage_dirs` in `result_json`.
 - `update_usage_config` — updates `usage_disabled_agents`, `usage_wsl_mode`, `usage_dirs`, persists atomically to `monitor.json`, and reloads `UsageSyncer` (optional `reset_cursors: true`).
 - `rescan_usage` — clears local usage cursors & baselines and triggers full historical backfill (server deduplicates idempotently).
+- `get_status_config` — returns local `markers_dir`, decoupled `status_disabled_agents` / `status_modes`, and the full 26-agent probe matrix (`installed`, `hook_installed`, `paradigm`, `capabilities`, `config_path`).
+- `setup_status_hooks` — updates `status_disabled_agents` / `status_modes` (persisted atomically to `monitor.json`) and runs safe idempotent hook/plugin install (`install_all`, `install_agents`) or uninstall (`uninstall_agents`) with automatic timestamped backups, reloading `StateEngine`.
 - `self_update` — downloads target OS/arch binary from central server proxy (`/api/v1/releases/download`), verifies `SHA-256`, atomically swaps executable with `.bak` auto-rollback on error, reports `succeeded`, and exits cleanly for supervisor/systemd restart.
+
+### Session Status Extensions (`Session` & `NotificationPayload`)
+
+- Optional backward-compatible fields `confidence` (`"exact"` | `"inferred"`) and `attention_reason` (short human-readable confirm reason such as `等待命令审批` / `等待用户提问` / `等待方案审批`).
+- Pure file/WAL inferred channels (`confidence: "inferred"`) only transition `working <-> idle` and never fabricate `done` or `confirm`.
+- Subagent rows (`parent_session_id != ""`) remain in `WSSessionUpsert` for detail trees while solo subagent `done` transitions suppress standalone `WSNotification` pushes.
 
 

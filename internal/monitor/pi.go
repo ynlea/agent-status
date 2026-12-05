@@ -12,29 +12,22 @@ import (
 	"github.com/ynlea/agent-status/pkg/apitypes"
 )
 
-// pi working/idle thresholds (mirror the codex file scan, with a shorter
-// working staleness so an ended session flips to idle faster).
+// pi working/idle thresholds for pure passive file scanning (inferred working <-> idle only).
 const (
 	piWorkingStale = 2 * time.Minute
 	piIdleDrop     = 24 * time.Hour
 	piIdleRevive   = 45 * time.Second
-	// piExtTrustWindow bounds how long the realtime extension state is honored
-	// after its last event; past it the scan falls back to local inference
-	// (the extension may be gone / pi not running).
-	piExtTrustWindow = 3 * time.Minute
 )
 
-// ScanPi walks the pi sessions root (~/.pi/agent/sessions) and derives one
-// Session per jsonl file. Sessions are non-invasive: file format only, no
-// hooks or extensions. Pure read; safe for concurrent calls.
+// ScanPi walks the pi sessions root (~/.pi/agent/sessions) and derives inferred
+// working/idle sessions directly from jsonl files. Exact realtime transitions are
+// handled via the unified marker bus (~/.agent-status/markers/pi/) in StateEngine.
 func ScanPi(root string) ([]apitypes.Session, error) {
 	if root == "" {
 		return nil, nil
 	}
 	var sessions []apitypes.Session
-	seen := make(map[string]struct{})
 	now := time.Now().UTC()
-	ext := loadPiExtState()
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -45,41 +38,18 @@ func ScanPi(root string) ([]apitypes.Session, error) {
 		if !strings.HasSuffix(d.Name(), ".jsonl") {
 			return nil
 		}
-		if s, ok := loadPiSession(path, now, ext); ok {
+		if s, ok := loadPiSession(path, now); ok {
 			sessions = append(sessions, s)
-			seen[s.SessionID] = struct{}{}
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	// The extension reports working before pi has flushed the session file.
-	// Keep that partial state in the next full monitor snapshot so the server
-	// does not prune it between the extension report and file creation.
-	for sid, state := range ext {
-		if _, exists := seen[sid]; exists || state == nil || state.UpdatedAt.IsZero() {
-			continue
-		}
-		if now.Sub(state.UpdatedAt) > piExtTrustWindow {
-			continue
-		}
-		sessions = append(sessions, apitypes.Session{
-			Agent:       "pi",
-			SessionID:   sid,
-			DisplayName: state.DisplayName,
-			State:       state.State,
-			Message:     state.Message,
-			Cwd:         state.Cwd,
-			Source:      "pi-ext",
-			UpdatedAt:   state.UpdatedAt.UTC(),
-		})
-	}
 	return sessions, nil
 }
 
-// piSessionState accumulates the minimal per-file state during a stream read
-// (first user message, last assistant text, last activity, session meta).
+// piSessionState accumulates the minimal per-file state during a stream read.
 type piSessionState struct {
 	sessionID     string
 	cwd           string
@@ -135,8 +105,6 @@ func (s *piSessionState) applyLine(line string) {
 	}
 }
 
-// piTextContent joins text blocks from a pi message content field
-// (string or typed blocks; thinking/toolCall blocks are skipped).
 func piTextContent(content interface{}) string {
 	switch c := content.(type) {
 	case string:
@@ -159,9 +127,7 @@ func piTextContent(content interface{}) string {
 	return ""
 }
 
-// loadPiSession streams one pi session file, keeping only the state ScanPi
-// needs; a 600KB+ file is read line-by-line and discarded, not held in memory.
-func loadPiSession(path string, now time.Time, ext map[string]*piExtSessionState) (apitypes.Session, bool) {
+func loadPiSession(path string, now time.Time) (apitypes.Session, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return apitypes.Session{}, false
@@ -186,12 +152,10 @@ func loadPiSession(path string, now time.Time, ext map[string]*piExtSessionState
 			return apitypes.Session{}, false
 		}
 	}
-	// Look the extension state up by the header session id (authoritative),
-	// not the file name, so header/file-name mismatches still coordinate.
-	return st.session(path, fileMod, now, ext[st.sessionID])
+	return st.session(path, fileMod, now)
 }
 
-func (s piSessionState) session(path string, fileMod, now time.Time, ext *piExtSessionState) (apitypes.Session, bool) {
+func (s piSessionState) session(path string, fileMod, now time.Time) (apitypes.Session, bool) {
 	if s.sessionID == "" {
 		return apitypes.Session{}, false
 	}
@@ -203,11 +167,11 @@ func (s piSessionState) session(path string, fileMod, now time.Time, ext *piExtS
 	if now.Sub(anchor) <= piWorkingStale {
 		state = apitypes.StateWorking
 	}
-	// Idle session whose file was just written again flips back to working
-	// immediately (mirrors the codex scan) so a brief activity gap between
-	// ticks does not leave a stale idle state.
 	if state == apitypes.StateIdle && now.Sub(fileMod) <= piIdleRevive {
 		state = apitypes.StateWorking
+	}
+	if state == apitypes.StateIdle && now.Sub(anchor) > piIdleDrop {
+		return apitypes.Session{}, false
 	}
 	display := s.name
 	if display == "" {
@@ -225,71 +189,16 @@ func (s piSessionState) session(path string, fileMod, now time.Time, ext *piExtS
 			message = ShortSummary(s.lastAssistant, defaultSummaryRunes)
 		}
 	}
-	// A fresh realtime extension state overrides the inference: when the
-	// extension reported idle (agent_settled / session_shutdown) the scan
-	// must not flip the session back to working within the staleness window.
-	if ext != nil && !ext.UpdatedAt.IsZero() && now.Sub(ext.UpdatedAt) <= piExtTrustWindow {
-		state = ext.State
-		if ext.Message != "" {
-			message = ext.Message
-		}
-		if ext.DisplayName != "" {
-			display = ext.DisplayName
-		}
-		if ext.Cwd != "" {
-			s.cwd = ext.Cwd
-		}
-		anchor = ext.UpdatedAt
-	} else {
-		// Stale idle sessions are dropped entirely (same policy as codex scan);
-		// ext-managed sessions are exempt (the extension keeps them alive).
-		if state == apitypes.StateIdle && now.Sub(anchor) > piIdleDrop {
-			return apitypes.Session{}, false
-		}
-	}
 	return apitypes.Session{
 		Agent:                "pi",
 		SessionID:            s.sessionID,
 		DisplayName:          display,
 		State:                state,
+		Confidence:           apitypes.ConfidenceInferred,
 		Message:              message,
 		Cwd:                  s.cwd,
 		LastAssistantMessage: s.lastAssistant,
 		Source:               "pi-file",
 		UpdatedAt:            anchor.UTC(),
 	}, true
-}
-
-// piExtSessionState is one session's realtime state written by the pi
-// extension (~/.agent-status/pi-ext-state.json). It is the coordination
-// channel between the live extension and the file scan.
-type piExtSessionState struct {
-	State       apitypes.SessionState `json:"state"`
-	UpdatedAt   time.Time             `json:"updated_at"`
-	DisplayName string                `json:"display_name,omitempty"`
-	Cwd         string                `json:"cwd,omitempty"`
-	Message     string                `json:"message,omitempty"`
-}
-
-func piExtStatePath() string {
-	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, ".agent-status", "pi-ext-state.json")
-	}
-	return "pi-ext-state.json"
-}
-
-// loadPiExtState reads the extension state file. Returns nil when absent or
-// malformed, so the scan degrades gracefully to pure file inference.
-func loadPiExtState() map[string]*piExtSessionState {
-	raw, err := os.ReadFile(piExtStatePath())
-	if err != nil {
-		return nil
-	}
-	var st struct {
-		Sessions map[string]*piExtSessionState `json:"sessions"`
-	}
-	if json.Unmarshal(raw, &st) != nil || len(st.Sessions) == 0 {
-		return nil
-	}
-	return st.Sessions
 }

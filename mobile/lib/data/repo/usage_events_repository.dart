@@ -1,0 +1,664 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+
+import '../../domain/models.dart';
+import '../api/rest_client.dart';
+import '../prefs/settings_store.dart';
+
+enum UsageEventsRange { today, day1, day7, day30, all, custom }
+
+class UsageEventsQueryState {
+  const UsageEventsQueryState({
+    this.range = UsageEventsRange.day1,
+    this.customFrom,
+    this.customTo,
+    this.customDateLabel,
+    this.machineId = '',
+    this.agent = '',
+    this.model = '',
+    this.sessionId = '',
+    this.sessionLabel = '',
+    this.query = '',
+  });
+
+  final UsageEventsRange range;
+  final DateTime? customFrom;
+  final DateTime? customTo;
+  final String? customDateLabel;
+  final String machineId;
+  final String agent;
+  final String model;
+  final String sessionId;
+  final String sessionLabel;
+  final String query;
+
+  bool get hasCustomDate =>
+      range == UsageEventsRange.custom &&
+      (customFrom != null || customTo != null);
+
+  int get activeFilterCount {
+    var count = 0;
+    if (machineId.isNotEmpty) count++;
+    if (agent.isNotEmpty) count++;
+    if (model.isNotEmpty) count++;
+    if (sessionId.isNotEmpty) count++;
+    if (query.trim().isNotEmpty) count++;
+    return count;
+  }
+
+  UsageEventsQueryState copyWith({
+    UsageEventsRange? range,
+    DateTime? customFrom,
+    DateTime? customTo,
+    String? customDateLabel,
+    bool clearCustomDate = false,
+    String? machineId,
+    String? agent,
+    String? model,
+    String? sessionId,
+    String? sessionLabel,
+    bool clearSession = false,
+    String? query,
+  }) {
+    return UsageEventsQueryState(
+      range: range ?? this.range,
+      customFrom: clearCustomDate ? null : (customFrom ?? this.customFrom),
+      customTo: clearCustomDate ? null : (customTo ?? this.customTo),
+      customDateLabel:
+          clearCustomDate ? null : (customDateLabel ?? this.customDateLabel),
+      machineId: machineId ?? this.machineId,
+      agent: agent ?? this.agent,
+      model: model ?? this.model,
+      sessionId: clearSession ? '' : (sessionId ?? this.sessionId),
+      sessionLabel: clearSession ? '' : (sessionLabel ?? this.sessionLabel),
+      query: query ?? this.query,
+    );
+  }
+
+  (DateTime?, DateTime?) window([DateTime? now]) {
+    final n = now ?? DateTime.now();
+    switch (range) {
+      case UsageEventsRange.today:
+        return (DateTime(n.year, n.month, n.day), n);
+      case UsageEventsRange.day1:
+        return (n.subtract(const Duration(hours: 24)), n);
+      case UsageEventsRange.day7:
+        return (n.subtract(const Duration(days: 7)), n);
+      case UsageEventsRange.day30:
+        return (n.subtract(const Duration(days: 30)), n);
+      case UsageEventsRange.all:
+        return (null, null);
+      case UsageEventsRange.custom:
+        final from = customFrom ?? DateTime(n.year, n.month, n.day);
+        final to = customTo ?? n;
+        return (from, to.isBefore(from) ? from : to);
+    }
+  }
+}
+
+class UsageEventsState {
+  const UsageEventsState({
+    this.query = const UsageEventsQueryState(),
+    this.items = const [],
+    this.total = 0,
+    this.summary,
+    this.nextCursor = '',
+    this.hasMore = false,
+    this.availableModels = const [],
+    this.availableAgents = const [],
+    this.loading = false,
+    this.loadingMore = false,
+    this.initialized = false,
+    this.pendingNewCount = 0,
+    this.error,
+  });
+
+  final UsageEventsQueryState query;
+  final List<UsageEventItem> items;
+  final int total;
+  final UsageMetrics? summary;
+  final String nextCursor;
+  final bool hasMore;
+  final List<String> availableModels;
+  final List<String> availableAgents;
+  final bool loading;
+  final bool loadingMore;
+  final bool initialized;
+  /// 用户向下翻阅旧记录时新到达的实时调用条数，避免强行跳回顶部打断阅读。
+  final int pendingNewCount;
+  final String? error;
+
+  UsageEventsState copyWith({
+    UsageEventsQueryState? query,
+    List<UsageEventItem>? items,
+    int? total,
+    UsageMetrics? summary,
+    bool clearSummary = false,
+    String? nextCursor,
+    bool? hasMore,
+    List<String>? availableModels,
+    List<String>? availableAgents,
+    bool? loading,
+    bool? loadingMore,
+    bool? initialized,
+    int? pendingNewCount,
+    String? error,
+    bool clearError = false,
+  }) {
+    return UsageEventsState(
+      query: query ?? this.query,
+      items: items ?? this.items,
+      total: total ?? this.total,
+      summary: clearSummary ? null : (summary ?? this.summary),
+      nextCursor: nextCursor ?? this.nextCursor,
+      hasMore: hasMore ?? this.hasMore,
+      availableModels: availableModels ?? this.availableModels,
+      availableAgents: availableAgents ?? this.availableAgents,
+      loading: loading ?? this.loading,
+      loadingMore: loadingMore ?? this.loadingMore,
+      initialized: initialized ?? this.initialized,
+      pendingNewCount: pendingNewCount ?? this.pendingNewCount,
+      error: clearError ? null : (error ?? this.error),
+    );
+  }
+}
+
+class UsageEventsRepository extends StateNotifier<UsageEventsState> {
+  UsageEventsRepository(this._ref) : super(const UsageEventsState());
+
+  final Ref _ref;
+  static const int _pageSize = 50;
+  int _seq = 0;
+  String? _lastFacetScope;
+  DateTime? _facetLoadedAt;
+  bool _pageVisible = false;
+  bool _nearTop = true;
+  bool _dirtyWhileHidden = false;
+  Timer? _liveRefreshTimer;
+
+  AppSettings get _settings => _ref.read(settingsProvider);
+
+  @override
+  void dispose() {
+    _liveRefreshTimer?.cancel();
+    super.dispose();
+  }
+
+  /// 记录调用记录页是否处于可见状态；从其他页切回且期间有新上报时自动静默刷新。
+  void setPageVisible(bool visible) {
+    _pageVisible = visible;
+    if (visible && _dirtyWhileHidden && state.initialized) {
+      _dirtyWhileHidden = false;
+      unawaited(refresh(silent: true));
+    }
+  }
+
+  /// 记录列表是否位于顶部附近；用户向下浏览历史时只累计待刷新计数，不打断滚动位置。
+  void setNearTop(bool nearTop) {
+    _nearTop = nearTop;
+  }
+
+  /// 接收 WebSocket 推送的 usage_updated 轻量事件，防抖静默刷新首屏数据。
+  void onUsageUpdated({
+    required String machineId,
+    List<String> agents = const [],
+    int accepted = 1,
+  }) {
+    final s = _settings;
+    if (!s.isConfigured || s.demoMode) return;
+    final q = state.query;
+    // 自定义历史区间属于静态时间窗，不触发实时刷新。
+    if (q.range == UsageEventsRange.custom) return;
+    if (q.machineId.isNotEmpty &&
+        machineId.isNotEmpty &&
+        q.machineId != machineId) {
+      return;
+    }
+    if (q.agent.isNotEmpty &&
+        agents.isNotEmpty &&
+        !agents.contains(q.agent.trim().toLowerCase())) {
+      return;
+    }
+    if (!_pageVisible || !state.initialized) {
+      _dirtyWhileHidden = true;
+      return;
+    }
+    if (!_nearTop) {
+      final delta = accepted > 0 ? accepted : 1;
+      state = state.copyWith(pendingNewCount: state.pendingNewCount + delta);
+      return;
+    }
+    // 1.2s 防抖，合并高频连续上报，静默更新首屏与顶部汇总指标。
+    _liveRefreshTimer?.cancel();
+    _liveRefreshTimer = Timer(const Duration(milliseconds: 1200), () {
+      if (!mounted || !_pageVisible || !_nearTop) return;
+      unawaited(refresh(silent: true));
+    });
+  }
+
+  Future<void> ensureLoaded() async {
+    if (state.initialized || state.loading) return;
+    await refresh();
+  }
+
+  Future<void> setQuery(UsageEventsQueryState next) async {
+    _liveRefreshTimer?.cancel();
+    _dirtyWhileHidden = false;
+    state = state.copyWith(query: next, pendingNewCount: 0);
+    await refresh();
+  }
+
+  Future<void> resetFilters() async {
+    await setQuery(const UsageEventsQueryState());
+  }
+
+  Future<void> refresh({bool forceFacets = false, bool silent = false}) async {
+    final s = _settings;
+    if (!s.isConfigured) {
+      state = UsageEventsState(query: state.query, initialized: true);
+      return;
+    }
+
+    final seq = ++_seq;
+    _dirtyWhileHidden = false;
+    if (!silent) {
+      state = state.copyWith(loading: true, pendingNewCount: 0, clearError: true);
+    }
+
+    if (s.demoMode) {
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      if (seq != _seq) return;
+      final demo = demoUsageEventsPage(state.query);
+      state = state.copyWith(
+        items: demo.items,
+        total: demo.total ?? demo.items.length,
+        summary: demo.summary,
+        nextCursor: demo.nextCursor,
+        hasMore: demo.hasMore,
+        availableModels: const [
+          'claude-opus-4-6',
+          'claude-sonnet-4-6',
+          'gpt-5-4',
+          'gemini-2.5-pro',
+          'deepseek-v4-flash',
+        ],
+        availableAgents: const [
+          'claude',
+          'codex',
+          'antigravity',
+          'opencode',
+          'pi',
+        ],
+        loading: false,
+        loadingMore: false,
+        initialized: true,
+        clearError: true,
+      );
+      return;
+    }
+
+    try {
+      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final q = state.query;
+      final (from, to) = q.window();
+      final facetScope =
+          '${s.baseUrl.trim()}|${q.range.name}|${q.customFrom?.toIso8601String() ?? ''}|${q.customTo?.toIso8601String() ?? ''}|${q.machineId}|${q.agent}';
+      final needFacets = forceFacets ||
+          _lastFacetScope != facetScope ||
+          _facetLoadedAt == null ||
+          DateTime.now().difference(_facetLoadedAt!) >
+              const Duration(minutes: 3);
+
+      final eventsFuture = client.fetchUsageEvents(
+        from: from,
+        to: to,
+        machineId: q.machineId,
+        agent: q.agent,
+        model: q.model,
+        sessionId: q.sessionId,
+        query: q.query,
+        limit: _pageSize,
+      );
+
+      Future<List<String>>? modelsFuture;
+      Future<List<String>>? agentsFuture;
+      if (needFacets) {
+        final now = DateTime.now();
+        final facetFrom = from ?? DateTime(2024, 1, 1);
+        final facetTo = to ?? now;
+        modelsFuture = client
+            .fetchUsageBreakdown(
+              from: facetFrom,
+              to: facetTo,
+              groupBy: 'model',
+              machineId: q.machineId.isEmpty ? null : q.machineId,
+              agent: q.agent.isEmpty ? null : q.agent,
+            )
+            .then(
+              (bd) => bd.groups
+                  .map((g) => g.key.trim())
+                  .where((k) => k.isNotEmpty && k != 'unknown')
+                  .toList(),
+            )
+            .catchError((_) => state.availableModels);
+        agentsFuture = client
+            .fetchUsageBreakdown(
+              from: facetFrom,
+              to: facetTo,
+              groupBy: 'agent',
+              machineId: q.machineId.isEmpty ? null : q.machineId,
+            )
+            .then(
+              (bd) => bd.groups
+                  .map((g) => g.key.trim().toLowerCase())
+                  .where((k) => k.isNotEmpty)
+                  .toList(),
+            )
+            .catchError((_) => state.availableAgents);
+      }
+
+      final page = await eventsFuture;
+      final models =
+          modelsFuture != null ? await modelsFuture : state.availableModels;
+      final agents =
+          agentsFuture != null ? await agentsFuture : state.availableAgents;
+
+      if (seq != _seq) return;
+      if (needFacets) {
+        _lastFacetScope = facetScope;
+        _facetLoadedAt = DateTime.now();
+      }
+      state = state.copyWith(
+        items: page.items,
+        total: page.total ?? page.items.length,
+        summary: page.summary,
+        nextCursor: page.nextCursor,
+        hasMore: page.hasMore,
+        availableModels: models,
+        availableAgents: agents,
+        loading: false,
+        loadingMore: false,
+        initialized: true,
+        pendingNewCount: 0,
+        clearError: true,
+      );
+    } catch (e) {
+      if (seq != _seq) return;
+      if (silent) {
+        return;
+      }
+      state = state.copyWith(
+        loading: false,
+        loadingMore: false,
+        initialized: true,
+        error: e.toString(),
+      );
+    }
+  }
+
+  Future<void> loadMore() async {
+    if (state.loading ||
+        state.loadingMore ||
+        !state.hasMore ||
+        state.nextCursor.isEmpty) {
+      return;
+    }
+    final s = _settings;
+    if (!s.isConfigured || s.demoMode) return;
+
+    final seq = _seq;
+    state = state.copyWith(loadingMore: true, clearError: true);
+    try {
+      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final q = state.query;
+      final (from, to) = q.window();
+      final page = await client.fetchUsageEvents(
+        from: from,
+        to: to,
+        machineId: q.machineId,
+        agent: q.agent,
+        model: q.model,
+        sessionId: q.sessionId,
+        query: q.query,
+        limit: _pageSize,
+        cursor: state.nextCursor,
+      );
+      if (seq != _seq) return;
+      state = state.copyWith(
+        items: [...state.items, ...page.items],
+        total: page.total ?? state.total,
+        summary: page.summary ?? state.summary,
+        nextCursor: page.nextCursor,
+        hasMore: page.hasMore,
+        loadingMore: false,
+      );
+    } catch (e) {
+      if (seq != _seq) return;
+      state = state.copyWith(loadingMore: false, error: e.toString());
+    }
+  }
+}
+
+final usageEventsRepositoryProvider =
+    StateNotifierProvider<UsageEventsRepository, UsageEventsState>((ref) {
+  return UsageEventsRepository(ref);
+});
+
+/// 跨页下钻桥接：从用量分析或会话详情直达调用记录页并预填筛选条件。
+void navigateToRequestRecords(
+  BuildContext context,
+  WidgetRef ref, {
+  UsageEventsRange range = UsageEventsRange.day1,
+  DateTime? customFrom,
+  DateTime? customTo,
+  String? customDateLabel,
+  String machineId = '',
+  String agent = '',
+  String model = '',
+  String sessionId = '',
+  String sessionLabel = '',
+  String query = '',
+}) {
+  unawaited(
+    ref.read(usageEventsRepositoryProvider.notifier).setQuery(
+          UsageEventsQueryState(
+            range: range,
+            customFrom: customFrom,
+            customTo: customTo,
+            customDateLabel: customDateLabel,
+            machineId: machineId.trim(),
+            agent: agent.trim().toLowerCase(),
+            model: model.trim(),
+            sessionId: sessionId.trim(),
+            sessionLabel: sessionLabel.trim(),
+            query: query.trim(),
+          ),
+        ),
+  );
+  context.go('/records');
+}
+
+UsageEventsPage demoUsageEventsPage(UsageEventsQueryState q) {
+  final now = DateTime.now();
+  final all = <UsageEventItem>[
+    UsageEventItem(
+      dedupeKey: 'm-thinkbook:claude:msg_01DemoCallA',
+      machineId: 'm-thinkbook',
+      machineName: 'ThinkPad-X1',
+      agent: 'claude',
+      model: 'claude-opus-4-6',
+      sessionId: 'sess-demo-ag-1',
+      sessionTitle: '前端极简控制台重构与调用记录页',
+      cwd: '/home/dev/projects/agent-status',
+      occurredAt: now.subtract(const Duration(minutes: 2, seconds: 14)),
+      inputTokens: 1840,
+      outputTokens: 1260,
+      cacheWriteTokens: 4200,
+      cacheWrite1hTokens: 1200,
+      cacheHitTokens: 64200,
+      realUsage: 71500,
+      cacheHitRate: 64200 / (1840 + 4200 + 64200),
+      estimatedCostUsd: 0.1045,
+      costSource: 'estimated',
+      priced: true,
+      durationMs: 4280,
+      isTurnStart: true,
+    ),
+    UsageEventItem(
+      dedupeKey: 'm-workstation:codex:rollout_01DemoCallB',
+      machineId: 'm-workstation',
+      machineName: 'Mac-Studio',
+      agent: 'codex',
+      model: 'gpt-5-4',
+      sessionId: 'sess-demo-codex-2',
+      sessionTitle: '优化 SQLite 游标分页与索引',
+      cwd: '/Users/dev/agent-status',
+      occurredAt: now.subtract(const Duration(minutes: 5, seconds: 42)),
+      inputTokens: 3200,
+      outputTokens: 980,
+      reasoningTokens: 1450,
+      cacheHitTokens: 48600,
+      realUsage: 52780,
+      cacheHitRate: 48600 / (3200 + 48600),
+      estimatedCostUsd: 0.0566,
+      costSource: 'estimated',
+      priced: true,
+    ),
+    UsageEventItem(
+      dedupeKey: 'm-linux:opencode:oc_msg_03DemoCallC',
+      machineId: 'm-linux',
+      machineName: 'Dev-Linux',
+      agent: 'opencode',
+      model: 'claude-sonnet-4-6',
+      sessionId: 'sess-demo-oc-3',
+      sessionTitle: '自动补齐 OpenAPI 契约与回归用例',
+      cwd: '/srv/workspace/api-gateway',
+      occurredAt: now.subtract(const Duration(minutes: 11, seconds: 8)),
+      inputTokens: 960,
+      outputTokens: 640,
+      cacheWriteTokens: 1800,
+      cacheHitTokens: 31200,
+      realUsage: 34600,
+      cacheHitRate: 31200 / (960 + 1800 + 31200),
+      estimatedCostUsd: 0.0289,
+      costSource: 'reported',
+      priced: true,
+      durationMs: 2150,
+      isTurnStart: true,
+    ),
+    UsageEventItem(
+      dedupeKey: 'm-thinkbook:antigravity:ag_04DemoCallD',
+      machineId: 'm-thinkbook',
+      machineName: 'ThinkPad-X1',
+      agent: 'antigravity',
+      model: 'gemini-2.5-pro',
+      sessionId: 'sess-demo-ag-sub1',
+      parentSessionId: 'sess-demo-ag-1',
+      sessionTitle: '前端极简控制台重构 · 布局核验子任务',
+      cwd: '/home/dev/projects/agent-status',
+      occurredAt: now.subtract(const Duration(minutes: 18, seconds: 31)),
+      inputTokens: 14500,
+      outputTokens: 2180,
+      reasoningTokens: 3100,
+      cacheHitTokens: 198000,
+      realUsage: 214680,
+      cacheHitRate: 198000 / (14500 + 198000),
+      estimatedCostUsd: 0.1651,
+      costSource: 'estimated',
+      priced: true,
+      promptTier: 2,
+      durationMs: 6840,
+    ),
+    UsageEventItem(
+      dedupeKey: 'm-linux:pi:pi_05DemoCallE',
+      machineId: 'm-linux',
+      machineName: 'Dev-Linux',
+      agent: 'pi',
+      model: 'deepseek-v4-flash',
+      sessionId: 'sess-demo-pi-5',
+      sessionTitle: '批量日志清洗脚本',
+      cwd: '/srv/workspace/scripts',
+      occurredAt: now.subtract(const Duration(minutes: 27, seconds: 19)),
+      inputTokens: 620,
+      outputTokens: 410,
+      cacheHitTokens: 54000,
+      realUsage: 55030,
+      cacheHitRate: 54000 / (620 + 54000),
+      estimatedCostUsd: 0.0017,
+      costSource: 'estimated',
+      priced: true,
+      isTurnStart: true,
+    ),
+  ];
+
+  final kw = q.query.trim().toLowerCase();
+  final (from, to) = q.window(now);
+  final filtered = all.where((e) {
+    if (from != null && e.occurredAt != null && e.occurredAt!.isBefore(from)) {
+      return false;
+    }
+    if (to != null && e.occurredAt != null && e.occurredAt!.isAfter(to)) {
+      return false;
+    }
+    if (q.machineId.isNotEmpty && e.machineId != q.machineId) return false;
+    if (q.agent.isNotEmpty && e.agent.toLowerCase() != q.agent.toLowerCase()) {
+      return false;
+    }
+    if (q.model.isNotEmpty && e.model != q.model) return false;
+    if (q.sessionId.isNotEmpty &&
+        e.sessionId != q.sessionId &&
+        e.parentSessionId != q.sessionId) {
+      return false;
+    }
+    if (kw.isNotEmpty) {
+      final hay =
+          '${e.model} ${e.agent} ${e.displayMachine} ${e.sessionTitle} ${e.cwd} ${e.sessionId}'
+              .toLowerCase();
+      if (!hay.contains(kw)) return false;
+    }
+    return true;
+  }).toList();
+
+  var inSum = 0;
+  var outSum = 0;
+  var reasonSum = 0;
+  var cwSum = 0;
+  var chSum = 0;
+  var costSum = 0.0;
+  var allPriced = true;
+  for (final e in filtered) {
+    inSum += e.inputTokens;
+    outSum += e.outputTokens;
+    reasonSum += e.reasoningTokens;
+    cwSum += e.cacheWriteTokens;
+    chSum += e.cacheHitTokens;
+    if (e.priced && e.estimatedCostUsd != null) {
+      costSum += e.estimatedCostUsd!;
+    } else {
+      allPriced = false;
+    }
+  }
+  final realSum = inSum + outSum + cwSum + chSum;
+  final den = inSum + cwSum + chSum;
+  return UsageEventsPage(
+    items: filtered,
+    limit: 50,
+    hasMore: false,
+    total: filtered.length,
+    summary: UsageMetrics(
+      inputTokens: inSum,
+      outputTokens: outSum,
+      reasoningTokens: reasonSum,
+      cacheWriteTokens: cwSum,
+      cacheHitTokens: chSum,
+      realUsage: realSum,
+      cacheHitRate: den > 0 ? chSum / den : null,
+      estimatedCostUsd: costSum,
+      eventCount: filtered.length,
+      priced: allPriced,
+    ),
+  );
+}

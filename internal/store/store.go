@@ -29,6 +29,8 @@ type Store interface {
 	SessionUsage(q apitypes.SessionUsageQuery) apitypes.SessionUsageResponse
 	// ListSessionHistory returns paginated, searchable historical sessions across all agents.
 	ListSessionHistory(q apitypes.SessionHistoryQuery) apitypes.SessionHistoryResponse
+	// ListUsageEvents returns cursor-paginated per-call usage records across devices and channels.
+	ListUsageEvents(q apitypes.UsageEventsQuery) (apitypes.UsageEventsResponse, error)
 	// RebuildSessionRollups recomputes materialized session rollups from raw usage events.
 	RebuildSessionRollups() error
 

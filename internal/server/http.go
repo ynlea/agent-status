@@ -3,6 +3,7 @@ package server
 import (
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -49,6 +50,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/usage/summary", s.requireAuth(s.handleUsageSummary))
 	mux.HandleFunc("/api/v1/usage/breakdown", s.requireAuth(s.handleUsageBreakdown))
 	mux.HandleFunc("/api/v1/usage/session", s.requireAuth(s.handleUsageSession))
+	mux.HandleFunc("/api/v1/usage/events", s.requireAuth(s.handleUsageEvents))
 	mux.HandleFunc("/api/v1/sessions/history", s.requireAuth(s.handleSessionHistory))
 	mux.HandleFunc("/api/v1/commands/pull", s.requireAuth(s.handleCommandsPull))
 	mux.HandleFunc("/api/v1/commands/", s.requireAuth(s.handleCommandSub))
@@ -230,6 +232,10 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 			"说明", sess.Message,
 		)
 		s.Hub.Broadcast(apitypes.WSEvent{Type: apitypes.WSSessionUpsert, Payload: sess})
+		// 子代理单独 done 不推送独立通知，避免刷屏（根会话折叠完成后再通知）。
+		if sess.ParentSessionID != "" && sess.State == apitypes.StateDone {
+			continue
+		}
 		s.Hub.Broadcast(apitypes.WSEvent{
 			Type: apitypes.WSNotification,
 			Payload: apitypes.NotificationPayload{
@@ -240,6 +246,8 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 				DisplayName:     sess.DisplayName,
 				ParentSessionID: sess.ParentSessionID,
 				State:           sess.State,
+				Confidence:      sess.Confidence,
+				AttentionReason: sess.AttentionReason,
 				Color:           sess.State.Color(),
 				Message:         sess.Message,
 				At:              sess.UpdatedAt,
@@ -444,6 +452,29 @@ func (s *Server) handleUsageReport(w http.ResponseWriter, r *http.Request) {
 		"重复", duplicates,
 		"批次", len(req.Events),
 	)
+	if accepted > 0 && s.Hub != nil {
+		seen := make(map[string]struct{}, 4)
+		agents := make([]string, 0, 4)
+		for _, ev := range req.Events {
+			ag := strings.ToLower(strings.TrimSpace(ev.Agent))
+			if ag == "" {
+				continue
+			}
+			if _, ok := seen[ag]; !ok {
+				seen[ag] = struct{}{}
+				agents = append(agents, ag)
+			}
+		}
+		s.Hub.Broadcast(apitypes.WSEvent{
+			Type: apitypes.WSUsageUpdated,
+			Payload: apitypes.UsageUpdatedPayload{
+				MachineID: req.MachineID,
+				Agents:    agents,
+				Accepted:  accepted,
+				At:        time.Now().UTC(),
+			},
+		})
+	}
 	writeJSON(w, http.StatusOK, apitypes.UsageReportResponse{
 		OK:         true,
 		Accepted:   accepted,
@@ -545,6 +576,63 @@ func (s *Server) handleUsageSession(w http.ResponseWriter, r *http.Request) {
 		q.TZOffsetMin = n
 	}
 	writeJSON(w, http.StatusOK, s.Store.SessionUsage(q))
+}
+
+func (s *Server) handleUsageEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
+		return
+	}
+	qv := r.URL.Query()
+	q := apitypes.UsageEventsQuery{
+		MachineID: strings.TrimSpace(qv.Get("machine_id")),
+		Agent:     strings.TrimSpace(qv.Get("agent")),
+		Model:     strings.TrimSpace(qv.Get("model")),
+		SessionID: strings.TrimSpace(qv.Get("session_id")),
+		Query:     strings.TrimSpace(qv.Get("q")),
+		Cursor:    strings.TrimSpace(qv.Get("cursor")),
+		Limit:     50,
+	}
+	if raw := strings.TrimSpace(qv.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid limit")
+			return
+		}
+		q.Limit = n
+	}
+	if from := strings.TrimSpace(qv.Get("from")); from != "" {
+		t, err := time.Parse(time.RFC3339, from)
+		if err != nil {
+			t, err = time.Parse(time.RFC3339Nano, from)
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid from (use RFC3339)")
+			return
+		}
+		q.From = t.UTC()
+	}
+	if to := strings.TrimSpace(qv.Get("to")); to != "" {
+		t, err := time.Parse(time.RFC3339, to)
+		if err != nil {
+			t, err = time.Parse(time.RFC3339Nano, to)
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid to (use RFC3339)")
+			return
+		}
+		q.To = t.UTC()
+	}
+	resp, err := s.Store.ListUsageEvents(q)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidUsageCursor) {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid cursor")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleSessionHistory(w http.ResponseWriter, r *http.Request) {

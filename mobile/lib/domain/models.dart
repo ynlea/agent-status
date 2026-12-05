@@ -99,6 +99,8 @@ class Session {
     required this.displayName,
     required this.state,
     required this.message,
+    this.confidence = '',
+    this.attentionReason = '',
     this.updatedAt,
     this.startedAt,
     this.realUsage,
@@ -115,6 +117,10 @@ class Session {
   final String displayName;
   final SessionState state;
   final String message;
+  /// 状态可信度：exact（精确事件）| inferred（纯只读文件推断）
+  final String confidence;
+  /// 待确认具体原因（如 等待命令审批 / 等待用户提问 / 等待方案审批）
+  final String attentionReason;
   final DateTime? updatedAt;
   /// 服务端首次入库时间；用于展示持续时长
   final DateTime? startedAt;
@@ -125,11 +131,12 @@ class Session {
   final String cwd;
   /// Agent 最后一条完整输出
   final String lastAssistantMessage;
-  /// Codex subagent 的主会话 id；空表示主会话
+  /// 子代理的主会话 id；空表示主会话
   final String parentSessionId;
   final String source;
 
   bool get isRoot => parentSessionId.trim().isEmpty;
+  bool get isInferred => confidence.trim().toLowerCase() == 'inferred';
 
   String get title {
     final m = message.trim();
@@ -161,6 +168,8 @@ class Session {
       displayName: '${json['display_name'] ?? json['session_id'] ?? ''}',
       state: sessionStateFrom('${json['state'] ?? ''}'),
       message: '${json['message'] ?? ''}',
+      confidence: '${json['confidence'] ?? ''}'.trim(),
+      attentionReason: '${json['attention_reason'] ?? ''}'.trim(),
       updatedAt: _parseTime(json['updated_at']),
       startedAt: _parseTime(json['started_at']),
       realUsage: json.containsKey('real_usage') ? _asInt(json['real_usage']) : null,
@@ -176,6 +185,8 @@ class Session {
   Session copyWith({
     SessionState? state,
     String? message,
+    String? confidence,
+    String? attentionReason,
     String? machineName,
     String? cwd,
     String? lastAssistantMessage,
@@ -192,6 +203,8 @@ class Session {
       displayName: displayName,
       state: state ?? this.state,
       message: message ?? this.message,
+      confidence: confidence ?? this.confidence,
+      attentionReason: attentionReason ?? this.attentionReason,
       updatedAt: updatedAt ?? this.updatedAt,
       startedAt: startedAt ?? this.startedAt,
       realUsage: realUsage ?? this.realUsage,
@@ -930,6 +943,302 @@ class SessionUsageData {
       models: modelsRaw.map(UsageBreakdownGroup.fromJson).toList(),
       subagents: subRaw.map(SessionSubagentUsage.fromJson).toList(),
       series: seriesRaw.map(SessionUsagePoint.fromJson).toList(),
+    );
+  }
+}
+
+/// 单次模型调用明细记录（GET /api/v1/usage/events）。
+class UsageEventItem {
+  const UsageEventItem({
+    required this.dedupeKey,
+    required this.machineId,
+    this.machineName = '',
+    required this.agent,
+    required this.model,
+    this.sessionId = '',
+    this.parentSessionId = '',
+    this.sessionTitle = '',
+    this.cwd = '',
+    this.occurredAt,
+    this.inputTokens = 0,
+    this.outputTokens = 0,
+    this.reasoningTokens = 0,
+    this.cacheWriteTokens = 0,
+    this.cacheWrite1hTokens = 0,
+    this.cacheHitTokens = 0,
+    this.realUsage = 0,
+    this.cacheHitRate,
+    this.estimatedCostUsd,
+    this.costSource = 'unpriced',
+    this.priced = false,
+    this.promptTier = 0,
+    this.durationMs = 0,
+    this.isTurnStart = false,
+  });
+
+  final String dedupeKey;
+  final String machineId;
+  final String machineName;
+  final String agent;
+  final String model;
+  final String sessionId;
+  final String parentSessionId;
+  final String sessionTitle;
+  final String cwd;
+  final DateTime? occurredAt;
+  final int inputTokens;
+  final int outputTokens;
+  final int reasoningTokens;
+  final int cacheWriteTokens;
+  final int cacheWrite1hTokens;
+  final int cacheHitTokens;
+  final int realUsage;
+  final double? cacheHitRate;
+  final double? estimatedCostUsd;
+  final String costSource; // reported | estimated | unpriced
+  final bool priced;
+  final int promptTier; // 0 | 1 (>128k) | 2 (>200k)
+  final int durationMs;
+  final bool isTurnStart;
+
+  int get outputTotal => outputTokens + reasoningTokens;
+
+  int get cacheWrite5mTokens =>
+      cacheWriteTokens > cacheWrite1hTokens ? cacheWriteTokens - cacheWrite1hTokens : 0;
+
+  String get displayMachine =>
+      machineName.trim().isNotEmpty ? machineName.trim() : machineId;
+
+  String get shortProject {
+    final raw = cwd.trim();
+    if (raw.isEmpty) return '';
+    final parts =
+        raw.replaceAll('\\', '/').split('/').where((e) => e.isNotEmpty).toList();
+    if (parts.isEmpty) return raw;
+    if (parts.length >= 2 && parts.last.length < 4) {
+      return '${parts[parts.length - 2]}/${parts.last}';
+    }
+    return parts.last;
+  }
+
+  UsageMetrics toUsageMetrics() => UsageMetrics(
+        inputTokens: inputTokens,
+        outputTokens: outputTokens,
+        reasoningTokens: reasoningTokens,
+        cacheWriteTokens: cacheWriteTokens,
+        cacheHitTokens: cacheHitTokens,
+        realUsage: realUsage,
+        cacheHitRate: cacheHitRate,
+        estimatedCostUsd: estimatedCostUsd,
+        eventCount: 1,
+        priced: priced,
+      );
+
+  factory UsageEventItem.fromJson(Map<String, dynamic> json) {
+    return UsageEventItem(
+      dedupeKey: '${json['dedupe_key'] ?? ''}',
+      machineId: '${json['machine_id'] ?? ''}',
+      machineName: '${json['machine_name'] ?? ''}',
+      agent: '${json['agent'] ?? ''}',
+      model: '${json['model'] ?? ''}',
+      sessionId: '${json['session_id'] ?? ''}',
+      parentSessionId: '${json['parent_session_id'] ?? ''}',
+      sessionTitle: '${json['session_title'] ?? ''}',
+      cwd: '${json['cwd'] ?? ''}',
+      occurredAt: _parseTime(json['occurred_at']),
+      inputTokens: _asInt(json['input_tokens']),
+      outputTokens: _asInt(json['output_tokens']),
+      reasoningTokens: _asInt(json['reasoning_tokens']),
+      cacheWriteTokens: _asInt(json['cache_write_tokens']),
+      cacheWrite1hTokens: _asInt(json['cache_write_1h_tokens']),
+      cacheHitTokens: _asInt(json['cache_hit_tokens']),
+      realUsage: _asInt(json['real_usage']),
+      cacheHitRate: _asDouble(json['cache_hit_rate']),
+      estimatedCostUsd: _asDouble(json['estimated_cost_usd']),
+      costSource: '${json['cost_source'] ?? 'unpriced'}',
+      priced: json['priced'] == true,
+      promptTier: _asInt(json['prompt_tier']),
+      durationMs: _asInt(json['duration_ms']),
+      isTurnStart: json['is_turn_start'] == true,
+    );
+  }
+}
+
+/// 单次调用明细游标分页响应（GET /api/v1/usage/events）。
+class UsageEventsPage {
+  const UsageEventsPage({
+    this.items = const [],
+    this.limit = 50,
+    this.hasMore = false,
+    this.nextCursor = '',
+    this.total,
+    this.summary,
+  });
+
+  final List<UsageEventItem> items;
+  final int limit;
+  final bool hasMore;
+  final String nextCursor;
+  final int? total;
+  final UsageMetrics? summary;
+
+  factory UsageEventsPage.fromJson(Map<String, dynamic> json) {
+    final raw =
+        (json['items'] as List? ?? const []).cast<Map<String, dynamic>>();
+    final sumRaw = json['summary'];
+    final totalRaw = json['total'];
+    return UsageEventsPage(
+      items: raw.map(UsageEventItem.fromJson).toList(),
+      limit: _asInt(json['limit']),
+      hasMore: json['has_more'] == true,
+      nextCursor: '${json['next_cursor'] ?? ''}',
+      total: totalRaw == null ? null : _asInt(totalRaw),
+      summary: sumRaw is Map
+          ? UsageMetrics.fromJson(sumRaw.cast<String, dynamic>())
+          : null,
+    );
+  }
+}
+
+/// 单个代理在监测端的本地安装与 Hook/插件接入状态（get_status_config / setup_status_hooks）。
+class MonitorStatusAgentInfo {
+  const MonitorStatusAgentInfo({
+    required this.agent,
+    this.paradigm = '',
+    this.installed = false,
+    this.hookInstalled = false,
+    this.supportsHook = false,
+    this.supportsConfirm = false,
+    this.supportsDone = false,
+    this.supportsSubagent = false,
+    this.mode = 'auto',
+    this.disabled = false,
+    this.configPath = '',
+    this.note = '',
+    this.capabilities = const [],
+  });
+
+  final String agent;
+  final String paradigm;
+  final bool installed;
+  final bool hookInstalled;
+  final bool supportsHook;
+  final bool supportsConfirm;
+  final bool supportsDone;
+  final bool supportsSubagent;
+  final String mode;
+  final bool disabled;
+  final String configPath;
+  final String note;
+  final List<String> capabilities;
+
+  factory MonitorStatusAgentInfo.fromJson(Map<String, dynamic> json) {
+    final caps = (json['capabilities'] as List? ?? const [])
+        .map((e) => '$e'.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    return MonitorStatusAgentInfo(
+      agent: '${json['agent'] ?? ''}'.trim().toLowerCase(),
+      paradigm: '${json['paradigm'] ?? ''}'.trim(),
+      installed: json['installed'] == true,
+      hookInstalled: json['hook_installed'] == true,
+      supportsHook: json['supports_hook'] == true,
+      supportsConfirm: json['supports_confirm'] == true,
+      supportsDone: json['supports_done'] == true,
+      supportsSubagent: json['supports_subagent'] == true,
+      mode: '${json['mode'] ?? 'auto'}'.trim(),
+      disabled: json['disabled'] == true,
+      configPath: '${json['config_path'] ?? ''}'.trim(),
+      note: '${json['note'] ?? ''}'.trim(),
+      capabilities: caps,
+    );
+  }
+}
+
+/// 远程 Hook/插件安装或卸载单条结果。
+class MonitorStatusOpResult {
+  const MonitorStatusOpResult({
+    required this.agent,
+    this.action = '',
+    this.ok = false,
+    this.configPath = '',
+    this.backupPath = '',
+    this.message = '',
+  });
+
+  final String agent;
+  final String action;
+  final bool ok;
+  final String configPath;
+  final String backupPath;
+  final String message;
+
+  factory MonitorStatusOpResult.fromJson(Map<String, dynamic> json) {
+    return MonitorStatusOpResult(
+      agent: '${json['agent'] ?? ''}'.trim(),
+      action: '${json['action'] ?? ''}'.trim(),
+      ok: json['ok'] == true,
+      configPath: '${json['config_path'] ?? ''}'.trim(),
+      backupPath: '${json['backup_path'] ?? ''}'.trim(),
+      message: '${json['message'] ?? ''}'.trim(),
+    );
+  }
+}
+
+/// 监测端状态监控配置与 26 代理接入快照。
+class MonitorStatusConfig {
+  const MonitorStatusConfig({
+    this.version = '',
+    this.os = '',
+    this.arch = '',
+    this.configPath = '',
+    this.markersDir = '',
+    this.statusDisabledAgents = const [],
+    this.statusModes = const {},
+    this.agents = const [],
+    this.results = const [],
+  });
+
+  final String version;
+  final String os;
+  final String arch;
+  final String configPath;
+  final String markersDir;
+  final List<String> statusDisabledAgents;
+  final Map<String, String> statusModes;
+  final List<MonitorStatusAgentInfo> agents;
+  final List<MonitorStatusOpResult> results;
+
+  factory MonitorStatusConfig.fromJson(Map<String, dynamic> json) {
+    final disabled = (json['status_disabled_agents'] as List? ?? const [])
+        .map((e) => '$e'.trim().toLowerCase())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final modes = <String, String>{};
+    final rawModes = json['status_modes'];
+    if (rawModes is Map) {
+      rawModes.forEach((k, v) {
+        final key = '$k'.trim().toLowerCase();
+        final val = '$v'.trim().toLowerCase();
+        if (key.isNotEmpty && val.isNotEmpty) {
+          modes[key] = val;
+        }
+      });
+    }
+    final agentsRaw =
+        (json['agents'] as List? ?? const []).cast<Map<String, dynamic>>();
+    final resultsRaw =
+        (json['results'] as List? ?? const []).cast<Map<String, dynamic>>();
+    return MonitorStatusConfig(
+      version: '${json['version'] ?? ''}'.trim(),
+      os: '${json['os'] ?? ''}'.trim(),
+      arch: '${json['arch'] ?? ''}'.trim(),
+      configPath: '${json['config_path'] ?? ''}'.trim(),
+      markersDir: '${json['markers_dir'] ?? ''}'.trim(),
+      statusDisabledAgents: disabled,
+      statusModes: modes,
+      agents: agentsRaw.map(MonitorStatusAgentInfo.fromJson).toList(),
+      results: resultsRaw.map(MonitorStatusOpResult.fromJson).toList(),
     );
   }
 }

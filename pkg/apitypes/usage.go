@@ -185,6 +185,58 @@ type SessionUsageResponse struct {
 	Series        []SessionUsagePoint    `json:"series"`
 }
 
+// UsageEventsQuery filters GET /api/v1/usage/events.
+type UsageEventsQuery struct {
+	From      time.Time
+	To        time.Time
+	MachineID string
+	Agent     string
+	Model     string
+	SessionID string
+	Query     string
+	Limit     int
+	Cursor    string
+}
+
+// UsageEventItem is one per-call record returned by GET /api/v1/usage/events.
+type UsageEventItem struct {
+	DedupeKey          string    `json:"dedupe_key"`
+	MachineID          string    `json:"machine_id"`
+	MachineName        string    `json:"machine_name"`
+	Agent              string    `json:"agent"`
+	Model              string    `json:"model"`
+	SessionID          string    `json:"session_id,omitempty"`
+	ParentSessionID    string    `json:"parent_session_id,omitempty"`
+	SessionTitle       string    `json:"session_title,omitempty"`
+	Cwd                string    `json:"cwd,omitempty"`
+	OccurredAt         time.Time `json:"occurred_at"`
+	InputTokens        int64     `json:"input_tokens"`
+	OutputTokens       int64     `json:"output_tokens"`
+	ReasoningTokens    int64     `json:"reasoning_tokens"`
+	CacheWriteTokens   int64     `json:"cache_write_tokens"`
+	CacheWrite1hTokens int64     `json:"cache_write_1h_tokens,omitempty"`
+	CacheHitTokens     int64     `json:"cache_hit_tokens"`
+	RealUsage          int64     `json:"real_usage"`
+	CacheHitRate       *float64  `json:"cache_hit_rate"`
+	EstimatedCostUSD   *float64  `json:"estimated_cost_usd"`
+	CostSource         string    `json:"cost_source,omitempty"` // reported | estimated | unpriced
+	Priced             bool      `json:"priced"`
+	PromptTier         int       `json:"prompt_tier,omitempty"` // 0 | 1 (>128k) | 2 (>200k)
+	DurationMs         int64     `json:"duration_ms,omitempty"`
+	IsTurnStart        bool      `json:"is_turn_start,omitempty"`
+}
+
+// UsageEventsResponse is GET /api/v1/usage/events.
+// Total and Summary are populated on the initial page (empty cursor) and omitted on cursor continuation pages.
+type UsageEventsResponse struct {
+	Items      []UsageEventItem `json:"items"`
+	Limit      int              `json:"limit"`
+	HasMore    bool             `json:"has_more"`
+	NextCursor string           `json:"next_cursor,omitempty"`
+	Total      *int             `json:"total,omitempty"`
+	Summary    *UsageMetrics    `json:"summary,omitempty"`
+}
+
 // FillDerived sets real_usage and cache_hit_rate from component counters.
 // RealUsage aligns with cc-switch: fresh/billed input + output + cache write/read.
 // Reasoning is kept as a separate counter and is not folded into real_usage volume.

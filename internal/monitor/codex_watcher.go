@@ -118,6 +118,17 @@ func (s *CodexFileSource) Ready() bool { return s.ready.Load() }
 func (s *CodexFileSource) Changes() <-chan struct{} { return s.changes }
 
 func (s *CodexFileSource) Snapshot() []apitypes.Session {
+	metas := s.SnapshotWithMeta()
+	out := make([]apitypes.Session, len(metas))
+	for i, m := range metas {
+		out[i] = m.Session
+	}
+	return out
+}
+
+// SnapshotWithMeta returns watched Codex sessions along with thread IDs and
+// last tool-output timestamps so StateEngine can fuse PermissionRequest markers.
+func (s *CodexFileSource) SnapshotWithMeta() []CodexSessionMeta {
 	s.mu.RLock()
 	items := make([]codexSessionItem, 0, len(s.files))
 	for _, file := range s.files {
@@ -125,7 +136,6 @@ func (s *CodexFileSource) Snapshot() []apitypes.Session {
 			continue
 		}
 		// Rebuild from cached state so parent attach always sees thread meta.
-		// session() is pure; file.session may lag only on DisplayName after meta.
 		sess := file.session
 		if sess.SessionID == "" {
 			continue
@@ -134,8 +144,8 @@ func (s *CodexFileSource) Snapshot() []apitypes.Session {
 		items = append(items, file.state.toItem(sess))
 	}
 	s.mu.RUnlock()
-	out := finalizeCodexSessions(items)
-	sort.Slice(out, func(i, j int) bool { return out[i].SessionID < out[j].SessionID })
+	out := finalizeCodexSessionsWithMeta(items)
+	sort.Slice(out, func(i, j int) bool { return out[i].Session.SessionID < out[j].Session.SessionID })
 	return out
 }
 

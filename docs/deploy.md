@@ -71,20 +71,27 @@ GOOS=windows GOARCH=amd64 go build -o agent-status-monitor.exe ./cmd/monitor
 - Linux：systemd user service，`ExecStart=/path/agent-status-monitor -config /path/monitor.json`
 - Windows：任务计划程序「登录时」运行，或 NSSM 注册服务
 
-### Claude Code hooks
+### 多代理状态监控与一键接入（Hook / 插件 / 本地信号总线）
 
-监控端可自动合并 Hooks（生命周期钩子）配置，不会删除既有的 Claude 设置；首次修改会在同目录保留 `settings.json.agent-status.bak`（设置备份）。先构建固定路径的二进制，再执行初始化：
+监控端内置覆盖全部 26 个主流编程代理的统一状态引擎，采用本地原子信号文件（`~/.agent-status/markers/<agent>/<hash>.json`），Hook 与插件仅写本地文件、不发起网络请求也不读取凭据。先构建固定路径的二进制，再执行探测或自动接入：
 
 ```bash
 go build -o bin/agent-status-monitor ./cmd/monitor
-./bin/agent-status-monitor --init --claude --config ./monitor.json
+./bin/agent-status-monitor setup --detect
+./bin/agent-status-monitor setup --all --config ./monitor.json
+./bin/agent-status-monitor doctor --config ./monitor.json
 ```
 
-初始化会写入：`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`PermissionRequest`、`Notification`、`Stop`、`StopFailure`、`SubagentStop`、`SessionEnd`。每条 agent-status 命令钩子带 `"async": true`，不阻塞 Claude 主会话。二次 init 会幂等更新命令路径并补上 `async`。不要使用 `go run` 执行初始化，因为它的临时二进制路径不能作为长期 Hook 命令。
+也可以按单个代理安装或干净卸载（写入前自动生成带时间戳备份，且只移除带受管标记的条目）：
 
-子命令：`agent-status-monitor claude-hook --config monitor.json`（从 stdin 读 Hook JSON）。
+```bash
+./bin/agent-status-monitor setup --agent claude,codex,opencode
+./bin/agent-status-monitor setup --agent claude --uninstall
+```
 
-状态：`PermissionRequest` / 部分 `Notification` → 红灯 `confirm`；工具与提交提示 → `working`；`Stop` / 正常 `SubagentStop` → `done`。Claude 无新 hook 时：`working` 45 分钟、`done` 10 分钟、`confirm` 30 分钟后降为 `idle`。
+统一 Hook 子命令：`agent-status-monitor hook --agent <slug> [--event <name>]`（从 stdin 读取 Hook JSON，始终返回安全输出与退出码 0）。
+
+状态：`PermissionRequest` / 审批类 `Notification` / `tool_approval_requested` / Cline `ask` → 红灯 `confirm`（并附带 `attention_reason`）；工具与提交提示 → `working`；显式完成事件（`Stop` / `AfterAgent` / `task_complete` / `session.idle` 等）→ `done`。纯只读文件推断通道（`confidence: "inferred"`）只在 `working` 与 `idle` 之间切换，不会伪造 `done` 或 `confirm`。
 
 ### Codex
 
@@ -103,7 +110,7 @@ go build -o bin/agent-status-monitor ./cmd/monitor
 
 用量扫描为双频：`usage_interval_sec` 可设 1 分钟，只对已知文件做轻量对账；`usage_discover_sec` 控制多久遍历一次目录找新文件。游标有变化才落盘。Codex 用量按会话 `total_token_usage` 差分（与 cc-switch 一致）；若历史因旧算法虚高，可清空本机 `usage-cursors` 后重扫（服务端事件需自行清理或接受幂等覆盖策略）。
 
-日志字段 `source`：`codex-file-watch` / `codex-file` / `claude-hook`。
+日志字段 `source`：`codex-file-watch` / `codex-file` / `<agent>-hook` / `<agent>-plugin` / `<agent>-task-log` / `<agent>-passive`。
 
 ## 3. 轻芽 App（Flutter）
 

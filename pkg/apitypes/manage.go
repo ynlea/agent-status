@@ -64,3 +64,43 @@ type MonitorUsageConfigSnapshot struct {
 	UsageWSLMode        string            `json:"usage_wsl_mode"`
 	UsageDirs           map[string]string `json:"usage_dirs,omitempty"`
 }
+
+// MonitorStatusAgentInfo describes local installation and hook/plugin wiring for one agent.
+type MonitorStatusAgentInfo struct {
+	Agent            string   `json:"agent"`
+	Paradigm         string   `json:"paradigm"` // hook | special_hook | plugin | structured_log | passive
+	Installed        bool     `json:"installed"`
+	HookInstalled    bool     `json:"hook_installed"`
+	SupportsHook     bool     `json:"supports_hook"`
+	SupportsConfirm  bool     `json:"supports_confirm"`
+	SupportsDone     bool     `json:"supports_done"`
+	SupportsSubagent bool     `json:"supports_subagent"`
+	Mode             string   `json:"mode"` // auto | hook | file | off
+	Disabled         bool     `json:"disabled"`
+	ConfigPath       string   `json:"config_path,omitempty"`
+	Note             string   `json:"note,omitempty"`
+	Capabilities     []string `json:"capabilities,omitempty"`
+}
+
+// MonitorStatusOpResult records the outcome of a single agent hook/plugin install or uninstall.
+type MonitorStatusOpResult struct {
+	Agent      string `json:"agent"`
+	Action     string `json:"action"` // install | uninstall | skip
+	OK         bool   `json:"ok"`
+	ConfigPath string `json:"config_path,omitempty"`
+	BackupPath string `json:"backup_path,omitempty"`
+	Message    string `json:"message,omitempty"`
+}
+
+// MonitorStatusConfigSnapshot is serialized into MachineCommand.ResultJSON by get_status_config / setup_status_hooks.
+type MonitorStatusConfigSnapshot struct {
+	Version              string                   `json:"version"`
+	OS                   string                   `json:"os"`
+	Arch                 string                   `json:"arch"`
+	ConfigPath           string                   `json:"config_path,omitempty"`
+	MarkersDir           string                   `json:"markers_dir,omitempty"`
+	StatusDisabledAgents []string                 `json:"status_disabled_agents"`
+	StatusModes          map[string]string        `json:"status_modes,omitempty"`
+	Agents               []MonitorStatusAgentInfo `json:"agents"`
+	Results              []MonitorStatusOpResult  `json:"results,omitempty"`
+}

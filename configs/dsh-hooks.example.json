@@ -1,13 +1,12 @@
 {
-  "_comment": "DeepSeek Harness (dsh) 钩子配置。挂载方式: @deepseek-ai/dsh-hooks-claude-code 的 configPath 指向本文件。只包含 dsh 桥真正会触发的 7 个事件; async 字段被 dsh 忽略(hook 同步阻塞执行), transcript_path 恒为空。",
+  "_comment": "DeepSeek Harness (dsh) 钩子配置。推荐使用 `agent-status-monitor setup --agent dsh` 自动写入。",
   "hooks": {
     "SessionStart": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
-            "timeout": 10
+            "command": "/path/to/agent-status-monitor hook --agent dsh --event SessionStart"
           }
         ]
       }
@@ -17,8 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
-            "timeout": 10
+            "command": "/path/to/agent-status-monitor hook --agent dsh --event UserPromptSubmit"
           }
         ]
       }
@@ -28,8 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
-            "timeout": 10
+            "command": "/path/to/agent-status-monitor hook --agent dsh --event PreToolUse"
           }
         ]
       }
@@ -39,8 +36,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
-            "timeout": 10
+            "command": "/path/to/agent-status-monitor hook --agent dsh --event PostToolUse"
           }
         ]
       }
@@ -50,8 +46,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
-            "timeout": 10
+            "command": "/path/to/agent-status-monitor hook --agent dsh --event Stop"
           }
         ]
       }
@@ -61,8 +56,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
-            "timeout": 10
+            "command": "/path/to/agent-status-monitor hook --agent dsh --event SubagentStart"
           }
         ]
       }
@@ -72,8 +66,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
-            "timeout": 10
+            "command": "/path/to/agent-status-monitor hook --agent dsh --event SubagentStop"
           }
         ]
       }
