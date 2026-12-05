@@ -65,6 +65,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
   /// 已建立会话基线后才做状态播报，避免首屏既有任务全量上岛。
   bool _hasSessionBaseline = false;
   int? _todayTokens;
+  double? _todayCostUsd;
   StreamSubscription<DesktopWindowMode>? _modeSub;
 
   /// 每次 morph 请求递增，旧 delayed shrink 看到过期值直接丢弃。
@@ -159,6 +160,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       onlineMachines: stats.$1,
       workingSessions: stats.$2,
       todayTokens: stats.$3,
+      todayCostUsd: _todayCostUsd,
     );
   }
 
@@ -184,8 +186,10 @@ class IslandController extends StateNotifier<IslandViewModel> {
       final summary = await client.fetchUsageSummary(from: from, to: now);
       if (_disposed) return;
       final next = summary.metrics.realUsage;
-      if (_todayTokens == next) return;
+      final nextCost = summary.metrics.estimatedCostUsd;
+      if (_todayTokens == next && _todayCostUsd == nextCost) return;
       _todayTokens = next;
+      _todayCostUsd = nextCost;
       if (!_disposed && state.enabled) {
         _recompute(previousSessions: _lastAllSessions, nudge: false);
       }

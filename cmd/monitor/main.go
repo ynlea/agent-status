@@ -7,8 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -47,6 +48,11 @@ func main() {
 	printOnly := flag.Bool("print-sessions", false, "scan once and print sessions JSON, no report")
 	once := flag.Bool("once", false, "report once and exit")
 	showVersion := flag.Bool("version", false, "print monitor version and exit")
+	pairToken := flag.String("pair", "", "single-use pairing token to exchange for server credentials")
+	pairServer := flag.String("server", envOr("AGENT_STATUS_SERVER_URL", ""), "server URL used with -pair")
+	pairName := flag.String("name", "", "optional machine display name used with -pair")
+	pairMachineID := flag.String("machine-id", "", "optional machine id used with -pair")
+	pairStart := flag.Bool("start", false, "keep running monitor after -pair completes")
 	initLocal := flag.Bool("init", false, "initialize local integrations")
 	initClaude := flag.Bool("claude", false, "configure Claude Code Hooks; requires --init")
 	claudeSettings := flag.String("claude-settings", defaultClaudeSettingsPath(), "Claude Code settings.json path")
@@ -54,6 +60,26 @@ func main() {
 	if *showVersion {
 		fmt.Println(buildinfo.Version)
 		return
+	}
+	if strings.TrimSpace(*pairToken) != "" {
+		if strings.TrimSpace(*pairServer) == "" {
+			logger.Error("使用 -pair 配对时必须指定 -server 服务地址")
+			os.Exit(2)
+		}
+		res, err := monitor.PairAndWriteConfig(*cfgPath, *pairServer, *pairToken, *pairMachineID, *pairName)
+		if err != nil {
+			logger.Error("一次性配对失败", "错误", err)
+			os.Exit(1)
+		}
+		logger.Info("设备配对成功，已写入配置文件",
+			"配置路径", *cfgPath,
+			"服务地址", *pairServer,
+			"设备标识", res.MachineID,
+			"设备名称", res.MachineName,
+		)
+		if !*pairStart {
+			return
+		}
 	}
 	if *initLocal || *initClaude {
 		if !*initLocal || !*initClaude {
@@ -154,23 +180,23 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
+	var us *monitor.UsageSyncer
 	if cfg.UsageScanEnabled() {
-		us := monitor.NewUsageSyncer(cfg, rep, logger)
+		us = monitor.NewUsageSyncer(cfg, rep, logger)
 		go us.RunLoop(ctx.Done())
 	}
 
-	// Remote cc-switch provider snapshot (+ optional command pull/execute).
-	pc := &monitor.ProviderController{
-		Cfg:     cfg,
-		Rep:     rep,
-		Adapter: monitor.NewCcSwitchAdapter(cfg),
-		Logger:  logger,
+	// 监测端远程运维命令通道（self_update / update_usage_config / rescan_usage / get_usage_config）。
+	cc := &monitor.CommandController{
+		Cfg:              cfg,
+		Rep:              rep,
+		Usage:            us,
+		Logger:           logger,
+		OnRequestRestart: cancel,
 	}
-	go pc.RunLoop(ctx.Done())
-	logger.Info("已启用供应商快照上报",
+	go cc.RunLoop(ctx.Done())
+	logger.Info("已启用远程运维命令通道",
 		"命令拉取秒数", cfg.CommandPollSec,
-		"供应商上报秒数", cfg.ProviderReportSec,
-		"cc_switch_db", cfg.CcSwitchDB,
 	)
 
 	ticker := time.NewTicker(time.Duration(cfg.ReportIntervalSec) * time.Second)
@@ -201,6 +227,9 @@ func main() {
 		select {
 		case <-stop:
 			logger.Info("监控端已停止")
+			return
+		case <-ctx.Done():
+			logger.Info("监控端收到重启/退出指令，正在优雅退出")
 			return
 		case <-changes:
 			// coalesce bursty filesystem events
@@ -355,6 +384,9 @@ func logSessionDiffs(logger *slog.Logger, prev map[string]sessionSnap, sessions 
 
 func runClaudeHook(logger *slog.Logger) error {
 	cfgPath := flag.String("config", envOr("AGENT_STATUS_MONITOR_CONFIG", "monitor.json"), "config path")
+	// Hook bridges other than Claude Code (DeepSeek Harness) reuse this
+	// subcommand; they pass --agent so sessions are not reported as claude.
+	agent := flag.String("agent", "claude", "reporting agent name")
 	flag.Parse()
 
 	statePath := ""
@@ -371,6 +403,9 @@ func runClaudeHook(logger *slog.Logger) error {
 		return fmt.Errorf("stdin json: %w", err)
 	}
 	ev := monitor.HookEventFromMap(raw)
+	if strings.TrimSpace(*agent) != "" {
+		ev.Agent = *agent
+	}
 	cs, err := monitor.LoadClaudeState(statePath)
 	if err != nil {
 		return err
@@ -386,7 +421,7 @@ func runClaudeHook(logger *slog.Logger) error {
 			logger.Warn("Claude Hook 上报失败", "错误", err)
 		} else {
 			logger.Info("Claude Hook 已上报",
-				"来源", "claude-hook",
+				"来源", sess.Source,
 				"代理", sess.Agent,
 				"会话标识", sess.SessionID,
 				"显示名称", sess.DisplayName,

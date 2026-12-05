@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -28,10 +29,16 @@ func main() {
 	offlineAfter := flag.Int64("offline-after-sec", envInt64("AGENT_STATUS_OFFLINE_AFTER_SEC", 120), "mark machine offline after N seconds without report")
 	cleanupEvery := flag.Duration("cleanup-every", 30*time.Second, "cleanup interval")
 	pricingSync := flag.Bool("pricing-sync", envBool("AGENT_STATUS_PRICING_SYNC", true), "sync model prices from OpenRouter")
-	pricingOnStart := flag.Bool("pricing-sync-on-start", envBool("AGENT_STATUS_PRICING_SYNC_ON_START", true), "run OpenRouter price sync once at startup")
-	pricingInterval := flag.Duration("pricing-sync-interval", envDuration("AGENT_STATUS_PRICING_SYNC_INTERVAL", 24*time.Hour), "OpenRouter price sync interval")
+	pricingLiteLLMSync := flag.Bool("pricing-litellm-sync", envBool("AGENT_STATUS_PRICING_LITELLM_SYNC", true), "sync model prices from LiteLLM")
+	pricingOnStart := flag.Bool("pricing-sync-on-start", envBool("AGENT_STATUS_PRICING_SYNC_ON_START", true), "run price sync once at startup")
+	pricingInterval := flag.Duration("pricing-sync-interval", envDuration("AGENT_STATUS_PRICING_SYNC_INTERVAL", 24*time.Hour), "model price sync interval")
 	openRouterURL := flag.String("openrouter-api-url", envOr("OPENROUTER_API_URL", "https://openrouter.ai/api/v1"), "OpenRouter API base URL")
 	openRouterKey := flag.String("openrouter-api-key", envOr("OPENROUTER_API_KEY", ""), "optional OpenRouter API key for price list")
+	liteLLMURL := flag.String("litellm-pricing-url", envOr("LITELLM_PRICING_URL", pricing.DefaultLiteLLMURL), "LiteLLM model prices JSON URL")
+	publicURL := flag.String("public-url", envOr("AGENT_STATUS_PUBLIC_URL", ""), "optional public server URL used in pairing commands")
+	releaseRepo := flag.String("release-repo", envOr("AGENT_STATUS_RELEASE_REPO", "ynlea/agent-status"), "GitHub repo for monitor release proxy")
+	releaseCacheDir := flag.String("release-cache-dir", envOr("AGENT_STATUS_RELEASE_CACHE_DIR", ""), "local directory for cached release binaries")
+	releaseBaseURL := flag.String("release-base-url", envOr("AGENT_STATUS_RELEASE_BASE_URL", ""), "optional release mirror HTTP URL or local directory")
 	showVersion := flag.Bool("version", false, "print server version and exit")
 	flag.Parse()
 	if *showVersion {
@@ -52,11 +59,20 @@ func main() {
 	}
 	defer st.Close()
 
+	cacheDir := strings.TrimSpace(*releaseCacheDir)
+	if cacheDir == "" {
+		cacheDir = filepath.Join(filepath.Dir(*dbPath), "release-cache")
+	}
+
 	srv := &server.Server{
-		Key:    *key,
-		Store:  st,
-		Hub:    server.NewHub(),
-		Logger: logger,
+		Key:             *key,
+		Store:           st,
+		Hub:             server.NewHub(),
+		Logger:          logger,
+		PublicURL:       *publicURL,
+		ReleaseRepo:     *releaseRepo,
+		ReleaseCacheDir: cacheDir,
+		ReleaseBaseURL:  *releaseBaseURL,
 	}
 
 	stop := make(chan struct{})
@@ -64,12 +80,19 @@ func main() {
 
 	priceCtx, priceCancel := context.WithCancel(context.Background())
 	defer priceCancel()
-	if *pricingSync {
-		cfg := pricing.Config{
-			BaseURL: *openRouterURL,
-			APIKey:  *openRouterKey,
+	if *pricingSync || *pricingLiteLLMSync {
+		cfg := pricing.CombinedConfig{
+			EnableLiteLLM: *pricingLiteLLMSync,
+			LiteLLM: pricing.LiteLLMConfig{
+				URL: *liteLLMURL,
+			},
+			EnableOpenRouter: *pricingSync,
+			OpenRouter: pricing.Config{
+				BaseURL: *openRouterURL,
+				APIKey:  *openRouterKey,
+			},
 		}
-		go pricing.RunLoop(priceCtx, cfg, st, *pricingInterval, *pricingOnStart, func(msg string, args ...any) {
+		go pricing.RunCombinedLoop(priceCtx, cfg, st, *pricingInterval, *pricingOnStart, func(msg string, args ...any) {
 			if strings.Contains(msg, "failed") {
 				logger.Warn(msg, args...)
 			} else {

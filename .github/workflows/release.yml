@@ -140,6 +140,7 @@ jobs:
           if-no-files-found: error
 
   build-flutter-windows:
+    needs: [build-go]
     runs-on: windows-latest
     defaults:
       run:
@@ -147,6 +148,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Download Go binaries for desktop bundling
+        uses: actions/download-artifact@v4
+        with:
+          name: go-binaries
+          path: dist/go-binaries
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -171,6 +178,17 @@ jobs:
           $ver = $tag -replace '^v',''
           if ([string]::IsNullOrWhiteSpace($ver)) { throw "empty version from tag $tag" }
           flutter build windows --release --build-name="$ver" --build-number="$env:BUILD_NO"
+
+      - name: Bundle Windows monitor executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $src = "$env:GITHUB_WORKSPACE\dist\go-binaries\agent-status-monitor-windows-amd64.exe"
+          if (-not (Test-Path $src)) { throw "bundled monitor binary missing: $src" }
+          $dstDir = "build\windows\x64\runner\Release\bin"
+          New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+          Copy-Item -Force $src (Join-Path $dstDir "agent-status-monitor.exe")
+          Get-ChildItem $dstDir
 
       - name: Install Inno Setup
         shell: pwsh

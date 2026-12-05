@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../domain/models.dart';
+import '../desktop/desktop_monitor.dart';
 import '../monitor/monitor_bridge.dart';
 
 class SettingsStore extends StateNotifier<AppSettings> {
@@ -21,6 +22,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
   static const _kDemo = 'demo_mode';
   static const _kThemeMode = 'theme_mode';
   static const _kIsland = 'island_enabled';
+  static const _kDesktopMonitor = 'desktop_monitor_enabled';
 
   void _load() {
     state = AppSettings(
@@ -32,8 +34,10 @@ class SettingsStore extends StateNotifier<AppSettings> {
       demoMode: _prefs.getBool(_kDemo) ?? false,
       themeMode: AppThemeMode.fromStorage(_prefs.getString(_kThemeMode)),
       islandEnabled: _prefs.getBool(_kIsland) ?? true,
+      desktopMonitorEnabled: _prefs.getBool(_kDesktopMonitor) ?? true,
     );
     unawaited(MonitorBridge.apply(state));
+    unawaited(DesktopMonitorController.instance.apply(state));
   }
 
   Future<void> save(AppSettings next) async {
@@ -45,11 +49,13 @@ class SettingsStore extends StateNotifier<AppSettings> {
     await _prefs.setBool(_kDemo, next.demoMode);
     await _prefs.setString(_kThemeMode, next.themeMode.storageValue);
     await _prefs.setBool(_kIsland, next.islandEnabled);
+    await _prefs.setBool(_kDesktopMonitor, next.desktopMonitorEnabled);
     state = next.copyWith(
       baseUrl: next.baseUrl.trim(),
       apiKey: next.apiKey.trim(),
     );
     await MonitorBridge.apply(state);
+    await DesktopMonitorController.instance.apply(state);
   }
 
   Future<void> enableDemo() async {

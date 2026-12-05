@@ -1,0 +1,82 @@
+{
+  "_comment": "DeepSeek Harness (dsh) 钩子配置。挂载方式: @deepseek-ai/dsh-hooks-claude-code 的 configPath 指向本文件。只包含 dsh 桥真正会触发的 7 个事件; async 字段被 dsh 忽略(hook 同步阻塞执行), transcript_path 恒为空。",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/agent-status-monitor claude-hook --agent dsh --config /path/to/monitor.json",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

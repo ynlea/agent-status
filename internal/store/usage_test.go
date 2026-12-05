@@ -266,3 +266,122 @@ func TestSanitizeUsageEventPi(t *testing.T) {
 		t.Fatal("unknown agent should be rejected")
 	}
 }
+
+func TestUsageTZOffsetAndStackedAgentAndSession(t *testing.T) {
+	runCase := func(t *testing.T, st Store) {
+		// 2026-07-19 16:30:00.123456789 UTC == 2026-07-20 00:30:00 UTC+8
+		t1 := time.Date(2026, 7, 19, 16, 30, 0, 123456789, time.UTC)
+		t2 := t1.Add(10 * time.Minute)
+		acc, _ := st.ApplyUsageReport(apitypes.UsageReportRequest{
+			MachineID: "m1", MachineName: "desk", Platform: "linux", ReportedAt: t2,
+			Events: []apitypes.UsageEvent{
+				{
+					DedupeKey: "c1", Agent: "claude", Model: "claude-sonnet-4-5",
+					SessionID: "sess-1", OccurredAt: t1, InputTokens: 100, OutputTokens: 50, CacheHitTokens: 200,
+				},
+				{
+					DedupeKey: "c2", Agent: "claude", Model: "claude-sonnet-4-5",
+					SessionID: "sess-1", OccurredAt: t2, InputTokens: 80, OutputTokens: 20, CacheHitTokens: 100,
+				},
+				{
+					DedupeKey: "x1", Agent: "codex", Model: "gpt-5.2",
+					SessionID: "sess-2", OccurredAt: t1, InputTokens: 300, OutputTokens: 40,
+				},
+			},
+		})
+		if acc != 3 {
+			t.Fatalf("accepted=%d want 3", acc)
+		}
+
+		// UTC+8 (+480 min) shifts 16:30Z into 2026-07-20 and 2026-07-20T00.
+		bdDay := st.UsageBreakdown(apitypes.UsageQuery{
+			From: t1.Add(-time.Hour), To: t2.Add(time.Hour), GroupBy: "day", TZOffsetMin: 480,
+		})
+		if len(bdDay.Groups) != 1 || bdDay.Groups[0].Key != "2026-07-20" {
+			t.Fatalf("day with tz=%+v", bdDay.Groups)
+		}
+
+		bdDayAgent := st.UsageBreakdown(apitypes.UsageQuery{
+			From: t1.Add(-time.Hour), To: t2.Add(time.Hour), GroupBy: "day_agent", TZOffsetMin: 480,
+		})
+		if len(bdDayAgent.Groups) != 2 ||
+			bdDayAgent.Groups[0].Key != "2026-07-20|claude" ||
+			bdDayAgent.Groups[1].Key != "2026-07-20|codex" {
+			t.Fatalf("day_agent=%+v", bdDayAgent.Groups)
+		}
+
+		bdHourAgent := st.UsageBreakdown(apitypes.UsageQuery{
+			From: t1.Add(-time.Hour), To: t2.Add(time.Hour), GroupBy: "hour_agent", TZOffsetMin: 480,
+		})
+		if len(bdHourAgent.Groups) != 2 ||
+			bdHourAgent.Groups[0].Key != "2026-07-20T00|claude" ||
+			bdHourAgent.Groups[1].Key != "2026-07-20T00|codex" {
+			t.Fatalf("hour_agent=%+v", bdHourAgent.Groups)
+		}
+
+		// Session usage timeline (span 10m -> 5m buckets -> 2 points: 00:30, 00:40).
+		su := st.SessionUsage(apitypes.SessionUsageQuery{
+			MachineID: "m1", Agent: "claude", SessionID: "sess-1", TZOffsetMin: 480,
+		})
+		if su.Summary.EventCount != 2 || su.Summary.RealUsage != 550 {
+			t.Fatalf("session summary=%+v", su.Summary)
+		}
+		if len(su.Models) != 1 || su.Models[0].Key != "claude-sonnet-4-5" {
+			t.Fatalf("session models=%+v", su.Models)
+		}
+		if len(su.Series) != 2 || su.Series[0].Bucket != "00:30" || su.Series[1].Bucket != "00:40" {
+			t.Fatalf("session series=%+v", su.Series)
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		s, err := NewSQLite(filepath.Join(t.TempDir(), "tz.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		runCase(t, s)
+	})
+	t.Run("memory", func(t *testing.T) {
+		runCase(t, NewMemory(50))
+	})
+}
+
+func TestListHistoryFiltered(t *testing.T) {
+	runCase := func(t *testing.T, st Store) {
+		now := time.Date(2026, 7, 20, 10, 0, 0, 0, time.UTC)
+		_, _ = st.ApplyReport(apitypes.ReportRequest{
+			MachineID: "m1", MachineName: "desk", Platform: "linux", ReportedAt: now,
+			Sessions: []apitypes.Session{
+				{Agent: "claude", SessionID: "s1", DisplayName: "a", State: apitypes.StateWorking, UpdatedAt: now},
+				{Agent: "codex", SessionID: "s2", DisplayName: "b", State: apitypes.StateConfirm, UpdatedAt: now.Add(time.Second)},
+			},
+		})
+		_, _ = st.ApplyReport(apitypes.ReportRequest{
+			MachineID: "m2", MachineName: "mac", Platform: "darwin", ReportedAt: now.Add(2 * time.Second),
+			Sessions: []apitypes.Session{
+				{Agent: "pi", SessionID: "s3", DisplayName: "c", State: apitypes.StateDone, UpdatedAt: now.Add(2 * time.Second)},
+			},
+		})
+		hM1 := st.ListHistoryFiltered(apitypes.HistoryQuery{Limit: 10, MachineID: "m1"})
+		if len(hM1) != 2 {
+			t.Fatalf("m1 history len=%d", len(hM1))
+		}
+		hS1 := st.ListHistoryFiltered(apitypes.HistoryQuery{Limit: 10, MachineID: "m1", Agent: "claude", SessionID: "s1"})
+		if len(hS1) != 1 || hS1[0].SessionID != "s1" {
+			t.Fatalf("s1 history=%+v", hS1)
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		s, err := NewSQLite(filepath.Join(t.TempDir(), "hist.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		runCase(t, s)
+	})
+	t.Run("memory", func(t *testing.T) {
+		runCase(t, NewMemory(50))
+	})
+}

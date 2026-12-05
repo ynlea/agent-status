@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 enum SessionState { confirm, working, done, idle }
 
 SessionState sessionStateFrom(String? raw) {
@@ -238,6 +240,7 @@ class AppSettings {
     this.demoMode = false,
     this.themeMode = AppThemeMode.system,
     this.islandEnabled = true,
+    this.desktopMonitorEnabled = true,
   });
 
   final String baseUrl;
@@ -251,6 +254,9 @@ class AppSettings {
   /// Windows 灵动岛总开关。
   final bool islandEnabled;
 
+  /// 桌面端（Windows / Linux）内置监测端进程托管开关。
+  final bool desktopMonitorEnabled;
+
   bool get isConfigured =>
       demoMode || (baseUrl.trim().isNotEmpty && apiKey.trim().isNotEmpty);
 
@@ -263,6 +269,7 @@ class AppSettings {
     bool? demoMode,
     AppThemeMode? themeMode,
     bool? islandEnabled,
+    bool? desktopMonitorEnabled,
   }) {
     return AppSettings(
       baseUrl: baseUrl ?? this.baseUrl,
@@ -273,6 +280,8 @@ class AppSettings {
       demoMode: demoMode ?? this.demoMode,
       themeMode: themeMode ?? this.themeMode,
       islandEnabled: islandEnabled ?? this.islandEnabled,
+      desktopMonitorEnabled:
+          desktopMonitorEnabled ?? this.desktopMonitorEnabled,
     );
   }
 }
@@ -345,19 +354,96 @@ class UsageSummary {
   }
 }
 
+/// 单会话消耗榜或单会话详情附带的元信息。
+class UsageSessionMeta {
+  const UsageSessionMeta({
+    this.machineId = '',
+    this.machineName = '',
+    this.agent = '',
+    this.sessionId = '',
+    this.parentSessionId = '',
+    this.title = '',
+    this.cwd = '',
+    this.models = const [],
+    this.firstAt,
+    this.lastAt,
+    this.durationSec = 0,
+    this.turnCount = 0,
+    this.subagentCount = 0,
+  });
+
+  final String machineId;
+  final String machineName;
+  final String agent;
+  final String sessionId;
+  final String parentSessionId;
+  final String title;
+  final String cwd;
+  final List<String> models;
+  final DateTime? firstAt;
+  final DateTime? lastAt;
+  final int durationSec;
+  final int turnCount;
+  final int subagentCount;
+
+  factory UsageSessionMeta.fromJson(Map<String, dynamic> json) {
+    final modelsRaw = json['models'];
+    final models = modelsRaw is List
+        ? modelsRaw.map((e) => '$e').where((e) => e.isNotEmpty).toList()
+        : const <String>[];
+    return UsageSessionMeta(
+      machineId: '${json['machine_id'] ?? ''}',
+      machineName: '${json['machine_name'] ?? ''}',
+      agent: '${json['agent'] ?? ''}',
+      sessionId: '${json['session_id'] ?? ''}',
+      parentSessionId: '${json['parent_session_id'] ?? ''}',
+      title: '${json['title'] ?? ''}',
+      cwd: '${json['cwd'] ?? ''}',
+      models: models,
+      firstAt: _parseTime(json['first_at']),
+      lastAt: _parseTime(json['last_at']),
+      durationSec: _asInt(json['duration_sec']),
+      turnCount: _asInt(json['turn_count']),
+      subagentCount: _asInt(json['subagent_count']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'machine_id': machineId,
+        'machine_name': machineName,
+        'agent': agent,
+        'session_id': sessionId,
+        if (parentSessionId.isNotEmpty) 'parent_session_id': parentSessionId,
+        if (title.isNotEmpty) 'title': title,
+        if (cwd.isNotEmpty) 'cwd': cwd,
+        if (models.isNotEmpty) 'models': models,
+        if (firstAt != null) 'first_at': firstAt!.toIso8601String(),
+        if (lastAt != null) 'last_at': lastAt!.toIso8601String(),
+        if (durationSec > 0) 'duration_sec': durationSec,
+        if (turnCount > 0) 'turn_count': turnCount,
+        if (subagentCount > 0) 'subagent_count': subagentCount,
+      };
+}
+
 class UsageBreakdownGroup {
   const UsageBreakdownGroup({
     required this.key,
     required this.metrics,
+    this.sessionMeta,
   });
 
   final String key;
   final UsageMetrics metrics;
+  final UsageSessionMeta? sessionMeta;
 
   factory UsageBreakdownGroup.fromJson(Map<String, dynamic> json) {
+    final rawMeta = json['session_meta'];
     return UsageBreakdownGroup(
       key: '${json['key'] ?? ''}',
       metrics: UsageMetrics.fromJson(json),
+      sessionMeta: rawMeta is Map
+          ? UsageSessionMeta.fromJson(rawMeta.cast<String, dynamic>())
+          : null,
     );
   }
 }
@@ -413,149 +499,6 @@ List<Session> sortActiveSessions(Iterable<Session> input) {
   return list;
 }
 
-/// Redacted cc-switch provider row from server snapshot.
-class ProviderInfo {
-  const ProviderInfo({
-    required this.id,
-    required this.name,
-    this.baseUrl = '',
-    this.model = '',
-    this.modelAlias = '',
-    this.anthropicModel = '',
-    this.defaultHaikuModel = '',
-    this.defaultSonnetModel = '',
-    this.defaultOpusModel = '',
-    this.category = '',
-    this.hasApiKey = false,
-  });
-
-  final String id;
-  final String name;
-  final String baseUrl;
-  final String model;
-  final String modelAlias;
-  final String anthropicModel;
-  final String defaultHaikuModel;
-  final String defaultSonnetModel;
-  final String defaultOpusModel;
-  final String category;
-  final bool hasApiKey;
-
-  String modelSummary(String app) {
-    if (app == 'codex') {
-      return model.trim();
-    }
-    final parts = <String>[
-      if (modelAlias.trim().isNotEmpty) modelAlias.trim(),
-      if (anthropicModel.trim().isNotEmpty) anthropicModel.trim(),
-    ];
-    return parts.join(' · ');
-  }
-
-  factory ProviderInfo.fromJson(Map<String, dynamic> json) {
-    return ProviderInfo(
-      id: '${json['id'] ?? ''}',
-      name: '${json['name'] ?? ''}',
-      baseUrl: '${json['base_url'] ?? ''}',
-      model: '${json['model'] ?? ''}',
-      modelAlias: '${json['model_alias'] ?? ''}',
-      anthropicModel: '${json['anthropic_model'] ?? ''}',
-      defaultHaikuModel: '${json['default_haiku_model'] ?? ''}',
-      defaultSonnetModel: '${json['default_sonnet_model'] ?? ''}',
-      defaultOpusModel: '${json['default_opus_model'] ?? ''}',
-      category: '${json['category'] ?? ''}',
-      hasApiKey: json['has_api_key'] == true,
-    );
-  }
-}
-
-class ProviderAppSnapshot {
-  const ProviderAppSnapshot({
-    required this.app,
-    this.currentId = '',
-    this.providers = const [],
-  });
-
-  final String app;
-  final String currentId;
-  final List<ProviderInfo> providers;
-
-  factory ProviderAppSnapshot.fromJson(Map<String, dynamic> json) {
-    final list =
-        (json['providers'] as List? ?? const []).cast<Map<String, dynamic>>();
-    return ProviderAppSnapshot(
-      app: '${json['app'] ?? ''}',
-      currentId: '${json['current_id'] ?? ''}',
-      providers: list.map(ProviderInfo.fromJson).toList(),
-    );
-  }
-}
-
-class ProvidersListResponse {
-  const ProvidersListResponse({
-    required this.machineId,
-    this.apps = const [],
-    this.updatedAt,
-    this.ccSwitchAvailable = false,
-    this.ccSwitchCliReady = false,
-    this.ccSwitchBin = '',
-  });
-
-  final String machineId;
-  final List<ProviderAppSnapshot> apps;
-  final DateTime? updatedAt;
-  final bool ccSwitchAvailable;
-  final bool ccSwitchCliReady;
-  final String ccSwitchBin;
-
-  /// Can list/mutate provider rows in local DB (create/delete/duplicate/edit fields).
-  bool get canManage => ccSwitchAvailable;
-
-  /// Can switch / apply live config (needs CLI).
-  bool get canApply => ccSwitchAvailable && ccSwitchCliReady;
-
-  bool get ready => canApply;
-
-  String get notReadyReason {
-    if (!ccSwitchAvailable && !ccSwitchCliReady) {
-      return '未安装或未检测到 cc-switch-cli / 本地数据库';
-    }
-    if (!ccSwitchCliReady) {
-      return '未安装 cc-switch-cli（或监控端找不到可执行文件）';
-    }
-    if (!ccSwitchAvailable) {
-      return '未找到本机 cc-switch 数据库（~/.cc-switch）';
-    }
-    return '';
-  }
-
-  String get manageBlockedReason {
-    if (!ccSwitchAvailable) {
-      return '未找到本机 cc-switch 数据库（~/.cc-switch）';
-    }
-    return '';
-  }
-
-  ProviderAppSnapshot? forApp(String app) {
-    for (final a in apps) {
-      if (a.app == app) return a;
-    }
-    return null;
-  }
-
-  factory ProvidersListResponse.fromJson(Map<String, dynamic> json) {
-    final list = (json['apps'] as List? ?? const []).cast<Map<String, dynamic>>();
-    return ProvidersListResponse(
-      machineId: '${json['machine_id'] ?? ''}',
-      apps: list.map(ProviderAppSnapshot.fromJson).toList(),
-      updatedAt: _parseTime(json['updated_at']),
-      ccSwitchAvailable: json['cc_switch_available'] == true,
-      ccSwitchCliReady: json['cc_switch_cli_ready'] == true,
-      ccSwitchBin: '${json['cc_switch_bin'] ?? ''}'.trim(),
-    );
-  }
-}
-
 class MachineCommand {
   const MachineCommand({
     required this.id,
@@ -564,6 +507,7 @@ class MachineCommand {
     required this.type,
     required this.status,
     this.errorMessage = '',
+    this.resultJson = '',
   });
 
   final String id;
@@ -572,6 +516,7 @@ class MachineCommand {
   final String type;
   final String status;
   final String errorMessage;
+  final String resultJson;
 
   bool get isTerminal =>
       status == 'succeeded' ||
@@ -581,6 +526,19 @@ class MachineCommand {
 
   bool get isSuccess => status == 'succeeded';
 
+  /// 解析结构化回执数据（例如 get_usage_config / rescan_usage / self_update）。
+  Map<String, dynamic>? get resultMap {
+    final raw = resultJson.trim();
+    if (raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return decoded.cast<String, dynamic>();
+      }
+    } catch (_) {}
+    return null;
+  }
+
   factory MachineCommand.fromJson(Map<String, dynamic> json) {
     return MachineCommand(
       id: '${json['id'] ?? json['command_id'] ?? ''}',
@@ -589,6 +547,389 @@ class MachineCommand {
       type: '${json['type'] ?? ''}',
       status: '${json['status'] ?? ''}',
       errorMessage: '${json['error_message'] ?? ''}',
+      resultJson: '${json['result_json'] ?? ''}',
+    );
+  }
+}
+
+/// 一次性设备配对令牌及复制即用的安装命令（POST /api/v1/pairing-tokens）。
+class PairingTokenInfo {
+  const PairingTokenInfo({
+    required this.token,
+    this.label = '',
+    this.expiresAt,
+    this.ttlSeconds = 600,
+    this.serverUrl = '',
+    this.linuxCmd = '',
+    this.windowsCmd = '',
+  });
+
+  final String token;
+  final String label;
+  final DateTime? expiresAt;
+  final int ttlSeconds;
+  final String serverUrl;
+  final String linuxCmd;
+  final String windowsCmd;
+
+  factory PairingTokenInfo.fromJson(Map<String, dynamic> json) {
+    return PairingTokenInfo(
+      token: '${json['token'] ?? ''}',
+      label: '${json['label'] ?? ''}',
+      expiresAt: _parseTime(json['expires_at']),
+      ttlSeconds: _asInt(json['ttl_seconds']),
+      serverUrl: '${json['server_url'] ?? ''}',
+      linuxCmd: '${json['linux_cmd'] ?? ''}',
+      windowsCmd: '${json['windows_cmd'] ?? ''}',
+    );
+  }
+}
+
+/// 服务端代理缓存的监测端发布包资产信息。
+class ReleaseAssetInfo {
+  const ReleaseAssetInfo({
+    required this.name,
+    required this.os,
+    required this.arch,
+    this.size = 0,
+    this.sha256 = '',
+    this.proxyPath = '',
+  });
+
+  final String name;
+  final String os;
+  final String arch;
+  final int size;
+  final String sha256;
+  final String proxyPath;
+
+  factory ReleaseAssetInfo.fromJson(Map<String, dynamic> json) {
+    return ReleaseAssetInfo(
+      name: '${json['name'] ?? ''}',
+      os: '${json['os'] ?? ''}',
+      arch: '${json['arch'] ?? ''}',
+      size: _asInt(json['size']),
+      sha256: '${json['sha256'] ?? ''}',
+      proxyPath: '${json['proxy_path'] ?? ''}',
+    );
+  }
+}
+
+/// 服务端最新监测端版本信息（GET /api/v1/releases/latest）。
+class ReleaseInfo {
+  const ReleaseInfo({
+    required this.version,
+    required this.tag,
+    this.publishedAt,
+    this.assets = const [],
+  });
+
+  final String version;
+  final String tag;
+  final DateTime? publishedAt;
+  final List<ReleaseAssetInfo> assets;
+
+  factory ReleaseInfo.fromJson(Map<String, dynamic> json) {
+    final list =
+        (json['assets'] as List? ?? const []).cast<Map<String, dynamic>>();
+    return ReleaseInfo(
+      version: '${json['version'] ?? ''}',
+      tag: '${json['tag'] ?? ''}',
+      publishedAt: _parseTime(json['published_at']),
+      assets: list.map(ReleaseAssetInfo.fromJson).toList(),
+    );
+  }
+}
+
+/// 远程监测端当前采集配置快照（由 get_usage_config / update_usage_config 返回）。
+class MonitorUsageConfig {
+  const MonitorUsageConfig({
+    this.version = '',
+    this.os = '',
+    this.arch = '',
+    this.configPath = '',
+    this.usageEnabled = true,
+    this.usageDisabledAgents = const [],
+    this.usageWslMode = 'both',
+    this.usageDirs = const {},
+  });
+
+  final String version;
+  final String os;
+  final String arch;
+  final String configPath;
+  final bool usageEnabled;
+  final List<String> usageDisabledAgents;
+  final String usageWslMode;
+  final Map<String, String> usageDirs;
+
+  factory MonitorUsageConfig.fromJson(Map<String, dynamic> json) {
+    final disabledRaw = json['usage_disabled_agents'] as List? ?? const [];
+    final dirsRaw = json['usage_dirs'];
+    final dirs = <String, String>{};
+    if (dirsRaw is Map) {
+      dirsRaw.forEach((k, v) {
+        dirs['$k'] = '$v';
+      });
+    }
+    return MonitorUsageConfig(
+      version: '${json['version'] ?? ''}',
+      os: '${json['os'] ?? ''}',
+      arch: '${json['arch'] ?? ''}',
+      configPath: '${json['config_path'] ?? ''}',
+      usageEnabled: json['usage_enabled'] != false,
+      usageDisabledAgents: disabledRaw
+          .map((e) => '$e'.trim().toLowerCase())
+          .where((e) => e.isNotEmpty)
+          .toList(),
+      usageWslMode: '${json['usage_wsl_mode'] ?? 'both'}',
+      usageDirs: dirs,
+    );
+  }
+}
+
+/// 状态流转历史记录（GET /api/v1/history）。
+class HistoryEntry {
+  const HistoryEntry({
+    required this.machineId,
+    required this.agent,
+    required this.sessionId,
+    required this.toState,
+    this.machineName = '',
+    this.displayName = '',
+    this.fromState,
+    this.message = '',
+    this.at,
+  });
+
+  final String machineId;
+  final String machineName;
+  final String agent;
+  final String sessionId;
+  final String displayName;
+  final SessionState? fromState;
+  final SessionState toState;
+  final String message;
+  final DateTime? at;
+
+  String get title {
+    final m = message.trim();
+    if (m.isNotEmpty) return m;
+    if (displayName.trim().isNotEmpty) return displayName.trim();
+    return sessionId;
+  }
+
+  factory HistoryEntry.fromJson(Map<String, dynamic> json) {
+    final rawFrom = '${json['from_state'] ?? ''}'.trim();
+    return HistoryEntry(
+      machineId: '${json['machine_id'] ?? ''}',
+      machineName: '${json['machine_name'] ?? ''}',
+      agent: '${json['agent'] ?? 'unknown'}',
+      sessionId: '${json['session_id'] ?? ''}',
+      displayName: '${json['display_name'] ?? ''}',
+      fromState: rawFrom.isEmpty ? null : sessionStateFrom(rawFrom),
+      toState: sessionStateFrom('${json['to_state'] ?? ''}'),
+      message: '${json['message'] ?? ''}',
+      at: _parseTime(json['at']),
+    );
+  }
+}
+
+/// 单会话时间桶用量点。
+class SessionUsagePoint {
+  const SessionUsagePoint({
+    required this.bucket,
+    required this.metrics,
+    this.at,
+  });
+
+  final String bucket;
+  final DateTime? at;
+  final UsageMetrics metrics;
+
+  factory SessionUsagePoint.fromJson(Map<String, dynamic> json) {
+    return SessionUsagePoint(
+      bucket: '${json['bucket'] ?? ''}',
+      at: _parseTime(json['at']),
+      metrics: UsageMetrics.fromJson(json),
+    );
+  }
+}
+
+/// 全量历史会话条目（GET /api/v1/sessions/history）。
+class SessionHistoryItem {
+  const SessionHistoryItem({
+    required this.machineId,
+    required this.machineName,
+    required this.agent,
+    required this.sessionId,
+    required this.title,
+    this.parentSessionId = '',
+    this.cwd = '',
+    this.models = const [],
+    this.firstAt,
+    this.lastAt,
+    this.durationSec = 0,
+    this.turnCount = 0,
+    this.subagentCount = 0,
+    this.metrics = const UsageMetrics(),
+  });
+
+  final String machineId;
+  final String machineName;
+  final String agent;
+  final String sessionId;
+  final String parentSessionId;
+  final String title;
+  final String cwd;
+  final List<String> models;
+  final DateTime? firstAt;
+  final DateTime? lastAt;
+  final int durationSec;
+  final int turnCount;
+  final int subagentCount;
+  final UsageMetrics metrics;
+
+  factory SessionHistoryItem.fromJson(Map<String, dynamic> json) {
+    final modelsRaw = json['models'];
+    final models = modelsRaw is List
+        ? modelsRaw.map((e) => '$e').where((e) => e.isNotEmpty).toList()
+        : const <String>[];
+    return SessionHistoryItem(
+      machineId: '${json['machine_id'] ?? ''}',
+      machineName: '${json['machine_name'] ?? ''}',
+      agent: '${json['agent'] ?? 'unknown'}',
+      sessionId: '${json['session_id'] ?? ''}',
+      parentSessionId: '${json['parent_session_id'] ?? ''}',
+      title: '${json['title'] ?? ''}',
+      cwd: '${json['cwd'] ?? ''}',
+      models: models,
+      firstAt: _parseTime(json['first_at']),
+      lastAt: _parseTime(json['last_at']),
+      durationSec: _asInt(json['duration_sec']),
+      turnCount: _asInt(json['turn_count']),
+      subagentCount: _asInt(json['subagent_count']),
+      metrics: UsageMetrics.fromJson(json),
+    );
+  }
+}
+
+/// 分页历史会话响应（GET /api/v1/sessions/history）。
+class SessionHistoryPage {
+  const SessionHistoryPage({
+    this.items = const [],
+    this.total = 0,
+    this.limit = 30,
+    this.offset = 0,
+    this.hasMore = false,
+  });
+
+  final List<SessionHistoryItem> items;
+  final int total;
+  final int limit;
+  final int offset;
+  final bool hasMore;
+
+  factory SessionHistoryPage.fromJson(Map<String, dynamic> json) {
+    final raw =
+        (json['items'] as List? ?? const []).cast<Map<String, dynamic>>();
+    return SessionHistoryPage(
+      items: raw.map(SessionHistoryItem.fromJson).toList(),
+      total: _asInt(json['total']),
+      limit: _asInt(json['limit']),
+      offset: _asInt(json['offset']),
+      hasMore: json['has_more'] == true,
+    );
+  }
+}
+
+/// 主会话下归并的单个子代理统计拆解。
+class SessionSubagentUsage {
+  const SessionSubagentUsage({
+    required this.sessionId,
+    this.title = '',
+    this.models = const [],
+    this.firstAt,
+    this.lastAt,
+    this.durationSec = 0,
+    this.turnCount = 0,
+    this.metrics = const UsageMetrics(),
+  });
+
+  final String sessionId;
+  final String title;
+  final List<String> models;
+  final DateTime? firstAt;
+  final DateTime? lastAt;
+  final int durationSec;
+  final int turnCount;
+  final UsageMetrics metrics;
+
+  factory SessionSubagentUsage.fromJson(Map<String, dynamic> json) {
+    final modelsRaw = json['models'];
+    final models = modelsRaw is List
+        ? modelsRaw.map((e) => '$e').where((e) => e.isNotEmpty).toList()
+        : const <String>[];
+    return SessionSubagentUsage(
+      sessionId: '${json['session_id'] ?? ''}',
+      title: '${json['title'] ?? ''}',
+      models: models,
+      firstAt: _parseTime(json['first_at']),
+      lastAt: _parseTime(json['last_at']),
+      durationSec: _asInt(json['duration_sec']),
+      turnCount: _asInt(json['turn_count']),
+      metrics: UsageMetrics.fromJson(json),
+    );
+  }
+}
+
+/// 单会话用量汇总、元信息、模型与子代理拆解及趋势曲线（GET /api/v1/usage/session）。
+class SessionUsageData {
+  const SessionUsageData({
+    required this.machineId,
+    required this.sessionId,
+    this.agent = '',
+    this.bucketMinutes = 5,
+    this.meta,
+    this.summary = const UsageMetrics(),
+    this.models = const [],
+    this.subagents = const [],
+    this.series = const [],
+  });
+
+  final String machineId;
+  final String agent;
+  final String sessionId;
+  final int bucketMinutes;
+  final UsageSessionMeta? meta;
+  final UsageMetrics summary;
+  final List<UsageBreakdownGroup> models;
+  final List<SessionSubagentUsage> subagents;
+  final List<SessionUsagePoint> series;
+
+  factory SessionUsageData.fromJson(Map<String, dynamic> json) {
+    final modelsRaw =
+        (json['models'] as List? ?? const []).cast<Map<String, dynamic>>();
+    final subRaw =
+        (json['subagents'] as List? ?? const []).cast<Map<String, dynamic>>();
+    final seriesRaw =
+        (json['series'] as List? ?? const []).cast<Map<String, dynamic>>();
+    final sumRaw = json['summary'];
+    final metaRaw = json['meta'];
+    return SessionUsageData(
+      machineId: '${json['machine_id'] ?? ''}',
+      agent: '${json['agent'] ?? ''}',
+      sessionId: '${json['session_id'] ?? ''}',
+      bucketMinutes: _asInt(json['bucket_minutes']),
+      meta: metaRaw is Map
+          ? UsageSessionMeta.fromJson(metaRaw.cast<String, dynamic>())
+          : null,
+      summary: sumRaw is Map
+          ? UsageMetrics.fromJson(sumRaw.cast<String, dynamic>())
+          : const UsageMetrics(),
+      models: modelsRaw.map(UsageBreakdownGroup.fromJson).toList(),
+      subagents: subRaw.map(SessionSubagentUsage.fromJson).toList(),
+      series: seriesRaw.map(SessionUsagePoint.fromJson).toList(),
     );
   }
 }

@@ -216,7 +216,7 @@ func TestUsageReportAndQuery(t *testing.T) {
 	}
 }
 
-func TestProvidersAndCommandsHTTP(t *testing.T) {
+func TestCommandsHTTP(t *testing.T) {
 	srv := &Server{
 		Key:   "dev-secret",
 		Store: store.NewMemory(20),
@@ -231,7 +231,7 @@ func TestProvidersAndCommandsHTTP(t *testing.T) {
 	}
 
 	// unauthorized
-	res, err := http.Post(ts.URL+"/api/v1/providers/report", "application/json", bytes.NewReader([]byte(`{}`)))
+	res, err := http.Post(ts.URL+"/api/v1/commands/pull", "application/json", bytes.NewReader([]byte(`{}`)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,45 +240,33 @@ func TestProvidersAndCommandsHTTP(t *testing.T) {
 		t.Fatalf("unauth status=%d", res.StatusCode)
 	}
 
-	// report providers
-	body := map[string]interface{}{
-		"machine_id": "m1",
-		"apps": []map[string]interface{}{{
-			"app": "codex", "current_id": "p1",
-			"providers": []map[string]interface{}{{
-				"id": "p1", "name": "one", "has_api_key": true,
-			}},
-		}},
-	}
-	raw, _ := json.Marshal(body)
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/providers/report", bytes.NewReader(raw))
+	// removed providers endpoints must return 404
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/providers/report", bytes.NewReader([]byte(`{}`)))
 	auth(req)
 	res, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("report status=%d", res.StatusCode)
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for removed providers report, got %d", res.StatusCode)
 	}
 
-	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/machines/m1/providers?app=codex", nil)
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/machines/m1/providers", nil)
 	auth(req)
 	res, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var list apitypes.ProvidersListResponse
-	_ = json.NewDecoder(res.Body).Decode(&list)
 	res.Body.Close()
-	if len(list.Apps) != 1 || list.Apps[0].CurrentID != "p1" {
-		t.Fatalf("list=%+v", list)
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for removed providers list, got %d", res.StatusCode)
 	}
 
-	// enqueue
-	raw, _ = json.Marshal(map[string]interface{}{
-		"app": "codex", "type": "switch_provider",
-		"payload": map[string]string{"provider_id": "p1", "api_key": "secret"},
+	// enqueue monitor remote op
+	raw, _ := json.Marshal(map[string]interface{}{
+		"app": "monitor", "type": "rescan_usage",
+		"payload": map[string]interface{}{},
 	})
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/machines/m1/commands", bytes.NewReader(raw))
 	auth(req)
@@ -310,7 +298,7 @@ func TestProvidersAndCommandsHTTP(t *testing.T) {
 
 	// result
 	raw, _ = json.Marshal(map[string]interface{}{
-		"machine_id": "m1", "status": "succeeded",
+		"machine_id": "m1", "status": "succeeded", "result_json": `{"reset":true}`,
 	})
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/commands/"+enq.CommandID+"/result", bytes.NewReader(raw))
 	auth(req)
@@ -332,7 +320,7 @@ func TestProvidersAndCommandsHTTP(t *testing.T) {
 	var cmd apitypes.MachineCommand
 	_ = json.NewDecoder(res.Body).Decode(&cmd)
 	res.Body.Close()
-	if cmd.Status != "succeeded" || cmd.Payload.APIKey != "" {
+	if cmd.Status != "succeeded" || cmd.ResultJSON != `{"reset":true}` {
 		t.Fatalf("cmd=%+v", cmd)
 	}
 }
@@ -354,7 +342,7 @@ func TestMonitorWSCommandNotify(t *testing.T) {
 	defer conn.Close()
 
 	// Enqueue command
-	body := `{"app":"codex","type":"refresh_providers","payload":{}}`
+	body := `{"app":"monitor","type":"rescan_usage","payload":{}}`
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/machines/m1/commands", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer k")
 	req.Header.Set("Content-Type", "application/json")
@@ -374,5 +362,108 @@ func TestMonitorWSCommandNotify(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "command_available") {
 		t.Fatalf("unexpected payload %s", data)
+	}
+}
+
+func TestSessionUsageAndFilteredHistoryHTTP(t *testing.T) {
+	srv := &Server{
+		Key:   "dev-secret",
+		Store: store.NewMemory(50),
+		Hub:   NewHub(),
+	}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	now := time.Date(2026, 7, 19, 16, 30, 0, 0, time.UTC)
+	_, _ = srv.Store.ApplyReport(apitypes.ReportRequest{
+		MachineID: "m1", MachineName: "desk", Platform: "linux", ReportedAt: now,
+		Sessions: []apitypes.Session{
+			{Agent: "claude", SessionID: "s1", DisplayName: "proj", State: apitypes.StateWorking, UpdatedAt: now},
+			{Agent: "codex", SessionID: "s2", DisplayName: "other", State: apitypes.StateConfirm, UpdatedAt: now},
+		},
+	})
+	_, _ = srv.Store.ApplyUsageReport(apitypes.UsageReportRequest{
+		MachineID: "m1", MachineName: "desk", Platform: "linux", ReportedAt: now,
+		Events: []apitypes.UsageEvent{
+			{
+				DedupeKey: "e1", Agent: "claude", Model: "claude-sonnet-4-5",
+				SessionID: "s1", OccurredAt: now, InputTokens: 200, OutputTokens: 50,
+			},
+		},
+	})
+
+	// GET /api/v1/usage/session
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/usage/session?machine_id=m1&agent=claude&session_id=s1&tz_offset_min=480", nil)
+	req.Header.Set("Authorization", "Bearer dev-secret")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var su apitypes.SessionUsageResponse
+	_ = json.NewDecoder(res.Body).Decode(&su)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || su.Summary.RealUsage != 250 || len(su.Series) != 1 || su.Series[0].Bucket != "00:30" {
+		t.Fatalf("status=%d su=%+v", res.StatusCode, su)
+	}
+
+	// GET /api/v1/history filtered by session_id
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/history?machine_id=m1&session_id=s1&limit=10", nil)
+	req.Header.Set("Authorization", "Bearer dev-secret")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hist struct {
+		History []apitypes.HistoryEntry `json:"history"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&hist)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || len(hist.History) != 1 || hist.History[0].SessionID != "s1" {
+		t.Fatalf("status=%d hist=%+v", res.StatusCode, hist.History)
+	}
+}
+
+func TestCORSPreflightAndHeaders(t *testing.T) {
+	srv := &Server{
+		Key:   "dev-secret",
+		Store: store.NewMemory(10),
+		Hub:   NewHub(),
+	}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/v1/machines", nil)
+	req.Header.Set("Origin", "http://127.0.0.1:18080")
+	req.Header.Set("Access-Control-Request-Method", "GET")
+	req.Header.Set("Access-Control-Request-Headers", "Authorization, X-Agent-Status-Key")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("OPTIONS status=%d want 204", res.StatusCode)
+	}
+	if got := res.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("ACAO=%q want *", got)
+	}
+	if got := res.Header.Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Authorization") || !strings.Contains(got, "X-Agent-Status-Key") {
+		t.Fatalf("ACAH=%q missing auth headers", got)
+	}
+
+	// 验证 gzip 压缩正常生效（禁用 Go Client 自动解压以检查 Content-Encoding）。
+	tr := &http.Transport{DisableCompression: true}
+	defer tr.CloseIdleConnections()
+	rawClient := &http.Client{Transport: tr}
+	req2, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/machines", nil)
+	req2.Header.Set("Authorization", "Bearer dev-secret")
+	req2.Header.Set("Accept-Encoding", "gzip")
+	res2, err := rawClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode != http.StatusOK || res2.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("gzip check failed: status=%d ce=%q", res2.StatusCode, res2.Header.Get("Content-Encoding"))
 	}
 }

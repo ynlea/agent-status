@@ -11,8 +11,9 @@ import 'theme/qingya_theme.dart';
 import 'ui/desktop/desktop_host.dart';
 import 'ui/pages/devices_page.dart';
 import 'ui/pages/home_page.dart';
-import 'ui/pages/providers_page.dart';
+import 'ui/pages/island_preview_page.dart';
 import 'ui/pages/session_detail_page.dart';
+import 'ui/pages/sessions_page.dart';
 import 'ui/pages/settings_page.dart';
 import 'ui/pages/usage_page.dart';
 import 'ui/pages/welcome_page.dart';
@@ -44,6 +45,10 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (_, __) => const SetupPage(),
       ),
       GoRoute(
+        path: '/island-preview',
+        builder: (_, __) => const IslandPreviewPage(),
+      ),
+      GoRoute(
         path: '/sessions/:machineId/:agent/:sessionId',
         builder: (_, state) => SessionDetailPage(
           machineId: state.pathParameters['machineId']!,
@@ -56,6 +61,7 @@ final routerProvider = Provider<GoRouter>((ref) {
           return MainShell(navigationShell: navigationShell);
         },
         branches: [
+          // 0: 总览仪表盘
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -64,6 +70,16 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
+          // 1: 全量会话检索
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/sessions',
+                builder: (_, __) => const SessionsPage(),
+              ),
+            ],
+          ),
+          // 2: 设备运维
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -76,8 +92,6 @@ final routerProvider = Provider<GoRouter>((ref) {
                       machineId: state.pathParameters['machineId']!,
                     ),
                     routes: [
-                      // Nested under device so back returns to session list;
-                      // root navigator keeps full-screen (no tab bar).
                       GoRoute(
                         path: 'sessions/:agent/:sessionId',
                         parentNavigatorKey: rootNavigatorKey,
@@ -87,44 +101,13 @@ final routerProvider = Provider<GoRouter>((ref) {
                           sessionId: state.pathParameters['sessionId']!,
                         ),
                       ),
-                      GoRoute(
-                        path: 'providers',
-                        // Stay on the devices branch stack so back returns to
-                        // DeviceDetail (not the device list). Avoid root-navigator
-                        // push which drops intermediate pages and leaves fade ghosts.
-                        pageBuilder: (context, state) {
-                          return CustomTransitionPage<void>(
-                            key: state.pageKey,
-                            opaque: true,
-                            transitionDuration: const Duration(milliseconds: 160),
-                            reverseTransitionDuration:
-                                const Duration(milliseconds: 140),
-                            child: ProvidersPage(
-                              machineId: state.pathParameters['machineId']!,
-                            ),
-                            transitionsBuilder:
-                                (context, animation, secondaryAnimation, child) {
-                              // Ignore secondaryAnimation to avoid residual ghosting
-                              // of the previous route during pop.
-                              final curved = CurvedAnimation(
-                                parent: animation,
-                                curve: Curves.easeOutCubic,
-                                reverseCurve: Curves.easeInCubic,
-                              );
-                              return FadeTransition(
-                                opacity: curved,
-                                child: child,
-                              );
-                            },
-                          );
-                        },
-                      ),
                     ],
                   ),
                 ],
               ),
             ],
           ),
+          // 3: 用量分析中心
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -133,6 +116,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
+          // 4: 设置
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -170,7 +154,6 @@ class QingyaApp extends ConsumerWidget {
     final router = ref.read(routerProvider);
     final path =
         '/sessions/${session.machineId}/${session.agent}/${Uri.encodeComponent(session.sessionId)}';
-    // 先落到首页再 push，保证返回键有栈可退（go 会清栈导致卡在详情）。
     Future<void>.delayed(const Duration(milliseconds: 100), () {
       router.go('/home');
       Future<void>.delayed(const Duration(milliseconds: 16), () {
@@ -197,7 +180,6 @@ class QingyaApp extends ConsumerWidget {
       },
       routerConfig: router,
       builder: (context, child) {
-        // Windows：避免异常 text scale 把字形栅格拉糊；仍尊重 1.0 附近系统缩放。
         final mq = MediaQuery.of(context);
         final scale = mq.textScaler.scale(14) / 14.0;
         final clamped = scale.clamp(0.9, 1.25);

@@ -14,6 +14,22 @@
 
 子目录：`bin/`、`config/`、`data/`、`logs/`、`state/`（Windows pid）。
 
+## 一次性配对快速接入（推荐，无外网/无代理可用）
+
+在手机或桌面客户端「设备」页点击「添加设备」，可生成 **10 分钟一次性配对命令**（不含明文主密钥，安装脚本和二进制均由中心服务端缓存转发）：
+
+- Linux：
+  ```bash
+  curl -fsSL 'https://<服务端地址>/api/v1/install.sh' | bash -s -- --server 'https://<服务端地址>' --pair-token '<一次性配对码>' --from-server
+  ```
+- Windows PowerShell：
+  ```powershell
+  $s='https://<服务端地址>'; irm "$s/api/v1/install.ps1" -OutFile "$env:TEMP\as-install.ps1"; & "$env:TEMP\as-install.ps1" -Server $s -PairToken '<一次性配对码>' -FromServer
+  ```
+- 也可直接用监测端二进制完成配对写配置：`agent-status-monitor -pair <令牌> -server <服务端地址> -config monitor.json`。
+
+后续升级、禁用/启用指定代理渠道或全量重扫，均可直接在客户端「设备详情 → 监测端远程管理」一键下发，无需再次登录服务器操作。
+
 ## Linux
 
 ### 远程一键（发布后）
@@ -112,6 +128,31 @@ Windows 常驻：进程 + 可选「登录时」计划任务（`AgentStatusServer
 
 跳过初始化：`--no-init-agents` / `-NoInitAgents`。
 
+### DeepSeek Harness（dsh，手动挂载）
+
+监测端不自动写 dsh 配置。dsh 用 `@deepseek-ai/dsh-hooks-claude-code` 桥接 Claude Code 命令钩子，把它的 `configPath` 指向
+`configs/dsh-hooks.example.json`（把命令里的 `/path/to/` 改成实际路径）即可上报会话状态：
+
+```yaml
+- name: '@deepseek-ai/dsh-hooks-claude-code'
+  config:
+    configPath: /path/to/configs/dsh-hooks.json
+```
+
+限制：dsh 只触发 `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` /
+`SubagentStart` / `SubagentStop`；`transcript_path` 恒为空，因此钩子通道不会携带完整助手文本（但监测端的被动用量扫描会自动解析 `~/.dsh/sessions/**/session*.jsonl[.zstd]` 上报 Token 用量与项目目录）；
+钩子同步执行（dsh 忽略 `async`），每个事件会给对应工具调用增加一次本地 HTTP 上报的耗时。
+
+### 多代理本地 Token 用量统计（自动探测，不依赖任务通知）
+
+监测端默认只读扫描本机已安装的 26 个主流代理渠道日志，无需逐个安装通知钩子：
+
+- 追加型日志：`claude`、`codex`、`pi`、`omp`（oh-my-pi）、`omo`（OmO / Senpi）、`antigravity`（Antigravity CLI / IDE）、`kimi`、`qwen`、`codebuddy`、`workbuddy`、`grok`（`logs/unified.jsonl`）、`zcode`（项目 JSONL）
+- 整文件 / 压缩日志：`gemini`（Gemini CLI）、`dsh`（DeepSeek Harness `.jsonl` / `.jsonl.zstd`）、`copilot`（`session-state` / `otel`）、`cline`（VS Code 与 CLI v3）、`roo`（Roo Code）、`kilo`（Kilo Code）、`amp`（Amp）、`droid`（Factory Droid 累计增量）、`kiro`（Kiro CLI）、`grok`（`updates.jsonl`）
+- 只读 SQLite：`opencode`（`opencode*.db` 与旧版 JSON）、`copilot`（`session-store.db`）、`openclaw`（`openclaw-agent.sqlite` 与历史 JSONL）、`hermes`（`state.db` 累计增量）、`kilo`（`kilo.db`）、`goose`（`sessions.db`）、`zed`（`threads.db`）、`kiro`（`data.sqlite3`）、`zcode`（`cli/db/db.sqlite`）
+
+如需覆盖默认目录或关闭指定渠道，可在 `monitor.json` 中配置 `usage_dirs`（键为渠道标识）与 `usage_disabled_agents`。Windows 主机还支持自动探测 WSL 发行版内的 Linux 代理日志，可通过 `usage_wsl_mode` 或环境变量 `AGENT_STATUS_WSL_MODE` 控制策略（`both` 默认双扫 / `native-only` / `wsl-only` / `wsl-first` / `native-first`）。
+
 ## 发布资产
 
 ### CI 自动发版（推荐）
@@ -162,7 +203,7 @@ cd mobile
 ```
 
 - 关闭主窗口会缩到系统托盘，进程与灵动岛继续；仅托盘「退出」结束进程。
-- 桌面端只读查看，本机 Agent 上报仍使用独立 `agent-status-monitor`。
+- **内置本机监测端**：Windows 安装包自动打包 `bin\agent-status-monitor.exe`；桌面端配置好服务连接后默认自动托管启动本机监测进程，并在首次启用时自动停用并清理旧的独立采集器任务（如 `AgentStatusMonitor` 计划任务或 Linux `systemd --user` 服务），可在「设置 → 本机内置监测端」查看状态、重启或开关。
 
 ## 与手动部署的关系
 

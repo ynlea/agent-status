@@ -1,3 +1,4 @@
+import '../../domain/agent_meta.dart';
 import '../../domain/models.dart';
 
 /// 灵动岛展示形态。
@@ -91,23 +92,7 @@ class IslandAnnouncement {
     );
   }
 
-  static String _agentLabel(String raw) {
-    switch (raw.toLowerCase().trim()) {
-      case 'claude':
-        return 'Claude';
-      case 'codex':
-        return 'Codex';
-      case 'opencode':
-        return 'OpenCode';
-      case 'pi':
-        return 'Pi';
-      case '':
-      case 'unknown':
-        return '未知渠道';
-      default:
-        return raw;
-    }
-  }
+  static String _agentLabel(String raw) => agentDisplayName(raw);
 
   static String _projectLabel(Session s) {
     final cwd = s.cwd.trim();
@@ -148,6 +133,7 @@ class IslandViewModel {
     this.onlineMachines = 0,
     this.workingSessions = 0,
     this.todayTokens,
+    this.todayCostUsd,
   });
 
   final List<Session> sessions;
@@ -161,10 +147,20 @@ class IslandViewModel {
   final IslandAnnouncement? announcement;
   final bool connected;
 
-  /// 与 App 常驻通知一致：在线设备 / 工作中会话 / 今日 token。
+  /// 与 App 常驻通知一致：在线设备 / 工作中会话 / 今日 token / 今日估算费用。
   final int onlineMachines;
   final int workingSessions;
   final int? todayTokens;
+  final double? todayCostUsd;
+
+  int get confirmCount =>
+      sessions.where((s) => s.state == SessionState.confirm).length;
+
+  int get workingCount =>
+      sessions.where((s) => s.state == SessionState.working).length;
+
+  int get doneCount =>
+      sessions.where((s) => s.state == SessionState.done).length;
 
   bool get isVisible => enabled && phase != IslandPhase.hidden;
 
@@ -218,6 +214,7 @@ class IslandViewModel {
     int? onlineMachines,
     int? workingSessions,
     int? todayTokens,
+    double? todayCostUsd,
     bool clearPrimary = false,
     bool clearAnnouncement = false,
     bool clearTodayTokens = false,
@@ -238,6 +235,8 @@ class IslandViewModel {
       workingSessions: workingSessions ?? this.workingSessions,
       todayTokens:
           clearTodayTokens ? null : (todayTokens ?? this.todayTokens),
+      todayCostUsd:
+          clearTodayTokens ? null : (todayCostUsd ?? this.todayCostUsd),
     );
   }
 
@@ -270,6 +269,7 @@ class IslandViewModel {
     int onlineMachines = 0,
     int workingSessions = 0,
     int? todayTokens,
+    double? todayCostUsd,
   }) {
     if (!enabled) {
       return const IslandViewModel(enabled: false, phase: IslandPhase.hidden);
@@ -286,6 +286,7 @@ class IslandViewModel {
         onlineMachines: onlineMachines,
         workingSessions: workingSessions,
         todayTokens: todayTokens,
+        todayCostUsd: todayCostUsd,
       );
     }
     final primary = filtered.first;
@@ -313,6 +314,7 @@ class IslandViewModel {
       onlineMachines: onlineMachines,
       workingSessions: workingSessions,
       todayTokens: todayTokens,
+      todayCostUsd: todayCostUsd,
     );
   }
 

@@ -112,7 +112,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pump(const Duration(milliseconds: 300));
 
-    await tester.tap(find.text('首页'));
+    await tester.tap(find.text('总览'));
     await tester.pumpAndSettle();
     await tester.pump(const Duration(milliseconds: 300));
     await expectLater(boundary, matchesGoldenFile('goldens/home.png'));

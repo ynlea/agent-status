@@ -72,6 +72,9 @@ type HookEvent struct {
 	Message          string `json:"message"`
 	// Reason is present on Stop / SubagentStop (and some cancel paths).
 	Reason string `json:"reason"`
+	// Agent names the reporting harness. Empty means Claude Code; other hook
+	// bridges (e.g. DeepSeek Harness) set it so sessions are not mislabelled.
+	Agent string `json:"agent"`
 }
 
 // HookEventFromMap builds a HookEvent from a generic JSON object (flexible keys).
@@ -87,6 +90,7 @@ func HookEventFromMap(raw map[string]interface{}) HookEvent {
 		NotificationType: firstString(raw, "notification_type", "notificationType"),
 		Message:          firstString(raw, "message"),
 		Reason:           firstString(raw, "reason"),
+		Agent:            firstString(raw, "agent"),
 	}
 	// Keep Prompt as secondary alias if only camel was filled into UserPrompt via firstString.
 	if ev.UserPrompt == "" {
@@ -394,15 +398,19 @@ func (c *ClaudeState) ApplyHookEvent(ev HookEvent) (apitypes.Session, error) {
 		lastAsst = asst
 	}
 
+	agent := strings.TrimSpace(ev.Agent)
+	if agent == "" {
+		agent = "claude"
+	}
 	sess := apitypes.Session{
-		Agent:                "claude",
+		Agent:                agent,
 		SessionID:            ev.SessionID,
 		DisplayName:          display,
 		State:                state,
 		Message:              msg,
 		Cwd:                  cwd,
 		LastAssistantMessage: lastAsst,
-		Source:               "claude-hook",
+		Source:               agent + "-hook",
 		UpdatedAt:            time.Now().UTC(),
 	}
 	c.Sessions[ev.SessionID] = sess

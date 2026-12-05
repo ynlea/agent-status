@@ -1,0 +1,37 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import 'desktop_platform.dart';
+
+enum DesktopWindowMode { normal, hidden, island }
+
+/// Web / 非 IO 平台的窗口控制器空实现。
+class QingyaWindowController {
+  QingyaWindowController._();
+
+  static final QingyaWindowController instance = QingyaWindowController._();
+
+  DesktopWindowMode get mode => DesktopWindowMode.normal;
+  Stream<DesktopWindowMode> get modeStream => const Stream.empty();
+  Stream<void> get closeRequested => const Stream.empty();
+  bool get isReady => false;
+  bool get isBackground => false;
+
+  Future<void> syncThemeBrightness(Brightness brightness) async {}
+  Future<void> init() async {}
+  Future<void> showMain() async {}
+  Future<void> hideToBackground({required bool preferIsland}) async {}
+  Future<void> enterIslandMode({
+    double width = kIslandWindowWidth,
+    double height = kIslandWindowHeight,
+  }) async {}
+  Future<void> resizeIsland({
+    required double width,
+    required double height,
+  }) async {}
+  Future<void> hideCompletely() async {}
+  Future<void> quitApp() async {}
+  void requestHideToBackground() {}
+  Future<void> dispose() async {}
+}
