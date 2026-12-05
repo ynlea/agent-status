@@ -76,7 +76,7 @@ var allAgentSpecs = []AgentSpec{
 	{Slug: "workbuddy", Paradigm: ParadigmHook, SupportsHook: true, SupportsConfirm: true, SupportsDone: true, SupportsSubagent: false, Note: "settings.json Hook + 项目 JSONL 只读回退", Stale: defaultExactStale},
 
 	// Paradigm B: Specialized command hooks (3)
-	{Slug: "antigravity", Paradigm: ParadigmSpecialHook, SupportsHook: true, SupportsConfirm: false, SupportsDone: true, SupportsSubagent: false, Note: "仅接入 PreInvocation 与 Stop（安全返回 {}，不挂载 PreToolUse）", Stale: defaultExactStale},
+	{Slug: "antigravity", Paradigm: ParadigmSpecialHook, SupportsHook: true, SupportsConfirm: false, SupportsDone: true, SupportsSubagent: true, Note: "仅接入 PreInvocation 与 Stop（安全返回 {}，通过本地元信息折叠子代理）", Stale: defaultExactStale},
 	{Slug: "kiro", Paradigm: ParadigmSpecialHook, SupportsHook: true, SupportsConfirm: false, SupportsDone: true, SupportsSubagent: false, Note: "camelCase 扁平 Hook，始终返回退出码 0", Stale: defaultExactStale},
 	{Slug: "goose", Paradigm: ParadigmSpecialHook, SupportsHook: true, SupportsConfirm: false, SupportsDone: true, SupportsSubagent: false, Note: "config.yaml Hook + SQLite 只读回退", Stale: defaultExactStale},
 
@@ -570,8 +570,10 @@ func (e *StateEngine) Snapshot() []apitypes.Session {
 				resultByKey[key] = mergeSessionMeta(existing, sess)
 				continue
 			}
-			// Also avoid duplicate passive entry if an exact marker for the same agent + cwd is already active/recent.
-			if hasExactMarkerForAgentCwd(resultByKey, sess.Agent, sess.Cwd, now) {
+			// Avoid duplicate passive entry when an exact marker for the same agent + cwd
+			// uses a synthetic session ID; skip for antigravity where conversation_id is exact
+			// and multiple independent tabs often share one project cwd.
+			if sess.Agent != "antigravity" && hasExactMarkerForAgentCwd(resultByKey, sess.Agent, sess.Cwd, now) {
 				continue
 			}
 			resultByKey[key] = sess
@@ -585,6 +587,10 @@ func (e *StateEngine) Snapshot() []apitypes.Session {
 		}
 		out = append(out, s)
 	}
+
+	// 4.5 Enrich Antigravity sessions with parent_conversation_id, title, and agent_name
+	// from conversation_summaries.db before universal subagent folding.
+	enrichAntigravitySessions(out, e.cfg.StatusDataRoots("antigravity"))
 
 	// 5. Universal subagent folding + deterministic sort.
 	out = FoldSubagentStates(out)
@@ -822,4 +828,64 @@ func hasExactMarkerForAgentCwd(byKey map[string]apitypes.Session, agent, cwd str
 		}
 	}
 	return false
+}
+
+// enrichAntigravitySessions attaches parent_session_id, real title, cwd, and subagent role name
+// from Antigravity's local conversation_summaries.db (hooks only carry conversation_id + cwd).
+func enrichAntigravitySessions(sessions []apitypes.Session, roots []string) {
+	if len(sessions) == 0 || len(roots) == 0 {
+		return
+	}
+	hasAgy := false
+	for i := range sessions {
+		if sessions[i].Agent == "antigravity" {
+			hasAgy = true
+			break
+		}
+	}
+	if !hasAgy {
+		return
+	}
+	meta := loadAntigravityMeta(roots)
+	if len(meta) == 0 {
+		return
+	}
+	for i := range sessions {
+		s := &sessions[i]
+		if s.Agent != "antigravity" {
+			continue
+		}
+		m, ok := meta[s.SessionID]
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(s.ParentSessionID) == "" && m.ParentSessionID != "" {
+			s.ParentSessionID = m.ParentSessionID
+		}
+		if strings.TrimSpace(s.Cwd) == "" && m.Cwd != "" {
+			s.Cwd = m.Cwd
+		}
+		if strings.TrimSpace(s.ParentSessionID) != "" {
+			// 子代理优先展示角色名（如 image-generator / research），避免在详情树里重复显示项目目录名。
+			if m.AgentName != "" {
+				s.DisplayName = m.AgentName
+			} else if m.Title != "" {
+				s.DisplayName = ShortSummary(m.Title, defaultSummaryRunes)
+			}
+			if strings.TrimSpace(s.Message) == "" && m.Title != "" {
+				s.Message = ShortSummary(m.Title, defaultSummaryRunes)
+			}
+		} else {
+			if strings.TrimSpace(s.Message) == "" && m.Title != "" {
+				s.Message = ShortSummary(m.Title, defaultSummaryRunes)
+			}
+			if strings.TrimSpace(s.DisplayName) == "" || strings.HasPrefix(s.DisplayName, "agy-") {
+				if strings.TrimSpace(s.Cwd) != "" {
+					s.DisplayName = filepath.Base(s.Cwd)
+				} else if m.Title != "" {
+					s.DisplayName = ShortSummary(m.Title, defaultSummaryRunes)
+				}
+			}
+		}
+	}
 }

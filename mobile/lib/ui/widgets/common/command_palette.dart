@@ -17,18 +17,21 @@ import '../../pages/devices_page.dart';
 import '../../pages/session_detail_page.dart';
 import '../../shell/responsive_layout.dart';
 import 'brand_mark.dart';
-import 'dashboard_card.dart';
+import 'glass_surface.dart';
 
-/// 全局命令与全文搜索面板（Ctrl+K / ⌘K）：
-/// 支持 FTS5 历史会话实时检索、设备快速跳转、页面导航与高频快捷操作。
+/// 全局快捷搜索面板：
+/// - 桌面端：居中毛玻璃弹框 + 键盘上下导航
+/// - 手机端：圆角毛玻璃底部抽屉（去掉桌面键盘快捷键提示与技术术语）
 Future<void> showQingyaCommandPalette(
   BuildContext context,
   WidgetRef ref,
 ) {
-  return showDialog<void>(
+  return showQingyaAdaptiveSheet<void>(
     context: context,
-    barrierColor: Colors.black.withValues(alpha: 0.42),
-    builder: (ctx) => _CommandPaletteDialog(parentContext: context, ref: ref),
+    desktopMaxWidth: 560,
+    mobileHeightFactor: 0.86,
+    expandMobileHeight: true,
+    builder: (ctx) => _CommandPaletteBody(parentContext: context, ref: ref),
   );
 }
 
@@ -56,8 +59,8 @@ class _PaletteItem {
   final VoidCallback onSelect;
 }
 
-class _CommandPaletteDialog extends StatefulWidget {
-  const _CommandPaletteDialog({
+class _CommandPaletteBody extends StatefulWidget {
+  const _CommandPaletteBody({
     required this.parentContext,
     required this.ref,
   });
@@ -66,10 +69,10 @@ class _CommandPaletteDialog extends StatefulWidget {
   final WidgetRef ref;
 
   @override
-  State<_CommandPaletteDialog> createState() => _CommandPaletteDialogState();
+  State<_CommandPaletteBody> createState() => _CommandPaletteBodyState();
 }
 
-class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
+class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
   final _ctrl = TextEditingController();
   final _focusNode = FocusNode();
   Timer? _debounce;
@@ -154,12 +157,21 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
     }
   }
 
+  String _shortDir(String raw) {
+    final norm = raw.trim().replaceAll('\\', '/');
+    if (norm.isEmpty) return '';
+    final parts = norm.split('/').where((e) => e.isNotEmpty).toList();
+    if (parts.isEmpty) return norm;
+    return parts.last;
+  }
+
   List<_PaletteItem> _buildItems() {
     final q = _ctrl.text.trim().toLowerCase();
     final navCtx = widget.parentContext;
     final ref = widget.ref;
     final settings = ref.read(settingsProvider);
     final machines = ref.read(statusRepositoryProvider).machines;
+    final wide = isWideLayout(navCtx);
     final out = <_PaletteItem>[];
 
     void closeAnd(VoidCallback fn) {
@@ -167,20 +179,19 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
       fn();
     }
 
-    // 1. 历史会话匹配结果（有关键词时优先置顶）
     final sessionItems = <_PaletteItem>[
       for (final item in _sessions)
         _PaletteItem(
           kind: _PaletteItemKind.session,
           title: item.title.isNotEmpty ? item.title : item.sessionId,
           subtitle: [
+            if (_shortDir(item.cwd).isNotEmpty) _shortDir(item.cwd),
             item.machineName.isNotEmpty ? item.machineName : item.machineId,
-            if (item.cwd.isNotEmpty) item.cwd,
           ].join(' · '),
-          trailing: formatTokens(item.metrics.realUsage, empty: '0'),
+          trailing: formatTokens(item.metrics.realUsage, empty: ''),
           agent: item.agent,
           onSelect: () => closeAnd(() {
-            if (isWideLayout(navCtx)) {
+            if (wide) {
               unawaited(
                 showQingyaDetailDrawer(
                   navCtx,
@@ -202,22 +213,18 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
         ),
     ];
 
-    // 2. 设备快速直达
     final machineItems = <_PaletteItem>[
       for (final m in machines)
         if (q.isEmpty ||
-            '${m.machineName} ${m.machineId} ${m.platform} ${m.version}'
-                .toLowerCase()
-                .contains(q))
+            '${m.machineName} ${m.platform}'.toLowerCase().contains(q))
           _PaletteItem(
             kind: _PaletteItemKind.machine,
             title: m.machineName,
-            subtitle: '${platformDisplayName(m.platform)}'
-                '${m.version.isNotEmpty ? ' · ${m.version}' : ''}',
+            subtitle: platformDisplayName(m.platform),
             trailing: m.online ? '在线' : '离线',
             online: m.online,
             onSelect: () => closeAnd(() {
-              if (isWideLayout(navCtx)) {
+              if (wide) {
                 unawaited(
                   showQingyaDetailDrawer(
                     navCtx,
@@ -229,18 +236,16 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
                   ),
                 );
               } else {
-                navCtx.push('/devices/${m.machineId}');
+                navCtx.push('/device/${Uri.encodeComponent(m.machineId)}');
               }
             }),
           ),
     ];
 
-    // 3. 快捷导航与运维操作
     final allActions = <_PaletteItem>[
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '添加新设备（生成 10 分钟一次性配对命令）',
-        subtitle: 'devices · pair · add',
+        title: '添加新设备',
         icon: Icons.add_link_rounded,
         onSelect: () => closeAnd(() {
           unawaited(showAddDevicePairingDialog(navCtx, ref));
@@ -248,52 +253,31 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '跳转到 总览',
-        subtitle: '/home · dashboard',
-        icon: Icons.grid_view_rounded,
-        onSelect: () => closeAnd(() => navCtx.go('/home')),
+        title: '查看历史会话',
+        icon: Icons.history_rounded,
+        onSelect: () => closeAnd(() {
+          if (wide) {
+            navCtx.go('/sessions/history');
+          } else {
+            navCtx.push('/history');
+          }
+        }),
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '跳转到 会话列表',
-        subtitle: '/sessions · history',
-        icon: Icons.chat_bubble_outline_rounded,
-        onSelect: () => closeAnd(() => navCtx.go('/sessions')),
+        title: '查看调用记录',
+        icon: Icons.receipt_long_outlined,
+        onSelect: () => closeAnd(() {
+          if (wide) {
+            navCtx.go('/records');
+          } else {
+            navCtx.push('/mobile-records');
+          }
+        }),
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '跳转到 设备运维台',
-        subtitle: '/devices · fleet',
-        icon: Icons.dns_outlined,
-        onSelect: () => closeAnd(() => navCtx.go('/devices')),
-      ),
-      _PaletteItem(
-        kind: _PaletteItemKind.action,
-        title: '跳转到 用量分析中心',
-        subtitle: '/usage · cost · token',
-        icon: Icons.bar_chart_rounded,
-        onSelect: () => closeAnd(() => navCtx.go('/usage')),
-      ),
-      _PaletteItem(
-        kind: _PaletteItemKind.action,
-        title: '跳转到 调用记录',
-        subtitle: '/records · requests · events · logs',
-        icon: Icons.receipt_long_rounded,
-        onSelect: () => closeAnd(() => navCtx.go('/records')),
-      ),
-      _PaletteItem(
-        kind: _PaletteItemKind.action,
-        title: '跳转到 系统设置',
-        subtitle: '/settings',
-        icon: Icons.tune_rounded,
-        onSelect: () => closeAnd(() => navCtx.go('/settings')),
-      ),
-      _PaletteItem(
-        kind: _PaletteItemKind.action,
-        title: settings.themeMode == AppThemeMode.dark
-            ? '切换为 浅色主题'
-            : '切换为 深色主题',
-        subtitle: 'theme · dark · light',
+        title: settings.themeMode == AppThemeMode.dark ? '切换为浅色外观' : '切换为深色外观',
         icon: Icons.contrast_rounded,
         onSelect: () => closeAnd(() {
           final next = settings.themeMode == AppThemeMode.dark
@@ -306,11 +290,22 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
           );
         }),
       ),
+      _PaletteItem(
+        kind: _PaletteItemKind.action,
+        title: '打开设置',
+        icon: Icons.tune_rounded,
+        onSelect: () => closeAnd(() {
+          if (wide) {
+            navCtx.go('/settings');
+          } else {
+            navCtx.push('/mobile-settings');
+          }
+        }),
+      ),
       if (isDesktopMonitorSupported)
         _PaletteItem(
           kind: _PaletteItemKind.action,
-          title: '重启本机内置监测端',
-          subtitle: 'monitor · restart',
+          title: '重启本机采集服务',
           icon: Icons.restart_alt_rounded,
           onSelect: () => closeAnd(() {
             unawaited(DesktopMonitorController.instance.restart());
@@ -320,7 +315,7 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
 
     final matchedActions = allActions.where((a) {
       if (q.isEmpty) return true;
-      return '${a.title} ${a.subtitle ?? ''}'.toLowerCase().contains(q);
+      return a.title.toLowerCase().contains(q);
     }).toList();
 
     if (q.isNotEmpty) {
@@ -328,9 +323,9 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
       out.addAll(machineItems);
       out.addAll(matchedActions);
     } else {
-      out.addAll(matchedActions.take(6));
-      out.addAll(machineItems.take(4));
       out.addAll(sessionItems.take(5));
+      out.addAll(machineItems.take(3));
+      out.addAll(matchedActions.take(4));
     }
     return out;
   }
@@ -338,255 +333,239 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final wide = isWideLayout(context);
     final items = _buildItems();
     final safeIdx =
         items.isEmpty ? 0 : _selectedIdx.clamp(0, items.length - 1);
 
-    return Dialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 48),
-      backgroundColor: c.card,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: c.border),
-      ),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 580, maxHeight: 520),
-        child: Focus(
-          onKeyEvent: (_, event) {
-            if (event is! KeyDownEvent) return KeyEventResult.ignored;
-            if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
-              if (items.isNotEmpty) {
-                setState(() => _selectedIdx = (safeIdx + 1) % items.length);
-              }
-              return KeyEventResult.handled;
-            }
-            if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
-              if (items.isNotEmpty) {
-                setState(
-                  () => _selectedIdx =
-                      (safeIdx - 1 + items.length) % items.length,
-                );
-              }
-              return KeyEventResult.handled;
-            }
-            if (event.logicalKey == LogicalKeyboardKey.enter) {
-              if (items.isNotEmpty) {
-                items[safeIdx].onSelect();
-              }
-              return KeyEventResult.handled;
-            }
-            return KeyEventResult.ignored;
-          },
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // 顶部搜索输入栏
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 12, 12, 10),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.search_rounded,
+    return Focus(
+      onKeyEvent: (_, event) {
+        if (event is! KeyDownEvent) return KeyEventResult.ignored;
+        if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+          if (items.isNotEmpty) {
+            setState(() => _selectedIdx = (safeIdx + 1) % items.length);
+          }
+          return KeyEventResult.handled;
+        }
+        if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+          if (items.isNotEmpty) {
+            setState(
+              () => _selectedIdx =
+                  (safeIdx - 1 + items.length) % items.length,
+            );
+          }
+          return KeyEventResult.handled;
+        }
+        if (event.logicalKey == LogicalKeyboardKey.enter) {
+          if (items.isNotEmpty) items[safeIdx].onSelect();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: Column(
+        mainAxisSize: wide ? MainAxisSize.min : MainAxisSize.max,
+        children: [
+          Padding(
+            padding: EdgeInsets.fromLTRB(16, wide ? 14 : 6, 14, 12),
+            child: Row(
+              children: [
+                Icon(Icons.search_rounded, size: 19, color: c.textTertiary),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _ctrl,
+                    focusNode: _focusNode,
+                    autofocus: true,
+                    onChanged: _onQueryChanged,
+                    style: TextStyle(fontSize: 15, color: c.textPrimary),
+                    decoration: InputDecoration(
+                      hintText: '搜索会话、设备或快捷操作',
+                      hintStyle: TextStyle(fontSize: 14, color: c.textTertiary),
+                      filled: false,
+                      isDense: true,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 6),
+                    ),
+                  ),
+                ),
+                if (_searching)
+                  SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: c.primary,
+                    ),
+                  )
+                else if (_ctrl.text.isNotEmpty)
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
+                      _ctrl.clear();
+                      _onQueryChanged('');
+                    },
+                    icon: Icon(
+                      Icons.close_rounded,
                       size: 18,
                       color: c.textTertiary,
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: TextField(
-                        controller: _ctrl,
-                        focusNode: _focusNode,
-                        autofocus: true,
-                        onChanged: _onQueryChanged,
-                        style: TextStyle(fontSize: 14, color: c.textPrimary),
-                        decoration: InputDecoration(
-                          hintText: '搜索历史会话、设备或输入快捷操作…',
-                          hintStyle: TextStyle(
-                            fontSize: 13.5,
-                            color: c.textTertiary,
-                          ),
-                          filled: false,
-                          isDense: true,
-                          border: InputBorder.none,
-                          enabledBorder: InputBorder.none,
-                          focusedBorder: InputBorder.none,
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                      ),
-                    ),
-                    if (_searching)
-                      SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 1.8,
-                          color: c.primary,
-                        ),
-                      )
-                    else
-                      const KbdChip(label: 'Esc'),
-                  ],
-                ),
-              ),
-              Divider(height: 1, color: c.border),
-              // 结果列表
-              Flexible(
-                child: items.isEmpty
-                    ? Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 32),
-                        child: Text(
-                          '没有匹配的历史会话、设备或快捷操作',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                      )
-                    : ListView.builder(
-                        shrinkWrap: true,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 6,
-                        ),
-                        itemCount: items.length,
-                        itemBuilder: (_, idx) {
-                          final item = items[idx];
-                          final selected = idx == safeIdx;
-                          return Material(
-                            color: selected
-                                ? c.surfaceHover
-                                : Colors.transparent,
-                            borderRadius: BorderRadius.circular(8),
-                            child: InkWell(
-                              borderRadius: BorderRadius.circular(8),
-                              onTap: item.onSelect,
-                              onHover: (hovering) {
-                                if (hovering && _selectedIdx != idx) {
-                                  setState(() => _selectedIdx = idx);
-                                }
-                              },
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 8,
-                                ),
-                                child: Row(
-                                  children: [
-                                    if (item.agent != null)
-                                      AgentBadge(
-                                        agent: item.agent!,
-                                        compact: true,
-                                      )
-                                    else if (item.online != null)
-                                      Container(
-                                        width: 8,
-                                        height: 8,
-                                        margin: const EdgeInsets.symmetric(
-                                          horizontal: 4,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: item.online!
-                                              ? c.online
-                                              : c.offline,
-                                          shape: BoxShape.circle,
-                                        ),
-                                      )
-                                    else
-                                      Icon(
-                                        item.icon ?? Icons.bolt_rounded,
-                                        size: 16,
-                                        color: selected
-                                            ? c.primary
-                                            : c.textSecondary,
-                                      ),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(
-                                            item.title,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 13,
-                                              fontWeight: FontWeight.w600,
-                                              color: c.textPrimary,
-                                            ),
-                                          ),
-                                          if (item.subtitle != null &&
-                                              item.subtitle!.isNotEmpty)
-                                            Text(
-                                              item.subtitle!,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                fontSize: 11,
-                                                color: c.textTertiary,
-                                              ),
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                    if (item.trailing != null &&
-                                        item.trailing!.isNotEmpty) ...[
-                                      const SizedBox(width: 8),
-                                      Text(
-                                        item.trailing!,
-                                        style: TextStyle(
-                                          fontSize: 11.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: c.textSecondary,
-                                          fontFeatures: kTabularFigures,
-                                        ),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-              ),
-              Divider(height: 1, color: c.border),
-              // 底部快捷键提示
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 7,
-                ),
-                child: Row(
-                  children: [
-                    const KbdChip(label: '↑↓'),
-                    const SizedBox(width: 4),
-                    Text(
-                      '选择',
-                      style: TextStyle(fontSize: 11, color: c.textTertiary),
-                    ),
-                    const SizedBox(width: 12),
-                    const KbdChip(label: 'Enter'),
-                    const SizedBox(width: 4),
-                    Text(
-                      '打开',
-                      style: TextStyle(fontSize: 11, color: c.textTertiary),
-                    ),
-                    const Spacer(),
-                    Text(
-                      'FTS5 全文检索',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontFamily: 'monospace',
-                        color: c.textTertiary,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+                  )
+                else if (wide)
+                  const KbdChip(label: 'Esc'),
+              ],
+            ),
           ),
-        ),
+          Divider(height: 1, color: c.divider),
+          Flexible(
+            child: items.isEmpty
+                ? Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 40),
+                    child: Text(
+                      '没有找到匹配结果',
+                      style: TextStyle(fontSize: 13, color: c.textTertiary),
+                    ),
+                  )
+                : ListView.builder(
+                    shrinkWrap: wide,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    itemCount: items.length,
+                    itemBuilder: (_, idx) {
+                      final item = items[idx];
+                      final selected = wide && idx == safeIdx;
+                      return Material(
+                        color: selected ? c.surfaceSubtle : Colors.transparent,
+                        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                          onTap: item.onSelect,
+                          onHover: (hovering) {
+                            if (hovering && _selectedIdx != idx) {
+                              setState(() => _selectedIdx = idx);
+                            }
+                          },
+                          child: Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: wide ? 10 : 12,
+                            ),
+                            child: Row(
+                              children: [
+                                if (item.agent != null)
+                                  Container(
+                                    width: 8,
+                                    height: 8,
+                                    margin: const EdgeInsets.symmetric(
+                                      horizontal: 4,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: c.agentColor(item.agent!),
+                                      shape: BoxShape.circle,
+                                    ),
+                                  )
+                                else if (item.online != null)
+                                  Container(
+                                    width: 8,
+                                    height: 8,
+                                    margin: const EdgeInsets.symmetric(
+                                      horizontal: 4,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color:
+                                          item.online! ? c.online : c.offline,
+                                      shape: BoxShape.circle,
+                                    ),
+                                  )
+                                else
+                                  Icon(
+                                    item.icon ?? Icons.bolt_rounded,
+                                    size: 17,
+                                    color: selected
+                                        ? c.textPrimary
+                                        : c.textSecondary,
+                                  ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        item.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w500,
+                                          color: c.textPrimary,
+                                        ),
+                                      ),
+                                      if (item.subtitle != null &&
+                                          item.subtitle!.isNotEmpty) ...[
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          item.subtitle!,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: c.textTertiary,
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                                if (item.trailing != null &&
+                                    item.trailing!.isNotEmpty) ...[
+                                  const SizedBox(width: 10),
+                                  Text(
+                                    item.trailing!,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.textSecondary,
+                                      fontFeatures: kTabularFigures,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          if (wide) ...[
+            Divider(height: 1, color: c.divider),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              child: Row(
+                children: [
+                  const KbdChip(label: '↑↓'),
+                  const SizedBox(width: 5),
+                  Text(
+                    '选择',
+                    style: TextStyle(fontSize: 11, color: c.textTertiary),
+                  ),
+                  const SizedBox(width: 14),
+                  const KbdChip(label: 'Enter'),
+                  const SizedBox(width: 5),
+                  Text(
+                    '打开',
+                    style: TextStyle(fontSize: 11, color: c.textTertiary),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

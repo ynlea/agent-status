@@ -57,12 +57,34 @@ final routerProvider = Provider<GoRouter>((ref) {
           sessionId: state.pathParameters['sessionId']!,
         ),
       ),
+      // 手机端顶层推入路由（独立于底部栏分支，避免跨分支 push 冲突并保留原页滚动位置）
+      GoRoute(
+        path: '/history',
+        builder: (_, __) => const SessionHistoryListPage(),
+      ),
+      GoRoute(
+        path: '/device/:machineId',
+        builder: (_, state) => DeviceDetailPage(
+          machineId: state.pathParameters['machineId']!,
+        ),
+      ),
+      GoRoute(
+        path: '/mobile-records',
+        builder: (_, __) => const RequestRecordsPage(),
+      ),
+      GoRoute(
+        path: '/mobile-settings',
+        builder: (_, __) => const SettingsPage(),
+      ),
       StatefulShellRoute.indexedStack(
         builder: (context, state, navigationShell) {
-          return MainShell(navigationShell: navigationShell);
+          return MainShell(
+            navigationShell: navigationShell,
+            location: state.matchedLocation,
+          );
         },
         branches: [
-          // 0: 总览仪表盘
+          // 0: 今日总览
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -71,16 +93,22 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 1: 全量会话检索
+          // 1: 实时会话（默认实时优先，历史独立子页）
           StatefulShellBranch(
             routes: [
               GoRoute(
                 path: '/sessions',
                 builder: (_, __) => const SessionsPage(),
+                routes: [
+                  GoRoute(
+                    path: 'history',
+                    builder: (_, __) => const SessionHistoryListPage(),
+                  ),
+                ],
               ),
             ],
           ),
-          // 2: 设备运维
+          // 2: 设备管理
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -108,7 +136,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 3: 用量分析中心
+          // 3: 用量分析
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -117,7 +145,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 4: 单次调用记录
+          // 4: 调用记录（桌面侧栏直达 / 手机由用量与会话下钻进入）
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -126,7 +154,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 5: 设置
+          // 5: 设置（桌面侧栏底部 / 手机由顶栏右上角图标进入）
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -155,7 +183,6 @@ class _SettingsRefresh extends ChangeNotifier {
 class QingyaApp extends ConsumerWidget {
   const QingyaApp({super.key, this.theme, this.darkTheme});
 
-  /// Optional overrides (e.g. golden tests with real CJK fonts).
   final ThemeData? theme;
   final ThemeData? darkTheme;
 
@@ -163,9 +190,9 @@ class QingyaApp extends ConsumerWidget {
     unawaited(QingyaWindowController.instance.showMain());
     final router = ref.read(routerProvider);
     final path =
-        '/sessions/${session.machineId}/${session.agent}/${Uri.encodeComponent(session.sessionId)}';
+        '/sessions/${Uri.encodeComponent(session.machineId)}/${Uri.encodeComponent(session.agent)}/${Uri.encodeComponent(session.sessionId)}';
     Future<void>.delayed(const Duration(milliseconds: 100), () {
-      router.go('/home');
+      router.go('/sessions');
       Future<void>.delayed(const Duration(milliseconds: 16), () {
         router.push(path);
       });
@@ -178,11 +205,14 @@ class QingyaApp extends ConsumerWidget {
     final themeMode = ref.watch(
       settingsProvider.select((s) => s.themeMode),
     );
+    final colorPreset = ref.watch(
+      settingsProvider.select((s) => s.colorPreset),
+    );
     return MaterialApp.router(
       title: '轻芽',
       debugShowCheckedModeBanner: false,
-      theme: theme ?? QingyaTheme.light(),
-      darkTheme: darkTheme ?? QingyaTheme.dark(),
+      theme: theme ?? QingyaTheme.light(preset: colorPreset),
+      darkTheme: darkTheme ?? QingyaTheme.dark(preset: colorPreset),
       themeMode: switch (themeMode) {
         AppThemeMode.system => ThemeMode.system,
         AppThemeMode.light => ThemeMode.light,

@@ -453,15 +453,12 @@ class _VercelRankedRowState extends State<_VercelRankedRow> {
                 children: [
                   Container(
                     width: barW,
-                    height: 30,
+                    height: 34,
                     decoration: BoxDecoration(
                       color: widget.color.withValues(
-                        alpha: c.isDark ? 0.14 : 0.08,
+                        alpha: c.isDark ? 0.16 : 0.10,
                       ),
-                      borderRadius: BorderRadius.circular(5),
-                      border: Border(
-                        left: BorderSide(color: widget.color, width: 2),
-                      ),
+                      borderRadius: BorderRadius.circular(QingyaRadius.sm),
                     ),
                   ),
                   Padding(
@@ -603,11 +600,11 @@ class _VercelRankedRowState extends State<_VercelRankedRow> {
         Row(
           children: [
             Container(
-              width: 3,
-              height: 14,
+              width: 7,
+              height: 7,
               decoration: BoxDecoration(
                 color: widget.color,
-                borderRadius: BorderRadius.circular(2),
+                shape: BoxShape.circle,
               ),
             ),
             const SizedBox(width: 8),

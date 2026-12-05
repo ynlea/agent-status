@@ -12,11 +12,26 @@ import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
 import '../widgets/common/brand_mark.dart';
 
-const _islandBg = Color(0xF60B0C10);
-const _islandSurface = Color(0xFF151821);
-const _islandBorder = Color(0xFF252A36);
-const _islandFg = Color(0xFFE6E8EE);
-const _islandMuted = Color(0xFF8B93A4);
+const _islandBg = Color(0xF00B0E14);
+const _islandSurface = Color(0xFF161B26);
+const _islandBorder = Color(0x1EFFFFFF);
+const _islandFg = Color(0xFFF0F2F7);
+const _islandMuted = Color(0xFF8C96AA);
+
+BoxDecoration _islandGlassDecoration(BorderRadius borderRadius) {
+  return BoxDecoration(
+    color: _islandBg,
+    borderRadius: borderRadius,
+    gradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      colors: [
+        Colors.white.withValues(alpha: 0.08),
+        Colors.white.withValues(alpha: 0.01),
+      ],
+    ),
+  );
+}
 
 /// 主窗不再内嵌 Overlay。
 class DesktopIslandOverlay extends ConsumerWidget {
@@ -170,11 +185,16 @@ class _IslandSurfaceState extends State<IslandSurface>
               alignment: Alignment.topCenter,
               clipBehavior: Clip.none,
               child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 150),
-                switchInCurve: Curves.easeOut,
-                switchOutCurve: Curves.easeIn,
-                transitionBuilder: (child, anim) =>
-                    FadeTransition(opacity: anim, child: child),
+                duration: const Duration(milliseconds: 170),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                transitionBuilder: (child, anim) => FadeTransition(
+                  opacity: anim,
+                  child: ScaleTransition(
+                    scale: Tween<double>(begin: 0.97, end: 1.0).animate(anim),
+                    child: child,
+                  ),
+                ),
                 child: KeyedSubtree(
                   key: ValueKey(
                     '${viewModel.phase.name}_'
@@ -323,11 +343,8 @@ class _MicroCapsuleStrip extends StatelessWidget {
       child: Container(
         width: fillHost ? double.infinity : kIslandStripWidth,
         height: kIslandStripHeight,
-        padding: const EdgeInsets.symmetric(horizontal: 9),
-        decoration: BoxDecoration(
-          color: _islandBg,
-          borderRadius: BorderRadius.circular(999),
-        ),
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: _islandGlassDecoration(BorderRadius.circular(999)),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -449,10 +466,7 @@ class _HoverCapsule extends StatelessWidget {
         width: fillHost ? double.infinity : kIslandHoverWidth,
         height: kIslandHoverHeight,
         padding: const EdgeInsets.symmetric(horizontal: 12),
-        decoration: BoxDecoration(
-          color: _islandBg,
-          borderRadius: BorderRadius.circular(999),
-        ),
+        decoration: _islandGlassDecoration(BorderRadius.circular(999)),
         child: Row(
           children: [
             _AppBadge(accent: accent, size: 24),
@@ -587,15 +601,12 @@ class _AnnouncementCardState extends State<_AnnouncementCard>
     return _PulseBorderShell(
       accent: widget.accent,
       pulse: true,
-      borderRadius: BorderRadius.circular(18),
+      borderRadius: BorderRadius.circular(20),
       child: Container(
         width: widget.fillHost ? double.infinity : kIslandAnnounceWidth,
         height: kIslandAnnounceHeight,
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        decoration: BoxDecoration(
-          color: _islandBg,
-          borderRadius: BorderRadius.circular(18),
-        ),
+        padding: const EdgeInsets.symmetric(horizontal: 13),
+        decoration: _islandGlassDecoration(BorderRadius.circular(20)),
         child: Row(
           children: [
             _AppBadge(accent: widget.accent, size: 28, glowing: true),
@@ -730,20 +741,17 @@ class _CommandPanelState extends State<_CommandPanel> {
     return _PulseBorderShell(
       accent: widget.accent,
       pulse: false,
-      borderRadius: BorderRadius.circular(18),
+      borderRadius: BorderRadius.circular(20),
       child: Container(
         width: widget.fillHost ? double.infinity : kIslandCardWidth,
         height: height,
-        decoration: BoxDecoration(
-          color: _islandBg,
-          borderRadius: BorderRadius.circular(18),
-        ),
+        decoration: _islandGlassDecoration(BorderRadius.circular(20)),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             // 顶栏：品牌 + 实时摘要 + 打开主窗 + 收起
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 8, 8),
+              padding: const EdgeInsets.fromLTRB(13, 11, 8, 8),
               child: Row(
                 children: [
                   _AppBadge(accent: widget.accent, size: 26),
@@ -755,9 +763,9 @@ class _CommandPanelState extends State<_CommandPanel> {
                         Row(
                           children: [
                             const Text(
-                              '轻芽指挥台',
+                              '轻芽',
                               style: TextStyle(
-                                fontSize: 12.5,
+                                fontSize: 13,
                                 fontWeight: FontWeight.w700,
                                 color: _islandFg,
                               ),
@@ -791,20 +799,20 @@ class _CommandPanelState extends State<_CommandPanel> {
                       onPressed: widget.onOpenMain,
                       style: TextButton.styleFrom(
                         foregroundColor: _islandFg,
-                        backgroundColor: _islandSurface,
+                        backgroundColor: Colors.white.withValues(alpha: 0.08),
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 9,
+                          horizontal: 10,
                           vertical: 4,
                         ),
                         minimumSize: const Size(0, 26),
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(7),
+                          borderRadius: BorderRadius.circular(999),
                         ),
                       ),
                       icon: const Icon(Icons.open_in_new_rounded, size: 12),
                       label: const Text(
-                        '主窗',
+                        '主窗口',
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w600,
@@ -889,92 +897,96 @@ class _CommandPanelState extends State<_CommandPanel> {
                         final ann = IslandAnnouncement.fromSession(s);
                         final color = c.stateColor(s.state);
                         return Material(
-                          color: _islandSurface,
-                          borderRadius: BorderRadius.circular(10),
+                          color: Colors.white.withValues(alpha: 0.055),
+                          borderRadius: BorderRadius.circular(12),
                           clipBehavior: Clip.antiAlias,
                           child: InkWell(
+                            hoverColor: Colors.white.withValues(alpha: 0.08),
                             onTap: () => widget.onOpenSession(s),
-                            child: IntrinsicHeight(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: s.state == SessionState.confirm
+                                      ? color.withValues(alpha: 0.38)
+                                      : Colors.white.withValues(alpha: 0.07),
+                                  width: 0.8,
+                                ),
+                              ),
                               child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  Container(width: 3, color: color),
                                   Expanded(
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 10,
-                                        vertical: 7,
-                                      ),
-                                      child: Row(
-                                        children: [
-                                          Expanded(
-                                            child: Column(
-                                              crossAxisAlignment:
-                                                  CrossAxisAlignment.start,
-                                              children: [
-                                                Row(
-                                                  children: [
-                                                    Text(
-                                                      ann.state.labelZh,
-                                                      style: TextStyle(
-                                                        fontSize: 10.5,
-                                                        fontWeight:
-                                                            FontWeight.w700,
-                                                        color: color,
-                                                      ),
-                                                    ),
-                                                    const SizedBox(width: 5),
-                                                    Expanded(
-                                                      child: Text(
-                                                        '${ann.machineName} · ${ann.agentLabel} · ${ann.projectLabel}',
-                                                        maxLines: 1,
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
-                                                        style: const TextStyle(
-                                                          fontSize: 10.5,
-                                                          fontWeight:
-                                                              FontWeight.w600,
-                                                          color: _islandFg,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                    const SizedBox(width: 4),
-                                                    Text(
-                                                      formatDurationShort(
-                                                        s.startedAt,
-                                                      ),
-                                                      style: const TextStyle(
-                                                        fontSize: 10,
-                                                        color: _islandMuted,
-                                                        fontFeatures:
-                                                            kTabularFigures,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                                const SizedBox(height: 2),
-                                                Text(
-                                                  ann.prompt,
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: const TextStyle(
-                                                    fontSize: 11,
-                                                    color: _islandMuted,
-                                                  ),
-                                                ),
-                                              ],
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Container(
+                                              width: 6.5,
+                                              height: 6.5,
+                                              decoration: BoxDecoration(
+                                                color: color,
+                                                shape: BoxShape.circle,
+                                              ),
                                             ),
-                                          ),
-                                          const SizedBox(width: 4),
-                                          const Icon(
-                                            Icons.chevron_right_rounded,
-                                            size: 15,
+                                            const SizedBox(width: 5),
+                                            Text(
+                                              ann.state.labelZh,
+                                              style: TextStyle(
+                                                fontSize: 10.5,
+                                                fontWeight: FontWeight.w600,
+                                                color: color,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                            Expanded(
+                                              child: Text(
+                                                '${ann.machineName} · ${ann.agentLabel} · ${ann.projectLabel}',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 10.5,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: _islandFg,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              formatDurationShort(
+                                                s.startedAt,
+                                              ),
+                                              style: const TextStyle(
+                                                fontSize: 10,
+                                                color: _islandMuted,
+                                                fontFeatures: kTabularFigures,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 3),
+                                        Text(
+                                          ann.prompt,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 11,
                                             color: _islandMuted,
                                           ),
-                                        ],
-                                      ),
+                                        ),
+                                      ],
                                     ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  const Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 15,
+                                    color: _islandMuted,
                                   ),
                                 ],
                               ),
@@ -1010,19 +1022,22 @@ class _IslandFilterChip extends StatelessWidget {
   Widget build(BuildContext context) {
     return Expanded(
       child: Material(
-        color: selected ? color.withValues(alpha: 0.22) : _islandSurface,
-        borderRadius: BorderRadius.circular(7),
+        color: selected
+            ? color.withValues(alpha: 0.22)
+            : Colors.white.withValues(alpha: 0.055),
+        borderRadius: BorderRadius.circular(999),
         child: InkWell(
-          borderRadius: BorderRadius.circular(7),
+          borderRadius: BorderRadius.circular(999),
           onTap: onTap,
           child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 4),
+            padding: const EdgeInsets.symmetric(vertical: 4.5),
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(7),
+              borderRadius: BorderRadius.circular(999),
               border: Border.all(
                 color: selected
-                    ? color.withValues(alpha: 0.55)
-                    : _islandBorder,
+                    ? color.withValues(alpha: 0.45)
+                    : Colors.white.withValues(alpha: 0.08),
+                width: 0.8,
               ),
             ),
             child: Row(
@@ -1165,25 +1180,32 @@ class _PulseBorderShellState extends State<_PulseBorderShell>
   @override
   Widget build(BuildContext context) {
     Widget shell(double t) {
-      final borderAlpha = widget.pulse ? (0.38 + 0.34 * t) : 0.32;
+      final borderColor = widget.pulse
+          ? widget.accent.withValues(alpha: 0.34 + 0.32 * t)
+          : Color.lerp(
+              Colors.white.withValues(alpha: 0.14),
+              widget.accent.withValues(alpha: 0.28),
+              0.35,
+            )!;
       return Container(
         decoration: BoxDecoration(
           borderRadius: widget.borderRadius,
           border: Border.all(
-            color: widget.accent.withValues(alpha: borderAlpha),
-            width: 1,
+            color: borderColor,
+            width: 0.9,
           ),
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withValues(alpha: 0.36),
-              blurRadius: 16,
-              offset: const Offset(0, 6),
+              color: Colors.black.withValues(alpha: 0.42),
+              blurRadius: 24,
+              spreadRadius: -4,
+              offset: const Offset(0, 10),
             ),
             if (widget.pulse)
               BoxShadow(
-                color: widget.accent.withValues(alpha: 0.14 + 0.12 * t),
-                blurRadius: 14,
-                offset: const Offset(0, 2),
+                color: widget.accent.withValues(alpha: 0.12 + 0.12 * t),
+                blurRadius: 16,
+                offset: const Offset(0, 3),
               ),
           ],
         ),

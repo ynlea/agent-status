@@ -6,13 +6,12 @@ import 'package:window_manager/window_manager.dart';
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/desktop/window_controller.dart';
 import '../../theme/qingya_theme.dart';
-import '../widgets/common/brand_mark.dart';
 
-/// 极简无边框自定义标题栏：仅承担窗口拖拽与系统按钮，不与左侧边栏重复展示大品牌头。
+/// 极简无重复自定义标题栏：仅保留无边框拖拽区与右侧系统窗口按钮，不再与侧边栏重复展示品牌名。
 class DesktopTitleBar extends StatefulWidget {
   const DesktopTitleBar({super.key});
 
-  static const double height = 34;
+  static const double height = 32;
 
   @override
   State<DesktopTitleBar> createState() => _DesktopTitleBarState();
@@ -60,13 +59,13 @@ class _DesktopTitleBarState extends State<DesktopTitleBar> with WindowListener {
     final c = context.qingya;
 
     return Material(
-      color: c.card,
+      color: c.scaffold,
       elevation: 0,
       child: Container(
         height: DesktopTitleBar.height,
         decoration: BoxDecoration(
-          color: c.card,
-          border: Border(bottom: BorderSide(color: c.border)),
+          color: c.scaffold,
+          border: Border(bottom: BorderSide(color: c.hairline)),
         ),
         child: Row(
           children: [
@@ -85,24 +84,7 @@ class _DesktopTitleBarState extends State<DesktopTitleBar> with WindowListener {
                     }
                   } catch (_) {}
                 },
-                child: Padding(
-                  padding: const EdgeInsets.only(left: 14),
-                  child: Row(
-                    children: [
-                      const QingyaBrandMark(size: 16),
-                      const SizedBox(width: 8),
-                      Text(
-                        '轻芽 · Agent Console',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textSecondary,
-                          height: 1,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
+                child: const SizedBox.expand(),
               ),
             ),
             _CaptionButton(
@@ -160,11 +142,11 @@ class _CaptionButtonState extends State<_CaptionButton> {
     final Color bg;
     final Color fg;
     if (_hover) {
-      bg = widget.isClose ? const Color(0xFFE5484D) : c.surfaceHover;
+      bg = widget.isClose ? c.confirm : c.surfaceHover;
       fg = widget.isClose ? Colors.white : c.textPrimary;
     } else {
       bg = Colors.transparent;
-      fg = c.textSecondary;
+      fg = c.textTertiary;
     }
 
     return MouseRegion(
@@ -174,15 +156,13 @@ class _CaptionButtonState extends State<_CaptionButton> {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: widget.onTap,
-        child: SizedBox(
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
           width: 44,
           height: DesktopTitleBar.height,
-          child: ColoredBox(
-            color: bg,
-            child: Center(
-              child: Icon(widget.icon, size: 15, color: fg),
-            ),
-          ),
+          color: bg,
+          alignment: Alignment.center,
+          child: Icon(widget.icon, size: 15, color: fg),
         ),
       ),
     );

@@ -3,42 +3,65 @@ import 'package:flutter/material.dart';
 
 import '../domain/models.dart';
 
-/// 浅色静态别名，兼容旧引用；新组件请统一使用 `context.qingya`。
-class QingyaColors {
-  static const scaffold = Color(0xFFFAFAFA);
-  static const card = Color(0xFFFFFFFF);
-  static const primary = Color(0xFF0070F3);
-  static const primaryDark = Color(0xFF0059C8);
-  static const primarySoft = Color(0xFFEFF6FF);
-  static const device = Color(0xFF0070F3);
-  static const deviceSoft = Color(0xFFEFF6FF);
-  static const textPrimary = Color(0xFF09090B);
-  static const textSecondary = Color(0xFF52525B);
-  static const confirm = Color(0xFFDC2626);
-  static const confirmSoft = Color(0xFFFEF2F2);
-  static const working = Color(0xFFD97706);
-  static const workingSoft = Color(0xFFFFFBEB);
-  static const done = Color(0xFF10B981);
-  static const doneSoft = Color(0xFFECFDF5);
-  static const idle = Color(0xFF71717A);
-  static const idleSoft = Color(0xFFF4F4F5);
-  static const online = Color(0xFF10B981);
-  static const offline = Color(0xFFA1A1AA);
-  static const divider = Color(0xFFF0F0F3);
-  static const navInactive = Color(0xFF71717A);
-  static const shadow = Color(0x00000000);
-  static const border = Color(0xFFE4E4E7);
+/// 统一同心圆角阶梯（借鉴 oh-my-cpa 秩序：卡片 12px → 控件 8px → 标签/滑块 4px）。
+class QingyaRadius {
+  static const double xs = 4;
+  static const double sm = 8;
+  static const double md = 12;
+  static const double lg = 16;
+  static const double pill = 999;
 }
 
-/// 现代精致仪表盘语义色板（深浅双主题同等精修）。
+/// 等宽数字样式，用于指标卡、费用与图表刻度对齐。
+const kTabularFigures = <FontFeature>[FontFeature.tabularFigures()];
+
+/// 轻量英数与等宽字体族常量。
+const kQingyaSansFont = 'Inter';
+const kQingyaMonoFont = 'JetBrainsMono';
+const kQingyaMonoFallback = <String>[
+  'Cascadia Mono',
+  'SF Mono',
+  'Consolas',
+  'monospace',
+];
+
+/// 统一等宽文字样式，用于模型名、时间与技术详情字段。
+TextStyle qingyaMonoStyle({
+  double size = 12,
+  FontWeight weight = FontWeight.w500,
+  Color? color,
+  double? height,
+  double? letterSpacing,
+  bool tabular = true,
+}) {
+  return TextStyle(
+    fontFamily: kQingyaMonoFont,
+    fontFamilyFallback: kQingyaMonoFallback,
+    fontSize: size,
+    fontWeight: weight,
+    color: color,
+    height: height,
+    letterSpacing: letterSpacing,
+    fontFeatures: tabular ? kTabularFigures : null,
+    decoration: TextDecoration.none,
+  );
+}
+
+/// 现代通透视觉色板（深浅双主题同等精修：克制中性底色 + 柔和低饱和状态色 + 毛玻璃层次）。
 @immutable
 class QingyaPalette extends ThemeExtension<QingyaPalette> {
   const QingyaPalette({
     required this.brightness,
+    required this.canvas,
     required this.scaffold,
     required this.card,
+    required this.cardElevated,
     required this.surfaceSubtle,
     required this.surfaceHover,
+    required this.glass,
+    required this.glassSubtle,
+    required this.glassBorder,
+    required this.hairline,
     required this.primary,
     required this.primaryDark,
     required this.primarySoft,
@@ -60,6 +83,7 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
     required this.divider,
     required this.navInactive,
     required this.shadow,
+    required this.shadowStrong,
     required this.border,
     required this.switchTrackOff,
     required this.bubbleFill,
@@ -75,10 +99,17 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
   });
 
   final Brightness brightness;
+  /// 侧栏“书桌”底色，退后内容区一档形成空间层次。
+  final Color canvas;
   final Color scaffold;
   final Color card;
+  final Color cardElevated;
   final Color surfaceSubtle;
   final Color surfaceHover;
+  final Color glass;
+  final Color glassSubtle;
+  final Color glassBorder;
+  final Color hairline;
   final Color primary;
   final Color primaryDark;
   final Color primarySoft;
@@ -100,6 +131,7 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
   final Color divider;
   final Color navInactive;
   final Color shadow;
+  final Color shadowStrong;
   final Color border;
   final Color switchTrackOff;
   final Color bubbleFill;
@@ -115,7 +147,118 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
 
   bool get isDark => brightness == Brightness.dark;
 
-  /// 图表多系列高对比和谐色板。
+  /// 卡片深浅分治阴影：浅色极淡双层接触影，深色克制收底配合顶部 1px 受光高光线。
+  List<BoxShadow> get cardShadow => isDark
+      ? const [
+          BoxShadow(
+            color: Color(0x33000000),
+            blurRadius: 8,
+            spreadRadius: -2,
+            offset: Offset(0, 2),
+          ),
+        ]
+      : const [
+          BoxShadow(
+            color: Color(0x070E0E0F),
+            blurRadius: 2,
+            offset: Offset(0, 1),
+          ),
+          BoxShadow(
+            color: Color(0x0A0E0E0F),
+            blurRadius: 10,
+            spreadRadius: -4,
+            offset: Offset(0, 4),
+          ),
+        ];
+
+  /// 选中/抬起态投影（用轻抬起替代彩色粗外框）。
+  List<BoxShadow> get selectedShadow => isDark
+      ? const [
+          BoxShadow(
+            color: Color(0x52000000),
+            blurRadius: 14,
+            spreadRadius: -4,
+            offset: Offset(0, 4),
+          ),
+        ]
+      : const [
+          BoxShadow(
+            color: Color(0x0D0E0E0F),
+            blurRadius: 3,
+            offset: Offset(0, 1),
+          ),
+          BoxShadow(
+            color: Color(0x140E0E0F),
+            blurRadius: 14,
+            spreadRadius: -6,
+            offset: Offset(0, 6),
+          ),
+        ];
+
+  /// 深色模式卡片顶部 1px 极淡受光高光线。
+  Color get topHighlight =>
+      isDark ? Colors.white.withValues(alpha: 0.055) : Colors.transparent;
+
+  /// 选中态微提亮底色与抬起边线。
+  Color get selectSurface => cardElevated;
+  Color get selectBorder => isDark
+      ? Colors.white.withValues(alpha: 0.22)
+      : textPrimary.withValues(alpha: 0.22);
+
+  /// 去红化缓存效率连续色阶（0% 暖黄 → 100% 柔绿，低命中不标红）。
+  Color cacheRateColor(double? rate) {
+    if (rate == null) return textTertiary;
+    final t = rate.clamp(0.0, 1.0);
+    return Color.lerp(working, done, t)!;
+  }
+
+  /// 去红化耗时连续色阶（短耗时柔绿 → 长耗时暖橙，慢不等于错）。
+  Color durationColor(int seconds) {
+    if (seconds <= 0) return textTertiary;
+    final t = (seconds / 3600.0).clamp(0.0, 1.0);
+    return Color.lerp(done, working, t)!;
+  }
+
+  /// 降饱和环比涨跌色（克制易读，不做刺眼红绿灯）。
+  Color get trendUp => Color.lerp(textSecondary, confirm, 0.64)!;
+  Color get trendDown => Color.lerp(textSecondary, done, 0.64)!;
+
+  /// 热力图三态色阶：未采集 / 已采集为 0 / 有量平方根映射。
+  Color get heatmapUnrecorded =>
+      isDark ? Color.lerp(card, Colors.white, 0.04)! : surfaceSubtle;
+  Color get heatmapZero => isDark
+      ? Color.lerp(card, Colors.white, 0.095)!
+      : Color.lerp(surfaceSubtle, border, 0.55)!;
+
+  Color heatmapValueColor(double sqrtRatio) {
+    final t = sqrtRatio.clamp(0.0, 1.0);
+    return Color.lerp(heatmapZero, primary, 0.24 + 0.76 * t)!;
+  }
+
+  /// 悬浮导航胶囊与抽屉浮层阴影。
+  List<BoxShadow> get floatingShadow => isDark
+      ? [
+          BoxShadow(
+            color: shadowStrong,
+            blurRadius: 28,
+            offset: const Offset(0, 10),
+          ),
+        ]
+      : [
+          BoxShadow(
+            color: shadowStrong,
+            blurRadius: 30,
+            spreadRadius: -4,
+            offset: const Offset(0, 12),
+          ),
+          BoxShadow(
+            color: shadow,
+            blurRadius: 8,
+            offset: const Offset(0, 2),
+          ),
+        ];
+
+  /// 图表多系列低饱和和谐色板。
   List<Color> get chartSeries => [
         primary,
         agentCodex,
@@ -164,7 +307,7 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
       case 'dsh':
       case 'qwen':
       case 'kimi':
-        return isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7);
+        return isDark ? const Color(0xFF56B4DC) : const Color(0xFF2B7FA8);
       case 'hermes':
       case 'openclaw':
       case 'goose':
@@ -178,7 +321,7 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
         return chartRose;
       case '':
       case 'unknown':
-        return textSecondary;
+        return textTertiary;
       default:
         final h = key.codeUnits.fold<int>(0, (acc, v) => acc * 31 + v);
         return chartSeries[h.abs() % chartSeries.length];
@@ -193,93 +336,314 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
 
   static const light = QingyaPalette(
     brightness: Brightness.light,
-    scaffold: Color(0xFFFAFAFA),
+    canvas: Color(0xFFEDEDEE),
+    scaffold: Color(0xFFF7F7F8),
     card: Color(0xFFFFFFFF),
-    surfaceSubtle: Color(0xFFF4F4F5),
-    surfaceHover: Color(0xFFECECEF),
-    primary: Color(0xFF0070F3),
-    primaryDark: Color(0xFF0059C8),
-    primarySoft: Color(0xFFEFF6FF),
-    device: Color(0xFF0070F3),
-    deviceSoft: Color(0xFFEFF6FF),
-    textPrimary: Color(0xFF09090B),
-    textSecondary: Color(0xFF52525B),
-    textTertiary: Color(0xFF71717A),
-    confirm: Color(0xFFE5484D),
-    confirmSoft: Color(0xFFFFF0F0),
-    working: Color(0xFFD97706),
-    workingSoft: Color(0xFFFFFBEB),
-    done: Color(0xFF10B981),
-    doneSoft: Color(0xFFECFDF5),
-    idle: Color(0xFF71717A),
-    idleSoft: Color(0xFFF4F4F5),
-    online: Color(0xFF10B981),
-    offline: Color(0xFFA1A1AA),
-    divider: Color(0xFFF0F0F3),
-    navInactive: Color(0xFF71717A),
-    shadow: Color(0x00000000),
-    border: Color(0xFFE4E4E7),
-    switchTrackOff: Color(0xFFD4D4D8),
+    cardElevated: Color(0xFFFEFEFE),
+    surfaceSubtle: Color(0xFFF0F0F2),
+    surfaceHover: Color(0xFFE7E7EA),
+    glass: Color(0xDEFFFFFF),
+    glassSubtle: Color(0xDCF7F7F8),
+    glassBorder: Color(0xD6FFFFFF),
+    hairline: Color(0xFFE2E2E6),
+    primary: Color(0xFF1C6BA3),
+    primaryDark: Color(0xFF145482),
+    primarySoft: Color(0x161C6BA3),
+    device: Color(0xFF1C6BA3),
+    deviceSoft: Color(0x161C6BA3),
+    textPrimary: Color(0xFF1E1E20),
+    textSecondary: Color(0xFF525255),
+    textTertiary: Color(0xFF78787C),
+    confirm: Color(0xFFD64550),
+    confirmSoft: Color(0x16D64550),
+    working: Color(0xFFC47A1E),
+    workingSoft: Color(0x18C47A1E),
+    done: Color(0xFF159A6E),
+    doneSoft: Color(0x16159A6E),
+    idle: Color(0xFF78787C),
+    idleSoft: Color(0xFFF0F0F2),
+    online: Color(0xFF159A6E),
+    offline: Color(0xFF9B9B9E),
+    divider: Color(0xFFECECEF),
+    navInactive: Color(0xFF78787C),
+    shadow: Color(0x0B0E0E0F),
+    shadowStrong: Color(0x180E0E0F),
+    border: Color(0xFFD6D6DA),
+    switchTrackOff: Color(0xFFD2D2D6),
     bubbleFill: Color(0xFFFFFFFF),
-    agentClaude: Color(0xFFD97757),
-    agentClaudeSoft: Color(0xFFFDF2EE),
-    agentCodex: Color(0xFF10B981),
-    agentCodexSoft: Color(0xFFECFDF5),
-    agentOpencode: Color(0xFF0284C7),
-    agentOpencodeSoft: Color(0xFFF0F9FF),
-    agentPi: Color(0xFF8B5CF6),
-    agentPiSoft: Color(0xFFF5F3FF),
-    chartRose: Color(0xFFEC4899),
+    agentClaude: Color(0xFFC96F4E),
+    agentClaudeSoft: Color(0x18C96F4E),
+    agentCodex: Color(0xFF159A6E),
+    agentCodexSoft: Color(0x18159A6E),
+    agentOpencode: Color(0xFF1C6BA3),
+    agentOpencodeSoft: Color(0x181C6BA3),
+    agentPi: Color(0xFF7A63D6),
+    agentPiSoft: Color(0x187A63D6),
+    chartRose: Color(0xFFC95A85),
   );
 
   static const dark = QingyaPalette(
     brightness: Brightness.dark,
-    scaffold: Color(0xFF09090B),
-    card: Color(0xFF111113),
-    surfaceSubtle: Color(0xFF18181B),
-    surfaceHover: Color(0xFF222226),
-    primary: Color(0xFF3B82F6),
-    primaryDark: Color(0xFF60A5FA),
-    primarySoft: Color(0xFF172554),
-    device: Color(0xFF3B82F6),
-    deviceSoft: Color(0xFF172554),
-    textPrimary: Color(0xFFFAFAFA),
-    textSecondary: Color(0xFFA1A1AA),
-    textTertiary: Color(0xFF71717A),
-    confirm: Color(0xFFF87171),
-    confirmSoft: Color(0xFF2A1416),
-    working: Color(0xFFF59E0B),
-    workingSoft: Color(0xFF271E0F),
-    done: Color(0xFF34D399),
-    doneSoft: Color(0xFF0E261E),
-    idle: Color(0xFF71717A),
-    idleSoft: Color(0xFF18181B),
-    online: Color(0xFF34D399),
-    offline: Color(0xFF52525B),
-    divider: Color(0xFF1F1F23),
-    navInactive: Color(0xFF71717A),
-    shadow: Color(0x00000000),
-    border: Color(0xFF27272A),
-    switchTrackOff: Color(0xFF3F3F46),
-    bubbleFill: Color(0xFF18181B),
-    agentClaude: Color(0xFFE58C6F),
-    agentClaudeSoft: Color(0xFF291A16),
-    agentCodex: Color(0xFF34D399),
-    agentCodexSoft: Color(0xFF0F261F),
-    agentOpencode: Color(0xFF38BDF8),
-    agentOpencodeSoft: Color(0xFF102432),
-    agentPi: Color(0xFFA78BFA),
-    agentPiSoft: Color(0xFF211A36),
-    chartRose: Color(0xFFF472B6),
+    canvas: Color(0xFF09090A),
+    scaffold: Color(0xFF131314),
+    card: Color(0xFF19191B),
+    cardElevated: Color(0xFF212123),
+    surfaceSubtle: Color(0xFF232326),
+    surfaceHover: Color(0xFF2B2B2F),
+    glass: Color(0xD419191B),
+    glassSubtle: Color(0xD0131314),
+    glassBorder: Color(0x22FFFFFF),
+    hairline: Color(0xFF2B2B2E),
+    primary: Color(0xFF00A2FB),
+    primaryDark: Color(0xFF4CBDFD),
+    primarySoft: Color(0x2200A2FB),
+    device: Color(0xFF00A2FB),
+    deviceSoft: Color(0x2200A2FB),
+    textPrimary: Color(0xFFE3E3E4),
+    textSecondary: Color(0xFFA7A7AB),
+    textTertiary: Color(0xFF7B7B7F),
+    confirm: Color(0xFFEF5F6B),
+    confirmSoft: Color(0x24EF5F6B),
+    working: Color(0xFFE8A23C),
+    workingSoft: Color(0x24E8A23C),
+    done: Color(0xFF22BE8A),
+    doneSoft: Color(0x2222BE8A),
+    idle: Color(0xFF7B7B7F),
+    idleSoft: Color(0xFF222225),
+    online: Color(0xFF22BE8A),
+    offline: Color(0xFF56565A),
+    divider: Color(0xFF222225),
+    navInactive: Color(0xFF7B7B7F),
+    shadow: Color(0x2E000000),
+    shadowStrong: Color(0x5A000000),
+    border: Color(0xFF36363A),
+    switchTrackOff: Color(0xFF36363A),
+    bubbleFill: Color(0xFF212123),
+    agentClaude: Color(0xFFDC886A),
+    agentClaudeSoft: Color(0x24DC886A),
+    agentCodex: Color(0xFF22BE8A),
+    agentCodexSoft: Color(0x2422BE8A),
+    agentOpencode: Color(0xFF4CA8E0),
+    agentOpencodeSoft: Color(0x244CA8E0),
+    agentPi: Color(0xFF9D89EA),
+    agentPiSoft: Color(0x249D89EA),
+    chartRose: Color(0xFFDC7AA2),
   );
+
+  static const lightSlate = QingyaPalette(
+    brightness: Brightness.light,
+    canvas: Color(0xFFE6ECF3),
+    scaffold: Color(0xFFF4F7FA),
+    card: Color(0xFFFFFFFF),
+    cardElevated: Color(0xFFFCFDFF),
+    surfaceSubtle: Color(0xFFEBF0F5),
+    surfaceHover: Color(0xFFE0E8F0),
+    glass: Color(0xDEFFFFFF),
+    glassSubtle: Color(0xDCF4F7FA),
+    glassBorder: Color(0xD6FFFFFF),
+    hairline: Color(0xFFD6DFE8),
+    primary: Color(0xFF245399),
+    primaryDark: Color(0xFF1A3F78),
+    primarySoft: Color(0x16245399),
+    device: Color(0xFF245399),
+    deviceSoft: Color(0x16245399),
+    textPrimary: Color(0xFF192028),
+    textSecondary: Color(0xFF47505A),
+    textTertiary: Color(0xFF6A7480),
+    confirm: Color(0xFFD64550),
+    confirmSoft: Color(0x16D64550),
+    working: Color(0xFFC47A1E),
+    workingSoft: Color(0x18C47A1E),
+    done: Color(0xFF159A6E),
+    doneSoft: Color(0x16159A6E),
+    idle: Color(0xFF6A7480),
+    idleSoft: Color(0xFFEBF0F5),
+    online: Color(0xFF159A6E),
+    offline: Color(0xFF88929E),
+    divider: Color(0xFFE5ECF3),
+    navInactive: Color(0xFF6A7480),
+    shadow: Color(0x0B0F172A),
+    shadowStrong: Color(0x180F172A),
+    border: Color(0xFFC7D3DF),
+    switchTrackOff: Color(0xFFCAD4E0),
+    bubbleFill: Color(0xFFFFFFFF),
+    agentClaude: Color(0xFFC96F4E),
+    agentClaudeSoft: Color(0x18C96F4E),
+    agentCodex: Color(0xFF159A6E),
+    agentCodexSoft: Color(0x18159A6E),
+    agentOpencode: Color(0xFF245399),
+    agentOpencodeSoft: Color(0x18245399),
+    agentPi: Color(0xFF7A63D6),
+    agentPiSoft: Color(0x187A63D6),
+    chartRose: Color(0xFFC95A85),
+  );
+
+  static const darkSlate = QingyaPalette(
+    brightness: Brightness.dark,
+    canvas: Color(0xFF13171C),
+    scaffold: Color(0xFF1C2127),
+    card: Color(0xFF222830),
+    cardElevated: Color(0xFF2B323B),
+    surfaceSubtle: Color(0xFF29303A),
+    surfaceHover: Color(0xFF323B47),
+    glass: Color(0xD4222830),
+    glassSubtle: Color(0xD01C2127),
+    glassBorder: Color(0x22FFFFFF),
+    hairline: Color(0xFF363D49),
+    primary: Color(0xFF6EA3F0),
+    primaryDark: Color(0xFF93BBF5),
+    primarySoft: Color(0x246EA3F0),
+    device: Color(0xFF6EA3F0),
+    deviceSoft: Color(0x246EA3F0),
+    textPrimary: Color(0xFFE8ECF2),
+    textSecondary: Color(0xFFB8C0CC),
+    textTertiary: Color(0xFF8992A0),
+    confirm: Color(0xFFEF6B76),
+    confirmSoft: Color(0x24EF6B76),
+    working: Color(0xFFE8A23C),
+    workingSoft: Color(0x24E8A23C),
+    done: Color(0xFF36C291),
+    doneSoft: Color(0x2236C291),
+    idle: Color(0xFF8992A0),
+    idleSoft: Color(0xFF29303A),
+    online: Color(0xFF36C291),
+    offline: Color(0xFF666F7D),
+    divider: Color(0xFF2C333F),
+    navInactive: Color(0xFF8992A0),
+    shadow: Color(0x2E000000),
+    shadowStrong: Color(0x5A000000),
+    border: Color(0xFF424B5A),
+    switchTrackOff: Color(0xFF3B4350),
+    bubbleFill: Color(0xFF2B323B),
+    agentClaude: Color(0xFFDC886A),
+    agentClaudeSoft: Color(0x24DC886A),
+    agentCodex: Color(0xFF36C291),
+    agentCodexSoft: Color(0x2436C291),
+    agentOpencode: Color(0xFF6EA3F0),
+    agentOpencodeSoft: Color(0x246EA3F0),
+    agentPi: Color(0xFF9D89EA),
+    agentPiSoft: Color(0x249D89EA),
+    chartRose: Color(0xFFDC7AA2),
+  );
+
+  static const lightWarm = QingyaPalette(
+    brightness: Brightness.light,
+    canvas: Color(0xFFEAE2D1),
+    scaffold: Color(0xFFF8F3E8),
+    card: Color(0xFFFFFCF5),
+    cardElevated: Color(0xFFFFFDF9),
+    surfaceSubtle: Color(0xFFEFE8D8),
+    surfaceHover: Color(0xFFE5DCC8),
+    glass: Color(0xDEFFFCF5),
+    glassSubtle: Color(0xDCF8F3E8),
+    glassBorder: Color(0xD6FFFCF5),
+    hairline: Color(0xFFDED3C0),
+    primary: Color(0xFF0F6D66),
+    primaryDark: Color(0xFF0A524D),
+    primarySoft: Color(0x160F6D66),
+    device: Color(0xFF0F6D66),
+    deviceSoft: Color(0x160F6D66),
+    textPrimary: Color(0xFF2F2A22),
+    textSecondary: Color(0xFF5F574B),
+    textTertiary: Color(0xFF786E5F),
+    confirm: Color(0xFFC9444B),
+    confirmSoft: Color(0x16C9444B),
+    working: Color(0xFFB8741E),
+    workingSoft: Color(0x18B8741E),
+    done: Color(0xFF198762),
+    doneSoft: Color(0x16198762),
+    idle: Color(0xFF786E5F),
+    idleSoft: Color(0xFFEFE8D8),
+    online: Color(0xFF198762),
+    offline: Color(0xFF9B8F7D),
+    divider: Color(0xFFE9E0CE),
+    navInactive: Color(0xFF786E5F),
+    shadow: Color(0x0B2F2A22),
+    shadowStrong: Color(0x182F2A22),
+    border: Color(0xFFCFC2AC),
+    switchTrackOff: Color(0xFFD4C9B5),
+    bubbleFill: Color(0xFFFFFCF5),
+    agentClaude: Color(0xFFC46848),
+    agentClaudeSoft: Color(0x18C46848),
+    agentCodex: Color(0xFF198762),
+    agentCodexSoft: Color(0x18198762),
+    agentOpencode: Color(0xFF0F6D66),
+    agentOpencodeSoft: Color(0x180F6D66),
+    agentPi: Color(0xFF7A63D6),
+    agentPiSoft: Color(0x187A63D6),
+    chartRose: Color(0xFFB8547B),
+  );
+
+  static const darkWarm = QingyaPalette(
+    brightness: Brightness.dark,
+    canvas: Color(0xFF080C0A),
+    scaffold: Color(0xFF0E1411),
+    card: Color(0xFF141D17),
+    cardElevated: Color(0xFF1D2A21),
+    surfaceSubtle: Color(0xFF19241D),
+    surfaceHover: Color(0xFF223128),
+    glass: Color(0xD4141D17),
+    glassSubtle: Color(0xD00E1411),
+    glassBorder: Color(0x22FFFFFF),
+    hairline: Color(0xFF293A2F),
+    primary: Color(0xFF7BD4A4),
+    primaryDark: Color(0xFF9EE2BD),
+    primarySoft: Color(0x227BD4A4),
+    device: Color(0xFF7BD4A4),
+    deviceSoft: Color(0x227BD4A4),
+    textPrimary: Color(0xFFEDF5EF),
+    textSecondary: Color(0xFFA8B8AD),
+    textTertiary: Color(0xFF74887B),
+    confirm: Color(0xFFEF6B76),
+    confirmSoft: Color(0x24EF6B76),
+    working: Color(0xFFE5A140),
+    workingSoft: Color(0x24E5A140),
+    done: Color(0xFF56C994),
+    doneSoft: Color(0x2256C994),
+    idle: Color(0xFF74887B),
+    idleSoft: Color(0xFF19241D),
+    online: Color(0xFF56C994),
+    offline: Color(0xFF526558),
+    divider: Color(0xFF1E2C23),
+    navInactive: Color(0xFF74887B),
+    shadow: Color(0x2E000000),
+    shadowStrong: Color(0x5A000000),
+    border: Color(0xFF34493C),
+    switchTrackOff: Color(0xFF2F4236),
+    bubbleFill: Color(0xFF1D2A21),
+    agentClaude: Color(0xFFDC886A),
+    agentClaudeSoft: Color(0x24DC886A),
+    agentCodex: Color(0xFF56C994),
+    agentCodexSoft: Color(0x2456C994),
+    agentOpencode: Color(0xFF5FB5C9),
+    agentOpencodeSoft: Color(0x245FB5C9),
+    agentPi: Color(0xFF9D89EA),
+    agentPiSoft: Color(0x249D89EA),
+    chartRose: Color(0xFFDC7AA2),
+  );
+
+  static QingyaPalette resolve(Brightness brightness, AppColorPreset preset) {
+    final darkMode = brightness == Brightness.dark;
+    return switch (preset) {
+      AppColorPreset.neutral => darkMode ? dark : light,
+      AppColorPreset.slate => darkMode ? darkSlate : lightSlate,
+      AppColorPreset.warm => darkMode ? darkWarm : lightWarm,
+    };
+  }
 
   @override
   QingyaPalette copyWith({
     Brightness? brightness,
+    Color? canvas,
     Color? scaffold,
     Color? card,
+    Color? cardElevated,
     Color? surfaceSubtle,
     Color? surfaceHover,
+    Color? glass,
+    Color? glassSubtle,
+    Color? glassBorder,
+    Color? hairline,
     Color? primary,
     Color? primaryDark,
     Color? primarySoft,
@@ -301,6 +665,7 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
     Color? divider,
     Color? navInactive,
     Color? shadow,
+    Color? shadowStrong,
     Color? border,
     Color? switchTrackOff,
     Color? bubbleFill,
@@ -316,10 +681,16 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
   }) {
     return QingyaPalette(
       brightness: brightness ?? this.brightness,
+      canvas: canvas ?? this.canvas,
       scaffold: scaffold ?? this.scaffold,
       card: card ?? this.card,
+      cardElevated: cardElevated ?? this.cardElevated,
       surfaceSubtle: surfaceSubtle ?? this.surfaceSubtle,
       surfaceHover: surfaceHover ?? this.surfaceHover,
+      glass: glass ?? this.glass,
+      glassSubtle: glassSubtle ?? this.glassSubtle,
+      glassBorder: glassBorder ?? this.glassBorder,
+      hairline: hairline ?? this.hairline,
       primary: primary ?? this.primary,
       primaryDark: primaryDark ?? this.primaryDark,
       primarySoft: primarySoft ?? this.primarySoft,
@@ -341,6 +712,7 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
       divider: divider ?? this.divider,
       navInactive: navInactive ?? this.navInactive,
       shadow: shadow ?? this.shadow,
+      shadowStrong: shadowStrong ?? this.shadowStrong,
       border: border ?? this.border,
       switchTrackOff: switchTrackOff ?? this.switchTrackOff,
       bubbleFill: bubbleFill ?? this.bubbleFill,
@@ -362,10 +734,16 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
     Color mix(Color a, Color b) => Color.lerp(a, b, t)!;
     return QingyaPalette(
       brightness: t < 0.5 ? brightness : other.brightness,
+      canvas: mix(canvas, other.canvas),
       scaffold: mix(scaffold, other.scaffold),
       card: mix(card, other.card),
+      cardElevated: mix(cardElevated, other.cardElevated),
       surfaceSubtle: mix(surfaceSubtle, other.surfaceSubtle),
       surfaceHover: mix(surfaceHover, other.surfaceHover),
+      glass: mix(glass, other.glass),
+      glassSubtle: mix(glassSubtle, other.glassSubtle),
+      glassBorder: mix(glassBorder, other.glassBorder),
+      hairline: mix(hairline, other.hairline),
       primary: mix(primary, other.primary),
       primaryDark: mix(primaryDark, other.primaryDark),
       primarySoft: mix(primarySoft, other.primarySoft),
@@ -387,6 +765,7 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
       divider: mix(divider, other.divider),
       navInactive: mix(navInactive, other.navInactive),
       shadow: mix(shadow, other.shadow),
+      shadowStrong: mix(shadowStrong, other.shadowStrong),
       border: mix(border, other.border),
       switchTrackOff: mix(switchTrackOff, other.switchTrackOff),
       bubbleFill: mix(bubbleFill, other.bubbleFill),
@@ -408,37 +787,42 @@ extension QingyaThemeContext on BuildContext {
       Theme.of(this).extension<QingyaPalette>() ?? QingyaPalette.light;
 }
 
-/// 等宽数字样式，用于指标卡、费用与图表刻度对齐。
-const kTabularFigures = <FontFeature>[FontFeature.tabularFigures()];
-
 class QingyaTheme {
-  static ThemeData light() => _build(Brightness.light, QingyaPalette.light);
+  static ThemeData light({AppColorPreset preset = AppColorPreset.neutral}) =>
+      _build(Brightness.light, QingyaPalette.resolve(Brightness.light, preset));
 
-  static ThemeData dark() => _build(Brightness.dark, QingyaPalette.dark);
+  static ThemeData dark({AppColorPreset preset = AppColorPreset.neutral}) =>
+      _build(Brightness.dark, QingyaPalette.resolve(Brightness.dark, preset));
 
   static ThemeData _build(Brightness brightness, QingyaPalette p) {
-    final isLight = brightness == Brightness.light;
-    final desktop =
-        !kIsWeb && (defaultTargetPlatform == TargetPlatform.windows);
-    const winFont = 'Microsoft YaHei UI';
-    const winFallback = <String>[
-      'Microsoft YaHei',
-      'Segoe UI',
-      'PingFang SC',
-      'Noto Sans CJK SC',
-    ];
+    final isWin = !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+    final fallback = isWin
+        ? const <String>[
+            'Microsoft YaHei UI',
+            'Microsoft YaHei',
+            'Segoe UI',
+            'PingFang SC',
+            'Noto Sans CJK SC',
+          ]
+        : const <String>[
+            'PingFang SC',
+            'HarmonyOS Sans SC',
+            'Noto Sans CJK SC',
+            'Noto Sans SC',
+            'Roboto',
+          ];
 
     TextStyle text(
       double size, {
       FontWeight weight = FontWeight.w400,
       Color? color,
-      double height = 1.35,
+      double height = 1.4,
       double? letterSpacing,
       bool tabular = false,
     }) {
       return TextStyle(
-        fontFamily: desktop ? winFont : null,
-        fontFamilyFallback: desktop ? winFallback : null,
+        fontFamily: kQingyaSansFont,
+        fontFamilyFallback: fallback,
         fontSize: size,
         fontWeight: weight,
         color: color ?? p.textPrimary,
@@ -450,20 +834,32 @@ class QingyaTheme {
     }
 
     final textTheme = TextTheme(
-      displayLarge: text(28, weight: FontWeight.w700, height: 1.2, tabular: true),
-      displayMedium: text(24, weight: FontWeight.w700, height: 1.2, tabular: true),
-      displaySmall: text(22, weight: FontWeight.w700, height: 1.25),
-      headlineLarge: text(22, weight: FontWeight.w700, height: 1.25),
-      headlineMedium: text(20, weight: FontWeight.w700, height: 1.25),
-      headlineSmall: text(18, weight: FontWeight.w700, height: 1.3),
-      titleLarge: text(16, weight: FontWeight.w700, height: 1.3),
+      displayLarge: text(
+        28,
+        weight: FontWeight.w700,
+        height: 1.15,
+        letterSpacing: -0.6,
+        tabular: true,
+      ),
+      displayMedium: text(
+        24,
+        weight: FontWeight.w700,
+        height: 1.18,
+        letterSpacing: -0.5,
+        tabular: true,
+      ),
+      displaySmall: text(21, weight: FontWeight.w600, height: 1.25),
+      headlineLarge: text(21, weight: FontWeight.w600, height: 1.25),
+      headlineMedium: text(19, weight: FontWeight.w600, height: 1.25),
+      headlineSmall: text(17, weight: FontWeight.w600, height: 1.3),
+      titleLarge: text(15.5, weight: FontWeight.w600, height: 1.3),
       titleMedium: text(14.5, weight: FontWeight.w600, height: 1.35),
       titleSmall: text(13, weight: FontWeight.w600, height: 1.35),
-      bodyLarge: text(14.5, height: 1.45),
-      bodyMedium: text(13.5, height: 1.4),
-      bodySmall: text(12, color: p.textSecondary, height: 1.35),
+      bodyLarge: text(14.5, height: 1.48),
+      bodyMedium: text(13.5, height: 1.45),
+      bodySmall: text(12, color: p.textSecondary, height: 1.38),
       labelLarge: text(13, weight: FontWeight.w600, height: 1.25),
-      labelMedium: text(12, weight: FontWeight.w600, height: 1.25),
+      labelMedium: text(12, weight: FontWeight.w500, height: 1.25),
       labelSmall: text(11, weight: FontWeight.w500, height: 1.25),
     );
 
@@ -482,32 +878,31 @@ class QingyaTheme {
         onError: Colors.white,
       ),
       scaffoldBackgroundColor: p.scaffold,
-      fontFamily: desktop ? winFont : null,
-      fontFamilyFallback: desktop
-          ? winFallback
-          : const ['Noto Sans CJK SC', 'Noto Sans SC', 'PingFang SC'],
+      fontFamily: kQingyaSansFont,
+      fontFamilyFallback: fallback,
       textTheme: textTheme,
       primaryTextTheme: textTheme,
       visualDensity: VisualDensity.standard,
-      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      materialTapTargetSize: MaterialTapTargetSize.padded,
       extensions: [p],
     );
 
     return base.copyWith(
       appBarTheme: AppBarTheme(
-        backgroundColor: p.scaffold,
+        backgroundColor: Colors.transparent,
         foregroundColor: p.textPrimary,
         elevation: 0,
         scrolledUnderElevation: 0,
         centerTitle: false,
-        titleTextStyle: text(19, weight: FontWeight.w700, height: 1.2),
+        titleTextStyle: text(18, weight: FontWeight.w600, height: 1.2),
       ),
       iconTheme: IconThemeData(color: p.textPrimary, size: 20),
       primaryIconTheme: IconThemeData(color: p.primary, size: 20),
       dividerColor: p.divider,
       dividerTheme: DividerThemeData(color: p.divider, thickness: 1, space: 1),
-      splashFactory: NoSplash.splashFactory,
-      highlightColor: Colors.transparent,
+      splashColor: p.textPrimary.withValues(alpha: 0.05),
+      highlightColor: p.textPrimary.withValues(alpha: 0.03),
+      hoverColor: p.textPrimary.withValues(alpha: 0.035),
       progressIndicatorTheme: ProgressIndicatorThemeData(color: p.primary),
       cardTheme: CardThemeData(
         color: p.card,
@@ -515,69 +910,114 @@ class QingyaTheme {
         elevation: 0,
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-          side: BorderSide(color: p.border),
+          borderRadius: BorderRadius.circular(QingyaRadius.md),
+          side: BorderSide(color: p.hairline),
         ),
       ),
       dialogTheme: DialogThemeData(
-        backgroundColor: p.card,
+        backgroundColor: p.cardElevated,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: p.border),
+          borderRadius: BorderRadius.circular(QingyaRadius.lg),
+          side: BorderSide(color: p.hairline),
         ),
-        titleTextStyle: text(15.5, weight: FontWeight.w700),
-        contentTextStyle: text(13, height: 1.45),
-        actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+        titleTextStyle: text(16, weight: FontWeight.w600),
+        contentTextStyle: text(13.5, color: p.textSecondary, height: 1.5),
+        actionsPadding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
       ),
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
-        backgroundColor: p.card,
-        contentTextStyle: text(13),
-        actionTextColor: p.primary,
-        elevation: 2,
+        backgroundColor: p.isDark ? p.cardElevated : p.textPrimary,
+        contentTextStyle: text(
+          13,
+          color: p.isDark ? p.textPrimary : Colors.white,
+        ),
+        actionTextColor: p.isDark ? p.primary : const Color(0xFF93C5FD),
+        elevation: 6,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-          side: BorderSide(color: p.border),
+          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          side: BorderSide(color: p.hairline),
         ),
       ),
       popupMenuTheme: PopupMenuThemeData(
-        color: p.card,
+        color: p.cardElevated,
         surfaceTintColor: Colors.transparent,
-        elevation: 6,
+        elevation: 10,
+        shadowColor: p.shadowStrong,
         textStyle: text(13),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: p.border),
+          borderRadius: BorderRadius.circular(QingyaRadius.md),
+          side: BorderSide(color: p.hairline),
         ),
       ),
       bottomSheetTheme: BottomSheetThemeData(
-        backgroundColor: p.card,
+        backgroundColor: p.cardElevated,
         surfaceTintColor: Colors.transparent,
+        showDragHandle: false,
         shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+          borderRadius: BorderRadius.vertical(
+            top: Radius.circular(QingyaRadius.lg),
+          ),
         ),
+      ),
+      chipTheme: ChipThemeData(
+        backgroundColor: p.surfaceSubtle,
+        selectedColor: p.textPrimary,
+        disabledColor: p.surfaceSubtle.withValues(alpha: 0.5),
+        side: BorderSide.none,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(QingyaRadius.pill),
+        ),
+        labelStyle: text(12.5, weight: FontWeight.w500, color: p.textSecondary),
+        secondaryLabelStyle: text(
+          12.5,
+          weight: FontWeight.w600,
+          color: p.card,
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        showCheckmark: false,
+      ),
+      checkboxTheme: CheckboxThemeData(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(5)),
+        side: BorderSide(color: p.border, width: 1.4),
+        fillColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) return p.textPrimary;
+          return Colors.transparent;
+        }),
+        checkColor: WidgetStatePropertyAll(p.card),
       ),
       textButtonTheme: TextButtonThemeData(
         style: TextButton.styleFrom(
           foregroundColor: p.primary,
-          textStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          ),
+          textStyle: text(13, weight: FontWeight.w600),
         ),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: isLight ? p.card : p.surfaceSubtle,
+        fillColor: p.surfaceSubtle,
         hintStyle: text(13.5, color: p.textTertiary),
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 14,
+          vertical: 12,
+        ),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          borderSide: BorderSide.none,
+        ),
         enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: BorderSide(color: p.border),
+          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          borderSide: BorderSide(color: p.hairline),
         ),
         focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: BorderSide(color: p.primary, width: 1.4),
+          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          borderSide: BorderSide(
+            color: p.primary.withValues(alpha: 0.7),
+            width: 1.4,
+          ),
         ),
       ),
       switchTheme: SwitchThemeData(
@@ -588,81 +1028,57 @@ class QingyaTheme {
               : p.switchTrackOff;
         }),
         trackOutlineColor: const WidgetStatePropertyAll(Colors.transparent),
+        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
           backgroundColor: p.textPrimary,
           foregroundColor: p.card,
-          minimumSize: const Size.fromHeight(44),
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-          textStyle: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+          disabledBackgroundColor: p.surfaceSubtle,
+          disabledForegroundColor: p.textTertiary,
+          elevation: 0,
+          minimumSize: const Size(0, 44),
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          ),
+          textStyle: text(13.5, weight: FontWeight.w600),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
           foregroundColor: p.textPrimary,
+          backgroundColor: p.card,
+          minimumSize: const Size(0, 42),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
           side: BorderSide(color: p.border),
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-          textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          ),
+          textStyle: text(13, weight: FontWeight.w500),
         ),
       ),
       segmentedButtonTheme: SegmentedButtonThemeData(
         style: ButtonStyle(
           backgroundColor: WidgetStateProperty.resolveWith((states) {
-            if (states.contains(WidgetState.selected)) {
-              return p.primarySoft;
-            }
+            if (states.contains(WidgetState.selected)) return p.card;
             return p.surfaceSubtle;
           }),
           foregroundColor: WidgetStateProperty.resolveWith((states) {
-            if (states.contains(WidgetState.selected)) {
-              return p.primary;
-            }
+            if (states.contains(WidgetState.selected)) return p.textPrimary;
             return p.textSecondary;
           }),
-          side: WidgetStatePropertyAll(BorderSide(color: p.border)),
+          side: WidgetStatePropertyAll(BorderSide(color: p.hairline)),
           shape: WidgetStatePropertyAll(
-            RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            ),
           ),
-          textStyle: const WidgetStatePropertyAll(
-            TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-          ),
-          visualDensity: VisualDensity.compact,
+          textStyle: WidgetStatePropertyAll(text(12.5, weight: FontWeight.w600)),
           padding: const WidgetStatePropertyAll(
-            EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           ),
         ),
-      ),
-    );
-  }
-}
-
-/// 单色 PNG 图标按主题着色（兼容保留）。
-class QingyaTintIcon extends StatelessWidget {
-  const QingyaTintIcon(
-    this.asset, {
-    super.key,
-    this.size = 16,
-    this.color,
-  });
-
-  final String asset;
-  final double size;
-  final Color? color;
-
-  @override
-  Widget build(BuildContext context) {
-    final tint = color ?? context.qingya.textSecondary;
-    return ColorFiltered(
-      colorFilter: ColorFilter.mode(tint, BlendMode.srcIn),
-      child: Image.asset(
-        asset,
-        width: size,
-        height: size,
-        filterQuality: FilterQuality.high,
-        isAntiAlias: true,
       ),
     );
   }

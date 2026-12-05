@@ -16,6 +16,7 @@ class ActivityTimelineCard extends StatelessWidget {
     this.onTapEntry,
     this.compact = false,
     this.embedded = false,
+    this.fullText = false,
   });
 
   final List<HistoryEntry> entries;
@@ -25,6 +26,7 @@ class ActivityTimelineCard extends StatelessWidget {
   final void Function(HistoryEntry entry)? onTapEntry;
   final bool compact;
   final bool embedded;
+  final bool fullText;
 
   @override
   Widget build(BuildContext context) {
@@ -46,6 +48,7 @@ class ActivityTimelineCard extends StatelessWidget {
                 _TimelineRow(
                   entry: list[i],
                   isLast: i == list.length - 1,
+                  fullText: fullText,
                   onTap: onTapEntry == null
                       ? null
                       : () => onTapEntry!(list[i]),
@@ -68,11 +71,13 @@ class _TimelineRow extends StatelessWidget {
   const _TimelineRow({
     required this.entry,
     required this.isLast,
+    this.fullText = false,
     this.onTap,
   });
 
   final HistoryEntry entry;
   final bool isLast;
+  final bool fullText;
   final VoidCallback? onTap;
 
   @override
@@ -96,17 +101,11 @@ class _TimelineRow extends StatelessWidget {
                   children: [
                     const SizedBox(height: 5),
                     Container(
-                      width: 8,
-                      height: 8,
+                      width: 7.5,
+                      height: 7.5,
                       decoration: BoxDecoration(
                         color: toColor,
                         shape: BoxShape.circle,
-                        boxShadow: [
-                          BoxShadow(
-                            color: toColor.withValues(alpha: 0.3),
-                            blurRadius: 4,
-                          ),
-                        ],
                       ),
                     ),
                     if (!isLast)
@@ -179,12 +178,15 @@ class _TimelineRow extends StatelessWidget {
                       const SizedBox(height: 3),
                       Text(
                         entry.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        maxLines: fullText ? null : 2,
+                        overflow: fullText
+                            ? TextOverflow.visible
+                            : TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 12.5,
                           fontWeight: FontWeight.w600,
                           color: c.textPrimary,
+                          height: 1.4,
                         ),
                       ),
                       const SizedBox(height: 1),
@@ -196,8 +198,10 @@ class _TimelineRow extends StatelessWidget {
                             entry.machineId,
                           if (entry.displayName.isNotEmpty) entry.displayName,
                         ].join(' · '),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        maxLines: fullText ? null : 1,
+                        overflow: fullText
+                            ? TextOverflow.visible
+                            : TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 11,
                           color: c.textTertiary,

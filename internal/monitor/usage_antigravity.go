@@ -53,6 +53,7 @@ func CollectAntigravityUsageFiles(roots []string) []string {
 type antigravitySessionMeta struct {
 	Cwd             string
 	Title           string
+	AgentName       string
 	ParentSessionID string
 }
 
@@ -92,22 +93,29 @@ func loadAntigravityMeta(roots []string) map[string]antigravitySessionMeta {
 			if sqliteColumnExists(db, "conversation_summaries", "title") {
 				titleExpr = "COALESCE(title, '')"
 			}
+			agentNameExpr := "''"
+			if sqliteColumnExists(db, "conversation_summaries", "agent_name") {
+				agentNameExpr = "COALESCE(agent_name, '')"
+			}
 			parentExpr := "''"
 			if sqliteColumnExists(db, "conversation_summaries", "parent_conversation_id") {
 				parentExpr = "COALESCE(parent_conversation_id, '')"
 			}
-			q := `SELECT conversation_id, COALESCE(workspace_uris, ''), ` + titleExpr + `, ` + parentExpr + ` FROM conversation_summaries`
+			q := `SELECT conversation_id, COALESCE(workspace_uris, ''), ` + titleExpr + `, ` + agentNameExpr + `, ` + parentExpr + ` FROM conversation_summaries`
 			rows, err := db.Query(q)
 			if err == nil {
 				for rows.Next() {
-					var convID, rawURIs, title, parentID string
-					if rows.Scan(&convID, &rawURIs, &title, &parentID) == nil && convID != "" {
+					var convID, rawURIs, title, agentName, parentID string
+					if rows.Scan(&convID, &rawURIs, &title, &agentName, &parentID) == nil && convID != "" {
 						m := out[convID]
 						if cwd := firstWorkspacePathFromURIs(rawURIs); cwd != "" {
 							m.Cwd = cwd
 						}
 						if t := strings.TrimSpace(title); t != "" {
 							m.Title = t
+						}
+						if an := strings.TrimSpace(agentName); an != "" {
+							m.AgentName = an
 						}
 						if p := strings.TrimSpace(parentID); p != "" && p != convID {
 							m.ParentSessionID = p

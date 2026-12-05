@@ -7,7 +7,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:qingya/app.dart';
 import 'package:qingya/data/prefs/settings_store.dart';
 import 'package:qingya/theme/qingya_theme.dart';
-import 'package:qingya/ui/widgets/assets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 Future<void> _loadCjkFonts() async {
@@ -46,30 +45,7 @@ void main() {
 
     SharedPreferences.setMockInitialValues(preferences);
     final sharedPreferences = await SharedPreferences.getInstance();
-    final cacheKey = GlobalKey();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: SizedBox(key: cacheKey),
-      ),
-    );
-    const assets = [
-      QingyaAssets.catHeroWinkV3,
-      QingyaAssets.catBrandAvatarV3,
-      QingyaAssets.catEmptySleepV3,
-      QingyaAssets.catDetailPeekV3,
-      QingyaAssets.catWhiteBustV3,
-      QingyaAssets.catGrayTabbyBustV3,
-      QingyaAssets.catOrangeTabbyBustV3,
-      QingyaAssets.catRagdollBustV3,
-      QingyaAssets.deviceLaptop,
-      QingyaAssets.deviceDesktop,
-      QingyaAssets.deviceServer,
-    ];
-    await tester.runAsync(() async {
-      for (final asset in assets) {
-        await precacheImage(AssetImage(asset), cacheKey.currentContext!);
-      }
-    });
+
     // flutter_test defaults to Ahem (boxes for every glyph). Force a real font.
     const cjk = 'Noto Sans CJK SC';
     final base = QingyaTheme.light();
@@ -108,26 +84,32 @@ void main() {
       preferences: const {'demo_mode': true},
     );
 
-    await tester.tap(find.text('设备'));
-    await tester.pumpAndSettle();
-    await tester.pump(const Duration(milliseconds: 300));
-
-    await tester.tap(find.text('总览'));
-    await tester.pumpAndSettle();
-    await tester.pump(const Duration(milliseconds: 300));
+    // 1. 首页总览
     await expectLater(boundary, matchesGoldenFile('goldens/home.png'));
 
+    // 2. 实时会话与历史入口
+    await tester.tap(find.text('会话'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('历史'), findsOneWidget);
+
+    // 3. 设备列表与详情推入
     await tester.tap(find.text('设备'));
     await tester.pumpAndSettle();
     await tester.pump(const Duration(milliseconds: 300));
     await expectLater(boundary, matchesGoldenFile('goldens/devices.png'));
 
-    await tester.tap(find.text('ThinkPad-X1'));
+    await tester.tap(find.text('ThinkPad-X1').first);
     await tester.pumpAndSettle();
     await tester.pump(const Duration(milliseconds: 300));
     await expectLater(boundary, matchesGoldenFile('goldens/device_detail.png'));
 
-    await tester.tap(find.text('设置'));
+    // 返回设备页后点顶栏右上角设置图标进入设置页
+    await tester.tap(find.byTooltip('返回').first);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    await tester.tap(find.byTooltip('设置').first);
     await tester.pumpAndSettle();
     await tester.pump(const Duration(milliseconds: 300));
     await expectLater(boundary, matchesGoldenFile('goldens/settings.png'));

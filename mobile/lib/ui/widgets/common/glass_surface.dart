@@ -1,0 +1,779 @@
+import 'dart:ui';
+
+import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
+
+import '../../../theme/qingya_theme.dart';
+import '../../shell/responsive_layout.dart';
+
+/// 现代通透毛玻璃容器：背景高斯模糊 + 半透明柔光底色 + 精致顶部高光边。
+class GlassSurface extends StatelessWidget {
+  const GlassSurface({
+    super.key,
+    required this.child,
+    this.borderRadius = const BorderRadius.all(Radius.circular(QingyaRadius.md)),
+    this.blur = 20,
+    this.padding,
+    this.color,
+    this.borderColor,
+    this.shadows,
+    this.showTopSheen = true,
+  });
+
+  final Widget child;
+  final BorderRadius borderRadius;
+  final double blur;
+  final EdgeInsetsGeometry? padding;
+  final Color? color;
+  final Color? borderColor;
+  final List<BoxShadow>? shadows;
+  final bool showTopSheen;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final fill = color ?? c.glass;
+    final rim = borderColor ?? c.glassBorder;
+
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: borderRadius,
+        boxShadow: shadows,
+      ),
+      child: ClipRRect(
+        borderRadius: borderRadius,
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+          child: Container(
+            padding: padding,
+            decoration: BoxDecoration(
+              borderRadius: borderRadius,
+              color: fill,
+              gradient: showTopSheen
+                  ? LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: c.isDark
+                          ? [
+                              Colors.white.withValues(alpha: 0.06),
+                              Colors.white.withValues(alpha: 0.01),
+                            ]
+                          : [
+                              Colors.white.withValues(alpha: 0.55),
+                              Colors.white.withValues(alpha: 0.12),
+                            ],
+                    )
+                  : null,
+              border: Border.all(color: rim, width: 0.8),
+            ),
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 轻柔按压缩放反馈，让卡片与按钮点击更有质感。
+class QingyaTapScale extends StatefulWidget {
+  const QingyaTapScale({
+    super.key,
+    required this.child,
+    this.onTap,
+    this.onLongPress,
+    this.pressedScale = 0.985,
+  });
+
+  final Widget child;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+  final double pressedScale;
+
+  @override
+  State<QingyaTapScale> createState() => _QingyaTapScaleState();
+}
+
+class _QingyaTapScaleState extends State<QingyaTapScale> {
+  bool _pressed = false;
+  Offset? _downPos;
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.onTap == null && widget.onLongPress == null) {
+      return widget.child;
+    }
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (e) {
+        _downPos = e.position;
+        if (!_pressed) setState(() => _pressed = true);
+      },
+      onPointerMove: (e) {
+        final start = _downPos;
+        if (_pressed && start != null && (e.position - start).distance > 8) {
+          setState(() => _pressed = false);
+        }
+      },
+      onPointerUp: (_) {
+        _downPos = null;
+        if (_pressed) setState(() => _pressed = false);
+      },
+      onPointerCancel: (_) {
+        _downPos = null;
+        if (_pressed) setState(() => _pressed = false);
+      },
+      child: AnimatedScale(
+        scale: _pressed ? widget.pressedScale : 1.0,
+        duration: const Duration(milliseconds: 110),
+        curve: Curves.easeOutCubic,
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+/// 顶栏统一圆形/轻方图标按钮（移动端保证 40-44px 舒适触控区）。
+class QingyaHeaderIconButton extends StatelessWidget {
+  const QingyaHeaderIconButton({
+    super.key,
+    required this.icon,
+    required this.onTap,
+    this.tooltip,
+    this.loading = false,
+    this.highlighted = false,
+    this.badgeDot = false,
+    this.badgeColor,
+  });
+
+  final IconData icon;
+  final VoidCallback? onTap;
+  final String? tooltip;
+  final bool loading;
+  final bool highlighted;
+  final bool badgeDot;
+  final Color? badgeColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final compact = !isWideLayout(context);
+    final size = compact ? 40.0 : 34.0;
+
+    final btn = SizedBox(
+      width: size,
+      height: size,
+      child: Material(
+        color: highlighted
+            ? c.textPrimary
+            : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.72 : 0.78),
+        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(QingyaRadius.pill),
+          onTap: loading ? null : onTap,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              if (loading)
+                SizedBox(
+                  width: 15,
+                  height: 15,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.8,
+                    color: highlighted ? c.card : c.textPrimary,
+                  ),
+                )
+              else
+                Icon(
+                  icon,
+                  size: compact ? 19 : 17,
+                  color: highlighted ? c.card : c.textSecondary,
+                ),
+              if (badgeDot && !loading)
+                Positioned(
+                  right: compact ? 8 : 6,
+                  top: compact ? 8 : 6,
+                  child: Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      color: badgeColor ?? c.confirm,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: c.card, width: 1.2),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    if (tooltip == null || tooltip!.isEmpty) return btn;
+    return Tooltip(message: tooltip!, child: btn);
+  }
+}
+
+/// 顶栏胶囊式文字操作按钮（如「历史」「记录」「添加」）。
+class QingyaHeaderActionPill extends StatelessWidget {
+  const QingyaHeaderActionPill({
+    super.key,
+    required this.label,
+    required this.onTap,
+    this.icon,
+    this.primary = false,
+  });
+
+  final String label;
+  final VoidCallback? onTap;
+  final IconData? icon;
+  final bool primary;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final compact = !isWideLayout(context);
+    final bg = primary
+        ? c.textPrimary
+        : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.78 : 0.85);
+    final fg = primary ? c.card : c.textPrimary;
+
+    return Material(
+      color: bg,
+      borderRadius: BorderRadius.circular(QingyaRadius.pill),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+        onTap: onTap,
+        child: Container(
+          height: compact ? 38 : 34,
+          padding: EdgeInsets.symmetric(horizontal: compact ? 13 : 12),
+          alignment: Alignment.center,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (icon != null) ...[
+                Icon(icon, size: 15, color: fg),
+                const SizedBox(width: 5),
+              ],
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: fg,
+                  height: 1.1,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 全站统一半透明吸顶页头：
+/// - 手机端去掉重复品牌标与“已连接”胶囊，只留简洁标题与必要操作图标（支持右上角直达设置）
+/// - 桌面端与手机端统一留白与毛玻璃质感，可选附带第二行精简工具条
+class QingyaGlassHeader extends StatelessWidget {
+  const QingyaGlassHeader({
+    super.key,
+    required this.title,
+    this.leading,
+    this.titleTrailing,
+    this.actions = const [],
+    this.bottom,
+    this.showMobileSettings = false,
+    this.maxWidth = 1360,
+  });
+
+  final String title;
+  final Widget? leading;
+  final Widget? titleTrailing;
+  final List<Widget> actions;
+  final Widget? bottom;
+  final bool showMobileSettings;
+  final double maxWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final wide = isWideLayout(context);
+    final topPad = MediaQuery.paddingOf(context).top;
+    final sidebar = QingyaSidebarScope.maybeOf(context);
+    final inDrawer = QingyaDrawerStack.maybeOf(context) != null;
+    final showSidebarToggle = wide && sidebar != null && !inDrawer;
+
+    final effectiveActions = <Widget>[
+      ...actions,
+      if (!wide && showMobileSettings)
+        QingyaHeaderIconButton(
+          icon: Icons.tune_rounded,
+          tooltip: '设置',
+          onTap: () => context.push('/mobile-settings'),
+        ),
+    ];
+
+    final headerBody = Padding(
+      padding: EdgeInsets.fromLTRB(
+        showSidebarToggle ? 16 : (wide ? 24 : 18),
+        wide ? 11 : 10,
+        wide ? 22 : 16,
+        bottom != null ? 10 : (wide ? 11 : 10),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              if (showSidebarToggle) ...[
+                _SidebarBreadcrumbToggle(
+                  collapsed: sidebar.collapsed,
+                  onTap: sidebar.onToggle,
+                ),
+                Container(
+                  width: 1,
+                  height: 16,
+                  margin: const EdgeInsets.symmetric(horizontal: 10),
+                  color: c.border,
+                ),
+              ],
+              if (leading != null) ...[
+                leading!,
+                const SizedBox(width: 6),
+              ],
+              Expanded(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: showSidebarToggle ? 16.5 : (wide ? 19 : 21),
+                          fontWeight:
+                              showSidebarToggle ? FontWeight.w600 : FontWeight.w700,
+                          color: c.textPrimary,
+                          letterSpacing: -0.3,
+                          height: 1.15,
+                        ),
+                      ),
+                    ),
+                    if (titleTrailing != null) ...[
+                      const SizedBox(width: 8),
+                      titleTrailing!,
+                    ],
+                  ],
+                ),
+              ),
+              if (effectiveActions.isNotEmpty) const SizedBox(width: 10),
+              for (var i = 0; i < effectiveActions.length; i++) ...[
+                if (i > 0) const SizedBox(width: 8),
+                effectiveActions[i],
+              ],
+            ],
+          ),
+          if (bottom != null) ...[
+            const SizedBox(height: 10),
+            bottom!,
+          ],
+        ],
+      ),
+    );
+
+    return ClipRect(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+        child: Container(
+          decoration: BoxDecoration(
+            color: c.glassSubtle,
+            border: Border(bottom: BorderSide(color: c.hairline)),
+          ),
+          padding: EdgeInsets.only(top: topPad),
+          child: showSidebarToggle
+              ? headerBody
+              : Align(
+                  alignment: Alignment.topCenter,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: maxWidth),
+                    child: headerBody,
+                  ),
+                ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 顶栏左侧侧栏收起/展开面包屑图标按钮（极简线性侧栏轮廓）。
+class _SidebarBreadcrumbToggle extends StatelessWidget {
+  const _SidebarBreadcrumbToggle({
+    required this.collapsed,
+    required this.onTap,
+  });
+
+  final bool collapsed;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Tooltip(
+      message: collapsed ? '展开侧栏' : '收起侧栏',
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(QingyaRadius.xs + 2),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(QingyaRadius.xs + 2),
+          hoverColor: c.surfaceSubtle,
+          onTap: onTap,
+          child: SizedBox(
+            width: 32,
+            height: 32,
+            child: Center(
+              child: CustomPaint(
+                size: const Size(17, 15),
+                painter: _SidebarTogglePainter(
+                  strokeColor: c.textSecondary,
+                  railFill: collapsed
+                      ? Colors.transparent
+                      : c.textSecondary.withValues(alpha: c.isDark ? 0.28 : 0.18),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SidebarTogglePainter extends CustomPainter {
+  const _SidebarTogglePainter({
+    required this.strokeColor,
+    required this.railFill,
+  });
+
+  final Color strokeColor;
+  final Color railFill;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Rect.fromLTWH(0.75, 0.75, size.width - 1.5, size.height - 1.5);
+    final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(3.2));
+    final railX = rect.left + rect.width * 0.34;
+
+    if (railFill.a > 0) {
+      canvas.save();
+      canvas.clipRRect(rrect);
+      canvas.drawRect(
+        Rect.fromLTRB(rect.left, rect.top, railX, rect.bottom),
+        Paint()..color = railFill,
+      );
+      canvas.restore();
+    }
+
+    final stroke = Paint()
+      ..color = strokeColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.4
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    canvas.drawRRect(rrect, stroke);
+    canvas.drawLine(
+      Offset(railX, rect.top),
+      Offset(railX, rect.bottom),
+      stroke,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _SidebarTogglePainter oldDelegate) {
+    return oldDelegate.strokeColor != strokeColor ||
+        oldDelegate.railFill != railFill;
+  }
+}
+
+/// 静默在线、断线提醒条：连接正常时完全不占空间，仅断线时平滑浮现。
+class QingyaDisconnectBanner extends StatelessWidget {
+  const QingyaDisconnectBanner({
+    super.key,
+    required this.connected,
+    this.error,
+    this.onRetry,
+  });
+
+  final bool connected;
+  final String? error;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final show = !connected || (error != null && error!.trim().isNotEmpty);
+
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      child: !show
+          ? const SizedBox.shrink()
+          : Padding(
+              padding: const EdgeInsets.only(bottom: 14),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: c.confirmSoft,
+                  borderRadius: BorderRadius.circular(QingyaRadius.md),
+                  border: Border.all(
+                    color: c.confirm.withValues(alpha: 0.22),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.cloud_off_rounded,
+                      size: 16,
+                      color: c.confirm,
+                    ),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Text(
+                        (error != null && error!.trim().isNotEmpty)
+                            ? error!.trim()
+                            : '服务连接已断开，正在等待恢复',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: c.confirm,
+                        ),
+                      ),
+                    ),
+                    if (onRetry != null) ...[
+                      const SizedBox(width: 8),
+                      TextButton(
+                        onPressed: onRetry,
+                        style: TextButton.styleFrom(
+                          foregroundColor: c.confirm,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          minimumSize: const Size(0, 32),
+                        ),
+                        child: const Text('重试'),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+    );
+  }
+}
+
+/// 折叠式技术信息块：将路径、编号、诊断信息收纳到底部按需展开，保持日常页面清爽。
+class QingyaCollapsibleSection extends StatefulWidget {
+  const QingyaCollapsibleSection({
+    super.key,
+    required this.title,
+    required this.child,
+    this.initiallyExpanded = false,
+  });
+
+  final String title;
+  final Widget child;
+  final bool initiallyExpanded;
+
+  @override
+  State<QingyaCollapsibleSection> createState() =>
+      _QingyaCollapsibleSectionState();
+}
+
+class _QingyaCollapsibleSectionState extends State<QingyaCollapsibleSection> {
+  late bool _expanded = widget.initiallyExpanded;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Container(
+      decoration: BoxDecoration(
+        color: c.card,
+        borderRadius: BorderRadius.circular(QingyaRadius.md),
+        border: Border.all(color: c.hairline),
+        boxShadow: c.cardShadow,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      widget.title,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ),
+                  AnimatedRotation(
+                    turns: _expanded ? 0.5 : 0.0,
+                    duration: const Duration(milliseconds: 180),
+                    curve: Curves.easeOutCubic,
+                    child: Icon(
+                      Icons.expand_more_rounded,
+                      size: 18,
+                      color: c.textTertiary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          AnimatedCrossFade(
+            firstChild: const SizedBox.shrink(),
+            secondChild: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Divider(height: 1, color: c.divider),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+                  child: widget.child,
+                ),
+              ],
+            ),
+            crossFadeState: _expanded
+                ? CrossFadeState.showSecond
+                : CrossFadeState.showFirst,
+            duration: const Duration(milliseconds: 180),
+            sizeCurve: Curves.easeOutCubic,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 双端自适应弹层（纯净实底 + 现代细线性边框）：
+/// - 手机端：圆角实底底部抽屉（带拖拽指示条，支持键盘避让与顺滑下拉关闭）
+/// - 桌面端：利落居中弹窗
+Future<T?> showQingyaAdaptiveSheet<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+  double desktopMaxWidth = 540,
+  double mobileHeightFactor = 0.88,
+  bool expandMobileHeight = false,
+}) {
+  final wide = isWideLayout(context);
+  if (wide) {
+    return showDialog<T>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.34),
+      builder: (ctx) {
+        final c = ctx.qingya;
+        return Dialog(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          insetPadding: const EdgeInsets.symmetric(
+            horizontal: 24,
+            vertical: 32,
+          ),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: desktopMaxWidth,
+              maxHeight: MediaQuery.sizeOf(ctx).height * 0.84,
+            ),
+            child: Container(
+              decoration: BoxDecoration(
+                color: c.cardElevated,
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                border: Border.all(color: c.hairline),
+                boxShadow: c.floatingShadow,
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: builder(ctx),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  return showModalBottomSheet<T>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    backgroundColor: Colors.transparent,
+    barrierColor: Colors.black.withValues(alpha: 0.36),
+    builder: (ctx) {
+      final c = ctx.qingya;
+      final bottomInset = MediaQuery.viewInsetsOf(ctx).bottom;
+      final sheet = Container(
+        decoration: BoxDecoration(
+          color: c.cardElevated,
+          borderRadius: const BorderRadius.vertical(
+            top: Radius.circular(QingyaRadius.lg),
+          ),
+          border: Border(top: BorderSide(color: c.hairline)),
+          boxShadow: c.floatingShadow,
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: SafeArea(
+          top: false,
+          child: Column(
+            mainAxisSize:
+                expandMobileHeight ? MainAxisSize.max : MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // 顶部拖拽指示条
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  margin: const EdgeInsets.only(top: 10, bottom: 6),
+                  decoration: BoxDecoration(
+                    color: c.textTertiary.withValues(alpha: 0.35),
+                    borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                  ),
+                ),
+              ),
+              if (expandMobileHeight)
+                Expanded(child: builder(ctx))
+              else
+                Flexible(child: builder(ctx)),
+            ],
+          ),
+        ),
+      );
+
+      return Padding(
+        padding: EdgeInsets.only(bottom: bottomInset),
+        child: expandMobileHeight
+            ? FractionallySizedBox(
+                heightFactor: mobileHeightFactor,
+                child: sheet,
+              )
+            : ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(ctx).height * mobileHeightFactor,
+                ),
+                child: sheet,
+              ),
+      );
+    },
+  );
+}

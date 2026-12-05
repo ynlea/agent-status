@@ -17,10 +17,12 @@ import '../widgets/charts/activity_timeline_card.dart';
 import '../widgets/charts/token_composition_bar.dart';
 import '../widgets/charts/usage_trend_chart.dart';
 import '../widgets/common/dashboard_card.dart';
+import '../widgets/common/glass_surface.dart';
 import '../widgets/status_dot.dart';
 
-/// 会话详情（手机全屏 / 桌面右侧抽屉嵌入）：
-/// 顶部元信息 + 4 格会话指标 + 单会话用量趋势曲线 + Agent 输出正文 + 子会话树 + 状态流转记录。
+/// 会话详情（手机全屏 / 桌面毛玻璃抽屉）：
+/// - 精简顶栏与 2×2 / 4 列自适应指标网格
+/// - 底层目录、会话编号等技术字段收进底部可折叠区，保持日常阅读清爽
 class SessionDetailPage extends ConsumerWidget {
   const SessionDetailPage({
     super.key,
@@ -34,6 +36,14 @@ class SessionDetailPage extends ConsumerWidget {
   final String agent;
   final String sessionId;
   final bool embedded;
+
+  String _shortDir(String raw) {
+    final norm = raw.trim().replaceAll('\\', '/');
+    if (norm.isEmpty) return '';
+    final parts = norm.split('/').where((e) => e.isNotEmpty).toList();
+    if (parts.isEmpty) return norm;
+    return parts.last;
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -88,9 +98,10 @@ class SessionDetailPage extends ConsumerWidget {
         : ((meta != null && meta.title.trim().isNotEmpty)
             ? meta.title
             : sessionId);
-    final path = (session != null && session.projectPath.trim().isNotEmpty)
+    final fullPath = (session != null && session.projectPath.trim().isNotEmpty)
         ? session.projectPath
         : (meta?.cwd.trim() ?? '');
+    final projectName = _shortDir(fullPath);
     final body = session?.lastAssistantMessage.trim() ?? '';
     final machineLabel = (machine?.machineName.isNotEmpty == true)
         ? machine!.machineName
@@ -101,7 +112,6 @@ class SessionDetailPage extends ConsumerWidget {
                 : machineId));
     final online = machine?.online ?? false;
     final state = session?.state ?? SessionState.idle;
-    final stateColor = session != null ? c.stateColor(state) : c.agentColor(agent);
     final isHistoricalOnly = session == null;
 
     final totalTokens = (usageData?.summary.realUsage ?? 0) > 0
@@ -117,9 +127,16 @@ class SessionDetailPage extends ConsumerWidget {
     final subagents = usageData?.subagents ?? const <SessionSubagentUsage>[];
     final models = usageData?.models ?? const <UsageBreakdownGroup>[];
 
+    void copyText(String label, String value) {
+      unawaited(Clipboard.setData(ClipboardData(text: value)));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已复制$label')),
+      );
+    }
+
     void openSiblingSession(String targetSid, {String? label}) {
-      final resolvedAgent =
-          (session?.agent ?? (meta?.agent.isNotEmpty == true ? meta!.agent : agent));
+      final resolvedAgent = session?.agent ??
+          (meta?.agent.isNotEmpty == true ? meta!.agent : agent);
       final targetTitle =
           (label != null && label.trim().isNotEmpty) ? label.trim() : targetSid;
       if (embedded && isWideLayout(context)) {
@@ -155,483 +172,405 @@ class SessionDetailPage extends ConsumerWidget {
       }
     }
 
+    final headerActions = <Widget>[
+      if (eventCount > 0)
+        QingyaHeaderIconButton(
+          icon: Icons.receipt_long_outlined,
+          tooltip: '查看调用记录',
+          onTap: () {
+            final targetAgent = session?.agent ??
+                (meta?.agent.isNotEmpty == true ? meta!.agent : agent);
+            if (embedded) {
+              final stack = QingyaDrawerStack.maybeOf(context);
+              if (stack != null) {
+                stack.closeAll();
+              } else {
+                Navigator.of(context).pop();
+              }
+            }
+            navigateToRequestRecords(
+              context,
+              ref,
+              range: UsageEventsRange.all,
+              machineId: machineId,
+              agent: targetAgent,
+              sessionId: sessionId,
+              sessionLabel: title,
+            );
+          },
+        ),
+      if (embedded)
+        QingyaHeaderIconButton(
+          icon: Icons.close_rounded,
+          tooltip: '关闭',
+          onTap: () {
+            final stack = QingyaDrawerStack.maybeOf(context);
+            if (stack != null) {
+              stack.closeAll();
+            } else {
+              Navigator.of(context).pop();
+            }
+          },
+        ),
+    ];
+
     return Scaffold(
       backgroundColor: c.scaffold,
-      body: SafeArea(
-        child: Column(
-          children: [
-            // 顶部导航栏
-            Container(
-              padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
-              decoration: BoxDecoration(
-                color: c.card,
-                border: Border(bottom: BorderSide(color: c.border)),
+      body: Column(
+        children: [
+          QingyaGlassHeader(
+            title: '会话详情',
+            leading: !embedded
+                ? QingyaHeaderIconButton(
+                    icon: Icons.arrow_back_ios_new_rounded,
+                    tooltip: '返回',
+                    onTap: () {
+                      if (context.canPop()) {
+                        context.pop();
+                      } else {
+                        context.go('/sessions');
+                      }
+                    },
+                  )
+                : null,
+            titleTrailing:
+                !isHistoricalOnly ? StateBadge(state: state, compact: true) : null,
+            actions: headerActions,
+          ),
+          Expanded(
+            child: ListView(
+              physics: const BouncingScrollPhysics(),
+              padding: EdgeInsets.fromLTRB(
+                embedded ? 22 : 16,
+                18,
+                embedded ? 22 : 16,
+                36,
               ),
-              child: Row(
-                children: [
-                  if (!embedded)
-                    IconButton(
-                      onPressed: () {
-                        if (context.canPop()) {
-                          context.pop();
-                        } else {
-                          context.go('/home');
-                        }
-                      },
-                      visualDensity: VisualDensity.compact,
-                      icon: Icon(
-                        Icons.arrow_back_ios_new_rounded,
-                        size: 17,
-                        color: c.textPrimary,
-                      ),
-                    )
-                  else
-                    const SizedBox(width: 8),
-                  Text(
-                    '会话详情',
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
-                      color: c.textPrimary,
-                    ),
-                  ),
-                  const Spacer(),
-                  if (!isHistoricalOnly) ...[
-                    StateBadge(state: state, compact: true),
-                    if (session?.isInferred == true) ...[
-                      const SizedBox(width: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2.5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: c.surfaceSubtle,
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: c.border),
-                        ),
-                        child: Text(
-                          '文件推断',
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w600,
-                            color: c.textSecondary,
+              children: [
+                // 标题与人类可读概要卡
+                DashboardCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          AgentBadge(
+                            agent: session?.agent ?? agent,
+                            pill: true,
                           ),
-                        ),
+                          const SizedBox(width: 10),
+                          OnlineDot(online: online, size: 7),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              machineLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w500,
+                                color: c.textSecondary,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            formatRelativeTime(
+                              session?.updatedAt ?? meta?.lastAt,
+                              empty: '',
+                            ),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: c.textTertiary,
+                              fontFeatures: kTabularFigures,
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ] else
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: c.surfaceSubtle,
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: c.border),
-                      ),
-                      child: Text(
-                        '纯统计 · 无对话正文',
+                      const SizedBox(height: 12),
+                      Text(
+                        title,
                         style: TextStyle(
-                          fontSize: 10.5,
+                          fontSize: 17,
                           fontWeight: FontWeight.w600,
-                          color: c.textSecondary,
+                          color: c.textPrimary,
+                          height: 1.38,
                         ),
                       ),
-                    ),
-                  const SizedBox(width: 6),
-                  AgentBadge(agent: session?.agent ?? agent, compact: true),
-                  if (eventCount > 0) ...[
-                    const SizedBox(width: 4),
-                    Tooltip(
-                      message: '查看此会话的每次调用记录',
-                      child: IconButton(
-                        onPressed: () {
-                          final targetAgent = session?.agent ??
-                              (meta?.agent.isNotEmpty == true
-                                  ? meta!.agent
-                                  : agent);
-                          if (embedded) {
-                            final stack = QingyaDrawerStack.maybeOf(context);
-                            if (stack != null) {
-                              stack.closeAll();
-                            } else {
-                              Navigator.of(context).pop();
-                            }
-                          }
-                          navigateToRequestRecords(
-                            context,
-                            ref,
-                            range: UsageEventsRange.all,
-                            machineId: machineId,
-                            agent: targetAgent,
-                            sessionId: sessionId,
-                            sessionLabel: title,
-                          );
-                        },
-                        visualDensity: VisualDensity.compact,
-                        icon: Icon(
-                          Icons.receipt_long_outlined,
-                          size: 17,
-                          color: c.textSecondary,
-                        ),
-                      ),
-                    ),
-                  ],
-                  if (embedded) ...[
-                    const SizedBox(width: 6),
-                    IconButton(
-                      tooltip: '关闭',
-                      onPressed: () {
-                        final stack = QingyaDrawerStack.maybeOf(context);
-                        if (stack != null) {
-                          stack.closeAll();
-                        } else {
-                          Navigator.of(context).pop();
-                        }
-                      },
-                      visualDensity: VisualDensity.compact,
-                      icon: Icon(
-                        Icons.close_rounded,
-                        size: 18,
-                        color: c.textSecondary,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            Expanded(
-              child: ListView(
-                physics: const BouncingScrollPhysics(),
-                padding: const EdgeInsets.fromLTRB(16, 14, 16, 32),
-                children: [
-                  // 标题与路径元信息卡
-                  Container(
-                    decoration: BoxDecoration(
-                      color: c.card,
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: c.border),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Container(height: 3, color: stateColor),
-                        Padding(
-                          padding: const EdgeInsets.all(15),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                      if (state == SessionState.confirm &&
+                          (session?.attentionReason ?? '')
+                              .trim()
+                              .isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: c.confirmSoft,
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.sm),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              Text(
-                                title,
-                                style: TextStyle(
-                                  fontSize: 16.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: c.textPrimary,
-                                  height: 1.35,
+                              Icon(
+                                Icons.notification_important_rounded,
+                                size: 15,
+                                color: c.confirm,
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  session!.attentionReason.trim(),
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: c.confirm,
+                                  ),
                                 ),
                               ),
-                              if (state == SessionState.confirm &&
-                                  (session?.attentionReason ?? '')
-                                      .trim()
-                                      .isNotEmpty) ...[
-                                const SizedBox(height: 8),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 6,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: c.confirmSoft,
-                                    borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(
-                                      color: c.confirm.withValues(alpha: 0.35),
-                                    ),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        Icons.notification_important_rounded,
-                                        size: 14,
-                                        color: c.confirm,
-                                      ),
-                                      const SizedBox(width: 6),
-                                      Text(
-                                        '待确认原因：${session!.attentionReason.trim()}',
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w600,
-                                          color: c.confirm,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                              const SizedBox(height: 10),
-                              _MetaLine(
-                                icon: Icons.computer_rounded,
-                                child: Row(
-                                  children: [
-                                    OnlineDot(online: online, size: 7),
-                                    const SizedBox(width: 6),
-                                    Expanded(
-                                      child: Text(
-                                        [
-                                          machineLabel,
-                                          online ? '在线' : '离线',
-                                          formatRelativeTime(
-                                            session?.updatedAt ?? meta?.lastAt,
-                                            empty: '',
-                                          ),
-                                          if (turnCount > 0) '$turnCount 轮',
-                                          if (subagents.isNotEmpty)
-                                            '+${subagents.length} 子代理',
-                                          if ((session?.source ?? '').isNotEmpty)
-                                            session!.source,
-                                        ]
-                                            .where((e) => e.trim().isNotEmpty)
-                                            .join(' · '),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          color: c.textSecondary,
-                                          fontFeatures: kTabularFigures,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              if (path.isNotEmpty) ...[
-                                const SizedBox(height: 6),
-                                _MetaLine(
-                                  icon: Icons.folder_outlined,
-                                  child: Text(
-                                    path,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: c.textPrimary,
-                                      height: 1.35,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                              if (meta != null &&
-                                  meta.firstAt != null &&
-                                  meta.lastAt != null) ...[
-                                const SizedBox(height: 6),
-                                _MetaLine(
-                                  icon: Icons.schedule_rounded,
-                                  child: Text(
-                                    '${_formatSessionStamp(meta.firstAt!)} — ${_formatSessionStamp(meta.lastAt!)}',
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      color: c.textSecondary,
-                                      fontFeatures: kTabularFigures,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                              if (meta != null &&
-                                  meta.parentSessionId.isNotEmpty) ...[
-                                const SizedBox(height: 8),
-                                InkWell(
-                                  borderRadius: BorderRadius.circular(8),
-                                  onTap: () => openSiblingSession(
-                                    meta.parentSessionId,
-                                    label: '所属主会话',
-                                  ),
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 9,
-                                      vertical: 5,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: c.primarySoft,
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          Icons.subdirectory_arrow_left_rounded,
-                                          size: 13,
-                                          color: c.primary,
-                                        ),
-                                        const SizedBox(width: 5),
-                                        Text(
-                                          '当前为子代理 · 查看所属主会话',
-                                          style: TextStyle(
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.w600,
-                                            color: c.primary,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ],
                             ],
                           ),
                         ),
                       ],
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  // 会话 4 格指标条（等高拉伸对齐）
-                  IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(
-                          child: _MiniMetric(
-                            label: '持续时长',
-                            value: durationLabel,
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 12,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (projectName.isNotEmpty)
+                            _HeroMetaChip(
+                              icon: Icons.folder_outlined,
+                              label: projectName,
+                            ),
+                          if (meta != null &&
+                              meta.firstAt != null &&
+                              meta.lastAt != null)
+                            _HeroMetaChip(
+                              icon: Icons.schedule_rounded,
+                              label:
+                                  '${_formatSessionStamp(meta.firstAt!)} — ${_formatSessionStamp(meta.lastAt!)}',
+                            ),
+                          if (turnCount > 0)
+                            _HeroMetaChip(
+                              icon: Icons.chat_bubble_outline_rounded,
+                              label: '$turnCount 轮',
+                            ),
+                        ],
+                      ),
+                      if (meta != null && meta.parentSessionId.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        InkWell(
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.pill),
+                          onTap: () => openSiblingSession(
+                            meta.parentSessionId,
+                            label: '所属主会话',
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: _MiniMetric(
-                            label: '本会话消耗',
-                            value: formatTokens(totalTokens),
-                            accent: c.primary,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: _MiniMetric(
-                            label: '估算费用',
-                            value: totalCost == null
-                                ? '—'
-                                : formatUsd(totalCost, priced: priced),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: _MiniMetric(
-                            label: turnCount > 0 ? '轮次 / 调用' : '事件数',
-                            value: turnCount > 0
-                                ? '$turnCount / $eventCount'
-                                : (eventCount > 0 ? '$eventCount' : '—'),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: c.primarySoft,
+                              borderRadius:
+                                  BorderRadius.circular(QingyaRadius.pill),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.subdirectory_arrow_left_rounded,
+                                  size: 14,
+                                  color: c.primary,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  '查看所属主会话',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: c.primary,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+                // 响应式 4 指标带（手机端自动 2×2 不截断，宽抽屉 4 列横排）
+                MetricStrip(
+                  items: [
+                    MetricStripItem(
+                      label: '持续时长',
+                      value: durationLabel,
+                    ),
+                    MetricStripItem(
+                      label: '总用量',
+                      value: formatTokens(totalTokens),
+                      accent: c.primary,
+                    ),
+                    MetricStripItem(
+                      label: '估算费用',
+                      value: totalCost == null
+                          ? '—'
+                          : formatUsd(totalCost, priced: priced),
+                    ),
+                    MetricStripItem(
+                      label: turnCount > 0 ? '轮次 / 调用' : '调用次数',
+                      value: turnCount > 0
+                          ? '$turnCount / $eventCount'
+                          : (eventCount > 0 ? '$eventCount' : '—'),
+                      onTap: eventCount > 0
+                          ? () {
+                              final targetAgent = session?.agent ??
+                                  (meta?.agent.isNotEmpty == true
+                                      ? meta!.agent
+                                      : agent);
+                              if (embedded) {
+                                final stack =
+                                    QingyaDrawerStack.maybeOf(context);
+                                if (stack != null) {
+                                  stack.closeAll();
+                                } else {
+                                  Navigator.of(context).pop();
+                                }
+                              }
+                              navigateToRequestRecords(
+                                context,
+                                ref,
+                                range: UsageEventsRange.all,
+                                machineId: machineId,
+                                agent: targetAgent,
+                                sessionId: sessionId,
+                                sessionLabel: title,
+                              );
+                            }
+                          : null,
+                    ),
+                  ],
+                ),
+                if (usageData != null && usageData.summary.eventCount > 0) ...[
+                  const SizedBox(height: 14),
+                  TokenCompositionCard(metrics: usageData.summary),
+                ],
+                if (usageData != null && usageData.series.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  DashboardCard(
+                    title: '消耗趋势',
+                    trailing: usageData.summary.cacheHitRate != null
+                        ? Text(
+                            '命中 ${formatPercent(usageData.summary.cacheHitRate)}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: c.done,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: kTabularFigures,
+                            ),
+                          )
+                        : null,
+                    child: MiniTrendChart(
+                      labels: [for (final pt in usageData.series) pt.bucket],
+                      values: [
+                        for (final pt in usageData.series)
+                          pt.metrics.realUsage.toDouble(),
+                      ],
+                      valueFormatter: (v) =>
+                          formatTokens(v.round(), empty: '0'),
+                      color: c.agentColor(agent),
+                      height: 120,
                     ),
                   ),
-                  // 令牌构成与缓存命中率
-                  if (usageData != null && usageData.summary.eventCount > 0) ...[
-                    const SizedBox(height: 12),
-                    TokenCompositionCard(metrics: usageData.summary),
-                  ],
-                  // 单会话用量趋势曲线（有数据时展示）
-                  if (usageData != null && usageData.series.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    DashboardCard(
-                      title: '会话消耗曲线',
-                      subtitle: usageData.models.isNotEmpty
-                          ? '按 ${usageData.bucketMinutes} 分钟分桶 · 命中率 ${formatPercent(usageData.summary.cacheHitRate)}'
-                          : '按 ${usageData.bucketMinutes} 分钟分桶',
-                      padding: const EdgeInsets.all(14),
-                      child: MiniTrendChart(
-                        labels: [
-                          for (final pt in usageData.series) pt.bucket,
-                        ],
-                        values: [
-                          for (final pt in usageData.series)
-                            pt.metrics.realUsage.toDouble(),
-                        ],
-                        valueFormatter: (v) =>
-                            formatTokens(v.round(), empty: '0'),
-                        color: c.agentColor(agent),
-                        height: 112,
-                      ),
-                    ),
-                  ],
-                  // 模型消耗拆解
-                  if (models.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    DashboardCard(
-                      title: '模型拆解（${models.length}）',
-                      subtitle: '本会话各模型用量、缓存命中与费用',
-                      padding: const EdgeInsets.all(14),
-                      child: Column(
-                        children: [
-                          for (var i = 0; i < models.length; i++) ...[
-                            if (i > 0) Divider(height: 14, color: c.divider),
-                            _ModelBreakdownTile(
-                              group: models[i],
-                              totalUsage: totalTokens,
-                              color: c.chartSeries[i % c.chartSeries.length],
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-                  // 子代理消耗拆解（支持点进单个子代理）
-                  if (subagents.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    DashboardCard(
-                      title: '子代理消耗拆解（${subagents.length}）',
-                      subtitle: '已归并至本主会话 · 点击查看单个子代理详情',
-                      padding: const EdgeInsets.all(14),
-                      child: Column(
-                        children: [
-                          for (var i = 0; i < subagents.length; i++) ...[
-                            if (i > 0) const SizedBox(height: 8),
-                            _SubagentUsageTile(
-                              sub: subagents[i],
-                              totalUsage: totalTokens,
-                              accent: c.agentColor(agent),
-                              onTap: () => openSiblingSession(
-                                subagents[i].sessionId,
-                                label: subagents[i].title.isNotEmpty
-                                    ? subagents[i].title
-                                    : subagents[i].sessionId,
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-                  // 仅在实时会话或确实存在正文时展示“代理最后输出”（纯统计历史会话不显示空占位）
-                  if (!isHistoricalOnly || body.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  // Agent 最后输出正文
+                ],
+                if (models.isNotEmpty) ...[
+                  const SizedBox(height: 14),
                   DashboardCard(
-                    title: '代理最后输出',
+                    title: '模型分布',
+                    trailing: Text(
+                      '${models.length} 个',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: c.textTertiary,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                    child: Column(
+                      children: [
+                        for (var i = 0; i < models.length; i++) ...[
+                          if (i > 0) Divider(height: 18, color: c.divider),
+                          _ModelBreakdownTile(
+                            group: models[i],
+                            totalUsage: totalTokens,
+                            color: c.chartSeries[i % c.chartSeries.length],
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+                if (subagents.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  DashboardCard(
+                    title: '子会话',
+                    trailing: Text(
+                      '${subagents.length} 个',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: c.textTertiary,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                    child: Column(
+                      children: [
+                        for (var i = 0; i < subagents.length; i++) ...[
+                          if (i > 0) const SizedBox(height: 8),
+                          _SubagentUsageTile(
+                            sub: subagents[i],
+                            totalUsage: totalTokens,
+                            accent: c.agentColor(agent),
+                            onTap: () => openSiblingSession(
+                              subagents[i].sessionId,
+                              label: subagents[i].title.isNotEmpty
+                                  ? subagents[i].title
+                                  : subagents[i].sessionId,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+                if (!isHistoricalOnly || body.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  DashboardCard(
+                    title: '最新输出',
                     trailing: body.isEmpty
                         ? null
                         : IconButton(
-                            tooltip: '复制正文',
+                            tooltip: '复制',
                             visualDensity: VisualDensity.compact,
-                            onPressed: () {
-                              Clipboard.setData(ClipboardData(text: body));
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(content: Text('已复制输出内容')),
-                              );
-                            },
+                            onPressed: () => copyText('输出内容', body),
                             icon: Icon(
                               Icons.copy_rounded,
-                              size: 15,
+                              size: 16,
                               color: c.textSecondary,
                             ),
                           ),
                     child: body.isEmpty
                         ? Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 22),
+                            padding: const EdgeInsets.symmetric(vertical: 20),
                             child: Center(
                               child: Text(
-                                '暂无代理输出内容',
+                                '暂无输出内容',
                                 style: TextStyle(
-                                  fontSize: 12.5,
+                                  fontSize: 13,
                                   color: c.textTertiary,
                                 ),
                               ),
@@ -643,44 +582,43 @@ class SessionDetailPage extends ConsumerWidget {
                             softLineBreak: true,
                             styleSheet: MarkdownStyleSheet(
                               p: TextStyle(
-                                fontSize: 13.5,
-                                height: 1.55,
+                                fontSize: 14,
+                                height: 1.6,
                                 color: c.textPrimary,
                               ),
                               h1: TextStyle(
                                 fontSize: 18,
-                                fontWeight: FontWeight.w700,
+                                fontWeight: FontWeight.w600,
                                 color: c.textPrimary,
                               ),
                               h2: TextStyle(
                                 fontSize: 16,
-                                fontWeight: FontWeight.w700,
+                                fontWeight: FontWeight.w600,
                                 color: c.textPrimary,
                               ),
                               h3: TextStyle(
                                 fontSize: 14.5,
-                                fontWeight: FontWeight.w700,
+                                fontWeight: FontWeight.w600,
                                 color: c.textPrimary,
                               ),
                               strong: TextStyle(
-                                fontWeight: FontWeight.w700,
+                                fontWeight: FontWeight.w600,
                                 color: c.textPrimary,
                               ),
-                              code: TextStyle(
-                                fontSize: 12.5,
-                                fontFamily: 'monospace',
+                              code: qingyaMonoStyle(
+                                size: 12.5,
                                 color: c.primaryDark,
-                                backgroundColor: c.primarySoft,
-                              ),
+                                tabular: false,
+                              ).copyWith(backgroundColor: c.primarySoft),
                               codeblockDecoration: BoxDecoration(
                                 color: c.surfaceSubtle,
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(color: c.border),
+                                borderRadius:
+                                    BorderRadius.circular(QingyaRadius.sm),
                               ),
-                              codeblockPadding: const EdgeInsets.all(12),
+                              codeblockPadding: const EdgeInsets.all(14),
                               blockquote: TextStyle(
-                                fontSize: 13,
-                                height: 1.5,
+                                fontSize: 13.5,
+                                height: 1.55,
                                 color: c.textSecondary,
                               ),
                               blockquoteDecoration: BoxDecoration(
@@ -694,7 +632,7 @@ class SessionDetailPage extends ConsumerWidget {
                               blockquotePadding:
                                   const EdgeInsets.fromLTRB(12, 4, 0, 4),
                               listBullet: TextStyle(
-                                fontSize: 13.5,
+                                fontSize: 14,
                                 color: c.textPrimary,
                               ),
                               a: TextStyle(
@@ -709,40 +647,81 @@ class SessionDetailPage extends ConsumerWidget {
                             ),
                           ),
                   ),
-                  ],
-                  // 主子会话层级树
-                  if (children.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    DashboardCard(
-                      title: '子会话层级（${children.length}）',
-                      subtitle: '当前主会话派生的子任务',
-                      child: Column(
-                        children: [
-                          for (var i = 0; i < children.length; i++)
-                            _SubagentTreeRow(
-                              child: children[i],
-                              isLast: i == children.length - 1,
-                            ),
-                        ],
-                      ),
-                    ),
-                  ],
-                  // 本会话状态流转时间线
-                  if (historyEntries.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    ActivityTimelineCard(
-                      title: '状态流转记录',
-                      subtitle: '最近 ${historyEntries.length} 次状态变化',
-                      entries: historyEntries,
-                      maxItems: 10,
-                      compact: true,
-                    ),
-                  ],
                 ],
-              ),
+                if (children.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  DashboardCard(
+                    title: '实时子任务',
+                    trailing: Text(
+                      '${children.length} 个',
+                      style: TextStyle(fontSize: 12, color: c.textTertiary),
+                    ),
+                    child: Column(
+                      children: [
+                        for (var i = 0; i < children.length; i++)
+                          _SubagentTreeRow(
+                            child: children[i],
+                            isLast: i == children.length - 1,
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (historyEntries.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  ActivityTimelineCard(
+                    title: '状态记录',
+                    subtitle: null,
+                    entries: historyEntries,
+                    maxItems: 12,
+                    compact: false,
+                    fullText: true,
+                  ),
+                ],
+                const SizedBox(height: 14),
+                // 底层技术字段统一收进折叠区，默认不干扰浏览
+                QingyaCollapsibleSection(
+                  title: '更多技术信息',
+                  child: Column(
+                    children: [
+                      if (fullPath.isNotEmpty)
+                        _TechInfoRow(
+                          label: '工作目录',
+                          value: fullPath,
+                          onCopy: () => copyText('工作目录', fullPath),
+                        ),
+                      _TechInfoRow(
+                        label: '会话编号',
+                        value: sessionId,
+                        onCopy: () => copyText('会话编号', sessionId),
+                      ),
+                      if (meta != null && meta.parentSessionId.isNotEmpty)
+                        _TechInfoRow(
+                          label: '父会话编号',
+                          value: meta.parentSessionId,
+                          onCopy: () =>
+                              copyText('父会话编号', meta.parentSessionId),
+                        ),
+                      _TechInfoRow(
+                        label: '设备编号',
+                        value: machineId,
+                        onCopy: () => copyText('设备编号', machineId),
+                      ),
+                      if ((session?.source ?? '').isNotEmpty)
+                        _TechInfoRow(
+                          label: '采集来源',
+                          value: session!.isInferred
+                              ? '${session.source}（推断）'
+                              : session.source,
+                          isLast: true,
+                        ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -755,6 +734,96 @@ String _formatSessionStamp(DateTime t) {
   final hh = l.hour.toString().padLeft(2, '0');
   final mi = l.minute.toString().padLeft(2, '0');
   return '$mm-$dd $hh:$mi';
+}
+
+class _HeroMetaChip extends StatelessWidget {
+  const _HeroMetaChip({required this.icon, required this.label});
+
+  final IconData icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, size: 13.5, color: c.textTertiary),
+        const SizedBox(width: 5),
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            color: c.textSecondary,
+            fontFeatures: kTabularFigures,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _TechInfoRow extends StatelessWidget {
+  const _TechInfoRow({
+    required this.label,
+    required this.value,
+    this.onCopy,
+    this.isLast = false,
+  });
+
+  final String label;
+  final String value;
+  final VoidCallback? onCopy;
+  final bool isLast;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      decoration: isLast
+          ? null
+          : BoxDecoration(border: Border(bottom: BorderSide(color: c.divider))),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 82,
+            child: Text(
+              label,
+              style: TextStyle(fontSize: 12, color: c.textTertiary),
+            ),
+          ),
+          Expanded(
+            child: SelectableText(
+              value,
+              textAlign: TextAlign.end,
+              style: qingyaMonoStyle(
+                size: 11.5,
+                color: c.textSecondary,
+                tabular: false,
+              ),
+            ),
+          ),
+          if (onCopy != null) ...[
+            const SizedBox(width: 6),
+            InkWell(
+              borderRadius: BorderRadius.circular(QingyaRadius.xs),
+              onTap: onCopy,
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: Icon(
+                  Icons.copy_rounded,
+                  size: 13.5,
+                  color: c.textTertiary,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 }
 
 class _ModelBreakdownTile extends StatelessWidget {
@@ -787,21 +856,21 @@ class _ModelBreakdownTile extends StatelessWidget {
             Expanded(
               child: Text(
                 group.key,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w700,
+                softWrap: true,
+                style: qingyaMonoStyle(
+                  size: 12.5,
+                  weight: FontWeight.w500,
                   color: c.textPrimary,
+                  tabular: false,
                 ),
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 10),
             Text(
               '${formatTokens(m.realUsage, empty: '0')} · ${formatUsd(m.estimatedCostUsd, priced: m.priced)}',
               style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
                 color: c.textPrimary,
                 fontFeatures: kTabularFigures,
               ),
@@ -810,15 +879,15 @@ class _ModelBreakdownTile extends StatelessWidget {
         ),
         const SizedBox(height: 4),
         Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const SizedBox(width: 16),
             Expanded(
               child: Text(
-                '入 ${formatTokens(m.inputTokens, empty: '0')} · 出 ${formatTokens(m.outputTotal, empty: '0')} · 命中 ${formatPercent(m.cacheHitRate)} · ${m.eventCount} 次',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+                '入 ${formatTokens(m.inputTokens, empty: '0')} · 出 ${formatTokens(m.outputTotal, empty: '0')} · 命中 ${formatPercent(m.cacheHitRate)}',
+                softWrap: true,
                 style: TextStyle(
-                  fontSize: 11,
+                  fontSize: 11.5,
                   color: c.textTertiary,
                   fontFeatures: kTabularFigures,
                 ),
@@ -827,7 +896,7 @@ class _ModelBreakdownTile extends StatelessWidget {
             Text(
               '${(share * 100).toStringAsFixed(1)}%',
               style: TextStyle(
-                fontSize: 11,
+                fontSize: 11.5,
                 color: c.textSecondary,
                 fontFeatures: kTabularFigures,
               ),
@@ -858,22 +927,23 @@ class _SubagentUsageTile extends StatelessWidget {
     final m = sub.metrics;
     final share = totalUsage > 0 ? m.realUsage / totalUsage : 0.0;
     final label = sub.title.trim().isNotEmpty ? sub.title.trim() : sub.sessionId;
+
     return Material(
-      color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.55 : 0.45),
-      borderRadius: BorderRadius.circular(10),
+      color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.6 : 0.7),
+      borderRadius: BorderRadius.circular(QingyaRadius.sm),
       child: InkWell(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(QingyaRadius.sm),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 9, 10, 9),
+          padding: const EdgeInsets.fromLTRB(12, 11, 10, 11),
           child: Row(
             children: [
               Container(
-                width: 3,
-                height: 32,
+                width: 7,
+                height: 7,
                 decoration: BoxDecoration(
                   color: accent,
-                  borderRadius: BorderRadius.circular(999),
+                  shape: BoxShape.circle,
                 ),
               ),
               const SizedBox(width: 10),
@@ -883,29 +953,28 @@ class _SubagentUsageTile extends StatelessWidget {
                   children: [
                     Text(
                       label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                      softWrap: true,
                       style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
                         color: c.textPrimary,
+                        height: 1.38,
                       ),
                     ),
-                    const SizedBox(height: 2),
+                    const SizedBox(height: 3),
                     Text(
                       [
                         if (sub.models.isNotEmpty) sub.models.first,
                         if (sub.durationSec > 0)
                           formatDurationSeconds(sub.durationSec),
-                        if (sub.turnCount > 0) '${sub.turnCount} 轮',
-                        '占比 ${(share * 100).toStringAsFixed(1)}%',
+                        '${(share * 100).toStringAsFixed(1)}%',
                       ].join(' · '),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                      softWrap: true,
                       style: TextStyle(
-                        fontSize: 11,
+                        fontSize: 11.5,
                         color: c.textTertiary,
                         fontFeatures: kTabularFigures,
+                        height: 1.35,
                       ),
                     ),
                   ],
@@ -919,7 +988,7 @@ class _SubagentUsageTile extends StatelessWidget {
                     formatTokens(m.realUsage, empty: '0'),
                     style: TextStyle(
                       fontSize: 12.5,
-                      fontWeight: FontWeight.w800,
+                      fontWeight: FontWeight.w600,
                       color: c.textPrimary,
                       fontFeatures: kTabularFigures,
                     ),
@@ -927,7 +996,7 @@ class _SubagentUsageTile extends StatelessWidget {
                   Text(
                     formatUsd(m.estimatedCostUsd, priced: m.priced),
                     style: TextStyle(
-                      fontSize: 11,
+                      fontSize: 11.5,
                       color: c.textSecondary,
                       fontFeatures: kTabularFigures,
                     ),
@@ -935,80 +1004,14 @@ class _SubagentUsageTile extends StatelessWidget {
                 ],
               ),
               const SizedBox(width: 4),
-              Icon(Icons.chevron_right_rounded, size: 16, color: c.textTertiary),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 16,
+                color: c.textTertiary,
+              ),
             ],
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _MetaLine extends StatelessWidget {
-  const _MetaLine({required this.icon, required this.child});
-
-  final IconData icon;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(top: 1),
-          child: Icon(icon, size: 14, color: context.qingya.textTertiary),
-        ),
-        const SizedBox(width: 7),
-        Expanded(child: child),
-      ],
-    );
-  }
-}
-
-class _MiniMetric extends StatelessWidget {
-  const _MiniMetric({
-    required this.label,
-    required this.value,
-    this.accent,
-  });
-
-  final String label;
-  final String value;
-  final Color? accent;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.qingya;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-      decoration: BoxDecoration(
-        color: c.card,
-        borderRadius: BorderRadius.circular(11),
-        border: Border.all(color: c.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 10.5, color: c.textTertiary),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w800,
-              color: accent ?? c.textPrimary,
-              fontFeatures: kTabularFigures,
-            ),
-          ),
-        ],
       ),
     );
   }
@@ -1034,50 +1037,50 @@ class _SubagentTreeRow extends StatelessWidget {
             width: 20,
             child: Column(
               children: [
-                Container(width: 1.5, height: 12, color: c.border),
+                Container(width: 1.5, height: 14, color: c.divider),
                 StatusDot(state: child.state, size: 8),
                 if (!isLast)
                   Expanded(
-                    child: Container(width: 1.5, color: c.border),
+                    child: Container(width: 1.5, color: c.divider),
                   ),
               ],
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 8),
           Expanded(
             child: Container(
               margin: EdgeInsets.only(bottom: isLast ? 0 : 8),
-              padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
               decoration: BoxDecoration(
-                color: c.surfaceSubtle.withValues(alpha: 0.6),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: c.border),
+                color: c.surfaceSubtle.withValues(alpha: 0.65),
+                borderRadius: BorderRadius.circular(QingyaRadius.sm),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Expanded(
                         child: Text(
                           child.displayName.isNotEmpty
                               ? child.displayName
                               : child.sessionId,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                          softWrap: true,
                           style: TextStyle(
                             fontSize: 13,
-                            fontWeight: FontWeight.w700,
+                            fontWeight: FontWeight.w600,
                             color: c.textPrimary,
+                            height: 1.35,
                           ),
                         ),
                       ),
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 8),
                       Text(
                         formatTokens(child.realUsage),
                         style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
                           color: c.textSecondary,
                           fontFeatures: kTabularFigures,
                         ),
@@ -1090,12 +1093,11 @@ class _SubagentTreeRow extends StatelessWidget {
                       child.state.labelZh,
                       if (child.message.trim().isNotEmpty) child.message.trim(),
                     ].join(' · '),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
+                    softWrap: true,
                     style: TextStyle(
-                      fontSize: 11.5,
+                      fontSize: 12,
                       color: c.textSecondary,
-                      height: 1.35,
+                      height: 1.45,
                     ),
                   ),
                 ],

@@ -9,7 +9,7 @@ class UsageDiskCache {
   UsageDiskCache(this._prefs);
 
   final SharedPreferences _prefs;
-  static const _prefix = 'usage_cache_v3:';
+  static const _prefix = 'usage_cache_v4:';
   static const ttl = Duration(minutes: 10);
 
   String key({
@@ -31,7 +31,14 @@ class UsageDiskCache {
       final savedAt = DateTime.tryParse('${map['saved_at']}');
       if (savedAt == null) return null;
       final heatRaw = map['heatmap'];
+      final rhythmRaw = map['rhythm_hourly'];
       final agentTrendRaw = map['agent_trend'];
+      final prevSummaryRaw = map['previous_summary'];
+      final prevBreakdownRaw = map['previous_breakdown'];
+      final modelRaw = map['model_breakdown'];
+      final agentRaw = map['agent_breakdown'];
+      final projectRaw = map['project_breakdown'];
+      final machineRaw = map['machine_breakdown'];
       final agentsRaw = map['available_agents'];
       final availableAgents = agentsRaw is List
           ? agentsRaw
@@ -39,23 +46,30 @@ class UsageDiskCache {
               .where((e) => e.isNotEmpty)
               .toList()
           : const <String>[];
+      UsageBreakdown? parseBd(Object? v) =>
+          v is Map ? UsageBreakdown.fromJson(v.cast<String, dynamic>()) : null;
       return CachedUsage(
         savedAt: savedAt,
         summary: UsageSummary.fromJson(
           (map['summary'] as Map).cast<String, dynamic>(),
         ),
+        previousSummary: prevSummaryRaw is Map
+            ? UsageSummary.fromJson(prevSummaryRaw.cast<String, dynamic>())
+            : null,
         breakdown: UsageBreakdown.fromJson(
           (map['breakdown'] as Map).cast<String, dynamic>(),
         ),
+        previousBreakdown: parseBd(prevBreakdownRaw),
+        modelBreakdown: parseBd(modelRaw),
+        agentBreakdown: parseBd(agentRaw),
+        projectBreakdown: parseBd(projectRaw),
+        machineBreakdown: parseBd(machineRaw),
         trend: UsageBreakdown.fromJson(
           (map['trend'] as Map).cast<String, dynamic>(),
         ),
-        agentTrend: agentTrendRaw is Map
-            ? UsageBreakdown.fromJson(agentTrendRaw.cast<String, dynamic>())
-            : null,
-        heatmap: heatRaw is Map
-            ? UsageBreakdown.fromJson(heatRaw.cast<String, dynamic>())
-            : null,
+        agentTrend: parseBd(agentTrendRaw),
+        heatmap: parseBd(heatRaw),
+        rhythmHourly: parseBd(rhythmRaw),
         availableAgents: availableAgents,
       );
     } catch (_) {
@@ -67,11 +81,25 @@ class UsageDiskCache {
     final payload = {
       'saved_at': data.savedAt.toIso8601String(),
       'summary': _summaryJson(data.summary),
+      if (data.previousSummary != null)
+        'previous_summary': _summaryJson(data.previousSummary!),
       'breakdown': _breakdownJson(data.breakdown),
+      if (data.previousBreakdown != null)
+        'previous_breakdown': _breakdownJson(data.previousBreakdown!),
+      if (data.modelBreakdown != null)
+        'model_breakdown': _breakdownJson(data.modelBreakdown!),
+      if (data.agentBreakdown != null)
+        'agent_breakdown': _breakdownJson(data.agentBreakdown!),
+      if (data.projectBreakdown != null)
+        'project_breakdown': _breakdownJson(data.projectBreakdown!),
+      if (data.machineBreakdown != null)
+        'machine_breakdown': _breakdownJson(data.machineBreakdown!),
       'trend': _breakdownJson(data.trend),
       if (data.agentTrend != null)
         'agent_trend': _breakdownJson(data.agentTrend!),
       if (data.heatmap != null) 'heatmap': _breakdownJson(data.heatmap!),
+      if (data.rhythmHourly != null)
+        'rhythm_hourly': _breakdownJson(data.rhythmHourly!),
       if (data.availableAgents.isNotEmpty)
         'available_agents': data.availableAgents,
     };
@@ -116,20 +144,41 @@ class CachedUsage {
   const CachedUsage({
     required this.savedAt,
     required this.summary,
+    this.previousSummary,
     required this.breakdown,
+    this.previousBreakdown,
+    this.modelBreakdown,
+    this.agentBreakdown,
+    this.projectBreakdown,
+    this.machineBreakdown,
     required this.trend,
     this.agentTrend,
     this.heatmap,
+    this.rhythmHourly,
     this.availableAgents = const [],
   });
 
   final DateTime savedAt;
   final UsageSummary summary;
+  final UsageSummary? previousSummary;
   final UsageBreakdown breakdown;
+  final UsageBreakdown? previousBreakdown;
+  final UsageBreakdown? modelBreakdown;
+  final UsageBreakdown? agentBreakdown;
+  final UsageBreakdown? projectBreakdown;
+  final UsageBreakdown? machineBreakdown;
   final UsageBreakdown trend;
   final UsageBreakdown? agentTrend;
   final UsageBreakdown? heatmap;
+  final UsageBreakdown? rhythmHourly;
   final List<String> availableAgents;
+
+  bool get isComplete =>
+      modelBreakdown != null &&
+      agentBreakdown != null &&
+      projectBreakdown != null &&
+      machineBreakdown != null &&
+      rhythmHourly != null;
 
   bool get isFresh => DateTime.now().difference(savedAt) <= UsageDiskCache.ttl;
 }

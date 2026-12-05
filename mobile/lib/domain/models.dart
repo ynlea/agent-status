@@ -243,6 +243,32 @@ enum AppThemeMode {
       };
 }
 
+/// 克制中性色板预设（双模式均严格配对深浅两套精修配色）。
+enum AppColorPreset {
+  neutral,
+  slate,
+  warm;
+
+  static AppColorPreset fromStorage(String? raw) {
+    switch ((raw ?? '').toLowerCase()) {
+      case 'slate':
+        return AppColorPreset.slate;
+      case 'warm':
+        return AppColorPreset.warm;
+      default:
+        return AppColorPreset.neutral;
+    }
+  }
+
+  String get storageValue => name;
+
+  String get labelZh => switch (this) {
+        AppColorPreset.neutral => '石墨纸白',
+        AppColorPreset.slate => '冷岩薄雾',
+        AppColorPreset.warm => '森墨暖砂',
+      };
+}
+
 class AppSettings {
   const AppSettings({
     this.baseUrl = '',
@@ -252,6 +278,7 @@ class AppSettings {
     this.notifyDone = true,
     this.demoMode = false,
     this.themeMode = AppThemeMode.system,
+    this.colorPreset = AppColorPreset.neutral,
     this.islandEnabled = true,
     this.desktopMonitorEnabled = true,
   });
@@ -263,6 +290,7 @@ class AppSettings {
   final bool notifyDone;
   final bool demoMode;
   final AppThemeMode themeMode;
+  final AppColorPreset colorPreset;
 
   /// Windows 灵动岛总开关。
   final bool islandEnabled;
@@ -281,6 +309,7 @@ class AppSettings {
     bool? notifyDone,
     bool? demoMode,
     AppThemeMode? themeMode,
+    AppColorPreset? colorPreset,
     bool? islandEnabled,
     bool? desktopMonitorEnabled,
   }) {
@@ -292,6 +321,7 @@ class AppSettings {
       notifyDone: notifyDone ?? this.notifyDone,
       demoMode: demoMode ?? this.demoMode,
       themeMode: themeMode ?? this.themeMode,
+      colorPreset: colorPreset ?? this.colorPreset,
       islandEnabled: islandEnabled ?? this.islandEnabled,
       desktopMonitorEnabled:
           desktopMonitorEnabled ?? this.desktopMonitorEnabled,

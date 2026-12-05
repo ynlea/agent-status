@@ -1,16 +1,18 @@
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 
 import '../../theme/qingya_theme.dart';
 
-/// 响应式视口形态（按宽度断点自动适配，解耦平台判断）。
+/// 响应式视口形态（按宽度断点自动适配）。
 enum QingyaViewport {
-  /// `< 720`：手机单列 + 底部 5 栏导航
+  /// `< 720`：手机单列 + 悬浮 4 项液态毛玻璃底栏
   compact,
 
-  /// `720 ~ 1079`：窄窗桌面 / 平板（64px 图标轨 + 双栏仪表盘）
+  /// `720 ~ 1079`：窄窗桌面 / 平板（紧凑图标轨 + 卡片列表优先，杜绝挤压）
   medium,
 
-  /// `>= 1080`：标准桌面宽屏（可折叠侧栏 + 高密度数据表 + 右侧叠层详情抽屉）
+  /// `>= 1080`：标准桌面宽屏（可折叠侧栏 + 宽裕数据表 + 毛玻璃右侧抽屉）
   expanded,
 }
 
@@ -24,6 +26,28 @@ QingyaViewport viewportOf(BuildContext context) {
 bool isWideLayout(BuildContext context) =>
     MediaQuery.sizeOf(context).width >= 720;
 
+/// 桌面端侧栏折叠状态作用域：由 MainShell 注入，供页面顶栏渲染收起/展开面包屑按钮。
+class QingyaSidebarScope extends InheritedWidget {
+  const QingyaSidebarScope({
+    super.key,
+    required this.collapsed,
+    required this.onToggle,
+    required super.child,
+  });
+
+  final bool collapsed;
+  final VoidCallback onToggle;
+
+  static QingyaSidebarScope? maybeOf(BuildContext context) {
+    return context.dependOnInheritedWidgetOfExactType<QingyaSidebarScope>();
+  }
+
+  @override
+  bool updateShouldNotify(covariant QingyaSidebarScope oldWidget) {
+    return collapsed != oldWidget.collapsed;
+  }
+}
+
 /// 抽屉内部单层路由项。
 class QingyaDrawerEntry {
   const QingyaDrawerEntry({
@@ -35,8 +59,7 @@ class QingyaDrawerEntry {
   final Widget child;
 }
 
-/// 叠层右侧详情抽屉控制器：支持主会话 › 子代理、设备 › 会话等同抽屉内平滑下钻与面包屑返回，
-/// 彻底避免多层黑遮罩叠加或丢失左侧列表滚动与筛选上下文。
+/// 叠层右侧详情抽屉控制器：支持主会话 › 子代理、设备 › 会话等同抽屉内平滑下钻与面包屑返回。
 class QingyaDrawerStack extends InheritedWidget {
   const QingyaDrawerStack({
     super.key,
@@ -72,12 +95,12 @@ class QingyaDrawerStack extends InheritedWidget {
   }
 }
 
-/// 在宽屏下从右侧滑出叠层详情抽屉；如果当前已经身处抽屉内，则直接向现有抽屉栈推进一层。
+/// 在宽屏下从右侧滑出通透毛玻璃详情抽屉；如果当前已在抽屉内，则推入下一层。
 Future<T?> showQingyaDetailDrawer<T>(
   BuildContext context, {
   required Widget child,
   String title = '详情',
-  double width = 540,
+  double width = 800,
 }) {
   final existing = QingyaDrawerStack.maybeOf(context);
   if (existing != null) {
@@ -89,11 +112,11 @@ Future<T?> showQingyaDetailDrawer<T>(
     context: context,
     barrierDismissible: true,
     barrierLabel: '关闭详情',
-    barrierColor: Colors.black.withValues(alpha: 0.36),
-    transitionDuration: const Duration(milliseconds: 180),
+    barrierColor: Colors.black.withValues(alpha: 0.28),
+    transitionDuration: const Duration(milliseconds: 220),
     pageBuilder: (ctx, _, __) {
       final maxW = MediaQuery.sizeOf(ctx).width;
-      final effectiveWidth = width.clamp(360.0, maxW * 0.92);
+      final effectiveWidth = width.clamp(420.0, maxW * 0.88).toDouble();
       return Align(
         alignment: Alignment.centerRight,
         child: _StackedDrawerHost(
@@ -165,130 +188,146 @@ class _StackedDrawerHostState extends State<_StackedDrawerHost> {
     final crumbs = [for (final e in _stack) e.title];
 
     return Material(
-      color: c.scaffold,
+      color: Colors.transparent,
       elevation: 0,
       child: Container(
         width: widget.width,
         height: double.infinity,
         decoration: BoxDecoration(
-          color: c.scaffold,
-          border: Border(left: BorderSide(color: c.border)),
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withValues(alpha: c.isDark ? 0.55 : 0.12),
-              blurRadius: 28,
-              offset: const Offset(-6, 0),
+              color: Colors.black.withValues(alpha: c.isDark ? 0.55 : 0.14),
+              blurRadius: 34,
+              offset: const Offset(-8, 0),
             ),
           ],
         ),
-        child: QingyaDrawerStack(
-          depth: _stack.length,
-          breadcrumbs: crumbs,
-          push: _push,
-          pop: _pop,
-          popToIndex: _popToIndex,
-          closeAll: widget.onClose,
-          child: Column(
-            children: [
-              if (_stack.length > 1)
-                Container(
-                  height: 36,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  decoration: BoxDecoration(
-                    color: c.surfaceSubtle,
-                    border: Border(bottom: BorderSide(color: c.border)),
-                  ),
-                  child: Row(
-                    children: [
-                      InkWell(
-                        borderRadius: BorderRadius.circular(6),
-                        onTap: _pop,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 4,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.arrow_back_rounded,
-                                size: 14,
-                                color: c.primary,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '返回',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: c.primary,
-                                ),
-                              ),
-                            ],
-                          ),
+        child: ClipRect(
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+            child: Container(
+              decoration: BoxDecoration(
+                color: c.isDark
+                    ? c.scaffold.withValues(alpha: 0.94)
+                    : c.scaffold.withValues(alpha: 0.95),
+                border: Border(left: BorderSide(color: c.glassBorder)),
+              ),
+              child: QingyaDrawerStack(
+                depth: _stack.length,
+                breadcrumbs: crumbs,
+                push: _push,
+                pop: _pop,
+                popToIndex: _popToIndex,
+                closeAll: widget.onClose,
+                child: Column(
+                  children: [
+                    if (_stack.length > 1)
+                      Container(
+                        height: 40,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        decoration: BoxDecoration(
+                          color: c.glassSubtle,
+                          border: Border(bottom: BorderSide(color: c.hairline)),
                         ),
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: [
-                              for (var i = 0; i < _stack.length; i++) ...[
-                                if (i > 0)
-                                  Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 4,
-                                    ),
-                                    child: Icon(
-                                      Icons.chevron_right_rounded,
+                        child: Row(
+                          children: [
+                            InkWell(
+                              borderRadius:
+                                  BorderRadius.circular(QingyaRadius.xs),
+                              onTap: _pop,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 5,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.arrow_back_ios_new_rounded,
                                       size: 13,
-                                      color: c.textTertiary,
+                                      color: c.primary,
                                     ),
-                                  ),
-                                InkWell(
-                                  borderRadius: BorderRadius.circular(4),
-                                  onTap: i < _stack.length - 1
-                                      ? () => _popToIndex(i)
-                                      : null,
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 3,
-                                      vertical: 2,
-                                    ),
-                                    child: Text(
-                                      _stack[i].title,
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      '返回',
                                       style: TextStyle(
-                                        fontSize: 11.5,
-                                        fontWeight: i == _stack.length - 1
-                                            ? FontWeight.w700
-                                            : FontWeight.w500,
-                                        color: i == _stack.length - 1
-                                            ? c.textPrimary
-                                            : c.textSecondary,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: c.primary,
                                       ),
                                     ),
-                                  ),
+                                  ],
                                 ),
-                              ],
-                            ],
-                          ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: Row(
+                                  children: [
+                                    for (var i = 0; i < _stack.length; i++) ...[
+                                      if (i > 0)
+                                        Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 4,
+                                          ),
+                                          child: Icon(
+                                            Icons.chevron_right_rounded,
+                                            size: 14,
+                                            color: c.textTertiary,
+                                          ),
+                                        ),
+                                      InkWell(
+                                        borderRadius: BorderRadius.circular(
+                                          QingyaRadius.xs,
+                                        ),
+                                        onTap: i < _stack.length - 1
+                                            ? () => _popToIndex(i)
+                                            : null,
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 4,
+                                            vertical: 3,
+                                          ),
+                                          child: Text(
+                                            _stack[i].title,
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: i == _stack.length - 1
+                                                  ? FontWeight.w600
+                                                  : FontWeight.w500,
+                                              color: i == _stack.length - 1
+                                                  ? c.textPrimary
+                                                  : c.textSecondary,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                    ],
-                  ),
-                ),
-              Expanded(
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 140),
-                  child: KeyedSubtree(
-                    key: ValueKey('drawer-layer-${_stack.length}-${_stack.last.title}'),
-                    child: _stack.last.child,
-                  ),
+                    Expanded(
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 160),
+                        child: KeyedSubtree(
+                          key: ValueKey(
+                            'drawer-layer-${_stack.length}-${_stack.last.title}',
+                          ),
+                          child: _stack.last.child,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
+            ),
           ),
         ),
       ),
