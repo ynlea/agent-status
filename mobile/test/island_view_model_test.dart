@@ -67,6 +67,9 @@ void main() {
     ]);
     expect(vm.isVisible, isTrue);
     expect(vm.badgeCount, 2);
+    expect(vm.confirmCount, 1);
+    expect(vm.workingCount, 1);
+    expect(vm.doneCount, 0);
     expect(vm.primary?.sessionId, '1');
     expect(vm.headline, contains('另有'));
 
@@ -87,8 +90,10 @@ void main() {
       onlineMachines: 2,
       workingSessions: 1,
       todayTokens: 172000000,
+      todayCostUsd: 4.25,
     );
     expect(vm.liveSummaryLine, '2 台在线 · 1 个进行中任务 · 172M');
+    expect(vm.todayCostUsd, 4.25);
     expect(IslandViewModel.formatLiveTokens(null), '—');
     expect(IslandViewModel.formatLiveTokens(0), '0');
     expect(IslandViewModel.formatLiveTokens(1500), '1.5k');

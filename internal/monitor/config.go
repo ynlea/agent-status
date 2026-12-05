@@ -6,6 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/ynlea/agent-status/pkg/apitypes"
+	"github.com/ynlea/agent-status/pkg/buildinfo"
 )
 
 type Config struct {
@@ -37,18 +44,28 @@ type Config struct {
 	// UsageDiscoverSec is how often to walk trees for new usage files (default 600).
 	// Keep this slower than UsageIntervalSec so 1-minute ticks stay cheap.
 	UsageDiscoverSec int `json:"usage_discover_sec,omitempty"`
+	// UsageDirs overrides default root directories or DB paths per agent slug
+	// (e.g. "opencode", "gemini", "dsh", "antigravity", "copilot", "kimi", "qwen", "openclaw", "hermes", "omp", "omo",
+	// "cline", "roo", "kilo", "amp", "droid", "goose", "zed", "kiro", "grok", "zcode", "codebuddy", "workbuddy").
+	UsageDirs map[string]string `json:"usage_dirs,omitempty"`
+	// UsageDisabledAgents disables token usage collection for listed agent slugs.
+	UsageDisabledAgents []string `json:"usage_disabled_agents,omitempty"`
+	// UsageWSLMode controls Windows WSL home discovery: both (default) | native-only | wsl-only | wsl-first | native-first.
+	UsageWSLMode string `json:"usage_wsl_mode,omitempty"`
 
-	// CcSwitchDB overrides default ~/.cc-switch/cc-switch.db
-	CcSwitchDB string `json:"cc_switch_db,omitempty"`
-	// CcSwitchBin is the cc-switch executable (default: cc-switch on PATH)
-	CcSwitchBin string `json:"cc_switch_bin,omitempty"`
-	// CommandPollSec is how often to pull remote commands (default 5). 0 disables.
+	// CommandPollSec is how often to pull remote commands (default 5). 0 disables polling fallback.
 	CommandPollSec int `json:"command_poll_sec,omitempty"`
-	// ProviderReportSec is how often to push provider snapshots (default = report_interval_sec).
-	ProviderReportSec int `json:"provider_report_sec,omitempty"`
 
 	// ConfigPath is the absolute path of this monitor.json (not serialized).
 	ConfigPath string `json:"-"`
+	// usageAutoDiscover is enabled by LoadConfig so production monitors scan
+	// default local directories for newly added agents while unit tests using
+	// &Config{} directly stay isolated to configured directories.
+	usageAutoDiscover bool
+	// wslHomesOverride injects synthetic WSL home directories in unit tests.
+	wslHomesOverride []string
+	// mu 保护远程热更新的用量配置字段（并发读取与 update_usage_config 写入）。
+	mu sync.RWMutex
 }
 
 func (c *Config) UsageScanEnabled() bool {
@@ -115,20 +132,461 @@ func LoadConfig(path string) (*Config, error) {
 	if c.UsageDiscoverSec <= 0 {
 		c.UsageDiscoverSec = 600
 	}
-	// CommandPollSec default 5; explicit 0 disables command execution.
+	// CommandPollSec default 5; explicit 0 disables command polling fallback.
 	if c.CommandPollSec < 0 {
 		c.CommandPollSec = 5
 	} else if c.CommandPollSec == 0 && !commandPollExplicitlyZero(data) {
 		c.CommandPollSec = 5
 	}
-	if c.CcSwitchBin == "" {
-		c.CcSwitchBin = "cc-switch"
-	}
-	if c.CcSwitchDB == "" {
-		home, _ := os.UserHomeDir()
-		c.CcSwitchDB = filepath.Join(home, ".cc-switch", "cc-switch.db")
-	}
+	c.usageAutoDiscover = true
 	return &c, nil
+}
+
+// UsageAgentDisabled reports whether token collection is disabled for agent.
+func (c *Config) UsageAgentDisabled(agent string) bool {
+	if c == nil {
+		return true
+	}
+	want := strings.ToLower(strings.TrimSpace(agent))
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, item := range c.UsageDisabledAgents {
+		if strings.ToLower(strings.TrimSpace(item)) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// UsageDirOverride returns comma-split expanded paths configured for agent.
+func (c *Config) UsageDirOverride(agent string) []string {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.UsageDirs) == 0 {
+		return nil
+	}
+	want := strings.ToLower(strings.TrimSpace(agent))
+	for k, v := range c.UsageDirs {
+		if strings.ToLower(strings.TrimSpace(k)) != want {
+			continue
+		}
+		return splitExpandedPaths(v)
+	}
+	return nil
+}
+
+// EffectiveWSLMode resolves usage_wsl_mode with AGENT_STATUS_WSL_MODE env fallback.
+func (c *Config) EffectiveWSLMode() string {
+	if c != nil {
+		c.mu.RLock()
+		raw := strings.TrimSpace(c.UsageWSLMode)
+		c.mu.RUnlock()
+		if raw != "" {
+			return normalizeWSLMode(raw)
+		}
+	}
+	if env := strings.TrimSpace(os.Getenv("AGENT_STATUS_WSL_MODE")); env != "" {
+		return normalizeWSLMode(env)
+	}
+	return WSLModeBoth
+}
+
+// UsageConfigSnapshot returns a thread-safe snapshot of current usage collection settings.
+func (c *Config) UsageConfigSnapshot() apitypes.MonitorUsageConfigSnapshot {
+	if c == nil {
+		return apitypes.MonitorUsageConfigSnapshot{
+			Version:             buildinfo.Version,
+			OS:                  runtime.GOOS,
+			Arch:                runtime.GOARCH,
+			UsageDisabledAgents: []string{},
+			UsageWSLMode:        WSLModeBoth,
+		}
+	}
+	c.mu.RLock()
+	disabled := make([]string, 0, len(c.UsageDisabledAgents))
+	for _, a := range c.UsageDisabledAgents {
+		if v := strings.ToLower(strings.TrimSpace(a)); v != "" {
+			disabled = append(disabled, v)
+		}
+	}
+	sort.Strings(disabled)
+	dirs := make(map[string]string, len(c.UsageDirs))
+	for k, v := range c.UsageDirs {
+		dirs[k] = v
+	}
+	rawWSL := strings.TrimSpace(c.UsageWSLMode)
+	cfgPath := c.ConfigPath
+	c.mu.RUnlock()
+
+	mode := WSLModeBoth
+	if rawWSL != "" {
+		mode = normalizeWSLMode(rawWSL)
+	} else if env := strings.TrimSpace(os.Getenv("AGENT_STATUS_WSL_MODE")); env != "" {
+		mode = normalizeWSLMode(env)
+	}
+	return apitypes.MonitorUsageConfigSnapshot{
+		Version:             buildinfo.Version,
+		OS:                  runtime.GOOS,
+		Arch:                runtime.GOARCH,
+		ConfigPath:          cfgPath,
+		UsageEnabled:        c.UsageScanEnabled(),
+		UsageDisabledAgents: disabled,
+		UsageWSLMode:        mode,
+		UsageDirs:           dirs,
+	}
+}
+
+// ApplyUsageUpdate atomically applies remote usage config changes to Config in memory.
+func (c *Config) ApplyUsageUpdate(disabled *[]string, wslMode *string, dirs map[string]string, clearDirs bool) apitypes.MonitorUsageConfigSnapshot {
+	if c == nil {
+		return apitypes.MonitorUsageConfigSnapshot{}
+	}
+	c.mu.Lock()
+	if disabled != nil {
+		seen := make(map[string]struct{}, len(*disabled))
+		next := make([]string, 0, len(*disabled))
+		for _, item := range *disabled {
+			v := strings.ToLower(strings.TrimSpace(item))
+			if v == "" {
+				continue
+			}
+			if _, dup := seen[v]; dup {
+				continue
+			}
+			seen[v] = struct{}{}
+			next = append(next, v)
+		}
+		sort.Strings(next)
+		c.UsageDisabledAgents = next
+	}
+	if wslMode != nil {
+		raw := strings.ToLower(strings.TrimSpace(*wslMode))
+		switch raw {
+		case "", "auto":
+			c.UsageWSLMode = WSLModeBoth
+		default:
+			c.UsageWSLMode = normalizeWSLMode(raw)
+		}
+	}
+	if clearDirs {
+		c.UsageDirs = nil
+	}
+	if len(dirs) > 0 {
+		if c.UsageDirs == nil {
+			c.UsageDirs = make(map[string]string, len(dirs))
+		}
+		for k, v := range dirs {
+			key := strings.ToLower(strings.TrimSpace(k))
+			val := strings.TrimSpace(v)
+			if key == "" {
+				continue
+			}
+			if val == "" {
+				delete(c.UsageDirs, key)
+			} else {
+				c.UsageDirs[key] = val
+			}
+		}
+	}
+	c.mu.Unlock()
+	return c.UsageConfigSnapshot()
+}
+
+// UsageRoots resolves candidate scan roots for agent.
+// Explicit UsageDirs overrides win; legacy Claude/Codex/Pi fields keep compatibility;
+// default OS/env roots are auto-discovered when loaded via LoadConfig.
+// On Windows, discovered WSL Linux homes are merged according to usage_wsl_mode.
+func (c *Config) UsageRoots(agent string) []string {
+	if c == nil || c.UsageAgentDisabled(agent) {
+		return nil
+	}
+	want := strings.ToLower(strings.TrimSpace(agent))
+	if override := c.UsageDirOverride(want); len(override) > 0 {
+		return override
+	}
+	var nativeRoots []string
+	switch want {
+	case "claude":
+		nativeRoots = splitExpandedPaths(c.ClaudeProjectsDir)
+	case "codex":
+		nativeRoots = splitExpandedPaths(c.CodexSessionsDir)
+	case "pi":
+		nativeRoots = splitExpandedPaths(c.PiSessionsDir)
+	default:
+		if !c.usageAutoDiscover && len(c.wslHomesOverride) == 0 {
+			return nil
+		}
+		if c.usageAutoDiscover {
+			nativeRoots = defaultUsageRoots(want)
+		}
+	}
+
+	var wslHomes []string
+	if len(c.wslHomesOverride) > 0 {
+		wslHomes = c.wslHomesOverride
+	} else if c.usageAutoDiscover {
+		wslHomes = discoverWSLHomes()
+	}
+	if len(wslHomes) == 0 {
+		return nativeRoots
+	}
+	var wslRoots []string
+	seen := map[string]struct{}{}
+	for _, wh := range wslHomes {
+		for _, r := range linuxDefaultUsageRootsForHome(wh, want) {
+			wslRoots = appendUniquePath(wslRoots, seen, r)
+		}
+	}
+	return mergeNativeAndWSLRoots(nativeRoots, wslRoots, c.EffectiveWSLMode(), nil)
+}
+
+func splitExpandedPaths(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	home, _ := os.UserHomeDir()
+	var out []string
+	seen := map[string]struct{}{}
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if home != "" {
+			if p == "~" {
+				p = home
+			} else if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
+				p = filepath.Join(home, p[2:])
+			}
+		}
+		p = filepath.Clean(p)
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+func appendUniquePath(dst []string, seen map[string]struct{}, p string) []string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return dst
+	}
+	p = filepath.Clean(p)
+	if _, ok := seen[p]; ok {
+		return dst
+	}
+	seen[p] = struct{}{}
+	return append(dst, p)
+}
+
+func defaultUsageRoots(agent string) []string {
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]struct{}{}
+	add := func(p string) {
+		out = appendUniquePath(out, seen, p)
+	}
+	switch agent {
+	case "omp":
+		// 固定家目录路径，不读 PI_CODING_AGENT_DIR，避免与 pi 双重扫描。
+		add(filepath.Join(home, ".omp", "agent", "sessions"))
+	case "omo":
+		if v := strings.TrimSpace(os.Getenv("OMO_HOME")); v != "" {
+			add(filepath.Join(v, "agent", "sessions"))
+		}
+		if v := strings.TrimSpace(os.Getenv("SENPI_CODING_AGENT_DIR")); v != "" {
+			add(filepath.Join(v, "sessions"))
+		}
+		add(filepath.Join(home, ".omo", "agent", "sessions"))
+		add(filepath.Join(home, ".senpi", "agent", "sessions"))
+	case "opencode":
+		if v := strings.TrimSpace(os.Getenv("OPENCODE_DATA_DIR")); v != "" {
+			add(v)
+		} else {
+			if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+				add(filepath.Join(xdg, "opencode"))
+			}
+			add(filepath.Join(home, ".local", "share", "opencode"))
+			if runtime.GOOS == "windows" {
+				if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+					add(filepath.Join(appData, "opencode"))
+				}
+			}
+		}
+	case "gemini":
+		if v := strings.TrimSpace(os.Getenv("GEMINI_CLI_HOME")); v != "" {
+			add(filepath.Join(v, "tmp"))
+		}
+		if v := strings.TrimSpace(os.Getenv("GEMINI_HOME")); v != "" {
+			add(filepath.Join(v, "tmp"))
+		}
+		add(filepath.Join(home, ".gemini", "tmp"))
+	case "dsh":
+		if v := strings.TrimSpace(os.Getenv("DSH_HOME")); v != "" {
+			add(filepath.Join(v, "sessions"))
+		} else {
+			add(filepath.Join(home, ".dsh", "sessions"))
+		}
+	case "antigravity":
+		base := strings.TrimSpace(os.Getenv("GEMINI_CLI_HOME"))
+		if base == "" {
+			base = filepath.Join(home, ".gemini")
+		}
+		for _, sub := range []string{"antigravity-cli", "antigravity", "antigravity-ide", "antigravity-insiders"} {
+			add(filepath.Join(base, sub))
+		}
+	case "copilot":
+		if v := strings.TrimSpace(os.Getenv("COPILOT_HOME")); v != "" {
+			add(v)
+		} else {
+			add(filepath.Join(home, ".copilot"))
+		}
+	case "kimi":
+		add(filepath.Join(home, ".kimi", "sessions"))
+		if v := strings.TrimSpace(os.Getenv("KIMI_CODE_HOME")); v != "" {
+			add(filepath.Join(v, "sessions"))
+		}
+		add(filepath.Join(home, ".kimi-code", "sessions"))
+	case "qwen":
+		if v := strings.TrimSpace(os.Getenv("QWEN_DATA_DIR")); v != "" {
+			add(filepath.Join(v, "projects"))
+		} else {
+			add(filepath.Join(home, ".qwen", "projects"))
+		}
+	case "openclaw":
+		if v := strings.TrimSpace(os.Getenv("OPENCLAW_STATE_DIR")); v != "" {
+			add(filepath.Join(v, "agents"))
+		} else {
+			for _, dir := range []string{".openclaw", ".clawdbot", ".moltbot", ".moldbot"} {
+				add(filepath.Join(home, dir, "agents"))
+			}
+		}
+	case "hermes":
+		if v := strings.TrimSpace(os.Getenv("HERMES_HOME")); v != "" {
+			add(v)
+		} else {
+			add(filepath.Join(home, ".hermes"))
+		}
+	case "cline":
+		switch {
+		case strings.TrimSpace(os.Getenv("CLINE_SESSION_DATA_DIR")) != "":
+			add(os.Getenv("CLINE_SESSION_DATA_DIR"))
+		case strings.TrimSpace(os.Getenv("CLINE_DATA_DIR")) != "":
+			add(filepath.Join(os.Getenv("CLINE_DATA_DIR"), "sessions"))
+		case strings.TrimSpace(os.Getenv("CLINE_DIR")) != "":
+			add(filepath.Join(os.Getenv("CLINE_DIR"), "data", "sessions"))
+		default:
+			add(filepath.Join(home, ".cline", "data", "sessions"))
+		}
+		for _, p := range vsCodeGlobalStorageTaskRoots(home, "saoudrizwan.claude-dev") {
+			add(p)
+		}
+	case "roo":
+		for _, p := range vsCodeGlobalStorageTaskRoots(home, "rooveterinaryinc.roo-cline") {
+			add(p)
+		}
+	case "kilo":
+		if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+			add(filepath.Join(xdg, "kilo"))
+		}
+		add(filepath.Join(home, ".local", "share", "kilo"))
+		if runtime.GOOS == "windows" {
+			if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+				add(filepath.Join(appData, "kilo"))
+			}
+		}
+		for _, p := range vsCodeGlobalStorageTaskRoots(home, "kilocode.kilo-code") {
+			add(p)
+		}
+	case "amp":
+		if v := strings.TrimSpace(os.Getenv("AMP_DATA_DIR")); v != "" {
+			add(filepath.Join(v, "threads"))
+		}
+		if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+			add(filepath.Join(xdg, "amp", "threads"))
+		}
+		add(filepath.Join(home, ".local", "share", "amp", "threads"))
+		add(filepath.Join(home, ".config", "tokscale", "amp-cache", "threads"))
+	case "droid":
+		if v := strings.TrimSpace(os.Getenv("DROID_SESSIONS_DIR")); v != "" {
+			add(v)
+		} else {
+			add(filepath.Join(home, ".factory", "sessions"))
+		}
+	case "goose":
+		if v := strings.TrimSpace(os.Getenv("GOOSE_PATH_ROOT")); v != "" && filepath.IsAbs(v) {
+			add(v)
+		} else {
+			if runtime.GOOS == "windows" {
+				if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+					add(filepath.Join(appData, "Block", "goose"))
+				}
+			} else if runtime.GOOS == "darwin" {
+				add(filepath.Join(home, "Library", "Application Support", "goose"))
+				add(filepath.Join(home, "Library", "Application Support", "Block", "goose"))
+			}
+			if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+				add(filepath.Join(xdg, "goose"))
+			}
+			add(filepath.Join(home, ".local", "share", "goose"))
+			add(filepath.Join(home, ".local", "share", "Block", "goose"))
+		}
+	case "zed":
+		switch runtime.GOOS {
+		case "darwin":
+			add(filepath.Join(home, "Library", "Application Support", "Zed", "threads"))
+		case "windows":
+			if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+				add(filepath.Join(localApp, "Zed", "threads"))
+			} else {
+				add(filepath.Join(home, "AppData", "Local", "Zed", "threads"))
+			}
+		default:
+			if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+				add(filepath.Join(xdg, "zed", "threads"))
+			}
+			add(filepath.Join(home, ".local", "share", "zed", "threads"))
+		}
+	case "kiro":
+		add(filepath.Join(home, ".kiro", "sessions", "cli"))
+		if runtime.GOOS == "darwin" {
+			add(filepath.Join(home, "Library", "Application Support", "kiro-cli"))
+		}
+		if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+			add(filepath.Join(xdg, "kiro-cli"))
+		}
+		add(filepath.Join(home, ".local", "share", "kiro-cli"))
+	case "grok":
+		switch {
+		case strings.TrimSpace(os.Getenv("TOKENTRACKER_GROK_HOME")) != "":
+			add(os.Getenv("TOKENTRACKER_GROK_HOME"))
+		case strings.TrimSpace(os.Getenv("GROK_HOME")) != "":
+			add(os.Getenv("GROK_HOME"))
+		default:
+			add(filepath.Join(home, ".grok"))
+		}
+	case "zcode":
+		add(filepath.Join(home, ".zcode"))
+	case "codebuddy":
+		add(filepath.Join(home, ".codebuddy", "projects"))
+	case "workbuddy":
+		add(filepath.Join(home, ".workbuddy", "projects"))
+		if v := strings.TrimSpace(os.Getenv("WORKBUDDY_AI_HOME")); v != "" {
+			add(filepath.Join(v, "projects"))
+		} else {
+			add(filepath.Join(home, ".workbuddy-ai", "projects"))
+		}
+	}
+	return out
 }
 
 // commandPollExplicitlyZero detects `"command_poll_sec": 0` in raw JSON.

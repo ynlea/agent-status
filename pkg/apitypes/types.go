@@ -111,6 +111,14 @@ type HistoryEntry struct {
 	At          time.Time    `json:"at"`
 }
 
+// HistoryQuery filters GET /api/v1/history.
+type HistoryQuery struct {
+	Limit     int
+	MachineID string
+	Agent     string
+	SessionID string
+}
+
 type ErrorBody struct {
 	Error ErrorDetail `json:"error"`
 }

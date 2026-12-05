@@ -16,6 +16,15 @@ import (
 // ParseClaudeUsageFile reads assistant usage lines from a Claude session JSONL.
 // fromOffset is a byte offset; returns newly found events and the end offset.
 func ParseClaudeUsageFile(path string, fromOffset int64) (events []apitypes.UsageEvent, newOffset int64, err error) {
+	return ParseClaudeFamilyUsageFile(path, "claude", fromOffset)
+}
+
+// ParseClaudeFamilyUsageFile 解析 Claude Code 及其兼容派生（CodeBuddy / WorkBuddy）的 JSONL 日志。
+func ParseClaudeFamilyUsageFile(path, agent string, fromOffset int64) (events []apitypes.UsageEvent, newOffset int64, err error) {
+	agent = strings.ToLower(strings.TrimSpace(agent))
+	if agent == "" {
+		agent = "claude"
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fromOffset, err
@@ -37,17 +46,24 @@ func ParseClaudeUsageFile(path string, fromOffset int64) (events []apitypes.Usag
 	seen := map[string]struct{}{}
 	r := bufio.NewReader(f)
 	var pos = fromOffset
+	expectTurnStart := fromOffset == 0
 	for {
 		line, err := r.ReadString('\n')
 		if len(line) > 0 {
 			pos += int64(len(line))
 			trim := strings.TrimSpace(line)
 			if trim != "" {
-				if ev, ok := parseClaudeLine(trim, path); ok {
+				if ev, isUser, ok := parseClaudeFamilyLine(trim, path, agent); ok {
 					if _, dup := seen[ev.DedupeKey]; !dup {
 						seen[ev.DedupeKey] = struct{}{}
+						if expectTurnStart {
+							ev.IsTurnStart = true
+							expectTurnStart = false
+						}
 						events = append(events, ev)
 					}
+				} else if isUser {
+					expectTurnStart = true
 				}
 			}
 		}
@@ -65,17 +81,20 @@ func ParseClaudeUsageFile(path string, fromOffset int64) (events []apitypes.Usag
 	return events, pos, nil
 }
 
-func parseClaudeLine(line, path string) (apitypes.UsageEvent, bool) {
+func parseClaudeFamilyLine(line, path, agent string) (apitypes.UsageEvent, bool, bool) {
 	var rec map[string]interface{}
 	if err := json.Unmarshal([]byte(line), &rec); err != nil {
-		return apitypes.UsageEvent{}, false
+		return apitypes.UsageEvent{}, false, false
 	}
 	typ, _ := rec["type"].(string)
 	msg, _ := rec["message"].(map[string]interface{})
+	if typ == "user" || (msg != nil && strField(msg, "role") == "user") {
+		return apitypes.UsageEvent{}, true, false
+	}
 	if typ != "assistant" && (msg == nil || strField(msg, "role") != "assistant") {
 		// still allow usage nested under message without type
 		if msg == nil {
-			return apitypes.UsageEvent{}, false
+			return apitypes.UsageEvent{}, false, false
 		}
 	}
 	usage := mapField(msg, "usage")
@@ -83,19 +102,24 @@ func parseClaudeLine(line, path string) (apitypes.UsageEvent, bool) {
 		usage, _ = rec["usage"].(map[string]interface{})
 	}
 	if usage == nil {
-		return apitypes.UsageEvent{}, false
+		return apitypes.UsageEvent{}, false, false
 	}
 	in := int64Field(usage, "input_tokens")
 	out := int64Field(usage, "output_tokens")
 	cw := int64Field(usage, "cache_creation_input_tokens")
-	if cw == 0 {
-		if cc := mapField(usage, "cache_creation"); cc != nil {
-			cw = int64Field(cc, "ephemeral_5m_input_tokens") + int64Field(cc, "ephemeral_1h_input_tokens")
+	var cw1h int64
+	if cc := mapField(usage, "cache_creation"); cc != nil {
+		cw5m := maxZero(int64Field(cc, "ephemeral_5m_input_tokens"))
+		cw1h = maxZero(int64Field(cc, "ephemeral_1h_input_tokens"))
+		if cw == 0 {
+			cw = cw5m + cw1h
+		} else if cw1h > cw {
+			cw = cw1h
 		}
 	}
 	ch := int64Field(usage, "cache_read_input_tokens")
 	if in == 0 && out == 0 && cw == 0 && ch == 0 {
-		return apitypes.UsageEvent{}, false
+		return apitypes.UsageEvent{}, false, false
 	}
 	model := strField(msg, "model")
 	if model == "" {
@@ -120,17 +144,43 @@ func parseClaudeLine(line, path string) (apitypes.UsageEvent, bool) {
 	if sid == "" {
 		sid = strings.TrimSuffix(filepath.Base(path), ".jsonl")
 	}
+	parentSID := firstNonEmptyStr(strField(rec, "parentSessionId"), strField(rec, "parent_session_id"))
+	// Claude Code 子代理目录结构：<projects>/<proj>/<parent_sid>/subagents/agent-<id>.jsonl
+	if strings.EqualFold(filepath.Base(filepath.Dir(path)), "subagents") {
+		parentFromPath := filepath.Base(filepath.Dir(filepath.Dir(path)))
+		if parentFromPath != "" && parentFromPath != "." && !strings.EqualFold(parentFromPath, "projects") {
+			if parentSID == "" {
+				parentSID = parentFromPath
+			}
+			if sid == "" || sid == parentSID {
+				sid = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+			}
+		}
+	}
+	if parentSID == sid {
+		parentSID = ""
+	}
+	repCost := firstFloat64Field(rec, "costUSD", "cost_usd")
+	if repCost <= 0 {
+		repCost = firstFloat64Field(msg, "costUSD", "cost_usd")
+	}
+	durMs := maxZero(firstInt64Field(rec, "durationMs", "duration_ms"))
 	return apitypes.UsageEvent{
-		DedupeKey:        "claude:" + mid,
-		Agent:            "claude",
-		Model:            model,
-		SessionID:        sid,
-		OccurredAt:       at,
-		InputTokens:      in,
-		OutputTokens:     out,
-		CacheWriteTokens: cw,
-		CacheHitTokens:   ch,
-	}, true
+		DedupeKey:          agent + ":" + mid,
+		Agent:              agent,
+		Model:              model,
+		SessionID:          sid,
+		ParentSessionID:    parentSID,
+		Cwd:                strings.TrimSpace(strField(rec, "cwd")),
+		OccurredAt:         at,
+		InputTokens:        in,
+		OutputTokens:       out,
+		CacheWriteTokens:   cw,
+		CacheWrite1hTokens: cw1h,
+		CacheHitTokens:     ch,
+		ReportedCostUSD:    float64PtrIfPositive(repCost),
+		DurationMs:         durMs,
+	}, false, true
 }
 
 // codexTotalBaseline is the last seen total_token_usage counters for a rollout.
@@ -204,6 +254,9 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 	}
 	prevTotal := startTotal.toPrevMap()
 	lastTotal = startTotal
+	cwd := ""
+	parentSID := ""
+	expectTurnStart := fromOffset == 0
 
 	needModel := fromOffset > 0 && isUnknownModel(model)
 	needTotal := fromOffset > 0 && prevTotal == nil
@@ -251,12 +304,25 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 			payload := mapField(rec, "payload")
 			switch typ {
 			case "session_meta":
-				// ok
+				if c := strings.TrimSpace(strField(payload, "cwd")); c != "" {
+					cwd = c
+				}
+				if p := codexParentFromSessionMeta(payload); p != "" {
+					parentSID = p
+				}
 			case "turn_context":
+				expectTurnStart = true
 				if m := codexModelFromPayload(payload); m != "" {
 					model = m
 				}
+				if c := strings.TrimSpace(strField(payload, "cwd")); c != "" {
+					cwd = c
+				}
 			case "event_msg":
+				if strField(payload, "type") == "user_message" {
+					expectTurnStart = true
+					break
+				}
 				if strField(payload, "type") != "token_count" {
 					break
 				}
@@ -323,16 +389,25 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 					key = "codex:" + filepath.Base(path) + ":" + at.UTC().Format(time.RFC3339Nano) + ":" + itoa(rawIn) + "+" + itoa(out)
 				}
 				sid := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "rollout-"), ".jsonl")
+				evParent := parentSID
+				if evParent == sid {
+					evParent = ""
+				}
+				isTurn := expectTurnStart
+				expectTurnStart = false
 				events = append(events, apitypes.UsageEvent{
 					DedupeKey:       key,
 					Agent:           "codex",
 					Model:           model,
 					SessionID:       sid,
+					ParentSessionID: evParent,
+					Cwd:             cwd,
 					OccurredAt:      at,
 					InputTokens:     billed,
 					OutputTokens:    out,
 					ReasoningTokens: reason,
 					CacheHitTokens:  cached,
+					IsTurnStart:     isTurn,
 				})
 			}
 		}
@@ -353,6 +428,25 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 func isUnknownModel(m string) bool {
 	m = strings.TrimSpace(m)
 	return m == "" || strings.EqualFold(m, "unknown")
+}
+
+func codexParentFromSessionMeta(payload map[string]interface{}) string {
+	if payload == nil {
+		return ""
+	}
+	if p := firstNonEmptyStr(strField(payload, "parent_thread_id"), strField(payload, "forked_from_id")); p != "" {
+		return p
+	}
+	if src := mapField(payload, "source"); src != nil {
+		if sub := mapField(src, "subagent"); sub != nil {
+			if spawn := mapField(sub, "thread_spawn"); spawn != nil {
+				if p := strings.TrimSpace(strField(spawn, "parent_thread_id")); p != "" {
+					return p
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func codexModelFromPayload(payload map[string]interface{}) string {
@@ -635,174 +729,3 @@ func CollectCodexUsageFiles(sessionsDir string) ([]string, error) {
 	return out, nil
 }
 
-// ParsePiUsageFile reads assistant / toolResult / compaction usage lines from a
-// pi session JSONL. fromOffset is a byte offset; returns newly found events, the
-// end offset, and the last assistant model seen (startModel seeds mid-file reads
-// so a toolResult-first cursor still attributes usage to the right model).
-func ParsePiUsageFile(path string, fromOffset int64, startModel string) (events []apitypes.UsageEvent, newOffset int64, lastModel string, err error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fromOffset, startModel, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, fromOffset, startModel, err
-	}
-	size := info.Size()
-	if fromOffset > size {
-		// Truncated / replaced file: restart from 0 and drop stale model.
-		fromOffset = 0
-		startModel = ""
-	}
-	if fromOffset > 0 {
-		if _, err := f.Seek(fromOffset, io.SeekStart); err != nil {
-			return nil, fromOffset, startModel, err
-		}
-	}
-	lastModel = startModel
-	seen := map[string]struct{}{}
-	r := bufio.NewReader(f)
-	var pos = fromOffset
-	for {
-		line, err := r.ReadString('\n')
-		if len(line) > 0 {
-			pos += int64(len(line))
-			trim := strings.TrimSpace(line)
-			if trim != "" {
-				if ev, ok := parsePiLine(trim, path, &lastModel); ok {
-					if _, dup := seen[ev.DedupeKey]; !dup {
-						seen[ev.DedupeKey] = struct{}{}
-						events = append(events, ev)
-					}
-				}
-			}
-		}
-		if err == io.EOF {
-			// incomplete trailing line without newline: do not advance past it
-			if !strings.HasSuffix(line, "\n") && len(line) > 0 {
-				pos -= int64(len(line))
-			}
-			break
-		}
-		if err != nil {
-			return events, pos, lastModel, err
-		}
-	}
-	return events, pos, lastModel, nil
-}
-
-// parsePiLine extracts a usage event from one pi session entry.
-// assistant messages carry usage; toolResult messages may carry nested usage
-// (tool-internal LLM work, included in pi's own totals); compaction entries may
-// carry top-level usage for summary generation. All other entry types are skipped.
-func parsePiLine(line, path string, lastModel *string) (apitypes.UsageEvent, bool) {
-	var rec map[string]interface{}
-	if err := json.Unmarshal([]byte(line), &rec); err != nil {
-		return apitypes.UsageEvent{}, false
-	}
-	typ, _ := rec["type"].(string)
-	var usage map[string]interface{}
-	var msg map[string]interface{}
-	model := ""
-	switch typ {
-	case "message":
-		msg = mapField(rec, "message")
-		role := strField(msg, "role")
-		if role != "assistant" && role != "toolResult" {
-			return apitypes.UsageEvent{}, false
-		}
-		model = strField(msg, "model")
-		usage = mapField(msg, "usage")
-	case "compaction":
-		usage = mapField(rec, "usage")
-	default:
-		return apitypes.UsageEvent{}, false
-	}
-	if usage == nil {
-		return apitypes.UsageEvent{}, false
-	}
-	in := int64Field(usage, "input")
-	out := int64Field(usage, "output")
-	cw := int64Field(usage, "cacheWrite")
-	ch := int64Field(usage, "cacheRead")
-	re := int64Field(usage, "reasoning")
-	if in == 0 && out == 0 && cw == 0 && ch == 0 && re == 0 {
-		return apitypes.UsageEvent{}, false
-	}
-	if model == "" {
-		// toolResult / compaction carry no model: inherit the last assistant model.
-		model = *lastModel
-	} else {
-		*lastModel = model
-	}
-	if model == "" {
-		model = "unknown"
-	}
-	// Dedupe key must match what the realtime pi extension reports so the
-	// server-side dedupe collapses file-scan and extension events into one
-	// row. Message entries use the message-level timestamp (Unix ms: present
-	// in both the JSONL and message_end extension events); compaction falls
-	// back to its top-level entry id, then the entry timestamp.
-	id := ""
-	if typ == "message" {
-		if ts, ok := msg["timestamp"].(float64); ok && ts > 0 {
-			id = strconv.FormatInt(int64(ts), 10)
-		}
-	}
-	if id == "" {
-		id = strField(rec, "id")
-	}
-	if id == "" {
-		id = strField(rec, "timestamp")
-	}
-	at := parseTimeField(rec, "timestamp")
-	if at.IsZero() {
-		at = time.Now().UTC()
-	}
-	return apitypes.UsageEvent{
-		DedupeKey:        "pi:" + filepath.Base(path) + ":" + id,
-		Agent:            "pi",
-		Model:            model,
-		SessionID:        piSessionIDFromPath(path),
-		OccurredAt:       at,
-		InputTokens:      in,
-		OutputTokens:     out,
-		ReasoningTokens:  re,
-		CacheWriteTokens: cw,
-		CacheHitTokens:   ch,
-	}, true
-}
-
-// piSessionIDFromPath extracts the session uuid from a pi session file name
-// (<timestamp>_<uuid>.jsonl). This is offset-independent so incremental cursor
-// reads keep the same SessionID as the initial full scan.
-func piSessionIDFromPath(path string) string {
-	stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	if i := strings.LastIndex(stem, "_"); i >= 0 && i < len(stem)-1 {
-		return stem[i+1:]
-	}
-	return stem
-}
-
-// CollectPiUsageFiles lists session jsonl under the pi sessions root (recursive:
-// per-working-directory folders are nested as --<path>--).
-func CollectPiUsageFiles(sessionsDir string) ([]string, error) {
-	var out []string
-	if sessionsDir == "" {
-		return out, nil
-	}
-	err := filepath.Walk(sessionsDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		if info.IsDir() {
-			return nil
-		}
-		if strings.HasSuffix(info.Name(), ".jsonl") {
-			out = append(out, path)
-		}
-		return nil
-	})
-	return out, err
-}

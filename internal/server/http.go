@@ -1,11 +1,14 @@
 package server
 
 import (
+	"compress/gzip"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -15,10 +18,17 @@ import (
 )
 
 type Server struct {
-	Key    string
-	Store  store.Store
-	Hub    *Hub
-	Logger *slog.Logger
+	Key             string
+	Store           store.Store
+	Hub             *Hub
+	Logger          *slog.Logger
+	PublicURL       string
+	ReleaseRepo     string
+	ReleaseCacheDir string
+	ReleaseBaseURL  string
+
+	releaseOnce sync.Once
+	releases    *releaseProxy
 }
 
 var upgrader = websocket.Upgrader{
@@ -38,9 +48,16 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/usage/report", s.requireAuth(s.handleUsageReport))
 	mux.HandleFunc("/api/v1/usage/summary", s.requireAuth(s.handleUsageSummary))
 	mux.HandleFunc("/api/v1/usage/breakdown", s.requireAuth(s.handleUsageBreakdown))
-	mux.HandleFunc("/api/v1/providers/report", s.requireAuth(s.handleProvidersReport))
+	mux.HandleFunc("/api/v1/usage/session", s.requireAuth(s.handleUsageSession))
+	mux.HandleFunc("/api/v1/sessions/history", s.requireAuth(s.handleSessionHistory))
 	mux.HandleFunc("/api/v1/commands/pull", s.requireAuth(s.handleCommandsPull))
 	mux.HandleFunc("/api/v1/commands/", s.requireAuth(s.handleCommandSub))
+	mux.HandleFunc("/api/v1/pairing-tokens", s.requireAuth(s.handleCreatePairingToken))
+	mux.HandleFunc("/api/v1/pairing/exchange", s.handleExchangePairingToken)
+	mux.HandleFunc("/api/v1/install.sh", s.handleInstallSH)
+	mux.HandleFunc("/api/v1/install.ps1", s.handleInstallPS1)
+	mux.HandleFunc("/api/v1/releases/latest", s.requireAuth(s.handleReleaseLatest))
+	mux.HandleFunc("/api/v1/releases/download", s.requireAuth(s.handleReleaseDownload))
 	mux.HandleFunc("/api/v1/machines", s.requireAuth(s.handleMachines))
 	mux.HandleFunc("/api/v1/machines/", s.requireAuth(s.handleMachineSub))
 	mux.HandleFunc("/api/v1/history", s.requireAuth(s.handleHistory))
@@ -50,7 +67,88 @@ func (s *Server) Routes() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	return mux
+	return withCORS(withGzip(mux))
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() interface{} {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	g.Header().Del("Content-Length")
+	g.Header().Set("Content-Encoding", "gzip")
+	g.Header().Add("Vary", "Accept-Encoding")
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	return g.gz.Write(p)
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// withGzip 对 JSON 接口自动开启低开销 gzip 压缩，跳过 WebSocket 与二进制安装包下载。
+func withGzip(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions || r.Method == http.MethodHead ||
+			strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
+			strings.HasPrefix(r.URL.Path, "/api/v1/releases/download") ||
+			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gz := gzipWriterPool.Get().(*gzip.Writer)
+		gz.Reset(w)
+		grw := &gzipResponseWriter{ResponseWriter: w, gz: gz}
+		defer func() {
+			if grw.wroteHeader {
+				_ = gz.Close()
+			}
+			gz.Reset(io.Discard)
+			gzipWriterPool.Put(gz)
+		}()
+		next.ServeHTTP(grw, r)
+	})
+}
+
+// withCORS 允许 Web 预览端或独立前端跨域携带令牌访问 REST 接口，WebSocket 升级请求透传不改写。
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Agent-Status-Key")
+			w.Header().Set("Access-Control-Max-Age", "86400")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -195,25 +293,6 @@ func (s *Server) handleMachineSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// GET /api/v1/machines/{id}/providers
-	if len(parts) == 2 && parts[1] == "providers" {
-		if r.Method != http.MethodGet {
-			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
-			return
-		}
-		app := r.URL.Query().Get("app")
-		if app == "" {
-			app = "all"
-		}
-		resp, err := s.Store.ListProviders(machineID, app)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
-		return
-	}
-
 	// POST /api/v1/machines/{id}/commands
 	if len(parts) == 2 && parts[1] == "commands" {
 		if r.Method != http.MethodPost {
@@ -251,30 +330,13 @@ func (s *Server) handleMachineSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) != 2 || parts[1] != "sessions" {
-		writeErr(w, http.StatusNotFound, "not_found", "use /api/v1/machines/{id}/sessions|providers|commands or PATCH /api/v1/machines/{id}")
+		writeErr(w, http.StatusNotFound, "not_found", "use /api/v1/machines/{id}/sessions|commands or PATCH /api/v1/machines/{id}")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"machine_id": machineID,
 		"sessions":   s.Store.ListSessions(machineID),
 	})
-}
-
-func (s *Server) handleProvidersReport(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
-		return
-	}
-	var req apitypes.ProvidersReportRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
-		return
-	}
-	if err := s.Store.ApplyProvidersReport(req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 }
 
 func (s *Server) handleCommandsPull(w http.ResponseWriter, r *http.Request) {
@@ -327,7 +389,6 @@ func (s *Server) handleCommandSub(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
-		cmd.Payload.APIKey = ""
 		s.log().Info("命令已完成",
 			"命令标识", cmd.ID,
 			"设备标识", cmd.MachineID,
@@ -351,7 +412,6 @@ func (s *Server) handleCommandSub(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "not_found", err.Error())
 			return
 		}
-		cmd.Payload.APIKey = ""
 		writeJSON(w, http.StatusOK, cmd)
 		return
 	}
@@ -418,6 +478,13 @@ func (s *Server) parseUsageQuery(r *http.Request) (apitypes.UsageQuery, string) 
 		}
 		q.To = t.UTC()
 	}
+	if tz := strings.TrimSpace(r.URL.Query().Get("tz_offset_min")); tz != "" {
+		n, err := strconv.Atoi(tz)
+		if err != nil {
+			return q, "invalid tz_offset_min (integer minutes)"
+		}
+		q.TZOffsetMin = n
+	}
 	if q.From.IsZero() && q.To.IsZero() {
 		// default: last 24h
 		now := time.Now().UTC()
@@ -453,6 +520,96 @@ func (s *Server) handleUsageBreakdown(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.Store.UsageBreakdown(q))
 }
 
+func (s *Server) handleUsageSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
+		return
+	}
+	machineID := strings.TrimSpace(r.URL.Query().Get("machine_id"))
+	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	if machineID == "" || sessionID == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_query", "machine_id and session_id required")
+		return
+	}
+	q := apitypes.SessionUsageQuery{
+		MachineID: machineID,
+		Agent:     strings.TrimSpace(r.URL.Query().Get("agent")),
+		SessionID: sessionID,
+	}
+	if tz := strings.TrimSpace(r.URL.Query().Get("tz_offset_min")); tz != "" {
+		n, err := strconv.Atoi(tz)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid tz_offset_min")
+			return
+		}
+		q.TZOffsetMin = n
+	}
+	writeJSON(w, http.StatusOK, s.Store.SessionUsage(q))
+}
+
+func (s *Server) handleSessionHistory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
+		return
+	}
+	qv := r.URL.Query()
+	q := apitypes.SessionHistoryQuery{
+		Query:           strings.TrimSpace(qv.Get("q")),
+		MachineID:       strings.TrimSpace(qv.Get("machine_id")),
+		Agent:           strings.TrimSpace(qv.Get("agent")),
+		Sort:            strings.TrimSpace(qv.Get("sort")),
+		RollupSubagents: true,
+		Limit:           30,
+	}
+	if raw := strings.TrimSpace(qv.Get("rollup_subagents")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid rollup_subagents")
+			return
+		}
+		q.RollupSubagents = b
+	}
+	if raw := strings.TrimSpace(qv.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid limit")
+			return
+		}
+		q.Limit = n
+	}
+	if raw := strings.TrimSpace(qv.Get("offset")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid offset")
+			return
+		}
+		q.Offset = n
+	}
+	if from := strings.TrimSpace(qv.Get("from")); from != "" {
+		t, err := time.Parse(time.RFC3339, from)
+		if err != nil {
+			t, err = time.Parse(time.RFC3339Nano, from)
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid from (use RFC3339)")
+			return
+		}
+		q.From = t.UTC()
+	}
+	if to := strings.TrimSpace(qv.Get("to")); to != "" {
+		t, err := time.Parse(time.RFC3339, to)
+		if err != nil {
+			t, err = time.Parse(time.RFC3339Nano, to)
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid to (use RFC3339)")
+			return
+		}
+		q.To = t.UTC()
+	}
+	writeJSON(w, http.StatusOK, s.Store.ListSessionHistory(q))
+}
+
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
@@ -461,11 +618,20 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	limit := 50
 	if q := r.URL.Query().Get("limit"); q != "" {
 		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			if n > 500 {
+				n = 500
+			}
 			limit = n
 		}
 	}
+	hq := apitypes.HistoryQuery{
+		Limit:     limit,
+		MachineID: strings.TrimSpace(r.URL.Query().Get("machine_id")),
+		Agent:     strings.TrimSpace(r.URL.Query().Get("agent")),
+		SessionID: strings.TrimSpace(r.URL.Query().Get("session_id")),
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"history": s.Store.ListHistory(limit),
+		"history": s.Store.ListHistoryFiltered(hq),
 	})
 }
 

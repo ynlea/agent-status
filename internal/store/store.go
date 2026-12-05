@@ -14,6 +14,8 @@ type Store interface {
 	RenameMachine(machineID, name string) (apitypes.Machine, error)
 	ListSessions(machineID string) []apitypes.Session
 	ListHistory(limit int) []apitypes.HistoryEntry
+	// ListHistoryFiltered returns newest-first history filtered by machine/agent/session.
+	ListHistoryFiltered(q apitypes.HistoryQuery) []apitypes.HistoryEntry
 	// Cleanup removes history older than maxAge and trims to maxCount; marks stale machines offline.
 	Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineAfter int64) (historyDeleted int, machinesOffline int)
 
@@ -21,8 +23,14 @@ type Store interface {
 	ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, duplicates int)
 	// UsageSummary aggregates metrics for the query window.
 	UsageSummary(q apitypes.UsageQuery) apitypes.UsageSummaryResponse
-	// UsageBreakdown aggregates metrics grouped by agent|model|machine|day.
+	// UsageBreakdown aggregates metrics grouped by agent|model|machine|day|hour|project|day_agent|hour_agent.
 	UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakdownResponse
+	// SessionUsage returns aggregated metrics, model breakdown, subagents, and bucketed timeline for a single session.
+	SessionUsage(q apitypes.SessionUsageQuery) apitypes.SessionUsageResponse
+	// ListSessionHistory returns paginated, searchable historical sessions across all agents.
+	ListSessionHistory(q apitypes.SessionHistoryQuery) apitypes.SessionHistoryResponse
+	// RebuildSessionRollups recomputes materialized session rollups from raw usage events.
+	RebuildSessionRollups() error
 
 	// LookupModelPrice resolves unit prices for cost estimation.
 	LookupModelPrice(model string) (ModelPrice, bool)
@@ -31,21 +39,21 @@ type Store interface {
 	// ListModelPrices returns a snapshot of known prices.
 	ListModelPrices() []ModelPrice
 
-	// ApplyProvidersReport replaces provider snapshots for the machine (per app).
-	ApplyProvidersReport(req apitypes.ProvidersReportRequest) error
-	// ListProviders returns cached snapshots; app empty or "all" returns every app.
-	ListProviders(machineID, app string) (apitypes.ProvidersListResponse, error)
-
 	// EnqueueCommand queues a remote command for a machine (FIFO).
 	EnqueueCommand(machineID string, req apitypes.EnqueueCommandRequest) (apitypes.MachineCommand, error)
 	// PullCommands leases up to limit queued commands (serial: at most one running per machine).
 	PullCommands(machineID string, limit int) ([]apitypes.MachineCommand, error)
-	// CompleteCommand records monitor result and strips api_key from stored payload.
+	// CompleteCommand records monitor command result.
 	CompleteCommand(id string, req apitypes.CommandResultRequest) (apitypes.MachineCommand, error)
 	// GetCommand returns a command by id.
 	GetCommand(id string) (apitypes.MachineCommand, error)
 	// ExpireCommands marks timed-out queued/running commands; returns how many flipped.
 	ExpireCommands(now time.Time) int
+
+	// CreatePairingToken generates a short-lived single-use pairing token (only hash stored).
+	CreatePairingToken(ttl time.Duration, label string) (rawToken string, expiresAt time.Time, err error)
+	// ConsumePairingToken atomically validates and marks a pairing token as used.
+	ConsumePairingToken(rawToken, machineID string) (ok bool, err error)
 
 	Close() error
 }

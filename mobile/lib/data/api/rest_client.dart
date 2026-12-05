@@ -141,9 +141,11 @@ class RestClient {
     String? model,
     String? groupBy,
   }) {
+    final tzOffsetMin = DateTime.now().timeZoneOffset.inMinutes;
     final q = <String, String>{
       'from': from.toUtc().toIso8601String(),
       'to': to.toUtc().toIso8601String(),
+      'tz_offset_min': '$tzOffsetMin',
     };
     if (machineId != null && machineId.isNotEmpty) {
       q['machine_id'] = machineId;
@@ -160,18 +162,83 @@ class RestClient {
     return _u(path).replace(queryParameters: q);
   }
 
-  Future<ProvidersListResponse> fetchProviders(
-    String machineId, {
-    String app = 'all',
+  /// 获取状态变更历史（可选按设备/代理/会话过滤）。
+  Future<List<HistoryEntry>> fetchHistory({
+    int limit = 60,
+    String? machineId,
+    String? agent,
+    String? sessionId,
   }) async {
-    final uri = _u(
-      '/api/v1/machines/${Uri.encodeComponent(machineId)}/providers',
-    ).replace(queryParameters: {'app': app});
+    final q = <String, String>{'limit': '$limit'};
+    if (machineId != null && machineId.isNotEmpty) q['machine_id'] = machineId;
+    if (agent != null && agent.isNotEmpty) q['agent'] = agent;
+    if (sessionId != null && sessionId.isNotEmpty) q['session_id'] = sessionId;
     final res = await http
-        .get(uri, headers: _headers)
+        .get(_u('/api/v1/history').replace(queryParameters: q), headers: _headers)
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
-    return ProvidersListResponse.fromJson(
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final list =
+        (body['history'] as List? ?? const []).cast<Map<String, dynamic>>();
+    return list.map(HistoryEntry.fromJson).toList();
+  }
+
+  /// 分页检索全量历史会话（支持关键词、设备、代理、时间窗、排序与子代理归并）。
+  Future<SessionHistoryPage> fetchSessionHistory({
+    String? query,
+    String? machineId,
+    String? agent,
+    DateTime? from,
+    DateTime? to,
+    String sort = 'last_at',
+    bool rollupSubagents = true,
+    int limit = 30,
+    int offset = 0,
+  }) async {
+    final q = <String, String>{
+      'sort': sort,
+      'rollup_subagents': rollupSubagents ? 'true' : 'false',
+      'limit': '$limit',
+      'offset': '$offset',
+    };
+    if (query != null && query.trim().isNotEmpty) q['q'] = query.trim();
+    if (machineId != null && machineId.isNotEmpty) q['machine_id'] = machineId;
+    if (agent != null && agent.isNotEmpty) q['agent'] = agent;
+    if (from != null) q['from'] = from.toUtc().toIso8601String();
+    if (to != null) q['to'] = to.toUtc().toIso8601String();
+    final res = await http
+        .get(
+          _u('/api/v1/sessions/history').replace(queryParameters: q),
+          headers: _headers,
+        )
+        .timeout(const Duration(seconds: 25));
+    _ensureOk(res);
+    return SessionHistoryPage.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
+  }
+
+  /// 获取单会话用量明细与时间趋势曲线。
+  Future<SessionUsageData> fetchSessionUsage({
+    required String machineId,
+    String? agent,
+    required String sessionId,
+  }) async {
+    final tzOffsetMin = DateTime.now().timeZoneOffset.inMinutes;
+    final q = <String, String>{
+      'machine_id': machineId,
+      'session_id': sessionId,
+      'tz_offset_min': '$tzOffsetMin',
+    };
+    if (agent != null && agent.isNotEmpty) q['agent'] = agent;
+    final res = await http
+        .get(
+          _u('/api/v1/usage/session').replace(queryParameters: q),
+          headers: _headers,
+        )
+        .timeout(const Duration(seconds: 20));
+    _ensureOk(res);
+    return SessionUsageData.fromJson(
       jsonDecode(res.body) as Map<String, dynamic>,
     );
   }
@@ -245,6 +312,60 @@ class RestClient {
       type: type,
       status: 'timed_out',
       errorMessage: '等待命令结果超时',
+    );
+  }
+
+  /// 生成 10 分钟一次性配对令牌及 Linux / Windows 安装命令。
+  Future<PairingTokenInfo> createPairingToken({
+    String label = '',
+    int ttlSeconds = 600,
+  }) async {
+    final res = await http
+        .post(
+          _u('/api/v1/pairing-tokens'),
+          headers: {
+            ..._headers,
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode({
+            if (label.trim().isNotEmpty) 'label': label.trim(),
+            'ttl_seconds': ttlSeconds,
+          }),
+        )
+        .timeout(const Duration(seconds: 20));
+    _ensureOk(res);
+    return PairingTokenInfo.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
+  }
+
+  /// 查询服务端缓存转发的最新监测端版本信息。
+  Future<ReleaseInfo> fetchLatestRelease({bool refresh = false}) async {
+    final uri = _u('/api/v1/releases/latest').replace(
+      queryParameters: refresh ? {'refresh': '1'} : null,
+    );
+    final res = await http
+        .get(uri, headers: _headers)
+        .timeout(const Duration(seconds: 25));
+    _ensureOk(res);
+    return ReleaseInfo.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
+  }
+
+  /// 下发监测端自身远程运维命令（self_update / get_usage_config / update_usage_config / rescan_usage）。
+  Future<MachineCommand> runMonitorCommand({
+    required String machineId,
+    required String type,
+    Map<String, dynamic> payload = const {},
+    Duration timeout = const Duration(seconds: 90),
+  }) {
+    return runCommandAndWait(
+      machineId: machineId,
+      app: 'monitor',
+      type: type,
+      payload: payload,
+      timeout: timeout,
     );
   }
 

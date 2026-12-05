@@ -7,13 +7,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/desktop/island_controller.dart';
 import '../../data/desktop/island_models.dart';
+import '../../domain/formatters.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
-import '../widgets/assets.dart';
+import '../widgets/common/brand_mark.dart';
 
-const _islandFg = Color(0xFFFFF8F3);
-const _islandMuted = Color(0xFFB8AAA0);
-const _islandDeep = Color(0xF21A1614);
+const _islandBg = Color(0xF60B0C10);
+const _islandSurface = Color(0xFF151821);
+const _islandBorder = Color(0xFF252A36);
+const _islandFg = Color(0xFFE6E8EE);
+const _islandMuted = Color(0xFF8B93A4);
 
 /// 主窗不再内嵌 Overlay。
 class DesktopIslandOverlay extends ConsumerWidget {
@@ -30,11 +33,17 @@ class DesktopIslandOverlay extends ConsumerWidget {
   }
 }
 
+/// 顶栏灵动岛主画布：
+/// 1. 微胶囊常驻态（呼吸点 + 状态数字徽标）
+/// 2. 悬停胶囊态（在线设备 · 进行中 · 今日用量与费用）
+/// 3. 克制微光描边播报态
+/// 4. 迷你指挥面板（状态一键过滤 + 今日消耗微条 + 一键打开主窗口 + 紧凑会话卡）
 class IslandSurface extends StatefulWidget {
   const IslandSurface({
     super.key,
     required this.viewModel,
     required this.onOpenSession,
+    this.onOpenMain,
     this.onHoverEnter,
     this.onHoverExit,
     this.onTap,
@@ -46,6 +55,7 @@ class IslandSurface extends StatefulWidget {
 
   final IslandViewModel viewModel;
   final void Function(Session session) onOpenSession;
+  final VoidCallback? onOpenMain;
   final VoidCallback? onHoverEnter;
   final VoidCallback? onHoverExit;
   final VoidCallback? onTap;
@@ -69,10 +79,9 @@ class _IslandSurfaceState extends State<IslandSurface>
     _lastPhase = widget.viewModel.phase;
     _enter = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 280),
+      duration: const Duration(milliseconds: 240),
     );
     if (widget.standalone) {
-      // 进岛：仅淡入，不做缩放位移，避免与条/胶囊形变叠成卡顿
       _enter.forward(from: 0);
     } else {
       _enter.value = 1;
@@ -129,9 +138,7 @@ class _IslandSurfaceState extends State<IslandSurface>
           ? (kIslandAnnounceWidth, kIslandAnnounceHeight)
           : (
               kIslandCardWidth,
-              vm.hasSessions
-                  ? (vm.sessions.length == 1 ? 150.0 : kIslandCardHeightList)
-                  : kIslandCardHeightEmpty,
+              vm.hasSessions ? kIslandCardHeightList : kIslandCardHeightEmpty,
             ),
     };
   }
@@ -142,9 +149,7 @@ class _IslandSurfaceState extends State<IslandSurface>
     if (!viewModel.isVisible) return const SizedBox.shrink();
 
     final size = _visualSize(viewModel);
-    final from = _lastPhase;
-    final to = viewModel.phase;
-    final duration = _morphDuration(from, to);
+    final duration = _morphDuration(_lastPhase, viewModel.phase);
 
     return Align(
       alignment: Alignment.topCenter,
@@ -165,7 +170,7 @@ class _IslandSurfaceState extends State<IslandSurface>
               alignment: Alignment.topCenter,
               clipBehavior: Clip.none,
               child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 160),
+                duration: const Duration(milliseconds: 150),
                 switchInCurve: Curves.easeOut,
                 switchOutCurve: Curves.easeIn,
                 transitionBuilder: (child, anim) =>
@@ -180,9 +185,9 @@ class _IslandSurfaceState extends State<IslandSurface>
                     viewModel: viewModel,
                     fillHost: widget.fillHost,
                     onOpenSession: widget.onOpenSession,
+                    onOpenMain: widget.onOpenMain,
                     onCollapse: widget.onCollapse,
-                    onAnnouncementFinished:
-                        widget.onAnnouncementFinished,
+                    onAnnouncementFinished: widget.onAnnouncementFinished,
                   ),
                 ),
               ),
@@ -198,9 +203,11 @@ class IslandSurfaceConnected extends ConsumerWidget {
   const IslandSurfaceConnected({
     super.key,
     required this.onOpenSession,
+    this.onOpenMain,
   });
 
   final void Function(Session session) onOpenSession;
+  final VoidCallback? onOpenMain;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -210,6 +217,7 @@ class IslandSurfaceConnected extends ConsumerWidget {
     return IslandSurface(
       viewModel: vm,
       onOpenSession: onOpenSession,
+      onOpenMain: onOpenMain,
       onHoverEnter: ctrl.onHoverEnter,
       onHoverExit: ctrl.onHoverExit,
       onTap: ctrl.onTap,
@@ -223,6 +231,7 @@ class _IslandBody extends StatelessWidget {
   const _IslandBody({
     required this.viewModel,
     required this.onOpenSession,
+    this.onOpenMain,
     this.onCollapse,
     this.onAnnouncementFinished,
     this.fillHost = false,
@@ -230,18 +239,17 @@ class _IslandBody extends StatelessWidget {
 
   final IslandViewModel viewModel;
   final void Function(Session session) onOpenSession;
+  final VoidCallback? onOpenMain;
   final VoidCallback? onCollapse;
   final VoidCallback? onAnnouncementFinished;
   final bool fillHost;
 
-  Color _stateColor(QingyaPalette c, SessionState? state) {
-    return switch (state) {
-      SessionState.confirm => c.confirm,
-      SessionState.working => c.working,
-      SessionState.done => c.done,
-      _ => const Color(0xFF8A7E76),
-    };
-  }
+  Color _stateColor(QingyaPalette c, SessionState? state) => switch (state) {
+        SessionState.confirm => c.confirm,
+        SessionState.working => c.working,
+        SessionState.done => c.done,
+        _ => _islandMuted,
+      };
 
   @override
   Widget build(BuildContext context) {
@@ -253,7 +261,11 @@ class _IslandBody extends StatelessWidget {
     );
 
     if (phase == IslandPhase.strip) {
-      return _Strip(accent: accent, fillHost: fillHost);
+      return _MicroCapsuleStrip(
+        viewModel: viewModel,
+        accent: accent,
+        fillHost: fillHost,
+      );
     }
 
     if (phase == IslandPhase.hover) {
@@ -273,48 +285,143 @@ class _IslandBody extends StatelessWidget {
       );
     }
 
-    return _CardPanel(
+    return _CommandPanel(
       viewModel: viewModel,
       accent: accent,
       fillHost: fillHost,
       onOpenSession: onOpenSession,
+      onOpenMain: onOpenMain,
       onCollapse: onCollapse,
     );
   }
 }
 
-class _Strip extends StatelessWidget {
-  const _Strip({required this.accent, this.fillHost = false});
+/// 精致微胶囊常驻态：带状态呼吸点、微缩标与待确认/工作中数字徽标。
+class _MicroCapsuleStrip extends StatelessWidget {
+  const _MicroCapsuleStrip({
+    required this.viewModel,
+    required this.accent,
+    this.fillHost = false,
+  });
 
+  final IslandViewModel viewModel;
   final Color accent;
   final bool fillHost;
 
   @override
   Widget build(BuildContext context) {
-    // 命中像素 = 细条本身；颜色代表当前最高优先级状态
-    return _GlowShell(
+    final c = context.qingya;
+    final confirm = viewModel.confirmCount;
+    final working = viewModel.workingCount;
+    final done = viewModel.doneCount;
+    final hasActive = confirm + working + done > 0;
+
+    return _PulseBorderShell(
       accent: accent,
-      intensity: 0.65,
-      pulse: true,
+      pulse: confirm > 0 || working > 0,
       borderRadius: BorderRadius.circular(999),
       child: Container(
         width: fillHost ? double.infinity : kIslandStripWidth,
         height: kIslandStripHeight,
+        padding: const EdgeInsets.symmetric(horizontal: 9),
         decoration: BoxDecoration(
+          color: _islandBg,
           borderRadius: BorderRadius.circular(999),
-          gradient: LinearGradient(
-            colors: [
-              Color.lerp(accent, Colors.white, 0.28)!,
-              accent,
-              Color.lerp(accent, _islandDeep, 0.28)!,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _PulseDot(color: viewModel.connected ? accent : _islandMuted),
+            const SizedBox(width: 7),
+            if (!viewModel.connected)
+              const Expanded(
+                child: Text(
+                  '未连接',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: _islandMuted,
+                  ),
+                ),
+              )
+            else if (!hasActive)
+              const Expanded(
+                child: Text(
+                  '轻芽 · 空闲',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: _islandMuted,
+                  ),
+                ),
+              )
+            else ...[
+              if (confirm > 0) ...[
+                _TinyCountBadge(color: c.confirm, count: confirm, label: '待'),
+                const SizedBox(width: 5),
+              ],
+              if (working > 0) ...[
+                _TinyCountBadge(color: c.working, count: working, label: '工'),
+                const SizedBox(width: 5),
+              ],
+              if (done > 0 && confirm == 0)
+                _TinyCountBadge(color: c.done, count: done, label: '完'),
+              const Spacer(),
+              Text(
+                IslandViewModel.formatLiveTokens(viewModel.todayTokens),
+                style: const TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w700,
+                  color: _islandMuted,
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
             ],
-          ),
+          ],
         ),
       ),
     );
   }
 }
 
+class _TinyCountBadge extends StatelessWidget {
+  const _TinyCountBadge({
+    required this.color,
+    required this.count,
+    required this.label,
+  });
+
+  final Color color;
+  final int count;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.2),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        '$label$count',
+        style: TextStyle(
+          fontSize: 9.5,
+          fontWeight: FontWeight.w700,
+          color: color,
+          height: 1.1,
+          fontFeatures: kTabularFigures,
+        ),
+      ),
+    );
+  }
+}
+
+/// 悬停胶囊态：展示在线设备、进行中任务、今日消耗与估算费用。
 class _HoverCapsule extends StatelessWidget {
   const _HoverCapsule({
     required this.viewModel,
@@ -328,35 +435,27 @@ class _HoverCapsule extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 与 App 常驻监听通知同文案：x 台在线 · x 个进行中任务 · 172M
-    final summary = viewModel.connected
-        ? viewModel.liveSummaryLine
-        : '轻芽 · 未连接';
+    final summary =
+        viewModel.connected ? viewModel.liveSummaryLine : '轻芽 · 未连接';
+    final costText = viewModel.todayCostUsd == null
+        ? null
+        : formatUsd(viewModel.todayCostUsd);
 
-    return _GlowShell(
+    return _PulseBorderShell(
       accent: accent,
-      intensity: 0.7,
-      pulse: true,
+      pulse: viewModel.confirmCount > 0,
       borderRadius: BorderRadius.circular(999),
       child: Container(
         width: fillHost ? double.infinity : kIslandHoverWidth,
         height: kIslandHoverHeight,
         padding: const EdgeInsets.symmetric(horizontal: 12),
         decoration: BoxDecoration(
+          color: _islandBg,
           borderRadius: BorderRadius.circular(999),
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              const Color(0xF02C2420),
-              Color.lerp(const Color(0xF02C2420), accent, 0.22)!,
-            ],
-          ),
-          border: Border.all(color: accent.withValues(alpha: 0.45)),
         ),
         child: Row(
           children: [
-            _AppBadge(accent: accent, size: 26),
+            _AppBadge(accent: accent, size: 24),
             const SizedBox(width: 10),
             Expanded(
               child: Text(
@@ -367,9 +466,36 @@ class _HoverCapsule extends StatelessWidget {
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
                   color: _islandFg,
+                  fontFeatures: kTabularFigures,
                   height: 1.15,
                 ),
               ),
+            ),
+            if (costText != null) ...[
+              const SizedBox(width: 6),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: _islandSurface,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  costText,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    color: _islandMuted,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(width: 4),
+            const Icon(
+              Icons.keyboard_arrow_down_rounded,
+              size: 16,
+              color: _islandMuted,
             ),
           ],
         ),
@@ -378,6 +504,7 @@ class _HoverCapsule extends StatelessWidget {
   }
 }
 
+/// 通知播报态：克制的状态色外缘微光描边 + 清晰分层文字，去掉遮字的整条扫光。
 class _AnnouncementCard extends StatefulWidget {
   const _AnnouncementCard({
     required this.announcement,
@@ -396,9 +523,8 @@ class _AnnouncementCard extends StatefulWidget {
 }
 
 class _AnnouncementCardState extends State<_AnnouncementCard>
-    with TickerProviderStateMixin {
+    with SingleTickerProviderStateMixin {
   late final AnimationController _marquee;
-  late final AnimationController _sweep;
   final _textKey = GlobalKey();
   double _textWidth = 0;
   double _viewWidth = 0;
@@ -410,10 +536,6 @@ class _AnnouncementCardState extends State<_AnnouncementCard>
   void initState() {
     super.initState();
     _marquee = AnimationController(vsync: this);
-    _sweep = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1800),
-    )..repeat();
     WidgetsBinding.instance.addPostFrameCallback((_) => _measureAndRun());
   }
 
@@ -433,14 +555,13 @@ class _AnnouncementCardState extends State<_AnnouncementCard>
     _viewWidth = (widget.fillHost
             ? math.min(MediaQuery.sizeOf(context).width, kIslandAnnounceWidth)
             : kIslandAnnounceWidth) -
-        78;
+        84;
     final overflow = (_textWidth - _viewWidth).clamp(0.0, 4000.0);
     _needsMarquee = overflow > 1;
     setState(() {});
 
     _finishTimer?.cancel();
     _marquee.stop();
-    // 总展示时长固定；溢出才左右滚
     const totalMs = kIslandAnnounceSeconds * 1000;
     _finishTimer = Timer(const Duration(milliseconds: totalMs), () {
       if (_finished || !mounted) return;
@@ -457,72 +578,71 @@ class _AnnouncementCardState extends State<_AnnouncementCard>
   void dispose() {
     _finishTimer?.cancel();
     _marquee.dispose();
-    _sweep.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final a = widget.announcement;
-    final baseA = const Color(0xF02C2420);
-    final baseB = Color.lerp(baseA, widget.accent, 0.28)!;
-
-    // 与悬停胶囊同款：矮胶囊 + 从左到右循环脉冲光
-    return _GlowShell(
+    return _PulseBorderShell(
       accent: widget.accent,
-      intensity: 0.85,
-      pulse: false,
-      borderRadius: BorderRadius.circular(999),
-      child: AnimatedBuilder(
-        animation: _sweep,
-        builder: (context, child) {
-          final t = _sweep.value;
-          // 光带从左扫到右，循环
-          final x = -1.2 + t * 2.4;
-          return Container(
-            width: widget.fillHost ? double.infinity : kIslandAnnounceWidth,
-            height: kIslandAnnounceHeight,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(999),
-              gradient: LinearGradient(
-                begin: Alignment(x - 0.55, 0),
-                end: Alignment(x + 0.55, 0),
-                colors: [
-                  baseA,
-                  baseB,
-                  Color.lerp(widget.accent, Colors.white, 0.55)!
-                      .withValues(alpha: 0.85),
-                  baseB,
-                  baseA,
-                ],
-                stops: const [0.0, 0.35, 0.5, 0.65, 1.0],
-              ),
-              border: Border.all(color: widget.accent.withValues(alpha: 0.5)),
-            ),
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: child,
-          );
-        },
+      pulse: true,
+      borderRadius: BorderRadius.circular(18),
+      child: Container(
+        width: widget.fillHost ? double.infinity : kIslandAnnounceWidth,
+        height: kIslandAnnounceHeight,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        decoration: BoxDecoration(
+          color: _islandBg,
+          borderRadius: BorderRadius.circular(18),
+        ),
         child: Row(
           children: [
-            _AppBadge(accent: widget.accent, size: 26, glowing: true),
+            _AppBadge(accent: widget.accent, size: 28, glowing: true),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    '${a.state.labelZh} · ${a.machineName} · ${a.agentLabel} · ${a.projectLabel}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: widget.accent,
-                      height: 1.15,
-                    ),
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: widget.accent.withValues(alpha: 0.2),
+                          borderRadius: BorderRadius.circular(5),
+                        ),
+                        child: Text(
+                          a.state.labelZh,
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: widget.accent,
+                            height: 1.1,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '${a.machineName} · ${a.agentLabel} · ${a.projectLabel}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: _islandFg,
+                            height: 1.15,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
+                  const SizedBox(height: 3),
                   ClipRect(
                     child: SizedBox(
                       height: 16,
@@ -568,11 +688,13 @@ class _AnnouncementCardState extends State<_AnnouncementCard>
   }
 }
 
-class _CardPanel extends StatelessWidget {
-  const _CardPanel({
+/// 迷你指挥面板展开态：状态胶囊一键过滤 + 今日消耗微条 + 一键打开主窗 + 紧凑会话列表。
+class _CommandPanel extends StatefulWidget {
+  const _CommandPanel({
     required this.viewModel,
     required this.accent,
     required this.onOpenSession,
+    this.onOpenMain,
     this.onCollapse,
     this.fillHost = false,
   });
@@ -580,170 +702,279 @@ class _CardPanel extends StatelessWidget {
   final IslandViewModel viewModel;
   final Color accent;
   final void Function(Session session) onOpenSession;
+  final VoidCallback? onOpenMain;
   final VoidCallback? onCollapse;
   final bool fillHost;
 
   @override
-  Widget build(BuildContext context) {
-    final sessions = viewModel.sessions;
-    final height = sessions.isEmpty
-        ? kIslandCardHeightEmpty
-        : (sessions.length == 1 ? 148.0 : kIslandCardHeightList);
+  State<_CommandPanel> createState() => _CommandPanelState();
+}
 
-    return _GlowShell(
-      accent: accent,
-      intensity: 0.5,
+class _CommandPanelState extends State<_CommandPanel> {
+  SessionState? _filter; // null = 全部
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final vm = widget.viewModel;
+    final all = vm.sessions;
+    final visible = _filter == null
+        ? all
+        : all.where((s) => s.state == _filter).toList();
+    final height = all.isEmpty ? kIslandCardHeightEmpty : kIslandCardHeightList;
+
+    final todayTokensText = IslandViewModel.formatLiveTokens(vm.todayTokens);
+    final costText =
+        vm.todayCostUsd == null ? null : formatUsd(vm.todayCostUsd);
+
+    return _PulseBorderShell(
+      accent: widget.accent,
       pulse: false,
-      borderRadius: BorderRadius.circular(22),
+      borderRadius: BorderRadius.circular(18),
       child: Container(
-        width: fillHost ? double.infinity : kIslandCardWidth,
+        width: widget.fillHost ? double.infinity : kIslandCardWidth,
         height: height,
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(22),
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              const Color(0xF22A2420),
-              Color.lerp(const Color(0xF22A2420), accent, 0.14)!,
-            ],
-          ),
-          border: Border.all(color: accent.withValues(alpha: 0.38)),
+          color: _islandBg,
+          borderRadius: BorderRadius.circular(18),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            // 顶栏：品牌 + 实时摘要 + 打开主窗 + 收起
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 6, 8),
+              padding: const EdgeInsets.fromLTRB(12, 10, 8, 8),
               child: Row(
                 children: [
-                  _AppBadge(accent: accent, size: 30),
-                  const SizedBox(width: 10),
+                  _AppBadge(accent: widget.accent, size: 26),
+                  const SizedBox(width: 9),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        Row(
+                          children: [
+                            const Text(
+                              '轻芽指挥台',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: _islandFg,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Container(
+                              width: 6,
+                              height: 6,
+                              decoration: BoxDecoration(
+                                color: vm.connected ? c.online : c.offline,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                          ],
+                        ),
                         Text(
-                          sessions.isEmpty ? '轻芽' : '会话列表',
+                          '${vm.onlineMachines} 台在线 · 今日 $todayTokensText${costText != null ? ' · $costText' : ''}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w700,
-                            color: _islandFg,
-                          ),
-                        ),
-                        Text(
-                          sessions.isEmpty
-                              ? (viewModel.connected ? '暂无活跃会话' : '未连接')
-                              : '${sessions.length} 个活跃',
-                          style: const TextStyle(
-                            fontSize: 11.5,
+                            fontSize: 10.5,
                             color: _islandMuted,
+                            fontFeatures: kTabularFigures,
                           ),
                         ),
                       ],
                     ),
                   ),
-                  if (onCollapse != null)
+                  if (widget.onOpenMain != null)
+                    TextButton.icon(
+                      onPressed: widget.onOpenMain,
+                      style: TextButton.styleFrom(
+                        foregroundColor: _islandFg,
+                        backgroundColor: _islandSurface,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
+                        minimumSize: const Size(0, 26),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(7),
+                        ),
+                      ),
+                      icon: const Icon(Icons.open_in_new_rounded, size: 12),
+                      label: const Text(
+                        '主窗',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  if (widget.onCollapse != null)
                     IconButton(
                       visualDensity: VisualDensity.compact,
-                      onPressed: onCollapse,
+                      onPressed: widget.onCollapse,
                       icon: const Icon(
                         Icons.keyboard_arrow_up_rounded,
                         color: _islandMuted,
-                        size: 20,
+                        size: 18,
                       ),
                     ),
                 ],
               ),
             ),
-            Container(height: 1, color: Colors.white.withValues(alpha: 0.06)),
+            // 状态一键过滤条
+            if (all.isNotEmpty) ...[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                child: Row(
+                  children: [
+                    _IslandFilterChip(
+                      label: '全部',
+                      count: all.length,
+                      selected: _filter == null,
+                      color: c.primary,
+                      onTap: () => setState(() => _filter = null),
+                    ),
+                    const SizedBox(width: 6),
+                    _IslandFilterChip(
+                      label: '待确认',
+                      count: vm.confirmCount,
+                      selected: _filter == SessionState.confirm,
+                      color: c.confirm,
+                      onTap: () =>
+                          setState(() => _filter = SessionState.confirm),
+                    ),
+                    const SizedBox(width: 6),
+                    _IslandFilterChip(
+                      label: '工作中',
+                      count: vm.workingCount,
+                      selected: _filter == SessionState.working,
+                      color: c.working,
+                      onTap: () =>
+                          setState(() => _filter = SessionState.working),
+                    ),
+                    const SizedBox(width: 6),
+                    _IslandFilterChip(
+                      label: '完成',
+                      count: vm.doneCount,
+                      selected: _filter == SessionState.done,
+                      color: c.done,
+                      onTap: () => setState(() => _filter = SessionState.done),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            Container(height: 1, color: _islandBorder),
+            // 会话列表区
             Expanded(
-              child: sessions.isEmpty
-                  ? const Center(
+              child: visible.isEmpty
+                  ? Center(
                       child: Text(
-                        '有会话变化时会在这里提醒',
-                        style: TextStyle(fontSize: 12, color: _islandMuted),
+                        all.isEmpty ? '当前没有活跃会话，有新动态时会立即提醒' : '该状态下暂无会话',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: _islandMuted,
+                        ),
                       ),
                     )
                   : ListView.separated(
                       padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
-                      itemCount: sessions.length.clamp(0, 6),
+                      itemCount: visible.length.clamp(0, 8),
                       separatorBuilder: (_, __) => const SizedBox(height: 6),
                       itemBuilder: (context, i) {
-                        final s = sessions[i];
+                        final s = visible[i];
                         final ann = IslandAnnouncement.fromSession(s);
-                        final color = switch (s.state) {
-                          SessionState.confirm => context.qingya.confirm,
-                          SessionState.working => context.qingya.working,
-                          SessionState.done => context.qingya.done,
-                          _ => _islandMuted,
-                        };
+                        final color = c.stateColor(s.state);
                         return Material(
-                          color: Colors.white.withValues(alpha: 0.05),
-                          borderRadius: BorderRadius.circular(12),
+                          color: _islandSurface,
+                          borderRadius: BorderRadius.circular(10),
+                          clipBehavior: Clip.antiAlias,
                           child: InkWell(
-                            borderRadius: BorderRadius.circular(12),
-                            onTap: () => onOpenSession(s),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 8,
-                              ),
+                            onTap: () => widget.onOpenSession(s),
+                            child: IntrinsicHeight(
                               child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  Container(
-                                    width: 8,
-                                    height: 8,
-                                    decoration: BoxDecoration(
-                                      color: color,
-                                      shape: BoxShape.circle,
-                                      boxShadow: [
-                                        BoxShadow(
-                                          color: color.withValues(alpha: 0.55),
-                                          blurRadius: 6,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
+                                  Container(width: 3, color: color),
                                   Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          [
-                                            ann.state.labelZh,
-                                            ann.machineName,
-                                            ann.agentLabel,
-                                            ann.projectLabel,
-                                          ].join(' · '),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.w700,
-                                            color: _islandFg,
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 7,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Row(
+                                                  children: [
+                                                    Text(
+                                                      ann.state.labelZh,
+                                                      style: TextStyle(
+                                                        fontSize: 10.5,
+                                                        fontWeight:
+                                                            FontWeight.w700,
+                                                        color: color,
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 5),
+                                                    Expanded(
+                                                      child: Text(
+                                                        '${ann.machineName} · ${ann.agentLabel} · ${ann.projectLabel}',
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: const TextStyle(
+                                                          fontSize: 10.5,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                          color: _islandFg,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 4),
+                                                    Text(
+                                                      formatDurationShort(
+                                                        s.startedAt,
+                                                      ),
+                                                      style: const TextStyle(
+                                                        fontSize: 10,
+                                                        color: _islandMuted,
+                                                        fontFeatures:
+                                                            kTabularFigures,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                                const SizedBox(height: 2),
+                                                Text(
+                                                  ann.prompt,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: const TextStyle(
+                                                    fontSize: 11,
+                                                    color: _islandMuted,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
                                           ),
-                                        ),
-                                        Text(
-                                          ann.prompt,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontSize: 11,
+                                          const SizedBox(width: 4),
+                                          const Icon(
+                                            Icons.chevron_right_rounded,
+                                            size: 15,
                                             color: _islandMuted,
                                           ),
-                                        ),
-                                      ],
+                                        ],
+                                      ),
                                     ),
-                                  ),
-                                  const Icon(
-                                    Icons.chevron_right_rounded,
-                                    size: 16,
-                                    color: _islandMuted,
                                   ),
                                 ],
                               ),
@@ -760,27 +991,143 @@ class _CardPanel extends StatelessWidget {
   }
 }
 
-/// 主题色光晕壳：柔和外发光，可选呼吸脉冲。
-class _GlowShell extends StatefulWidget {
-  const _GlowShell({
+class _IslandFilterChip extends StatelessWidget {
+  const _IslandFilterChip({
+    required this.label,
+    required this.count,
+    required this.selected,
+    required this.color,
+    required this.onTap,
+  });
+
+  final String label;
+  final int count;
+  final bool selected;
+  final Color color;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: Material(
+        color: selected ? color.withValues(alpha: 0.22) : _islandSurface,
+        borderRadius: BorderRadius.circular(7),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(7),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(7),
+              border: Border.all(
+                color: selected
+                    ? color.withValues(alpha: 0.55)
+                    : _islandBorder,
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                    color: selected ? color : _islandMuted,
+                  ),
+                ),
+                const SizedBox(width: 3),
+                Text(
+                  '$count',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    color: selected ? color : _islandFg,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PulseDot extends StatefulWidget {
+  const _PulseDot({required this.color});
+
+  final Color color;
+
+  @override
+  State<_PulseDot> createState() => _PulseDotState();
+}
+
+class _PulseDotState extends State<_PulseDot>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1400),
+    )..repeat(reverse: true);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (_, __) {
+        final glow = 0.25 + 0.45 * _ctrl.value;
+        return Container(
+          width: 7,
+          height: 7,
+          decoration: BoxDecoration(
+            color: widget.color,
+            shape: BoxShape.circle,
+            boxShadow: [
+              BoxShadow(
+                color: widget.color.withValues(alpha: glow),
+                blurRadius: 6,
+                spreadRadius: 1,
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// 克制微光描边壳：只做精细 1px 描边与轻微外阴影，避免炫目遮字。
+class _PulseBorderShell extends StatefulWidget {
+  const _PulseBorderShell({
     required this.accent,
     required this.child,
     required this.borderRadius,
-    this.intensity = 0.6,
     this.pulse = false,
   });
 
   final Color accent;
   final Widget child;
   final BorderRadius borderRadius;
-  final double intensity;
   final bool pulse;
 
   @override
-  State<_GlowShell> createState() => _GlowShellState();
+  State<_PulseBorderShell> createState() => _PulseBorderShellState();
 }
 
-class _GlowShellState extends State<_GlowShell>
+class _PulseBorderShellState extends State<_PulseBorderShell>
     with SingleTickerProviderStateMixin {
   AnimationController? _pulse;
 
@@ -796,7 +1143,7 @@ class _GlowShellState extends State<_GlowShell>
   }
 
   @override
-  void didUpdateWidget(covariant _GlowShell oldWidget) {
+  void didUpdateWidget(covariant _PulseBorderShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.pulse && _pulse == null) {
       _pulse = AnimationController(
@@ -818,42 +1165,38 @@ class _GlowShellState extends State<_GlowShell>
   @override
   Widget build(BuildContext context) {
     Widget shell(double t) {
-      final i = widget.intensity * (0.75 + 0.25 * t);
-      return DecoratedBox(
+      final borderAlpha = widget.pulse ? (0.38 + 0.34 * t) : 0.32;
+      return Container(
         decoration: BoxDecoration(
           borderRadius: widget.borderRadius,
+          border: Border.all(
+            color: widget.accent.withValues(alpha: borderAlpha),
+            width: 1,
+          ),
           boxShadow: [
             BoxShadow(
-              color: widget.accent.withValues(alpha: 0.22 * i),
-              blurRadius: 18 + 10 * i,
-              spreadRadius: 0.5,
-              offset: const Offset(0, 4),
-            ),
-            BoxShadow(
-              color: widget.accent.withValues(alpha: 0.12 * i),
-              blurRadius: 28 + 12 * i,
-              spreadRadius: 1,
-              offset: const Offset(0, 8),
-            ),
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.28),
-              blurRadius: 14,
+              color: Colors.black.withValues(alpha: 0.36),
+              blurRadius: 16,
               offset: const Offset(0, 6),
             ),
+            if (widget.pulse)
+              BoxShadow(
+                color: widget.accent.withValues(alpha: 0.14 + 0.12 * t),
+                blurRadius: 14,
+                offset: const Offset(0, 2),
+              ),
           ],
         ),
+        clipBehavior: Clip.antiAlias,
         child: widget.child,
       );
     }
 
-    final controller = _pulse;
-    if (controller == null) return shell(1);
+    final ctrl = _pulse;
+    if (ctrl == null) return shell(0.5);
     return AnimatedBuilder(
-      animation: controller,
-      builder: (context, _) {
-        final t = Curves.easeInOut.transform(controller.value);
-        return shell(t);
-      },
+      animation: ctrl,
+      builder: (_, __) => shell(Curves.easeInOut.transform(ctrl.value)),
     );
   }
 }
@@ -876,26 +1219,18 @@ class _AppBadge extends StatelessWidget {
       height: size,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        border: Border.all(color: accent.withValues(alpha: 0.55)),
-        boxShadow: [
-          BoxShadow(
-            color: accent.withValues(alpha: glowing ? 0.45 : 0.2),
-            blurRadius: glowing ? 12 : 6,
-          ),
-        ],
+        border: Border.all(color: accent.withValues(alpha: 0.5)),
+        boxShadow: glowing
+            ? [
+                BoxShadow(
+                  color: accent.withValues(alpha: 0.35),
+                  blurRadius: 8,
+                ),
+              ]
+            : null,
       ),
       clipBehavior: Clip.antiAlias,
-      child: Image.asset(
-        QingyaAssets.catAppIcon,
-        fit: BoxFit.cover,
-        filterQuality: FilterQuality.high,
-        errorBuilder: (_, __, ___) => Image.asset(
-          QingyaAssets.catBrandAvatarV3,
-          fit: BoxFit.cover,
-          filterQuality: FilterQuality.high,
-        ),
-      ),
+      child: QingyaBrandMark(size: size, monochrome: !glowing),
     );
   }
 }
-

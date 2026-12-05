@@ -21,14 +21,16 @@ param(
 
     [switch]$Yes,
     [string]$Version = 'latest',
+    [Alias('Server')]
     [string]$ServerUrl = '',
     [string]$Key = '',
+    [string]$PairToken = '',
+    [switch]$FromServer,
     [string]$Addr = ':29125',
     [switch]$NoInitAgents,
     [switch]$NoEnable,
     [string]$LocalBin = '',
     [switch]$ForceConfig,
-    [switch]$InstallCcSwitch,
     [switch]$Purge,
     [switch]$ConfirmRebuildUsage,
     [string[]]$Set = @()
@@ -286,6 +288,41 @@ function Install-Binary([string]$RoleName) {
         return
     }
 
+    if ($FromServer) {
+        if (-not $ServerUrl) { Die '-FromServer 需要指定 -ServerUrl（或 -Server）' }
+        if (-not $Key) { Die '-FromServer 需要密钥或 -PairToken' }
+        $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'amd64' }
+        $asset = "agent-status-$RoleName-windows-$arch.exe"
+        $url = "$($ServerUrl.TrimEnd('/'))/api/v1/releases/download?version=$Version&os=windows&arch=$arch&component=$RoleName"
+        $tmp = Join-Path $env:TEMP $asset
+        Write-Host ("  {0,-10} {1}  " -f '资源', $asset) -NoNewline -ForegroundColor DarkGray
+        Write-Host "(server:$Version)" -ForegroundColor Magenta
+        $headers = @{ 'Authorization' = "Bearer $Key"; 'User-Agent' = 'agent-status-installer' }
+        $resp = Invoke-WebRequest -Uri $url -Headers $headers -OutFile $tmp -PassThru -UseBasicParsing
+        $expectedSha = ''
+        if ($resp -and $resp.Headers -and $resp.Headers['X-Content-SHA256']) {
+            $expectedSha = ([string]$resp.Headers['X-Content-SHA256']).Trim().ToLower()
+        }
+        if ($expectedSha) {
+            $actualSha = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLower()
+            if ($actualSha -ne $expectedSha) {
+                Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+                Die "下载文件 SHA256 校验失败: 期望 $expectedSha 实际 $actualSha"
+            }
+            Write-Ok 'SHA256 校验通过'
+        }
+        if (Test-Path $dest) {
+            Copy-Item $dest "$dest.bak" -Force -ErrorAction SilentlyContinue
+            Write-Info "已备份 $(Format-PrettyPath "$dest.bak")"
+        }
+        Stop-RoleProcesses $RoleName
+        Copy-BinaryWithRetry $tmp $dest
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        Write-PathLine '安装到' $dest
+        Write-Ok '二进制就绪（服务端转发）'
+        return
+    }
+
     $tag = Get-ReleaseTag
     $asset = if ($RoleName -eq 'server') {
         'agent-status-server-windows-amd64.exe'
@@ -360,149 +397,16 @@ AGENT_STATUS_DB=$db
     Write-PathLine '写入' $path; Write-Ok '配置已就绪'
 }
 
-function Find-CcSwitchBin {
-    $candidates = @()
-    try {
-        $cmd = Get-Command cc-switch.exe -ErrorAction SilentlyContinue
-        if (-not $cmd) { $cmd = Get-Command cc-switch -ErrorAction SilentlyContinue }
-        if ($cmd -and $cmd.Source) { $candidates += [string]$cmd.Source }
-    } catch {}
-    if ($env:LOCALAPPDATA) {
-        $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\cc-switch-cli\cc-switch.exe')
-    }
-    if ($env:USERPROFILE) {
-        $candidates += (Join-Path $env:USERPROFILE 'AppData\Local\Programs\cc-switch-cli\cc-switch.exe')
-        $candidates += (Join-Path $env:USERPROFILE '.local\bin\cc-switch.exe')
-        $candidates += (Join-Path $env:USERPROFILE 'bin\cc-switch.exe')
-    }
-    foreach ($c in $candidates) {
-        if ($c -and (Test-Path -LiteralPath $c)) { return $c }
-    }
-    return ''
-}
-
-function Find-CcSwitchDb {
-    if ($env:USERPROFILE) {
-        $p = Join-Path $env:USERPROFILE '.cc-switch\cc-switch.db'
-        if (Test-Path -LiteralPath $p) { return $p }
-    }
-    return ''
-}
-
-# 探测并补写 cc-switch 路径（新建与保留旧配置都会跑）。
-
-function Install-CcSwitchCLI {
-    Write-Step '安装 cc-switch-cli'
-    $api = 'https://api.github.com/repos/SaladDay/cc-switch-cli/releases/latest'
-    try {
-        $rel = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'agent-status-install' }
-    } catch {
-        Die "无法获取 cc-switch-cli 发布信息: $_"
-    }
-    $tag = [string]$rel.tag_name
-    $asset = $rel.assets | Where-Object { $_.name -match 'windows-x64\.zip$' } | Select-Object -First 1
-    if (-not $asset) { Die '未找到 windows-x64 发布资产' }
-    $url = [string]$asset.browser_download_url
-    $tmp = Join-Path $env:TEMP ("cc-switch-cli-{0}.zip" -f $tag)
-    $dest = if ($env:LOCALAPPDATA) {
-        Join-Path $env:LOCALAPPDATA 'Programs\cc-switch-cli'
-    } else {
-        Join-Path $env:USERPROFILE 'AppData\Local\Programs\cc-switch-cli'
-    }
-    Write-Kv '版本' $tag
-    Write-Kv '目标' $dest
-    Write-Info "下载 $($asset.name) ..."
-    Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
-    if (Test-Path $dest) {
-        Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
-    }
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    Expand-Archive -Path $tmp -DestinationPath $dest -Force
-    # zip 可能带一层目录
-    $exe = Get-ChildItem -Path $dest -Recurse -Filter 'cc-switch.exe' -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if (-not $exe) { Die '解压后未找到 cc-switch.exe' }
-    # 若在子目录，提升到 dest 根
-    if ($exe.DirectoryName -ne $dest) {
-        Copy-Item $exe.FullName (Join-Path $dest 'cc-switch.exe') -Force
-    }
-    $final = Join-Path $dest 'cc-switch.exe'
-    if (-not (Test-Path $final)) { $final = $exe.FullName }
-    Write-Kv 'cc-switch' $final
-    try {
-        $ver = & $final --version 2>$null
-        if ($ver) { Write-Kv '版本探测' ("$ver".Trim()) }
-    } catch {}
-    Write-Ok "cc-switch-cli 已安装 ($tag)"
-    return $final
-}
-
-function Ensure-MonitorCcSwitch {
-    $path = Join-Path $ConfigDir 'monitor.json'
-    if (-not (Test-Path $path)) { return }
-
-    try {
-        $j = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
-    } catch {
-        Write-Warn "无法解析 monitor.json，跳过 cc-switch 探测"
-        return
-    }
-
-    $changed = $false
-    $bin = ''
-    if ($j.PSObject.Properties.Name -contains 'cc_switch_bin') {
-        $bin = [string]$j.cc_switch_bin
-    }
-    if ([string]::IsNullOrWhiteSpace($bin)) {
-        $found = Find-CcSwitchBin
-        if ($found) {
-            $j | Add-Member -NotePropertyName cc_switch_bin -NotePropertyValue $found -Force
-            $bin = $found
-            $changed = $true
-        }
-    }
-
-    $db = ''
-    if ($j.PSObject.Properties.Name -contains 'cc_switch_db') {
-        $db = [string]$j.cc_switch_db
-    }
-    if ([string]::IsNullOrWhiteSpace($db)) {
-        $foundDb = Find-CcSwitchDb
-        if ($foundDb) {
-            $j | Add-Member -NotePropertyName cc_switch_db -NotePropertyValue $foundDb -Force
-            $db = $foundDb
-            $changed = $true
-        }
-    }
-
-    if ($changed) {
-        Write-Utf8NoBom $path ($j | ConvertTo-Json)
-        Write-PathLine '已写入 cc-switch' $path
-    }
-
-    if ($bin) {
-        Write-Kv 'cc-switch' $bin
-    } else {
-        Write-Kv 'cc-switch' '未发现（切换供应商需安装 CLI，或手动配置 cc_switch_bin）'
-    }
-    if ($db) {
-        Write-Kv 'cc-switch.db' $db
-    }
-}
-
 function Write-MonitorJson([string]$Url, [string]$KeyValue) {
     $path = Join-Path $ConfigDir 'monitor.json'
     if ((Test-Path $path) -and -not $ForceConfig) {
         Write-PathLine '保留配置' $path
-        Ensure-MonitorCcSwitch
         return
     }
     if (Test-Path $path) {
         Copy-Item $path ("$path.bak-{0:yyyyMMddHHmmss}" -f (Get-Date)) -Force
     }
     $machine = $env:COMPUTERNAME
-    $bin = Find-CcSwitchBin
-    $db = Find-CcSwitchDb
     $obj = [ordered]@{
         server_url           = $Url
         key                  = $KeyValue
@@ -514,12 +418,8 @@ function Write-MonitorJson([string]$Url, [string]$KeyValue) {
         codex_sessions_dir   = ''
         state_file           = ''
     }
-    if ($bin) { $obj['cc_switch_bin'] = $bin }
-    if ($db) { $obj['cc_switch_db'] = $db }
     Write-Utf8NoBom $path ($obj | ConvertTo-Json)
     Write-PathLine '写入' $path
-    if ($bin) { Write-Kv 'cc-switch' $bin } else { Write-Kv 'cc-switch' '未发现（可稍后写入 cc_switch_bin）' }
-    if ($db) { Write-Kv 'cc-switch.db' $db }
     Write-Ok '配置已就绪'
 }
 
@@ -784,9 +684,6 @@ function Show-Status {
             if ($hostName) { Write-Kv '机器' $hostName }
             if ($j.platform) { Write-Kv '平台' $j.platform }
             Write-Kv 'KEY' '****'
-            if ($j.cc_switch_bin) { Write-Kv 'cc-switch' $j.cc_switch_bin }
-            else { Write-Kv 'cc-switch' '未配置（将尝试自动探测）' }
-            if ($j.cc_switch_db) { Write-Kv 'cc-switch.db' $j.cc_switch_db }
         }
     }
     Write-Host ""
@@ -806,7 +703,32 @@ function Get-ExistingServerKey {
     return ''
 }
 
+function Invoke-PairingExchange {
+    if ([string]::IsNullOrWhiteSpace($PairToken)) { return }
+    if ([string]::IsNullOrWhiteSpace($ServerUrl)) { Die '使用 -PairToken 时必须同时指定 -ServerUrl（或 -Server）' }
+    if ([string]::IsNullOrWhiteSpace($Role)) { $script:Role = 'monitor' }
+    $script:Yes = $true
+    $script:ForceConfig = $true
+    $uri = "$($ServerUrl.TrimEnd('/'))/api/v1/pairing/exchange"
+    $body = @{
+        token        = $PairToken.Trim()
+        machine_name = $env:COMPUTERNAME
+        platform     = 'windows'
+    } | ConvertTo-Json -Compress
+    try {
+        $resp = Invoke-RestMethod -Method Post -Uri $uri -ContentType 'application/json' -Body $body
+    } catch {
+        Die "一次性配对失败（配对码无效或已过期）：$_"
+    }
+    if (-not $resp -or [string]::IsNullOrWhiteSpace([string]$resp.key)) {
+        Die '一次性配对失败：服务端未返回有效密钥'
+    }
+    $script:Key = [string]$resp.key
+    Write-Ok '已通过一次性配对码完成设备授权'
+}
+
 function Fill-Interactive {
+    Invoke-PairingExchange
     if ([string]::IsNullOrWhiteSpace($Role)) {
         if (-not (Test-Interactive)) { Die '非交互安装请指定 -Role 与 -Yes' }
         Write-Host '  选择要安装的角色' -ForegroundColor White
@@ -912,21 +834,6 @@ function Invoke-Install {
         Write-Step '安装监测端'
         Install-Binary monitor
         Write-MonitorJson $ServerUrl $Key
-        $needCli = $InstallCcSwitch
-        if (-not $needCli -and -not (Find-CcSwitchBin)) {
-            if (Test-Interactive -and -not $Yes) {
-                $ans = Read-Host '  未检测到 cc-switch-cli，是否现在安装? [Y/n]'
-                if ($ans -notmatch '^(n|no|N)$') { $needCli = $true }
-            }
-        }
-        if ($needCli -and -not (Find-CcSwitchBin)) {
-            [void](Install-CcSwitchCLI)
-            Ensure-MonitorCcSwitch
-        } elseif ($InstallCcSwitch) {
-            # force reinstall/update even if present
-            [void](Install-CcSwitchCLI)
-            Ensure-MonitorCcSwitch
-        }
         Write-Ok '监测端就绪'
     }
 
@@ -951,7 +858,7 @@ function Invoke-Install {
         if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
             Copy-Item $PSCommandPath $dest -Force
         } else {
-            $url = "https://raw.githubusercontent.com/$Repo/main/scripts/install.ps1"
+            $url = if ($FromServer -and $ServerUrl) { "$($ServerUrl.TrimEnd('/'))/api/v1/install.ps1" } else { "https://raw.githubusercontent.com/$Repo/main/scripts/install.ps1" }
             Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
         }
         Write-Ok "管理脚本: $dest"
@@ -1332,18 +1239,11 @@ function Invoke-Update {
         $script:Version = $target
         Stop-Role $r
         Install-Binary $r
-        if ($r -eq 'monitor') {
-            Ensure-MonitorCcSwitch
-        }
         Start-Role $r
         $script:Version = $prevVersion
         $local2 = Get-LocalBinaryVersion $r
         if ($local2) { Write-Ok "已更新 $r → $local2" } else { Write-Ok "已更新 $r → $target" }
         $updated++
-    }
-    # 即使二进制已是最新，也补写一次 cc-switch 探测结果（旧配置可能缺字段）
-    if ($roles -contains 'monitor' -or $roles -contains 'all') {
-        Ensure-MonitorCcSwitch
     }
     if ($updated -eq 0 -and $skipped -gt 0) {
         Write-Done '已是最新，无需更新'

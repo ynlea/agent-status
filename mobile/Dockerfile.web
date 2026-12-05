@@ -1,0 +1,98 @@
+# 轻芽 Flutter Web 预览镜像（两阶段构建，基于本机已有 python:3.12-slim）
+FROM python:3.12-slim AS builder
+
+ARG FLUTTER_VERSION=3.50.2
+ENV PUB_HOSTED_URL=https://pub.flutter-io.cn \
+    FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn \
+    FLUTTER_HOME=/opt/flutter \
+    PATH="/opt/flutter/bin:/opt/flutter/bin/cache/dart-sdk/bin:${PATH}"
+
+RUN sed -i 's/deb.debian.org/mirrors.aliyun.com/g; s/security.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl git unzip xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# 从官方国内镜像拉取 Flutter 稳定版 SDK（-sS 不刷屏，保留错误提示）
+RUN curl -fSL --retry 3 "https://storage.flutter-io.cn/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz" \
+      -o /tmp/flutter.tar.xz \
+    && mkdir -p /opt \
+    && tar -xf /tmp/flutter.tar.xz -C /opt \
+    && rm -f /tmp/flutter.tar.xz \
+    && git config --global --add safe.directory /opt/flutter \
+    && flutter config --no-analytics --enable-web \
+    && flutter precache --web
+
+WORKDIR /app
+COPY pubspec.yaml pubspec.lock* ./
+RUN flutter pub get
+
+COPY . .
+# 1) 跑静态分析与核心单元测试（模型 + 26 代理/v3 + 灵动岛稳定契约）
+RUN flutter analyze lib --no-fatal-infos --no-fatal-warnings
+RUN flutter test test/widget_test.dart test/usage_agents_test.dart test/island_view_model_test.dart test/island_stability_contract_test.dart
+# 2) 构建 Web 预览包（--no-wasm-dry-run 加快构建）
+RUN flutter build web --release --no-wasm-dry-run
+
+# 轻量静态预览服务（支持 SPA 路由回退）
+FROM python:3.12-slim AS runtime
+WORKDIR /srv/web
+COPY --from=builder /app/build/web /srv/web
+
+RUN cat <<'PY' > /srv/serve.py
+import http.server
+import json
+import os
+import socketserver
+
+WEB_DIR = "/srv/web"
+PORT = int(os.environ.get("PORT", "8080"))
+PREVIEW_SERVER_URL = os.environ.get("PREVIEW_SERVER_URL", "").strip()
+PREVIEW_API_KEY = os.environ.get("PREVIEW_API_KEY", "").strip()
+
+class SpaHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=WEB_DIR, **kwargs)
+
+    def _serve_preview_config(self, head_only=False):
+        if not PREVIEW_SERVER_URL or not PREVIEW_API_KEY:
+            self.send_error(404, "Not Found")
+            return
+        body = json.dumps({
+            "base_url": PREVIEW_SERVER_URL,
+            "api_key": PREVIEW_API_KEY,
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def _rewrite_spa(self):
+        rel = self.path.split("?", 1)[0].lstrip("/")
+        if rel == "preview-config.json":
+            return True
+        target = os.path.join(WEB_DIR, rel)
+        if rel and not os.path.exists(target):
+            self.path = "/index.html"
+        return False
+
+    def do_GET(self):
+        if self._rewrite_spa():
+            return self._serve_preview_config(head_only=False)
+        return super().do_GET()
+
+    def do_HEAD(self):
+        if self._rewrite_spa():
+            return self._serve_preview_config(head_only=True)
+        return super().do_HEAD()
+
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("0.0.0.0", PORT), SpaHandler) as httpd:
+    print(f"Qingya Web Preview listening on http://0.0.0.0:{PORT}", flush=True)
+    httpd.serve_forever()
+PY
+
+EXPOSE 8080
+CMD ["python3", "/srv/serve.py"]

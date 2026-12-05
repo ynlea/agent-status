@@ -1,0 +1,295 @@
+package monitor
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/ynlea/agent-status/pkg/apitypes"
+)
+
+// PullCommands leases pending commands for this machine.
+func (r *Reporter) PullCommands(limit int) ([]apitypes.MachineCommand, error) {
+	if limit <= 0 {
+		limit = 1
+	}
+	req := apitypes.CommandsPullRequest{
+		MachineID: r.Cfg.MachineID,
+		Limit:     limit,
+	}
+	var resp apitypes.CommandsPullResponse
+	if err := r.postJSONDecode("/api/v1/commands/pull", req, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Commands == nil {
+		return []apitypes.MachineCommand{}, nil
+	}
+	return resp.Commands, nil
+}
+
+// CompleteCommandWithResult reports command outcome with optional result_json payload.
+func (r *Reporter) CompleteCommandWithResult(id string, status, errMsg, resultJSON string) error {
+	req := apitypes.CommandResultRequest{
+		MachineID:    r.Cfg.MachineID,
+		Status:       status,
+		ErrorMessage: errMsg,
+		ResultJSON:   resultJSON,
+	}
+	return r.postJSON("/api/v1/commands/"+id+"/result", req)
+}
+
+func (r *Reporter) postJSONDecode(path string, payload, out interface{}) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	base, err := r.baseURL()
+	if err != nil {
+		return err
+	}
+	httpReq, err := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+r.Cfg.Key)
+	httpReq.Header.Set("Content-Type", "application/json")
+	res, err := r.Client.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode >= 300 {
+		return fmt.Errorf("%s status %d: %s", path, res.StatusCode, string(body))
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(body, out)
+}
+
+// CommandController receives and executes remote monitor management commands.
+type CommandController struct {
+	Cfg    *Config
+	Rep    *Reporter
+	Usage  *UsageSyncer
+	Logger *slog.Logger
+
+	// OnRequestRestart 在 self_update 成功后触发，用于通知主进程优雅退出并由托管器拉起新版本。
+	OnRequestRestart func()
+	// SelfUpdateExecPath 仅测试用：覆盖 os.Executable() 目标路径。
+	SelfUpdateExecPath string
+	// SyncRescanForTest 仅测试用：让 rescan_usage / update_usage_config 同步完成扫描再返回结果。
+	SyncRescanForTest bool
+
+	runMu sync.Mutex // serialize command execution across WS + poll
+}
+
+func (p *CommandController) log() *slog.Logger {
+	if p.Logger != nil {
+		return p.Logger
+	}
+	return slog.Default()
+}
+
+// RunLoop connects to the server command WebSocket and optionally polls as a fallback.
+func (p *CommandController) RunLoop(stop <-chan struct{}) {
+	if p == nil || p.Cfg == nil || p.Rep == nil {
+		return
+	}
+	pollSec := p.Cfg.CommandPollSec
+
+	var pollC <-chan time.Time
+	var pollT *time.Ticker
+	if pollSec > 0 {
+		pollT = time.NewTicker(time.Duration(pollSec) * time.Second)
+		pollC = pollT.C
+		defer pollT.Stop()
+	}
+
+	// Long-lived command channel (sub-second wakeups); poll remains a safety net.
+	go p.runCommandWS(stop)
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-pollC:
+			p.pullAndRun()
+		}
+	}
+}
+
+func (p *CommandController) pullAndRun() {
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
+	if p.Rep == nil {
+		return
+	}
+	cmds, err := p.Rep.PullCommands(1)
+	if err != nil {
+		p.log().Warn("拉取远程命令失败", "错误", err)
+		return
+	}
+	for _, cmd := range cmds {
+		p.runOne(cmd)
+	}
+}
+
+func (p *CommandController) runCommandWS(stop <-chan struct{}) {
+	backoff := time.Second
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		err := p.commandWSSession(stop)
+		if err != nil {
+			p.log().Warn("命令通道会话结束", "错误", err)
+		}
+		select {
+		case <-stop:
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 15*time.Second {
+			backoff *= 2
+			if backoff > 15*time.Second {
+				backoff = 15 * time.Second
+			}
+		}
+	}
+}
+
+func (p *CommandController) commandWSSession(stop <-chan struct{}) error {
+	if p.Rep == nil || p.Cfg == nil {
+		return fmt.Errorf("reporter not configured")
+	}
+	base, err := p.Rep.baseURL()
+	if err != nil {
+		return err
+	}
+	wsBase := base
+	if strings.HasPrefix(wsBase, "https://") {
+		wsBase = "wss://" + strings.TrimPrefix(wsBase, "https://")
+	} else if strings.HasPrefix(wsBase, "http://") {
+		wsBase = "ws://" + strings.TrimPrefix(wsBase, "http://")
+	} else {
+		return fmt.Errorf("unsupported server_url scheme")
+	}
+	u, err := url.Parse(wsBase + "/api/v1/monitor/ws")
+	if err != nil {
+		return err
+	}
+	q := u.Query()
+	q.Set("machine_id", p.Cfg.MachineID)
+	u.RawQuery = q.Encode()
+
+	hdr := http.Header{}
+	hdr.Set("Authorization", "Bearer "+p.Cfg.Key)
+	hdr.Set("X-Agent-Status-Key", p.Cfg.Key)
+
+	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
+	conn, resp, err := dialer.Dial(u.String(), hdr)
+	if err != nil {
+		if resp != nil {
+			return fmt.Errorf("ws dial: %w (status %d)", err, resp.StatusCode)
+		}
+		return fmt.Errorf("ws dial: %w", err)
+	}
+	defer conn.Close()
+	p.log().Info("已连接服务端命令通道", "地址", u.String())
+
+	// Drain any backlog immediately.
+	p.pullAndRun()
+
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				_ = conn.Close()
+				return
+			case <-done:
+				return
+			case <-ticker.C:
+				_ = conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(5*time.Second))
+			}
+		}
+	}()
+	defer close(done)
+
+	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		return nil
+	})
+
+	for {
+		select {
+		case <-stop:
+			return nil
+		default:
+		}
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			return err
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		var ev struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(data, &ev); err != nil {
+			continue
+		}
+		switch ev.Type {
+		case apitypes.WSCommandAvailable, apitypes.WSMonitorCommand:
+			p.pullAndRun()
+		default:
+			// ignore unknown
+		}
+	}
+}
+
+func (p *CommandController) runOne(cmd apitypes.MachineCommand) {
+	p.log().Info("开始执行远程命令",
+		"命令标识", cmd.ID,
+		"应用", cmd.App,
+		"类型", cmd.Type,
+	)
+
+	resJSON, execErr := p.runMonitorCommand(cmd)
+	status := apitypes.CommandStatusSucceeded
+	errMsg := ""
+	if execErr != nil {
+		status = apitypes.CommandStatusFailed
+		errMsg = execErr.Error()
+		if len(errMsg) > 400 {
+			errMsg = errMsg[:400]
+		}
+		p.log().Warn("监测端远程命令执行失败", "命令标识", cmd.ID, "类型", cmd.Type, "错误", errMsg)
+	} else {
+		p.log().Info("监测端远程命令执行成功", "命令标识", cmd.ID, "类型", cmd.Type)
+	}
+	if err := p.Rep.CompleteCommandWithResult(cmd.ID, status, errMsg, resJSON); err != nil {
+		p.log().Warn("回报命令结果失败", "命令标识", cmd.ID, "错误", err)
+	}
+	if cmd.Type == apitypes.CommandTypeSelfUpdate && status == apitypes.CommandStatusSucceeded && p.OnRequestRestart != nil {
+		restartFn := p.OnRequestRestart
+		go func() {
+			time.Sleep(400 * time.Millisecond)
+			restartFn()
+		}()
+	}
+}

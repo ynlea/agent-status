@@ -246,26 +246,54 @@ Then POST a report in another terminal; expect `session_upsert` and `notificatio
 
 `pkg/apitypes` — importable by mock, real server, and monitor.
 
-## Remote cc-switch providers (v1)
+## Remote Command Channel (v1)
 
-Pre-shared key required on all routes. Snapshots never include plaintext API keys (`has_api_key` only).
+Pre-shared key required on all routes. Used for monitor remote management commands (`app: "monitor"`).
 
 ### Monitor
 
 - `GET /api/v1/monitor/ws?machine_id=...` — long-lived command channel (Bearer key). Server pushes `{type:"command_available"}` on enqueue; monitor should `commands/pull` immediately. Reconnect drains backlog.
-- `POST /api/v1/providers/report` — redacted provider snapshot + readiness (`cc_switch_available`, `cc_switch_cli_ready`, `cc_switch_bin`)
 - `POST /api/v1/commands/pull` — lease pending commands for `machine_id` (serial running)
-- `POST /api/v1/commands/{id}/result` — report `succeeded`/`failed`; optional `providers_report`
+- `POST /api/v1/commands/{id}/result` — report `succeeded`/`failed` with optional `result_json`
 
 ### App
 
-- `GET /api/v1/machines/{id}/providers?app=codex|claude|all` — includes readiness flags
-- `POST /api/v1/machines/{id}/commands` — `switch_provider` / `update_provider` / `refresh_providers`
-- `GET /api/v1/commands/{id}` — poll status (`queued|running|succeeded|failed|timed_out|cancelled`)
+- `POST /api/v1/machines/{id}/commands` — enqueue monitor remote management command (`get_usage_config` / `update_usage_config` / `rescan_usage` / `self_update`)
+- `GET /api/v1/commands/{id}` — poll status (`queued|running|succeeded|failed|timed_out|cancelled`) and `result_json`
 
-`refresh_providers` forces the monitor to re-scan local cc-switch and push a new snapshot (use for App pull-to-refresh).
+## Token Usage Statistics (v1)
 
-Command payload fields (update): `provider_id`, optional `name`/`base_url`/`api_key`, codex `model`, claude `model_alias` + `anthropic_model` + `default_*_model`. Empty `api_key` means leave unchanged.
+- `POST /api/v1/usage/report` — batch upsert token usage events (max 2000 per request). Each event carries `dedupe_key`, canonical lowercase `agent` slug (`^[a-z0-9][a-z0-9_-]{0,31}$`), `model`, `session_id`, optional `parent_session_id` (subagent attribution for session rollup), optional `session_title`, optional `cwd` (project working directory; populates durable `session_projects` so usage-only agents support `group_by=project`), `occurred_at`, non-overlapping token buckets (`input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_write_tokens`, `cache_hit_tokens`), optional `cache_write_1h_tokens` (1h TTL subset billed at 1h rate), optional `reported_cost_usd` (authoritative provider-reported USD cost taking precedence over table estimate), optional `duration_ms`, and optional `is_turn_start`.
+- `GET /api/v1/usage/summary` — aggregated token volume & USD cost estimate (`from`, `to`, optional `machine_id`, `agent`, `model`). Applies provider-reported cost priority, 5m vs 1h cache-write pricing, and `>128k` / `>200k` long-context tiered rates.
+- `GET /api/v1/usage/breakdown` — grouped breakdown (`group_by`: `model` | `agent` | `machine` | `project` | `session` | `day` | `hour` | `day_agent` | `hour_agent`). When `group_by=session`, subagents are rolled up into their root session and each group includes `session_meta` (`title`, `cwd`, `duration_sec`, `turn_count`, `subagent_count`, `first_at`, `last_at`).
+- `GET /api/v1/usage/session` — per-session token & cost detail (automatically rolls in child events matching `parent_session_id`), returning durable `meta` (`machine_name`, `title`, `cwd`, `first_at`, `last_at`, `duration_sec`, `turn_count`, `subagent_count`, `parent_session_id`, `models`), `summary`, `models`, `subagents` breakdown, and bucketed `series`.
+- `GET /api/v1/sessions/history` — paginated full historical sessions index backed by SQLite `WAL` materialized `session_rollups` + `FTS5 trigram` search. Query params: `q` (title / cwd / session_id / machine / model), `machine_id`, `agent`, `from` / `to` (RFC3339), `sort` (`last_at` | `real_usage` | `cost` | `duration`), `rollup_subagents` (`true` default | `false`), `limit` (default 30, max 100), `offset`. Returns `{ items, total, limit, offset, has_more }`.
 
-App should disable switch/edit when readiness is false.
+Pricing sync on server (`cmd/server`):
+
+- `--pricing-litellm-sync` / `AGENT_STATUS_PRICING_LITELLM_SYNC` (default `true`): syncs LiteLLM public `model_prices_and_context_window.json` (override via `--litellm-pricing-url` / `LITELLM_PRICING_URL`).
+- `--pricing-sync` / `AGENT_STATUS_PRICING_SYNC` (default `true`): syncs OpenRouter model prices including `input_cache_read` and `input_cache_write`. After price updates, materialized `session_rollups` are automatically rebuilt.
+
+## Zero-Friction Pairing, Release Proxy & Monitor Remote Ops (v2)
+
+### One-Time Device Pairing
+
+- `POST /api/v1/pairing-tokens` (auth required) — issues a 10-minute single-use pairing token (`pt_...`; only SHA-256 hash stored in SQLite) and returns ready-to-copy `linux_cmd` and `windows_cmd` that never include the master pre-shared key. Body: `{ "label": "...", "ttl_seconds": 600 }`.
+- `POST /api/v1/pairing/exchange` (no master key; authenticates via single-use token) — atomically consumes the token and returns `{ server_url, key, machine_id, machine_name }`. Reusing or using an expired token returns `401`.
+- `GET /api/v1/install.sh` / `GET /api/v1/install.ps1` — serves embedded install scripts directly from the central server for intranet / no-GitHub environments.
+
+### Server-Cached Release Proxy
+
+- `GET /api/v1/releases/latest` (auth required; optional `?refresh=1`) — fetches & caches latest release metadata and `sha256sums.txt` (15-min TTL; supports GitHub Releases default, HTTP mirror, or local directory via `--release-base-url` / `AGENT_STATUS_RELEASE_BASE_URL`).
+- `GET /api/v1/releases/download?version=latest|<tag>&os=linux|windows&arch=amd64|arm64[&component=monitor|server]` (auth required) — validates strict OS/arch/tag allowlist, verifies SHA-256 against `sha256sums.txt`, caches on disk (`--release-cache-dir`), and streams with `X-Content-SHA256` and `X-Release-Version` headers.
+
+### Monitor Remote Management Commands (`app: "monitor"`)
+
+Uses `/api/v1/machines/{id}/commands`, `/api/v1/monitor/ws`, `/api/v1/commands/pull`, `/api/v1/commands/{id}/result` (with structured `result_json` returned in `GET /api/v1/commands/{id}`):
+
+- `get_usage_config` — returns current monitor `version`, `os`, `arch`, `usage_enabled`, `usage_disabled_agents`, `usage_wsl_mode`, and `usage_dirs` in `result_json`.
+- `update_usage_config` — updates `usage_disabled_agents`, `usage_wsl_mode`, `usage_dirs`, persists atomically to `monitor.json`, and reloads `UsageSyncer` (optional `reset_cursors: true`).
+- `rescan_usage` — clears local usage cursors & baselines and triggers full historical backfill (server deduplicates idempotently).
+- `self_update` — downloads target OS/arch binary from central server proxy (`/api/v1/releases/download`), verifies `SHA-256`, atomically swaps executable with `.bak` auto-rollback on error, reports `succeeded`, and exits cleanly for supervisor/systemd restart.
+
 

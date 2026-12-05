@@ -62,6 +62,12 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
   Widget build(BuildContext context) {
     if (!isQingyaDesktop) return widget.child;
 
+    // 同步深浅主题底色到 Windows 主窗，消除深色模式下恢复主窗闪白。
+    final brightness = Theme.of(context).brightness;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(QingyaWindowController.instance.syncThemeBrightness(brightness));
+    });
+
     final island = ref.watch(islandControllerProvider);
     final ctrl = ref.read(islandControllerProvider.notifier);
 
@@ -76,6 +82,8 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
             viewModel: island,
             standalone: true,
             onOpenSession: widget.onOpenSession,
+            onOpenMain: () =>
+                unawaited(QingyaWindowController.instance.showMain()),
             onHoverEnter: ctrl.onHoverEnter,
             onHoverExit: ctrl.onHoverExit,
             onTap: ctrl.onTap,

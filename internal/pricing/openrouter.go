@@ -40,8 +40,10 @@ type openRouterModel struct {
 }
 
 type openRouterPricing struct {
-	Prompt     string `json:"prompt"`
-	Completion string `json:"completion"`
+	Prompt          string `json:"prompt"`
+	Completion      string `json:"completion"`
+	InputCacheRead  string `json:"input_cache_read"`
+	InputCacheWrite string `json:"input_cache_write"`
 }
 
 // PriceWriter is the subset of store used by sync.
@@ -90,7 +92,7 @@ func SyncOpenRouter(ctx context.Context, cfg Config, w PriceWriter) (Result, err
 	}
 	res.Fetched = len(parsed.Data)
 	for _, m := range parsed.Data {
-		p, ok := MapOpenRouterModel(m.ID, m.Pricing.Prompt, m.Pricing.Completion)
+		p, ok := MapOpenRouterPricing(m.ID, m.Pricing)
 		if !ok {
 			res.Skipped++
 			continue
@@ -105,12 +107,17 @@ func SyncOpenRouter(ctx context.Context, cfg Config, w PriceWriter) (Result, err
 
 // MapOpenRouterModel converts per-token USD strings to ModelPrice (USD / 1M).
 func MapOpenRouterModel(id, prompt, completion string) (store.ModelPrice, bool) {
+	return MapOpenRouterPricing(id, openRouterPricing{Prompt: prompt, Completion: completion})
+}
+
+// MapOpenRouterPricing converts OpenRouter pricing including cache read/write rates.
+func MapOpenRouterPricing(id string, pr openRouterPricing) (store.ModelPrice, bool) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return store.ModelPrice{}, false
 	}
-	in, ok1 := perTokenToPerM(prompt)
-	out, ok2 := perTokenToPerM(completion)
+	in, ok1 := perTokenToPerM(pr.Prompt)
+	out, ok2 := perTokenToPerM(pr.Completion)
 	if !ok1 || !ok2 {
 		return store.ModelPrice{}, false
 	}
@@ -118,11 +125,15 @@ func MapOpenRouterModel(id, prompt, completion string) (store.ModelPrice, bool) 
 	if norm == "" {
 		return store.ModelPrice{}, false
 	}
+	cr, _ := perTokenToPerM(pr.InputCacheRead)
+	cw, _ := perTokenToPerM(pr.InputCacheWrite)
 	return store.ModelPrice{
-		ModelID:    norm,
-		InputPerM:  in,
-		OutputPerM: out,
-		Source:     store.SourceOpenRouter,
+		ModelID:        norm,
+		InputPerM:      in,
+		OutputPerM:     out,
+		CacheReadPerM:  cr,
+		CacheWritePerM: cw,
+		Source:         store.SourceOpenRouter,
 	}, true
 }
 

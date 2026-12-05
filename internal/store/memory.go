@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,14 @@ type sessionProject struct {
 	DisplayName string
 }
 
+type memoryPairingToken struct {
+	Label         string
+	CreatedAt     time.Time
+	ExpiresAt     time.Time
+	UsedAt        time.Time
+	UsedMachineID string
+}
+
 // Memory is an in-memory store for the contract mock server.
 type Memory struct {
 	mu              sync.RWMutex
@@ -32,10 +41,8 @@ type Memory struct {
 	usage           map[string]apitypes.UsageEvent // dedupe_key -> event
 	maxHist         int
 	prices          *priceCache
-	providerSnaps   map[string]apitypes.ProviderAppSnapshot // machine|app
-	providerSnapAt  map[string]time.Time
-	providerMeta    map[string]apitypes.ProvidersListResponse
 	commands        map[string]apitypes.MachineCommand
+	pairingTokens   map[string]memoryPairingToken
 }
 
 func NewMemory(maxHistory int) *Memory {
@@ -51,10 +58,8 @@ func NewMemory(maxHistory int) *Memory {
 		usage:           make(map[string]apitypes.UsageEvent),
 		maxHist:         maxHistory,
 		prices:          newPriceCache(),
-		providerSnaps:   make(map[string]apitypes.ProviderAppSnapshot),
-		providerSnapAt:  make(map[string]time.Time),
-		providerMeta:    make(map[string]apitypes.ProvidersListResponse),
 		commands:        make(map[string]apitypes.MachineCommand),
+		pairingTokens:   make(map[string]memoryPairingToken),
 	}
 	for _, p := range bundledPublicPrices {
 		m.prices.upsert(p, SourceBundled)
@@ -285,16 +290,32 @@ func (m *Memory) ListSessions(machineID string) []apitypes.Session {
 }
 
 func (m *Memory) ListHistory(limit int) []apitypes.HistoryEntry {
+	return m.ListHistoryFiltered(apitypes.HistoryQuery{Limit: limit})
+}
+
+func (m *Memory) ListHistoryFiltered(q apitypes.HistoryQuery) []apitypes.HistoryEntry {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if limit <= 0 || limit > len(m.history) {
-		limit = len(m.history)
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 50
 	}
-	start := len(m.history) - limit
-	out := make([]apitypes.HistoryEntry, limit)
-	copy(out, m.history[start:])
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
+	machineID := strings.TrimSpace(q.MachineID)
+	agent := strings.ToLower(strings.TrimSpace(q.Agent))
+	sessionID := strings.TrimSpace(q.SessionID)
+	out := make([]apitypes.HistoryEntry, 0, limit)
+	for i := len(m.history) - 1; i >= 0 && len(out) < limit; i-- {
+		e := m.history[i]
+		if machineID != "" && e.MachineID != machineID {
+			continue
+		}
+		if agent != "" && !strings.EqualFold(e.Agent, agent) {
+			continue
+		}
+		if sessionID != "" && e.SessionID != sessionID {
+			continue
+		}
+		out = append(out, e)
 	}
 	return out
 }
@@ -330,9 +351,35 @@ func (m *Memory) ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, du
 		if !ok {
 			continue
 		}
+		if e.SessionID != "" && (e.Cwd != "" || e.SessionTitle != "") {
+			sk := sessionKey{e.MachineID, e.Agent, e.SessionID}
+			p := m.sessionProjects[sk]
+			if p.MachineName == "" && name != "" {
+				p.MachineName = name
+			}
+			if p.Cwd == "" && e.Cwd != "" {
+				p.Cwd = e.Cwd
+			}
+			if p.DisplayName == "" && e.SessionTitle != "" {
+				p.DisplayName = e.SessionTitle
+			}
+			m.sessionProjects[sk] = p
+		}
 		if old, exists := m.usage[e.DedupeKey]; exists {
+			updated := false
 			if isUnknownUsageModel(old.Model) && !isUnknownUsageModel(e.Model) {
 				old.Model = e.Model
+				updated = true
+			}
+			if old.ParentSessionID == "" && e.ParentSessionID != "" {
+				old.ParentSessionID = e.ParentSessionID
+				updated = true
+			}
+			if old.ReportedCostUSD == nil && e.ReportedCostUSD != nil {
+				old.ReportedCostUSD = e.ReportedCostUSD
+				updated = true
+			}
+			if updated {
 				m.usage[e.DedupeKey] = old
 				accepted++
 				continue
@@ -349,21 +396,24 @@ func (m *Memory) ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, du
 func (m *Memory) UsageSummary(q apitypes.UsageQuery) apitypes.UsageSummaryResponse {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	byModel := map[string]apitypes.UsageMetrics{}
+	byCost := map[usageCostKey]usageCostBucket{}
 	for _, e := range m.usage {
 		if !eventMatches(e, q) {
 			continue
 		}
-		addEventToModelMap(byModel, e)
+		addEventToCostMap(byCost, e)
 	}
-	return finalizeSummaryFromModelMap(m.LookupModelPrice, q, byModel)
+	return finalizeSummaryFromCostMap(m.LookupModelPrice, q, byCost)
 }
 
 func (m *Memory) UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakdownResponse {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	groupBy := validateGroupBy(q.GroupBy)
-	groups := map[string]map[string]apitypes.UsageMetrics{}
+	if groupBy == "session" {
+		return m.usageBreakdownBySessionLocked(q)
+	}
+	groups := map[string]map[usageCostKey]usageCostBucket{}
 	for _, e := range m.usage {
 		if !eventMatches(e, q) {
 			continue
@@ -397,14 +447,392 @@ func (m *Memory) UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakdownRe
 				gk = e.MachineID
 			}
 		} else {
-			gk = groupKey(e, groupBy)
+			gk = groupKeyWithOffset(e, groupBy, q.TZOffsetMin)
 		}
 		if groups[gk] == nil {
-			groups[gk] = map[string]apitypes.UsageMetrics{}
+			groups[gk] = map[usageCostKey]usageCostBucket{}
 		}
-		addEventToModelMap(groups[gk], e)
+		addEventToCostMap(groups[gk], e)
 	}
-	return finalizeBreakdown(m.LookupModelPrice, q, groupBy, groups)
+	return finalizeBreakdownFromCostMap(m.LookupModelPrice, q, groupBy, groups, nil)
+}
+
+func (m *Memory) usageBreakdownBySessionLocked(q apitypes.UsageQuery) apitypes.UsageBreakdownResponse {
+	type sessAgg struct {
+		meta     apitypes.UsageSessionMeta
+		durMsSum int64
+		turnSum  int64
+		eventSum int64
+		subIDs   map[string]struct{}
+		buckets  map[usageCostKey]usageCostBucket
+	}
+	byID := map[string]*sessAgg{}
+	for _, e := range m.usage {
+		if !eventMatches(e, q) {
+			continue
+		}
+		rootSID := e.ParentSessionID
+		if rootSID == "" {
+			if sess, ok := m.sessions[sessionKey{e.MachineID, e.Agent, e.SessionID}]; ok && sess.ParentSessionID != "" {
+				rootSID = sess.ParentSessionID
+			}
+		}
+		if rootSID == "" {
+			rootSID = e.SessionID
+		}
+		if rootSID == "" {
+			rootSID = "unknown"
+		}
+		idKey := e.MachineID + "\x00" + e.Agent + "\x00" + rootSID
+		agg := byID[idKey]
+		if agg == nil {
+			mname := e.MachineID
+			if mac, ok := m.machines[e.MachineID]; ok && strings.TrimSpace(mac.MachineName) != "" {
+				mname = mac.MachineName
+			}
+			sk := sessionKey{e.MachineID, e.Agent, rootSID}
+			title, cwd := "", ""
+			if sp, ok := m.sessionProjects[sk]; ok {
+				title = sp.DisplayName
+				cwd = sp.Cwd
+			}
+			if sess, ok := m.sessions[sk]; ok {
+				if title == "" {
+					title = sess.DisplayName
+				}
+				if cwd == "" {
+					cwd = sess.Cwd
+				}
+			}
+			agg = &sessAgg{
+				meta: apitypes.UsageSessionMeta{
+					MachineID:   e.MachineID,
+					MachineName: mname,
+					Agent:       e.Agent,
+					SessionID:   rootSID,
+					Title:       title,
+					Cwd:         cwd,
+				},
+				subIDs:  map[string]struct{}{},
+				buckets: map[usageCostKey]usageCostBucket{},
+			}
+			byID[idKey] = agg
+		}
+		if agg.meta.Title == "" && e.SessionTitle != "" {
+			agg.meta.Title = e.SessionTitle
+		}
+		if agg.meta.Cwd == "" && e.Cwd != "" {
+			agg.meta.Cwd = e.Cwd
+		}
+		if agg.meta.FirstAt.IsZero() || e.OccurredAt.Before(agg.meta.FirstAt) {
+			agg.meta.FirstAt = e.OccurredAt.UTC()
+		}
+		if agg.meta.LastAt.IsZero() || e.OccurredAt.After(agg.meta.LastAt) {
+			agg.meta.LastAt = e.OccurredAt.UTC()
+		}
+		agg.durMsSum += e.DurationMs
+		if e.IsTurnStart {
+			agg.turnSum++
+		}
+		agg.eventSum++
+		if e.SessionID != "" && e.SessionID != rootSID {
+			agg.subIDs[e.SessionID] = struct{}{}
+		}
+		addEventToCostMap(agg.buckets, e)
+	}
+	groups := map[string]map[usageCostKey]usageCostBucket{}
+	metaByKey := map[string]*apitypes.UsageSessionMeta{}
+	for _, agg := range byID {
+		meta := agg.meta
+		if meta.Title == "" && meta.Cwd != "" {
+			norm := strings.ReplaceAll(meta.Cwd, "\\", "/")
+			parts := strings.Split(strings.Trim(norm, "/"), "/")
+			if len(parts) > 0 && parts[len(parts)-1] != "" {
+				meta.Title = parts[len(parts)-1]
+			}
+		}
+		if agg.durMsSum > 0 {
+			meta.DurationSec = (agg.durMsSum + 500) / 1000
+		} else if !meta.FirstAt.IsZero() && !meta.LastAt.IsZero() && meta.LastAt.After(meta.FirstAt) {
+			meta.DurationSec = int64(meta.LastAt.Sub(meta.FirstAt).Seconds())
+		}
+		if agg.turnSum > 0 {
+			meta.TurnCount = agg.turnSum
+		} else {
+			meta.TurnCount = agg.eventSum
+		}
+		meta.SubagentCount = int64(len(agg.subIDs))
+		gkey := sessionBreakdownKey(meta.MachineName, meta.Agent, meta.SessionID, meta.Title)
+		groups[gkey] = agg.buckets
+		mc := meta
+		metaByKey[gkey] = &mc
+	}
+	return finalizeBreakdownFromCostMap(m.LookupModelPrice, q, "session", groups, metaByKey)
+}
+
+func (m *Memory) SessionUsage(q apitypes.SessionUsageQuery) apitypes.SessionUsageResponse {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	machineID := strings.TrimSpace(q.MachineID)
+	agent := strings.ToLower(strings.TrimSpace(q.Agent))
+	sessionID := strings.TrimSpace(q.SessionID)
+	var matched []apitypes.UsageEvent
+	for _, e := range m.usage {
+		if machineID != "" && e.MachineID != machineID {
+			continue
+		}
+		if agent != "" && !strings.EqualFold(e.Agent, agent) {
+			continue
+		}
+		if sessionID != "" && e.SessionID != sessionID && e.ParentSessionID != sessionID {
+			continue
+		}
+		matched = append(matched, e)
+	}
+	resp := buildSessionUsageResponse(m.LookupModelPrice, q, matched)
+	if resp.Meta != nil {
+		ag := resp.Meta.Agent
+		if ag == "" {
+			ag = agent
+		}
+		mname := machineID
+		if mac, ok := m.machines[machineID]; ok && strings.TrimSpace(mac.MachineName) != "" {
+			mname = mac.MachineName
+		}
+		title, cwd := "", ""
+		sk := sessionKey{machineID, ag, sessionID}
+		if sp, ok := m.sessionProjects[sk]; ok {
+			title, cwd = sp.DisplayName, sp.Cwd
+		}
+		if ss, ok := m.sessions[sk]; ok {
+			if title == "" {
+				title = ss.DisplayName
+			}
+			if cwd == "" {
+				cwd = ss.Cwd
+			}
+		}
+		resp.Meta.MachineName = mname
+		resp.Meta.Title = fallbackSessionTitle(title, cwd, sessionID)
+		resp.Meta.Cwd = cwd
+		for i := range resp.Subagents {
+			subK := sessionKey{machineID, ag, resp.Subagents[i].SessionID}
+			st, sc := resp.Subagents[i].Title, ""
+			if sp, ok := m.sessionProjects[subK]; ok {
+				if st == "" {
+					st = sp.DisplayName
+				}
+				sc = sp.Cwd
+			}
+			resp.Subagents[i].Title = fallbackSessionTitle(st, sc, resp.Subagents[i].SessionID)
+		}
+	}
+	return resp
+}
+
+func (m *Memory) RebuildSessionRollups() error { return nil }
+
+func (m *Memory) ListSessionHistory(q apitypes.SessionHistoryQuery) apitypes.SessionHistoryResponse {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 30
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	type agg struct {
+		item     apitypes.SessionHistoryItem
+		durMs    int64
+		turns    int64
+		events   int64
+		models   map[string]struct{}
+		subIDs   map[string]struct{}
+		buckets  map[usageCostKey]usageCostBucket
+	}
+	byKey := map[string]*agg{}
+	for _, e := range m.usage {
+		if q.MachineID != "" && e.MachineID != q.MachineID {
+			continue
+		}
+		if q.Agent != "" && !strings.EqualFold(e.Agent, q.Agent) {
+			continue
+		}
+		sid := e.SessionID
+		parentSID := e.ParentSessionID
+		if q.RollupSubagents {
+			if parentSID == "" {
+				if sess, ok := m.sessions[sessionKey{e.MachineID, e.Agent, e.SessionID}]; ok && sess.ParentSessionID != "" {
+					parentSID = sess.ParentSessionID
+				}
+			}
+			if parentSID != "" {
+				sid = parentSID
+			}
+			parentSID = ""
+		}
+		if sid == "" {
+			sid = "unknown"
+		}
+		gk := e.MachineID + "\x00" + e.Agent + "\x00" + sid
+		a := byKey[gk]
+		if a == nil {
+			mname := e.MachineID
+			if mac, ok := m.machines[e.MachineID]; ok && strings.TrimSpace(mac.MachineName) != "" {
+				mname = mac.MachineName
+			}
+			sk := sessionKey{e.MachineID, e.Agent, sid}
+			title, cwd := "", ""
+			if sp, ok := m.sessionProjects[sk]; ok {
+				title, cwd = sp.DisplayName, sp.Cwd
+			}
+			if ss, ok := m.sessions[sk]; ok {
+				if title == "" {
+					title = ss.DisplayName
+				}
+				if cwd == "" {
+					cwd = ss.Cwd
+				}
+			}
+			a = &agg{
+				item: apitypes.SessionHistoryItem{
+					MachineID:       e.MachineID,
+					MachineName:     mname,
+					Agent:           e.Agent,
+					SessionID:       sid,
+					ParentSessionID: parentSID,
+					Title:           title,
+					Cwd:             cwd,
+				},
+				models:  map[string]struct{}{},
+				subIDs:  map[string]struct{}{},
+				buckets: map[usageCostKey]usageCostBucket{},
+			}
+			byKey[gk] = a
+		}
+		if a.item.Title == "" && e.SessionTitle != "" {
+			a.item.Title = e.SessionTitle
+		}
+		if a.item.Cwd == "" && e.Cwd != "" {
+			a.item.Cwd = e.Cwd
+		}
+		if a.item.FirstAt.IsZero() || e.OccurredAt.Before(a.item.FirstAt) {
+			a.item.FirstAt = e.OccurredAt.UTC()
+		}
+		if a.item.LastAt.IsZero() || e.OccurredAt.After(a.item.LastAt) {
+			a.item.LastAt = e.OccurredAt.UTC()
+		}
+		if e.Model != "" && !isUnknownUsageModel(e.Model) {
+			a.models[e.Model] = struct{}{}
+		}
+		a.durMs += e.DurationMs
+		if e.IsTurnStart {
+			a.turns++
+		}
+		a.events++
+		if q.RollupSubagents && e.SessionID != "" && e.SessionID != sid {
+			a.subIDs[e.SessionID] = struct{}{}
+		}
+		addEventToCostMap(a.buckets, e)
+	}
+
+	kw := strings.ToLower(strings.TrimSpace(q.Query))
+	var all []apitypes.SessionHistoryItem
+	for _, a := range byKey {
+		it := a.item
+		it.Title = fallbackSessionTitle(it.Title, it.Cwd, it.SessionID)
+		if !q.From.IsZero() && it.LastAt.Before(q.From) {
+			continue
+		}
+		if !q.To.IsZero() && it.FirstAt.After(q.To) {
+			continue
+		}
+		ms := make([]string, 0, len(a.models))
+		for mn := range a.models {
+			ms = append(ms, mn)
+		}
+		sort.Strings(ms)
+		it.Models = ms
+		if kw != "" {
+			hay := strings.ToLower(it.Title + " " + it.Cwd + " " + strings.Join(ms, " ") + " " + it.MachineName + " " + it.SessionID)
+			if !strings.Contains(hay, kw) {
+				continue
+			}
+		}
+		metrics, _ := finalizeMetricsFromCostMap(m.LookupModelPrice, a.buckets)
+		it.UsageMetrics = metrics
+		if a.durMs > 0 {
+			it.DurationSec = (a.durMs + 500) / 1000
+		} else if !it.FirstAt.IsZero() && !it.LastAt.IsZero() && it.LastAt.After(it.FirstAt) {
+			it.DurationSec = int64(it.LastAt.Sub(it.FirstAt).Seconds())
+		}
+		if a.turns > 0 {
+			it.TurnCount = a.turns
+		} else {
+			it.TurnCount = a.events
+		}
+		it.SubagentCount = int64(len(a.subIDs))
+		all = append(all, it)
+	}
+
+	sortMode := normalizeHistorySort(q.Sort)
+	sort.Slice(all, func(i, j int) bool {
+		switch sortMode {
+		case "real_usage":
+			if all[i].RealUsage != all[j].RealUsage {
+				return all[i].RealUsage > all[j].RealUsage
+			}
+		case "cost":
+			ci, cj := -1.0, -1.0
+			if all[i].EstimatedCostUSD != nil {
+				ci = *all[i].EstimatedCostUSD
+			}
+			if all[j].EstimatedCostUSD != nil {
+				cj = *all[j].EstimatedCostUSD
+			}
+			if ci != cj {
+				return ci > cj
+			}
+		case "duration":
+			if all[i].DurationSec != all[j].DurationSec {
+				return all[i].DurationSec > all[j].DurationSec
+			}
+		}
+		if !all[i].LastAt.Equal(all[j].LastAt) {
+			return all[i].LastAt.After(all[j].LastAt)
+		}
+		return all[i].SessionID < all[j].SessionID
+	})
+
+	total := len(all)
+	if offset >= total {
+		return apitypes.SessionHistoryResponse{
+			Items:   []apitypes.SessionHistoryItem{},
+			Total:   total,
+			Limit:   limit,
+			Offset:  offset,
+			HasMore: false,
+		}
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	page := all[offset:end]
+	return apitypes.SessionHistoryResponse{
+		Items:   page,
+		Total:   total,
+		Limit:   limit,
+		Offset:  offset,
+		HasMore: end < total,
+	}
 }
 
 func (m *Memory) Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineAfter int64) (historyDeleted int, machinesOffline int) {
@@ -412,7 +840,7 @@ func (m *Memory) Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineAfter 
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
 	// Expire stale remote commands (queued/running timeouts) on the periodic cleanup path.
-	m.ensureProviderMaps()
+	m.ensureCommandMaps()
 	_ = m.expireCommandsLocked(now)
 	if maxAgeSeconds > 0 {
 		cut := now.Add(-time.Duration(maxAgeSeconds) * time.Second)

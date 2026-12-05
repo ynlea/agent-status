@@ -1,66 +1,9 @@
 import 'package:flutter/material.dart';
 
 import '../../theme/qingya_theme.dart';
-import 'assets.dart';
+import 'common/brand_mark.dart';
 
-/// 原型中各主页面共用的品牌顶栏。
-class QingyaBrandHeader extends StatelessWidget {
-  const QingyaBrandHeader({
-    super.key,
-    this.trailing,
-    this.compact = false,
-  });
-
-  final Widget? trailing;
-  final bool compact;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.qingya;
-    final avatarSize = compact ? 38.0 : 44.0;
-    return Row(
-      children: [
-        Image.asset(
-          QingyaAssets.catBrandAvatarV3,
-          width: avatarSize,
-          height: avatarSize,
-          fit: BoxFit.contain,
-        ),
-        const SizedBox(width: 8),
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              '轻芽',
-              style: TextStyle(
-                fontSize: 21,
-                height: 1,
-                fontWeight: FontWeight.w700,
-                color: c.textPrimary,
-                letterSpacing: 1,
-              ),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              'Q I N G Y A',
-              style: TextStyle(
-                fontSize: 7,
-                height: 1,
-                fontWeight: FontWeight.w600,
-                color: c.textSecondary,
-                letterSpacing: 1.2,
-              ),
-            ),
-          ],
-        ),
-        const Spacer(),
-        if (trailing != null) trailing!,
-      ],
-    );
-  }
-}
-
+/// 轻量连接状态胶囊（供设置页/兼容处使用）。
 class ConnectionPill extends StatelessWidget {
   const ConnectionPill({super.key, required this.connected});
 
@@ -70,18 +13,18 @@ class ConnectionPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.qingya;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
         color: c.card,
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(999),
         border: Border.all(color: c.border),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           Container(
-            width: 8,
-            height: 8,
+            width: 7,
+            height: 7,
             decoration: BoxDecoration(
               color: connected ? c.online : c.offline,
               shape: BoxShape.circle,
@@ -92,8 +35,8 @@ class ConnectionPill extends StatelessWidget {
             connected ? '已连接' : '未连接',
             style: TextStyle(
               fontSize: 12,
-              color: c.textPrimary,
-              fontWeight: FontWeight.w500,
+              color: c.textSecondary,
+              fontWeight: FontWeight.w600,
             ),
           ),
         ],
@@ -102,6 +45,7 @@ class ConnectionPill extends StatelessWidget {
   }
 }
 
+/// 分组卡片容器（设置页等表单场景使用）。
 class QingyaGroupCard extends StatelessWidget {
   const QingyaGroupCard({super.key, required this.children});
 
@@ -113,16 +57,10 @@ class QingyaGroupCard extends StatelessWidget {
     return Container(
       decoration: BoxDecoration(
         color: c.card,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: c.border.withValues(alpha: 0.75)),
-        boxShadow: [
-          BoxShadow(
-            color: c.shadow,
-            blurRadius: 18,
-            offset: const Offset(0, 7),
-          ),
-        ],
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: c.border),
       ),
+      clipBehavior: Clip.antiAlias,
       child: Column(children: children),
     );
   }
@@ -137,15 +75,50 @@ class QingyaSectionCaption extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.qingya;
     return Padding(
-      padding: const EdgeInsets.only(left: 4, bottom: 9),
+      padding: const EdgeInsets.only(left: 4, bottom: 8),
       child: Text(
         text,
         style: TextStyle(
-          fontSize: 13,
-          color: c.textPrimary,
-          fontWeight: FontWeight.w600,
+          fontSize: 12,
+          color: c.textSecondary,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.2,
         ),
       ),
+    );
+  }
+}
+
+/// 精简品牌头（仅兼容保留，主页面已改用 PageTopBar）。
+class QingyaBrandHeader extends StatelessWidget {
+  const QingyaBrandHeader({
+    super.key,
+    this.trailing,
+    this.compact = false,
+  });
+
+  final Widget? trailing;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final size = compact ? 28.0 : 32.0;
+    return Row(
+      children: [
+        QingyaBrandMark(size: size),
+        const SizedBox(width: 8),
+        Text(
+          '轻芽',
+          style: TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w800,
+            color: c.textPrimary,
+          ),
+        ),
+        const Spacer(),
+        if (trailing != null) trailing!,
+      ],
     );
   }
 }

@@ -1,0 +1,1040 @@
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:syncfusion_flutter_charts/charts.dart';
+
+import '../../../domain/formatters.dart';
+import '../../../domain/models.dart';
+import '../../../theme/qingya_theme.dart';
+import '../common/dashboard_card.dart';
+
+enum UsageTrendMetric { tokens, cost, events, hitRate }
+
+enum UsageTrendStyle { area, bar, stackedArea, stackedAgent }
+
+class UsageTrendPoint {
+  const UsageTrendPoint({
+    required this.label,
+    required this.title,
+    required this.metrics,
+    this.byAgent = const {},
+  });
+
+  final String label;
+  final String title;
+  final UsageMetrics metrics;
+  final Map<String, UsageMetrics> byAgent;
+
+  double valueOf(UsageTrendMetric metric) => switch (metric) {
+        UsageTrendMetric.tokens => metrics.realUsage.toDouble(),
+        UsageTrendMetric.cost => metrics.estimatedCostUsd ?? 0.0,
+        UsageTrendMetric.events => metrics.eventCount.toDouble(),
+        UsageTrendMetric.hitRate => ((metrics.cacheHitRate ?? 0.0) * 100.0),
+      };
+
+  double agentValueOf(String agent, UsageTrendMetric metric) {
+    final m = byAgent[agent];
+    if (m == null) return 0;
+    return switch (metric) {
+      UsageTrendMetric.tokens => m.realUsage.toDouble(),
+      UsageTrendMetric.cost => m.estimatedCostUsd ?? 0.0,
+      UsageTrendMetric.events => m.eventCount.toDouble(),
+      UsageTrendMetric.hitRate => ((m.cacheHitRate ?? 0.0) * 100.0),
+    };
+  }
+}
+
+/// 将服务端返回的时间桶（优先本地时区键，兼容旧服务端 UTC 键）映射到前端槽位。
+List<UsageTrendPoint> buildUsageTrendPoints({
+  required UsageBreakdown? trend,
+  required UsageBreakdown? agentTrend,
+  required bool byHour,
+  required bool bucketed,
+  required List<DateTime> slots,
+}) {
+  final raw = trend?.groups ?? const <UsageBreakdownGroup>[];
+  final byKey = <String, UsageMetrics>{for (final g in raw) g.key: g.metrics};
+
+  final agentByKey = <String, Map<String, UsageMetrics>>{};
+  for (final g in agentTrend?.groups ?? const <UsageBreakdownGroup>[]) {
+    final sep = g.key.indexOf('|');
+    if (sep <= 0 || sep >= g.key.length - 1) continue;
+    final bucket = g.key.substring(0, sep);
+    final agent = g.key.substring(sep + 1).toLowerCase();
+    (agentByKey[bucket] ??= <String, UsageMetrics>{})[agent] = g.metrics;
+  }
+
+  String localHourKey(DateTime t) =>
+      '${t.year.toString().padLeft(4, '0')}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')}T${t.hour.toString().padLeft(2, '0')}';
+
+  String utcHourKey(DateTime t) {
+    final u = t.toUtc();
+    return '${u.year.toString().padLeft(4, '0')}-${u.month.toString().padLeft(2, '0')}-${u.day.toString().padLeft(2, '0')}T${u.hour.toString().padLeft(2, '0')}';
+  }
+
+  String localDayKey(DateTime d) =>
+      '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  String utcMidDayKey(DateTime d) {
+    final u = DateTime(d.year, d.month, d.day, 12).toUtc();
+    return '${u.year.toString().padLeft(4, '0')}-${u.month.toString().padLeft(2, '0')}-${u.day.toString().padLeft(2, '0')}';
+  }
+
+  UsageMetrics lookupSlot(DateTime slot) {
+    if (byHour) {
+      return byKey[localHourKey(slot)] ??
+          byKey[utcHourKey(slot)] ??
+          const UsageMetrics();
+    }
+    return byKey[localDayKey(slot)] ??
+        byKey[utcMidDayKey(slot)] ??
+        const UsageMetrics();
+  }
+
+  Map<String, UsageMetrics> lookupAgents(DateTime slot) {
+    if (byHour) {
+      return agentByKey[localHourKey(slot)] ??
+          agentByKey[utcHourKey(slot)] ??
+          const {};
+    }
+    return agentByKey[localDayKey(slot)] ??
+        agentByKey[utcMidDayKey(slot)] ??
+        const {};
+  }
+
+  UsageMetrics sumMetrics(Iterable<UsageMetrics> list) {
+    var input = 0, output = 0, reason = 0, cw = 0, ch = 0, real = 0, events = 0;
+    double cost = 0;
+    var hasCost = false;
+    var priced = false;
+    for (final m in list) {
+      input += m.inputTokens;
+      output += m.outputTokens;
+      reason += m.reasoningTokens;
+      cw += m.cacheWriteTokens;
+      ch += m.cacheHitTokens;
+      real += m.realUsage;
+      events += m.eventCount;
+      if (m.estimatedCostUsd != null) {
+        cost += m.estimatedCostUsd!;
+        hasCost = true;
+      }
+      if (m.priced) priced = true;
+    }
+    final denom = ch + cw + input;
+    return UsageMetrics(
+      inputTokens: input,
+      outputTokens: output,
+      reasoningTokens: reason,
+      cacheWriteTokens: cw,
+      cacheHitTokens: ch,
+      realUsage: real,
+      cacheHitRate: denom > 0 ? ch / denom : null,
+      estimatedCostUsd: hasCost ? cost : null,
+      eventCount: events,
+      priced: priced,
+    );
+  }
+
+  DateTime? parseDay(String k) {
+    if (k.length < 10) return null;
+    final y = int.tryParse(k.substring(0, 4));
+    final m = int.tryParse(k.substring(5, 7));
+    final d = int.tryParse(k.substring(8, 10));
+    if (y == null || m == null || d == null) return null;
+    return DateTime(y, m, d);
+  }
+
+  if (bucketed) {
+    final dataDays = <DateTime>[];
+    for (final e in byKey.entries) {
+      final m = e.value;
+      if (m.realUsage <= 0 && m.eventCount <= 0 && m.inputTokens <= 0) continue;
+      final parsed = parseDay(e.key);
+      if (parsed != null) dataDays.add(parsed);
+    }
+    if (dataDays.isEmpty) return const [];
+    dataDays.sort();
+    var start =
+        DateTime(dataDays.first.year, dataDays.first.month, dataDays.first.day);
+    for (var i = 1; i < dataDays.length; i++) {
+      if (dataDays[i].difference(dataDays[i - 1]).inDays > 30) {
+        start = DateTime(dataDays[i].year, dataDays[i].month, dataDays[i].day);
+      }
+    }
+    final now = DateTime.now();
+    final endDay = DateTime(now.year, now.month, now.day);
+    final totalDays = endDay.difference(start).inDays + 1;
+    final bucketCount = math.min(20, math.max(1, totalDays));
+    final starts = [
+      for (var i = 0; i < bucketCount; i++)
+        start.add(Duration(days: (i * totalDays / bucketCount).floor())),
+    ];
+    final lastEnd = endDay.add(const Duration(days: 1));
+    final out = <UsageTrendPoint>[];
+    for (var i = 0; i < starts.length; i++) {
+      final bStart = starts[i];
+      final bEnd = i + 1 < starts.length ? starts[i + 1] : lastEnd;
+      final list = <UsageMetrics>[];
+      final agentBuckets = <String, List<UsageMetrics>>{};
+      var day = bStart;
+      while (day.isBefore(bEnd)) {
+        final m = lookupSlot(day);
+        if (m.realUsage > 0 || m.eventCount > 0) list.add(m);
+        for (final entry in lookupAgents(day).entries) {
+          (agentBuckets[entry.key] ??= <UsageMetrics>[]).add(entry.value);
+        }
+        day = day.add(const Duration(days: 1));
+      }
+      final endLabel = bEnd.subtract(const Duration(days: 1));
+      out.add(
+        UsageTrendPoint(
+          label: '${bStart.month}/${bStart.day}',
+          title: '${localDayKey(bStart)} ~ ${localDayKey(endLabel)}',
+          metrics: sumMetrics(list),
+          byAgent: {
+            for (final e in agentBuckets.entries) e.key: sumMetrics(e.value),
+          },
+        ),
+      );
+    }
+    return out;
+  }
+
+  return [
+    for (final slot in slots)
+      UsageTrendPoint(
+        label: byHour
+            ? '${slot.hour.toString().padLeft(2, '0')}:00'
+            : '${slot.month.toString().padLeft(2, '0')}-${slot.day.toString().padLeft(2, '0')}',
+        title: byHour
+            ? '${slot.month.toString().padLeft(2, '0')}-${slot.day.toString().padLeft(2, '0')} '
+                '${slot.hour.toString().padLeft(2, '0')}:00'
+            : localDayKey(slot),
+        metrics: lookupSlot(slot),
+        byAgent: lookupAgents(slot),
+      ),
+  ];
+}
+
+/// Syncfusion 交互式多指标主趋势图：
+/// - 支持平滑面积 / 质感柱状 / 按代理堆叠流 / 按代理堆叠柱 4 种视觉形态
+/// - 桌面鼠标悬停与移动端触控均驱动十字准星浮层（Trackball）+ 均值参考虚线 + 双击/捏合缩放
+class UsageTrendChartCard extends StatefulWidget {
+  const UsageTrendChartCard({
+    super.key,
+    required this.points,
+    required this.title,
+    this.subtitle,
+    this.height = 230,
+    this.allowControls = true,
+    this.expandHeight = false,
+    this.initialStyle = UsageTrendStyle.area,
+    this.initialMetric = UsageTrendMetric.tokens,
+  });
+
+  final List<UsageTrendPoint> points;
+  final String title;
+  final String? subtitle;
+  final double height;
+  final bool allowControls;
+  final bool expandHeight;
+  final UsageTrendStyle initialStyle;
+  final UsageTrendMetric initialMetric;
+
+  @override
+  State<UsageTrendChartCard> createState() => _UsageTrendChartCardState();
+}
+
+class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
+  late UsageTrendStyle _style;
+  late UsageTrendMetric _metric;
+  final ZoomPanBehavior _zoomPan = ZoomPanBehavior(
+    enablePinching: true,
+    enablePanning: true,
+    enableDoubleTapZooming: true,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _style = widget.initialStyle;
+    _metric = widget.initialMetric;
+  }
+
+  bool get _hasAgentData =>
+      widget.points.any((p) => p.byAgent.values.any((m) => m.realUsage > 0));
+
+  String _formatVal(double v) => switch (_metric) {
+        UsageTrendMetric.tokens => formatTokens(v.round(), empty: '0'),
+        UsageTrendMetric.cost => formatUsd(v),
+        UsageTrendMetric.events => '${v.round()} 次',
+        UsageTrendMetric.hitRate => '${v.toStringAsFixed(1)}%',
+      };
+
+  String _formatAxis(double v) => switch (_metric) {
+        UsageTrendMetric.tokens => formatAxisNumber(v),
+        UsageTrendMetric.cost =>
+          v <= 0 ? '\$0' : '\$${v.toStringAsFixed(v < 1 ? 2 : 1)}',
+        UsageTrendMetric.events => formatAxisNumber(v),
+        UsageTrendMetric.hitRate => '${v.round()}%',
+      };
+
+  List<String> _orderedAgents() {
+    const known = ['claude', 'codex', 'pi', 'opencode'];
+    final present = <String>{};
+    for (final p in widget.points) {
+      for (final e in p.byAgent.entries) {
+        if (e.value.realUsage > 0 || e.value.eventCount > 0) {
+          present.add(e.key);
+        }
+      }
+    }
+    return [
+      for (final a in known)
+        if (present.contains(a)) a,
+      for (final a in present)
+        if (!known.contains(a)) a,
+    ];
+  }
+
+  ({double total, double peak, double avg, int activeSlots}) _computeStats() {
+    double total = 0;
+    double peak = 0;
+    int activeSlots = 0;
+    for (final p in widget.points) {
+      final v = p.valueOf(_metric);
+      total += v;
+      if (v > peak) peak = v;
+      if (v > 0) activeSlots++;
+    }
+    final avg = activeSlots > 0 ? total / activeSlots : 0.0;
+    return (total: total, peak: peak, avg: avg, activeSlots: activeSlots);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final canStack = _hasAgentData && _metric != UsageTrendMetric.hitRate;
+    final effectiveStyle =
+        ((_style == UsageTrendStyle.stackedAgent ||
+                    _style == UsageTrendStyle.stackedArea) &&
+                !canStack)
+            ? UsageTrendStyle.area
+            : _style;
+
+    final isStacked = effectiveStyle == UsageTrendStyle.stackedAgent ||
+        effectiveStyle == UsageTrendStyle.stackedArea;
+    final agents = isStacked ? _orderedAgents() : const <String>[];
+    final stats = _computeStats();
+    final accent = switch (_metric) {
+      UsageTrendMetric.tokens => c.primary,
+      UsageTrendMetric.cost => c.agentOpencode,
+      UsageTrendMetric.events => c.agentPi,
+      UsageTrendMetric.hitRate => c.done,
+    };
+
+    final chartArea = widget.points.isEmpty
+        ? Center(
+            child: Text(
+              '暂无趋势数据',
+              style: TextStyle(fontSize: 12, color: c.textTertiary),
+            ),
+          )
+        : _buildChart(
+            c,
+            style: effectiveStyle,
+            accent: accent,
+            agents: agents,
+            stats: stats,
+          );
+
+    return DashboardCard(
+      title: widget.title,
+      subtitle: widget.subtitle,
+      expandChild: widget.expandHeight,
+      trailing: widget.allowControls
+          ? SegmentedToggle<UsageTrendStyle>(
+              compact: true,
+              value: effectiveStyle,
+              options: [
+                const (UsageTrendStyle.area, '面积'),
+                const (UsageTrendStyle.bar, '柱状'),
+                if (canStack) const (UsageTrendStyle.stackedArea, '堆叠流'),
+                if (canStack) const (UsageTrendStyle.stackedAgent, '堆叠柱'),
+              ],
+              onChanged: (v) => setState(() => _style = v),
+            )
+          : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: widget.expandHeight ? MainAxisSize.max : MainAxisSize.min,
+        children: [
+          if (widget.allowControls) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        FilterPill(
+                          label: '真实用量',
+                          selected: _metric == UsageTrendMetric.tokens,
+                          onTap: () =>
+                              setState(() => _metric = UsageTrendMetric.tokens),
+                        ),
+                        const SizedBox(width: 6),
+                        FilterPill(
+                          label: '估算费用',
+                          selected: _metric == UsageTrendMetric.cost,
+                          onTap: () =>
+                              setState(() => _metric = UsageTrendMetric.cost),
+                        ),
+                        const SizedBox(width: 6),
+                        FilterPill(
+                          label: '事件数',
+                          selected: _metric == UsageTrendMetric.events,
+                          onTap: () =>
+                              setState(() => _metric = UsageTrendMetric.events),
+                        ),
+                        const SizedBox(width: 6),
+                        FilterPill(
+                          label: '缓存命中率',
+                          selected: _metric == UsageTrendMetric.hitRate,
+                          onTap: () => setState(
+                            () => _metric = UsageTrendMetric.hitRate,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (widget.points.isNotEmpty) ...[
+                  const SizedBox(width: 10),
+                  _StatInlineBadge(
+                    label: '峰值',
+                    value: _formatVal(stats.peak),
+                    accent: accent,
+                  ),
+                  const SizedBox(width: 6),
+                  _StatInlineBadge(
+                    label: '均值',
+                    value: _formatVal(stats.avg),
+                    accent: c.textSecondary,
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 10),
+          ],
+          if (agents.isNotEmpty) ...[
+            Wrap(
+              spacing: 12,
+              runSpacing: 4,
+              children: [
+                for (final agent in agents)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          color: c.agentColor(agent),
+                          borderRadius: BorderRadius.circular(2.5),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        agentDisplayName(agent),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+          ],
+          if (widget.expandHeight)
+            Expanded(child: chartArea)
+          else
+            SizedBox(height: widget.height, child: chartArea),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildChart(
+    QingyaPalette c, {
+    required UsageTrendStyle style,
+    required Color accent,
+    required List<String> agents,
+    required ({double total, double peak, double avg, int activeSlots}) stats,
+  }) {
+    final isStacked = style == UsageTrendStyle.stackedAgent ||
+        style == UsageTrendStyle.stackedArea;
+
+    final trackball = TrackballBehavior(
+      enable: true,
+      activationMode: ActivationMode.singleTap,
+      lineType: TrackballLineType.vertical,
+      lineDashArray: const [4, 3],
+      lineWidth: 1.25,
+      lineColor: accent.withValues(alpha: 0.55),
+      tooltipDisplayMode: TrackballDisplayMode.groupAllPoints,
+      tooltipAlignment: ChartAlignment.near,
+      markerSettings: TrackballMarkerSettings(
+        markerVisibility: TrackballVisibilityMode.visible,
+        height: 9,
+        width: 9,
+        borderWidth: 2.2,
+        color: c.card,
+        borderColor: accent,
+      ),
+      builder: (BuildContext context, TrackballDetails details) {
+        final idx = _resolveTrackballIndex(details);
+        if (idx == null || idx < 0 || idx >= widget.points.length) {
+          return const SizedBox.shrink();
+        }
+        return _TrackballTooltipCard(
+          palette: c,
+          point: widget.points[idx],
+          metric: _metric,
+          accent: accent,
+          agents: isStacked ? agents : const [],
+          formatValue: _formatVal,
+        );
+      },
+    );
+
+    final showAvgBand =
+        !isStacked && stats.avg > 0 && stats.peak > stats.avg * 1.08;
+
+    final List<CartesianSeries<UsageTrendPoint, String>> seriesList =
+        switch (style) {
+      UsageTrendStyle.area => [
+          SplineAreaSeries<UsageTrendPoint, String>(
+            name: '趋势',
+            dataSource: widget.points,
+            xValueMapper: (p, _) => p.label,
+            yValueMapper: (p, _) => p.valueOf(_metric),
+            splineType: SplineType.monotonic,
+            borderColor: accent,
+            borderWidth: 2.4,
+            borderDrawMode: BorderDrawMode.top,
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              stops: const [0.0, 0.58, 1.0],
+              colors: [
+                accent.withValues(alpha: c.isDark ? 0.36 : 0.25),
+                accent.withValues(alpha: c.isDark ? 0.11 : 0.07),
+                accent.withValues(alpha: 0.0),
+              ],
+            ),
+            markerSettings: MarkerSettings(
+              isVisible: widget.points.length <= 14,
+              width: 6,
+              height: 6,
+              color: c.card,
+              borderColor: accent,
+              borderWidth: 2,
+            ),
+            animationDuration: 520,
+          ),
+        ],
+      UsageTrendStyle.bar => [
+          ColumnSeries<UsageTrendPoint, String>(
+            name: '柱状',
+            dataSource: widget.points,
+            xValueMapper: (p, _) => p.label,
+            yValueMapper: (p, _) => p.valueOf(_metric),
+            width: 0.6,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(6)),
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                accent,
+                accent.withValues(alpha: c.isDark ? 0.58 : 0.68),
+              ],
+            ),
+            animationDuration: 460,
+          ),
+        ],
+      UsageTrendStyle.stackedArea => [
+          for (final agent in agents)
+            StackedAreaSeries<UsageTrendPoint, String>(
+              name: agentDisplayName(agent),
+              dataSource: widget.points,
+              xValueMapper: (p, _) => p.label,
+              yValueMapper: (p, _) => p.agentValueOf(agent, _metric),
+              borderColor: c.agentColor(agent),
+              borderWidth: 1.8,
+              borderDrawMode: BorderDrawMode.top,
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  c.agentColor(agent).withValues(alpha: c.isDark ? 0.42 : 0.34),
+                  c.agentColor(agent).withValues(alpha: c.isDark ? 0.09 : 0.06),
+                ],
+              ),
+              animationDuration: 520,
+            ),
+        ],
+      UsageTrendStyle.stackedAgent => [
+          for (var i = 0; i < agents.length; i++)
+            StackedColumnSeries<UsageTrendPoint, String>(
+              name: agentDisplayName(agents[i]),
+              dataSource: widget.points,
+              xValueMapper: (p, _) => p.label,
+              yValueMapper: (p, _) => p.agentValueOf(agents[i], _metric),
+              width: 0.62,
+              color: c.agentColor(agents[i]),
+              borderRadius: i == agents.length - 1
+                  ? const BorderRadius.vertical(top: Radius.circular(5))
+                  : BorderRadius.zero,
+              animationDuration: 460,
+            ),
+        ],
+    };
+
+    return MouseRegion(
+      onHover: (event) =>
+          trackball.show(event.localPosition.dx, event.localPosition.dy, 'pixel'),
+      onExit: (_) => trackball.hide(),
+      child: SfCartesianChart(
+        margin: const EdgeInsets.fromLTRB(2, 8, 8, 2),
+        plotAreaBorderWidth: 0,
+        trackballBehavior: trackball,
+        zoomPanBehavior: _zoomPan,
+        primaryXAxis: CategoryAxis(
+          majorGridLines: const MajorGridLines(width: 0),
+          majorTickLines: const MajorTickLines(size: 0),
+          axisLine: AxisLine(color: c.divider, width: 1),
+          labelPlacement: style == UsageTrendStyle.area ||
+                  style == UsageTrendStyle.stackedArea
+              ? LabelPlacement.onTicks
+              : LabelPlacement.betweenTicks,
+          edgeLabelPlacement: EdgeLabelPlacement.shift,
+          labelIntersectAction: AxisLabelIntersectAction.hide,
+          labelStyle: TextStyle(
+            fontSize: 10,
+            color: c.textTertiary,
+            fontFeatures: kTabularFigures,
+          ),
+        ),
+        primaryYAxis: NumericAxis(
+          minimum: 0,
+          maximum: _metric == UsageTrendMetric.hitRate ? 100 : null,
+          desiredIntervals: 3,
+          axisLine: const AxisLine(width: 0),
+          majorTickLines: const MajorTickLines(size: 0),
+          majorGridLines: MajorGridLines(
+            color: c.divider,
+            width: 1,
+            dashArray: const [4, 4],
+          ),
+          axisLabelFormatter: (AxisLabelRenderDetails details) =>
+              ChartAxisLabel(
+            _formatAxis(details.value.toDouble()),
+            TextStyle(
+              fontSize: 10,
+              color: c.textTertiary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+          plotBands: showAvgBand
+              ? [
+                  PlotBand(
+                    start: stats.avg,
+                    end: stats.avg,
+                    borderWidth: 1.1,
+                    dashArray: const [5, 4],
+                    borderColor: accent.withValues(alpha: 0.48),
+                    text: '均值 ${_formatVal(stats.avg)}',
+                    horizontalTextAlignment: TextAnchor.end,
+                    verticalTextAlignment: TextAnchor.start,
+                    textStyle: TextStyle(
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w700,
+                      color: accent,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                ]
+              : const <PlotBand>[],
+        ),
+        series: seriesList,
+      ),
+    );
+  }
+
+  int? _resolveTrackballIndex(TrackballDetails details) {
+    final indices = details.groupingModeInfo?.currentPointIndices;
+    if (indices != null && indices.isNotEmpty) {
+      return indices.first;
+    }
+    return details.pointIndex;
+  }
+}
+
+class _StatInlineBadge extends StatelessWidget {
+  const _StatInlineBadge({
+    required this.label,
+    required this.value,
+    required this.accent,
+  });
+
+  final String label;
+  final String value;
+  final Color accent;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+      decoration: BoxDecoration(
+        color: c.surfaceSubtle,
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(color: c.border.withValues(alpha: 0.8)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            label,
+            style: TextStyle(fontSize: 10, color: c.textTertiary),
+          ),
+          const SizedBox(width: 4),
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              color: accent,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TrackballTooltipCard extends StatelessWidget {
+  const _TrackballTooltipCard({
+    required this.palette,
+    required this.point,
+    required this.metric,
+    required this.accent,
+    required this.agents,
+    required this.formatValue,
+  });
+
+  final QingyaPalette palette;
+  final UsageTrendPoint point;
+  final UsageTrendMetric metric;
+  final Color accent;
+  final List<String> agents;
+  final String Function(double) formatValue;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = palette;
+    final bg = c.isDark ? const Color(0xF022222A) : const Color(0xF51C1917);
+    const fg = Color(0xFFF6F5F2);
+    const sub = Color(0xB8F6F5F2);
+
+    final activeAgents = <({String agent, double value})>[
+      for (final a in agents)
+        if (point.agentValueOf(a, metric) > 0)
+          (agent: a, value: point.agentValueOf(a, metric)),
+    ];
+
+    return Container(
+      constraints: const BoxConstraints(minWidth: 126, maxWidth: 210),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.28),
+            blurRadius: 14,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            point.title,
+            style: const TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+              color: sub,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  color: accent,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                formatValue(point.valueOf(metric)),
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w800,
+                  color: fg,
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+              if (metric == UsageTrendMetric.tokens &&
+                  point.metrics.estimatedCostUsd != null) ...[
+                const SizedBox(width: 6),
+                Text(
+                  formatUsd(
+                    point.metrics.estimatedCostUsd,
+                    priced: point.metrics.priced,
+                  ),
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: sub,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          if (activeAgents.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Container(height: 1, color: Colors.white.withValues(alpha: 0.1)),
+            const SizedBox(height: 5),
+            for (final item in activeAgents)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 2.5),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: c.agentColor(item.agent),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        agentDisplayName(item.agent),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 10.5, color: sub),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      formatValue(item.value),
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: fg,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _MiniPoint {
+  const _MiniPoint(this.label, this.value);
+  final String label;
+  final double value;
+}
+
+/// 轻量迷你趋势曲线（Syncfusion 单调平滑面积 + 悬停十字游标，用于设备近 7 天、手机首屏与单会话曲线）。
+class MiniTrendChart extends StatelessWidget {
+  const MiniTrendChart({
+    super.key,
+    required this.labels,
+    required this.values,
+    required this.valueFormatter,
+    this.color,
+    this.height = 118,
+  });
+
+  final List<String> labels;
+  final List<double> values;
+  final String Function(double) valueFormatter;
+  final Color? color;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final accent = color ?? c.primary;
+    if (values.isEmpty) {
+      return SizedBox(
+        height: height,
+        child: Center(
+          child: Text(
+            '暂无曲线数据',
+            style: TextStyle(fontSize: 12, color: c.textTertiary),
+          ),
+        ),
+      );
+    }
+
+    final pts = <_MiniPoint>[
+      for (var i = 0; i < values.length; i++)
+        _MiniPoint(i < labels.length ? labels[i] : '$i', values[i]),
+    ];
+
+    final trackball = TrackballBehavior(
+      enable: true,
+      activationMode: ActivationMode.singleTap,
+      lineType: TrackballLineType.vertical,
+      lineDashArray: const [3, 3],
+      lineWidth: 1.1,
+      lineColor: accent.withValues(alpha: 0.5),
+      markerSettings: TrackballMarkerSettings(
+        markerVisibility: TrackballVisibilityMode.visible,
+        width: 7,
+        height: 7,
+        color: c.card,
+        borderColor: accent,
+        borderWidth: 2,
+      ),
+      builder: (BuildContext context, TrackballDetails details) {
+        final idx = details.pointIndex;
+        if (idx == null || idx < 0 || idx >= pts.length) {
+          return const SizedBox.shrink();
+        }
+        final pt = pts[idx];
+        return Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+          decoration: BoxDecoration(
+            color: c.isDark ? const Color(0xF022222A) : const Color(0xF51C1917),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                pt.label,
+                style: const TextStyle(
+                  fontSize: 9.5,
+                  color: Color(0xB8F6F5F2),
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+              Text(
+                valueFormatter(pt.value),
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFFF6F5F2),
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+
+    return SizedBox(
+      height: height,
+      child: MouseRegion(
+        onHover: (e) =>
+            trackball.show(e.localPosition.dx, e.localPosition.dy, 'pixel'),
+        onExit: (_) => trackball.hide(),
+        child: SfCartesianChart(
+          margin: const EdgeInsets.fromLTRB(0, 6, 4, 0),
+          plotAreaBorderWidth: 0,
+          trackballBehavior: trackball,
+          primaryXAxis: CategoryAxis(
+            majorGridLines: const MajorGridLines(width: 0),
+            majorTickLines: const MajorTickLines(size: 0),
+            axisLine: AxisLine(color: c.divider, width: 1),
+            labelPlacement: LabelPlacement.onTicks,
+            edgeLabelPlacement: EdgeLabelPlacement.shift,
+            labelIntersectAction: AxisLabelIntersectAction.hide,
+            labelStyle: TextStyle(
+              fontSize: 9.5,
+              color: c.textTertiary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+          primaryYAxis: NumericAxis(
+            isVisible: false,
+            minimum: 0,
+            majorGridLines: MajorGridLines(
+              color: c.divider,
+              width: 1,
+              dashArray: const [3, 3],
+            ),
+          ),
+          series: <CartesianSeries<_MiniPoint, String>>[
+            SplineAreaSeries<_MiniPoint, String>(
+              dataSource: pts,
+              xValueMapper: (p, _) => p.label,
+              yValueMapper: (p, _) => p.value,
+              splineType: SplineType.monotonic,
+              borderColor: accent,
+              borderWidth: 2.1,
+              borderDrawMode: BorderDrawMode.top,
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  accent.withValues(alpha: c.isDark ? 0.30 : 0.22),
+                  accent.withValues(alpha: 0.0),
+                ],
+              ),
+              markerSettings: MarkerSettings(
+                isVisible: pts.length <= 10,
+                width: 5,
+                height: 5,
+                color: c.card,
+                borderColor: accent,
+                borderWidth: 1.8,
+              ),
+              animationDuration: 420,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

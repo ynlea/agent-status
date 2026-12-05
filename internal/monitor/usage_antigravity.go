@@ -1,0 +1,345 @@
+package monitor
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/ynlea/agent-status/pkg/apitypes"
+)
+
+// CollectAntigravityUsageFiles 收集 Antigravity CLI / IDE 的会话 transcript.jsonl 日志。
+func CollectAntigravityUsageFiles(roots []string) []string {
+	var out []string
+	seen := map[string]struct{}{}
+	for _, root := range roots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		brainDir := root
+		if !strings.EqualFold(filepath.Base(root), "brain") {
+			candidate := filepath.Join(root, "brain")
+			if st, err := os.Stat(candidate); err == nil && st.IsDir() {
+				brainDir = candidate
+			}
+		}
+		entries, err := os.ReadDir(brainDir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if !ent.IsDir() && ent.Type()&os.ModeSymlink == 0 {
+				continue
+			}
+			p := filepath.Join(brainDir, ent.Name(), ".system_generated", "logs", "transcript.jsonl")
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				if _, dup := seen[p]; !dup {
+					seen[p] = struct{}{}
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// antigravitySessionMeta 保存同级 conversation_summaries.db 中的会话元信息。
+type antigravitySessionMeta struct {
+	Cwd             string
+	Title           string
+	ParentSessionID string
+}
+
+// loadAntigravityWorkspaces 保留目录映射便捷入口。
+func loadAntigravityWorkspaces(roots []string) map[string]string {
+	meta := loadAntigravityMeta(roots)
+	out := make(map[string]string, len(meta))
+	for k, v := range meta {
+		if v.Cwd != "" {
+			out[k] = v.Cwd
+		}
+	}
+	return out
+}
+
+// loadAntigravityMeta 从同级 conversation_summaries.db 批量只读提取工作目录、标题与父会话映射。
+func loadAntigravityMeta(roots []string) map[string]antigravitySessionMeta {
+	out := map[string]antigravitySessionMeta{}
+	parentMap := map[string]string{}
+	for _, root := range roots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		dbPath := filepath.Join(root, "conversation_summaries.db")
+		if strings.EqualFold(filepath.Base(root), "brain") {
+			dbPath = filepath.Join(filepath.Dir(root), "conversation_summaries.db")
+		}
+		if st, err := os.Stat(dbPath); err != nil || st.IsDir() {
+			continue
+		}
+		db, err := openReadOnlySQLite(dbPath)
+		if err != nil {
+			continue
+		}
+		if sqliteTableExists(db, "conversation_summaries") {
+			titleExpr := "''"
+			if sqliteColumnExists(db, "conversation_summaries", "title") {
+				titleExpr = "COALESCE(title, '')"
+			}
+			parentExpr := "''"
+			if sqliteColumnExists(db, "conversation_summaries", "parent_conversation_id") {
+				parentExpr = "COALESCE(parent_conversation_id, '')"
+			}
+			q := `SELECT conversation_id, COALESCE(workspace_uris, ''), ` + titleExpr + `, ` + parentExpr + ` FROM conversation_summaries`
+			rows, err := db.Query(q)
+			if err == nil {
+				for rows.Next() {
+					var convID, rawURIs, title, parentID string
+					if rows.Scan(&convID, &rawURIs, &title, &parentID) == nil && convID != "" {
+						m := out[convID]
+						if cwd := firstWorkspacePathFromURIs(rawURIs); cwd != "" {
+							m.Cwd = cwd
+						}
+						if t := strings.TrimSpace(title); t != "" {
+							m.Title = t
+						}
+						if p := strings.TrimSpace(parentID); p != "" && p != convID {
+							m.ParentSessionID = p
+							parentMap[convID] = p
+						}
+						out[convID] = m
+					}
+				}
+				_ = rows.Close()
+			}
+		}
+		if sqliteTableExists(db, "conversation_parents") {
+			rows, err := db.Query(`SELECT conversation_id, parent_id FROM conversation_parents WHERE parent_id != ''`)
+			if err == nil {
+				for rows.Next() {
+					var convID, parentID string
+					if rows.Scan(&convID, &parentID) == nil && convID != "" && parentID != "" && parentID != convID {
+						m := out[convID]
+						if m.ParentSessionID == "" {
+							m.ParentSessionID = parentID
+						}
+						if parentMap[convID] == "" {
+							parentMap[convID] = parentID
+						}
+						out[convID] = m
+					}
+				}
+				_ = rows.Close()
+			}
+		}
+		_ = db.Close()
+	}
+	// 解析多层父会话链至根会话，确保嵌套子代理统一归并。
+	for convID, m := range out {
+		cur := m.ParentSessionID
+		if cur == "" {
+			continue
+		}
+		seen := map[string]struct{}{convID: {}, cur: {}}
+		for depth := 0; depth < 8; depth++ {
+			next := parentMap[cur]
+			if next == "" {
+				break
+			}
+			if _, loop := seen[next]; loop {
+				break
+			}
+			seen[next] = struct{}{}
+			cur = next
+		}
+		if cur != convID {
+			m.ParentSessionID = cur
+			if m.Cwd == "" {
+				if pm, ok := out[cur]; ok && pm.Cwd != "" {
+					m.Cwd = pm.Cwd
+				}
+			}
+			out[convID] = m
+		}
+	}
+	return out
+}
+
+func firstWorkspacePathFromURIs(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var candidates []string
+	if strings.HasPrefix(raw, "[") {
+		_ = json.Unmarshal([]byte(raw), &candidates)
+	}
+	if len(candidates) == 0 {
+		for _, part := range strings.Split(raw, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				candidates = append(candidates, s)
+			}
+		}
+	}
+	for _, uri := range candidates {
+		uri = strings.TrimSpace(uri)
+		if uri == "" {
+			continue
+		}
+		if strings.HasPrefix(uri, "file://") {
+			if parsed, err := url.Parse(uri); err == nil && parsed.Path != "" {
+				p := parsed.Path
+				if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+					p = p[1:]
+				}
+				return filepath.Clean(p)
+			}
+			return strings.TrimPrefix(uri, "file://")
+		}
+		if strings.HasPrefix(uri, "/") || (len(uri) >= 2 && uri[1] == ':') {
+			return filepath.Clean(uri)
+		}
+	}
+	return ""
+}
+
+func antigravityConvIDFromPath(path string) string {
+	// .../brain/<convID>/.system_generated/logs/transcript.jsonl
+	logsDir := filepath.Dir(path)
+	sysDir := filepath.Dir(logsDir)
+	convDir := filepath.Dir(sysDir)
+	id := filepath.Base(convDir)
+	if id == "" || id == "." || id == string(filepath.Separator) {
+		return strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	}
+	return id
+}
+
+// ParseAntigravityUsageFile 按字节偏移增量读取 Antigravity transcript.jsonl。
+// 已实测验证：Antigravity 的 input_tokens 不含 cache_read_tokens，直接映射即可。
+func ParseAntigravityUsageFile(path string, fromOffset int64, cwd string) (events []apitypes.UsageEvent, newOffset int64, err error) {
+	return ParseAntigravityUsageFileWithMeta(path, fromOffset, antigravitySessionMeta{Cwd: cwd})
+}
+
+// ParseAntigravityUsageFileWithMeta 按字节偏移增量读取并附加会话标题与父会话信息。
+func ParseAntigravityUsageFileWithMeta(path string, fromOffset int64, meta antigravitySessionMeta) (events []apitypes.UsageEvent, newOffset int64, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fromOffset, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fromOffset, err
+	}
+	if fromOffset > info.Size() {
+		fromOffset = 0
+	}
+	if fromOffset > 0 {
+		if _, err := f.Seek(fromOffset, io.SeekStart); err != nil {
+			return nil, fromOffset, err
+		}
+	}
+
+	convID := antigravityConvIDFromPath(path)
+	seen := map[string]struct{}{}
+	r := bufio.NewReader(f)
+	pos := fromOffset
+	expectTurnStart := fromOffset == 0
+	for {
+		lineStart := pos
+		line, readErr := r.ReadString('\n')
+		if len(line) > 0 {
+			pos += int64(len(line))
+			trim := strings.TrimSpace(line)
+			if trim != "" {
+				hasUsage := strings.Contains(trim, "input_tokens") || strings.Contains(trim, "output_tokens")
+				if hasUsage {
+					if ev, ok := parseAntigravityLine(trim, convID, meta, lineStart); ok {
+						if _, dup := seen[ev.DedupeKey]; !dup {
+							seen[ev.DedupeKey] = struct{}{}
+							if expectTurnStart {
+								ev.IsTurnStart = true
+								expectTurnStart = false
+							}
+							events = append(events, ev)
+						}
+					}
+				} else if strings.Contains(trim, `"user"`) || strings.Contains(trim, `"USER_INPUT"`) {
+					var rec map[string]interface{}
+					if json.Unmarshal([]byte(trim), &rec) == nil {
+						t := strings.ToLower(strField(rec, "type"))
+						role := strings.ToLower(strField(rec, "role"))
+						if t == "user" || t == "user_input" || role == "user" {
+							expectTurnStart = true
+						}
+					}
+				}
+			}
+		}
+		if readErr == io.EOF {
+			if !strings.HasSuffix(line, "\n") && len(line) > 0 {
+				pos -= int64(len(line))
+			}
+			break
+		}
+		if readErr != nil {
+			return events, pos, readErr
+		}
+	}
+	return events, pos, nil
+}
+
+func parseAntigravityLine(line, convID string, meta antigravitySessionMeta, lineStart int64) (apitypes.UsageEvent, bool) {
+	var rec map[string]interface{}
+	if err := json.Unmarshal([]byte(line), &rec); err != nil {
+		return apitypes.UsageEvent{}, false
+	}
+	in := maxZero(int64Field(rec, "input_tokens"))
+	out := maxZero(int64Field(rec, "output_tokens"))
+	ch := maxZero(int64Field(rec, "cache_read_tokens"))
+	cw := maxZero(int64Field(rec, "cache_write_tokens"))
+	re := maxZero(int64Field(rec, "reasoning_tokens"))
+	if in == 0 && out == 0 && ch == 0 && cw == 0 && re == 0 {
+		return apitypes.UsageEvent{}, false
+	}
+	model := firstNonEmptyStr(strField(rec, "model"), "unknown")
+	at := parseTimeField(rec, "created_at")
+	if at.IsZero() {
+		at = parseTimeField(rec, "timestamp")
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	stepKey := "off:" + itoa(lineStart)
+	if _, hasStep := rec["step_index"]; hasStep {
+		stepKey = "step:" + itoa(int64Field(rec, "step_index"))
+	}
+	parentSID := strings.TrimSpace(meta.ParentSessionID)
+	if parentSID == convID {
+		parentSID = ""
+	}
+	durMs := maxZero(firstInt64Field(rec, "duration_ms", "latency_ms"))
+	return apitypes.UsageEvent{
+		DedupeKey:        "antigravity:" + convID + ":" + stepKey,
+		Agent:            "antigravity",
+		Model:            model,
+		SessionID:        convID,
+		ParentSessionID:  parentSID,
+		SessionTitle:     strings.TrimSpace(meta.Title),
+		Cwd:              strings.TrimSpace(meta.Cwd),
+		OccurredAt:       at,
+		InputTokens:      in,
+		OutputTokens:     out,
+		ReasoningTokens:  re,
+		CacheWriteTokens: cw,
+		CacheHitTokens:   ch,
+		DurationMs:       durMs,
+	}, true
+}

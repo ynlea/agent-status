@@ -1,0 +1,11 @@
+build/
+.dart_tool/
+android/
+ios/
+windows/
+macos/
+linux/
+test/goldens/
+test/fonts/
+*.apk
+*.exe

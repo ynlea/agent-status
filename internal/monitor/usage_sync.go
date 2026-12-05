@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -13,19 +14,27 @@ import (
 )
 
 type fileCursor struct {
-	Offset    int64              `json:"offset"`
-	Size      int64              `json:"size"`
-	Kind      string             `json:"kind,omitempty"` // claude|codex
-	LastModel string             `json:"last_model,omitempty"`
-	LastTotal codexTotalBaseline `json:"last_total,omitempty"`
+	Offset     int64              `json:"offset"`
+	Size       int64              `json:"size"`
+	ModUnixNs  int64              `json:"mod_unix_ns,omitempty"`
+	WalSize    int64              `json:"wal_size,omitempty"`
+	WalModNs   int64              `json:"wal_mod_ns,omitempty"`
+	Watermark  int64              `json:"watermark,omitempty"`
+	Kind       string             `json:"kind,omitempty"`
+	LastModel  string             `json:"last_model,omitempty"`
+	LastCwd    string             `json:"last_cwd,omitempty"`
+	LastParent string             `json:"last_parent,omitempty"`
+	LastTotal  codexTotalBaseline `json:"last_total,omitempty"`
 }
 
 type usageState struct {
-	ServerURL          string                `json:"server_url,omitempty"`
-	BackfillDone       bool                  `json:"backfill_done"`
-	LastDiscoverUnix   int64                 `json:"last_discover_unix,omitempty"`
-	CodexModelHealDone bool                  `json:"codex_model_heal_done,omitempty"`
-	Files              map[string]fileCursor `json:"files"`
+	ServerURL          string                    `json:"server_url,omitempty"`
+	BackfillDone       bool                      `json:"backfill_done"`
+	LastDiscoverUnix   int64                     `json:"last_discover_unix,omitempty"`
+	CodexModelHealDone bool                      `json:"codex_model_heal_done,omitempty"`
+	Files              map[string]fileCursor     `json:"files"`
+	HermesTotals       map[string]hermesBaseline `json:"hermes_totals,omitempty"`
+	CumulativeTotals   map[string]hermesBaseline `json:"cumulative_totals,omitempty"`
 }
 
 // UsageSyncer scans local Claude/Codex logs and reports usage events.
@@ -56,6 +65,8 @@ func NewUsageSyncer(cfg *Config, rep *Reporter, logger *slog.Logger) *UsageSynce
 	}
 	u := &UsageSyncer{Cfg: cfg, Rep: rep, Logger: logger, path: path}
 	u.state.Files = map[string]fileCursor{}
+	u.state.HermesTotals = map[string]hermesBaseline{}
+	u.state.CumulativeTotals = map[string]hermesBaseline{}
 	_ = u.load()
 	u.rebindServerIfNeeded()
 	// Force a directory discovery on the first tick after startup so new
@@ -92,9 +103,11 @@ func (u *UsageSyncer) rebindServerIfNeeded() {
 		"原文件数", len(u.state.Files),
 	)
 	u.state = usageState{
-		ServerURL:    target,
-		BackfillDone: false,
-		Files:        map[string]fileCursor{},
+		ServerURL:        target,
+		BackfillDone:     false,
+		Files:            map[string]fileCursor{},
+		HermesTotals:     map[string]hermesBaseline{},
+		CumulativeTotals: map[string]hermesBaseline{},
 	}
 }
 
@@ -112,6 +125,12 @@ func (u *UsageSyncer) load() error {
 	}
 	if st.Files == nil {
 		st.Files = map[string]fileCursor{}
+	}
+	if st.HermesTotals == nil {
+		st.HermesTotals = map[string]hermesBaseline{}
+	}
+	if st.CumulativeTotals == nil {
+		st.CumulativeTotals = map[string]hermesBaseline{}
 	}
 	for path, cur := range st.Files {
 		if cur.Kind == "" {
@@ -187,14 +206,28 @@ func (u *UsageSyncer) SyncOnce() error {
 	var batch []apitypes.UsageEvent
 	// pending holds file advances that must not stick if their events fail to upload.
 	type pendingAdvance struct {
-		path string
-		cur  fileCursor
+		path   string
+		cur    fileCursor
+		hermes map[string]hermesBaseline
+		cum    map[string]hermesBaseline
 	}
 	var pending []pendingAdvance
 
 	commitPending := func() {
+		if u.state.HermesTotals == nil {
+			u.state.HermesTotals = map[string]hermesBaseline{}
+		}
+		if u.state.CumulativeTotals == nil {
+			u.state.CumulativeTotals = map[string]hermesBaseline{}
+		}
 		for _, p := range pending {
 			u.state.Files[p.path] = p.cur
+			for k, v := range p.hermes {
+				u.state.HermesTotals[k] = v
+			}
+			for k, v := range p.cum {
+				u.state.CumulativeTotals[k] = v
+			}
 			dirty = true
 		}
 		pending = pending[:0]
@@ -224,7 +257,106 @@ func (u *UsageSyncer) SyncOnce() error {
 		return nil
 	}
 
-	for path, cur := range u.state.Files {
+	// 固定遍历顺序：让 copilot-state 先于 copilot-db 处理，以便跨源时间戳去重生效。
+	paths := make([]string, 0, len(u.state.Files))
+	for p := range u.state.Files {
+		paths = append(paths, p)
+	}
+	sort.Slice(paths, func(i, j int) bool {
+		ki := usageKindOrInfer(u.state.Files[paths[i]].Kind, paths[i])
+		kj := usageKindOrInfer(u.state.Files[paths[j]].Kind, paths[j])
+		pi, pj := usageKindPriority(ki), usageKindPriority(kj)
+		if pi != pj {
+			return pi < pj
+		}
+		return paths[i] < paths[j]
+	})
+
+	var agMeta map[string]antigravitySessionMeta
+	var agMetaLoaded bool
+	var copilotTurns *copilotTurnIndex
+
+	for _, path := range paths {
+		cur, exists := u.state.Files[path]
+		if !exists {
+			continue
+		}
+		kind := usageKindOrInfer(cur.Kind, path)
+		if agentSlug := usageKindAgent(kind); agentSlug != "" && u.Cfg != nil && u.Cfg.UsageAgentDisabled(agentSlug) {
+			delete(u.state.Files, path)
+			dirty = true
+			continue
+		}
+
+		if isSQLiteUsageKind(kind) {
+			size, modNs, walSize, walModNs, ok := statWithWAL(path)
+			if !ok {
+				delete(u.state.Files, path)
+				dirty = true
+				continue
+			}
+			if cur.Size == size && cur.ModUnixNs == modNs && cur.WalSize == walSize && cur.WalModNs == walModNs && cur.ModUnixNs != 0 {
+				continue
+			}
+			var events []apitypes.UsageEvent
+			var newWM = cur.Watermark
+			var hermesDelta map[string]hermesBaseline
+			var cumDelta map[string]hermesBaseline
+			var parseErr error
+			switch kind {
+			case "opencode-db":
+				events, newWM, parseErr = ParseOpenCodeSQLite(path, cur.Watermark)
+			case "kilo-db":
+				events, newWM, parseErr = ParseOpenCodeSchemaSQLite(path, "kilo", cur.Watermark)
+			case "zcode-db":
+				events, newWM, parseErr = ParseOpenCodeSchemaSQLite(path, "zcode", cur.Watermark)
+			case "copilot-db":
+				if copilotTurns == nil {
+					copilotTurns = u.buildCopilotTurnIndexFromState()
+				}
+				events, newWM, parseErr = ParseCopilotSessionStoreDB(path, cur.Watermark, copilotTurns)
+			case "openclaw-db":
+				events, newWM, parseErr = ParseOpenClawSQLite(path, cur.Watermark)
+			case "hermes-db":
+				events, hermesDelta, parseErr = ParseHermesSQLite(path, u.state.HermesTotals)
+			case "goose-db":
+				events, newWM, cumDelta, parseErr = ParseGooseSQLite(path, cur.Watermark, u.state.CumulativeTotals)
+			case "zed-db":
+				events, cumDelta, parseErr = ParseZedSQLite(path, u.state.CumulativeTotals)
+			case "kiro-db":
+				events, parseErr = ParseKiroSQLite(path)
+			}
+			if parseErr != nil {
+				u.Logger.Warn("解析数据库用量日志失败", "类型", kind, "路径", path, "错误", parseErr)
+				continue
+			}
+			next := fileCursor{
+				Size:      size,
+				ModUnixNs: modNs,
+				WalSize:   walSize,
+				WalModNs:  walModNs,
+				Watermark: newWM,
+				Kind:      kind,
+			}
+			if len(events) > 0 {
+				batch = append(batch, events...)
+				pending = append(pending, pendingAdvance{path: path, cur: next, hermes: hermesDelta, cum: cumDelta})
+				if err := flush(false); err != nil {
+					u.state.BackfillDone = false
+					if dirty {
+						if saveErr := u.save(); saveErr != nil {
+							u.Logger.Warn("保存用量游标失败", "错误", saveErr)
+						}
+					}
+					return err
+				}
+			} else {
+				u.state.Files[path] = next
+				dirty = true
+			}
+			continue
+		}
+
 		info, err := os.Stat(path)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -234,9 +366,79 @@ func (u *UsageSyncer) SyncOnce() error {
 			continue
 		}
 
-		// Truncated / replaced: restart from 0.
+		if isFullRescanUsageKind(kind) {
+			modNs := info.ModTime().UnixNano()
+			if cur.Size == info.Size() && cur.ModUnixNs == modNs && cur.ModUnixNs != 0 {
+				continue
+			}
+			var events []apitypes.UsageEvent
+			var cumDelta map[string]hermesBaseline
+			var parseErr error
+			switch kind {
+			case "opencode-json":
+				events, parseErr = ParseOpenCodeLegacyJSON(path)
+			case "gemini-json":
+				events, parseErr = ParseGeminiSessionJSON(path)
+			case "dsh":
+				events, parseErr = ParseDSHUsageFile(path)
+			case "copilot-state":
+				events, parseErr = ParseCopilotSessionStateFile(path)
+				if parseErr == nil && len(events) > 0 {
+					if copilotTurns == nil {
+						copilotTurns = newCopilotTurnIndex()
+					}
+					for _, ev := range events {
+						copilotTurns.add(ev.SessionID, ev.OccurredAt.UnixMilli())
+					}
+				}
+			case "cline-ui":
+				events, parseErr = ParseClineVSCodeUIMessages(path, "cline")
+			case "roo-ui":
+				events, parseErr = ParseClineVSCodeUIMessages(path, "roo")
+			case "kilo-ui":
+				events, parseErr = ParseClineVSCodeUIMessages(path, "kilo")
+			case "cline-cli":
+				events, parseErr = ParseClineCLIMessages(path)
+			case "amp":
+				events, parseErr = ParseAmpThreadFile(path)
+			case "droid":
+				events, cumDelta, parseErr = ParseDroidSettingsFile(path, u.state.CumulativeTotals)
+			case "kiro-cli":
+				events, parseErr = ParseKiroCLISessionJSON(path)
+			case "grok-updates":
+				events, parseErr = ParseGrokUpdatesFile(path)
+			}
+			if parseErr != nil {
+				u.Logger.Warn("解析用量日志失败", "类型", kind, "路径", path, "错误", parseErr)
+				continue
+			}
+			next := fileCursor{
+				Size:      info.Size(),
+				ModUnixNs: modNs,
+				Kind:      kind,
+			}
+			if len(events) > 0 {
+				batch = append(batch, events...)
+				pending = append(pending, pendingAdvance{path: path, cur: next, cum: cumDelta})
+				if err := flush(false); err != nil {
+					u.state.BackfillDone = false
+					if dirty {
+						if saveErr := u.save(); saveErr != nil {
+							u.Logger.Warn("保存用量游标失败", "错误", saveErr)
+						}
+					}
+					return err
+				}
+			} else {
+				u.state.Files[path] = next
+				dirty = true
+			}
+			continue
+		}
+
+		// 追加型 JSONL 字节偏移模式：被截断或替换时从 0 重读。
 		if cur.Size > info.Size() || cur.Offset > info.Size() {
-			cur = fileCursor{Kind: usageKindOrInfer(cur.Kind, path), LastModel: cur.LastModel}
+			cur = fileCursor{Kind: kind, LastModel: cur.LastModel, LastCwd: cur.LastCwd, LastParent: cur.LastParent}
 			dirty = true
 		}
 
@@ -244,40 +446,98 @@ func (u *UsageSyncer) SyncOnce() error {
 		if info.Size() == cur.Offset {
 			if cur.Size != info.Size() || cur.Kind == "" {
 				cur.Size = info.Size()
-				cur.Kind = usageKindOrInfer(cur.Kind, path)
+				cur.Kind = kind
 				u.state.Files[path] = cur
 				dirty = true
 			}
 			continue
 		}
 
-		kind := usageKindOrInfer(cur.Kind, path)
 		var events []apitypes.UsageEvent
 		var newOff int64
 		lastModel := cur.LastModel
+		lastCwd := cur.LastCwd
+		lastParent := cur.LastParent
 		lastTotal := cur.LastTotal
 		switch kind {
 		case "claude":
-		events, newOff, err = ParseClaudeUsageFile(path, cur.Offset)
-	case "pi":
-		events, newOff, lastModel, err = ParsePiUsageFile(path, cur.Offset, cur.LastModel)
-	default:
+			events, newOff, err = ParseClaudeUsageFile(path, cur.Offset)
+		case "codebuddy", "workbuddy":
+			events, newOff, err = ParseClaudeFamilyUsageFile(path, kind, cur.Offset)
+		case "zcode-jsonl":
+			events, newOff, err = ParseClaudeFamilyUsageFile(path, "zcode", cur.Offset)
+		case "pi", "omp", "omo", "openclaw-jsonl":
+			agent := kind
+			if kind == "openclaw-jsonl" {
+				agent = "openclaw"
+			}
+			events, newOff, lastModel, lastCwd, err = ParsePiFamilyUsageFile(path, agent, cur.Offset, cur.LastModel, cur.LastCwd)
+		case "gemini-jsonl":
+			events, newOff, lastModel, lastCwd, err = ParseGeminiUsageJSONL(path, cur.Offset, cur.LastModel, cur.LastCwd)
+		case "antigravity":
+			if !agMetaLoaded {
+				agMetaLoaded = true
+				agMeta = loadAntigravityMeta(u.Cfg.UsageRoots("antigravity"))
+			}
+			convID := antigravityConvIDFromPath(path)
+			meta := agMeta[convID]
+			if meta.Cwd == "" {
+				meta.Cwd = cur.LastCwd
+			}
+			if meta.ParentSessionID == "" {
+				meta.ParentSessionID = cur.LastParent
+			}
+			lastCwd = meta.Cwd
+			lastParent = meta.ParentSessionID
+			events, newOff, err = ParseAntigravityUsageFileWithMeta(path, cur.Offset, meta)
+		case "copilot-otel":
+			events, newOff, err = ParseCopilotOTELFile(path, cur.Offset)
+		case "kimi":
+			events, newOff, lastModel, lastCwd, err = ParseKimiUsageFile(path, cur.Offset, cur.LastModel, cur.LastCwd)
+		case "qwen":
+			events, newOff, lastCwd, err = ParseQwenUsageFile(path, cur.Offset, cur.LastCwd)
+		case "grok-unified":
+			events, newOff, lastModel, err = ParseGrokUnifiedLogFile(path, cur.Offset, cur.LastModel)
+		default: // codex
 			skip := 0
 			if cur.Offset == 0 {
-				// Build root index lazily once per tick for replay dedupe.
-				if u.codexRootIndex == nil {
-					files, _ := CollectCodexUsageFiles(u.Cfg.CodexSessionsDir)
-					u.codexRootIndex = buildCodexRootRolloutIndex(files)
-				}
+				// Build root index lazily once per tick for replay dedupe & parent mapping.
+				u.ensureCodexRootIndex()
 				skip = codexReplaySkipCount(path, u.codexRootIndex)
 			}
 			events, newOff, lastModel, lastTotal, err = ParseCodexUsageFile(path, cur.Offset, cur.LastModel, cur.LastTotal, skip)
+			if err == nil && len(events) > 0 {
+				for i := range events {
+					p := events[i].ParentSessionID
+					if p == "" {
+						p = lastParent
+					}
+					if p != "" {
+						u.ensureCodexRootIndex()
+						if rootPath, ok := u.codexRootIndex[p]; ok {
+							p = strings.TrimSuffix(strings.TrimPrefix(filepath.Base(rootPath), "rollout-"), ".jsonl")
+						}
+						if p != events[i].SessionID {
+							events[i].ParentSessionID = p
+							lastParent = p
+						}
+					}
+				}
+			}
 		}
 		if err != nil {
-			u.Logger.Warn("解析用量日志失败", "路径", path, "错误", err)
+			u.Logger.Warn("解析用量日志失败", "类型", kind, "路径", path, "错误", err)
 			continue
 		}
-		next := fileCursor{Offset: newOff, Size: info.Size(), Kind: kind, LastModel: lastModel, LastTotal: lastTotal}
+		next := fileCursor{
+			Offset:     newOff,
+			Size:       info.Size(),
+			Kind:       kind,
+			LastModel:  lastModel,
+			LastCwd:    lastCwd,
+			LastParent: lastParent,
+			LastTotal:  lastTotal,
+		}
 		if len(events) > 0 {
 			batch = append(batch, events...)
 			pending = append(pending, pendingAdvance{path: path, cur: next})
@@ -368,17 +628,136 @@ func (u *UsageSyncer) discoverFiles() bool {
 		changed = true
 	}
 
-	claudeFiles, _ := CollectClaudeUsageFiles(u.Cfg.ClaudeProjectsDir)
-	for _, p := range claudeFiles {
-		add(p, "claude")
+	for _, root := range u.Cfg.UsageRoots("claude") {
+		claudeFiles, _ := CollectClaudeUsageFiles(root)
+		for _, p := range claudeFiles {
+			add(p, "claude")
+		}
 	}
-	codexFiles, _ := CollectCodexUsageFiles(u.Cfg.CodexSessionsDir)
-	for _, p := range codexFiles {
-		add(p, "codex")
+	for _, root := range u.Cfg.UsageRoots("codex") {
+		codexFiles, _ := CollectCodexUsageFiles(root)
+		for _, p := range codexFiles {
+			add(p, "codex")
+		}
 	}
-	piFiles, _ := CollectPiUsageFiles(u.Cfg.PiSessionsDir)
-	for _, p := range piFiles {
+	for _, p := range collectJSONLFilesUnder(u.Cfg.UsageRoots("pi")) {
 		add(p, "pi")
+	}
+	for _, p := range collectJSONLFilesUnder(u.Cfg.UsageRoots("omp")) {
+		add(p, "omp")
+	}
+	for _, p := range collectJSONLFilesUnder(u.Cfg.UsageRoots("omo")) {
+		add(p, "omo")
+	}
+	ocDBs, ocJSONs := CollectOpenCodeUsageFiles(u.Cfg.UsageRoots("opencode"))
+	for _, p := range ocDBs {
+		add(p, "opencode-db")
+	}
+	for _, p := range ocJSONs {
+		add(p, "opencode-json")
+	}
+	gemJSONs, gemJSONLs := CollectGeminiUsageFiles(u.Cfg.UsageRoots("gemini"))
+	for _, p := range gemJSONs {
+		add(p, "gemini-json")
+	}
+	for _, p := range gemJSONLs {
+		add(p, "gemini-jsonl")
+	}
+	for _, p := range CollectDSHUsageFiles(u.Cfg.UsageRoots("dsh")) {
+		add(p, "dsh")
+	}
+	for _, p := range CollectAntigravityUsageFiles(u.Cfg.UsageRoots("antigravity")) {
+		add(p, "antigravity")
+	}
+	cpStates, cpDBs, cpOTELs := CollectCopilotUsageFiles(u.Cfg.UsageRoots("copilot"))
+	for _, p := range cpStates {
+		add(p, "copilot-state")
+	}
+	for _, p := range cpDBs {
+		add(p, "copilot-db")
+	}
+	for _, p := range cpOTELs {
+		add(p, "copilot-otel")
+	}
+	for _, p := range CollectKimiUsageFiles(u.Cfg.UsageRoots("kimi")) {
+		add(p, "kimi")
+	}
+	for _, p := range CollectQwenUsageFiles(u.Cfg.UsageRoots("qwen")) {
+		add(p, "qwen")
+	}
+	clawDBs, clawJSONLs := CollectOpenClawUsageFiles(u.Cfg.UsageRoots("openclaw"))
+	for _, p := range clawDBs {
+		add(p, "openclaw-db")
+	}
+	for _, p := range clawJSONLs {
+		add(p, "openclaw-jsonl")
+	}
+	for _, p := range CollectHermesUsageDBs(u.Cfg.UsageRoots("hermes")) {
+		add(p, "hermes-db")
+	}
+	// Tier-2 本地代理日志源发现
+	clineUIs, clineCLIs, _ := CollectClineFamilyFiles(u.Cfg.UsageRoots("cline"), "cline")
+	for _, p := range clineUIs {
+		add(p, "cline-ui")
+	}
+	for _, p := range clineCLIs {
+		add(p, "cline-cli")
+	}
+	rooUIs, _, _ := CollectClineFamilyFiles(u.Cfg.UsageRoots("roo"), "roo")
+	for _, p := range rooUIs {
+		add(p, "roo-ui")
+	}
+	kiloUIs, _, kiloDBs := CollectClineFamilyFiles(u.Cfg.UsageRoots("kilo"), "kilo")
+	for _, p := range kiloUIs {
+		add(p, "kilo-ui")
+	}
+	for _, p := range kiloDBs {
+		add(p, "kilo-db")
+	}
+	for _, p := range CollectAmpUsageFiles(u.Cfg.UsageRoots("amp")) {
+		add(p, "amp")
+	}
+	for _, p := range CollectDroidUsageFiles(u.Cfg.UsageRoots("droid")) {
+		add(p, "droid")
+	}
+	for _, p := range CollectGooseUsageDBs(u.Cfg.UsageRoots("goose")) {
+		add(p, "goose-db")
+	}
+	for _, p := range CollectZedUsageDBs(u.Cfg.UsageRoots("zed")) {
+		add(p, "zed-db")
+	}
+	kiroCLIs, kiroDBs := CollectKiroUsageFiles(u.Cfg.UsageRoots("kiro"))
+	for _, p := range kiroCLIs {
+		add(p, "kiro-cli")
+	}
+	for _, p := range kiroDBs {
+		add(p, "kiro-db")
+	}
+	grokUps, grokUnis := CollectGrokUsageFiles(u.Cfg.UsageRoots("grok"))
+	for _, p := range grokUps {
+		add(p, "grok-updates")
+	}
+	for _, p := range grokUnis {
+		add(p, "grok-unified")
+	}
+	zcodeDBs, zcodeJSONLs := CollectZCodeUsageFiles(u.Cfg.UsageRoots("zcode"))
+	for _, p := range zcodeDBs {
+		add(p, "zcode-db")
+	}
+	for _, p := range zcodeJSONLs {
+		add(p, "zcode-jsonl")
+	}
+	for _, root := range u.Cfg.UsageRoots("codebuddy") {
+		files, _ := CollectClaudeUsageFiles(root)
+		for _, p := range files {
+			add(p, "codebuddy")
+		}
+	}
+	for _, root := range u.Cfg.UsageRoots("workbuddy") {
+		files, _ := CollectClaudeUsageFiles(root)
+		for _, p := range files {
+			add(p, "workbuddy")
+		}
 	}
 
 	// Drop files that disappeared (only when we have a full inventory).
@@ -400,9 +779,10 @@ func (u *UsageSyncer) RunLoop(stop <-chan struct{}) {
 	if err := u.SyncOnce(); err != nil {
 		u.Logger.Warn("用量首次同步失败", "错误", err)
 	} else {
+		backfillDone, fileCount := u.statsSnapshot()
 		u.Logger.Info("用量同步完成",
-			"回填完成", u.state.BackfillDone,
-			"文件数", len(u.state.Files),
+			"回填完成", backfillDone,
+			"文件数", fileCount,
 			"扫描间隔秒", int(interval.Seconds()),
 			"发现间隔秒", int(u.discoverInterval().Seconds()),
 		)
@@ -421,6 +801,67 @@ func (u *UsageSyncer) RunLoop(stop <-chan struct{}) {
 	}
 }
 
+func (u *UsageSyncer) buildCopilotTurnIndexFromState() *copilotTurnIndex {
+	idx := newCopilotTurnIndex()
+	for path, cur := range u.state.Files {
+		if usageKindOrInfer(cur.Kind, path) != "copilot-state" {
+			continue
+		}
+		events, err := ParseCopilotSessionStateFile(path)
+		if err != nil {
+			continue
+		}
+		for _, ev := range events {
+			idx.add(ev.SessionID, ev.OccurredAt.UnixMilli())
+		}
+	}
+	idx.finalize()
+	return idx
+}
+
+func usageKindPriority(kind string) int {
+	if kind == "copilot-state" {
+		return 0
+	}
+	if kind == "copilot-db" {
+		return 2
+	}
+	return 1
+}
+
+func (u *UsageSyncer) ensureCodexRootIndex() {
+	if u.codexRootIndex != nil {
+		return
+	}
+	var codexAll []string
+	for _, root := range u.Cfg.UsageRoots("codex") {
+		files, _ := CollectCodexUsageFiles(root)
+		codexAll = append(codexAll, files...)
+	}
+	u.codexRootIndex = buildCodexRootRolloutIndex(codexAll)
+}
+
+func isSQLiteUsageKind(kind string) bool {
+	switch kind {
+	case "opencode-db", "copilot-db", "openclaw-db", "hermes-db",
+		"kilo-db", "goose-db", "zed-db", "kiro-db", "zcode-db":
+		return true
+	default:
+		return false
+	}
+}
+
+func isFullRescanUsageKind(kind string) bool {
+	switch kind {
+	case "opencode-json", "gemini-json", "dsh", "copilot-state",
+		"cline-ui", "cline-cli", "roo-ui", "kilo-ui",
+		"amp", "droid", "kiro-cli", "grok-updates":
+		return true
+	default:
+		return false
+	}
+}
+
 func inferUsageKind(path string) string {
 	base := filepath.Base(path)
 	if strings.HasPrefix(base, "rollout-") && strings.HasSuffix(base, ".jsonl") {
@@ -429,9 +870,89 @@ func inferUsageKind(path string) string {
 	return "claude"
 }
 
-func usageKindOrInfer(kind, path string) string {
-	if kind == "claude" || kind == "codex" || kind == "pi" {
-		return kind
+func (u *UsageSyncer) statsSnapshot() (backfillDone bool, fileCount int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.state.BackfillDone, len(u.state.Files)
+}
+
+// ForceDiscover marks file discovery stale and prunes disabled agent cursors so the next SyncOnce picks up config changes.
+func (u *UsageSyncer) ForceDiscover() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.state.LastDiscoverUnix = 0
+	for path, cur := range u.state.Files {
+		kind := usageKindOrInfer(cur.Kind, path)
+		if agentSlug := usageKindAgent(kind); agentSlug != "" && u.Cfg != nil && u.Cfg.UsageAgentDisabled(agentSlug) {
+			delete(u.state.Files, path)
+		}
 	}
-	return inferUsageKind(path)
+	u.discoverFiles()
+	_ = u.save()
+	return len(u.state.Files)
+}
+
+// ResetForRescan clears all local usage cursors and baselines, persists the cleared state,
+// and rediscovers candidate log files ready for a full historical rescan.
+func (u *UsageSyncer) ResetForRescan() (int, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	target := ""
+	if u.Cfg != nil {
+		target = normalizeServerURL(u.Cfg.ServerURL)
+	}
+	u.state = usageState{
+		ServerURL:        target,
+		BackfillDone:     false,
+		LastDiscoverUnix: 0,
+		Files:            map[string]fileCursor{},
+		HermesTotals:     map[string]hermesBaseline{},
+		CumulativeTotals: map[string]hermesBaseline{},
+	}
+	u.discoverFiles()
+	if err := u.save(); err != nil {
+		return len(u.state.Files), err
+	}
+	return len(u.state.Files), nil
+}
+
+// TriggerAsyncSync runs SyncOnce in a background goroutine (serialized by u.mu).
+func (u *UsageSyncer) TriggerAsyncSync() {
+	go func() {
+		if err := u.SyncOnce(); err != nil {
+			u.Logger.Warn("远程触发用量同步失败", "错误", err)
+		}
+	}()
+}
+
+func usageKindAgent(kind string) string {
+	if kind == "" {
+		return ""
+	}
+	if i := strings.IndexByte(kind, '-'); i > 0 {
+		return kind[:i]
+	}
+	return kind
+}
+
+func usageKindOrInfer(kind, path string) string {
+	switch kind {
+	case "claude", "codex", "pi", "omp", "omo",
+		"opencode-db", "opencode-json",
+		"gemini-json", "gemini-jsonl",
+		"dsh", "antigravity",
+		"copilot-state", "copilot-db", "copilot-otel",
+		"kimi", "qwen",
+		"openclaw-db", "openclaw-jsonl",
+		"hermes-db",
+		"cline-ui", "cline-cli", "roo-ui", "kilo-ui", "kilo-db",
+		"amp", "droid", "goose-db", "zed-db",
+		"kiro-cli", "kiro-db",
+		"grok-updates", "grok-unified",
+		"zcode-db", "zcode-jsonl",
+		"codebuddy", "workbuddy":
+		return kind
+	default:
+		return inferUsageKind(path)
+	}
 }

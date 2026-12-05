@@ -1,0 +1,452 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+
+import '../../domain/models.dart';
+
+/// 桌面端内置监测进程状态快照（Windows / Linux）。
+class DesktopMonitorState {
+  const DesktopMonitorState({
+    this.supported = true,
+    this.running = false,
+    this.statusLabel = '未启动',
+    this.binaryPath = '',
+    this.configPath = '',
+    this.pid,
+    this.legacyCleaned = false,
+    this.lastError,
+  });
+
+  final bool supported;
+  final bool running;
+  final String statusLabel;
+  final String binaryPath;
+  final String configPath;
+  final int? pid;
+  final bool legacyCleaned;
+  final String? lastError;
+
+  DesktopMonitorState copyWith({
+    bool? supported,
+    bool? running,
+    String? statusLabel,
+    String? binaryPath,
+    String? configPath,
+    int? pid,
+    bool clearPid = false,
+    bool? legacyCleaned,
+    String? lastError,
+    bool clearError = false,
+  }) {
+    return DesktopMonitorState(
+      supported: supported ?? this.supported,
+      running: running ?? this.running,
+      statusLabel: statusLabel ?? this.statusLabel,
+      binaryPath: binaryPath ?? this.binaryPath,
+      configPath: configPath ?? this.configPath,
+      pid: clearPid ? null : (pid ?? this.pid),
+      legacyCleaned: legacyCleaned ?? this.legacyCleaned,
+      lastError: clearError ? null : (lastError ?? this.lastError),
+    );
+  }
+}
+
+/// 负责在 Windows / Linux 桌面端自动托管内置 agent-status-monitor 进程，
+/// 同步 App 连接配置，并在首次启用时自动停用旧的独立采集器服务。
+class DesktopMonitorController {
+  DesktopMonitorController._();
+
+  static final DesktopMonitorController instance = DesktopMonitorController._();
+
+  static bool get _supported =>
+      !kIsWeb && (Platform.isWindows || Platform.isLinux);
+
+  final StreamController<DesktopMonitorState> _controller =
+      StreamController<DesktopMonitorState>.broadcast();
+
+  DesktopMonitorState _state = DesktopMonitorState(
+    supported: _supported,
+    statusLabel: _supported ? '等待配置服务' : '当前平台不支持内置监测端',
+  );
+
+  DesktopMonitorState get state => _state;
+  Stream<DesktopMonitorState> get stateStream => _controller.stream;
+
+  Process? _proc;
+  Timer? _restartTimer;
+  AppSettings? _lastSettings;
+  String _activeSignature = '';
+  bool _stopping = false;
+  bool _legacyCleaned = false;
+  int _consecutiveFailures = 0;
+
+  void _emit(DesktopMonitorState next) {
+    _state = next;
+    if (!_controller.isClosed) {
+      _controller.add(next);
+    }
+  }
+
+  /// 根据最新设置启动、重载或停止内置监测端。
+  Future<void> apply(AppSettings settings) async {
+    _lastSettings = settings;
+    if (!_supported) return;
+
+    if (settings.demoMode) {
+      await _stopChild(statusLabel: '演示模式已暂停');
+      return;
+    }
+    if (!settings.desktopMonitorEnabled) {
+      await _stopChild(statusLabel: '已在设置中关闭');
+      return;
+    }
+    final baseUrl = settings.baseUrl.trim();
+    final apiKey = settings.apiKey.trim();
+    if (baseUrl.isEmpty || apiKey.isEmpty) {
+      await _stopChild(statusLabel: '等待配置服务');
+      return;
+    }
+
+    final sig = '$baseUrl|$apiKey';
+    if (_proc != null && _activeSignature == sig) {
+      return;
+    }
+
+    await _startOrReload(baseUrl: baseUrl, apiKey: apiKey, signature: sig);
+  }
+
+  /// 手动重启本机内置监测端。
+  Future<void> restart() async {
+    if (!_supported) return;
+    final s = _lastSettings;
+    if (s == null) return;
+    _activeSignature = '';
+    await _stopChild(statusLabel: '正在重启…');
+    await apply(s);
+  }
+
+  /// 退出应用时调用，确保子进程干净退出。
+  Future<void> stop() async {
+    if (!_supported) return;
+    await _stopChild(statusLabel: '已停止');
+  }
+
+  Future<void> _startOrReload({
+    required String baseUrl,
+    required String apiKey,
+    required String signature,
+  }) async {
+    await _stopChild(statusLabel: '启动中…');
+
+    final binPath = await _resolveBundledBinary();
+    if (binPath == null) {
+      _emit(
+        _state.copyWith(
+          running: false,
+          clearPid: true,
+          binaryPath: '',
+          statusLabel: '未找到内置监测端二进制',
+          lastError: '安装包目录中未包含 agent-status-monitor 可执行文件',
+        ),
+      );
+      return;
+    }
+
+    if (!_legacyCleaned) {
+      await _cleanupLegacyStandaloneMonitor();
+      _legacyCleaned = true;
+    }
+
+    final cfgPath = await _syncManagedConfig(
+      baseUrl: baseUrl,
+      apiKey: apiKey,
+    );
+
+    _stopping = false;
+    _activeSignature = signature;
+
+    try {
+      final proc = await Process.start(
+        binPath,
+        ['-config', cfgPath],
+        workingDirectory: File(binPath).parent.path,
+        runInShell: false,
+      );
+      _proc = proc;
+      _consecutiveFailures = 0;
+
+      // 异步排空标准输出/错误流，防止管道写满阻塞子进程。
+      unawaited(
+        proc.stdout.transform(utf8.decoder).listen((line) {
+          debugPrint('[DesktopMonitor stdout] ${line.trimRight()}');
+        }).asFuture<void>().catchError((_) {}),
+      );
+      unawaited(
+        proc.stderr.transform(utf8.decoder).listen((line) {
+          debugPrint('[DesktopMonitor stderr] ${line.trimRight()}');
+        }).asFuture<void>().catchError((_) {}),
+      );
+
+      _emit(
+        _state.copyWith(
+          running: true,
+          pid: proc.pid,
+          binaryPath: binPath,
+          configPath: cfgPath,
+          legacyCleaned: _legacyCleaned,
+          statusLabel: '运行中 · PID ${proc.pid}',
+          clearError: true,
+        ),
+      );
+
+      unawaited(_watchExit(proc, signature));
+    } catch (e) {
+      _proc = null;
+      _emit(
+        _state.copyWith(
+          running: false,
+          clearPid: true,
+          binaryPath: binPath,
+          configPath: cfgPath,
+          statusLabel: '启动失败',
+          lastError: '$e',
+        ),
+      );
+      _scheduleRetry(signature);
+    }
+  }
+
+  Future<void> _watchExit(Process proc, String signature) async {
+    final code = await proc.exitCode;
+    if (_proc != proc) return;
+    _proc = null;
+
+    if (_stopping || _activeSignature != signature) {
+      return;
+    }
+
+    // 退出码 0 常见于远程 self_update 替换完二进制后主动优雅退出，立即拉起新版本。
+    if (code == 0) {
+      _consecutiveFailures = 0;
+      _emit(
+        _state.copyWith(
+          running: false,
+          clearPid: true,
+          statusLabel: '正在重启新版本…',
+          clearError: true,
+        ),
+      );
+      _restartTimer?.cancel();
+      _restartTimer = Timer(const Duration(milliseconds: 600), () {
+        final s = _lastSettings;
+        if (!_stopping && s != null) {
+          _activeSignature = '';
+          unawaited(apply(s));
+        }
+      });
+      return;
+    }
+
+    _consecutiveFailures++;
+    _emit(
+      _state.copyWith(
+        running: false,
+        clearPid: true,
+        statusLabel: '异常退出（$code），准备自动重启',
+        lastError: '监测进程退出码 $code',
+      ),
+    );
+    _scheduleRetry(signature);
+  }
+
+  void _scheduleRetry(String signature) {
+    if (_stopping) return;
+    final delaySec = (2 << (_consecutiveFailures.clamp(0, 4))).clamp(2, 30);
+    _restartTimer?.cancel();
+    _restartTimer = Timer(Duration(seconds: delaySec), () {
+      final s = _lastSettings;
+      if (!_stopping && s != null && _activeSignature == signature) {
+        _activeSignature = '';
+        unawaited(apply(s));
+      }
+    });
+  }
+
+  Future<void> _stopChild({required String statusLabel}) async {
+    _stopping = true;
+    _restartTimer?.cancel();
+    _restartTimer = null;
+    final proc = _proc;
+    _proc = null;
+    if (proc != null) {
+      try {
+        proc.kill(ProcessSignal.sigterm);
+        await proc.exitCode.timeout(
+          const Duration(seconds: 3),
+          onTimeout: () {
+            proc.kill(ProcessSignal.sigkill);
+            return -1;
+          },
+        );
+      } catch (_) {
+        try {
+          proc.kill();
+        } catch (_) {}
+      }
+    }
+    _emit(
+      _state.copyWith(
+        running: false,
+        clearPid: true,
+        statusLabel: statusLabel,
+      ),
+    );
+  }
+
+  Future<String?> _resolveBundledBinary() async {
+    final envOverride = Platform.environment['AGENT_STATUS_BUNDLED_MONITOR'];
+    if (envOverride != null && envOverride.trim().isNotEmpty) {
+      final f = File(envOverride.trim());
+      if (await f.exists()) return f.path;
+    }
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final sep = Platform.pathSeparator;
+    final binName = Platform.isWindows
+        ? 'agent-status-monitor.exe'
+        : 'agent-status-monitor';
+    final candidates = <String>[
+      '$exeDir${sep}bin$sep$binName',
+      '$exeDir$sep$binName',
+    ];
+    for (final p in candidates) {
+      if (await File(p).exists()) return p;
+    }
+    return null;
+  }
+
+  Future<String> _syncManagedConfig({
+    required String baseUrl,
+    required String apiKey,
+  }) async {
+    final sep = Platform.pathSeparator;
+    final String cfgDir;
+    if (Platform.isWindows) {
+      final localApp = Platform.environment['LOCALAPPDATA'] ??
+          '${Platform.environment['USERPROFILE'] ?? ''}${sep}AppData${sep}Local';
+      cfgDir = '$localApp${sep}Qingya';
+    } else {
+      final xdg = Platform.environment['XDG_CONFIG_HOME'] ??
+          '${Platform.environment['HOME'] ?? ''}$sep.config';
+      cfgDir = '$xdg${sep}qingya';
+    }
+    final dir = Directory(cfgDir);
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    final cfgFile = File('$cfgDir${sep}managed-monitor.json');
+
+    // 保留远程 update_usage_config 写入的自定义采集字段，仅同步连接凭据。
+    final doc = <String, dynamic>{};
+    if (await cfgFile.exists()) {
+      try {
+        final raw = await cfgFile.readAsString();
+        final parsed = jsonDecode(raw);
+        if (parsed is Map) {
+          doc.addAll(parsed.cast<String, dynamic>());
+        }
+      } catch (_) {}
+    }
+
+    final host = Platform.localHostname.trim().isNotEmpty
+        ? Platform.localHostname.trim()
+        : (Platform.isWindows ? 'windows-desktop' : 'linux-desktop');
+    doc['server_url'] = baseUrl.replaceAll(RegExp(r'/+$'), '');
+    doc['key'] = apiKey;
+    if ((doc['machine_name'] ?? '').toString().trim().isEmpty) {
+      doc['machine_name'] = host;
+    }
+    if ((doc['machine_id'] ?? '').toString().trim().isEmpty) {
+      doc['machine_id'] = doc['machine_name'];
+    }
+    doc['platform'] = Platform.isWindows ? 'windows' : 'linux';
+
+    final home = Platform.environment['USERPROFILE'] ??
+        Platform.environment['HOME'] ??
+        '';
+    if (home.isNotEmpty &&
+        (doc['usage_state_file'] ?? '').toString().trim().isEmpty) {
+      doc['usage_state_file'] =
+          '$home$sep.agent-status${sep}usage-cursors.json';
+    }
+
+    final encoded = const JsonEncoder.withIndent('  ').convert(doc);
+    final tmpFile = File('${cfgFile.path}.tmp');
+    await tmpFile.writeAsString('$encoded\n', flush: true);
+    await tmpFile.rename(cfgFile.path);
+    return cfgFile.path;
+  }
+
+  /// 自动停用并清理旧版独立采集器服务（计划任务 / systemd 用户服务 / 旧 PID），避免双采重复上报。
+  Future<void> _cleanupLegacyStandaloneMonitor() async {
+    try {
+      if (Platform.isWindows) {
+        await _runQuiet('schtasks', ['/Delete', '/TN', 'AgentStatusMonitor', '/F']);
+        final localApp = Platform.environment['LOCALAPPDATA'] ?? '';
+        if (localApp.isNotEmpty) {
+          final sep = Platform.pathSeparator;
+          final pidFile =
+              File('$localApp${sep}agent-status${sep}state${sep}monitor.pid');
+          if (await pidFile.exists()) {
+            final pidText = (await pidFile.readAsString()).trim();
+            final oldPid = int.tryParse(pidText);
+            if (oldPid != null && oldPid > 0) {
+              await _runQuiet('taskkill', ['/PID', '$oldPid', '/F']);
+            }
+            try {
+              await pidFile.delete();
+            } catch (_) {}
+          }
+          // 清理旧目录残留进程（绝不误杀当前桌面内置目录的进程）。
+          final legacyExe =
+              '$localApp${sep}agent-status${sep}bin${sep}agent-status-monitor.exe'
+                  .replaceAll("'", "''");
+          await _runQuiet('powershell', [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
+                "Where-Object { \$_.ExecutablePath -and \$_.ExecutablePath -ieq '$legacyExe' } | "
+                "ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }",
+          ]);
+        }
+      } else if (Platform.isLinux) {
+        await _runQuiet(
+          'systemctl',
+          ['--user', 'disable', '--now', 'agent-status-monitor.service'],
+        );
+        final dataHome = Platform.environment['XDG_DATA_HOME'] ??
+            '${Platform.environment['HOME'] ?? ''}/.local/share';
+        final pidFile = File('$dataHome/agent-status/state/monitor.pid');
+        if (await pidFile.exists()) {
+          final oldPid = int.tryParse((await pidFile.readAsString()).trim());
+          if (oldPid != null && oldPid > 0) {
+            await _runQuiet('kill', ['$oldPid']);
+          }
+          try {
+            await pidFile.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (e) {
+      debugPrint('[DesktopMonitor] legacy cleanup skipped: $e');
+    }
+  }
+
+  Future<void> _runQuiet(String exe, List<String> args) async {
+    try {
+      await Process.run(exe, args).timeout(const Duration(seconds: 5));
+    } catch (_) {}
+  }
+}

@@ -27,12 +27,13 @@ YES=0
 VERSION="latest"
 SERVER_URL=""
 KEY=""
+PAIR_TOKEN=""
+FROM_SERVER=0
 ADDR=":29125"
 NO_INIT_AGENTS=0
 NO_ENABLE=0
 LOCAL_BIN_SRC=""
 FORCE_CONFIG=0
-INSTALL_CC_SWITCH=0
 PURGE=0
 CONFIRM_REBUILD_USAGE=0
 FORCE_UPDATE=0
@@ -61,8 +62,10 @@ agent-status 安装与管理工具（Linux）
   --role server|monitor|all
   --yes, -y           非交互，跳过确认
   --version TAG|latest
-  --server-url URL    监测端上报地址
+  --server-url URL    监测端上报地址（也可用 --server）
   --key KEY           预共享密钥
+  --pair-token TOKEN  一次性配对令牌（自动换取密钥，无需在命令行传密钥）
+  --from-server       从中心服务端缓存接口拉取二进制（适合无外网/无代理环境）
   --addr ADDR         服务端监听地址
   --no-init-agents    跳过 Agent 初始化
   --no-enable         不安自启（仍会尝试启动）
@@ -540,10 +543,80 @@ install_binary_local() {
   ok "二进制就绪（本地文件）"
 }
 
+install_binary_from_server() {
+  local role="$1" arch name dest tmp hdr_file url expected got
+  [[ -n "$SERVER_URL" ]] || die "--from-server 需要指定 --server-url"
+  [[ -n "$KEY" ]] || die "--from-server 需要密钥或 --pair-token"
+  arch="$(detect_arch)"
+  if [[ "$role" == "server" ]]; then
+    name="agent-status-server-linux-${arch}"
+    dest="$BIN_DIR/agent-status-server"
+  else
+    name="agent-status-monitor-linux-${arch}"
+    dest="$BIN_DIR/agent-status-monitor"
+  fi
+  url="${SERVER_URL%/}/api/v1/releases/download?version=${VERSION}&os=linux&arch=${arch}&component=${role}"
+  tmp="$(mktemp)"
+  hdr_file="$(mktemp)"
+  printf '  %s%-10s%s %s  %s(server:%s)%s\n' "${C_DIM}" "资源" "${C_RESET}" "$name" "${C_A5}" "$VERSION" "${C_RESET}"
+  if ! curl -fsSL -D "$hdr_file" -H "Authorization: Bearer ${KEY}" -o "$tmp" "$url"; then
+    rm -f "$tmp" "$hdr_file"
+    die "从服务端下载失败: $url"
+  fi
+  expected="$(grep -i '^x-content-sha256:' "$hdr_file" | head -n1 | cut -d: -f2- | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]' || true)"
+  rm -f "$hdr_file"
+  if [[ -n "$expected" ]] && command -v sha256sum >/dev/null 2>&1; then
+    got="$(sha256sum "$tmp" | awk '{print tolower($1)}')"
+    if [[ "$got" != "$expected" ]]; then
+      rm -f "$tmp"
+      die "下载文件 SHA256 校验失败: 期望 $expected 实际 $got"
+    fi
+    ok "SHA256 校验通过"
+  fi
+  if [[ -f "$dest" ]]; then
+    cp -f "$dest" "${dest}.bak"
+    info "已备份 $(pretty_path "$dest").bak"
+  fi
+  install -m 755 "$tmp" "$dest"
+  rm -f "$tmp"
+  path_line "安装到" "$dest"
+  ok "二进制就绪（服务端转发）"
+}
+
+exchange_pairing_token() {
+  [[ -n "$PAIR_TOKEN" ]] || return 0
+  [[ -n "$SERVER_URL" ]] || die "使用 --pair-token 时必须同时指定 --server-url（或 --server）"
+  [[ -n "$ROLE" ]] || ROLE="monitor"
+  YES=1
+  FORCE_CONFIG=1
+
+  local host payload resp key_val
+  host="$(hostname 2>/dev/null || echo linux-host)"
+  if command -v python3 >/dev/null 2>&1; then
+    payload="$(python3 -c 'import json,sys; print(json.dumps({"token":sys.argv[1],"machine_name":sys.argv[2],"platform":"linux"}))' "$PAIR_TOKEN" "$host")"
+  else
+    payload="{\"token\":\"${PAIR_TOKEN}\",\"machine_name\":\"${host}\",\"platform\":\"linux\"}"
+  fi
+  resp="$(curl -fsSL -X POST "${SERVER_URL%/}/api/v1/pairing/exchange" \
+    -H "Content-Type: application/json" \
+    -d "$payload" 2>/dev/null || true)"
+  [[ -n "$resp" ]] || die "一次性配对失败：无法连接服务端或配对码无效/已过期"
+  if command -v python3 >/dev/null 2>&1; then
+    key_val="$(printf '%s' "$resp" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("key",""))' 2>/dev/null || true)"
+  else
+    key_val="$(printf '%s' "$resp" | sed -n 's/.*"key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+  fi
+  [[ -n "$key_val" ]] || die "一次性配对失败：服务端未返回有效密钥（请重新生成配对码）"
+  KEY="$key_val"
+  ok "已通过一次性配对码完成设备授权"
+}
+
 install_binary() {
   local role="$1"
   if [[ -n "$LOCAL_BIN_SRC" ]]; then
     install_binary_local "$role"
+  elif [[ "$FROM_SERVER" -eq 1 ]]; then
+    install_binary_from_server "$role"
   else
     install_binary_from_release "$role"
   fi
@@ -568,121 +641,6 @@ EOF
   ok "配置已就绪"
 }
 
-find_cc_switch_bin() {
-  if command -v cc-switch >/dev/null 2>&1; then
-    command -v cc-switch
-    return 0
-  fi
-  local home="${HOME:-}"
-  local c
-  for c in \
-    "$home/.local/bin/cc-switch" \
-    "$home/bin/cc-switch"
-  do
-    if [[ -n "$c" && -x "$c" ]]; then
-      printf '%s\n' "$c"
-      return 0
-    fi
-  done
-  return 1
-}
-
-find_cc_switch_db() {
-  local home="${HOME:-}"
-  local p="$home/.cc-switch/cc-switch.db"
-  if [[ -f "$p" ]]; then
-    printf '%s\n' "$p"
-    return 0
-  fi
-  return 1
-}
-
-# 探测并补写 cc-switch 路径（新建与保留旧配置都会跑）。
-ensure_monitor_cc_switch() {
-  local path="$CONFIG_DIR/monitor.json"
-  [[ -f "$path" ]] || return 0
-  command -v python3 >/dev/null 2>&1 || {
-    warn "无 python3，跳过 cc-switch 配置探测"
-    return 0
-  }
-  local bin_found="" db_found="" out
-  bin_found="$(find_cc_switch_bin 2>/dev/null || true)"
-  db_found="$(find_cc_switch_db 2>/dev/null || true)"
-  out="$(python3 - "$path" "$bin_found" "$db_found" <<'PY'
-import json, sys
-path, bin_found, db_found = sys.argv[1], sys.argv[2], sys.argv[3]
-with open(path, encoding="utf-8") as f:
-    d = json.load(f)
-changed = False
-if not (d.get("cc_switch_bin") or "").strip() and bin_found:
-    d["cc_switch_bin"] = bin_found
-    changed = True
-if not (d.get("cc_switch_db") or "").strip() and db_found:
-    d["cc_switch_db"] = db_found
-    changed = True
-if changed:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(d, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-print(d.get("cc_switch_bin", ""))
-print(d.get("cc_switch_db", ""))
-print("1" if changed else "0")
-PY
-)" || true
-  local bin_line db_line changed_line
-  bin_line="$(printf '%s\n' "$out" | sed -n '1p')"
-  db_line="$(printf '%s\n' "$out" | sed -n '2p')"
-  changed_line="$(printf '%s\n' "$out" | sed -n '3p')"
-  if [[ "$changed_line" == "1" ]]; then
-    path_line "已写入 cc-switch" "$path"
-  fi
-  if [[ -n "$bin_line" ]]; then
-    kv "cc-switch" "$bin_line"
-  else
-    kv "cc-switch" "未发现（切换供应商需安装 CLI，或配置 cc_switch_bin）"
-  fi
-  if [[ -n "$db_line" ]]; then
-    kv "cc-switch.db" "$db_line"
-  fi
-}
-
-
-install_cc_switch_cli() {
-  step "安装 cc-switch-cli"
-  local api="https://api.github.com/repos/SaladDay/cc-switch-cli/releases/latest"
-  local json tag asset url arch tmp dest
-  if ! command -v curl >/dev/null 2>&1; then
-    die "需要 curl 才能安装 cc-switch-cli"
-  fi
-  json="$(curl -fsSL -H 'User-Agent: agent-status-install' "$api")" || die "无法获取 cc-switch-cli 发布信息"
-  tag="$(printf '%s' "$json" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)"
-  arch="$(uname -m)"
-  case "$arch" in
-    x86_64|amd64) asset="cc-switch-cli-linux-x64.tar.gz" ;;
-    aarch64|arm64) asset="cc-switch-cli-linux-arm64.tar.gz" ;;
-    *) die "暂不支持的架构: $arch" ;;
-  esac
-  url="https://github.com/SaladDay/cc-switch-cli/releases/download/${tag}/${asset}"
-  tmp="$(mktemp -d)"
-  dest="${HOME}/.local/bin"
-  mkdir -p "$dest"
-  kv "版本" "$tag"
-  kv "目标" "$dest/cc-switch"
-  info "下载 $asset ..."
-  curl -fL --progress-bar -o "$tmp/$asset" "$url" || die "下载失败"
-  tar -xzf "$tmp/$asset" -C "$tmp"
-  local bin
-  bin="$(find "$tmp" -type f -name cc-switch | head -n1)"
-  [[ -n "$bin" ]] || die "压缩包内未找到 cc-switch"
-  install -m 755 "$bin" "$dest/cc-switch"
-  rm -rf "$tmp"
-  kv "cc-switch" "$dest/cc-switch"
-  if "$dest/cc-switch" --version >/dev/null 2>&1; then
-    kv "版本探测" "$("$dest/cc-switch" --version 2>/dev/null | head -n1)"
-  fi
-  ok "cc-switch-cli 已安装 ($tag)"
-}
-
 write_monitor_json() {
   local path="$CONFIG_DIR/monitor.json"
   local server_url="$1" key="$2"
@@ -692,7 +650,6 @@ write_monitor_json() {
   platform="linux"
   if [[ -f "$path" && "$FORCE_CONFIG" -eq 0 ]]; then
     path_line "保留配置" "$path"
-    ensure_monitor_cc_switch
     return
   fi
   if [[ -f "$path" ]]; then
@@ -713,7 +670,6 @@ write_monitor_json() {
 EOF
   chmod 600 "$path"
   path_line "写入" "$path"
-  ensure_monitor_cc_switch
   ok "配置已就绪"
 }
 
@@ -956,15 +912,10 @@ cmd_status() {
           url="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("server_url",""))' "$CONFIG_DIR/monitor.json" 2>/dev/null || true)"
           machine="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("machine_name") or d.get("machine_id",""))' "$CONFIG_DIR/monitor.json" 2>/dev/null || true)"
           platform="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("platform",""))' "$CONFIG_DIR/monitor.json" 2>/dev/null || true)"
-          local ccbin ccdb
-          ccbin="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("cc_switch_bin",""))' "$CONFIG_DIR/monitor.json" 2>/dev/null || true)"
-          ccdb="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("cc_switch_db",""))' "$CONFIG_DIR/monitor.json" 2>/dev/null || true)"
           [[ -n "$url" ]] && kv "URL" "$url"
           [[ -n "$machine" ]] && kv "机器" "$machine"
           [[ -n "$platform" ]] && kv "平台" "$platform"
           kv "KEY" "****"
-          if [[ -n "$ccbin" ]]; then kv "cc-switch" "$ccbin"; else kv "cc-switch" "未配置（将尝试自动探测）"; fi
-          [[ -n "$ccdb" ]] && kv "cc-switch.db" "$ccdb"
         fi
         ;;
     esac
@@ -1446,19 +1397,12 @@ cmd_update() {
     VERSION="$target"
     systemctl --user stop "$(unit_for_role "$r")" 2>/dev/null || true
     install_binary "$r"
-    if [[ "$r" == "monitor" ]]; then
-      ensure_monitor_cc_switch
-    fi
     systemctl --user start "$(unit_for_role "$r")" 2>/dev/null || true
     VERSION="$prev_version"
     local_ver="$(local_binary_version "$r")"
     ok "已更新 $r → ${local_ver:-$target}"
     updated=$((updated + 1))
   done
-  # 即使二进制已是最新，也补写一次 cc-switch 探测结果
-  if printf '%s\n' "${roles[@]}" | grep -qx 'monitor'; then
-    ensure_monitor_cc_switch
-  fi
   if [[ "$updated" -eq 0 && "$skipped" -gt 0 ]]; then
     print_done "已是最新，无需更新"
   else
@@ -1512,6 +1456,7 @@ interactive_pick_command() {
 
 
 interactive_fill() {
+  exchange_pairing_token
   local want_server=0 want_monitor=0
   local keep_server=0 keep_monitor=0
   local existing_url="" existing_key="" default_url="http://127.0.0.1:29125"
@@ -1654,18 +1599,6 @@ cmd_install() {
     step "安装监测端"
     install_binary monitor
     write_monitor_json "$SERVER_URL" "$KEY"
-    if [[ "${INSTALL_CC_SWITCH:-0}" -eq 1 ]] || ! find_cc_switch_bin >/dev/null 2>&1; then
-      if [[ "${INSTALL_CC_SWITCH:-0}" -eq 1 ]]; then
-        install_cc_switch_cli
-        ensure_monitor_cc_switch
-      elif [[ -t 0 && "${YES:-0}" -eq 0 ]]; then
-        read -r -p "  未检测到 cc-switch-cli，是否现在安装? [Y/n] " ans || true
-        if [[ ! "${ans:-}" =~ ^[nN] ]]; then
-          install_cc_switch_cli
-          ensure_monitor_cc_switch
-        fi
-      fi
-    fi
     write_systemd_monitor
     ok "监测端就绪"
   fi
@@ -1727,14 +1660,15 @@ parse_args() {
       --role) ROLE="${2:-}"; shift 2 ;;
       --yes|-y) YES=1; shift ;;
       --version) VERSION="${2:-}"; shift 2 ;;
-      --server-url) SERVER_URL="${2:-}"; shift 2 ;;
+      --server-url|--server) SERVER_URL="${2:-}"; shift 2 ;;
       --key) KEY="${2:-}"; shift 2 ;;
+      --pair-token) PAIR_TOKEN="${2:-}"; shift 2 ;;
+      --from-server) FROM_SERVER=1; shift ;;
       --addr) ADDR="${2:-}"; shift 2 ;;
       --no-init-agents) NO_INIT_AGENTS=1; shift ;;
       --no-enable) NO_ENABLE=1; shift ;;
       --local-bin) LOCAL_BIN_SRC="${2:-}"; shift 2 ;;
       --force-config) FORCE_CONFIG=1; shift ;;
-      --install-cc-switch) INSTALL_CC_SWITCH=1; shift ;;
       --purge) PURGE=1; shift ;;
       --confirm-rebuild-usage) CONFIRM_REBUILD_USAGE=1; shift ;;
       --force) FORCE_UPDATE=1; shift ;;
