@@ -617,6 +617,15 @@ func TestSubagentDoneSuppressesNotificationAndStatusCommandsEnqueue(t *testing.T
 				Confidence:      apitypes.ConfidenceExact,
 				UpdatedAt:       now,
 			},
+			{
+				Agent:           "antigravity",
+				SessionID:       "child-working",
+				ParentSessionID: "root-1",
+				DisplayName:     "image-generator",
+				State:           apitypes.StateWorking,
+				Confidence:      apitypes.ConfidenceExact,
+				UpdatedAt:       now,
+			},
 		},
 	})
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/report", bytes.NewReader(reportBody))
@@ -633,7 +642,7 @@ func TestSubagentDoneSuppressesNotificationAndStatusCommandsEnqueue(t *testing.T
 
 	_ = conn.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
 	var rootNotify *apitypes.NotificationPayload
-	childDoneNotified := false
+	childNotified := false
 	childUpsertSeen := false
 	for {
 		_, data, err := conn.ReadMessage()
@@ -660,8 +669,8 @@ func TestSubagentDoneSuppressesNotificationAndStatusCommandsEnqueue(t *testing.T
 					cp := n
 					rootNotify = &cp
 				}
-				if n.SessionID == "child-1" && n.State == apitypes.StateDone {
-					childDoneNotified = true
+				if n.ParentSessionID != "" || n.SessionID == "child-1" || n.SessionID == "child-working" {
+					childNotified = true
 				}
 			}
 		}
@@ -669,8 +678,8 @@ func TestSubagentDoneSuppressesNotificationAndStatusCommandsEnqueue(t *testing.T
 	if !childUpsertSeen {
 		t.Fatalf("expected child session_upsert broadcast for detail tree")
 	}
-	if childDoneNotified {
-		t.Fatalf("subagent done must NOT broadcast standalone notification")
+	if childNotified {
+		t.Fatalf("subagent rows must NEVER broadcast standalone notifications for any state")
 	}
 	if rootNotify == nil || rootNotify.Confidence != apitypes.ConfidenceExact || rootNotify.AttentionReason != "等待命令审批" {
 		t.Fatalf("expected root notification with confidence & attention_reason, got %+v", rootNotify)

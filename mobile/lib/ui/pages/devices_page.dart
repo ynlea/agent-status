@@ -7,29 +7,30 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/api/rest_client.dart';
-import '../../data/desktop/desktop_monitor.dart';
-import '../../data/desktop/desktop_platform.dart';
 import '../../data/prefs/settings_store.dart';
 import '../../data/repo/history_repository.dart';
 import '../../data/repo/release_provider.dart';
 import '../../data/repo/status_repository.dart';
+import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
+import '../widgets/charts/device_activity_strip.dart';
 import '../widgets/charts/token_composition_bar.dart';
 import '../widgets/charts/usage_trend_chart.dart';
 import '../widgets/common/brand_mark.dart';
 import '../widgets/common/dashboard_card.dart';
+import '../widgets/common/glass_surface.dart';
+import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/session_card.dart';
 import '../widgets/status_dot.dart';
 import 'session_detail_page.dart';
 
-/// 多设备运维台（v3）：
-/// - 桌面宽屏：紧凑运维数据表（在线态、托管形态、版本漂移角标、今日消耗、行内快捷菜单）
-/// - 顶栏：有落后版本在线设备时支持一键批量升级 + 添加设备一次性配对
-/// - 手机端：紧凑设备卡片（同步透出版本漂移与快捷菜单）
+/// 设备管理页：
+/// - 宽屏（>=1040）：清爽无冗余列的数据表（去掉原始编号与低频托管标记）
+/// - 手机/窄窗：通透悬浮卡片 + 行内菜单 + 底部抽屉式配对与远程配置
 class DevicesPage extends ConsumerStatefulWidget {
   const DevicesPage({super.key});
 
@@ -44,6 +45,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
   Future<void> _refresh() async {
     await ref.read(statusRepositoryProvider.notifier).refresh();
     ref.invalidate(machinesTodayUsageProvider);
+    ref.invalidate(todayOverviewUsageProvider);
     ref.invalidate(latestReleaseProvider);
   }
 
@@ -60,7 +62,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
         ),
       );
     } else {
-      context.push('/devices/${machine.machineId}');
+      context.push('/device/${Uri.encodeComponent(machine.machineId)}');
     }
   }
 
@@ -73,7 +75,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
         settings.baseUrl.trim().isEmpty ||
         settings.apiKey.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('演示模式或未配置服务端，无法执行真实批量升级')),
+        const SnackBar(content: Text('当前无法执行远程升级')),
       );
       return;
     }
@@ -81,15 +83,10 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('批量升级 ${targets.length} 台设备至 $targetTag'),
+        title: Text('升级 ${targets.length} 台设备至 $targetTag'),
         content: Text(
-          '将为以下在线设备依次下发 $targetTag 升级包（经中心服务端缓存与 SHA256 校验，升级完成后自动重启）：\n\n'
-          '${targets.map((m) => '• ${m.machineName}（${m.version.isEmpty ? '未知' : m.version}）').join('\n')}',
-          style: TextStyle(
-            fontSize: 13,
-            color: ctx.qingya.textSecondary,
-            height: 1.5,
-          ),
+          '将为以下在线设备自动下载更新并重启：\n\n'
+          '${targets.map((m) => '· ${m.machineName}').join('\n')}',
         ),
         actions: [
           TextButton(
@@ -98,11 +95,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
           ),
           FilledButton(
             onPressed: () => Navigator.of(ctx).pop(true),
-            style: FilledButton.styleFrom(
-              minimumSize: const Size(0, 36),
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-            ),
-            child: const Text('开始批量升级'),
+            child: const Text('开始升级'),
           ),
         ],
       ),
@@ -115,7 +108,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     );
     setState(() {
       _batchUpgrading = true;
-      _batchHint = '正在准备批量升级…';
+      _batchHint = '正在准备升级…';
     });
     var okCount = 0;
     var failCount = 0;
@@ -123,8 +116,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       final m = targets[i];
       if (!mounted) break;
       setState(
-        () => _batchHint =
-            '正在升级 (${i + 1}/${targets.length})：${m.machineName}…',
+        () => _batchHint = '正在升级 (${i + 1}/${targets.length}) · ${m.machineName}',
       );
       try {
         final cmd = await client.runMonitorCommand(
@@ -149,7 +141,11 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     });
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('批量升级完成：成功 $okCount 台，失败 $failCount 台'),
+        content: Text(
+          failCount == 0
+              ? '已完成 $okCount 台设备升级'
+              : '升级完成：成功 $okCount 台，失败 $failCount 台',
+        ),
       ),
     );
     unawaited(
@@ -177,24 +173,22 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
             if (latestRel != null && latestRel.tag.isNotEmpty)
               'target_version': latestRel.tag,
           },
-          confirmTitle: '远程升级 ${machine.machineName}',
+          confirmTitle: '升级 ${machine.machineName}',
           confirmDesc:
-              '当前版本 ${machine.version.isEmpty ? '未知' : machine.version}，将拉取 ${latestRel?.tag ?? 'latest'} 并经 SHA256 校验后热更新重启。',
+              '将更新至 ${latestRel?.tag ?? '最新版本'} 并在完成后自动重启。',
           okLabel: '立即升级',
-          successMsg: '升级指令已完成，设备监测端正在重启',
+          successMsg: '升级指令已发送，设备正在重启',
         );
       case 'rescan':
         await _runSingleMonitorOp(
           machine: machine,
           type: 'rescan_usage',
           payload: const {},
-          confirmTitle: '远程全量重扫 ${machine.machineName}',
-          confirmDesc: '将清空该设备本地用量游标并重新扫描历史日志（服务端按去重键幂等入库，不重复计数）。',
-          okLabel: '开始重扫',
-          successMsg: '已启动全量重扫',
+          confirmTitle: '重新扫描 ${machine.machineName}',
+          confirmDesc: '将重新扫描该设备的历史用量日志，不会产生重复记录。',
+          okLabel: '开始扫描',
+          successMsg: '已开始重新扫描',
         );
-      case 'config':
-        _openDevice(context, machine);
     }
   }
 
@@ -212,7 +206,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
         settings.baseUrl.trim().isEmpty ||
         settings.apiKey.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('演示模式或未配置服务端，无法下发远程指令')),
+        const SnackBar(content: Text('当前无法发送远程指令')),
       );
       return;
     }
@@ -220,10 +214,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(confirmTitle),
-        content: Text(
-          confirmDesc,
-          style: TextStyle(fontSize: 13, color: ctx.qingya.textSecondary),
-        ),
+        content: Text(confirmDesc),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -231,10 +222,6 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
           ),
           FilledButton(
             onPressed: () => Navigator.of(ctx).pop(true),
-            style: FilledButton.styleFrom(
-              minimumSize: const Size(0, 36),
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-            ),
             child: Text(okLabel),
           ),
         ],
@@ -243,7 +230,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     if (ok != true || !mounted) return;
     setState(() {
       _batchUpgrading = true;
-      _batchHint = '正在向 ${machine.machineName} 下发指令…';
+      _batchHint = '正在处理 ${machine.machineName}…';
     });
     try {
       final client = RestClient(
@@ -271,8 +258,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              '执行失败：${cmd.errorMessage.isEmpty ? cmd.status : cmd.errorMessage}',
-              style: TextStyle(color: context.qingya.confirm),
+              '操作失败：${cmd.errorMessage.isEmpty ? cmd.status : cmd.errorMessage}',
             ),
           ),
         );
@@ -280,12 +266,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              '指令下发失败：$e',
-              style: TextStyle(color: context.qingya.confirm),
-            ),
-          ),
+          SnackBar(content: Text('操作失败：$e')),
         );
       }
     } finally {
@@ -303,7 +284,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     final c = context.qingya;
     final width = MediaQuery.sizeOf(context).width;
     final wide = isWideLayout(context);
-    final useTable = width >= 900;
+    final useTable = width >= 1040;
 
     final status = ref.watch(statusRepositoryProvider);
     final latestRel = ref.watch(latestReleaseProvider).valueOrNull;
@@ -313,6 +294,9 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       });
     final todayMap =
         ref.watch(machinesTodayUsageProvider).valueOrNull ?? const {};
+    final hourly12Map =
+        ref.watch(todayOverviewUsageProvider).valueOrNull?.machineHourly12 ??
+            const <String, List<int>>{};
     final maxTodayUsage = todayMap.values.fold<int>(
       1,
       (m, v) => v.realUsage > m ? v.realUsage : m,
@@ -328,78 +312,29 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                   isMonitorVersionOutdated(m.version, latestRel.tag),
             )
             .toList();
-    final localMonRunning =
-        isDesktopMonitorSupported && DesktopMonitorController.instance.state.running;
 
-    final list = ListView(
+    final listContent = ListView(
       physics: const AlwaysScrollableScrollPhysics(
         parent: BouncingScrollPhysics(),
       ),
       padding: EdgeInsets.fromLTRB(
-        wide ? 22 : 14,
-        wide ? 16 : 10,
-        wide ? 22 : 14,
-        28,
+        wide ? 24 : 16,
+        16,
+        wide ? 24 : 16,
+        wide ? 32 : kFloatingDockClearance,
       ),
       children: [
-        PageTopBar(
-          title: '设备',
-          subtitle:
-              '共 ${machines.length} 台节点 · $onlineCount 台在线'
-              '${latestRel != null ? ' · 最新 ${latestRel.tag}' : ''}',
+        QingyaDisconnectBanner(
           connected: status.connected,
-          loading: status.loading || _batchUpgrading,
-          onRefresh: _refresh,
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (outdatedOnline.isNotEmpty && latestRel != null && wide) ...[
-                OutlinedButton.icon(
-                  onPressed: _batchUpgrading
-                      ? null
-                      : () => _runBatchUpgrade(outdatedOnline, latestRel),
-                  icon: Icon(
-                    Icons.system_update_alt_rounded,
-                    size: 15,
-                    color: c.working,
-                  ),
-                  label: Text(
-                    '批量升级 (${outdatedOnline.length})',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: c.textPrimary,
-                    ),
-                  ),
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(0, 34),
-                    padding: const EdgeInsets.symmetric(horizontal: 11),
-                    side: BorderSide(color: c.working.withValues(alpha: 0.5)),
-                  ),
-                ),
-                const SizedBox(width: 8),
-              ],
-              FilledButton.icon(
-                onPressed: () => showAddDevicePairingDialog(context, ref),
-                icon: const Icon(Icons.add_rounded, size: 16),
-                label: const Text('添加设备', style: TextStyle(fontSize: 12.5)),
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size(0, 34),
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  visualDensity: VisualDensity.compact,
-                ),
-              ),
-            ],
-          ),
+          error: status.error,
+          onRetry: _refresh,
         ),
         if (_batchHint != null) ...[
-          const SizedBox(height: 10),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
             decoration: BoxDecoration(
               color: c.primarySoft,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: c.primary.withValues(alpha: 0.35)),
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
             ),
             child: Row(
               children: [
@@ -416,8 +351,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                   child: Text(
                     _batchHint!,
                     style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
                       color: c.primary,
                     ),
                   ),
@@ -425,157 +360,208 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
               ],
             ),
           ),
+          const SizedBox(height: 14),
+        ] else if (outdatedOnline.isNotEmpty && latestRel != null) ...[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: c.workingSoft,
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.system_update_alt_rounded,
+                  size: 16,
+                  color: c.working,
+                ),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    '${outdatedOnline.length} 台设备可更新至 ${latestRel.tag}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: c.working,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  onPressed: _batchUpgrading
+                      ? null
+                      : () => _runBatchUpgrade(outdatedOnline, latestRel),
+                  style: TextButton.styleFrom(
+                    foregroundColor: c.working,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    minimumSize: const Size(0, 32),
+                  ),
+                  child: const Text('一键升级'),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
         ],
-        const SizedBox(height: 14),
         if (machines.isEmpty)
           DashboardCard(
             child: EmptyState(
               icon: Icons.dns_outlined,
-              title: '还没有已接入的设备节点',
-              subtitle: '点击下方按钮生成 10 分钟一次性配对命令，在 Linux 或 Windows 设备粘贴运行即可自动上线（支持内网服务端转发安装包）',
+              title: '还没有已接入的设备',
+              subtitle: '生成配对命令并在目标电脑运行即可接入',
               action: FilledButton.icon(
                 onPressed: () => showAddDevicePairingDialog(context, ref),
-                icon: const Icon(Icons.add_link_rounded, size: 16),
-                label: const Text('生成一次性配对命令'),
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size(0, 38),
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                ),
+                icon: const Icon(Icons.add_link_rounded, size: 17),
+                label: const Text('添加设备'),
               ),
             ),
           )
         else if (useTable)
-          // 桌面高密度运维表格
-          Container(
-            decoration: BoxDecoration(
-              color: c.card,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: c.border),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Container(
-                  height: 36,
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  decoration: BoxDecoration(
-                    color: c.surfaceSubtle,
-                    border: Border(bottom: BorderSide(color: c.border)),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        flex: 4,
-                        child: Text(
-                          '节点与平台',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                      ),
-                      SizedBox(
-                        width: 94,
-                        child: Text(
-                          '托管形态',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      SizedBox(
-                        width: 158,
-                        child: Text(
-                          '版本与更新',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      SizedBox(
-                        width: 86,
-                        child: Text(
-                          '活跃会话',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      SizedBox(
-                        width: 150,
-                        child: Text(
-                          '今日消耗',
-                          textAlign: TextAlign.right,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      SizedBox(
-                        width: 78,
-                        child: Text(
-                          '心跳',
-                          textAlign: TextAlign.right,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 44),
-                    ],
-                  ),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final showActivityCol = constraints.maxWidth >= 820;
+              return Container(
+                decoration: BoxDecoration(
+                  color: c.card,
+                  borderRadius: BorderRadius.circular(QingyaRadius.md),
+                  border: Border.all(color: c.hairline),
+                  boxShadow: c.cardShadow,
                 ),
-                for (var i = 0; i < machines.length; i++) ...[
-                  if (i > 0) Divider(height: 1, color: c.divider),
-                  _DeviceFleetRow(
-                    machine: machines[i],
-                    sessions: status.sessionsFor(machines[i].machineId),
-                    todayMetrics: todayMap[machines[i].machineName] ??
-                        todayMap[machines[i].machineId],
-                    maxTodayUsage: maxTodayUsage,
-                    latestTag: latestRel?.tag,
-                    isOutdated: latestRel != null &&
-                        machines[i].online &&
-                        isMonitorVersionOutdated(
-                          machines[i].version,
-                          latestRel.tag,
-                        ),
-                    isLocalDesktopManaged:
-                        localMonRunning && i == 0 && machines[i].online,
-                    onTap: () => _openDevice(context, machines[i]),
-                    onAction: (act) =>
-                        _handleRowAction(act, machines[i], latestRel),
-                  ),
-                ],
-              ],
-            ),
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Container(
+                      height: 40,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle.withValues(alpha: 0.55),
+                        border: Border(bottom: BorderSide(color: c.divider)),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            flex: 4,
+                            child: Text(
+                              '设备',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                                color: c.textTertiary,
+                              ),
+                            ),
+                          ),
+                          SizedBox(
+                            width: 132,
+                            child: Text(
+                              '版本',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                                color: c.textTertiary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          SizedBox(
+                            width: 80,
+                            child: Text(
+                              '活跃',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                                color: c.textTertiary,
+                              ),
+                            ),
+                          ),
+                          if (showActivityCol) ...[
+                            const SizedBox(width: 10),
+                            SizedBox(
+                              width: 112,
+                              child: Text(
+                                '近 12 小时',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: c.textTertiary,
+                                ),
+                              ),
+                            ),
+                          ],
+                          const SizedBox(width: 12),
+                          SizedBox(
+                            width: 152,
+                            child: Text(
+                              '今日用量',
+                              textAlign: TextAlign.right,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                                color: c.textTertiary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          SizedBox(
+                            width: 74,
+                            child: Text(
+                              '心跳',
+                              textAlign: TextAlign.right,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                                color: c.textTertiary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 44),
+                        ],
+                      ),
+                    ),
+                    for (var i = 0; i < machines.length; i++) ...[
+                      if (i > 0) Divider(height: 1, color: c.divider),
+                      _DeviceFleetRow(
+                        machine: machines[i],
+                        sessions: status.sessionsFor(machines[i].machineId),
+                        todayMetrics: todayMap[machines[i].machineName] ??
+                            todayMap[machines[i].machineId],
+                        hourly12:
+                            hourly12Map[machines[i].machineId] ?? const [],
+                        showActivityCol: showActivityCol,
+                        maxTodayUsage: maxTodayUsage,
+                        latestTag: latestRel?.tag,
+                        isOutdated: latestRel != null &&
+                            machines[i].online &&
+                            isMonitorVersionOutdated(
+                              machines[i].version,
+                              latestRel.tag,
+                            ),
+                        onTap: () => _openDevice(context, machines[i]),
+                        onAction: (act) =>
+                            _handleRowAction(act, machines[i], latestRel),
+                      ),
+                    ],
+                  ],
+                ),
+              );
+            },
           )
         else
           Column(
             children: [
               for (var i = 0; i < machines.length; i++) ...[
-                if (i > 0) const SizedBox(height: 10),
+                if (i > 0) const SizedBox(height: 12),
                 _DeviceCard(
                   machine: machines[i],
                   sessions: status.sessionsFor(machines[i].machineId),
                   todayMetrics: todayMap[machines[i].machineName] ??
                       todayMap[machines[i].machineId],
+                  hourly12: hourly12Map[machines[i].machineId] ?? const [],
                   maxTodayUsage: maxTodayUsage,
                   latestTag: latestRel?.tag,
                   isOutdated: latestRel != null &&
@@ -585,8 +571,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                         latestRel.tag,
                       ),
                   onTap: () => _openDevice(context, machines[i]),
-                  onRename: () =>
-                      showRenameMachineDialog(context, ref, machines[i]),
+                  onAction: (act) =>
+                      _handleRowAction(act, machines[i], latestRel),
                 ),
               ],
             ],
@@ -594,23 +580,74 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       ],
     );
 
-    final body = wide
+    final scrollBody = wide
         ? Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1400),
-              child: list,
+              constraints: const BoxConstraints(maxWidth: 1360),
+              child: listContent,
             ),
           )
         : RefreshIndicator(
-            color: c.primary,
+            color: c.textPrimary,
             onRefresh: _refresh,
-            child: list,
+            child: listContent,
           );
 
     return Scaffold(
       backgroundColor: c.scaffold,
-      body: SafeArea(bottom: false, child: body),
+      body: Column(
+        children: [
+          QingyaGlassHeader(
+            title: '设备',
+            titleTrailing: machines.isNotEmpty
+                ? Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: c.surfaceSubtle,
+                      borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                    ),
+                    child: Text(
+                      '$onlineCount/${machines.length}',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: kTabularFigures,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  )
+                : null,
+            showMobileSettings: true,
+            actions: [
+              if (wide)
+                QingyaHeaderActionPill(
+                  label: '添加设备',
+                  icon: Icons.add_rounded,
+                  primary: true,
+                  onTap: () => showAddDevicePairingDialog(context, ref),
+                )
+              else
+                QingyaHeaderIconButton(
+                  icon: Icons.add_rounded,
+                  tooltip: '添加设备',
+                  highlighted: true,
+                  onTap: () => showAddDevicePairingDialog(context, ref),
+                ),
+              QingyaHeaderIconButton(
+                icon: Icons.refresh_rounded,
+                tooltip: '刷新',
+                loading: status.loading || _batchUpgrading,
+                onTap: _refresh,
+              ),
+            ],
+          ),
+          Expanded(child: scrollBody),
+        ],
+      ),
     );
   }
 }
@@ -620,10 +657,11 @@ class _DeviceFleetRow extends StatelessWidget {
     required this.machine,
     required this.sessions,
     required this.todayMetrics,
+    required this.hourly12,
+    required this.showActivityCol,
     required this.maxTodayUsage,
     required this.latestTag,
     required this.isOutdated,
-    required this.isLocalDesktopManaged,
     required this.onTap,
     required this.onAction,
   });
@@ -631,16 +669,19 @@ class _DeviceFleetRow extends StatelessWidget {
   final Machine machine;
   final List<Session> sessions;
   final UsageMetrics? todayMetrics;
+  final List<int> hourly12;
+  final bool showActivityCol;
   final int maxTodayUsage;
   final String? latestTag;
   final bool isOutdated;
-  final bool isLocalDesktopManaged;
   final VoidCallback onTap;
   final ValueChanged<String> onAction;
 
   IconData get _platformIcon {
     final p = machine.platform.toLowerCase();
-    if (p.contains('darwin') || p.contains('mac')) return Icons.laptop_mac_rounded;
+    if (p.contains('darwin') || p.contains('mac')) {
+      return Icons.laptop_mac_rounded;
+    }
     if (p.contains('win')) return Icons.desktop_windows_rounded;
     if (p.contains('linux')) return Icons.dns_rounded;
     return Icons.devices_other_rounded;
@@ -662,35 +703,33 @@ class _DeviceFleetRow extends StatelessWidget {
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        hoverColor: c.surfaceHover.withValues(alpha: 0.55),
+        hoverColor: c.surfaceSubtle.withValues(alpha: 0.55),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
           child: Row(
             children: [
-              // 节点名 + 平台
               Expanded(
                 flex: 4,
                 child: Row(
                   children: [
                     OnlineDot(online: machine.online, size: 8),
-                    const SizedBox(width: 10),
+                    const SizedBox(width: 12),
                     Container(
-                      width: 30,
-                      height: 30,
+                      width: 34,
+                      height: 34,
                       decoration: BoxDecoration(
                         color: c.surfaceSubtle,
-                        borderRadius: BorderRadius.circular(7),
-                        border: Border.all(color: c.border),
+                        borderRadius: BorderRadius.circular(QingyaRadius.sm),
                       ),
                       alignment: Alignment.center,
                       child: Icon(
                         _platformIcon,
-                        size: 15,
+                        size: 17,
                         color: machine.online ? c.textPrimary : c.textTertiary,
                       ),
                     ),
-                    const SizedBox(width: 10),
+                    const SizedBox(width: 12),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -701,18 +740,18 @@ class _DeviceFleetRow extends StatelessWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
                               color: c.textPrimary,
                             ),
                           ),
+                          const SizedBox(height: 2),
                           Text(
-                            '${platformDisplayName(machine.platform)} · ${machine.machineId}',
+                            platformDisplayName(machine.platform),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 11,
-                              fontFamily: 'monospace',
+                              fontSize: 11.5,
                               color: c.textTertiary,
                             ),
                           ),
@@ -722,79 +761,42 @@ class _DeviceFleetRow extends StatelessWidget {
                   ],
                 ),
               ),
-              // 托管形态
               SizedBox(
-                width: 94,
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 2.5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: isLocalDesktopManaged
-                          ? c.primarySoft
-                          : c.surfaceSubtle,
-                      borderRadius: BorderRadius.circular(5),
-                      border: Border.all(
-                        color: isLocalDesktopManaged
-                            ? c.primary.withValues(alpha: 0.35)
-                            : c.border,
-                      ),
-                    ),
-                    child: Text(
-                      isLocalDesktopManaged ? '本机内置' : '独立监测',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w600,
-                        color: isLocalDesktopManaged
-                            ? c.primary
-                            : c.textSecondary,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              // 版本 + 漂移角标
-              SizedBox(
-                width: 158,
+                width: 132,
                 child: Row(
                   children: [
-                    Text(
-                      machine.version.isEmpty ? '—' : machine.version,
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontFamily: 'monospace',
-                        fontWeight: FontWeight.w600,
-                        color: c.textSecondary,
+                    Flexible(
+                      child: Text(
+                        machine.version.isEmpty ? '—' : machine.version,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: qingyaMonoStyle(
+                          size: 12,
+                          color: c.textSecondary,
+                        ),
                       ),
                     ),
                     if (isOutdated && latestTag != null) ...[
                       const SizedBox(width: 6),
                       InkWell(
-                        borderRadius: BorderRadius.circular(5),
+                        borderRadius: BorderRadius.circular(QingyaRadius.pill),
                         onTap: () => onAction('upgrade'),
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 5.5,
-                            vertical: 2,
+                            horizontal: 7,
+                            vertical: 2.5,
                           ),
                           decoration: BoxDecoration(
                             color: c.workingSoft,
-                            borderRadius: BorderRadius.circular(5),
-                            border: Border.all(
-                              color: c.working.withValues(alpha: 0.4),
-                            ),
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.pill),
                           ),
                           child: Text(
-                            '升 $latestTag',
+                            '可更新',
                             style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
                               color: c.working,
-                              fontFeatures: kTabularFigures,
                             ),
                           ),
                         ),
@@ -803,14 +805,13 @@ class _DeviceFleetRow extends StatelessWidget {
                   ],
                 ),
               ),
-              const SizedBox(width: 8),
-              // 活跃会话
+              const SizedBox(width: 10),
               SizedBox(
-                width: 86,
+                width: 80,
                 child: Align(
                   alignment: Alignment.centerLeft,
                   child: _DeviceBadge(
-                    label: active.isEmpty ? '无活跃' : '${active.length} 活跃',
+                    label: active.isEmpty ? '空闲' : '${active.length} 活跃',
                     color: confirmCount > 0
                         ? c.confirm
                         : (workingCount > 0 ? c.working : c.textTertiary),
@@ -820,10 +821,21 @@ class _DeviceFleetRow extends StatelessWidget {
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
-              // 今日消耗 + 占比条
+              if (showActivityCol) ...[
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 112,
+                  child: DeviceMiniActivityBar(
+                    hourlyValues: hourly12,
+                    online: machine.online,
+                    hasConfirm: confirmCount > 0,
+                    height: 13,
+                  ),
+                ),
+              ],
+              const SizedBox(width: 12),
               SizedBox(
-                width: 150,
+                width: 152,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   mainAxisSize: MainAxisSize.min,
@@ -835,88 +847,52 @@ class _DeviceFleetRow extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
                         color: todayUsage > 0 ? c.textPrimary : c.textTertiary,
                         fontFeatures: kTabularFigures,
                       ),
                     ),
-                    const SizedBox(height: 4),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(999),
-                      child: LinearProgressIndicator(
-                        value: todayUsage > 0 ? math.max(0.05, usageRatio) : 0,
-                        minHeight: 3,
-                        backgroundColor: c.surfaceSubtle,
-                        valueColor: AlwaysStoppedAnimation<Color>(c.primary),
+                    const SizedBox(height: 5),
+                    if (!showActivityCol)
+                      DeviceMiniActivityBar(
+                        hourlyValues: hourly12,
+                        online: machine.online,
+                        hasConfirm: confirmCount > 0,
+                        height: 8,
+                      )
+                    else
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                        child: LinearProgressIndicator(
+                          value:
+                              todayUsage > 0 ? math.max(0.05, usageRatio) : 0,
+                          minHeight: 3,
+                          backgroundColor: c.surfaceSubtle,
+                          valueColor: AlwaysStoppedAnimation<Color>(c.primary),
+                        ),
                       ),
-                    ),
                   ],
                 ),
               ),
-              const SizedBox(width: 10),
-              // 心跳
+              const SizedBox(width: 12),
               SizedBox(
-                width: 78,
+                width: 74,
                 child: Text(
-                  formatRelativeTime(machine.lastSeenAt, empty: '未知'),
+                  formatRelativeTime(machine.lastSeenAt, empty: '—'),
                   textAlign: TextAlign.right,
                   style: TextStyle(
-                    fontSize: 11.5,
+                    fontSize: 12,
                     color: c.textTertiary,
                     fontFeatures: kTabularFigures,
                   ),
                 ),
               ),
               const SizedBox(width: 8),
-              // 行内快捷运维菜单
-              PopupMenuButton<String>(
-                tooltip: '快捷运维操作',
-                onSelected: onAction,
-                itemBuilder: (_) => [
-                  const PopupMenuItem(
-                    value: 'detail',
-                    height: 36,
-                    child: Text('查看详情与配置', style: TextStyle(fontSize: 12.5)),
-                  ),
-                  PopupMenuItem(
-                    value: 'upgrade',
-                    enabled: machine.online,
-                    height: 36,
-                    child: Text(
-                      latestTag != null ? '远程升级 ($latestTag)' : '远程升级',
-                      style: const TextStyle(fontSize: 12.5),
-                    ),
-                  ),
-                  PopupMenuItem(
-                    value: 'rescan',
-                    enabled: machine.online,
-                    height: 36,
-                    child: const Text('远程全量重扫',
-                        style: TextStyle(fontSize: 12.5)),
-                  ),
-                  const PopupMenuDivider(),
-                  const PopupMenuItem(
-                    value: 'rename',
-                    height: 36,
-                    child: Text('重命名设备', style: TextStyle(fontSize: 12.5)),
-                  ),
-                ],
-                child: Container(
-                  width: 30,
-                  height: 30,
-                  decoration: BoxDecoration(
-                    color: c.surfaceSubtle,
-                    borderRadius: BorderRadius.circular(7),
-                    border: Border.all(color: c.border),
-                  ),
-                  alignment: Alignment.center,
-                  child: Icon(
-                    Icons.more_horiz_rounded,
-                    size: 16,
-                    color: c.textSecondary,
-                  ),
-                ),
+              _DeviceActionMenu(
+                machine: machine,
+                latestTag: latestTag,
+                onAction: onAction,
               ),
             ],
           ),
@@ -931,25 +907,29 @@ class _DeviceCard extends StatelessWidget {
     required this.machine,
     required this.sessions,
     required this.todayMetrics,
+    required this.hourly12,
     required this.maxTodayUsage,
     required this.latestTag,
     required this.isOutdated,
     required this.onTap,
-    required this.onRename,
+    required this.onAction,
   });
 
   final Machine machine;
   final List<Session> sessions;
   final UsageMetrics? todayMetrics;
+  final List<int> hourly12;
   final int maxTodayUsage;
   final String? latestTag;
   final bool isOutdated;
   final VoidCallback onTap;
-  final VoidCallback onRename;
+  final ValueChanged<String> onAction;
 
   IconData get _platformIcon {
     final p = machine.platform.toLowerCase();
-    if (p.contains('darwin') || p.contains('mac')) return Icons.laptop_mac_rounded;
+    if (p.contains('darwin') || p.contains('mac')) {
+      return Icons.laptop_mac_rounded;
+    }
     if (p.contains('win')) return Icons.desktop_windows_rounded;
     if (p.contains('linux')) return Icons.dns_rounded;
     return Icons.devices_other_rounded;
@@ -968,188 +948,271 @@ class _DeviceCard extends StatelessWidget {
         ? (todayUsage / maxTodayUsage).clamp(0.0, 1.0)
         : 0.0;
 
-    return Material(
-      color: c.card,
-      borderRadius: BorderRadius.circular(10),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(10),
-        hoverColor: c.surfaceHover.withValues(alpha: 0.4),
-        onTap: onTap,
-        onLongPress: onRename,
-        child: Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: confirmCount > 0
-                  ? c.confirm.withValues(alpha: 0.45)
-                  : c.border,
-            ),
+    return QingyaTapScale(
+      onTap: onTap,
+      child: Container(
+        decoration: BoxDecoration(
+          color: c.card,
+          borderRadius: BorderRadius.circular(QingyaRadius.md),
+          border: Border.all(
+            color: confirmCount > 0
+                ? c.confirm.withValues(alpha: 0.35)
+                : c.hairline,
+            width: 0.9,
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
+          boxShadow: c.cardShadow,
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            hoverColor: c.surfaceSubtle.withValues(alpha: 0.45),
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Container(
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      color: c.surfaceSubtle,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: c.border),
-                    ),
-                    alignment: Alignment.center,
-                    child: Icon(
-                      _platformIcon,
-                      size: 17,
-                      color: machine.online ? c.primary : c.textTertiary,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+                  Row(
+                    children: [
+                      Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          color: c.surfaceSubtle,
+                          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                        ),
+                        alignment: Alignment.center,
+                        child: Icon(
+                          _platformIcon,
+                          size: 20,
+                          color: machine.online ? c.textPrimary : c.textTertiary,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Expanded(
-                              child: Text(
-                                machine.machineName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w700,
-                                  color: c.textPrimary,
-                                ),
-                              ),
-                            ),
-                            if (isOutdated && latestTag != null)
-                              Container(
-                                margin: const EdgeInsets.only(right: 4),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 2,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: c.workingSoft,
-                                  borderRadius: BorderRadius.circular(5),
-                                ),
-                                child: Text(
-                                  '可升级 $latestTag',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w700,
-                                    color: c.working,
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    machine.machineName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w600,
+                                      color: c.textPrimary,
+                                    ),
                                   ),
                                 ),
-                              ),
-                            InkWell(
-                              borderRadius: BorderRadius.circular(6),
-                              onTap: onRename,
-                              child: Padding(
-                                padding: const EdgeInsets.all(4),
-                                child: Icon(
-                                  Icons.edit_outlined,
-                                  size: 14,
-                                  color: c.textTertiary,
+                                if (isOutdated && latestTag != null) ...[
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: c.workingSoft,
+                                      borderRadius: BorderRadius.circular(
+                                        QingyaRadius.pill,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      '可更新',
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: c.working,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                            const SizedBox(height: 3),
+                            Row(
+                              children: [
+                                OnlineDot(online: machine.online, size: 7),
+                                const SizedBox(width: 6),
+                                Text(
+                                  machine.online ? '在线' : '离线',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    color:
+                                        machine.online ? c.online : c.offline,
+                                  ),
                                 ),
-                              ),
+                                Flexible(
+                                  child: Text(
+                                    ' · ${platformDisplayName(machine.platform)}'
+                                    '${machine.version.isNotEmpty ? ' · ${machine.version}' : ''}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: c.textSecondary,
+                                      fontFeatures: kTabularFigures,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ],
                         ),
-                        const SizedBox(height: 3),
-                        Row(
-                          children: [
-                            OnlineDot(online: machine.online, size: 7),
-                            const SizedBox(width: 5),
-                            Text(
-                              machine.online ? '在线' : '离线',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: machine.online ? c.online : c.offline,
-                              ),
-                            ),
-                            Flexible(
-                              child: Text(
-                                ' · ${platformDisplayName(machine.platform)}'
-                                '${machine.version.isNotEmpty ? ' · ${machine.version}' : ''}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: c.textSecondary,
-                                  fontFeatures: kTabularFigures,
-                                ),
-                              ),
-                            ),
-                          ],
+                      ),
+                      _DeviceActionMenu(
+                        machine: machine,
+                        latestTag: latestTag,
+                        onAction: onAction,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      _DeviceBadge(
+                        label: active.isEmpty ? '无活跃会话' : '${active.length} 个活跃',
+                        color: confirmCount > 0
+                            ? c.confirm
+                            : (workingCount > 0 ? c.working : c.textSecondary),
+                        bg: confirmCount > 0
+                            ? c.confirmSoft
+                            : (workingCount > 0
+                                ? c.workingSoft
+                                : c.surfaceSubtle),
+                      ),
+                      const Spacer(),
+                      Text(
+                        formatRelativeTime(machine.lastSeenAt, empty: '—'),
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: c.textTertiary,
+                          fontFeatures: kTabularFigures,
                         ),
-                      ],
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Text(
+                        '今日用量',
+                        style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                      ),
+                      const Spacer(),
+                      Text(
+                        todayUsage > 0
+                            ? '${formatTokens(todayUsage)} · ${formatUsd(todayMetrics?.estimatedCostUsd, priced: todayMetrics?.priced ?? false)}'
+                            : '暂无',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: todayUsage > 0 ? c.textPrimary : c.textTertiary,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                    child: LinearProgressIndicator(
+                      value: todayUsage > 0 ? math.max(0.04, usageRatio) : 0,
+                      minHeight: 3.5,
+                      backgroundColor: c.surfaceSubtle,
+                      valueColor: AlwaysStoppedAnimation<Color>(c.primary),
                     ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Text(
+                        '近 12 小时',
+                        style: TextStyle(fontSize: 11, color: c.textTertiary),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: DeviceMiniActivityBar(
+                          hourlyValues: hourly12,
+                          online: machine.online,
+                          hasConfirm: confirmCount > 0,
+                          height: 11,
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  _DeviceBadge(
-                    label: active.isEmpty ? '无活跃会话' : '${active.length} 个活跃',
-                    color: confirmCount > 0
-                        ? c.confirm
-                        : (workingCount > 0 ? c.working : c.textSecondary),
-                    bg: confirmCount > 0
-                        ? c.confirmSoft
-                        : (workingCount > 0
-                            ? c.workingSoft
-                            : c.surfaceSubtle),
-                  ),
-                  const Spacer(),
-                  Text(
-                    '心跳 ${formatRelativeTime(machine.lastSeenAt, empty: '未知')}',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: c.textTertiary,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 9),
-              Row(
-                children: [
-                  Text(
-                    '今日消耗',
-                    style: TextStyle(fontSize: 11, color: c.textTertiary),
-                  ),
-                  const Spacer(),
-                  Text(
-                    todayUsage > 0
-                        ? '${formatTokens(todayUsage)} · ${formatUsd(todayMetrics?.estimatedCostUsd, priced: todayMetrics?.priced ?? false)}'
-                        : '暂无消耗',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: todayUsage > 0 ? c.textPrimary : c.textTertiary,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 5),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(999),
-                child: LinearProgressIndicator(
-                  value: todayUsage > 0 ? math.max(0.04, usageRatio) : 0,
-                  minHeight: 3.5,
-                  backgroundColor: c.surfaceSubtle,
-                  valueColor: AlwaysStoppedAnimation<Color>(c.primary),
-                ),
-              ),
-            ],
+            ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DeviceActionMenu extends StatelessWidget {
+  const _DeviceActionMenu({
+    required this.machine,
+    required this.latestTag,
+    required this.onAction,
+  });
+
+  final Machine machine;
+  final String? latestTag;
+  final ValueChanged<String> onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return PopupMenuButton<String>(
+      tooltip: '更多操作',
+      onSelected: onAction,
+      itemBuilder: (_) => [
+        const PopupMenuItem(
+          value: 'detail',
+          height: 40,
+          child: Text('查看详情', style: TextStyle(fontSize: 13)),
+        ),
+        PopupMenuItem(
+          value: 'upgrade',
+          enabled: machine.online,
+          height: 40,
+          child: Text(
+            latestTag != null ? '远程升级 ($latestTag)' : '远程升级',
+            style: const TextStyle(fontSize: 13),
+          ),
+        ),
+        PopupMenuItem(
+          value: 'rescan',
+          enabled: machine.online,
+          height: 40,
+          child: const Text('重新扫描日志', style: TextStyle(fontSize: 13)),
+        ),
+        const PopupMenuDivider(),
+        const PopupMenuItem(
+          value: 'rename',
+          height: 40,
+          child: Text('重命名', style: TextStyle(fontSize: 13)),
+        ),
+      ],
+      child: Container(
+        width: 34,
+        height: 34,
+        decoration: BoxDecoration(
+          color: c.surfaceSubtle.withValues(alpha: 0.75),
+          borderRadius: BorderRadius.circular(QingyaRadius.pill),
+        ),
+        alignment: Alignment.center,
+        child: Icon(
+          Icons.more_horiz_rounded,
+          size: 18,
+          color: c.textSecondary,
         ),
       ),
     );
@@ -1170,16 +1233,16 @@ class _DeviceBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
       decoration: BoxDecoration(
         color: bg,
-        borderRadius: BorderRadius.circular(5),
+        borderRadius: BorderRadius.circular(QingyaRadius.pill),
       ),
       child: Text(
         label,
         style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w700,
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
           color: color,
           fontFeatures: kTabularFigures,
         ),
@@ -1188,7 +1251,7 @@ class _DeviceBadge extends StatelessWidget {
   }
 }
 
-/// 设备详情页（手机端全屏 / 桌面端叠层抽屉嵌入）。
+/// 设备详情页（手机端全屏 / 桌面端毛玻璃抽屉嵌入）。
 class DeviceDetailPage extends ConsumerStatefulWidget {
   const DeviceDetailPage({
     super.key,
@@ -1218,28 +1281,20 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
     return RestClient(baseUrl: settings.baseUrl, apiKey: settings.apiKey);
   }
 
-  void _showSnack(String msg, {bool isError = false}) {
+  void _showSnack(String msg) {
     if (!mounted) return;
-    final c = context.qingya;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          msg,
-          style: isError ? TextStyle(color: c.confirm) : null,
-        ),
-      ),
-    );
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   Future<void> _handleRemoteUpgrade(Machine? machine) async {
     final client = _restClient();
     if (client == null) {
-      _showSnack('演示模式或未配置服务，无法下发远程升级', isError: true);
+      _showSnack('当前无法执行远程升级');
       return;
     }
     setState(() {
       _remoteBusy = true;
-      _remoteHint = '正在检查服务端最新版本…';
+      _remoteHint = '正在检查最新版本…';
     });
     try {
       final latest = await client.fetchLatestRelease();
@@ -1248,40 +1303,28 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
       final targetTag = latest.tag.isNotEmpty ? latest.tag : latest.version;
       final confirm = await showDialog<bool>(
         context: context,
-        builder: (ctx) {
-          final colors = ctx.qingya;
-          return AlertDialog(
-            title: const Text('远程升级监测端'),
-            content: Text(
-              '当前版本：${currentVer.isEmpty ? '未知' : currentVer}\n'
-              '目标版本：$targetTag\n\n'
-              '安装包将由中心服务端缓存并经 SHA256 校验后转发到目标设备，升级后自动重启。',
-              style: TextStyle(
-                fontSize: 13,
-                color: colors.textSecondary,
-                height: 1.5,
-              ),
+        builder: (ctx) => AlertDialog(
+          title: const Text('远程升级'),
+          content: Text(
+            '当前版本：${currentVer.isEmpty ? '未知' : currentVer}\n'
+            '目标版本：$targetTag\n\n'
+            '升级完成后该设备监测端会自动重启。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(false),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.of(ctx).pop(true),
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size(0, 38),
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                ),
-                child: const Text('立即升级'),
-              ),
-            ],
-          );
-        },
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('立即升级'),
+            ),
+          ],
+        ),
       );
       if (confirm != true || !mounted) return;
 
-      setState(() => _remoteHint = '正在向设备下发 $targetTag 升级包…');
+      setState(() => _remoteHint = '正在升级至 $targetTag…');
       final cmd = await client.runMonitorCommand(
         machineId: widget.machineId,
         type: 'self_update',
@@ -1290,7 +1333,7 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
       );
       if (!mounted) return;
       if (cmd.isSuccess) {
-        _showSnack('升级成功（$targetTag），设备监测端正在重启');
+        _showSnack('升级成功（$targetTag），设备正在重启');
         unawaited(
           Future<void>.delayed(const Duration(seconds: 3), () {
             if (mounted) {
@@ -1301,11 +1344,10 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
       } else {
         _showSnack(
           '升级失败：${cmd.errorMessage.isEmpty ? cmd.status : cmd.errorMessage}',
-          isError: true,
         );
       }
     } catch (e) {
-      _showSnack('远程升级失败：$e', isError: true);
+      _showSnack('远程升级失败：$e');
     } finally {
       if (mounted) {
         setState(() {
@@ -1319,12 +1361,12 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
   Future<void> _handleRemoteConfig(Machine? machine) async {
     final client = _restClient();
     if (client == null) {
-      _showSnack('演示模式或未配置服务，无法调整远程采集配置', isError: true);
+      _showSnack('当前无法调整远程配置');
       return;
     }
     setState(() {
       _remoteBusy = true;
-      _remoteHint = '正在读取设备当前采集配置…';
+      _remoteHint = '正在读取采集设置…';
     });
     try {
       final getCmd = await client.runMonitorCommand(
@@ -1335,8 +1377,7 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
       if (!mounted) return;
       if (!getCmd.isSuccess || getCmd.resultMap == null) {
         _showSnack(
-          '读取采集配置失败：${getCmd.errorMessage.isEmpty ? getCmd.status : getCmd.errorMessage}',
-          isError: true,
+          '读取设置失败：${getCmd.errorMessage.isEmpty ? getCmd.status : getCmd.errorMessage}',
         );
         return;
       }
@@ -1345,9 +1386,10 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
         _remoteBusy = false;
         _remoteHint = null;
       });
-      final editResult = await showDialog<_RemoteUsageConfigDraft>(
+      final editResult = await showQingyaAdaptiveSheet<_RemoteUsageConfigDraft>(
         context: context,
-        builder: (ctx) => _RemoteUsageConfigDialog(
+        desktopMaxWidth: 500,
+        builder: (ctx) => _RemoteUsageConfigSheet(
           machineName: machine?.machineName ?? widget.machineId,
           initial: current,
         ),
@@ -1356,7 +1398,7 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
 
       setState(() {
         _remoteBusy = true;
-        _remoteHint = '正在下发新的采集配置…';
+        _remoteHint = '正在保存设置…';
       });
       final updateCmd = await client.runMonitorCommand(
         machineId: widget.machineId,
@@ -1370,15 +1412,14 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
       );
       if (!mounted) return;
       if (updateCmd.isSuccess) {
-        _showSnack('采集配置已生效并写入远程 monitor.json');
+        _showSnack('采集设置已生效');
       } else {
         _showSnack(
-          '更新配置失败：${updateCmd.errorMessage.isEmpty ? updateCmd.status : updateCmd.errorMessage}',
-          isError: true,
+          '保存失败：${updateCmd.errorMessage.isEmpty ? updateCmd.status : updateCmd.errorMessage}',
         );
       }
     } catch (e) {
-      _showSnack('远程配置失败：$e', isError: true);
+      _showSnack('设置失败：$e');
     } finally {
       if (mounted) {
         setState(() {
@@ -1392,12 +1433,12 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
   Future<void> _handleRemoteStatusConfig(Machine? machine) async {
     final client = _restClient();
     if (client == null) {
-      _showSnack('演示模式或未配置服务，无法调整状态接入配置', isError: true);
+      _showSnack('当前无法调整状态接入');
       return;
     }
     setState(() {
       _remoteBusy = true;
-      _remoteHint = '正在读取设备状态监控与 Hook/插件接入状态…';
+      _remoteHint = '正在读取状态接入情况…';
     });
     try {
       final getCmd = await client.runMonitorCommand(
@@ -1408,8 +1449,7 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
       if (!mounted) return;
       if (!getCmd.isSuccess || getCmd.resultMap == null) {
         _showSnack(
-          '读取状态接入配置失败：${getCmd.errorMessage.isEmpty ? getCmd.status : getCmd.errorMessage}',
-          isError: true,
+          '读取失败：${getCmd.errorMessage.isEmpty ? getCmd.status : getCmd.errorMessage}',
         );
         return;
       }
@@ -1418,9 +1458,12 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
         _remoteBusy = false;
         _remoteHint = null;
       });
-      final draft = await showDialog<_RemoteStatusConfigDraft>(
+      final draft = await showQingyaAdaptiveSheet<_RemoteStatusConfigDraft>(
         context: context,
-        builder: (ctx) => _RemoteStatusConfigDialog(
+        desktopMaxWidth: 560,
+        mobileHeightFactor: 0.90,
+        expandMobileHeight: true,
+        builder: (ctx) => _RemoteStatusConfigSheet(
           machineName: machine?.machineName ?? widget.machineId,
           initial: current,
         ),
@@ -1429,7 +1472,7 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
 
       setState(() {
         _remoteBusy = true;
-        _remoteHint = '正在下发状态监控与 Hook/插件配置…';
+        _remoteHint = '正在更新状态接入…';
       });
       final setupCmd = await client.runMonitorCommand(
         machineId: widget.machineId,
@@ -1457,22 +1500,20 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
         if (failCount > 0) {
           final firstErr = after!.results.firstWhere((r) => !r.ok);
           _showSnack(
-            '状态配置已保存（成功 $okCount 项，失败 $failCount 项：${firstErr.agent} ${firstErr.message}）',
-            isError: true,
+            '已保存（成功 $okCount 项，失败 $failCount 项：${firstErr.agent}）',
           );
         } else if (okCount > 0) {
-          _showSnack('状态接入配置已生效（已更新 $okCount 个代理的 Hook/插件）');
+          _showSnack('已更新 $okCount 个代理的实时状态接入');
         } else {
-          _showSnack('状态监控配置已生效并写入远程 monitor.json');
+          _showSnack('状态接入设置已生效');
         }
       } else {
         _showSnack(
-          '下发状态接入配置失败：${setupCmd.errorMessage.isEmpty ? setupCmd.status : setupCmd.errorMessage}',
-          isError: true,
+          '保存失败：${setupCmd.errorMessage.isEmpty ? setupCmd.status : setupCmd.errorMessage}',
         );
       }
     } catch (e) {
-      _showSnack('状态接入配置失败：$e', isError: true);
+      _showSnack('操作失败：$e');
     } finally {
       if (mounted) {
         setState(() {
@@ -1486,45 +1527,31 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
   Future<void> _handleRemoteRescan() async {
     final client = _restClient();
     if (client == null) {
-      _showSnack('演示模式或未配置服务，无法触发远程重扫', isError: true);
+      _showSnack('当前无法触发远程扫描');
       return;
     }
     final confirm = await showDialog<bool>(
       context: context,
-      builder: (ctx) {
-        final colors = ctx.qingya;
-        return AlertDialog(
-          title: const Text('远程全量重扫用量'),
-          content: Text(
-            '将清空该设备本地游标并重新扫描全部启用代理的历史日志（服务端按去重键幂等入库，不会重复计数）。确认继续？',
-            style: TextStyle(
-              fontSize: 13,
-              color: colors.textSecondary,
-              height: 1.5,
-            ),
+      builder: (ctx) => AlertDialog(
+        title: const Text('重新扫描历史日志'),
+        content: const Text('将重新扫描这台设备上的代理日志并补齐统计，不会产生重复数据。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              style: FilledButton.styleFrom(
-                minimumSize: const Size(0, 38),
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-              ),
-              child: const Text('开始重扫'),
-            ),
-          ],
-        );
-      },
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('开始扫描'),
+          ),
+        ],
+      ),
     );
     if (confirm != true || !mounted) return;
 
     setState(() {
       _remoteBusy = true;
-      _remoteHint = '正在重置游标并启动全量扫描…';
+      _remoteHint = '正在启动扫描…';
     });
     try {
       final cmd = await client.runMonitorCommand(
@@ -1536,18 +1563,15 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
       if (cmd.isSuccess) {
         final files = cmd.resultMap?['files_discovered'];
         _showSnack(
-          files != null
-              ? '已启动全量重扫（发现 $files 个日志文件）'
-              : '已启动全量重扫，稍后自动汇总入库',
+          files != null ? '已启动扫描（发现 $files 个日志文件）' : '已启动扫描',
         );
       } else {
         _showSnack(
-          '重扫失败：${cmd.errorMessage.isEmpty ? cmd.status : cmd.errorMessage}',
-          isError: true,
+          '扫描失败：${cmd.errorMessage.isEmpty ? cmd.status : cmd.errorMessage}',
         );
       }
     } catch (e) {
-      _showSnack('远程重扫失败：$e', isError: true);
+      _showSnack('扫描失败：$e');
     } finally {
       if (mounted) {
         setState(() {
@@ -1574,7 +1598,7 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
       );
     } else {
       context.push(
-        '/devices/${s.machineId}/sessions/${s.agent}/${Uri.encodeComponent(s.sessionId)}',
+        '/sessions/${Uri.encodeComponent(s.machineId)}/${Uri.encodeComponent(s.agent)}/${Uri.encodeComponent(s.sessionId)}',
       );
     }
   }
@@ -1621,307 +1645,274 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
 
     return Scaffold(
       backgroundColor: c.scaffold,
-      body: SafeArea(
-        child: Column(
-          children: [
-            // 顶部导航条
-            Container(
-              padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
-              decoration: BoxDecoration(
-                color: c.card,
-                border: Border(bottom: BorderSide(color: c.border)),
-              ),
-              child: Row(
-                children: [
-                  if (!widget.embedded)
-                    IconButton(
-                      onPressed: () => context.pop(),
-                      visualDensity: VisualDensity.compact,
-                      icon: Icon(
-                        Icons.arrow_back_ios_new_rounded,
-                        size: 17,
-                        color: c.textPrimary,
+      body: Column(
+        children: [
+          QingyaGlassHeader(
+            title: title,
+            leading: !widget.embedded
+                ? QingyaHeaderIconButton(
+                    icon: Icons.arrow_back_ios_new_rounded,
+                    tooltip: '返回',
+                    onTap: () {
+                      if (context.canPop()) {
+                        context.pop();
+                      } else {
+                        context.go('/devices');
+                      }
+                    },
+                  )
+                : null,
+            titleTrailing: OnlineDot(online: online, size: 8),
+            actions: [
+              if (machine != null)
+                QingyaHeaderIconButton(
+                  icon: Icons.edit_outlined,
+                  tooltip: '重命名',
+                  onTap: () => showRenameMachineDialog(context, ref, machine!),
+                ),
+              if (widget.embedded)
+                QingyaHeaderIconButton(
+                  icon: Icons.close_rounded,
+                  tooltip: '关闭',
+                  onTap: () {
+                    final stack = QingyaDrawerStack.maybeOf(context);
+                    if (stack != null) {
+                      stack.closeAll();
+                    } else {
+                      Navigator.of(context).pop();
+                    }
+                  },
+                ),
+            ],
+          ),
+          Expanded(
+            child: ListView(
+              physics: const BouncingScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 36),
+              children: [
+                // 远程管理操作卡
+                DashboardCard(
+                  title: '远程管理',
+                  subtitle: _remoteHint ??
+                      (online
+                          ? (isOutdated
+                              ? '发现新版本 ${latestRel.tag}'
+                              : '${platformDisplayName(machine?.platform)} · ${(machine?.version ?? '').isNotEmpty ? machine!.version : '在线'}')
+                          : '设备当前离线'),
+                  child: Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: (!online || _remoteBusy)
+                            ? null
+                            : () => _handleRemoteUpgrade(machine),
+                        icon: const Icon(
+                          Icons.system_update_alt_rounded,
+                          size: 16,
+                        ),
+                        label: Text(
+                          isOutdated ? '升级至 ${latestRel.tag}' : '检查升级',
+                        ),
                       ),
-                    )
-                  else
-                    const SizedBox(width: 8),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
-                            color: c.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Row(
-                          children: [
-                            OnlineDot(online: online, size: 7),
-                            const SizedBox(width: 5),
-                            Text(
-                              online ? '在线' : '离线',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: online ? c.online : c.offline,
-                              ),
-                            ),
-                            Flexible(
-                              child: Text(
-                                ' · ${platformDisplayName(machine?.platform)}'
-                                '${(machine?.version ?? '').isNotEmpty ? ' · ${machine!.version}' : ''}'
-                                ' · 心跳 ${formatRelativeTime(machine?.lastSeenAt, empty: '未知')}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: c.textTertiary,
-                                  fontFeatures: kTabularFigures,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
+                      OutlinedButton.icon(
+                        onPressed: (!online || _remoteBusy)
+                            ? null
+                            : () => _handleRemoteConfig(machine),
+                        icon: const Icon(Icons.tune_rounded, size: 16),
+                        label: const Text('采集设置'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: (!online || _remoteBusy)
+                            ? null
+                            : () => _handleRemoteStatusConfig(machine),
+                        icon: const Icon(Icons.hub_outlined, size: 16),
+                        label: const Text('状态接入'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: (!online || _remoteBusy)
+                            ? null
+                            : _handleRemoteRescan,
+                        icon: const Icon(Icons.refresh_rounded, size: 16),
+                        label: const Text('重新扫描'),
+                      ),
+                    ],
                   ),
-                  if (machine != null)
-                    IconButton(
-                      tooltip: '重命名设备',
-                      onPressed: () =>
-                          showRenameMachineDialog(context, ref, machine!),
-                      visualDensity: VisualDensity.compact,
-                      icon: Icon(
-                        Icons.edit_outlined,
-                        size: 17,
-                        color: c.textSecondary,
-                      ),
-                    ),
-                  if (widget.embedded)
-                    IconButton(
-                      tooltip: '关闭',
-                      onPressed: () {
-                        final stack = QingyaDrawerStack.maybeOf(context);
-                        if (stack != null) {
-                          stack.closeAll();
-                        } else {
-                          Navigator.of(context).pop();
-                        }
-                      },
-                      visualDensity: VisualDensity.compact,
-                      icon: Icon(
-                        Icons.close_rounded,
-                        size: 18,
-                        color: c.textSecondary,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: ListView(
-                physics: const BouncingScrollPhysics(),
-                padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
-                children: [
-                  // 监测端远程运维卡片
-                  DashboardCard(
-                    title: '监测端远程管理',
-                    subtitle: _remoteHint ??
-                        (online
-                            ? (isOutdated
-                                ? '当前 ${machine.version} · 发现新版本 ${latestRel.tag} 可升级'
-                                : '当前版本 ${(machine?.version ?? '').isNotEmpty ? machine!.version : '未知'} · 支持热更新与配置下发')
-                            : '设备离线，上线后可下发远程操作'),
-                    padding: const EdgeInsets.all(14),
-                    child: Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        FilledButton.tonalIcon(
-                          onPressed: (!online || _remoteBusy)
-                              ? null
-                              : () => _handleRemoteUpgrade(machine),
-                          icon: const Icon(
-                            Icons.system_update_alt_rounded,
-                            size: 16,
-                          ),
-                          label: Text(
-                            isOutdated ? '升级至 ${latestRel.tag}' : '远程升级',
-                            style: const TextStyle(fontSize: 12.5),
-                          ),
-                          style: FilledButton.styleFrom(
-                            minimumSize: const Size(0, 36),
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
-                          ),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: (!online || _remoteBusy)
-                              ? null
-                              : () => _handleRemoteConfig(machine),
-                          icon: const Icon(Icons.tune_rounded, size: 16),
-                          label: const Text(
-                            '采集配置',
-                            style: TextStyle(fontSize: 12.5),
-                          ),
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(0, 36),
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
-                          ),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: (!online || _remoteBusy)
-                              ? null
-                              : () => _handleRemoteStatusConfig(machine),
-                          icon: const Icon(Icons.hub_outlined, size: 16),
-                          label: const Text(
-                            '状态接入',
-                            style: TextStyle(fontSize: 12.5),
-                          ),
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(0, 36),
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
-                          ),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: (!online || _remoteBusy)
-                              ? null
-                              : _handleRemoteRescan,
-                          icon: const Icon(Icons.refresh_rounded, size: 16),
-                          label: const Text(
-                            '全量重扫',
-                            style: TextStyle(fontSize: 12.5),
-                          ),
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(0, 36),
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  // 近 7 天趋势 + 代理占比
-                  DashboardCard(
-                    title: '近期消耗趋势',
-                    subtitle: deviceUsage == null
-                        ? '加载本机统计中…'
-                        : '今日 ${formatTokens(deviceUsage.today.metrics.realUsage, empty: '0')} · '
-                            '${formatUsd(deviceUsage.today.metrics.estimatedCostUsd, priced: deviceUsage.today.metrics.priced)}',
-                    padding: const EdgeInsets.all(14),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        MiniTrendChart(
-                          labels: sparkLabels,
-                          values: sparkValues,
-                          valueFormatter: (v) =>
-                              formatTokens(v.round(), empty: '0'),
-                          height: 114,
-                        ),
-                        const SizedBox(height: 12),
-                        Divider(height: 1, color: c.divider),
-                        const SizedBox(height: 10),
-                        Text(
-                          '近 7 天代理消耗占比',
+                ),
+                const SizedBox(height: 14),
+                // 近期趋势与渠道占比
+                DashboardCard(
+                  title: '近 7 天用量',
+                  trailing: deviceUsage != null
+                      ? Text(
+                          '今日 ${formatTokens(deviceUsage.today.metrics.realUsage, empty: '0')}',
                           style: TextStyle(
-                            fontSize: 11.5,
+                            fontSize: 12,
                             fontWeight: FontWeight.w600,
                             color: c.textSecondary,
+                            fontFeatures: kTabularFigures,
                           ),
-                        ),
-                        const SizedBox(height: 8),
+                        )
+                      : null,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      MiniTrendChart(
+                        labels: sparkLabels,
+                        values: sparkValues,
+                        valueFormatter: (v) =>
+                            formatTokens(v.round(), empty: '0'),
+                        height: 122,
+                      ),
+                      if (agentUsageCounts.isNotEmpty) ...[
+                        const SizedBox(height: 14),
+                        Divider(height: 1, color: c.divider),
+                        const SizedBox(height: 12),
                         AgentShareBar(
                           counts: agentUsageCounts,
                           valueFormatter: (n) => formatTokens(n, empty: '0'),
-                          emptyText: '近 7 天暂无本机消耗',
+                          emptyText: '近 7 天暂无用量',
                         ),
                       ],
-                    ),
+                    ],
                   ),
-                  const SizedBox(height: 14),
-                  Text(
-                    '活跃会话（${active.length}）',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                      color: c.textPrimary,
-                    ),
+                ),
+                const SizedBox(height: 18),
+                Text(
+                  '活跃会话（${active.length}）',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: c.textSecondary,
                   ),
-                  const SizedBox(height: 8),
-                  if (active.isEmpty)
-                    DashboardCard(
-                      padding: const EdgeInsets.all(14),
-                      child: Center(
-                        child: Text(
-                          '该设备当前没有活跃会话',
-                          style: TextStyle(
-                            fontSize: 12,
+                ),
+                const SizedBox(height: 10),
+                if (active.isEmpty)
+                  const DashboardCard(
+                    child: EmptyState(
+                      compact: true,
+                      icon: Icons.bolt_outlined,
+                      title: '当前没有活跃会话',
+                    ),
+                  )
+                else
+                  for (var i = 0; i < active.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 10),
+                    SessionCard(
+                      session: active[i],
+                      compact: true,
+                      onTap: () => _openSession(context, active[i]),
+                    ),
+                  ],
+                if (idle.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                    onTap: () => setState(() => _showIdle = !_showIdle),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Row(
+                        children: [
+                          Text(
+                            '空闲会话（${idle.length}）',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: c.textSecondary,
+                            ),
+                          ),
+                          const Spacer(),
+                          Icon(
+                            _showIdle
+                                ? Icons.expand_less_rounded
+                                : Icons.expand_more_rounded,
+                            size: 18,
                             color: c.textTertiary,
                           ),
-                        ),
-                      ),
-                    )
-                  else
-                    for (var i = 0; i < active.length; i++) ...[
-                      if (i > 0) const SizedBox(height: 8),
-                      SessionCard(
-                        session: active[i],
-                        compact: true,
-                        onTap: () => _openSession(context, active[i]),
-                      ),
-                    ],
-                  if (idle.isNotEmpty) ...[
-                    const SizedBox(height: 14),
-                    InkWell(
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: () => setState(() => _showIdle = !_showIdle),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
-                          children: [
-                            Text(
-                              '空闲会话（${idle.length}）',
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700,
-                                color: c.textSecondary,
-                              ),
-                            ),
-                            const Spacer(),
-                            Icon(
-                              _showIdle
-                                  ? Icons.expand_less_rounded
-                                  : Icons.expand_more_rounded,
-                              size: 18,
-                              color: c.textTertiary,
-                            ),
-                          ],
-                        ),
+                        ],
                       ),
                     ),
-                    if (_showIdle) ...[
-                      const SizedBox(height: 8),
-                      for (var i = 0; i < idle.length; i++) ...[
-                        if (i > 0) const SizedBox(height: 8),
-                        SessionCard(
-                          session: idle[i],
-                          compact: true,
-                          onTap: () => _openSession(context, idle[i]),
-                        ),
-                      ],
+                  ),
+                  if (_showIdle) ...[
+                    const SizedBox(height: 8),
+                    for (var i = 0; i < idle.length; i++) ...[
+                      if (i > 0) const SizedBox(height: 10),
+                      SessionCard(
+                        session: idle[i],
+                        compact: true,
+                        onTap: () => _openSession(context, idle[i]),
+                      ),
                     ],
                   ],
                 ],
+                const SizedBox(height: 16),
+                QingyaCollapsibleSection(
+                  title: '更多技术信息',
+                  child: Column(
+                    children: [
+                      _DeviceTechRow(label: '设备编号', value: widget.machineId),
+                      _DeviceTechRow(
+                        label: '系统平台',
+                        value: platformDisplayName(machine?.platform),
+                      ),
+                      _DeviceTechRow(
+                        label: '最近心跳',
+                        value: formatRelativeTime(
+                          machine?.lastSeenAt,
+                          empty: '—',
+                        ),
+                        isLast: true,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DeviceTechRow extends StatelessWidget {
+  const _DeviceTechRow({
+    required this.label,
+    required this.value,
+    this.isLast = false,
+  });
+
+  final String label;
+  final String value;
+  final bool isLast;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      decoration: isLast
+          ? null
+          : BoxDecoration(border: Border(bottom: BorderSide(color: c.divider))),
+      child: Row(
+        children: [
+          Text(
+            label,
+            style: TextStyle(fontSize: 12, color: c.textTertiary),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: SelectableText(
+              value,
+              textAlign: TextAlign.end,
+              style: qingyaMonoStyle(
+                size: 12,
+                color: c.textSecondary,
+                tabular: false,
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -1935,39 +1926,55 @@ Future<void> showRenameMachineDialog(
   Machine machine,
 ) async {
   final controller = TextEditingController(text: machine.machineName);
-  final name = await showDialog<String>(
+  final name = await showQingyaAdaptiveSheet<String>(
     context: context,
+    desktopMaxWidth: 420,
     builder: (ctx) {
-      final colors = ctx.qingya;
-      return AlertDialog(
-        title: const Text('给设备起个名字'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          maxLength: 40,
-          style: TextStyle(fontSize: 14, color: colors.textPrimary),
-          cursorColor: colors.primary,
-          decoration: const InputDecoration(
-            hintText: '例如：书房主机 / 生产节点 01',
-            counterText: '',
-          ),
-          onSubmitted: (v) => Navigator.of(ctx).pop(v.trim()),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            style: TextButton.styleFrom(foregroundColor: colors.textSecondary),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(controller.text.trim()),
-            style: FilledButton.styleFrom(
-              minimumSize: const Size(0, 38),
-              padding: const EdgeInsets.symmetric(horizontal: 18),
+      final c = ctx.qingya;
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '重命名设备',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+                color: c.textPrimary,
+              ),
             ),
-            child: const Text('保存'),
-          ),
-        ],
+            const SizedBox(height: 14),
+            TextField(
+              controller: controller,
+              autofocus: true,
+              maxLength: 40,
+              style: TextStyle(fontSize: 14.5, color: c.textPrimary),
+              decoration: const InputDecoration(
+                hintText: '输入易记的设备名',
+                counterText: '',
+              ),
+              onSubmitted: (v) => Navigator.of(ctx).pop(v.trim()),
+            ),
+            const SizedBox(height: 18),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('取消'),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: () =>
+                      Navigator.of(ctx).pop(controller.text.trim()),
+                  child: const Text('保存'),
+                ),
+              ],
+            ),
+          ],
+        ),
       );
     },
   );
@@ -1979,44 +1986,42 @@ Future<void> showRenameMachineDialog(
         .renameMachine(machine.machineId, name);
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已改名为「$name」')),
+        SnackBar(content: Text('已更名为「$name」')),
       );
     }
   } catch (e) {
     if (context.mounted) {
-      final c = context.qingya;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('改名失败：$e', style: TextStyle(color: c.confirm)),
-        ),
+        SnackBar(content: Text('改名失败：$e')),
       );
     }
   }
 }
 
-/// 打开「添加新设备」一次性配对弹窗（支持全局 Ctrl+K 命令面板与设备页共同调用）。
+/// 打开「添加设备」配对弹层（手机端底部毛玻璃抽屉，桌面端居中毛玻璃弹窗）。
 Future<void> showAddDevicePairingDialog(
   BuildContext context,
   WidgetRef ref,
 ) async {
-  await showDialog<void>(
+  await showQingyaAdaptiveSheet<void>(
     context: context,
-    builder: (ctx) => const _AddDevicePairingDialog(),
+    desktopMaxWidth: 540,
+    builder: (_) => const _AddDevicePairingSheet(),
   );
 }
 
 enum _PairingOsTab { linux, windows }
 
-class _AddDevicePairingDialog extends ConsumerStatefulWidget {
-  const _AddDevicePairingDialog();
+class _AddDevicePairingSheet extends ConsumerStatefulWidget {
+  const _AddDevicePairingSheet();
 
   @override
-  ConsumerState<_AddDevicePairingDialog> createState() =>
-      _AddDevicePairingDialogState();
+  ConsumerState<_AddDevicePairingSheet> createState() =>
+      _AddDevicePairingSheetState();
 }
 
-class _AddDevicePairingDialogState
-    extends ConsumerState<_AddDevicePairingDialog> {
+class _AddDevicePairingSheetState
+    extends ConsumerState<_AddDevicePairingSheet> {
   _PairingOsTab _tab = _PairingOsTab.linux;
   bool _loading = true;
   String? _error;
@@ -2072,7 +2077,7 @@ class _AddDevicePairingDialogState
     if (settings.baseUrl.trim().isEmpty || settings.apiKey.trim().isEmpty) {
       setState(() {
         _loading = false;
-        _error = '请先在设置页配置服务地址和访问密钥';
+        _error = '请先在设置中配置服务地址和密钥';
       });
       return;
     }
@@ -2095,7 +2100,7 @@ class _AddDevicePairingDialogState
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = '生成配对码失败：$e';
+        _error = '生成失败：$e';
       });
     }
   }
@@ -2138,155 +2143,167 @@ class _AddDevicePairingDialogState
         : (_tab == _PairingOsTab.linux ? _info!.linuxCmd : _info!.windowsCmd);
     final expired = _info != null && _remainingSec <= 0;
 
-    return AlertDialog(
-      title: Row(
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 22),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Expanded(child: Text('添加新设备')),
-          if (_detectedNewMachine != null)
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '添加新设备',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w600,
+                    color: c.textPrimary,
+                  ),
+                ),
+              ),
+              if (_detectedNewMachine != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 3.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: c.doneSoft,
+                    borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                  ),
+                  child: Text(
+                    '已接入',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: c.done,
+                    ),
+                  ),
+                )
+              else if (_info != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 3.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: expired ? c.confirmSoft : c.surfaceSubtle,
+                    borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                  ),
+                  child: Text(
+                    expired ? '已过期' : '有效 ${_formatCountdown(_remainingSec)}',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: expired ? c.confirm : c.textSecondary,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (_detectedNewMachine != null) ...[
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
                 color: c.doneSoft,
-                borderRadius: BorderRadius.circular(6),
+                borderRadius: BorderRadius.circular(QingyaRadius.sm),
               ),
-              child: Text(
-                '已接入',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  color: c.done,
-                ),
-              ),
-            )
-          else if (_info != null)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: expired ? c.confirmSoft : c.primarySoft,
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Text(
-                expired ? '已过期' : '有效 ${_formatCountdown(_remainingSec)}',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  color: expired ? c.confirm : c.primary,
-                  fontFeatures: kTabularFigures,
-                ),
-              ),
-            ),
-        ],
-      ),
-      content: SizedBox(
-        width: 540,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (_detectedNewMachine != null) ...[
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: c.doneSoft,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: c.done.withValues(alpha: 0.4)),
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.check_circle_rounded, size: 18, color: c.done),
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Text(
-                        '已检测到新设备「${_detectedNewMachine!.machineName}」成功上线！',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
-                        ),
+              child: Row(
+                children: [
+                  Icon(Icons.check_circle_rounded, size: 18, color: c.done),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Text(
+                      '「${_detectedNewMachine!.machineName}」已成功上线',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
                       ),
                     ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-            ],
-            Text(
-              '在目标电脑或服务器上执行下面的一行命令即可自动安装并配对。命令仅含 10 分钟一次性令牌，绝不暴露主密钥，安装包由中心服务端缓存转发（适配内网无代理环境）。',
-              style: TextStyle(
-                fontSize: 12.5,
-                color: c.textSecondary,
-                height: 1.45,
-              ),
-            ),
-            const SizedBox(height: 12),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: SegmentedToggle<_PairingOsTab>(
-                value: _tab,
-                options: const [
-                  (_PairingOsTab.linux, 'Linux 服务器'),
-                  (_PairingOsTab.windows, 'Windows PowerShell'),
+                  ),
                 ],
-                onChanged: (v) => setState(() => _tab = v),
               ),
             ),
             const SizedBox(height: 12),
-            if (_loading)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 28),
-                child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
-              )
-            else if (_error != null)
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: c.confirmSoft,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(
-                  _error!,
-                  style: TextStyle(fontSize: 12.5, color: c.confirm),
-                ),
-              )
-            else
-              CodeSnippetBox(
-                code: cmdText,
-                copySuccessMessage: '已复制配对命令（10 分钟内有效，不含明文密钥）',
-              ),
           ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: _loading ? null : _generate,
-          child: const Text('重新生成'),
-        ),
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          style: TextButton.styleFrom(foregroundColor: c.textSecondary),
-          child: const Text('关闭'),
-        ),
-        FilledButton.icon(
-          onPressed: (_loading || cmdText.isEmpty || expired)
-              ? null
-              : () async {
-                  await Clipboard.setData(ClipboardData(text: cmdText));
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('已复制配对命令（10 分钟内有效，不含明文密钥）'),
-                      ),
-                    );
-                  }
-                },
-          icon: const Icon(Icons.copy_rounded, size: 15),
-          label: const Text('复制命令'),
-          style: FilledButton.styleFrom(
-            minimumSize: const Size(0, 38),
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+          Text(
+            '在目标电脑终端粘贴运行下方命令即可完成安装和配对。',
+            style: TextStyle(
+              fontSize: 13,
+              color: c.textSecondary,
+              height: 1.45,
+            ),
           ),
-        ),
-      ],
+          const SizedBox(height: 14),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: SegmentedToggle<_PairingOsTab>(
+              value: _tab,
+              options: const [
+                (_PairingOsTab.linux, 'Linux / macOS'),
+                (_PairingOsTab.windows, 'Windows'),
+              ],
+              onChanged: (v) => setState(() => _tab = v),
+            ),
+          ),
+          const SizedBox(height: 14),
+          if (_loading)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 32),
+              child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+            )
+          else if (_error != null)
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: c.confirmSoft,
+                borderRadius: BorderRadius.circular(QingyaRadius.sm),
+              ),
+              child: Text(
+                _error!,
+                style: TextStyle(fontSize: 13, color: c.confirm),
+              ),
+            )
+          else
+            CodeSnippetBox(
+              code: cmdText,
+              copySuccessMessage: '已复制配对命令',
+            ),
+          const SizedBox(height: 18),
+          Row(
+            children: [
+              TextButton(
+                onPressed: _loading ? null : _generate,
+                child: const Text('重新生成'),
+              ),
+              const Spacer(),
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                style: TextButton.styleFrom(foregroundColor: c.textSecondary),
+                child: const Text('关闭'),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: (_loading || cmdText.isEmpty || expired)
+                    ? null
+                    : () async {
+                        await Clipboard.setData(ClipboardData(text: cmdText));
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('已复制配对命令')),
+                          );
+                        }
+                      },
+                icon: const Icon(Icons.copy_rounded, size: 15),
+                label: const Text('复制命令'),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }
@@ -2303,8 +2320,8 @@ class _RemoteUsageConfigDraft {
   final bool resetCursors;
 }
 
-class _RemoteUsageConfigDialog extends StatefulWidget {
-  const _RemoteUsageConfigDialog({
+class _RemoteUsageConfigSheet extends StatefulWidget {
+  const _RemoteUsageConfigSheet({
     required this.machineName,
     required this.initial,
   });
@@ -2313,20 +2330,20 @@ class _RemoteUsageConfigDialog extends StatefulWidget {
   final MonitorUsageConfig initial;
 
   @override
-  State<_RemoteUsageConfigDialog> createState() =>
-      _RemoteUsageConfigDialogState();
+  State<_RemoteUsageConfigSheet> createState() =>
+      _RemoteUsageConfigSheetState();
 }
 
-class _RemoteUsageConfigDialogState extends State<_RemoteUsageConfigDialog> {
+class _RemoteUsageConfigSheetState extends State<_RemoteUsageConfigSheet> {
   late final Set<String> _disabled;
   late String _wslMode;
   bool _resetCursors = false;
 
   static const _wslModes = <(String, String)>[
-    ('both', '本机 + WSL 双向'),
-    ('native-only', '仅 Windows 本机'),
-    ('wsl-only', '仅 WSL Linux'),
-    ('wsl-first', 'WSL 优先'),
+    ('both', '本机与子系统双向'),
+    ('native-only', '仅本机'),
+    ('wsl-only', '仅 Linux 子系统'),
+    ('wsl-first', '子系统优先'),
     ('native-first', '本机优先'),
   ];
 
@@ -2345,117 +2362,108 @@ class _RemoteUsageConfigDialogState extends State<_RemoteUsageConfigDialog> {
     final slugs = knownUsageAgentSlugs;
     final isWindows = widget.initial.os == 'windows';
 
-    return AlertDialog(
-      title: Text('远程采集配置 · ${widget.machineName}'),
-      content: SizedBox(
-        width: 520,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 22),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            '采集设置 · ${widget.machineName}',
+            style: TextStyle(
+              fontSize: 16.5,
+              fontWeight: FontWeight.w600,
+              color: c.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '点选开启或停用对应代理的用量统计。',
+            style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+          ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
             children: [
-              Text(
-                '取消勾选后，监测端将停止扫描对应代理渠道的本地日志。',
-                style: TextStyle(fontSize: 12, color: c.textSecondary),
-              ),
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  for (final slug in slugs)
-                    FilterChip(
-                      label: Text(
-                        agentDisplayName(slug),
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                      selected: !_disabled.contains(slug),
-                      onSelected: (enabled) {
-                        setState(() {
-                          if (enabled) {
-                            _disabled.remove(slug);
-                          } else {
-                            _disabled.add(slug);
-                          }
-                        });
-                      },
-                    ),
-                ],
-              ),
-              if (isWindows) ...[
-                const SizedBox(height: 14),
-                Text(
-                  'Windows WSL 扫描模式',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    color: c.textPrimary,
-                  ),
+              for (final slug in slugs)
+                FilterPill(
+                  label: agentDisplayName(slug),
+                  selected: !_disabled.contains(slug),
+                  dotColor: c.agentColor(slug),
+                  onTap: () {
+                    setState(() {
+                      if (_disabled.contains(slug)) {
+                        _disabled.remove(slug);
+                      } else {
+                        _disabled.add(slug);
+                      }
+                    });
+                  },
                 ),
-                const SizedBox(height: 6),
-                InputDecorator(
-                  decoration: const InputDecoration(
-                    isDense: true,
-                    contentPadding:
-                        EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            ],
+          ),
+          if (isWindows) ...[
+            const SizedBox(height: 16),
+            Text(
+              'Windows 扫描范围',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: c.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final (val, label) in _wslModes)
+                  FilterPill(
+                    label: label,
+                    selected: _wslMode == val,
+                    onTap: () => setState(() => _wslMode = val),
                   ),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<String>(
-                      isExpanded: true,
-                      isDense: true,
-                      value: _wslModes.any((e) => e.$1 == _wslMode)
-                          ? _wslMode
-                          : 'both',
-                      items: [
-                        for (final (val, label) in _wslModes)
-                          DropdownMenuItem(value: val, child: Text(label)),
-                      ],
-                      onChanged: (v) {
-                        if (v != null) setState(() => _wslMode = v);
-                      },
-                    ),
-                  ),
-                ),
               ],
-              const SizedBox(height: 10),
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                title: const Text(
-                  '保存后立即清空游标并全量重扫',
-                  style: TextStyle(fontSize: 12.5),
-                ),
-                value: _resetCursors,
-                onChanged: (v) => setState(() => _resetCursors = v == true),
+            ),
+          ],
+          const SizedBox(height: 12),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text(
+              '保存后重新扫描历史日志',
+              style: TextStyle(fontSize: 13.5),
+            ),
+            value: _resetCursors,
+            onChanged: (v) => setState(() => _resetCursors = v),
+          ),
+          const SizedBox(height: 16),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                style: TextButton.styleFrom(foregroundColor: c.textSecondary),
+                child: const Text('取消'),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                onPressed: () {
+                  final list = _disabled.toList()..sort();
+                  Navigator.of(context).pop(
+                    _RemoteUsageConfigDraft(
+                      disabledAgents: list,
+                      wslMode: _wslMode,
+                      resetCursors: _resetCursors,
+                    ),
+                  );
+                },
+                child: const Text('保存并应用'),
               ),
             ],
           ),
-        ),
+        ],
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          style: TextButton.styleFrom(foregroundColor: c.textSecondary),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () {
-            final list = _disabled.toList()..sort();
-            Navigator.of(context).pop(
-              _RemoteUsageConfigDraft(
-                disabledAgents: list,
-                wslMode: _wslMode,
-                resetCursors: _resetCursors,
-              ),
-            );
-          },
-          style: FilledButton.styleFrom(
-            minimumSize: const Size(0, 38),
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-          ),
-          child: const Text('保存并下发'),
-        ),
-      ],
     );
   }
 }
@@ -2476,8 +2484,8 @@ class _RemoteStatusConfigDraft {
   final bool installAll;
 }
 
-class _RemoteStatusConfigDialog extends StatefulWidget {
-  const _RemoteStatusConfigDialog({
+class _RemoteStatusConfigSheet extends StatefulWidget {
+  const _RemoteStatusConfigSheet({
     required this.machineName,
     required this.initial,
   });
@@ -2486,11 +2494,11 @@ class _RemoteStatusConfigDialog extends StatefulWidget {
   final MonitorStatusConfig initial;
 
   @override
-  State<_RemoteStatusConfigDialog> createState() =>
-      _RemoteStatusConfigDialogState();
+  State<_RemoteStatusConfigSheet> createState() =>
+      _RemoteStatusConfigSheetState();
 }
 
-class _RemoteStatusConfigDialogState extends State<_RemoteStatusConfigDialog> {
+class _RemoteStatusConfigSheetState extends State<_RemoteStatusConfigSheet> {
   late final Map<String, String> _modes;
   late final Set<String> _installSet;
   late final Set<String> _uninstallSet;
@@ -2499,8 +2507,8 @@ class _RemoteStatusConfigDialogState extends State<_RemoteStatusConfigDialog> {
 
   static const _modeOptions = <(String, String)>[
     ('auto', '自动'),
-    ('hook', '仅 Hook/插件'),
-    ('file', '仅文件'),
+    ('hook', '实时事件'),
+    ('file', '日志检测'),
     ('off', '关闭'),
   ];
 
@@ -2523,260 +2531,169 @@ class _RemoteStatusConfigDialogState extends State<_RemoteStatusConfigDialog> {
     final visibleAgents = widget.initial.agents
         .where((a) => !_onlyInstalled || a.installed || a.hookInstalled)
         .toList();
+    final detectedCount = widget.initial.agents
+        .where((a) => a.installed || a.hookInstalled)
+        .length;
 
-    return AlertDialog(
-      title: Text('多代理状态接入 · ${widget.machineName}'),
-      content: SizedBox(
-        width: 600,
-        height: 460,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '独立于用量采集配置：可按代理切换监控模式，并为支持 Hook/插件的代理一键安装或卸载（写入前自动备份原配置）。',
-              style: TextStyle(fontSize: 12, color: c.textSecondary, height: 1.4),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            '状态接入 · ${widget.machineName}',
+            style: TextStyle(
+              fontSize: 16.5,
+              fontWeight: FontWeight.w600,
+              color: c.textPrimary,
             ),
-            if (widget.initial.markersDir.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              Text(
-                '本地信号目录：${widget.initial.markersDir}',
-                style: TextStyle(fontSize: 11, color: c.textTertiary),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilterPill(
+                label: '仅看已安装',
+                count: detectedCount,
+                selected: _onlyInstalled,
+                onTap: () => setState(() => _onlyInstalled = !_onlyInstalled),
+              ),
+              FilterPill(
+                label: '一键接入全部',
+                selected: _installAll,
+                onTap: () => setState(() => _installAll = !_installAll),
               ),
             ],
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                FilterChip(
-                  label: Text(
-                    '仅看已检测到 (${widget.initial.agents.where((a) => a.installed || a.hookInstalled).length})',
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  selected: _onlyInstalled,
-                  onSelected: (v) => setState(() => _onlyInstalled = v),
-                ),
-                const SizedBox(width: 8),
-                FilterChip(
-                  label: const Text(
-                    '一键接入全部已检测代理',
-                    style: TextStyle(fontSize: 12),
-                  ),
-                  selected: _installAll,
-                  onSelected: (v) => setState(() => _installAll = v),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Expanded(
-              child: ListView.separated(
-                itemCount: visibleAgents.length,
-                separatorBuilder: (_, __) => Divider(height: 1, color: c.divider),
-                itemBuilder: (ctx, idx) {
-                  final a = visibleAgents[idx];
-                  final curMode = _modes[a.agent] ?? 'auto';
-                  final wantInstall = _installSet.contains(a.agent);
-                  final wantUninstall = _uninstallSet.contains(a.agent);
+          ),
+          const SizedBox(height: 12),
+          Divider(height: 1, color: c.divider),
+          Expanded(
+            child: ListView.separated(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              itemCount: visibleAgents.length,
+              separatorBuilder: (_, __) => Divider(height: 1, color: c.divider),
+              itemBuilder: (ctx, idx) {
+                final a = visibleAgents[idx];
+                final curMode = _modes[a.agent] ?? 'auto';
+                final wantInstall = _installSet.contains(a.agent);
+                final wantUninstall = _uninstallSet.contains(a.agent);
 
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Wrap(
-                                spacing: 6,
-                                runSpacing: 4,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  AgentBadge(agent: a.agent, compact: true),
-                                  Text(
-                                    a.installed ? '已探测' : '未探测',
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: a.installed
-                                          ? c.done
-                                          : c.textTertiary,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  if (a.supportsHook)
-                                    Text(
-                                      a.hookInstalled ? '· 已接入' : '· 未接入',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: a.hookInstalled
-                                            ? c.primary
-                                            : c.textSecondary,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    )
-                                  else
-                                    Text(
-                                      '· 只读自动',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: c.textTertiary,
-                                      ),
-                                    ),
-                                  for (final cap in a.capabilities)
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 5,
-                                        vertical: 1.5,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: c.surfaceSubtle,
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: Text(
-                                        cap,
-                                        style: TextStyle(
-                                          fontSize: 10,
-                                          color: c.textSecondary,
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                              if (a.note.isNotEmpty) ...[
-                                const SizedBox(height: 3),
-                                Text(
-                                  a.note,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: c.textTertiary,
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        SizedBox(
-                          width: 98,
-                          child: DropdownButtonHideUnderline(
-                            child: DropdownButton<String>(
-                              isExpanded: true,
-                              isDense: true,
-                              value: _modeOptions.any((e) => e.$1 == curMode)
-                                  ? curMode
-                                  : 'auto',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: c.textPrimary,
-                              ),
-                              items: [
-                                for (final (val, label) in _modeOptions)
-                                  DropdownMenuItem(
-                                    value: val,
-                                    child: Text(label),
-                                  ),
-                              ],
-                              onChanged: (v) {
-                                if (v != null) {
-                                  setState(() => _modes[a.agent] = v);
-                                }
-                              },
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(child: AgentBadge(agent: a.agent)),
+                          Text(
+                            a.supportsHook
+                                ? (a.hookInstalled ? '已接入' : '未接入')
+                                : '自动支持',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: a.hookInstalled
+                                  ? c.done
+                                  : c.textTertiary,
                             ),
                           ),
-                        ),
-                        if (a.supportsHook) ...[
-                          const SizedBox(width: 6),
-                          if (!a.hookInstalled)
-                            ActionChip(
-                              visualDensity: VisualDensity.compact,
-                              label: Text(
-                                wantInstall ? '待安装' : '接入',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: wantInstall
-                                      ? c.primary
-                                      : c.textPrimary,
-                                ),
-                              ),
-                              onPressed: () {
-                                setState(() {
-                                  if (wantInstall) {
-                                    _installSet.remove(a.agent);
-                                  } else {
-                                    _installSet.add(a.agent);
-                                    _uninstallSet.remove(a.agent);
-                                  }
-                                });
-                              },
-                            )
-                          else
-                            ActionChip(
-                              visualDensity: VisualDensity.compact,
-                              label: Text(
-                                wantUninstall ? '待卸载' : '卸载',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: wantUninstall
-                                      ? c.confirm
-                                      : c.textSecondary,
-                                ),
-                              ),
-                              onPressed: () {
-                                setState(() {
-                                  if (wantUninstall) {
-                                    _uninstallSet.remove(a.agent);
-                                  } else {
-                                    _uninstallSet.add(a.agent);
-                                    _installSet.remove(a.agent);
-                                  }
-                                });
-                              },
-                            ),
                         ],
-                      ],
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          SegmentedToggle<String>(
+                            compact: true,
+                            value: _modeOptions.any((e) => e.$1 == curMode)
+                                ? curMode
+                                : 'auto',
+                            options: _modeOptions,
+                            onChanged: (v) =>
+                                setState(() => _modes[a.agent] = v),
+                          ),
+                          if (a.supportsHook)
+                            if (!a.hookInstalled)
+                              FilterPill(
+                                label: wantInstall ? '待接入' : '接入',
+                                selected: wantInstall,
+                                onTap: () {
+                                  setState(() {
+                                    if (wantInstall) {
+                                      _installSet.remove(a.agent);
+                                    } else {
+                                      _installSet.add(a.agent);
+                                      _uninstallSet.remove(a.agent);
+                                    }
+                                  });
+                                },
+                              )
+                            else
+                              FilterPill(
+                                label: wantUninstall ? '待移除' : '移除接入',
+                                selected: wantUninstall,
+                                dotColor: wantUninstall ? c.confirm : null,
+                                onTap: () {
+                                  setState(() {
+                                    if (wantUninstall) {
+                                      _uninstallSet.remove(a.agent);
+                                    } else {
+                                      _uninstallSet.add(a.agent);
+                                      _installSet.remove(a.agent);
+                                    }
+                                  });
+                                },
+                              ),
+                        ],
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                style: TextButton.styleFrom(foregroundColor: c.textSecondary),
+                child: const Text('取消'),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                onPressed: () {
+                  final disabled = <String>[];
+                  final modesOut = <String, String>{};
+                  _modes.forEach((agent, mode) {
+                    if (mode == 'off') {
+                      disabled.add(agent);
+                    } else if (mode != 'auto') {
+                      modesOut[agent] = mode;
+                    }
+                  });
+                  disabled.sort();
+                  Navigator.of(context).pop(
+                    _RemoteStatusConfigDraft(
+                      disabledAgents: disabled,
+                      statusModes: modesOut,
+                      installAgents: _installSet.toList()..sort(),
+                      uninstallAgents: _uninstallSet.toList()..sort(),
+                      installAll: _installAll,
                     ),
                   );
                 },
+                child: const Text('保存并应用'),
               ),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          style: TextButton.styleFrom(foregroundColor: c.textSecondary),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () {
-            final disabled = <String>[];
-            final modesOut = <String, String>{};
-            _modes.forEach((agent, mode) {
-              if (mode == 'off') {
-                disabled.add(agent);
-              } else if (mode != 'auto') {
-                modesOut[agent] = mode;
-              }
-            });
-            disabled.sort();
-            Navigator.of(context).pop(
-              _RemoteStatusConfigDraft(
-                disabledAgents: disabled,
-                statusModes: modesOut,
-                installAgents: _installSet.toList()..sort(),
-                uninstallAgents: _uninstallSet.toList()..sort(),
-                installAll: _installAll,
-              ),
-            );
-          },
-          style: FilledButton.styleFrom(
-            minimumSize: const Size(0, 38),
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            ],
           ),
-          child: const Text('保存并下发'),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }

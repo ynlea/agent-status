@@ -232,8 +232,9 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 			"说明", sess.Message,
 		)
 		s.Hub.Broadcast(apitypes.WSEvent{Type: apitypes.WSSessionUpsert, Payload: sess})
-		// 子代理单独 done 不推送独立通知，避免刷屏（根会话折叠完成后再通知）。
-		if sess.ParentSessionID != "" && sess.State == apitypes.StateDone {
+		// 子代理只同步 session_upsert（供详情页子任务树展示），绝不单独推送通知；
+		// 子代理的状态已由监控端折叠到主会话，统一由主会话触发通知。
+		if sess.ParentSessionID != "" {
 			continue
 		}
 		s.Hub.Broadcast(apitypes.WSEvent{

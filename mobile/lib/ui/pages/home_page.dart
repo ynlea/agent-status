@@ -14,18 +14,20 @@ import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/charts/activity_timeline_card.dart';
+import '../widgets/charts/device_activity_strip.dart';
 import '../widgets/charts/usage_trend_chart.dart';
 import '../widgets/common/command_palette.dart';
 import '../widgets/common/dashboard_card.dart';
+import '../widgets/common/glass_surface.dart';
+import '../widgets/common/interactive_stat_tiles.dart';
+import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/empty_state.dart';
-import '../widgets/session_card.dart';
+import 'devices_page.dart';
 import 'session_detail_page.dart';
 
-/// 总览仪表盘（v3 今日驾驶舱）：
-/// - 条件告警条（仅存在待确认会话时出现）
-/// - 4 格核心 KPI（含设备可升级提示、实时活跃、今日用量与今日费用）
-/// - 主视觉双栏：今日按小时趋势 + 今日 26 渠道真实用量分布（点击渠道直达历史会话）
-/// - 底部双栏：近 7 天热门历史会话紧凑表 + 实时活跃与状态动态切换面板
+/// 今日总览：
+/// - 专注今日数据概览（核心指标、今日小时趋势、渠道消耗分布与近期动态）
+/// - 仅在存在待确认任务时于顶部浮现轻量提醒条，实时会话集中于「会话」页查看
 class HomePage extends ConsumerStatefulWidget {
   const HomePage({super.key});
 
@@ -34,8 +36,7 @@ class HomePage extends ConsumerStatefulWidget {
 }
 
 class _HomePageState extends ConsumerState<HomePage> {
-  int _mobileChartTab = 0; // 0: 渠道消耗, 1: 今日趋势
-  int? _livePanelTab; // null=自动（有活跃会话看活跃，否则看动态）; 0=活跃, 1=动态
+  int _mobileChartTab = 0; // 0: 渠道分布, 1: 今日趋势
 
   Future<void> _refreshAll() async {
     await Future.wait([
@@ -93,6 +94,30 @@ class _HomePageState extends ConsumerState<HomePage> {
     );
   }
 
+  void _openDevice(BuildContext context, Machine machine) {
+    if (isWideLayout(context)) {
+      unawaited(
+        showQingyaDetailDrawer(
+          context,
+          title: machine.machineName,
+          child: DeviceDetailPage(
+            machineId: machine.machineId,
+            embedded: true,
+          ),
+        ),
+      );
+    } else {
+      context.push('/device/${Uri.encodeComponent(machine.machineId)}');
+    }
+  }
+
+  ({String text, int trend})? _pctDelta(num? curr, num? prev) {
+    if (curr == null || prev == null || prev <= 0) return null;
+    final pct = ((curr - prev) / prev * 100).round();
+    if (pct == 0) return (text: '0%', trend: 0);
+    return (text: '${pct > 0 ? '+' : ''}$pct%', trend: pct > 0 ? 1 : -1);
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
@@ -117,7 +142,6 @@ class _HomePageState extends ConsumerState<HomePage> {
             )
             .length;
 
-    final rootSessions = status.sessions.where((s) => s.isRoot).toList();
     final activeSessions = status.activeSessions;
     final confirmSessions = activeSessions
         .where((s) => s.state == SessionState.confirm)
@@ -127,20 +151,11 @@ class _HomePageState extends ConsumerState<HomePage> {
         activeSessions.where((s) => s.state == SessionState.working).length;
     final doneCount =
         activeSessions.where((s) => s.state == SessionState.done).length;
-    final idleCount =
-        rootSessions.where((s) => s.state == SessionState.idle).length;
-
-    final childCountByParent = <String, int>{};
-    for (final s in status.sessions) {
-      if (s.parentSessionId.isNotEmpty) {
-        final key = '${s.machineId}|${s.agent}|${s.parentSessionId}';
-        childCountByParent[key] = (childCountByParent[key] ?? 0) + 1;
-      }
-    }
 
     final todayData = todayAsync.valueOrNull;
     final todayMetrics = todayData?.summary.metrics;
-    final todayQuery = const UsageQueryState(preset: UsageRangePreset.today);
+    final yesterdayMetrics = todayData?.yesterdaySummary?.metrics;
+    const todayQuery = UsageQueryState(preset: UsageRangePreset.today);
     final trendPoints = buildUsageTrendPoints(
       trend: todayData?.hourlyTrend,
       agentTrend: todayData?.hourlyByAgent,
@@ -149,7 +164,46 @@ class _HomePageState extends ConsumerState<HomePage> {
       slots: todayQuery.trendSlots(),
     );
 
-    // 今日全 26 渠道真实用量分布（方案 A：用极简水平占比条取代圆环图，直接点击下钻历史会话）
+    final sparkLabels = [for (final p in trendPoints) p.label];
+    final tokenSpark = [
+      for (final p in trendPoints) p.metrics.realUsage.toDouble(),
+    ];
+    final costSpark = [
+      for (final p in trendPoints) p.metrics.estimatedCostUsd ?? 0.0,
+    ];
+    final eventSpark = [
+      for (final p in trendPoints) p.metrics.eventCount.toDouble(),
+    ];
+
+    final todayMachineMap = <String, UsageMetrics>{
+      for (final g
+          in todayData?.byMachine?.groups ?? const <UsageBreakdownGroup>[])
+        g.key: g.metrics,
+    };
+    final machineHourly12 =
+        todayData?.machineHourly12 ?? const <String, List<int>>{};
+    final nowHour = DateTime.now();
+    final endHour =
+        DateTime(nowHour.year, nowHour.month, nowHour.day, nowHour.hour);
+    final machineSparkLabels = [
+      for (var i = 0; i < 12; i++)
+        '${endHour.subtract(Duration(hours: 11 - i)).hour.toString().padLeft(2, '0')}:00',
+    ];
+    final activeMachineSpark = [
+      for (var i = 0; i < 12; i++)
+        machineHourly12.values
+            .where((buckets) => i < buckets.length && buckets[i] > 0)
+            .length
+            .toDouble(),
+    ];
+
+    final usageDelta =
+        _pctDelta(todayMetrics?.realUsage, yesterdayMetrics?.realUsage);
+    final costDelta = _pctDelta(
+      todayMetrics?.estimatedCostUsd,
+      yesterdayMetrics?.estimatedCostUsd,
+    );
+
     final agentGroups =
         todayData?.byAgent?.groups ?? const <UsageBreakdownGroup>[];
     final sortedAgentGroups = [...agentGroups]
@@ -164,55 +218,31 @@ class _HomePageState extends ConsumerState<HomePage> {
             ? sortedAgentGroups.first.metrics.realUsage
             : 1);
 
-    final topSessions = todayData?.topSessions ?? const <SessionHistoryItem>[];
-
-    final metricStrip = MetricStrip(
-      items: [
-        MetricStripItem(
-          label: '在线设备',
-          value: '$onlineMachines / ${machines.length}',
-          accent: c.online,
-          badge: outdatedCount > 0 ? '$outdatedCount 可升级' : null,
-          badgeColor: c.working,
-          badgeBg: c.workingSoft,
-          progress: machines.isEmpty ? 0 : onlineMachines / machines.length,
-          subtext: machines.isEmpty
-              ? '等待设备配对接入'
-              : (onlineMachines == machines.length
-                  ? '全部节点在线'
-                  : '${machines.length - onlineMachines} 台离线'),
-          onTap: () => context.go('/devices'),
-        ),
-        MetricStripItem(
-          label: '实时活跃',
-          value: '${activeSessions.length}',
-          accent: confirmCount > 0 ? c.confirm : c.working,
-          badge: confirmCount > 0 ? '$confirmCount 待确认' : '$workingCount 工作中',
-          badgeColor: confirmCount > 0 ? c.confirm : c.working,
-          badgeBg: confirmCount > 0 ? c.confirmSoft : c.workingSoft,
-          subtext: '已完成 $doneCount · 空闲 $idleCount',
-          onTap: () {
-            ref.read(sessionsPreferHistoryProvider.notifier).state = false;
-            context.go('/sessions');
-          },
-        ),
-        MetricStripItem(
+    final statTiles = InteractiveStatTiles<String>(
+      tiles: [
+        InteractiveStatTileData<String>(
+          id: 'usage',
           label: '今日用量',
           value: todayMetrics == null
               ? '—'
               : formatTokens(todayMetrics.realUsage, empty: '0'),
+          deltaText: usageDelta?.text,
+          deltaTrend: usageDelta?.trend ?? 0,
           accent: c.primary,
           badge: todayMetrics?.cacheHitRate == null
               ? null
               : '命中 ${formatPercent(todayMetrics!.cacheHitRate)}',
-          badgeColor: c.done,
-          badgeBg: c.doneSoft,
+          badgeColor: c.cacheRateColor(todayMetrics?.cacheHitRate),
           subtext: todayMetrics == null
-              ? '加载中…'
+              ? '统计载入中'
               : '入 ${formatTokens(todayMetrics.inputTokens, empty: '0')} · 出 ${formatTokens(todayMetrics.outputTotal, empty: '0')}',
+          sparkline: tokenSpark,
+          sparklineLabels: sparkLabels,
+          sparklineFormatter: (v) => formatTokens(v.round(), empty: '0'),
           onTap: () => context.go('/usage'),
         ),
-        MetricStripItem(
+        InteractiveStatTileData<String>(
+          id: 'cost',
           label: '今日费用',
           value: todayMetrics == null
               ? '—'
@@ -220,11 +250,48 @@ class _HomePageState extends ConsumerState<HomePage> {
                   todayMetrics.estimatedCostUsd,
                   priced: todayMetrics.priced,
                 ),
+          deltaText: costDelta?.text,
+          deltaTrend: costDelta?.trend ?? 0,
           accent: c.agentOpencode,
           subtext: todayMetrics == null
-              ? '实报优先 + 公开价估算'
-              : '${todayMetrics.eventCount} 次调用事件',
+              ? '按今日小时曲线'
+              : '${formatCompactInt(todayMetrics.eventCount)} 次调用',
+          sparkline: costSpark,
+          sparklineLabels: sparkLabels,
+          sparklineFormatter: (v) => formatUsd(v, priced: true),
           onTap: () => context.go('/usage'),
+        ),
+        InteractiveStatTileData<String>(
+          id: 'sessions',
+          label: '当前活跃',
+          value: '${activeSessions.length}',
+          accent: confirmCount > 0 ? c.confirm : c.working,
+          badge: confirmCount > 0
+              ? '$confirmCount 待确认'
+              : (workingCount > 0 ? '$workingCount 进行中' : null),
+          badgeColor: confirmCount > 0 ? c.confirm : c.working,
+          subtext: doneCount > 0 ? '已完成 $doneCount · 今日调用曲线' : '点击查看实时会话',
+          sparkline: eventSpark,
+          sparklineLabels: sparkLabels,
+          sparklineFormatter: (v) => '${v.round()} 次',
+          onTap: () => context.go('/sessions'),
+        ),
+        InteractiveStatTileData<String>(
+          id: 'devices',
+          label: '在线设备',
+          value: '$onlineMachines / ${machines.length}',
+          accent: c.online,
+          badge: outdatedCount > 0 ? '$outdatedCount 可更新' : null,
+          badgeColor: c.working,
+          subtext: machines.isEmpty
+              ? '暂未接入设备'
+              : (onlineMachines == machines.length
+                  ? '全部在线 · 近 12h 活跃数'
+                  : '${machines.length - onlineMachines} 台离线'),
+          sparkline: activeMachineSpark,
+          sparklineLabels: machineSparkLabels,
+          sparklineFormatter: (v) => '${v.round()} 台活跃',
+          onTap: () => context.go('/devices'),
         ),
       ],
     );
@@ -234,8 +301,7 @@ class _HomePageState extends ConsumerState<HomePage> {
         return const EmptyState(
           compact: true,
           icon: Icons.hub_outlined,
-          title: '今日暂无代理消耗',
-          subtitle: '本地监测端上报后将实时呈现各渠道占比',
+          title: '今日暂无用量',
         );
       }
       final shown = sortedAgentGroups.take(maxItems).toList();
@@ -243,58 +309,67 @@ class _HomePageState extends ConsumerState<HomePage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           for (var i = 0; i < shown.length; i++) ...[
-            if (i > 0) Divider(height: 1, color: c.divider),
+            if (i > 0) const SizedBox(height: 8),
             Builder(
               builder: (_) {
                 final g = shown[i];
                 final color = c.agentColor(g.key);
                 final ratio =
-                    (g.metrics.realUsage / peakAgentUsage).clamp(0.03, 1.0);
+                    (g.metrics.realUsage / peakAgentUsage).clamp(0.04, 1.0);
                 final share = g.metrics.realUsage / totalAgentUsage;
-                return InkWell(
-                  borderRadius: BorderRadius.circular(5),
-                  hoverColor: c.surfaceSubtle.withValues(alpha: 0.7),
-                  onTap: () => navigateToFilteredHistory(
-                    context,
-                    ref,
-                    agent: g.key,
-                    range: SessionHistoryRange.today,
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 7),
+                return Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                    hoverColor: c.surfaceSubtle.withValues(alpha: 0.7),
+                    onTap: () => navigateToFilteredHistory(
+                      context,
+                      ref,
+                      agent: g.key,
+                      range: SessionHistoryRange.today,
+                    ),
                     child: LayoutBuilder(
                       builder: (context, constraints) {
                         final barW = (constraints.maxWidth * ratio)
-                            .clamp(6.0, constraints.maxWidth);
+                            .clamp(10.0, constraints.maxWidth);
                         return Stack(
                           alignment: Alignment.centerLeft,
                           children: [
                             Container(
                               width: barW,
-                              height: 30,
+                              height: 36,
                               decoration: BoxDecoration(
                                 color: color.withValues(
-                                  alpha: c.isDark ? 0.14 : 0.08,
+                                  alpha: c.isDark ? 0.16 : 0.10,
                                 ),
-                                borderRadius: BorderRadius.circular(5),
-                                border: Border(
-                                  left: BorderSide(color: color, width: 2),
-                                ),
+                                borderRadius:
+                                    BorderRadius.circular(QingyaRadius.sm),
                               ),
                             ),
                             Padding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 9),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 8,
+                              ),
                               child: Row(
                                 children: [
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      color: color,
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
                                       agentDisplayName(g.key),
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w600,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w500,
                                         color: c.textPrimary,
                                       ),
                                     ),
@@ -305,19 +380,19 @@ class _HomePageState extends ConsumerState<HomePage> {
                                       empty: '0',
                                     ),
                                     style: TextStyle(
-                                      fontSize: 12.5,
+                                      fontSize: 13,
                                       fontWeight: FontWeight.w600,
                                       color: c.textPrimary,
                                       fontFeatures: kTabularFigures,
                                     ),
                                   ),
                                   SizedBox(
-                                    width: 46,
+                                    width: 44,
                                     child: Text(
                                       '${(share * 100).toStringAsFixed(0)}%',
                                       textAlign: TextAlign.right,
                                       style: TextStyle(
-                                        fontSize: 11.5,
+                                        fontSize: 12,
                                         color: c.textTertiary,
                                         fontFeatures: kTabularFigures,
                                       ),
@@ -339,437 +414,298 @@ class _HomePageState extends ConsumerState<HomePage> {
       );
     }
 
-    Widget agentDistributionCard({bool expandHeight = false}) => DashboardCard(
-          title: '今日渠道分布',
-          subtitle: sortedAgentGroups.isEmpty
-              ? '覆盖全 26 个本地代理渠道'
-              : '今日活跃 ${sortedAgentGroups.length} 个渠道 · 点击直达历史会话',
-          trailing: totalAgentUsage > 0
-              ? Text(
-                  formatTokens(totalAgentUsage, empty: '0'),
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: c.textSecondary,
-                    fontFeatures: kTabularFigures,
-                  ),
-                )
-              : null,
-          expandChild: expandHeight,
-          child: expandHeight
+    Widget agentDistributionCard({bool expandChild = false}) {
+      final content = (sortedAgentGroups.isEmpty || totalAgentUsage <= 0)
+          ? const Center(
+              child: EmptyState(
+                compact: true,
+                icon: Icons.hub_outlined,
+                title: '今日暂无用量',
+              ),
+            )
+          : (expandChild
               ? SingleChildScrollView(
                   physics: const BouncingScrollPhysics(),
-                  child: buildAgentShareList(maxItems: 7),
+                  child: buildAgentShareList(maxItems: 8),
                 )
-              : buildAgentShareList(maxItems: 6),
-        );
+              : buildAgentShareList(maxItems: 6));
 
-    Widget trendCard({double height = 228, bool expandHeight = false}) =>
+      return DashboardCard(
+        title: '今日渠道',
+        expandChild: expandChild,
+        trailing: totalAgentUsage > 0
+            ? Text(
+                formatTokens(totalAgentUsage, empty: '0'),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: c.textSecondary,
+                  fontFeatures: kTabularFigures,
+                ),
+              )
+            : null,
+        child: content,
+      );
+    }
+
+    Widget trendCard({double height = 240, bool expandHeight = false}) =>
         UsageTrendChartCard(
-          title: '今日按小时消耗',
-          subtitle: null,
+          title: '今日趋势',
           points: trendPoints,
           height: height,
-          allowControls: wide,
           expandHeight: expandHeight,
+          allowControls: wide,
         );
 
-    Widget recentTopSessionsCard() => DashboardCard(
-          title: '近 7 天高消耗会话',
-          subtitle: topSessions.isEmpty
-              ? '历史会话入库后自动排行展示'
-              : '主子代理已自动归并 · 点击行查看统计详情',
-          trailing: TextButton(
-            onPressed: () {
-              ref.read(sessionsPreferHistoryProvider.notifier).state = true;
-              context.go('/sessions');
-            },
-            style: TextButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              minimumSize: Size.zero,
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            child: const Text('全部历史 →'),
+    Widget deviceActivityCard({bool expandChild = false}) =>
+        DeviceActivityStripCard(
+          machines: machines,
+          sessions: activeSessions,
+          todayByMachine: todayMachineMap,
+          hourlyByMachine: machineHourly12,
+          expandChild: expandChild,
+          onTapMachine: (m) => _openDevice(context, m),
+          onViewAll: () => context.go('/devices'),
+        );
+
+    Widget recentActivityCard({bool expandChild = false}) {
+      final timeline = ActivityTimelineCard(
+        entries: history.entries,
+        maxItems: wide ? 8 : 6,
+        compact: true,
+        embedded: true,
+        onTapEntry: (e) => _openHistoryEntry(context, e),
+      );
+      return DashboardCard(
+        title: '近期动态',
+        expandChild: expandChild,
+        trailing: TextButton(
+          onPressed: () {
+            if (wide) {
+              context.go('/sessions/history');
+            } else {
+              context.push('/history');
+            }
+          },
+          style: TextButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            minimumSize: Size.zero,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
           ),
-          padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
-          child: topSessions.isEmpty
-              ? const EmptyState(
-                  compact: true,
-                  icon: Icons.history_rounded,
-                  title: '近 7 天暂无历史会话',
-                  subtitle: '监测端同步本地代理日志后将自动出现在这里',
-                )
-              : Column(
-                  children: [
-                    for (var i = 0; i < topSessions.length; i++) ...[
-                      if (i > 0) Divider(height: 1, color: c.divider),
-                      _HomeCompactSessionRow(
-                        item: topSessions[i],
-                        onTap: () => _openSessionById(
-                          context,
-                          machineId: topSessions[i].machineId,
-                          agent: topSessions[i].agent,
-                          sessionId: topSessions[i].sessionId,
-                          title: topSessions[i].title.isNotEmpty
-                              ? topSessions[i].title
-                              : topSessions[i].sessionId,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-        );
+          child: const Text('历史会话 ›'),
+        ),
+        child: expandChild
+            ? SingleChildScrollView(
+                physics: const BouncingScrollPhysics(),
+                child: timeline,
+              )
+            : timeline,
+      );
+    }
 
-    final effectiveLiveTab =
-        _livePanelTab ?? (activeSessions.isNotEmpty ? 0 : 1);
-
-    Widget liveAndTimelineCard() => DashboardCard(
-          title: effectiveLiveTab == 0 ? '实时活跃会话' : '状态流转记录',
-          subtitle: effectiveLiveTab == 0
-              ? (activeSessions.isEmpty
-                  ? '目前没有进行中的实时钩子任务'
-                  : '按紧急度排序，共 ${activeSessions.length} 个')
-              : '最近 ${history.entries.length} 条状态变更',
-          trailing: SegmentedToggle<int>(
-            compact: true,
-            value: effectiveLiveTab,
-            options: [
-              (0, '活跃(${activeSessions.length})'),
-              (1, '动态'),
-            ],
-            onChanged: (v) => setState(() => _livePanelTab = v),
-          ),
-          child: effectiveLiveTab == 0
-              ? (activeSessions.isEmpty
-                  ? const EmptyState(
-                      compact: true,
-                      icon: Icons.bolt_outlined,
-                      title: '当前没有活跃会话',
-                      subtitle: '待确认或运行中的实时任务会第一时间出现在这里',
-                    )
-                  : Column(
-                      children: [
-                        for (var i = 0;
-                            i < activeSessions.take(5).length;
-                            i++) ...[
-                          if (i > 0) const SizedBox(height: 8),
-                          SessionCard(
-                            session: activeSessions[i],
-                            compact: true,
-                            subagentCount: childCountByParent[
-                                    '${activeSessions[i].machineId}|${activeSessions[i].agent}|${activeSessions[i].sessionId}'] ??
-                                0,
-                            onTap: () =>
-                                _openSession(context, activeSessions[i]),
-                          ),
-                        ],
-                      ],
-                    ))
-              : ActivityTimelineCard(
-                  entries: history.entries,
-                  maxItems: wide ? 7 : 5,
-                  compact: true,
-                  embedded: true,
-                  onTapEntry: (e) => _openHistoryEntry(context, e),
-                ),
-        );
-
-    final content = ListView(
+    final listContent = ListView(
       physics: const AlwaysScrollableScrollPhysics(
         parent: BouncingScrollPhysics(),
       ),
       padding: EdgeInsets.fromLTRB(
-        wide ? 22 : 14,
-        wide ? 16 : 10,
-        wide ? 22 : 14,
-        28,
+        wide ? 24 : 16,
+        16,
+        wide ? 24 : 16,
+        wide ? 32 : kFloatingDockClearance,
       ),
       children: [
-        PageTopBar(
-          title: '总览',
+        QingyaDisconnectBanner(
           connected: status.connected,
-          loading: status.loading,
-          onRefresh: _refreshAll,
-          trailing: !wide
-              ? IconButton(
-                  tooltip: '快捷搜索',
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () => unawaited(
-                    showQingyaCommandPalette(context, ref),
-                  ),
-                  icon: Icon(
-                    Icons.search_rounded,
-                    size: 19,
-                    color: c.textSecondary,
-                  ),
-                )
-              : null,
+          error: status.error,
+          onRetry: _refreshAll,
         ),
-        if (status.error != null) ...[
-          const SizedBox(height: 10),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-            decoration: BoxDecoration(
-              color: c.confirmSoft,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: c.confirm.withValues(alpha: 0.35)),
-            ),
-            child: Row(
-              children: [
-                Icon(Icons.error_outline_rounded, size: 16, color: c.confirm),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    status.error!,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12, color: c.confirm),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-        // 条件置顶告警横带：仅在存在待确认实时任务时出现
+        // 条件提醒条：仅存在待确认会话时出现
         if (confirmCount > 0) ...[
-          const SizedBox(height: 12),
-          Material(
-            color: c.confirmSoft,
-            borderRadius: BorderRadius.circular(9),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(9),
-              onTap: () => _openSession(context, confirmSessions.first),
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(9),
-                  border: Border.all(color: c.confirm.withValues(alpha: 0.35)),
+          QingyaTapScale(
+            onTap: () => _openSession(context, confirmSessions.first),
+            child: Container(
+              decoration: BoxDecoration(
+                color: c.confirmSoft,
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                border: Border.all(
+                  color: c.confirm.withValues(alpha: 0.25),
                 ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 8,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        color: c.confirm,
-                        shape: BoxShape.circle,
-                      ),
+              ),
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(QingyaRadius.md),
+                  onTap: () => _openSession(context, confirmSessions.first),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
                     ),
-                    const SizedBox(width: 9),
-                    Text(
-                      '$confirmCount 个会话待确认',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: c.confirm,
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        '${confirmSessions.first.machineName ?? confirmSessions.first.machineId} · ${confirmSessions.first.title}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: c.textPrimary,
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: c.confirm,
+                            shape: BoxShape.circle,
+                          ),
                         ),
-                      ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            '$confirmCount 个待确认 · ${confirmSessions.first.title}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: c.confirm,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 18,
+                          color: c.confirm,
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 8),
-                    Text(
-                      '立即查看 →',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: c.confirm,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
           ),
+          const SizedBox(height: 16),
         ],
-        const SizedBox(height: 16),
-        metricStrip,
-        const SizedBox(height: 16),
+        statTiles,
+        SizedBox(height: wide ? 18 : 14),
         if (expanded) ...[
           SizedBox(
-            height: 364,
+            height: 380,
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Expanded(flex: 8, child: trendCard(expandHeight: true)),
-                const SizedBox(width: 16),
+                const SizedBox(width: 18),
                 Expanded(
                   flex: 4,
-                  child: agentDistributionCard(expandHeight: true),
+                  child: agentDistributionCard(expandChild: true),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 16),
-          IntrinsicHeight(
+          const SizedBox(height: 18),
+          SizedBox(
+            height: 332,
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(flex: 8, child: recentTopSessionsCard()),
-                const SizedBox(width: 16),
-                Expanded(flex: 4, child: liveAndTimelineCard()),
+                Expanded(
+                  flex: 6,
+                  child: deviceActivityCard(expandChild: true),
+                ),
+                const SizedBox(width: 18),
+                Expanded(
+                  flex: 6,
+                  child: recentActivityCard(expandChild: true),
+                ),
               ],
             ),
           ),
         ] else if (wide) ...[
-          trendCard(height: 220),
-          const SizedBox(height: 14),
+          trendCard(height: 224),
+          const SizedBox(height: 16),
           agentDistributionCard(),
-          const SizedBox(height: 14),
-          recentTopSessionsCard(),
-          const SizedBox(height: 14),
-          liveAndTimelineCard(),
+          const SizedBox(height: 16),
+          deviceActivityCard(),
+          const SizedBox(height: 16),
+          recentActivityCard(),
         ] else ...[
           DashboardCard(
-            title: _mobileChartTab == 0 ? '今日渠道分布' : '今日消耗趋势',
+            title: _mobileChartTab == 0 ? '今日渠道' : '今日趋势',
             trailing: SegmentedToggle<int>(
               compact: true,
               value: _mobileChartTab,
               options: const [(0, '渠道'), (1, '趋势')],
               onChanged: (v) => setState(() => _mobileChartTab = v),
             ),
-            padding: const EdgeInsets.all(14),
-            child: _mobileChartTab == 0
-                ? buildAgentShareList(maxItems: 5)
-                : MiniTrendChart(
-                    labels: [for (final p in trendPoints) p.label],
-                    values: [
-                      for (final p in trendPoints)
-                        p.metrics.realUsage.toDouble(),
-                    ],
-                    valueFormatter: (v) => formatTokens(v.round(), empty: '0'),
-                    height: 132,
-                  ),
+            child: SizedBox(
+              height: 196,
+              child: _mobileChartTab == 0
+                  ? (sortedAgentGroups.isEmpty || totalAgentUsage <= 0
+                      ? const Center(
+                          child: EmptyState(
+                            compact: true,
+                            icon: Icons.hub_outlined,
+                            title: '今日暂无用量',
+                          ),
+                        )
+                      : SingleChildScrollView(
+                          physics: const BouncingScrollPhysics(),
+                          child: buildAgentShareList(maxItems: 5),
+                        ))
+                  : Center(
+                      child: MiniTrendChart(
+                        labels: [for (final p in trendPoints) p.label],
+                        values: [
+                          for (final p in trendPoints)
+                            p.metrics.realUsage.toDouble(),
+                        ],
+                        valueFormatter: (v) =>
+                            formatTokens(v.round(), empty: '0'),
+                        height: 176,
+                      ),
+                    ),
+            ),
           ),
-          const SizedBox(height: 12),
-          recentTopSessionsCard(),
-          const SizedBox(height: 12),
-          liveAndTimelineCard(),
+          const SizedBox(height: 14),
+          deviceActivityCard(),
+          const SizedBox(height: 14),
+          recentActivityCard(),
         ],
       ],
     );
 
-    final body = wide
+    final scrollBody = wide
         ? Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1400),
-              child: content,
+              constraints: const BoxConstraints(maxWidth: 1360),
+              child: listContent,
             ),
           )
         : RefreshIndicator(
-            color: c.primary,
+            color: c.textPrimary,
             onRefresh: _refreshAll,
-            child: content,
+            child: listContent,
           );
 
     return Scaffold(
       backgroundColor: c.scaffold,
-      body: SafeArea(bottom: false, child: body),
-    );
-  }
-}
-
-class _HomeCompactSessionRow extends StatelessWidget {
-  const _HomeCompactSessionRow({
-    required this.item,
-    required this.onTap,
-  });
-
-  final SessionHistoryItem item;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.qingya;
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        hoverColor: c.surfaceHover.withValues(alpha: 0.6),
-        borderRadius: BorderRadius.circular(6),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
-          child: Row(
-            children: [
-              AgentBadge(agent: item.agent, compact: true),
-              const SizedBox(width: 9),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      item.title.isNotEmpty ? item.title : item.sessionId,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: c.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      [
-                        item.machineName.isNotEmpty
-                            ? item.machineName
-                            : item.machineId,
-                        if (item.durationSec > 0)
-                          formatDurationSeconds(item.durationSec),
-                        if (item.subagentCount > 0) '+${item.subagentCount} 子代理',
-                      ].join(' · '),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: c.textTertiary,
-                        fontFeatures: kTabularFigures,
-                      ),
-                    ),
-                  ],
+      body: Column(
+        children: [
+          QingyaGlassHeader(
+            title: '总览',
+            showMobileSettings: true,
+            actions: [
+              if (!wide)
+                QingyaHeaderIconButton(
+                  icon: Icons.search_rounded,
+                  tooltip: '搜索',
+                  onTap: () => unawaited(showQingyaCommandPalette(context, ref)),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    formatTokens(item.metrics.realUsage, empty: '0'),
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
-                      color: c.textPrimary,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                  Text(
-                    formatUsd(
-                      item.metrics.estimatedCostUsd,
-                      priced: item.metrics.priced,
-                    ),
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      color: c.textTertiary,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                ],
+              QingyaHeaderIconButton(
+                icon: Icons.refresh_rounded,
+                tooltip: '刷新',
+                loading: status.loading,
+                onTap: _refreshAll,
               ),
             ],
           ),
-        ),
+          Expanded(child: scrollBody),
+        ],
       ),
     );
   }

@@ -10,8 +10,8 @@ import '../prefs/settings_store.dart';
 
 enum SessionHistoryRange { all, today, day7, day30 }
 
-/// 控制「会话」页默认展示模式：true = 全部历史（默认），false = 实时活跃。
-final sessionsPreferHistoryProvider = StateProvider<bool>((ref) => true);
+/// 控制「会话」页默认展示模式：false = 实时活跃（默认），true = 全部历史。
+final sessionsPreferHistoryProvider = StateProvider<bool>((ref) => false);
 
 class SessionHistoryQueryState {
   const SessionHistoryQueryState({
@@ -276,7 +276,11 @@ void navigateToFilteredHistory(
           ),
         ),
   );
-  context.go('/sessions');
+  if (MediaQuery.sizeOf(context).width >= 720) {
+    context.go('/sessions/history');
+  } else {
+    context.push('/history');
+  }
 }
 
 SessionHistoryPage demoSessionHistoryPage(SessionHistoryQueryState q) {

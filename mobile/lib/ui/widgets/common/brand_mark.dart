@@ -3,7 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../../../theme/qingya_theme.dart';
 
-/// 极简几何矢量品牌标（替代旧版猫咪插画，适配冷灰极客控制台与灵动岛）。
+/// 极简几何嫩芽品牌标（与全平台应用图标统一，适配现代石墨纸白主题与灵动岛）。
 class QingyaBrandMark extends StatelessWidget {
   const QingyaBrandMark({
     super.key,
@@ -17,25 +17,42 @@ class QingyaBrandMark extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final bg = monochrome
-        ? (c.isDark ? const Color(0xFF1A1D26) : const Color(0xFF111318))
-        : c.primary;
-    final borderColor = monochrome
-        ? c.border
-        : c.primary.withValues(alpha: c.isDark ? 0.55 : 0.25);
+    const bgTop = Color(0xFF232327);
+    const bgBottom = Color(0xFF111113);
 
     return Container(
       width: size,
       height: size,
       decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(size * 0.26),
-        border: Border.all(color: borderColor, width: 1),
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [bgTop, bgBottom],
+        ),
+        borderRadius: BorderRadius.circular(size * 0.24),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: c.isDark ? 0.14 : 0.09),
+          width: 0.8,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: c.shadow,
+            blurRadius: 6,
+            offset: const Offset(0, 2),
+          ),
+        ],
       ),
+      clipBehavior: Clip.antiAlias,
       child: CustomPaint(
         painter: _BrandGlyphPainter(
-          strokeColor: Colors.white,
-          pulseColor: monochrome ? c.primary : const Color(0xFFA5F3FC),
+          ivoryColor: const Color(0xFFF4F4F6),
+          sproutTop: monochrome
+              ? const Color(0xFFD4D4D8)
+              : const Color(0xFF4AE4A2),
+          sproutBottom: monochrome
+              ? const Color(0xFFA1A1AA)
+              : const Color(0xFF0EA672),
+          showGlow: !monochrome,
         ),
       ),
     );
@@ -44,57 +61,102 @@ class QingyaBrandMark extends StatelessWidget {
 
 class _BrandGlyphPainter extends CustomPainter {
   const _BrandGlyphPainter({
-    required this.strokeColor,
-    required this.pulseColor,
+    required this.ivoryColor,
+    required this.sproutTop,
+    required this.sproutBottom,
+    required this.showGlow,
   });
 
-  final Color strokeColor;
-  final Color pulseColor;
+  final Color ivoryColor;
+  final Color sproutTop;
+  final Color sproutBottom;
+  final bool showGlow;
+
+  Path _vesicaLeafPath(
+    Offset base,
+    Offset tip,
+    double bend,
+  ) {
+    final mid = Offset((base.dx + tip.dx) / 2, (base.dy + tip.dy) / 2);
+    final dx = tip.dx - base.dx;
+    final dy = tip.dy - base.dy;
+    final nx = -dy;
+    final ny = dx;
+    final c1 = Offset(mid.dx + nx * bend, mid.dy + ny * bend);
+    final c2 = Offset(mid.dx - nx * bend, mid.dy - ny * bend);
+    return Path()
+      ..moveTo(base.dx, base.dy)
+      ..quadraticBezierTo(c1.dx, c1.dy, tip.dx, tip.dy)
+      ..quadraticBezierTo(c2.dx, c2.dy, base.dx, base.dy)
+      ..close();
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
-    final stroke = Paint()
-      ..color = strokeColor
+
+    if (showGlow) {
+      final glowPaint = Paint()
+        ..shader = RadialGradient(
+          center: const Alignment(0.18, -0.12),
+          radius: 0.62,
+          colors: [
+            const Color(0xFF22D399).withValues(alpha: 0.18),
+            Colors.transparent,
+          ],
+        ).createShader(Rect.fromLTWH(0, 0, w, h));
+      canvas.drawRect(Rect.fromLTWH(0, 0, w, h), glowPaint);
+    }
+
+    // 左侧纸白嫩叶 + 顺滑圆头茎干
+    final stemPaint = Paint()
+      ..color = ivoryColor
       ..style = PaintingStyle.stroke
-      ..strokeWidth = (w * 0.09).clamp(1.4, 3.0)
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
-
-    // 终端提示符尖角 `>`
-    final chevron = Path()
-      ..moveTo(w * 0.27, h * 0.34)
-      ..lineTo(w * 0.48, h * 0.50)
-      ..lineTo(w * 0.27, h * 0.66);
-    canvas.drawPath(chevron, stroke);
-
-    // 底部基线 `_`
+      ..strokeWidth = (w * 0.068).clamp(1.6, 5.2)
+      ..strokeCap = StrokeCap.round;
     canvas.drawLine(
-      Offset(w * 0.53, h * 0.66),
-      Offset(w * 0.72, h * 0.66),
-      stroke,
+      Offset(w * 0.476, h * 0.598),
+      Offset(w * 0.476, h * 0.778),
+      stemPaint,
     );
 
-    // 右上角实时遥测圆点
-    final dot = Paint()
-      ..color = pulseColor
-      ..style = PaintingStyle.fill;
-    canvas.drawCircle(
-      Offset(w * 0.70, h * 0.33),
-      (w * 0.085).clamp(1.8, 3.6),
-      dot,
+    final leftLeaf = _vesicaLeafPath(
+      Offset(w * 0.476, h * 0.612),
+      Offset(w * 0.218, h * 0.368),
+      0.32,
     );
+    canvas.drawPath(
+      leftLeaf,
+      Paint()
+        ..color = ivoryColor
+        ..style = PaintingStyle.fill,
+    );
+
+    // 右侧翠绿主芽（微离缝，向上延展）
+    final rightBase = Offset(w * 0.528, h * 0.556);
+    final rightTip = Offset(w * 0.782, h * 0.236);
+    final rightLeaf = _vesicaLeafPath(rightBase, rightTip, 0.34);
+    final rightPaint = Paint()
+      ..shader = LinearGradient(
+        begin: Alignment.bottomLeft,
+        end: Alignment.topRight,
+        colors: [sproutBottom, sproutTop],
+      ).createShader(Rect.fromPoints(rightBase, rightTip))
+      ..style = PaintingStyle.fill;
+    canvas.drawPath(rightLeaf, rightPaint);
   }
 
   @override
   bool shouldRepaint(covariant _BrandGlyphPainter oldDelegate) {
-    return oldDelegate.strokeColor != strokeColor ||
-        oldDelegate.pulseColor != pulseColor;
+    return oldDelegate.ivoryColor != ivoryColor ||
+        oldDelegate.sproutTop != sproutTop ||
+        oldDelegate.sproutBottom != sproutBottom ||
+        oldDelegate.showGlow != showGlow;
   }
 }
 
-/// 键盘快捷键键帽（如 Ctrl K / Esc）。
+/// 键盘快捷键键帽（仅用于桌面端快捷键提示）。
 class KbdChip extends StatelessWidget {
   const KbdChip({
     super.key,
@@ -107,18 +169,17 @@ class KbdChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.qingya;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
       decoration: BoxDecoration(
-        color: c.surfaceSubtle,
-        borderRadius: BorderRadius.circular(5),
-        border: Border.all(color: c.border),
+        color: c.card,
+        borderRadius: BorderRadius.circular(QingyaRadius.xs),
+        border: Border.all(color: c.hairline),
       ),
       child: Text(
         label,
-        style: TextStyle(
-          fontSize: 10.5,
-          fontFamily: 'monospace',
-          fontWeight: FontWeight.w600,
+        style: qingyaMonoStyle(
+          size: 10,
+          weight: FontWeight.w500,
           color: c.textTertiary,
           height: 1.1,
         ),
@@ -127,7 +188,7 @@ class KbdChip extends StatelessWidget {
   }
 }
 
-/// 可复制的极简等宽代码片段框（用于命令行优先空状态与配对命令展示）。
+/// 可复制的柔和等宽命令片段框（用于设备配对命令展示）。
 class CodeSnippetBox extends StatelessWidget {
   const CodeSnippetBox({
     super.key,
@@ -144,11 +205,11 @@ class CodeSnippetBox extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.qingya;
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
+      padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
       decoration: BoxDecoration(
         color: c.surfaceSubtle,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: c.border),
+        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+        border: Border.all(color: c.hairline),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -158,12 +219,12 @@ class CodeSnippetBox extends StatelessWidget {
             Text(
               caption!,
               style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
                 color: c.textTertiary,
               ),
             ),
-            const SizedBox(height: 5),
+            const SizedBox(height: 6),
           ],
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -171,20 +232,17 @@ class CodeSnippetBox extends StatelessWidget {
               Expanded(
                 child: SelectableText(
                   code,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontFamily: 'monospace',
+                  style: qingyaMonoStyle(
+                    size: 12,
                     color: c.textPrimary,
-                    height: 1.45,
+                    height: 1.5,
+                    tabular: false,
                   ),
                 ),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 8),
               IconButton(
                 tooltip: '复制命令',
-                visualDensity: VisualDensity.compact,
-                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                padding: EdgeInsets.zero,
                 onPressed: () async {
                   await Clipboard.setData(ClipboardData(text: code));
                   if (context.mounted) {
@@ -195,7 +253,7 @@ class CodeSnippetBox extends StatelessWidget {
                 },
                 icon: Icon(
                   Icons.copy_rounded,
-                  size: 15,
+                  size: 16,
                   color: c.textSecondary,
                 ),
               ),

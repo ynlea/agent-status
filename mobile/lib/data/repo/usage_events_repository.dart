@@ -478,7 +478,11 @@ void navigateToRequestRecords(
           ),
         ),
   );
-  context.go('/records');
+  if (MediaQuery.sizeOf(context).width >= 720) {
+    context.go('/records');
+  } else {
+    context.push('/mobile-records');
+  }
 }
 
 UsageEventsPage demoUsageEventsPage(UsageEventsQueryState q) {

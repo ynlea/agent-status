@@ -21,6 +21,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
   static const _kDone = 'notify_done';
   static const _kDemo = 'demo_mode';
   static const _kThemeMode = 'theme_mode';
+  static const _kColorPreset = 'color_preset';
   static const _kIsland = 'island_enabled';
   static const _kDesktopMonitor = 'desktop_monitor_enabled';
 
@@ -33,6 +34,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
       notifyDone: _prefs.getBool(_kDone) ?? true,
       demoMode: _prefs.getBool(_kDemo) ?? false,
       themeMode: AppThemeMode.fromStorage(_prefs.getString(_kThemeMode)),
+      colorPreset: AppColorPreset.fromStorage(_prefs.getString(_kColorPreset)),
       islandEnabled: _prefs.getBool(_kIsland) ?? true,
       desktopMonitorEnabled: _prefs.getBool(_kDesktopMonitor) ?? true,
     );
@@ -48,6 +50,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
     await _prefs.setBool(_kDone, next.notifyDone);
     await _prefs.setBool(_kDemo, next.demoMode);
     await _prefs.setString(_kThemeMode, next.themeMode.storageValue);
+    await _prefs.setString(_kColorPreset, next.colorPreset.storageValue);
     await _prefs.setBool(_kIsland, next.islandEnabled);
     await _prefs.setBool(_kDesktopMonitor, next.desktopMonitorEnabled);
     state = next.copyWith(

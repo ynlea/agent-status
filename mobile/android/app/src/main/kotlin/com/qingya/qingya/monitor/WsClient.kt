@@ -113,6 +113,10 @@ class WsClient(
                     val type = root.optString("type")
                     val payload = root.optJSONObject("payload") ?: return@runCatching
                     if (type == "notification") {
+                        // 子代理事件不单独弹窗通知，统一由折叠后的主会话通知。
+                        if (payload.optString("parent_session_id").isNotBlank()) {
+                            return@runCatching
+                        }
                         val n = NotificationPayload(
                             machineId = payload.optString("machine_id"),
                             machineName = payload.optString("machine_name"),

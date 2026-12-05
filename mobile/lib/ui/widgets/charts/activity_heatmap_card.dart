@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../../domain/formatters.dart';
@@ -5,18 +7,21 @@ import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/dashboard_card.dart';
 
-/// 活跃日历热力图：桌面宽屏展示 24 周方格矩阵，移动端紧凑展示 16 周；
-/// 支持悬停高亮边框、实时摘要条、月份/星期刻度与活跃/连续/峰值统计。
+/// 活跃日历热力图（借鉴 oh-my-cpa TokenHeatmap）：
+/// - 三态分层 + 平方根连续色阶：未采集 / 已采集为 0 / 有量日（避免单日极值压扁其余日期）
+/// - 完整周一至周日 7 行标注，桌面 24 周 / 手机 12 周大格点选摘要
 class ActivityHeatmapCard extends StatefulWidget {
   const ActivityHeatmapCard({
     super.key,
     required this.data,
     this.isDesktop = false,
+    this.expandHeight = false,
     this.onSelectDay,
   });
 
   final UsageBreakdown? data;
   final bool isDesktop;
+  final bool expandHeight;
   final void Function(DateTime day, UsageMetrics metrics)? onSelectDay;
 
   @override
@@ -24,8 +29,10 @@ class ActivityHeatmapCard extends StatefulWidget {
 }
 
 class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
-  String? _activeTip;
+  static const _weekdayLabels = ['一', '二', '三', '四', '五', '六', '日'];
   String? _hoveredKey;
+  DateTime? _selectedDay;
+  UsageMetrics? _selectedMetrics;
 
   String _localDayKey(DateTime day) =>
       '${day.year.toString().padLeft(4, '0')}-${day.month.toString().padLeft(2, '0')}-${day.day.toString().padLeft(2, '0')}';
@@ -35,12 +42,12 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
     return '${mid.year.toString().padLeft(4, '0')}-${mid.month.toString().padLeft(2, '0')}-${mid.day.toString().padLeft(2, '0')}';
   }
 
-  List<Color> _scaleColors(QingyaPalette c) => [
-        c.surfaceSubtle,
-        Color.lerp(c.surfaceSubtle, c.done, c.isDark ? 0.30 : 0.25)!,
-        Color.lerp(c.surfaceSubtle, c.done, c.isDark ? 0.52 : 0.48)!,
-        Color.lerp(c.surfaceSubtle, c.done, c.isDark ? 0.76 : 0.74)!,
-        c.done,
+  List<Color> _legendSwatches(QingyaPalette c) => [
+        c.heatmapUnrecorded,
+        c.heatmapValueColor(0.20),
+        c.heatmapValueColor(0.48),
+        c.heatmapValueColor(0.75),
+        c.heatmapValueColor(1.0),
       ];
 
   int _scaleCap(Iterable<int> values) {
@@ -48,17 +55,17 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
     if (positives.isEmpty) return 0;
     if (positives.length == 1) return positives.first;
     final idx =
-        ((positives.length - 1) * 0.90).round().clamp(0, positives.length - 1);
-    final p90 = positives[idx];
-    return p90 <= 0 ? positives.last : p90;
+        ((positives.length - 1) * 0.92).round().clamp(0, positives.length - 1);
+    final p92 = positives[idx];
+    return p92 <= 0 ? positives.last : p92;
   }
 
-  Color _colorFor(QingyaPalette c, int value, int cap) {
-    final levels = _scaleColors(c);
-    if (value <= 0 || cap <= 0) return levels[0];
-    final t = (value / cap).clamp(0.0, 1.0);
-    final idx = (1 + (t * 3.999).floor()).clamp(1, 4);
-    return levels[idx];
+  Color _colorFor(QingyaPalette c, UsageMetrics? metrics, int cap) {
+    if (metrics == null) return c.heatmapUnrecorded;
+    final value = metrics.realUsage;
+    if (value <= 0 || cap <= 0) return c.heatmapZero;
+    final sqrtNorm = math.sqrt((value / cap).clamp(0.0, 1.0));
+    return c.heatmapValueColor(sqrtNorm);
   }
 
   @override
@@ -66,7 +73,7 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
     final c = context.qingya;
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
-    final weeks = widget.isDesktop ? 24 : 16;
+    final weeks = widget.isDesktop ? 24 : 12;
     final thisWeekMonday = today.subtract(Duration(days: today.weekday - 1));
     final gridStart =
         thisWeekMonday.subtract(Duration(days: (weeks - 1) * 7));
@@ -82,7 +89,6 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
     final cells = <({DateTime day, UsageMetrics? metrics, bool future})>[];
     final positiveValues = <int>[];
     var activeDays = 0;
-    var peakUsage = 0;
 
     for (var w = 0; w < weeks; w++) {
       for (var d = 0; d < 7; d++) {
@@ -96,13 +102,11 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
         if (v > 0) {
           positiveValues.add(v);
           activeDays++;
-          if (v > peakUsage) peakUsage = v;
         }
         cells.add((day: day, metrics: m, future: false));
       }
     }
 
-    // 计算当前连续活跃天数（从今天或昨天往回推）。
     var streak = 0;
     var cursor = today;
     if ((metricsOf(cursor)?.realUsage ?? 0) <= 0) {
@@ -118,9 +122,8 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
     }
 
     final cap = _scaleCap(positiveValues);
-    final scales = _scaleColors(c);
+    final scales = _legendSwatches(c);
 
-    // 顶部月份标签：每周周一所在月份发生变化时显示
     final monthLabels = <int, String>{};
     int? lastMonth;
     for (var w = 0; w < weeks; w++) {
@@ -140,31 +143,34 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
       final cost = m.estimatedCostUsd == null
           ? ''
           : ' · ${formatUsd(m.estimatedCostUsd, priced: m.priced)}';
-      return '$label · ${formatTokens(m.realUsage)}$cost · ${m.eventCount} 次';
+      return '$label · ${formatTokens(m.realUsage)}$cost';
     }
 
     return DashboardCard(
       title: '活跃日历',
-      subtitle: _activeTip ?? '近 $weeks 周每日消耗强度 · 点击有数据日期查看会话',
+      expandChild: widget.expandHeight,
       trailing: Text(
-        '活跃 $activeDays 天 · 连续 $streak 天${widget.isDesktop && peakUsage > 0 ? ' · 峰值 ${formatTokens(peakUsage, empty: '0')}' : ''}',
+        '活跃 $activeDays 天 · 连续 $streak 天',
         style: TextStyle(
-          fontSize: 11.5,
-          color: c.textSecondary,
+          fontSize: 12,
+          color: c.textTertiary,
           fontFeatures: kTabularFigures,
         ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisAlignment: widget.expandHeight
+            ? MainAxisAlignment.spaceBetween
+            : MainAxisAlignment.start,
         children: [
           LayoutBuilder(
             builder: (context, constraints) {
-              const weekdayColWidth = 24.0;
-              final gap = widget.isDesktop ? 4.0 : 3.0;
+              const weekdayColWidth = 22.0;
+              final gap = widget.isDesktop ? 4.5 : 5.0;
               final availWidth =
                   (constraints.maxWidth - weekdayColWidth).clamp(120.0, 1400.0);
               final cell = ((availWidth - gap * (weeks - 1)) / weeks)
-                  .clamp(8.0, widget.isDesktop ? 22.0 : 18.0);
+                  .clamp(10.0, widget.isDesktop ? 22.0 : 26.0);
               final gridWidth = cell * weeks + gap * (weeks - 1);
               final gridHeight = cell * 7 + gap * 6;
 
@@ -174,14 +180,13 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      // 顶部月份刻度行
                       Padding(
                         padding: const EdgeInsets.only(
                           left: weekdayColWidth,
-                          bottom: 6,
+                          bottom: 7,
                         ),
                         child: SizedBox(
-                          height: 14,
+                          height: 15,
                           width: gridWidth,
                           child: Row(
                             children: [
@@ -196,9 +201,8 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
                                       monthLabels[w] ?? '',
                                       maxLines: 1,
                                       style: TextStyle(
-                                        fontSize: 10,
+                                        fontSize: 10.5,
                                         color: c.textTertiary,
-                                        fontWeight: FontWeight.w500,
                                       ),
                                     ),
                                   ),
@@ -208,7 +212,6 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
                           ),
                         ),
                       ),
-                      // 主热力格 + 左侧星期刻度
                       SizedBox(
                         height: gridHeight,
                         child: Row(
@@ -225,13 +228,9 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
                                       child: Align(
                                         alignment: Alignment.centerLeft,
                                         child: Text(
-                                          d == 0
-                                              ? '一'
-                                              : (d == 2
-                                                  ? '三'
-                                                  : (d == 4 ? '五' : '')),
+                                          _weekdayLabels[d],
                                           style: TextStyle(
-                                            fontSize: 10,
+                                            fontSize: 10.5,
                                             color: c.textTertiary,
                                           ),
                                         ),
@@ -272,23 +271,29 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
                                                     item.day,
                                                     item.metrics,
                                                   );
-                                                  final hovered =
-                                                      _hoveredKey == dayKey;
+                                                  final activeCell =
+                                                      _hoveredKey == dayKey ||
+                                                          (_selectedDay !=
+                                                                  null &&
+                                                              _localDayKey(
+                                                                    _selectedDay!,
+                                                                  ) ==
+                                                                  dayKey);
                                                   final box = AnimatedContainer(
                                                     duration: const Duration(
-                                                      milliseconds: 110,
+                                                      milliseconds: 120,
                                                     ),
                                                     decoration: BoxDecoration(
                                                       color: _colorFor(
                                                         c,
-                                                        val,
+                                                        item.metrics,
                                                         cap,
                                                       ),
                                                       borderRadius:
                                                           BorderRadius.circular(
-                                                        cell >= 14 ? 3 : 2,
+                                                        3,
                                                       ),
-                                                      border: hovered
+                                                      border: activeCell
                                                           ? Border.all(
                                                               color:
                                                                   c.textPrimary,
@@ -311,14 +316,12 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
                                                       onEnter: (_) =>
                                                           setState(() {
                                                         _hoveredKey = dayKey;
-                                                        _activeTip = tip;
                                                       }),
                                                       onExit: (_) =>
                                                           setState(() {
                                                         if (_hoveredKey ==
                                                             dayKey) {
                                                           _hoveredKey = null;
-                                                          _activeTip = null;
                                                         }
                                                       }),
                                                       child: GestureDetector(
@@ -330,9 +333,7 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
                                                                 )
                                                             : null,
                                                         child: Tooltip(
-                                                          message: canDrill
-                                                              ? '$tip（点击查看当日会话）'
-                                                              : tip,
+                                                          message: tip,
                                                           waitDuration:
                                                               const Duration(
                                                             milliseconds: 80,
@@ -344,20 +345,10 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
                                                   }
                                                   return GestureDetector(
                                                     onTap: () {
-                                                      if (_hoveredKey ==
-                                                              dayKey &&
-                                                          canDrill) {
-                                                        widget.onSelectDay!(
-                                                          item.day,
-                                                          item.metrics!,
-                                                        );
-                                                        return;
-                                                      }
                                                       setState(() {
-                                                        _hoveredKey = dayKey;
-                                                        _activeTip = canDrill
-                                                            ? '$tip · 再点一次查看当日会话'
-                                                            : tip;
+                                                        _selectedDay = item.day;
+                                                        _selectedMetrics =
+                                                            item.metrics;
                                                       });
                                                     },
                                                     child: box,
@@ -382,38 +373,77 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
               );
             },
           ),
+          // 手机端轻点日期后直接展开清晰摘要条 + 一键查看会话
+          if (!widget.isDesktop && _selectedDay != null) ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle,
+                borderRadius: BorderRadius.circular(QingyaRadius.sm),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      tipFor(_selectedDay!, _selectedMetrics),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        color: c.textPrimary,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                  ),
+                  if ((_selectedMetrics?.realUsage ?? 0) > 0 &&
+                      _selectedMetrics != null &&
+                      widget.onSelectDay != null) ...[
+                    const SizedBox(width: 8),
+                    TextButton(
+                      onPressed: () => widget.onSelectDay!(
+                        _selectedDay!,
+                        _selectedMetrics!,
+                      ),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: const Text('查看会话 ›'),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 12),
           Row(
+            mainAxisAlignment: MainAxisAlignment.end,
             children: [
               Text(
-                widget.onSelectDay != null
-                    ? (widget.isDesktop
-                        ? '悬停预览 · 点击有数据日期直达当日历史会话'
-                        : '点击日期查看详情，再点一次跳转当日会话')
-                    : (widget.isDesktop ? '悬停方格查看当日用量与费用' : '点击方格查看当日详情'),
+                '少',
                 style: TextStyle(fontSize: 11, color: c.textTertiary),
               ),
-              const Spacer(),
-              Text(
-                '少',
-                style: TextStyle(fontSize: 10.5, color: c.textTertiary),
-              ),
-              const SizedBox(width: 5),
-              for (final color in scales) ...[
+              const SizedBox(width: 6),
+              for (final color in scales)
                 Container(
                   width: 11,
                   height: 11,
-                  margin: const EdgeInsets.symmetric(horizontal: 1.5),
+                  margin: const EdgeInsets.symmetric(horizontal: 2),
                   decoration: BoxDecoration(
                     color: color,
-                    borderRadius: BorderRadius.circular(2.5),
+                    borderRadius: BorderRadius.circular(3),
                   ),
                 ),
-              ],
-              const SizedBox(width: 5),
+              const SizedBox(width: 6),
               Text(
                 '多',
-                style: TextStyle(fontSize: 10.5, color: c.textTertiary),
+                style: TextStyle(fontSize: 11, color: c.textTertiary),
               ),
             ],
           ),

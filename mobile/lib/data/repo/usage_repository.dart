@@ -70,6 +70,21 @@ class UsageQueryState {
 
   (DateTime, DateTime) trendWindow([DateTime? now]) => window(now);
 
+  /// 与当前时间窗等长且同节奏对齐的上一周期（用于环比与异动对比；全量范围返回 null）。
+  (DateTime, DateTime)? previousWindow([DateTime? now]) {
+    if (preset == UsageRangePreset.all) return null;
+    final n = now ?? DateTime.now();
+    final (from, to) = window(n);
+    if (preset == UsageRangePreset.today) {
+      final prevFrom = from.subtract(const Duration(days: 1));
+      final elapsed = to.difference(from);
+      return (prevFrom, prevFrom.add(elapsed));
+    }
+    final span = to.difference(from);
+    if (span.inSeconds <= 0) return null;
+    return (from.subtract(span), from);
+  }
+
   List<DateTime> trendSlots([DateTime? now]) {
     final n = now ?? DateTime.now();
     if (trendByHour) {
@@ -147,10 +162,17 @@ class UsageSnapshot {
   const UsageSnapshot({
     this.query = const UsageQueryState(),
     this.summary,
+    this.previousSummary,
     this.breakdown,
+    this.previousBreakdown,
+    this.modelBreakdown,
+    this.agentBreakdown,
+    this.projectBreakdown,
+    this.machineBreakdown,
     this.trend,
     this.agentTrend,
     this.heatmap,
+    this.rhythmHourly,
     this.availableAgents = const [],
     this.loading = false,
     this.fromCache = false,
@@ -159,16 +181,25 @@ class UsageSnapshot {
 
   final UsageQueryState query;
   final UsageSummary? summary;
+  final UsageSummary? previousSummary;
   final UsageBreakdown? breakdown;
+  final UsageBreakdown? previousBreakdown;
+  final UsageBreakdown? modelBreakdown;
+  final UsageBreakdown? agentBreakdown;
+  final UsageBreakdown? projectBreakdown;
+  final UsageBreakdown? machineBreakdown;
   final UsageBreakdown? trend;
 
   /// 按时间桶 × 代理分色堆叠数据（hour_agent / day_agent）。
   final UsageBreakdown? agentTrend;
 
-  /// 近 16 周按日用量（活跃日历热力图）。
+  /// 近 24 周按日用量（活跃日历热力图）。
   final UsageBreakdown? heatmap;
 
-  /// 当前设备近 16 周实际出现过的渠道列表（按用量降序，用于动态渠道筛选）。
+  /// 近 14 天按小时用量（7×24 工作节律矩阵）。
+  final UsageBreakdown? rhythmHourly;
+
+  /// 当前设备近 24 周实际出现过的渠道列表（按用量降序，用于动态渠道筛选）。
   final List<String> availableAgents;
   final bool loading;
   final bool fromCache;
@@ -177,10 +208,19 @@ class UsageSnapshot {
   UsageSnapshot copyWith({
     UsageQueryState? query,
     UsageSummary? summary,
+    UsageSummary? previousSummary,
+    bool clearPreviousSummary = false,
     UsageBreakdown? breakdown,
+    UsageBreakdown? previousBreakdown,
+    bool clearPreviousBreakdown = false,
+    UsageBreakdown? modelBreakdown,
+    UsageBreakdown? agentBreakdown,
+    UsageBreakdown? projectBreakdown,
+    UsageBreakdown? machineBreakdown,
     UsageBreakdown? trend,
     UsageBreakdown? agentTrend,
     UsageBreakdown? heatmap,
+    UsageBreakdown? rhythmHourly,
     List<String>? availableAgents,
     bool? loading,
     bool? fromCache,
@@ -191,10 +231,23 @@ class UsageSnapshot {
     return UsageSnapshot(
       query: query ?? this.query,
       summary: clearData ? null : (summary ?? this.summary),
+      previousSummary: clearData || clearPreviousSummary
+          ? null
+          : (previousSummary ?? this.previousSummary),
       breakdown: clearData ? null : (breakdown ?? this.breakdown),
+      previousBreakdown: clearData || clearPreviousBreakdown
+          ? null
+          : (previousBreakdown ?? this.previousBreakdown),
+      modelBreakdown: clearData ? null : (modelBreakdown ?? this.modelBreakdown),
+      agentBreakdown: clearData ? null : (agentBreakdown ?? this.agentBreakdown),
+      projectBreakdown:
+          clearData ? null : (projectBreakdown ?? this.projectBreakdown),
+      machineBreakdown:
+          clearData ? null : (machineBreakdown ?? this.machineBreakdown),
       trend: clearData ? null : (trend ?? this.trend),
       agentTrend: clearData ? null : (agentTrend ?? this.agentTrend),
       heatmap: clearData ? null : (heatmap ?? this.heatmap),
+      rhythmHourly: clearData ? null : (rhythmHourly ?? this.rhythmHourly),
       availableAgents:
           clearData ? const [] : (availableAgents ?? this.availableAgents),
       loading: loading ?? this.loading,
@@ -216,6 +269,8 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
   String? _lastRangeScope;
   String? _lastHeatmapScope;
   DateTime? _heatmapLoadedAt;
+  String? _lastRhythmScope;
+  DateTime? _rhythmLoadedAt;
   String? _lastAgentsScope;
   DateTime? _agentsLoadedAt;
 
@@ -261,30 +316,45 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
       if (cached != null) {
         final age = DateTime.now().difference(cached.savedAt);
         state = state.copyWith(
-          loading: false,
+          loading: !cached.isComplete,
           fromCache: true,
           summary: cached.summary,
+          previousSummary: cached.previousSummary,
+          clearPreviousSummary: cached.previousSummary == null,
           breakdown: cached.breakdown,
+          previousBreakdown: cached.previousBreakdown,
+          clearPreviousBreakdown: cached.previousBreakdown == null,
+          modelBreakdown: cached.modelBreakdown ?? state.modelBreakdown,
+          agentBreakdown: cached.agentBreakdown ?? state.agentBreakdown,
+          projectBreakdown: cached.projectBreakdown ?? state.projectBreakdown,
+          machineBreakdown: cached.machineBreakdown ?? state.machineBreakdown,
           trend: cached.trend,
           agentTrend: cached.agentTrend,
           heatmap: cached.heatmap ?? state.heatmap,
+          rhythmHourly: cached.rhythmHourly ?? state.rhythmHourly,
           availableAgents: cached.availableAgents.isNotEmpty
               ? cached.availableAgents
               : state.availableAgents,
           clearError: true,
         );
-        _lastRangeScope = rangeScope;
         if (cached.heatmap != null) {
           _lastHeatmapScope = heatmapScope;
           _heatmapLoadedAt = cached.savedAt;
+        }
+        if (cached.rhythmHourly != null) {
+          _lastRhythmScope = heatmapScope;
+          _rhythmLoadedAt = cached.savedAt;
         }
         if (cached.availableAgents.isNotEmpty) {
           _lastAgentsScope = agentsScope;
           _agentsLoadedAt = cached.savedAt;
         }
-        // 45 秒内命中的热缓存直接秒开，不再重复打后端；手动刷新会传 forceNetwork=true。
-        if (age <= _freshCacheWindow) {
-          return;
+        // 仅当缓存包含完整四维排行与工作节律时，才标记 rangeScope 并允许 45 秒内秒开复用。
+        if (cached.isComplete) {
+          _lastRangeScope = rangeScope;
+          if (age <= _freshCacheWindow) {
+            return;
+          }
         }
       } else {
         state = state.copyWith(loading: true, clearError: true);
@@ -296,14 +366,28 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     if (s.demoMode) {
       await Future<void>.delayed(const Duration(milliseconds: 40));
       if (seq != _reqSeq) return;
+      final prevWin = q.previousWindow();
       state = state.copyWith(
         loading: false,
         fromCache: false,
         summary: _demoSummary(from, to),
+        previousSummary: prevWin == null
+            ? null
+            : _demoPreviousSummary(prevWin.$1, prevWin.$2),
+        clearPreviousSummary: prevWin == null,
         breakdown: _demoBreakdown(from, to, q.groupBy),
+        previousBreakdown: prevWin == null
+            ? null
+            : _demoPreviousBreakdown(prevWin.$1, prevWin.$2, q.groupBy),
+        clearPreviousBreakdown: prevWin == null,
+        modelBreakdown: _demoBreakdown(from, to, 'model'),
+        agentBreakdown: _demoBreakdown(from, to, 'agent'),
+        projectBreakdown: _demoBreakdown(from, to, 'project'),
+        machineBreakdown: _demoBreakdown(from, to, 'machine'),
         trend: _demoTrend(trendFrom, trendTo, byHour: q.trendByHour),
         agentTrend: _demoAgentTrend(trendFrom, trendTo, byHour: q.trendByHour),
         heatmap: _demoHeatmap(),
+        rhythmHourly: _demoRhythmHourly(),
         availableAgents: const ['claude', 'codex', 'opencode', 'gemini', 'dsh', 'pi'],
         clearError: true,
       );
@@ -313,25 +397,58 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     try {
       final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
       final n = DateTime.now();
+      final prevWin = q.previousWindow(n);
 
-      // 情况 1：仅切换了排行维度（模型/渠道/设备/项目/会话），其余数据直接复用，只发 1 个接口！
+      // 情况 1：仅切换了异动/排行维度，且完整四维排行与节律均已就绪时，其余数据直接复用。
+      final hasAllRichDims = state.modelBreakdown != null &&
+          state.agentBreakdown != null &&
+          state.projectBreakdown != null &&
+          state.machineBreakdown != null &&
+          state.rhythmHourly != null;
       final onlyBreakdownChanged = !forceNetwork &&
           _lastRangeScope == rangeScope &&
           state.summary != null &&
-          state.trend != null;
+          state.trend != null &&
+          hasAllRichDims;
       if (onlyBreakdownChanged) {
-        final breakdown = await client.fetchUsageBreakdown(
-          from: from,
-          to: to,
-          groupBy: q.groupBy,
-          machineId: q.machineId,
-          agent: q.agent,
-        );
+        final pair = await Future.wait<UsageBreakdown?>([
+          client.fetchUsageBreakdown(
+            from: from,
+            to: to,
+            groupBy: q.groupBy,
+            machineId: q.machineId,
+            agent: q.agent,
+          ),
+          prevWin == null
+              ? Future<UsageBreakdown?>.value(null)
+              : client
+                  .fetchUsageBreakdown(
+                    from: prevWin.$1,
+                    to: prevWin.$2,
+                    groupBy: q.groupBy,
+                    machineId: q.machineId,
+                    agent: q.agent,
+                  )
+                  .catchError((_) => UsageBreakdown(
+                        from: prevWin.$1,
+                        to: prevWin.$2,
+                        groupBy: q.groupBy,
+                        groups: const [],
+                      )),
+        ]);
         if (seq != _reqSeq) return;
+        final breakdown = pair[0]!;
+        final prevBreakdown = pair[1];
         state = state.copyWith(
           loading: false,
           fromCache: false,
           breakdown: breakdown,
+          previousBreakdown: prevBreakdown,
+          clearPreviousBreakdown: prevBreakdown == null,
+          modelBreakdown: q.groupBy == 'model' ? breakdown : null,
+          agentBreakdown: q.groupBy == 'agent' ? breakdown : null,
+          projectBreakdown: q.groupBy == 'project' ? breakdown : null,
+          machineBreakdown: q.groupBy == 'machine' ? breakdown : null,
           clearError: true,
         );
         await _cache.write(
@@ -339,22 +456,34 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
           CachedUsage(
             savedAt: DateTime.now(),
             summary: state.summary!,
+            previousSummary: state.previousSummary,
             breakdown: breakdown,
+            previousBreakdown: prevBreakdown,
+            modelBreakdown: state.modelBreakdown,
+            agentBreakdown: state.agentBreakdown,
+            projectBreakdown: state.projectBreakdown,
+            machineBreakdown: state.machineBreakdown,
             trend: state.trend!,
             agentTrend: state.agentTrend,
             heatmap: state.heatmap,
+            rhythmHourly: state.rhythmHourly,
             availableAgents: state.availableAgents,
           ),
         );
         return;
       }
 
-      // 情况 2：按需并发请求，24 周热力图与渠道列表在同范围 5 分钟内直接复用，不再无差别重查。
+      // 情况 2：按需并发请求，24 周热力图、14 天节律小时矩阵与渠道列表在同范围 5 分钟内直接复用。
       final reuseHeatmap = !forceNetwork &&
           _lastHeatmapScope == heatmapScope &&
           state.heatmap != null &&
           _heatmapLoadedAt != null &&
           n.difference(_heatmapLoadedAt!) <= _auxReuseWindow;
+      final reuseRhythm = !forceNetwork &&
+          _lastRhythmScope == heatmapScope &&
+          state.rhythmHourly != null &&
+          _rhythmLoadedAt != null &&
+          n.difference(_rhythmLoadedAt!) <= _auxReuseWindow;
       final reuseAgents = !forceNetwork &&
           _lastAgentsScope == agentsScope &&
           state.availableAgents.isNotEmpty &&
@@ -366,14 +495,41 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
       final thisWeekMonday =
           today.subtract(Duration(days: today.weekday - 1));
       final heatFrom = thisWeekMonday.subtract(const Duration(days: 23 * 7));
+      final rhythmFrom = today.subtract(const Duration(days: 13));
+
+      Future<UsageBreakdown?> safeBreakdown(
+        String group, {
+        DateTime? f,
+        DateTime? t,
+        String? agentOverride,
+      }) {
+        final rf = f ?? from;
+        final rt = t ?? to;
+        return client
+            .fetchUsageBreakdown(
+              from: rf,
+              to: rt,
+              groupBy: group,
+              machineId: q.machineId,
+              agent: agentOverride,
+            )
+            .catchError((_) => UsageBreakdown(
+                  from: rf,
+                  to: rt,
+                  groupBy: group,
+                  groups: const [],
+                ));
+      }
 
       final results = await Future.wait<Object?>([
+        // 0: summary
         client.fetchUsageSummary(
           from: from,
           to: to,
           machineId: q.machineId,
           agent: q.agent,
         ),
+        // 1: current groupBy breakdown
         client.fetchUsageBreakdown(
           from: from,
           to: to,
@@ -381,6 +537,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
           machineId: q.machineId,
           agent: q.agent,
         ),
+        // 2: trend
         client.fetchUsageBreakdown(
           from: trendFrom,
           to: trendTo,
@@ -388,6 +545,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
           machineId: q.machineId,
           agent: q.agent,
         ),
+        // 3: heatmap
         reuseHeatmap
             ? Future<Object?>.value(state.heatmap)
             : client.fetchUsageBreakdown(
@@ -397,36 +555,63 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
                 machineId: q.machineId,
                 agent: q.agent,
               ),
-        client
-            .fetchUsageBreakdown(
-              from: trendFrom,
-              to: trendTo,
-              groupBy: q.agentTrendGroupBy,
-              machineId: q.machineId,
-              agent: q.agent,
-            )
-            .catchError((_) => UsageBreakdown(
-                  from: trendFrom,
-                  to: trendTo,
-                  groupBy: q.agentTrendGroupBy,
-                  groups: const [],
-                )),
-        // 不带 agent 过滤拉取全量出现过的渠道，保证选定单渠道后仍可切回其他渠道。
+        // 4: agentTrend
+        safeBreakdown(
+          q.agentTrendGroupBy,
+          f: trendFrom,
+          t: trendTo,
+          agentOverride: q.agent,
+        ),
+        // 5: availableAgents (unfiltered by agent)
         reuseAgents
             ? Future<Object?>.value(null)
+            : safeBreakdown('agent', f: heatFrom, t: heatTo),
+        // 6: previousSummary
+        prevWin == null
+            ? Future<Object?>.value(null)
             : client
-                .fetchUsageBreakdown(
-                  from: heatFrom,
-                  to: heatTo,
-                  groupBy: 'agent',
+                .fetchUsageSummary(
+                  from: prevWin.$1,
+                  to: prevWin.$2,
                   machineId: q.machineId,
+                  agent: q.agent,
                 )
-                .catchError((_) => UsageBreakdown(
-                      from: heatFrom,
-                      to: heatTo,
-                      groupBy: 'agent',
-                      groups: const [],
-                    )),
+                .then<Object?>((v) => v)
+                .catchError((_) => null),
+        // 7: previousBreakdown
+        prevWin == null
+            ? Future<Object?>.value(null)
+            : safeBreakdown(
+                q.groupBy,
+                f: prevWin.$1,
+                t: prevWin.$2,
+                agentOverride: q.agent,
+              ),
+        // 8: modelBreakdown
+        q.groupBy == 'model'
+            ? Future<Object?>.value(null)
+            : safeBreakdown('model', agentOverride: q.agent),
+        // 9: agentBreakdown
+        q.groupBy == 'agent'
+            ? Future<Object?>.value(null)
+            : safeBreakdown('agent', agentOverride: q.agent),
+        // 10: projectBreakdown
+        q.groupBy == 'project'
+            ? Future<Object?>.value(null)
+            : safeBreakdown('project', agentOverride: q.agent),
+        // 11: machineBreakdown
+        q.groupBy == 'machine'
+            ? Future<Object?>.value(null)
+            : safeBreakdown('machine', agentOverride: q.agent),
+        // 12: rhythmHourly (14-day hourly rollup for 7×24 matrix)
+        reuseRhythm
+            ? Future<Object?>.value(state.rhythmHourly)
+            : safeBreakdown(
+                'hour',
+                f: rhythmFrom,
+                t: heatTo,
+                agentOverride: q.agent,
+              ),
       ]);
       if (seq != _reqSeq) return;
       final summary = results[0]! as UsageSummary;
@@ -435,6 +620,18 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
       final heatmap = results[3] as UsageBreakdown?;
       final agentTrend = results[4] as UsageBreakdown?;
       final agentListBd = results[5] as UsageBreakdown?;
+      final previousSummary = results[6] as UsageSummary?;
+      final previousBreakdown = results[7] as UsageBreakdown?;
+      final modelBreakdown =
+          q.groupBy == 'model' ? breakdown : (results[8] as UsageBreakdown?);
+      final agentBreakdown =
+          q.groupBy == 'agent' ? breakdown : (results[9] as UsageBreakdown?);
+      final projectBreakdown =
+          q.groupBy == 'project' ? breakdown : (results[10] as UsageBreakdown?);
+      final machineBreakdown =
+          q.groupBy == 'machine' ? breakdown : (results[11] as UsageBreakdown?);
+      final rhythmHourly = results[12] as UsageBreakdown?;
+
       final reportedAgents = <String>[
         for (final g in agentListBd?.groups ?? const <UsageBreakdownGroup>[])
           if (g.key.trim().isNotEmpty) g.key.trim().toLowerCase(),
@@ -448,6 +645,10 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         _lastHeatmapScope = heatmapScope;
         _heatmapLoadedAt = nowDone;
       }
+      if (!reuseRhythm && rhythmHourly != null) {
+        _lastRhythmScope = heatmapScope;
+        _rhythmLoadedAt = nowDone;
+      }
       if (!reuseAgents && availableAgents.isNotEmpty) {
         _lastAgentsScope = agentsScope;
         _agentsLoadedAt = nowDone;
@@ -456,10 +657,19 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         loading: false,
         fromCache: false,
         summary: summary,
+        previousSummary: previousSummary,
+        clearPreviousSummary: previousSummary == null,
         breakdown: breakdown,
+        previousBreakdown: previousBreakdown,
+        clearPreviousBreakdown: previousBreakdown == null,
+        modelBreakdown: modelBreakdown,
+        agentBreakdown: agentBreakdown,
+        projectBreakdown: projectBreakdown,
+        machineBreakdown: machineBreakdown,
         trend: trend,
         agentTrend: agentTrend,
         heatmap: heatmap,
+        rhythmHourly: rhythmHourly,
         availableAgents: availableAgents,
         clearError: true,
       );
@@ -468,10 +678,17 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         CachedUsage(
           savedAt: nowDone,
           summary: summary,
+          previousSummary: previousSummary,
           breakdown: breakdown,
+          previousBreakdown: previousBreakdown,
+          modelBreakdown: modelBreakdown,
+          agentBreakdown: agentBreakdown,
+          projectBreakdown: projectBreakdown,
+          machineBreakdown: machineBreakdown,
           trend: trend,
           agentTrend: agentTrend,
           heatmap: heatmap,
+          rhythmHourly: rhythmHourly,
           availableAgents: availableAgents,
         ),
       );
@@ -485,20 +702,28 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
   }
 }
 
-/// 首页总览专用的今日汇总、今日按小时趋势、26 渠道分布与近期高消耗历史会话。
+/// 首页总览专用的今日汇总、昨日同期基线、按小时趋势、渠道与设备分布、以及各设备近 12 小时活跃度。
 class TodayOverviewUsage {
   const TodayOverviewUsage({
     required this.summary,
+    this.yesterdaySummary,
     required this.hourlyTrend,
     required this.hourlyByAgent,
     this.byAgent,
+    this.byMachine,
+    this.machineHourly12 = const {},
     this.topSessions = const [],
   });
 
   final UsageSummary summary;
+  final UsageSummary? yesterdaySummary;
   final UsageBreakdown hourlyTrend;
   final UsageBreakdown hourlyByAgent;
   final UsageBreakdown? byAgent;
+  final UsageBreakdown? byMachine;
+
+  /// machineId -> 近 12 小时每小时用量（共 12 桶，从旧到新），用于设备活跃状态条带。
+  final Map<String, List<int>> machineHourly12;
   final List<SessionHistoryItem> topSessions;
 }
 
@@ -506,23 +731,35 @@ final todayOverviewUsageProvider =
     FutureProvider<TodayOverviewUsage?>((ref) async {
   final s = ref.watch(settingsProvider);
   if (!s.isConfigured) return null;
+  final machines = ref.watch(
+    statusRepositoryProvider.select((st) => st.machines),
+  );
   final now = DateTime.now();
   final from = DateTime(now.year, now.month, now.day);
+  final prevFrom = from.subtract(const Duration(days: 1));
+  final prevTo = prevFrom.add(now.difference(from));
   final weekFrom = now.subtract(const Duration(days: 7));
+  final last12End = DateTime(now.year, now.month, now.day, now.hour);
+  final last12Start = last12End.subtract(const Duration(hours: 11));
+
   if (s.demoMode) {
     final demoTop = demoSessionHistoryPage(
       const SessionHistoryQueryState(sort: 'real_usage'),
     ).items.take(6).toList();
     return TodayOverviewUsage(
       summary: _demoSummary(from, now),
+      yesterdaySummary: _demoPreviousSummary(prevFrom, prevTo),
       hourlyTrend: _demoTrend(from, now, byHour: true),
       hourlyByAgent: _demoAgentTrend(from, now, byHour: true),
       byAgent: _demoBreakdown(from, now, 'agent'),
+      byMachine: _demoBreakdown(from, now, 'machine'),
+      machineHourly12: _demoMachineHourly12(machines),
       topSessions: demoTop,
     );
   }
   final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
   try {
+    final topMachines = machines.take(6).toList();
     final results = await Future.wait<Object?>([
       client.fetchUsageSummary(from: from, to: now),
       client.fetchUsageBreakdown(from: from, to: now, groupBy: 'hour'),
@@ -552,19 +789,200 @@ final todayOverviewUsageProvider =
             offset: 0,
           )
           .catchError((_) => const SessionHistoryPage()),
+      client
+          .fetchUsageSummary(from: prevFrom, to: prevTo)
+          .then<Object?>((v) => v)
+          .catchError((_) => null),
+      client
+          .fetchUsageBreakdown(from: from, to: now, groupBy: 'machine')
+          .catchError((_) => UsageBreakdown(
+                from: from,
+                to: now,
+                groupBy: 'machine',
+                groups: const [],
+              )),
+      for (final m in topMachines)
+        client
+            .fetchUsageBreakdown(
+              from: last12Start,
+              to: now,
+              groupBy: 'hour',
+              machineId: m.machineId,
+            )
+            .catchError((_) => UsageBreakdown(
+                  from: last12Start,
+                  to: now,
+                  groupBy: 'hour',
+                  groups: const [],
+                )),
     ]);
     final topPage = results[4] as SessionHistoryPage?;
+    final hourlyMap = <String, List<int>>{};
+    for (var i = 0; i < topMachines.length; i++) {
+      final bd = results[7 + i] as UsageBreakdown?;
+      if (bd != null) {
+        hourlyMap[topMachines[i].machineId] = _alignHourlyBuckets(
+          bd,
+          last12Start,
+          12,
+        );
+      }
+    }
     return TodayOverviewUsage(
       summary: results[0]! as UsageSummary,
+      yesterdaySummary: results[5] as UsageSummary?,
       hourlyTrend: results[1]! as UsageBreakdown,
       hourlyByAgent: results[2]! as UsageBreakdown,
       byAgent: results[3] as UsageBreakdown?,
+      byMachine: results[6] as UsageBreakdown?,
+      machineHourly12: hourlyMap,
       topSessions: topPage?.items ?? const [],
     );
   } catch (_) {
     return null;
   }
 });
+
+List<int> _alignHourlyBuckets(
+  UsageBreakdown bd,
+  DateTime startHour,
+  int count,
+) {
+  final byKey = <String, int>{};
+  for (final g in bd.groups) {
+    final norm = g.key.trim().replaceFirst(' ', 'T');
+    final prefix = norm.length >= 13 ? norm.substring(0, 13) : norm;
+    byKey[prefix] = (byKey[prefix] ?? 0) + g.metrics.realUsage;
+  }
+  final out = <int>[];
+  for (var i = 0; i < count; i++) {
+    final h = startHour.add(Duration(hours: i));
+    final key =
+        '${h.year.toString().padLeft(4, '0')}-${h.month.toString().padLeft(2, '0')}-${h.day.toString().padLeft(2, '0')}T${h.hour.toString().padLeft(2, '0')}';
+    out.add(byKey[key] ?? 0);
+  }
+  return out;
+}
+
+Map<String, List<int>> _demoMachineHourly12(List<Machine> machines) {
+  final presets = <List<int>>[
+    [0, 320000, 1450000, 2100000, 890000, 0, 1650000, 3200000, 2850000, 1900000, 2400000, 3100000],
+    [0, 0, 620000, 1280000, 1940000, 2600000, 1400000, 750000, 1800000, 2100000, 950000, 1420000],
+    [180000, 420000, 0, 0, 520000, 880000, 640000, 0, 480000, 920000, 760000, 540000],
+    [0, 0, 0, 320000, 480000, 0, 0, 0, 260000, 0, 0, 0],
+  ];
+  final out = <String, List<int>>{};
+  for (var i = 0; i < machines.length; i++) {
+    out[machines[i].machineId] = presets[i % presets.length];
+  }
+  return out;
+}
+
+UsageSummary _demoPreviousSummary(DateTime from, DateTime to) {
+  return UsageSummary(
+    from: from,
+    to: to,
+    metrics: const UsageMetrics(
+      inputTokens: 1580000,
+      outputTokens: 196000,
+      reasoningTokens: 29000,
+      cacheWriteTokens: 370000,
+      cacheHitTokens: 36800000,
+      realUsage: 38975000,
+      cacheHitRate: 0.938,
+      estimatedCostUsd: 10.82,
+      eventCount: 314,
+      priced: true,
+    ),
+  );
+}
+
+UsageBreakdown _demoPreviousBreakdown(
+  DateTime from,
+  DateTime to,
+  String groupBy,
+) {
+  final curr = _demoBreakdown(from, to, groupBy);
+  const factors = [0.76, 1.18, 0.62, 1.32, 0.85];
+  final prevGroups = <UsageBreakdownGroup>[];
+  for (var i = 0; i < curr.groups.length; i++) {
+    final g = curr.groups[i];
+    final f = factors[i % factors.length];
+    final m = g.metrics;
+    prevGroups.add(
+      UsageBreakdownGroup(
+        key: g.key,
+        sessionMeta: g.sessionMeta,
+        metrics: UsageMetrics(
+          inputTokens: (m.inputTokens * f).round(),
+          outputTokens: (m.outputTokens * f).round(),
+          reasoningTokens: (m.reasoningTokens * f).round(),
+          cacheWriteTokens: (m.cacheWriteTokens * f).round(),
+          cacheHitTokens: (m.cacheHitTokens * f).round(),
+          realUsage: (m.realUsage * f).round(),
+          cacheHitRate: m.cacheHitRate,
+          estimatedCostUsd:
+              m.estimatedCostUsd == null ? null : m.estimatedCostUsd! * f,
+          eventCount: (m.eventCount * f).round().clamp(1, 99999),
+          priced: m.priced,
+        ),
+      ),
+    );
+  }
+  return UsageBreakdown(
+    from: from,
+    to: to,
+    groupBy: groupBy,
+    groups: prevGroups,
+  );
+}
+
+UsageBreakdown _demoRhythmHourly() {
+  final now = DateTime.now();
+  final endDay = DateTime(now.year, now.month, now.day);
+  final startDay = endDay.subtract(const Duration(days: 13));
+  final groups = <UsageBreakdownGroup>[];
+  var cursor = startDay;
+  while (!cursor.isAfter(endDay)) {
+    final weekend = cursor.weekday == DateTime.saturday ||
+        cursor.weekday == DateTime.sunday;
+    for (var h = 0; h < 24; h++) {
+      double weight = 0.0;
+      if (h >= 9 && h <= 12) {
+        weight = weekend ? 0.25 : 0.72;
+      } else if (h >= 14 && h <= 18) {
+        weight = weekend ? 0.35 : 0.92;
+      } else if (h >= 20 && h <= 23) {
+        weight = weekend ? 0.68 : 0.86;
+      } else if (h == 0 || h == 1) {
+        weight = weekend ? 0.3 : 0.18;
+      }
+      if (weight <= 0) continue;
+      final jitter = 0.7 + (((cursor.day * 17 + h * 13) % 7) * 0.09);
+      final usage = (1200000 * weight * jitter).round();
+      final key =
+          '${cursor.year.toString().padLeft(4, '0')}-${cursor.month.toString().padLeft(2, '0')}-${cursor.day.toString().padLeft(2, '0')}T${h.toString().padLeft(2, '0')}';
+      groups.add(
+        UsageBreakdownGroup(
+          key: key,
+          metrics: UsageMetrics(
+            realUsage: usage,
+            eventCount: (usage / 85000).round().clamp(1, 40),
+            estimatedCostUsd: usage / 1e6 * 0.31,
+            priced: true,
+          ),
+        ),
+      );
+    }
+    cursor = cursor.add(const Duration(days: 1));
+  }
+  return UsageBreakdown(
+    from: startDay,
+    to: now,
+    groupBy: 'hour',
+    groups: groups,
+  );
+}
 
 UsageSummary _demoSummary(DateTime from, DateTime to) {
   return UsageSummary(

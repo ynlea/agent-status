@@ -266,6 +266,109 @@ func TestPassiveSQLiteWALNeverEmitsFakeDoneOrConfirm(t *testing.T) {
 	}
 }
 
+func TestStateEngineAntigravitySubagentFoldingFromSummariesDB(t *testing.T) {
+	markersDir := t.TempDir()
+	agyRoot := t.TempDir()
+	now := time.Now().UTC()
+
+	// 创建真实的 Antigravity conversation_summaries.db，记录主会话与 image-generator 子代理关系。
+	dbPath := filepath.Join(agyRoot, "conversation_summaries.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE conversation_summaries (
+		conversation_id TEXT PRIMARY KEY,
+		title TEXT,
+		agent_name TEXT,
+		parent_conversation_id TEXT,
+		workspace_uris TEXT
+	)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO conversation_summaries VALUES ('root-agy', 'AI Image Generation Capabilities', '', '', '["file:///work/demo-project"]')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO conversation_summaries VALUES ('sub-agy-1', '', 'image-generator', 'root-agy', '["file:///work/demo-project"]')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO conversation_summaries VALUES ('sub-agy-2', '', 'image-generator', 'root-agy', '["file:///work/demo-project"]')`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	// Hook 不带 parent_session_id：主会话先 done，其中一个子代理仍在 working。
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:       "antigravity",
+		SessionID:   "root-agy",
+		DisplayName: "demo-project",
+		State:       apitypes.StateDone,
+		Cwd:         "/work/demo-project",
+		Source:      "antigravity-hook",
+		UpdatedAt:   now.Add(-10 * time.Second),
+	})
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:       "antigravity",
+		SessionID:   "sub-agy-1",
+		DisplayName: "demo-project",
+		State:       apitypes.StateWorking,
+		Cwd:         "/work/demo-project",
+		Source:      "antigravity-hook",
+		UpdatedAt:   now.Add(-2 * time.Second),
+	})
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:       "antigravity",
+		SessionID:   "sub-agy-2",
+		DisplayName: "demo-project",
+		State:       apitypes.StateDone,
+		Cwd:         "/work/demo-project",
+		Source:      "antigravity-hook",
+		UpdatedAt:   now.Add(-4 * time.Second),
+	})
+
+	cfg := &Config{
+		MarkersDir: markersDir,
+		UsageDirs:  map[string]string{"antigravity": agyRoot},
+	}
+	eng := NewStateEngine(cfg, nil)
+	eng.isPIDAlive = func(int) bool { return true }
+	eng.nowFn = func() time.Time { return now }
+
+	snap := eng.Snapshot()
+	byID := map[string]apitypes.Session{}
+	for _, s := range snap {
+		byID[s.SessionID] = s
+	}
+	if byID["sub-agy-1"].ParentSessionID != "root-agy" || byID["sub-agy-1"].DisplayName != "image-generator" {
+		t.Fatalf("sub-agy-1 should bind parent root-agy and agent_name, got %+v", byID["sub-agy-1"])
+	}
+	if byID["sub-agy-2"].ParentSessionID != "root-agy" {
+		t.Fatalf("sub-agy-2 should bind parent root-agy, got %+v", byID["sub-agy-2"])
+	}
+	// 子代理仍在 working，因此主会话应被折叠保持 working，并补齐真实会话标题！
+	if byID["root-agy"].State != apitypes.StateWorking || byID["root-agy"].Message != "AI Image Generation Capabilities" {
+		t.Fatalf("root-agy should fold child working state and attach title, got %+v", byID["root-agy"])
+	}
+
+	// 子代理全部完成后，主会话再变为 done。
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:       "antigravity",
+		SessionID:   "sub-agy-1",
+		DisplayName: "demo-project",
+		State:       apitypes.StateDone,
+		Cwd:         "/work/demo-project",
+		Source:      "antigravity-hook",
+		UpdatedAt:   now,
+	})
+	snap = eng.Snapshot()
+	for _, s := range snap {
+		if s.SessionID == "root-agy" && s.State != apitypes.StateDone {
+			t.Fatalf("root-agy should transition to done once all subagents finish, got %+v", s)
+		}
+	}
+}
+
 func itoa64(v int64) string {
 	return time.UnixMilli(v).UTC().Format("1700000000000")[0:0] + func() string {
 		if v == 0 {

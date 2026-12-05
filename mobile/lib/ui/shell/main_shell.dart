@@ -13,25 +13,23 @@ import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
 import '../widgets/common/brand_mark.dart';
 import '../widgets/common/command_palette.dart';
+import '../widgets/common/glass_surface.dart';
+import '../widgets/common/liquid_nav_bar.dart';
 import 'responsive_layout.dart';
 
 class _NavDestination {
   const _NavDestination({
     required this.label,
-    this.shortLabel,
     required this.icon,
     required this.activeIcon,
   });
 
   final String label;
-  final String? shortLabel;
   final IconData icon;
   final IconData activeIcon;
-
-  String get compactLabel => shortLabel ?? label;
 }
 
-const _destinations = <_NavDestination>[
+const _primaryDestinations = <_NavDestination>[
   _NavDestination(
     label: '总览',
     icon: Icons.grid_view_outlined,
@@ -39,8 +37,8 @@ const _destinations = <_NavDestination>[
   ),
   _NavDestination(
     label: '会话',
-    icon: Icons.chat_bubble_outline_rounded,
-    activeIcon: Icons.chat_bubble_rounded,
+    icon: Icons.bolt_outlined,
+    activeIcon: Icons.bolt_rounded,
   ),
   _NavDestination(
     label: '设备',
@@ -52,9 +50,11 @@ const _destinations = <_NavDestination>[
     icon: Icons.bar_chart_outlined,
     activeIcon: Icons.bar_chart_rounded,
   ),
+];
+
+const _secondaryDestinations = <_NavDestination>[
   _NavDestination(
     label: '调用记录',
-    shortLabel: '记录',
     icon: Icons.receipt_long_outlined,
     activeIcon: Icons.receipt_long_rounded,
   ),
@@ -70,12 +70,17 @@ class _OpenPaletteIntent extends Intent {
 }
 
 /// 双端统一自适应主壳层：
-/// - 宽屏（>=720）：冷灰极客可折叠侧栏（含 Ctrl+K 快捷搜索框 + 底部服务/本机采集双状态胶囊）
-/// - 窄屏（<720）：底部 5 栏矢量导航
+/// - 桌面宽屏（>=720）：通透轻盈可折叠侧栏（4 大主区 + 调用记录 + 底部设置与极简状态提示）
+/// - 手机窄屏（<720）：4 项悬浮液态毛玻璃胶囊底栏，仅在主标签根路径显示，子页平滑收起
 class MainShell extends ConsumerStatefulWidget {
-  const MainShell({super.key, required this.navigationShell});
+  const MainShell({
+    super.key,
+    required this.navigationShell,
+    required this.location,
+  });
 
   final StatefulNavigationShell navigationShell;
+  final String location;
 
   @override
   ConsumerState<MainShell> createState() => _MainShellState();
@@ -83,7 +88,7 @@ class MainShell extends ConsumerStatefulWidget {
 
 class _MainShellState extends ConsumerState<MainShell>
     with WidgetsBindingObserver {
-  bool _sidebarCollapsed = false;
+  bool? _sidebarCollapsedOverride;
   DesktopMonitorState _desktopMonitor = DesktopMonitorController.instance.state;
   StreamSubscription<DesktopMonitorState>? _desktopMonSub;
 
@@ -122,119 +127,147 @@ class _MainShellState extends ConsumerState<MainShell>
     unawaited(showQingyaCommandPalette(context, ref));
   }
 
+  bool get _isMobileRootTab {
+    final loc = widget.location;
+    return loc == '/home' ||
+        loc == '/sessions' ||
+        loc == '/devices' ||
+        loc == '/usage';
+  }
+
   void _showDesktopMonitorSheet() {
-    final c = context.qingya;
     final st = _desktopMonitor;
     unawaited(
-      showDialog<void>(
+      showQingyaAdaptiveSheet<void>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('本机内置监测端'),
-          content: SizedBox(
-            width: 420,
+        desktopMaxWidth: 440,
+        builder: (ctx) {
+          final c = ctx.qingya;
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(22, 20, 22, 20),
             child: Column(
               mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Row(
                   children: [
                     Container(
-                      width: 8,
-                      height: 8,
+                      width: 9,
+                      height: 9,
                       decoration: BoxDecoration(
                         color: st.running ? c.online : c.offline,
                         shape: BoxShape.circle,
                       ),
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 9),
                     Expanded(
                       child: Text(
-                        st.statusLabel,
+                        '本机采集服务',
                         style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
                           color: c.textPrimary,
                         ),
                       ),
                     ),
+                    Text(
+                      st.statusLabel,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        color: st.running ? c.online : c.textSecondary,
+                      ),
+                    ),
                   ],
                 ),
-                if (st.binaryPath.isNotEmpty) ...[
-                  const SizedBox(height: 10),
-                  Text(
-                    '二进制路径',
-                    style: TextStyle(fontSize: 11, color: c.textTertiary),
-                  ),
-                  const SizedBox(height: 2),
-                  SelectableText(
-                    st.binaryPath,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontFamily: 'monospace',
-                      color: c.textSecondary,
-                    ),
-                  ),
-                ],
-                if (st.configPath.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    '托管配置文件',
-                    style: TextStyle(fontSize: 11, color: c.textTertiary),
-                  ),
-                  const SizedBox(height: 2),
-                  SelectableText(
-                    st.configPath,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontFamily: 'monospace',
-                      color: c.textSecondary,
-                    ),
-                  ),
-                ],
                 if ((st.lastError ?? '').isNotEmpty) ...[
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 12),
                   Container(
-                    padding: const EdgeInsets.all(10),
+                    padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
                       color: c.confirmSoft,
-                      borderRadius: BorderRadius.circular(8),
+                      borderRadius: BorderRadius.circular(QingyaRadius.sm),
                     ),
                     child: Text(
                       st.lastError!,
-                      style: TextStyle(fontSize: 12, color: c.confirm),
+                      style: TextStyle(fontSize: 12.5, color: c.confirm),
                     ),
                   ),
                 ],
+                if (st.binaryPath.isNotEmpty || st.configPath.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  QingyaCollapsibleSection(
+                    title: '诊断信息',
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (st.binaryPath.isNotEmpty) ...[
+                          Text(
+                            '程序位置',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          SelectableText(
+                            st.binaryPath,
+                            style: qingyaMonoStyle(
+                              size: 11.5,
+                              color: c.textSecondary,
+                              tabular: false,
+                            ),
+                          ),
+                        ],
+                        if (st.configPath.isNotEmpty) ...[
+                          const SizedBox(height: 10),
+                          Text(
+                            '配置位置',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          SelectableText(
+                            st.configPath,
+                            style: qingyaMonoStyle(
+                              size: 11.5,
+                              color: c.textSecondary,
+                              tabular: false,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 18),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    TextButton(
+                      onPressed: () {
+                        Navigator.of(ctx).pop();
+                        context.go('/settings');
+                      },
+                      child: const Text('前往设置'),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.icon(
+                      onPressed: () {
+                        Navigator.of(ctx).pop();
+                        unawaited(DesktopMonitorController.instance.restart());
+                      },
+                      icon: const Icon(Icons.restart_alt_rounded, size: 16),
+                      label: const Text('重新启动'),
+                    ),
+                  ],
+                ),
               ],
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () {
-                Navigator.of(ctx).pop();
-                context.go('/settings');
-              },
-              child: const Text('前往设置'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              style: TextButton.styleFrom(foregroundColor: c.textSecondary),
-              child: const Text('关闭'),
-            ),
-            FilledButton.icon(
-              onPressed: () {
-                Navigator.of(ctx).pop();
-                unawaited(DesktopMonitorController.instance.restart());
-              },
-              icon: const Icon(Icons.restart_alt_rounded, size: 15),
-              label: const Text('立即重启'),
-              style: FilledButton.styleFrom(
-                minimumSize: const Size(0, 36),
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-              ),
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
@@ -264,7 +297,9 @@ class _MainShellState extends ConsumerState<MainShell>
     Widget shellBody;
     if (viewport != QingyaViewport.compact) {
       final collapsed =
-          viewport == QingyaViewport.medium ? true : _sidebarCollapsed;
+          _sidebarCollapsedOverride ?? (viewport == QingyaViewport.medium);
+      void toggleSidebar() =>
+          setState(() => _sidebarCollapsedOverride = !collapsed);
       shellBody = Scaffold(
         backgroundColor: c.scaffold,
         body: Row(
@@ -272,63 +307,93 @@ class _MainShellState extends ConsumerState<MainShell>
             _CollapsibleSidebar(
               index: index,
               collapsed: collapsed,
-              canToggle: viewport == QingyaViewport.expanded,
               connected: snapshot.connected,
               confirmCount: confirmCount,
               activeCount: activeCount,
               outdatedDevicesCount: outdatedDevicesCount,
               desktopMonitor: _desktopMonitor,
-              onToggle: () =>
-                  setState(() => _sidebarCollapsed = !_sidebarCollapsed),
               onTap: _onTap,
               onOpenCommandPalette: _openCommandPalette,
-              onRefreshServer: () =>
-                  unawaited(ref.read(statusRepositoryProvider.notifier).refresh()),
+              onRefreshServer: () => unawaited(
+                ref.read(statusRepositoryProvider.notifier).refresh(),
+              ),
               onTapDesktopMonitor: _showDesktopMonitorSheet,
             ),
             Expanded(
               child: ColoredBox(
                 color: c.scaffold,
-                child: widget.navigationShell,
+                child: QingyaSidebarScope(
+                  collapsed: collapsed,
+                  onToggle: toggleSidebar,
+                  child: widget.navigationShell,
+                ),
               ),
             ),
           ],
         ),
       );
     } else {
+      final showDock = _isMobileRootTab && index < 4;
+      final dockItems = <LiquidNavItem>[
+        LiquidNavItem(
+          label: _primaryDestinations[0].label,
+          icon: _primaryDestinations[0].icon,
+          activeIcon: _primaryDestinations[0].activeIcon,
+        ),
+        LiquidNavItem(
+          label: _primaryDestinations[1].label,
+          icon: _primaryDestinations[1].icon,
+          activeIcon: _primaryDestinations[1].activeIcon,
+          badgeCount: confirmCount > 0 ? confirmCount : 0,
+          badgeColor: c.confirm,
+        ),
+        LiquidNavItem(
+          label: _primaryDestinations[2].label,
+          icon: _primaryDestinations[2].icon,
+          activeIcon: _primaryDestinations[2].activeIcon,
+          badgeCount: outdatedDevicesCount,
+          badgeColor: c.working,
+        ),
+        LiquidNavItem(
+          label: _primaryDestinations[3].label,
+          icon: _primaryDestinations[3].icon,
+          activeIcon: _primaryDestinations[3].activeIcon,
+        ),
+      ];
+
       shellBody = Scaffold(
         backgroundColor: c.scaffold,
-        body: widget.navigationShell,
-        bottomNavigationBar: Container(
-          decoration: BoxDecoration(
-            color: c.card,
-            border: Border(top: BorderSide(color: c.border)),
-          ),
-          child: SafeArea(
-            top: false,
-            child: SizedBox(
-              height: 58,
-              child: Row(
-                children: [
-                  for (var i = 0; i < _destinations.length; i++)
-                    _MobileNavItem(
-                      destination: _destinations[i],
-                      selected: index == i,
-                      badgeCount: i == 1
-                          ? confirmCount
-                          : (i == 2 ? outdatedDevicesCount : 0),
-                      badgeWarning: i == 2 && outdatedDevicesCount > 0,
-                      onTap: () => _onTap(i),
+        body: Stack(
+          children: [
+            Positioned.fill(child: widget.navigationShell),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: IgnorePointer(
+                ignoring: !showDock,
+                child: AnimatedSlide(
+                  offset: showDock ? Offset.zero : const Offset(0, 1.3),
+                  duration: const Duration(milliseconds: 240),
+                  curve: Curves.easeOutCubic,
+                  child: AnimatedOpacity(
+                    opacity: showDock ? 1.0 : 0.0,
+                    duration: const Duration(milliseconds: 180),
+                    child: LiquidGlassNavBar(
+                      items: dockItems,
+                      currentIndex: index.clamp(0, 3),
+                      onTap: _onTap,
                     ),
-                ],
+                  ),
+                ),
               ),
             ),
-          ),
+          ],
         ),
       );
     }
 
-    // 全局挂载 Ctrl+K / ⌘K 快捷命令面板
+    // 全局挂载快捷键命令面板
     return Shortcuts(
       shortcuts: const <ShortcutActivator, Intent>{
         SingleActivator(LogicalKeyboardKey.keyK, control: true):
@@ -354,17 +419,78 @@ class _MainShellState extends ConsumerState<MainShell>
   }
 }
 
+const double _kSidebarCollapsedWidth = 69.0;
+const double _kSidebarExpandedWidth = 220.0;
+const double _kSidebarOuterPad = 12.0;
+const double _kSidebarIconSlot = 44.0;
+const double _kSidebarInnerExpandedWidth =
+    _kSidebarExpandedWidth - _kSidebarOuterPad * 2 - 1.0;
+
+/// 固定左侧图标槽位行：收起/展开时图标严格原地不动，仅右侧文字平滑显隐展开。
+class _SidebarFixedSlotRow extends StatelessWidget {
+  const _SidebarFixedSlotRow({
+    required this.collapsed,
+    required this.height,
+    required this.leading,
+    required this.trailing,
+  });
+
+  final bool collapsed;
+  final double height;
+  final Widget leading;
+  final Widget trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: height,
+      child: ClipRect(
+        child: OverflowBox(
+          alignment: Alignment.centerLeft,
+          minWidth: _kSidebarInnerExpandedWidth,
+          maxWidth: _kSidebarInnerExpandedWidth,
+          child: SizedBox(
+            width: _kSidebarInnerExpandedWidth,
+            height: height,
+            child: Row(
+              children: [
+                SizedBox(
+                  width: _kSidebarIconSlot,
+                  height: height,
+                  child: Center(child: leading),
+                ),
+                Expanded(
+                  child: IgnorePointer(
+                    ignoring: collapsed,
+                    child: AnimatedOpacity(
+                      opacity: collapsed ? 0.0 : 1.0,
+                      duration: const Duration(milliseconds: 160),
+                      curve: Curves.easeOut,
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 10),
+                        child: trailing,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _CollapsibleSidebar extends StatelessWidget {
   const _CollapsibleSidebar({
     required this.index,
     required this.collapsed,
-    required this.canToggle,
     required this.connected,
     required this.confirmCount,
     required this.activeCount,
     required this.outdatedDevicesCount,
     required this.desktopMonitor,
-    required this.onToggle,
     required this.onTap,
     required this.onOpenCommandPalette,
     required this.onRefreshServer,
@@ -373,13 +499,11 @@ class _CollapsibleSidebar extends StatelessWidget {
 
   final int index;
   final bool collapsed;
-  final bool canToggle;
   final bool connected;
   final int confirmCount;
   final int activeCount;
   final int outdatedDevicesCount;
   final DesktopMonitorState desktopMonitor;
-  final VoidCallback onToggle;
   final ValueChanged<int> onTap;
   final VoidCallback onOpenCommandPalette;
   final VoidCallback onRefreshServer;
@@ -388,137 +512,84 @@ class _CollapsibleSidebar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final width = collapsed ? 64.0 : 216.0;
+    final width =
+        collapsed ? _kSidebarCollapsedWidth : _kSidebarExpandedWidth;
 
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 160),
+      duration: const Duration(milliseconds: 220),
       curve: Curves.easeOutCubic,
       width: width,
       decoration: BoxDecoration(
-        color: c.card,
-        border: Border(right: BorderSide(color: c.border)),
+        color: c.canvas,
+        border: Border(right: BorderSide(color: c.hairline)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // 品牌标识与折叠按钮
+          // 品牌标识（图标原地锚定，展开仅显文字，与顶栏中心线严格齐平）
           Padding(
-            padding: EdgeInsets.fromLTRB(
-              collapsed ? 14 : 14,
-              14,
-              collapsed ? 14 : 8,
+            padding: const EdgeInsets.fromLTRB(
+              _kSidebarOuterPad,
               10,
+              _kSidebarOuterPad,
+              12,
             ),
-            child: Row(
-              mainAxisAlignment: collapsed
-                  ? MainAxisAlignment.center
-                  : MainAxisAlignment.start,
-              children: [
-                const QingyaBrandMark(size: 28),
-                if (!collapsed) ...[
-                  const SizedBox(width: 9),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '轻芽',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 14.5,
-                            fontWeight: FontWeight.w800,
-                            color: c.textPrimary,
-                            height: 1.1,
-                            letterSpacing: -0.2,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          'AGENT CONSOLE',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 9.5,
-                            fontFamily: 'monospace',
-                            fontWeight: FontWeight.w600,
-                            color: c.textTertiary,
-                            letterSpacing: 0.6,
-                            height: 1.1,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (canToggle)
-                    IconButton(
-                      tooltip: '收起侧栏',
-                      onPressed: onToggle,
-                      visualDensity: VisualDensity.compact,
-                      constraints:
-                          const BoxConstraints(minWidth: 28, minHeight: 28),
-                      padding: EdgeInsets.zero,
-                      icon: Icon(
-                        Icons.keyboard_double_arrow_left_rounded,
-                        size: 16,
-                        color: c.textTertiary,
-                      ),
-                    ),
-                ],
-              ],
+            child: _SidebarFixedSlotRow(
+              collapsed: collapsed,
+              height: 36,
+              leading: const QingyaBrandMark(size: 28),
+              trailing: Text(
+                '轻芽',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w700,
+                  color: c.textPrimary,
+                  letterSpacing: -0.2,
+                ),
+              ),
             ),
           ),
-          // 全局搜索触发条（Ctrl+K）
+          // 搜索触发条（图标原地锚定）
           Padding(
-            padding: EdgeInsets.fromLTRB(
-              collapsed ? 10 : 10,
+            padding: const EdgeInsets.fromLTRB(
+              _kSidebarOuterPad,
               0,
-              collapsed ? 10 : 10,
-              10,
+              _kSidebarOuterPad,
+              14,
             ),
             child: Tooltip(
-              message: '全局快捷搜索 (Ctrl+K)',
+              message: '快速搜索',
               child: Material(
-                color: c.surfaceSubtle,
-                borderRadius: BorderRadius.circular(8),
+                color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.78 : 0.9),
+                borderRadius: BorderRadius.circular(QingyaRadius.sm),
                 child: InkWell(
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: BorderRadius.circular(QingyaRadius.sm),
                   hoverColor: c.surfaceHover,
                   onTap: onOpenCommandPalette,
-                  child: Container(
-                    height: 32,
-                    padding: EdgeInsets.symmetric(
-                      horizontal: collapsed ? 0 : 9,
+                  child: _SidebarFixedSlotRow(
+                    collapsed: collapsed,
+                    height: 36,
+                    leading: Icon(
+                      Icons.search_rounded,
+                      size: 17,
+                      color: c.textTertiary,
                     ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: c.border),
-                    ),
-                    child: Row(
-                      mainAxisAlignment: collapsed
-                          ? MainAxisAlignment.center
-                          : MainAxisAlignment.start,
+                    trailing: Row(
                       children: [
-                        Icon(
-                          Icons.search_rounded,
-                          size: 15,
-                          color: c.textTertiary,
-                        ),
-                        if (!collapsed) ...[
-                          const SizedBox(width: 7),
-                          Expanded(
-                            child: Text(
-                              '快速搜索…',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: c.textTertiary,
-                              ),
+                        Expanded(
+                          child: Text(
+                            '搜索…',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: c.textTertiary,
                             ),
                           ),
-                          const KbdChip(label: 'Ctrl K'),
-                        ],
+                        ),
+                        const KbdChip(label: 'Ctrl K'),
                       ],
                     ),
                   ),
@@ -526,16 +597,14 @@ class _CollapsibleSidebar extends StatelessWidget {
               ),
             ),
           ),
-          Divider(height: 1, color: c.divider),
-          const SizedBox(height: 8),
-          // 导航项
+          // 4 个核心主入口 + 次级调用记录
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
+            padding: const EdgeInsets.symmetric(horizontal: _kSidebarOuterPad),
             child: Column(
               children: [
-                for (var i = 0; i < _destinations.length; i++)
+                for (var i = 0; i < _primaryDestinations.length; i++)
                   _SidebarTile(
-                    destination: _destinations[i],
+                    destination: _primaryDestinations[i],
                     selected: index == i,
                     collapsed: collapsed,
                     badgeCount: i == 1
@@ -553,58 +622,59 @@ class _CollapsibleSidebar extends StatelessWidget {
                             : null),
                     onTap: () => onTap(i),
                   ),
+                const SizedBox(height: 8),
+                Divider(height: 1, indent: 6, endIndent: 6, color: c.divider),
+                const SizedBox(height: 8),
+                _SidebarTile(
+                  destination: _secondaryDestinations[0],
+                  selected: index == 4,
+                  collapsed: collapsed,
+                  badgeCount: 0,
+                  onTap: () => onTap(4),
+                ),
               ],
             ),
           ),
           const Spacer(),
-          if (collapsed && canToggle)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 6),
-              child: Center(
-                child: IconButton(
-                  tooltip: '展开侧栏',
-                  onPressed: onToggle,
-                  visualDensity: VisualDensity.compact,
-                  icon: Icon(
-                    Icons.keyboard_double_arrow_right_rounded,
-                    size: 16,
-                    color: c.textTertiary,
-                  ),
-                ),
-              ),
-            ),
-          Divider(height: 1, color: c.divider),
-          // 底部双状态胶囊：服务端连接 + 本机内置监测端
+          // 底部：设置入口 + 异常态提示行
           Padding(
-            padding: EdgeInsets.fromLTRB(
-              collapsed ? 8 : 10,
-              10,
-              collapsed ? 8 : 10,
+            padding: const EdgeInsets.fromLTRB(
+              _kSidebarOuterPad,
+              6,
+              _kSidebarOuterPad,
               12,
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _SidebarStatusPill(
+                _SidebarTile(
+                  destination: _secondaryDestinations[1],
+                  selected: index == 5,
                   collapsed: collapsed,
-                  dotColor: connected ? c.online : c.offline,
-                  label: connected ? '服务端已连接' : '服务端未连接',
-                  tooltip: connected ? '点击立即刷新服务端状态' : '服务端连接已断开，点击重试',
-                  onTap: onRefreshServer,
+                  badgeCount: 0,
+                  onTap: () => onTap(5),
                 ),
-                if (isDesktopMonitorSupported) ...[
+                if (!connected) ...[
                   const SizedBox(height: 6),
-                  _SidebarStatusPill(
+                  _SidebarStatusNotice(
                     collapsed: collapsed,
-                    dotColor: desktopMonitor.running
-                        ? c.online
-                        : ((desktopMonitor.lastError ?? '').isNotEmpty
-                            ? c.confirm
-                            : c.offline),
-                    label: desktopMonitor.running
-                        ? '本机采集运行中'
-                        : desktopMonitor.statusLabel,
-                    tooltip: '本机内置监测端：${desktopMonitor.statusLabel}（点击查看或重启）',
+                    dotColor: c.confirm,
+                    label: '服务未连接，点击重试',
+                    tooltip: '服务连接已断开，点击重试',
+                    onTap: onRefreshServer,
+                  ),
+                ],
+                if (isDesktopMonitorSupported &&
+                    (!desktopMonitor.running ||
+                        (desktopMonitor.lastError ?? '').isNotEmpty)) ...[
+                  const SizedBox(height: 6),
+                  _SidebarStatusNotice(
+                    collapsed: collapsed,
+                    dotColor: (desktopMonitor.lastError ?? '').isNotEmpty
+                        ? c.confirm
+                        : c.working,
+                    label: desktopMonitor.statusLabel,
+                    tooltip: '本机采集：${desktopMonitor.statusLabel}',
                     onTap: onTapDesktopMonitor,
                   ),
                 ],
@@ -617,8 +687,8 @@ class _CollapsibleSidebar extends StatelessWidget {
   }
 }
 
-class _SidebarStatusPill extends StatelessWidget {
-  const _SidebarStatusPill({
+class _SidebarStatusNotice extends StatelessWidget {
+  const _SidebarStatusNotice({
     required this.collapsed,
     required this.dotColor,
     required this.label,
@@ -638,50 +708,31 @@ class _SidebarStatusPill extends StatelessWidget {
     return Tooltip(
       message: tooltip,
       child: Material(
-        color: c.surfaceSubtle,
-        borderRadius: BorderRadius.circular(8),
+        color: dotColor.withValues(alpha: c.isDark ? 0.16 : 0.10),
+        borderRadius: BorderRadius.circular(QingyaRadius.sm),
         child: InkWell(
-          borderRadius: BorderRadius.circular(8),
-          hoverColor: c.surfaceHover,
+          borderRadius: BorderRadius.circular(QingyaRadius.sm),
           onTap: onTap,
-          child: Container(
-            padding: EdgeInsets.symmetric(
-              horizontal: collapsed ? 0 : 9,
-              vertical: 7,
+          child: _SidebarFixedSlotRow(
+            collapsed: collapsed,
+            height: 34,
+            leading: Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                color: dotColor,
+                shape: BoxShape.circle,
+              ),
             ),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: c.border),
-            ),
-            child: Row(
-              mainAxisAlignment: collapsed
-                  ? MainAxisAlignment.center
-                  : MainAxisAlignment.start,
-              children: [
-                Container(
-                  width: 7,
-                  height: 7,
-                  decoration: BoxDecoration(
-                    color: dotColor,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-                if (!collapsed) ...[
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w500,
-                        color: c.textSecondary,
-                      ),
-                    ),
-                  ),
-                ],
-              ],
+            trailing: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: dotColor,
+              ),
             ),
           ),
         ),
@@ -715,84 +766,79 @@ class _SidebarTile extends StatelessWidget {
     final fg = selected ? c.textPrimary : c.textSecondary;
 
     final tile = Padding(
-      padding: const EdgeInsets.only(bottom: 2),
+      padding: const EdgeInsets.only(bottom: 3),
       child: Material(
-        color: selected ? c.surfaceSubtle : Colors.transparent,
-        borderRadius: BorderRadius.circular(6),
+        color: selected
+            ? (c.isDark
+                ? c.surfaceSubtle
+                : c.surfaceSubtle.withValues(alpha: 0.92))
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(QingyaRadius.sm),
         child: InkWell(
-          borderRadius: BorderRadius.circular(6),
-          hoverColor: c.surfaceSubtle.withValues(alpha: 0.7),
+          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          hoverColor: c.surfaceSubtle.withValues(alpha: 0.55),
           onTap: onTap,
-          child: SizedBox(
-            height: 34,
-            child: Padding(
-              padding: EdgeInsets.symmetric(horizontal: collapsed ? 0 : 10),
-              child: Row(
-                mainAxisAlignment: collapsed
-                    ? MainAxisAlignment.center
-                    : MainAxisAlignment.start,
-                children: [
-                  Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      Icon(
-                        selected ? destination.activeIcon : destination.icon,
-                        size: 18,
-                        color: fg,
-                      ),
-                      if (collapsed && badgeColor != null && badgeCount > 0)
-                        Positioned(
-                          right: -3,
-                          top: -3,
-                          child: Container(
-                            width: 7,
-                            height: 7,
-                            decoration: BoxDecoration(
-                              color: badgeColor,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                  if (!collapsed) ...[
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Text(
-                        destination.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight:
-                              selected ? FontWeight.w700 : FontWeight.w500,
-                          color: selected ? c.textPrimary : c.textSecondary,
-                        ),
+          child: _SidebarFixedSlotRow(
+            collapsed: collapsed,
+            height: 38,
+            leading: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Icon(
+                  selected ? destination.activeIcon : destination.icon,
+                  size: 19,
+                  color: fg,
+                ),
+                if (collapsed && badgeCount > 0)
+                  Positioned(
+                    right: -3,
+                    top: -3,
+                    child: Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: badgeColor ?? c.primary,
+                        shape: BoxShape.circle,
                       ),
                     ),
-                    if (badgeCount > 0)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 1.5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: badgeSoft ?? c.surfaceSubtle,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          '$badgeCount',
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w700,
-                            fontFeatures: kTabularFigures,
-                            color: badgeColor ?? c.textSecondary,
-                          ),
-                        ),
+                  ),
+              ],
+            ),
+            trailing: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    destination.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      color: fg,
+                    ),
+                  ),
+                ),
+                if (badgeCount > 0)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: badgeSoft ?? c.surfaceHover,
+                      borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                    ),
+                    child: Text(
+                      '$badgeCount',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: kTabularFigures,
+                        color: badgeColor ?? c.textSecondary,
                       ),
-                  ],
-                ],
-              ),
+                    ),
+                  ),
+              ],
             ),
           ),
         ),
@@ -803,92 +849,5 @@ class _SidebarTile extends StatelessWidget {
       return Tooltip(message: destination.label, child: tile);
     }
     return tile;
-  }
-}
-
-class _MobileNavItem extends StatelessWidget {
-  const _MobileNavItem({
-    required this.destination,
-    required this.selected,
-    required this.badgeCount,
-    this.badgeWarning = false,
-    required this.onTap,
-  });
-
-  final _NavDestination destination;
-  final bool selected;
-  final int badgeCount;
-  final bool badgeWarning;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.qingya;
-    final color = selected ? c.primary : c.navInactive;
-    final badgeBg = badgeWarning ? c.working : c.confirm;
-    return Expanded(
-      child: InkWell(
-        onTap: onTap,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Stack(
-              clipBehavior: Clip.none,
-              children: [
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 140),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: selected ? c.primarySoft : Colors.transparent,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Icon(
-                    selected ? destination.activeIcon : destination.icon,
-                    size: 19,
-                    color: color,
-                  ),
-                ),
-                if (badgeCount > 0)
-                  Positioned(
-                    right: 4,
-                    top: 0,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 1,
-                      ),
-                      decoration: BoxDecoration(
-                        color: badgeBg,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        badgeCount > 9 ? '9+' : '$badgeCount',
-                        style: const TextStyle(
-                          fontSize: 9,
-                          fontWeight: FontWeight.w700,
-                          color: Colors.white,
-                          height: 1.1,
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 2),
-            Text(
-              destination.compactLabel,
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                color: color,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 }
