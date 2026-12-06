@@ -260,7 +260,7 @@ void FlutterWindow::HandleGeometryMethodCall(
 
 HMONITOR FlutterWindow::ResolveTargetMonitor(
     const std::wstring& preferred_device, bool prefer_saved_main,
-    bool prefer_cursor) const {
+    bool prefer_cursor) {
   if (!preferred_device.empty()) {
     if (HMONITOR matched = FindMonitorByDeviceName(preferred_device)) {
       return matched;

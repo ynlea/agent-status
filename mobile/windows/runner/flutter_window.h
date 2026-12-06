@@ -35,7 +35,7 @@ class FlutterWindow : public Win32Window {
 
   HMONITOR ResolveTargetMonitor(const std::wstring& preferred_device,
                                 bool prefer_saved_main,
-                                bool prefer_cursor) const;
+                                bool prefer_cursor);
   bool CaptureMainBounds();
   bool ApplyIslandPlacement(double logical_width, double logical_height,
                             bool lock_monitor);
