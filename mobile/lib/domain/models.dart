@@ -269,13 +269,54 @@ enum AppColorPreset {
       };
 }
 
+/// 单状态通知提醒方式：关闭 / 静默（仅通知栏，不响铃不震动） / 强提醒（横幅 + 响铃震动）。
+enum NotificationLevel {
+  off,
+  silent,
+  alert;
+
+  static NotificationLevel fromStorage(
+    String? raw, {
+    NotificationLevel fallback = NotificationLevel.alert,
+  }) {
+    switch ((raw ?? '').trim().toLowerCase()) {
+      case 'off':
+        return NotificationLevel.off;
+      case 'silent':
+        return NotificationLevel.silent;
+      case 'alert':
+        return NotificationLevel.alert;
+      default:
+        return fallback;
+    }
+  }
+
+  String get storageValue => name;
+
+  bool get isEnabled => this != NotificationLevel.off;
+
+  String get labelZh => switch (this) {
+        NotificationLevel.off => '关闭',
+        NotificationLevel.silent => '静默',
+        NotificationLevel.alert => '强提醒',
+      };
+}
+
 class AppSettings {
   const AppSettings({
     this.baseUrl = '',
     this.apiKey = '',
-    this.notifyConfirm = true,
-    this.notifyWorking = true,
-    this.notifyDone = true,
+    this.notifyEnabled = true,
+    this.notifyConfirmLevel = NotificationLevel.alert,
+    this.notifyWorkingLevel = NotificationLevel.silent,
+    this.notifyDoneLevel = NotificationLevel.alert,
+    this.notifyMutedMachines = const [],
+    this.notifyMutedAgents = const [],
+    this.notifyMuteInForeground = true,
+    this.notifyDndEnabled = false,
+    this.notifyDndStartMinute = 23 * 60,
+    this.notifyDndEndMinute = 8 * 60,
+    this.notifyDndAllowConfirm = true,
     this.demoMode = false,
     this.themeMode = AppThemeMode.system,
     this.colorPreset = AppColorPreset.neutral,
@@ -285,9 +326,32 @@ class AppSettings {
 
   final String baseUrl;
   final String apiKey;
-  final bool notifyConfirm;
-  final bool notifyWorking;
-  final bool notifyDone;
+
+  /// 通知总开关（独立控制，关闭某子项不会联动关闭总开关）。
+  final bool notifyEnabled;
+
+  /// 各状态提醒等级：关闭 / 静默 / 强提醒。
+  final NotificationLevel notifyConfirmLevel;
+  final NotificationLevel notifyWorkingLevel;
+  final NotificationLevel notifyDoneLevel;
+
+  /// 屏蔽通知的设备 ID 列表（空表示全部设备开启）。
+  final List<String> notifyMutedMachines;
+
+  /// 屏蔽通知的代理渠道列表（小写 slug，空表示全部渠道开启）。
+  final List<String> notifyMutedAgents;
+
+  /// 手机端应用在前台时不弹出系统通知横幅。
+  final bool notifyMuteInForeground;
+
+  /// 夜间/定时免打扰开关及起止时间（自 00:00 起的分钟数，0..1439）。
+  final bool notifyDndEnabled;
+  final int notifyDndStartMinute;
+  final int notifyDndEndMinute;
+
+  /// 免打扰期间是否允许「需确认」穿透提醒。
+  final bool notifyDndAllowConfirm;
+
   final bool demoMode;
   final AppThemeMode themeMode;
   final AppColorPreset colorPreset;
@@ -298,27 +362,132 @@ class AppSettings {
   /// 桌面端（Windows / Linux）内置监测端进程托管开关。
   final bool desktopMonitorEnabled;
 
+  bool get notifyConfirm => notifyConfirmLevel.isEnabled;
+  bool get notifyWorking => notifyWorkingLevel.isEnabled;
+  bool get notifyDone => notifyDoneLevel.isEnabled;
+
   bool get isConfigured =>
       demoMode || (baseUrl.trim().isNotEmpty && apiKey.trim().isNotEmpty);
+
+  /// 指定状态配置的原始提醒级别（不考虑总开关与过滤规则）。
+  NotificationLevel rawLevelFor(SessionState state) => switch (state) {
+        SessionState.confirm => notifyConfirmLevel,
+        SessionState.working => notifyWorkingLevel,
+        SessionState.done => notifyDoneLevel,
+        SessionState.idle => NotificationLevel.off,
+      };
+
+  /// 判断指定时刻是否处于免打扰时段内（支持跨午夜，如 23:00–08:00）。
+  bool isInQuietHours([DateTime? now]) {
+    if (!notifyDndEnabled) return false;
+    final t = (now ?? DateTime.now()).toLocal();
+    final cur = t.hour * 60 + t.minute;
+    final start = notifyDndStartMinute.clamp(0, 1439);
+    final end = notifyDndEndMinute.clamp(0, 1439);
+    if (start == end) return true;
+    if (start < end) {
+      return cur >= start && cur < end;
+    }
+    return cur >= start || cur < end;
+  }
+
+  /// 计算一条状态变更最终应采用的提醒级别（综合总开关、设备/渠道过滤、免打扰）。
+  NotificationLevel effectiveNotificationLevel({
+    required SessionState state,
+    String machineId = '',
+    String agent = '',
+    DateTime? now,
+  }) {
+    if (!notifyEnabled) return NotificationLevel.off;
+    final base = rawLevelFor(state);
+    if (!base.isEnabled) return NotificationLevel.off;
+
+    final mid = machineId.trim();
+    if (mid.isNotEmpty && notifyMutedMachines.contains(mid)) {
+      return NotificationLevel.off;
+    }
+    final ag = agent.trim().toLowerCase();
+    if (ag.isNotEmpty &&
+        notifyMutedAgents.any((e) => e.trim().toLowerCase() == ag)) {
+      return NotificationLevel.off;
+    }
+    if (isInQuietHours(now)) {
+      if (state == SessionState.confirm && notifyDndAllowConfirm) {
+        return base;
+      }
+      return NotificationLevel.off;
+    }
+    return base;
+  }
 
   AppSettings copyWith({
     String? baseUrl,
     String? apiKey,
+    bool? notifyEnabled,
+    NotificationLevel? notifyConfirmLevel,
+    NotificationLevel? notifyWorkingLevel,
+    NotificationLevel? notifyDoneLevel,
     bool? notifyConfirm,
     bool? notifyWorking,
     bool? notifyDone,
+    List<String>? notifyMutedMachines,
+    List<String>? notifyMutedAgents,
+    bool? notifyMuteInForeground,
+    bool? notifyDndEnabled,
+    int? notifyDndStartMinute,
+    int? notifyDndEndMinute,
+    bool? notifyDndAllowConfirm,
     bool? demoMode,
     AppThemeMode? themeMode,
     AppColorPreset? colorPreset,
     bool? islandEnabled,
     bool? desktopMonitorEnabled,
   }) {
+    NotificationLevel resolveLevel(
+      NotificationLevel? explicit,
+      bool? boolFlag,
+      NotificationLevel current,
+      NotificationLevel defaultOn,
+    ) {
+      if (explicit != null) return explicit;
+      if (boolFlag != null) {
+        if (!boolFlag) return NotificationLevel.off;
+        return current.isEnabled ? current : defaultOn;
+      }
+      return current;
+    }
+
     return AppSettings(
       baseUrl: baseUrl ?? this.baseUrl,
       apiKey: apiKey ?? this.apiKey,
-      notifyConfirm: notifyConfirm ?? this.notifyConfirm,
-      notifyWorking: notifyWorking ?? this.notifyWorking,
-      notifyDone: notifyDone ?? this.notifyDone,
+      notifyEnabled: notifyEnabled ?? this.notifyEnabled,
+      notifyConfirmLevel: resolveLevel(
+        notifyConfirmLevel,
+        notifyConfirm,
+        this.notifyConfirmLevel,
+        NotificationLevel.alert,
+      ),
+      notifyWorkingLevel: resolveLevel(
+        notifyWorkingLevel,
+        notifyWorking,
+        this.notifyWorkingLevel,
+        NotificationLevel.silent,
+      ),
+      notifyDoneLevel: resolveLevel(
+        notifyDoneLevel,
+        notifyDone,
+        this.notifyDoneLevel,
+        NotificationLevel.alert,
+      ),
+      notifyMutedMachines: notifyMutedMachines ?? this.notifyMutedMachines,
+      notifyMutedAgents: notifyMutedAgents ?? this.notifyMutedAgents,
+      notifyMuteInForeground:
+          notifyMuteInForeground ?? this.notifyMuteInForeground,
+      notifyDndEnabled: notifyDndEnabled ?? this.notifyDndEnabled,
+      notifyDndStartMinute: notifyDndStartMinute ?? this.notifyDndStartMinute,
+      notifyDndEndMinute: notifyDndEndMinute ?? this.notifyDndEndMinute,
+      notifyDndAllowConfirm:
+          notifyDndAllowConfirm ?? this.notifyDndAllowConfirm,
       demoMode: demoMode ?? this.demoMode,
       themeMode: themeMode ?? this.themeMode,
       colorPreset: colorPreset ?? this.colorPreset,
@@ -360,6 +529,14 @@ class UsageMetrics {
   final bool priced;
 
   int get outputTotal => outputTokens + reasoningTokens;
+
+  /// 缓存命中率：优先使用服务端下发值，缺省时按输入构成自动兜底计算。
+  double? get effectiveCacheHitRate {
+    if (cacheHitRate != null) return cacheHitRate;
+    final den = cacheHitTokens + cacheWriteTokens + inputTokens;
+    if (den <= 0) return null;
+    return cacheHitTokens / den;
+  }
 
   factory UsageMetrics.fromJson(Map<String, dynamic> json) {
     return UsageMetrics(

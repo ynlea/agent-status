@@ -22,7 +22,8 @@ import com.qingya.qingya.R
 class Notifier(private val context: Context) {
     companion object {
         // Bump when channel defaults change — Android freezes channel settings after first create.
-        const val CHANNEL_ID = "qingya_alert_v2"
+        const val CHANNEL_ID = "qingya_alert_v3"
+        const val SILENT_CHANNEL_ID = "qingya_silent_v1"
         const val ONGOING_CHANNEL_ID = "qingya_ongoing_v2"
         private val VIBRATE_PATTERN = longArrayOf(0, 220, 120, 220)
     }
@@ -30,7 +31,7 @@ class Notifier(private val context: Context) {
     fun ensureChannel() {
         val mgr = context.getSystemService(NotificationManager::class.java) ?: return
         // Drop older channel ids so users pick up new defaults.
-        listOf("qingya_alert_v1", "qingya_ongoing_v1").forEach { id ->
+        listOf("qingya_alert_v1", "qingya_alert_v2", "qingya_ongoing_v1").forEach { id ->
             runCatching { mgr.deleteNotificationChannel(id) }
         }
 
@@ -56,6 +57,20 @@ class Notifier(private val context: Context) {
         }
         mgr.createNotificationChannel(alert)
 
+        val silent = NotificationChannel(
+            SILENT_CHANNEL_ID,
+            context.getString(R.string.qingya_silent_channel_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = context.getString(R.string.qingya_silent_channel_desc)
+            enableVibration(false)
+            enableLights(false)
+            setShowBadge(true)
+            setSound(null, null)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        mgr.createNotificationChannel(silent)
+
         val ongoing = NotificationChannel(
             ONGOING_CHANNEL_ID,
             context.getString(R.string.qingya_ongoing_channel_name),
@@ -69,7 +84,7 @@ class Notifier(private val context: Context) {
         mgr.createNotificationChannel(ongoing)
     }
 
-    fun notifyState(payload: NotificationPayload) {
+    fun notifyState(payload: NotificationPayload, silent: Boolean = false) {
         ensureChannel()
         val st = SessionState.parse(payload.state)
         if (st == SessionState.Idle) return
@@ -123,7 +138,8 @@ class Notifier(private val context: Context) {
             BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
         }.getOrNull()
 
-        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+        val channelId = if (silent) SILENT_CHANNEL_ID else CHANNEL_ID
+        val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_stat_qingya)
             .setContentTitle(title)
             .setContentText(task)
@@ -136,18 +152,23 @@ class Notifier(private val context: Context) {
             )
             .setColor(ContextCompat.getColor(context, accent))
             .setColorized(false)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(if (silent) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
-            .setVibrate(VIBRATE_PATTERN)
             .setAutoCancel(true)
-            .setOnlyAlertOnce(false)
+            .setOnlyAlertOnce(silent)
+            .setSilent(silent)
             .setContentIntent(openApp)
             .setTicker("$stateLabel · $machine")
             .setWhen(System.currentTimeMillis())
             .setShowWhen(true)
             .setNumber(1)
+
+        if (!silent) {
+            builder
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setVibrate(VIBRATE_PATTERN)
+        }
 
         if (largeIcon != null) {
             builder.setLargeIcon(largeIcon)
@@ -156,7 +177,9 @@ class Notifier(private val context: Context) {
         runCatching {
             NotificationManagerCompat.from(context).notify(notifId, builder.build())
         }
-        vibrate()
+        if (!silent) {
+            vibrate()
+        }
     }
 
     fun buildOngoing(isConnected: Boolean, detail: String): Notification {

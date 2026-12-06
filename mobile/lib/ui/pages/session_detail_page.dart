@@ -120,6 +120,8 @@ class SessionDetailPage extends ConsumerWidget {
     final totalCost = usageData?.summary.estimatedCostUsd;
     final priced = usageData?.summary.priced ?? false;
     final eventCount = usageData?.summary.eventCount ?? 0;
+    final cacheHitRate = usageData?.summary.effectiveCacheHitRate;
+    final cacheHitTokens = usageData?.summary.cacheHitTokens ?? 0;
     final durationLabel = session?.startedAt != null
         ? formatDurationShort(session!.startedAt)
         : formatDurationSeconds(meta?.durationSec ?? 0);
@@ -353,6 +355,11 @@ class SessionDetailPage extends ConsumerWidget {
                               label:
                                   '${_formatSessionStamp(meta.firstAt!)} — ${_formatSessionStamp(meta.lastAt!)}',
                             ),
+                          if (durationLabel != '—')
+                            _HeroMetaChip(
+                              icon: Icons.timer_outlined,
+                              label: '持续 $durationLabel',
+                            ),
                           if (turnCount > 0)
                             _HeroMetaChip(
                               icon: Icons.chat_bubble_outline_rounded,
@@ -409,25 +416,40 @@ class SessionDetailPage extends ConsumerWidget {
                 MetricStrip(
                   items: [
                     MetricStripItem(
-                      label: '持续时长',
-                      value: durationLabel,
-                    ),
-                    MetricStripItem(
                       label: '总用量',
                       value: formatTokens(totalTokens),
                       accent: c.primary,
+                      subtext: usageData != null && eventCount > 0
+                          ? '入 ${formatTokens(usageData.summary.inputTokens, empty: '0')} · 出 ${formatTokens(usageData.summary.outputTotal, empty: '0')}'
+                          : null,
+                    ),
+                    MetricStripItem(
+                      label: '缓存命中率',
+                      value: formatPercent(cacheHitRate),
+                      accent: cacheHitRate != null
+                          ? c.cacheRateColor(cacheHitRate)
+                          : null,
+                      progress: cacheHitRate,
+                      subtext: usageData != null && eventCount > 0
+                          ? '命中 ${formatTokens(cacheHitTokens, empty: '0')}'
+                          : null,
                     ),
                     MetricStripItem(
                       label: '估算费用',
                       value: totalCost == null
                           ? '—'
                           : formatUsd(totalCost, priced: priced),
+                      subtext: usageData != null && eventCount > 0
+                          ? (priced ? '按定价表估算' : '含未定价模型')
+                          : null,
                     ),
                     MetricStripItem(
                       label: turnCount > 0 ? '轮次 / 调用' : '调用次数',
                       value: turnCount > 0
                           ? '$turnCount / $eventCount'
                           : (eventCount > 0 ? '$eventCount' : '—'),
+                      subtext:
+                          durationLabel != '—' ? '持续 $durationLabel' : null,
                       onTap: eventCount > 0
                           ? () {
                               final targetAgent = session?.agent ??
@@ -465,12 +487,12 @@ class SessionDetailPage extends ConsumerWidget {
                   const SizedBox(height: 14),
                   DashboardCard(
                     title: '消耗趋势',
-                    trailing: usageData.summary.cacheHitRate != null
+                    trailing: cacheHitRate != null
                         ? Text(
-                            '命中 ${formatPercent(usageData.summary.cacheHitRate)}',
+                            '命中率 ${formatPercent(cacheHitRate)}',
                             style: TextStyle(
                               fontSize: 12,
-                              color: c.done,
+                              color: c.cacheRateColor(cacheHitRate),
                               fontWeight: FontWeight.w600,
                               fontFeatures: kTabularFigures,
                             ),
@@ -884,7 +906,7 @@ class _ModelBreakdownTile extends StatelessWidget {
             const SizedBox(width: 16),
             Expanded(
               child: Text(
-                '入 ${formatTokens(m.inputTokens, empty: '0')} · 出 ${formatTokens(m.outputTotal, empty: '0')} · 命中 ${formatPercent(m.cacheHitRate)}',
+                '入 ${formatTokens(m.inputTokens, empty: '0')} · 出 ${formatTokens(m.outputTotal, empty: '0')} · 命中率 ${formatPercent(m.effectiveCacheHitRate)}',
                 softWrap: true,
                 style: TextStyle(
                   fontSize: 11.5,

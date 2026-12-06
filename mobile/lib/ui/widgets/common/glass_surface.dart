@@ -682,6 +682,7 @@ Future<T?> showQingyaAdaptiveSheet<T>({
   if (wide) {
     return showDialog<T>(
       context: context,
+      useRootNavigator: true,
       barrierColor: Colors.black.withValues(alpha: 0.34),
       builder: (ctx) {
         final c = ctx.qingya;
@@ -715,6 +716,7 @@ Future<T?> showQingyaAdaptiveSheet<T>({
 
   return showModalBottomSheet<T>(
     context: context,
+    useRootNavigator: true,
     isScrollControlled: true,
     useSafeArea: true,
     backgroundColor: Colors.transparent,

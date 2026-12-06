@@ -25,32 +25,35 @@ const double kDesktopMinHeight = 620;
 /// 用量页桌面内容最大宽。
 const double kDesktopUsageMaxWidth = 1120;
 
-/// 灵动岛视觉尺寸：微胶囊常驻态 + 悬停态 + 播报态 + 迷你指挥面板。
-const double kIslandStripWidth = 168;
-const double kIslandStripHeight = 28;
-const double kIslandHoverWidth = 348;
-const double kIslandHoverHeight = 46;
-const double kIslandCardWidth = 392;
-const double kIslandCardHeightEmpty = 196;
-const double kIslandCardHeightList = 326;
-/// 通知播报：精致胶囊，边缘呼吸光，不遮挡文字。
-const double kIslandAnnounceWidth = 384;
+/// 灵动岛视觉尺寸：极简贴顶细条 + 悬停胶囊 + 播报卡片 + 迷你指挥面板。
+const double kIslandStripWidth = 96;
+const double kIslandStripHeight = 10;
+const double kIslandHoverWidth = 336;
+const double kIslandHoverHeight = 40;
+const double kIslandCardWidth = 380;
+const double kIslandCardHeightEmpty = 176;
+const double kIslandCardHeightList = 316;
+/// 通知播报：精致胶囊卡片，边缘柔和提示 + 底部进度细线。
+const double kIslandAnnounceWidth = 372;
 const double kIslandAnnounceHeight = 56;
 /// 播报展示总时长（溢出才滚 + 停留）。
 const int kIslandAnnounceSeconds = 10;
 
-/// 关窗后岛 HWND 贴内容；左右留白统一 8，保证微胶囊/展开面板水平中心一致。
-const double kIslandWindowPad = 8;
-const double kIslandWindowStripWidth = kIslandStripWidth + kIslandWindowPad * 2;
-const double kIslandWindowStripHeight = kIslandStripHeight + kIslandWindowPad * 2;
+/// 关窗后岛 HWND 贴内容：细条紧贴屏顶不遮挡标签栏，展开态预留阴影空间避免裁切。
+const double kIslandWindowPad = 10;
+const double kIslandStripWindowPadH = 6;
+const double kIslandStripWindowPadV = 4;
+const double kIslandWindowStripWidth =
+    kIslandStripWidth + kIslandStripWindowPadH * 2;
+const double kIslandWindowStripHeight =
+    kIslandStripHeight + kIslandStripWindowPadV * 2;
 const double kIslandWindowHoverWidth = kIslandHoverWidth + kIslandWindowPad * 2;
-const double kIslandWindowHoverHeight = kIslandHoverHeight + kIslandWindowPad * 2;
+const double kIslandWindowHoverHeight = kIslandHoverHeight + 16;
 const double kIslandWindowAnnounceWidth =
     kIslandAnnounceWidth + kIslandWindowPad * 2;
-const double kIslandWindowAnnounceHeight =
-    kIslandAnnounceHeight + kIslandWindowPad * 2;
+const double kIslandWindowAnnounceHeight = kIslandAnnounceHeight + 16;
 const double kIslandWindowCardWidth = kIslandCardWidth + kIslandWindowPad * 2;
-const double kIslandWindowCardHeight = kIslandCardHeightList + kIslandWindowPad * 2;
+const double kIslandWindowCardHeight = kIslandCardHeightList + 16;
 
 /// 兼容旧命名（默认细条画布）。
 const double kIslandWindowWidth = kIslandWindowStripWidth;

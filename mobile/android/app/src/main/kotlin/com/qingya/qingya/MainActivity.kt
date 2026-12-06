@@ -60,10 +60,30 @@ class MainActivity : FlutterActivity() {
                             val args = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
                             val url = argString(args, "serverUrl")
                             val key = argString(args, "apiKey")
+                            val notifyEnabled = argBool(args, "notifyEnabled", true)
                             val notifyRed = argBool(args, "notifyConfirm", true)
                             val notifyYellow = argBool(args, "notifyWorking", true)
                             val notifyGreen = argBool(args, "notifyDone", true)
-                            Log.i(TAG, "syncAndStart urlLen=${url.length} keyLen=${key.length}")
+                            val confirmLevel = MonitorConfigStore.normalizeLevel(
+                                argString(args, "notifyConfirmLevel").takeIf { it.isNotEmpty() },
+                                if (notifyRed) MonitorConfigStore.LEVEL_ALERT else MonitorConfigStore.LEVEL_OFF,
+                            )
+                            val workingLevel = MonitorConfigStore.normalizeLevel(
+                                argString(args, "notifyWorkingLevel").takeIf { it.isNotEmpty() },
+                                if (notifyYellow) MonitorConfigStore.LEVEL_SILENT else MonitorConfigStore.LEVEL_OFF,
+                            )
+                            val doneLevel = MonitorConfigStore.normalizeLevel(
+                                argString(args, "notifyDoneLevel").takeIf { it.isNotEmpty() },
+                                if (notifyGreen) MonitorConfigStore.LEVEL_ALERT else MonitorConfigStore.LEVEL_OFF,
+                            )
+                            val mutedMachines = argStringSet(args, "notifyMutedMachines", lowercase = false)
+                            val mutedAgents = argStringSet(args, "notifyMutedAgents", lowercase = true)
+                            val muteInForeground = argBool(args, "notifyMuteInForeground", true)
+                            val dndEnabled = argBool(args, "notifyDndEnabled", false)
+                            val dndStartMinute = argInt(args, "notifyDndStartMinute", 23 * 60).coerceIn(0, 1439)
+                            val dndEndMinute = argInt(args, "notifyDndEndMinute", 8 * 60).coerceIn(0, 1439)
+                            val dndAllowConfirm = argBool(args, "notifyDndAllowConfirm", true)
+                            Log.i(TAG, "syncAndStart urlLen=${url.length} keyLen=${key.length} enabled=$notifyEnabled")
                             ensureNotificationPermission(requestIfNeeded = true)
                             Notifier(this).ensureChannel()
                             MonitorConfigStore.write(
@@ -71,9 +91,17 @@ class MainActivity : FlutterActivity() {
                                 MonitorConfigStore.Config(
                                     serverUrl = url,
                                     key = key,
-                                    notifyRed = notifyRed,
-                                    notifyYellow = notifyYellow,
-                                    notifyGreen = notifyGreen,
+                                    notifyEnabled = notifyEnabled,
+                                    confirmLevel = confirmLevel,
+                                    workingLevel = workingLevel,
+                                    doneLevel = doneLevel,
+                                    mutedMachines = mutedMachines,
+                                    mutedAgents = mutedAgents,
+                                    muteInForeground = muteInForeground,
+                                    dndEnabled = dndEnabled,
+                                    dndStartMinute = dndStartMinute,
+                                    dndEndMinute = dndEndMinute,
+                                    dndAllowConfirm = dndAllowConfirm,
                                 ),
                             )
                             if (url.isNotBlank() && key.isNotBlank()) {
@@ -130,7 +158,18 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        MonitorConfigStore.setAppForeground(this, true)
         ensureMonitorFromDisk("onResume")
+    }
+
+    override fun onPause() {
+        MonitorConfigStore.setAppForeground(this, false)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        MonitorConfigStore.setAppForeground(this, false)
+        super.onDestroy()
     }
 
     override fun onRequestPermissionsResult(
@@ -223,5 +262,25 @@ class MainActivity : FlutterActivity() {
             is Number -> v.toInt() != 0
             else -> default
         }
+    }
+
+    private fun argInt(args: Map<*, *>, key: String, default: Int): Int {
+        return when (val v = args[key]) {
+            is Number -> v.toInt()
+            is String -> v.trim().toIntOrNull() ?: default
+            else -> default
+        }
+    }
+
+    private fun argStringSet(args: Map<*, *>, key: String, lowercase: Boolean): Set<String> {
+        val raw = args[key] as? Iterable<*> ?: return emptySet()
+        val out = LinkedHashSet<String>()
+        for (item in raw) {
+            val s = item?.toString()?.trim().orEmpty()
+            if (s.isNotEmpty()) {
+                out.add(if (lowercase) s.lowercase() else s)
+            }
+        }
+        return out
     }
 }

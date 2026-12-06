@@ -1172,6 +1172,7 @@ class _DeviceActionMenu extends StatelessWidget {
     final c = context.qingya;
     return PopupMenuButton<String>(
       tooltip: '更多操作',
+      useRootNavigator: true,
       onSelected: onAction,
       itemBuilder: (_) => [
         const PopupMenuItem(

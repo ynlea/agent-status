@@ -79,8 +79,8 @@ class _IslandPreviewPageState extends ConsumerState<IslandPreviewPage> {
                 compact: !wide,
                 value: _mode,
                 options: const [
-                  (0, '微胶囊'),
-                  (1, '悬停态'),
+                  (0, '精简细条'),
+                  (1, '悬停胶囊'),
                   (2, '通知播报'),
                   (3, '展开面板'),
                 ],
@@ -149,7 +149,7 @@ class _IslandPreviewPageState extends ConsumerState<IslandPreviewPage> {
                     ),
                     const SizedBox(height: 14),
                     Text(
-                      '点击上方按钮切换形态，或直接点按微胶囊体验展开',
+                      '点击上方按钮切换形态，或直接点按顶部细条体验展开',
                       textAlign: TextAlign.center,
                       style: TextStyle(
                         fontSize: 12.5,

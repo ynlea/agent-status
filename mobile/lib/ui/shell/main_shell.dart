@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_platform.dart';
+import '../../data/repo/history_repository.dart';
 import '../../data/repo/release_provider.dart';
 import '../../data/repo/status_repository.dart';
 import '../../domain/models.dart';
@@ -97,6 +98,9 @@ class _MainShellState extends ConsumerState<MainShell>
       index,
       initialLocation: index == widget.navigationShell.currentIndex,
     );
+    if (index == 0) {
+      unawaited(ref.read(historyRepositoryProvider.notifier).refresh(silent: true));
+    }
   }
 
   @override
@@ -120,6 +124,7 @@ class _MainShellState extends ConsumerState<MainShell>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(ref.read(statusRepositoryProvider.notifier).softRefresh());
+      unawaited(ref.read(historyRepositoryProvider.notifier).refresh(silent: true));
     }
   }
 

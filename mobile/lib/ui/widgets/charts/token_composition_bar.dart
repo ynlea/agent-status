@@ -397,17 +397,45 @@ class _TokenCompositionCardState extends State<TokenCompositionCard> {
       if (m.reasoningTokens > 0) ('推理', m.reasoningTokens, c.agentOpencode),
     ];
     final total = segments.fold<int>(0, (sum, e) => sum + e.$2);
+    final hitRate = m.effectiveCacheHitRate;
 
     return DashboardCard(
       title: '词元构成',
-      trailing: Text(
-        formatTokens(m.realUsage, empty: '0'),
-        style: TextStyle(
-          fontSize: 12.5,
-          fontWeight: FontWeight.w600,
-          color: c.textSecondary,
-          fontFeatures: kTabularFigures,
-        ),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (hitRate != null) ...[
+            Text(
+              '命中率 ',
+              style: TextStyle(fontSize: 12, color: c.textTertiary),
+            ),
+            Text(
+              formatPercent(hitRate),
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: c.cacheRateColor(hitRate),
+                fontFeatures: kTabularFigures,
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 7),
+              child: Text(
+                '·',
+                style: TextStyle(color: c.textTertiary),
+              ),
+            ),
+          ],
+          Text(
+            formatTokens(m.realUsage, empty: '0'),
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: c.textSecondary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+        ],
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,

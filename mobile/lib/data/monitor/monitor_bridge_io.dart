@@ -39,9 +39,20 @@ class MonitorBridge {
         <String, dynamic>{
           'serverUrl': url,
           'apiKey': key,
+          'notifyEnabled': settings.notifyEnabled,
           'notifyConfirm': settings.notifyConfirm,
           'notifyWorking': settings.notifyWorking,
           'notifyDone': settings.notifyDone,
+          'notifyConfirmLevel': settings.notifyConfirmLevel.storageValue,
+          'notifyWorkingLevel': settings.notifyWorkingLevel.storageValue,
+          'notifyDoneLevel': settings.notifyDoneLevel.storageValue,
+          'notifyMutedMachines': settings.notifyMutedMachines,
+          'notifyMutedAgents': settings.notifyMutedAgents,
+          'notifyMuteInForeground': settings.notifyMuteInForeground,
+          'notifyDndEnabled': settings.notifyDndEnabled,
+          'notifyDndStartMinute': settings.notifyDndStartMinute,
+          'notifyDndEndMinute': settings.notifyDndEndMinute,
+          'notifyDndAllowConfirm': settings.notifyDndAllowConfirm,
         },
       );
       lastError = null;

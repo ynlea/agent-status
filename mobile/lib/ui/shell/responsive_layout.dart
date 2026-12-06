@@ -110,6 +110,7 @@ Future<T?> showQingyaDetailDrawer<T>(
 
   return showGeneralDialog<T>(
     context: context,
+    useRootNavigator: true,
     barrierDismissible: true,
     barrierLabel: '关闭详情',
     barrierColor: Colors.black.withValues(alpha: 0.28),

@@ -87,6 +87,7 @@ class MoversComparisonCard extends StatelessWidget {
       required List<({String key, int curr, int prev, int delta})> items,
       required Color toneColor,
       required String emptyText,
+      required bool compact,
     }) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -123,6 +124,7 @@ class MoversComparisonCard extends StatelessWidget {
                     : '新增',
                 barRatio: (items[i].delta.abs() / maxAbsDelta).clamp(0.06, 1.0),
                 toneColor: toneColor,
+                compact: compact,
                 monoName: groupBy == 'model',
                 onTap: onTapKey == null ? null : () => onTapKey!(items[i].key),
               ),
@@ -149,6 +151,7 @@ class MoversComparisonCard extends StatelessWidget {
               builder: (context, constraints) {
                 final sideBySide = constraints.maxWidth >= 680;
                 if (!sideBySide) {
+                  final compactRow = constraints.maxWidth < 440;
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -157,6 +160,7 @@ class MoversComparisonCard extends StatelessWidget {
                         items: topRisers,
                         toneColor: c.trendUp,
                         emptyText: '本期无明显增长项',
+                        compact: compactRow,
                       ),
                       const SizedBox(height: 16),
                       Divider(height: 1, color: c.divider),
@@ -166,11 +170,13 @@ class MoversComparisonCard extends StatelessWidget {
                         items: topFallers,
                         toneColor: c.trendDown,
                         emptyText: '本期无明显回落项',
+                        compact: compactRow,
                       ),
                     ],
                   );
                 }
 
+                final colCompact = ((constraints.maxWidth - 41) / 2) < 400;
                 return IntrinsicHeight(
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -181,6 +187,7 @@ class MoversComparisonCard extends StatelessWidget {
                           items: topRisers,
                           toneColor: c.trendUp,
                           emptyText: '本期无明显增长项',
+                          compact: colCompact,
                         ),
                       ),
                       Container(
@@ -194,6 +201,7 @@ class MoversComparisonCard extends StatelessWidget {
                           items: topFallers,
                           toneColor: c.trendDown,
                           emptyText: '本期无明显回落项',
+                          compact: colCompact,
                         ),
                       ),
                     ],
@@ -213,6 +221,7 @@ class _MoverRow extends StatelessWidget {
     required this.pctText,
     required this.barRatio,
     required this.toneColor,
+    required this.compact,
     this.monoName = false,
     this.onTap,
   });
@@ -223,12 +232,50 @@ class _MoverRow extends StatelessWidget {
   final String pctText;
   final double barRatio;
   final Color toneColor;
+  final bool compact;
   final bool monoName;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final nameStyle = monoName
+        ? qingyaMonoStyle(
+            size: 12,
+            weight: FontWeight.w500,
+            color: c.textPrimary,
+            tabular: false,
+            height: 1.3,
+          )
+        : TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w500,
+            color: c.textPrimary,
+            height: 1.3,
+          );
+
+    final progressBar = SizedBox(
+      height: 2.5,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(2),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: ColoredBox(
+                color: c.surfaceSubtle.withValues(
+                  alpha: c.isDark ? 0.85 : 1.0,
+                ),
+              ),
+            ),
+            FractionallySizedBox(
+              widthFactor: barRatio,
+              child: ColoredBox(color: toneColor),
+            ),
+          ],
+        ),
+      ),
+    );
+
     return Material(
       color: Colors.transparent,
       borderRadius: BorderRadius.circular(QingyaRadius.sm),
@@ -238,86 +285,118 @@ class _MoverRow extends StatelessWidget {
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
-          child: Row(
-            children: [
-              Expanded(
-                flex: 5,
-                child: Text(
-                  name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: monoName
-                      ? qingyaMonoStyle(
-                          size: 12,
-                          weight: FontWeight.w500,
-                          color: c.textPrimary,
-                          tabular: false,
-                        )
-                      : TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
-                          color: c.textPrimary,
+          child: compact
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            name,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: nameStyle,
+                          ),
                         ),
+                        const SizedBox(width: 10),
+                        Text(
+                          deltaText,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: toneColor,
+                            fontFeatures: kTabularFigures,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Row(
+                      children: [
+                        Text(
+                          '本期 $currText',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: c.textTertiary,
+                            fontFeatures: kTabularFigures,
+                          ),
+                        ),
+                        const Spacer(),
+                        Text(
+                          pctText,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                            color: c.textSecondary,
+                            fontFeatures: kTabularFigures,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 5),
+                    progressBar,
+                  ],
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: nameStyle,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        SizedBox(
+                          width: 58,
+                          child: Text(
+                            currText,
+                            textAlign: TextAlign.right,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: c.textSecondary,
+                              fontFeatures: kTabularFigures,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 64,
+                          child: Text(
+                            deltaText,
+                            textAlign: TextAlign.right,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: toneColor,
+                              fontFeatures: kTabularFigures,
+                            ),
+                          ),
+                        ),
+                        SizedBox(
+                          width: 46,
+                          child: Text(
+                            pctText,
+                            textAlign: TextAlign.right,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.textTertiary,
+                              fontFeatures: kTabularFigures,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 5),
+                    progressBar,
+                  ],
                 ),
-              ),
-              const SizedBox(width: 8),
-              SizedBox(
-                width: 44,
-                height: 4,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(2),
-                  child: Stack(
-                    children: [
-                      Positioned.fill(child: ColoredBox(color: c.divider)),
-                      FractionallySizedBox(
-                        widthFactor: barRatio,
-                        child: ColoredBox(color: toneColor),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              SizedBox(
-                width: 56,
-                child: Text(
-                  currText,
-                  textAlign: TextAlign.right,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: c.textSecondary,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              SizedBox(
-                width: 62,
-                child: Text(
-                  deltaText,
-                  textAlign: TextAlign.right,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: toneColor,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
-              ),
-              SizedBox(
-                width: 44,
-                child: Text(
-                  pctText,
-                  textAlign: TextAlign.right,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: c.textTertiary,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
-              ),
-            ],
-          ),
         ),
       ),
     );

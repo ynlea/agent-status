@@ -164,6 +164,29 @@ class IslandController extends StateNotifier<IslandViewModel> {
     );
   }
 
+  bool _allowInIslandList(AppSettings settings, Session s) {
+    if (!settings.rawLevelFor(s.state).isEnabled) return false;
+    final mid = s.machineId.trim();
+    if (mid.isNotEmpty && settings.notifyMutedMachines.contains(mid)) {
+      return false;
+    }
+    final ag = s.agent.trim().toLowerCase();
+    if (ag.isNotEmpty &&
+        settings.notifyMutedAgents.any((e) => e.trim().toLowerCase() == ag)) {
+      return false;
+    }
+    return true;
+  }
+
+  bool _allowIslandAnnouncement(AppSettings settings, Session s) {
+    final level = settings.effectiveNotificationLevel(
+      state: s.state,
+      machineId: s.machineId,
+      agent: s.agent,
+    );
+    return level == NotificationLevel.alert;
+  }
+
   List<Session> _filteredNow() {
     final settings = _ref.read(settingsProvider);
     final snapshot = _ref.read(statusRepositoryProvider);
@@ -172,6 +195,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       notifyConfirm: settings.notifyConfirm,
       notifyWorking: settings.notifyWorking,
       notifyDone: settings.notifyDone,
+      allowSession: (s) => _allowInIslandList(settings, s),
     );
   }
 
@@ -217,6 +241,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       notifyConfirm: settings.notifyConfirm,
       notifyWorking: settings.notifyWorking,
       notifyDone: settings.notifyDone,
+      allowSession: (s) => _allowInIslandList(settings, s),
     );
 
     if (!enabled) {
@@ -245,6 +270,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
         notifyConfirm: settings.notifyConfirm,
         notifyWorking: settings.notifyWorking,
         notifyDone: settings.notifyDone,
+        allowSession: (s) => _allowIslandAnnouncement(settings, s),
       );
 
       // 仅主窗隐藏（岛/托盘）时上岛播报；主窗打开时只更新基线

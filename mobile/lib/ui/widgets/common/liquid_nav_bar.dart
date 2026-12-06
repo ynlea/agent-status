@@ -7,7 +7,7 @@ import 'package:flutter/services.dart';
 import '../../../theme/qingya_theme.dart';
 
 /// 手机端滚动页底部安全留白（确保最后一项能完整滚出悬浮毛玻璃底栏上方）。
-const double kFloatingDockClearance = 104.0;
+const double kFloatingDockClearance = 84.0;
 
 class LiquidNavItem {
   const LiquidNavItem({
@@ -142,17 +142,17 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
 
     return Padding(
       padding: EdgeInsets.fromLTRB(
-        20,
+        28,
         0,
-        20,
-        math.max(14.0, bottomInset + 8.0),
+        28,
+        math.max(10.0, bottomInset + 4.0),
       ),
       child: Center(
         heightFactor: 1.0,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 400),
+          constraints: const BoxConstraints(maxWidth: 316),
           child: Container(
-            height: 64,
+            height: 52,
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(QingyaRadius.pill),
               boxShadow: c.floatingShadow,
@@ -162,7 +162,7 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
               child: BackdropFilter(
                 filter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
                 child: Container(
-                  padding: const EdgeInsets.all(5),
+                  padding: const EdgeInsets.all(4),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(QingyaRadius.pill),
                     color: c.isDark
@@ -372,40 +372,40 @@ class _LiquidNavSlot extends StatelessWidget {
                     scale: scale,
                     child: Icon(
                       proximity > 0.5 ? item.activeIcon : item.icon,
-                      size: 21,
+                      size: 18.5,
                       color: fg,
                     ),
                   ),
                   if (item.badgeCount > 0)
                     Positioned(
-                      right: -6,
-                      top: -3,
+                      right: -5,
+                      top: -2,
                       child: Container(
-                        width: 8,
-                        height: 8,
+                        width: 7,
+                        height: 7,
                         decoration: BoxDecoration(
                           color: item.badgeColor ?? c.confirm,
                           shape: BoxShape.circle,
                           border: Border.all(
                             color: c.isDark ? c.card : Colors.white,
-                            width: 1.4,
+                            width: 1.3,
                           ),
                         ),
                       ),
                     ),
                 ],
               ),
-              const SizedBox(height: 3),
+              const SizedBox(height: 2),
               Text(
                 item.label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 10.5,
+                  fontSize: 10,
                   fontWeight:
                       selected ? FontWeight.w600 : FontWeight.w500,
                   color: fg,
-                  height: 1.1,
+                  height: 1.05,
                 ),
               ),
             ],
