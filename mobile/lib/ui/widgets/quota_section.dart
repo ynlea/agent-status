@@ -21,6 +21,25 @@ void navigateToQuotas(BuildContext context) {
   }
 }
 
+/// 手机端顶栏统一的订阅额度图标入口（存在低额度或登录过期时自动亮起红点提醒）。
+class QuotaHeaderIconButton extends ConsumerWidget {
+  const QuotaHeaderIconButton({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.qingya;
+    final hasAlert =
+        ref.watch(quotaRepositoryProvider).lowOrExpired().isNotEmpty;
+    return QingyaHeaderIconButton(
+      icon: Icons.donut_large_rounded,
+      tooltip: '订阅额度',
+      badgeDot: hasAlert,
+      badgeColor: c.confirm,
+      onTap: () => navigateToQuotas(context),
+    );
+  }
+}
+
 /// 打开单个代理订阅额度的明细弹层（支持远程触发即时刷新）。
 Future<void> showQuotaDetailSheet({
   required BuildContext context,
@@ -512,16 +531,16 @@ class _QuotaBucketBar extends StatelessWidget {
                         borderRadius: BorderRadius.circular(QingyaRadius.pill),
                       ),
                     ),
-                    if (fillW > 0)
-                      Container(
-                        width: fillW,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          color: barColor,
-                          borderRadius:
-                              BorderRadius.circular(QingyaRadius.pill),
-                        ),
+                    AnimatedContainer(
+                      duration: const Duration(milliseconds: 360),
+                      curve: Curves.easeOutCubic,
+                      width: fillW,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: barColor,
+                        borderRadius: BorderRadius.circular(QingyaRadius.pill),
                       ),
+                    ),
                     // 匀速消耗参考刻度线：当前剩余低于该刻度线意味着消耗偏快。
                     if (expectedFrac != null &&
                         expectedFrac > 0.02 &&

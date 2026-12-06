@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../data/repo/quota_repository.dart';
 import '../../data/repo/session_history_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_events_repository.dart';
@@ -22,6 +21,7 @@ import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/interactive_stat_tiles.dart';
 import '../widgets/common/liquid_nav_bar.dart';
+import '../widgets/common/skeleton.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/quota_section.dart';
 
@@ -436,11 +436,7 @@ class _UsagePageState extends ConsumerState<UsagePage> {
 
     Widget buildBody() {
       if (snap.loading && m == null) {
-        return const ChartSurface(
-          height: 320,
-          isLoading: true,
-          child: SizedBox.shrink(),
-        );
+        return const QingyaUsageSkeleton();
       }
       if (snap.error != null && m == null) {
         return DashboardCard(
@@ -668,13 +664,38 @@ class _UsagePageState extends ConsumerState<UsagePage> {
       );
     }
 
+    final mobileQueryBar = Row(
+      children: [
+        Expanded(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: rangeToggle,
+          ),
+        ),
+        const SizedBox(width: 8),
+        QingyaHeaderIconButton(
+          icon: Icons.filter_list_rounded,
+          tooltip: '筛选',
+          badgeDot: activeFilterCount > 0,
+          badgeColor: c.primary,
+          onTap: () => _showFilterSheet(
+            q: q,
+            machines: machines,
+            agentOptions: agentOptions,
+            machineValue: machineValue,
+            agentValue: agentValue,
+          ),
+        ),
+      ],
+    );
+
     final scrollBody = SingleChildScrollView(
       physics: const AlwaysScrollableScrollPhysics(
         parent: BouncingScrollPhysics(),
       ),
       padding: EdgeInsets.fromLTRB(
         wide ? 24 : 16,
-        16,
+        wide ? 16 : 12,
         wide ? 24 : 16,
         wide ? 32 : kFloatingDockClearance,
       ),
@@ -682,7 +703,23 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         alignment: Alignment.topCenter,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1360),
-          child: buildBody(),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (!wide) ...[
+                mobileQueryBar,
+                const SizedBox(height: 12),
+              ],
+              QingyaFadeSwitcher(
+                child: KeyedSubtree(
+                  key: ValueKey(
+                    '${snap.loading && m == null}|${m == null || m.eventCount == 0}|${q.preset.name}|$machineValue|$agentValue',
+                  ),
+                  child: buildBody(),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -711,23 +748,20 @@ class _UsagePageState extends ConsumerState<UsagePage> {
                   ),
                 ),
               ],
-              if (!wide)
+              if (!wide) const QuotaHeaderIconButton(),
+              if (wide)
+                QingyaHeaderActionPill(
+                  label: '记录',
+                  icon: Icons.receipt_long_outlined,
+                  onTap: () => _openRecords(q),
+                )
+              else
                 QingyaHeaderIconButton(
-                  icon: Icons.donut_large_rounded,
-                  tooltip: '订阅额度',
-                  badgeDot: ref
-                      .watch(quotaRepositoryProvider)
-                      .lowOrExpired()
-                      .isNotEmpty,
-                  badgeColor: c.confirm,
-                  onTap: () => navigateToQuotas(context),
+                  icon: Icons.receipt_long_outlined,
+                  tooltip: '调用记录',
+                  onTap: () => _openRecords(q),
                 ),
-              QingyaHeaderActionPill(
-                label: '记录',
-                icon: Icons.receipt_long_outlined,
-                onTap: () => _openRecords(q),
-              ),
-              if (!expanded)
+              if (wide && !expanded)
                 QingyaHeaderIconButton(
                   icon: Icons.filter_list_rounded,
                   tooltip: '筛选',
@@ -741,31 +775,31 @@ class _UsagePageState extends ConsumerState<UsagePage> {
                     agentValue: agentValue,
                   ),
                 ),
-              QingyaHeaderIconButton(
-                icon: Icons.refresh_rounded,
-                tooltip: '刷新',
-                loading: snap.loading,
-                onTap: () {
-                  unawaited(
-                    ref
-                        .read(usageRepositoryProvider.notifier)
-                        .refresh(forceNetwork: true),
-                  );
-                },
-              ),
+              if (wide)
+                QingyaHeaderIconButton(
+                  icon: Icons.refresh_rounded,
+                  tooltip: '刷新',
+                  loading: snap.loading,
+                  onTap: () {
+                    unawaited(
+                      ref
+                          .read(usageRepositoryProvider.notifier)
+                          .refresh(forceNetwork: true),
+                    );
+                  },
+                ),
             ],
-            bottom: expanded
-                ? null
-                : SingleChildScrollView(
+            bottom: (wide && !expanded)
+                ? SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     child: rangeToggle,
-                  ),
+                  )
+                : null,
           ),
           Expanded(
             child: wide
                 ? scrollBody
-                : RefreshIndicator(
-                    color: c.textPrimary,
+                : QingyaRefreshIndicator(
                     onRefresh: () => ref
                         .read(usageRepositoryProvider.notifier)
                         .refresh(forceNetwork: true),

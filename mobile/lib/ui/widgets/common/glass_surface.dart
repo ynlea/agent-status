@@ -1,10 +1,91 @@
+import 'dart:async';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
+
+/// 移动端轻点选触感反馈（分段切换、筛选胶囊、顶栏按钮等，仅在触屏设备生效）。
+void qingyaHapticSelection() {
+  if (kIsWeb) return;
+  if (defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS) {
+    unawaited(HapticFeedback.selectionClick());
+  }
+}
+
+/// 移动端轻冲击触感反馈（下拉刷新触发等，仅在触屏设备生效）。
+void qingyaHapticLight() {
+  if (kIsWeb) return;
+  if (defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS) {
+    unawaited(HapticFeedback.lightImpact());
+  }
+}
+
+/// 全站统一风格的下拉刷新容器（适配深浅色主题浮层底色，并附带轻触感反馈）。
+class QingyaRefreshIndicator extends StatelessWidget {
+  const QingyaRefreshIndicator({
+    super.key,
+    required this.onRefresh,
+    required this.child,
+  });
+
+  final Future<void> Function() onRefresh;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return RefreshIndicator(
+      color: c.textPrimary,
+      backgroundColor: c.cardElevated,
+      displacement: 34,
+      strokeWidth: 2.2,
+      onRefresh: () {
+        qingyaHapticLight();
+        return onRefresh();
+      },
+      child: child,
+    );
+  }
+}
+
+/// 顶部对齐的轻淡入淡出切换容器（避免内容高度变化时的居中跳动）。
+class QingyaFadeSwitcher extends StatelessWidget {
+  const QingyaFadeSwitcher({
+    super.key,
+    required this.child,
+    this.duration = const Duration(milliseconds: 220),
+  });
+
+  final Widget child;
+  final Duration duration;
+
+  @override
+  Widget build(BuildContext context) {
+    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    return AnimatedSwitcher(
+      duration: disableAnim ? Duration.zero : duration,
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      layoutBuilder: (currentChild, previousChildren) {
+        return Stack(
+          alignment: Alignment.topCenter,
+          children: [
+            ...previousChildren,
+            if (currentChild != null) currentChild,
+          ],
+        );
+      },
+      child: child,
+    );
+  }
+}
 
 /// 现代通透毛玻璃容器：背景高斯模糊 + 半透明柔光底色 + 精致顶部高光边。
 class GlassSurface extends StatelessWidget {
@@ -159,50 +240,61 @@ class QingyaHeaderIconButton extends StatelessWidget {
     final compact = !isWideLayout(context);
     final size = compact ? 40.0 : 34.0;
 
-    final btn = SizedBox(
-      width: size,
-      height: size,
-      child: Material(
-        color: highlighted
-            ? c.textPrimary
-            : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.72 : 0.78),
-        borderRadius: BorderRadius.circular(QingyaRadius.pill),
-        child: InkWell(
+    final VoidCallback? handleTap = loading || onTap == null
+        ? null
+        : () {
+            if (compact) qingyaHapticSelection();
+            onTap!();
+          };
+
+    final btn = QingyaTapScale(
+      onTap: handleTap,
+      pressedScale: 0.94,
+      child: SizedBox(
+        width: size,
+        height: size,
+        child: Material(
+          color: highlighted
+              ? c.textPrimary
+              : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.72 : 0.78),
           borderRadius: BorderRadius.circular(QingyaRadius.pill),
-          onTap: loading ? null : onTap,
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              if (loading)
-                SizedBox(
-                  width: 15,
-                  height: 15,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 1.8,
-                    color: highlighted ? c.card : c.textPrimary,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(QingyaRadius.pill),
+            onTap: handleTap,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                if (loading)
+                  SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: highlighted ? c.card : c.textPrimary,
+                    ),
+                  )
+                else
+                  Icon(
+                    icon,
+                    size: compact ? 19 : 17,
+                    color: highlighted ? c.card : c.textSecondary,
                   ),
-                )
-              else
-                Icon(
-                  icon,
-                  size: compact ? 19 : 17,
-                  color: highlighted ? c.card : c.textSecondary,
-                ),
-              if (badgeDot && !loading)
-                Positioned(
-                  right: compact ? 8 : 6,
-                  top: compact ? 8 : 6,
-                  child: Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      color: badgeColor ?? c.confirm,
-                      shape: BoxShape.circle,
-                      border: Border.all(color: c.card, width: 1.2),
+                if (badgeDot && !loading)
+                  Positioned(
+                    right: compact ? 8 : 6,
+                    top: compact ? 8 : 6,
+                    child: Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: badgeColor ?? c.confirm,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: c.card, width: 1.2),
+                      ),
                     ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -272,8 +364,8 @@ class QingyaHeaderActionPill extends StatelessWidget {
 }
 
 /// 全站统一半透明吸顶页头：
-/// - 手机端去掉重复品牌标与“已连接”胶囊，只留简洁标题与必要操作图标（支持右上角直达设置）
-/// - 桌面端与手机端统一留白与毛玻璃质感，可选附带第二行精简工具条
+/// - 手机端保持单行等高纯图标风格（最多 2～3 个操作按钮，最右侧支持直达设置）
+/// - 桌面端与手机端统一留白与毛玻璃质感，宽屏按需附带第二行精简工具条
 class QingyaGlassHeader extends StatelessWidget {
   const QingyaGlassHeader({
     super.key,
@@ -324,56 +416,61 @@ class QingyaGlassHeader extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              if (showSidebarToggle) ...[
-                _SidebarBreadcrumbToggle(
-                  collapsed: sidebar.collapsed,
-                  onTap: sidebar.onToggle,
-                ),
-                Container(
-                  width: 1,
-                  height: 16,
-                  margin: const EdgeInsets.symmetric(horizontal: 10),
-                  color: c.border,
-                ),
-              ],
-              if (leading != null) ...[
-                leading!,
-                const SizedBox(width: 6),
-              ],
-              Expanded(
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Flexible(
-                      child: Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: showSidebarToggle ? 16.5 : (wide ? 19 : 21),
-                          fontWeight:
-                              showSidebarToggle ? FontWeight.w600 : FontWeight.w700,
-                          color: c.textPrimary,
-                          letterSpacing: -0.3,
-                          height: 1.15,
+          ConstrainedBox(
+            constraints: BoxConstraints(minHeight: wide ? 34 : 40),
+            child: Row(
+              children: [
+                if (showSidebarToggle) ...[
+                  _SidebarBreadcrumbToggle(
+                    collapsed: sidebar.collapsed,
+                    onTap: sidebar.onToggle,
+                  ),
+                  Container(
+                    width: 1,
+                    height: 16,
+                    margin: const EdgeInsets.symmetric(horizontal: 10),
+                    color: c.border,
+                  ),
+                ],
+                if (leading != null) ...[
+                  leading!,
+                  const SizedBox(width: 6),
+                ],
+                Expanded(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize:
+                                showSidebarToggle ? 16.5 : (wide ? 19 : 21),
+                            fontWeight: showSidebarToggle
+                                ? FontWeight.w600
+                                : FontWeight.w700,
+                            color: c.textPrimary,
+                            letterSpacing: -0.3,
+                            height: 1.15,
+                          ),
                         ),
                       ),
-                    ),
-                    if (titleTrailing != null) ...[
-                      const SizedBox(width: 8),
-                      titleTrailing!,
+                      if (titleTrailing != null) ...[
+                        const SizedBox(width: 8),
+                        titleTrailing!,
+                      ],
                     ],
-                  ],
+                  ),
                 ),
-              ),
-              if (effectiveActions.isNotEmpty) const SizedBox(width: 10),
-              for (var i = 0; i < effectiveActions.length; i++) ...[
-                if (i > 0) const SizedBox(width: 8),
-                effectiveActions[i],
+                if (effectiveActions.isNotEmpty) const SizedBox(width: 10),
+                for (var i = 0; i < effectiveActions.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 8),
+                  effectiveActions[i],
+                ],
               ],
-            ],
+            ),
           ),
           if (bottom != null) ...[
             const SizedBox(height: 10),

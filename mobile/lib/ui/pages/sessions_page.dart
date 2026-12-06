@@ -14,6 +14,7 @@ import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/liquid_nav_bar.dart';
+import '../widgets/common/skeleton.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/session_card.dart';
 import 'session_detail_page.dart';
@@ -658,8 +659,7 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
               child: listContent,
             ),
           )
-        : RefreshIndicator(
-            color: c.textPrimary,
+        : QingyaRefreshIndicator(
             onRefresh: () =>
                 ref.read(statusRepositoryProvider.notifier).refresh(),
             child: listContent,
@@ -673,19 +673,27 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
             title: '会话',
             showMobileSettings: true,
             actions: [
-              QingyaHeaderActionPill(
-                label: '历史',
-                icon: Icons.history_rounded,
-                onTap: _openHistoryPage,
-              ),
-              QingyaHeaderIconButton(
-                icon: Icons.refresh_rounded,
-                tooltip: '刷新',
-                loading: status.loading,
-                onTap: () => unawaited(
-                  ref.read(statusRepositoryProvider.notifier).refresh(),
+              if (wide)
+                QingyaHeaderActionPill(
+                  label: '历史',
+                  icon: Icons.history_rounded,
+                  onTap: _openHistoryPage,
+                )
+              else
+                QingyaHeaderIconButton(
+                  icon: Icons.history_rounded,
+                  tooltip: '历史会话',
+                  onTap: _openHistoryPage,
                 ),
-              ),
+              if (wide)
+                QingyaHeaderIconButton(
+                  icon: Icons.refresh_rounded,
+                  tooltip: '刷新',
+                  loading: status.loading,
+                  onTap: () => unawaited(
+                    ref.read(statusRepositoryProvider.notifier).refresh(),
+                  ),
+                ),
             ],
           ),
           Expanded(child: scrollBody),
@@ -1173,12 +1181,25 @@ class _SessionHistoryListPageState
             ],
           ),
         ],
-        const SizedBox(height: 16),
+        if (!wide && hist.total > 0 && hist.items.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2),
+            child: Text(
+              '共 ${hist.total} 条历史会话',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                fontFeatures: kTabularFigures,
+                color: c.textTertiary,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+        ] else
+          const SizedBox(height: 16),
         if (hist.loading && hist.items.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 56),
-            child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
-          )
+          const QingyaListSkeleton(itemCount: 5)
         else if (hist.error != null && hist.items.isEmpty)
           DashboardCard(
             child: EmptyState(
@@ -1340,8 +1361,7 @@ class _SessionHistoryListPageState
               child: listContent,
             ),
           )
-        : RefreshIndicator(
-            color: c.textPrimary,
+        : QingyaRefreshIndicator(
             onRefresh: () =>
                 ref.read(sessionHistoryRepositoryProvider.notifier).refresh(),
             child: listContent,
@@ -1364,7 +1384,7 @@ class _SessionHistoryListPageState
                 }
               },
             ),
-            titleTrailing: hist.total > 0
+            titleTrailing: wide && hist.total > 0
                 ? Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 8,
@@ -1386,16 +1406,17 @@ class _SessionHistoryListPageState
                   )
                 : null,
             actions: [
-              QingyaHeaderIconButton(
-                icon: Icons.refresh_rounded,
-                tooltip: '刷新',
-                loading: hist.loading,
-                onTap: () => unawaited(
-                  ref
-                      .read(sessionHistoryRepositoryProvider.notifier)
-                      .refresh(),
+              if (wide)
+                QingyaHeaderIconButton(
+                  icon: Icons.refresh_rounded,
+                  tooltip: '刷新',
+                  loading: hist.loading,
+                  onTap: () => unawaited(
+                    ref
+                        .read(sessionHistoryRepositoryProvider.notifier)
+                        .refresh(),
+                  ),
                 ),
-              ),
             ],
           ),
           Expanded(child: scrollBody),

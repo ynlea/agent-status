@@ -15,6 +15,7 @@ import '../shell/responsive_layout.dart';
 import '../widgets/charts/token_composition_bar.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
+import '../widgets/common/skeleton.dart';
 import '../widgets/empty_state.dart';
 import 'session_detail_page.dart';
 
@@ -441,9 +442,9 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
 
     Widget buildRecordsSection() {
       if (state.loading && state.items.isEmpty) {
-        return const Padding(
-          padding: EdgeInsets.symmetric(vertical: 56),
-          child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+        return QingyaListSkeleton(
+          itemCount: 5,
+          showMetricsStrip: state.summary == null,
         );
       }
       if (state.error != null && state.items.isEmpty) {
@@ -560,7 +561,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
       ),
       padding: EdgeInsets.fromLTRB(
         wide ? 24 : 16,
-        16,
+        wide ? 16 : 12,
         wide ? 24 : 16,
         36,
       ),
@@ -571,6 +572,35 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (!wide) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: rangeToggle,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    QingyaHeaderIconButton(
+                      icon: Icons.filter_list_rounded,
+                      tooltip: '筛选',
+                      badgeDot: extraFilterCount > 0,
+                      badgeColor: c.primary,
+                      onTap: () => _showFilterSheet(
+                        q: q,
+                        machines: machines,
+                        agentOptions: agentOptions,
+                        modelOptions: modelOptions,
+                        machineValue: machineValue,
+                        agentValue: agentValue,
+                        modelValue: modelValue,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+              ],
               Row(
                 children: [
                   Expanded(
@@ -673,6 +703,45 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                   ],
                 ),
               ],
+              if (!wide && state.initialized) ...[
+                const SizedBox(height: 10),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                  child: Row(
+                    children: [
+                      Text(
+                        '共 ${formatCompactInt(state.total)} 条记录',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          fontFeatures: kTabularFigures,
+                          color: c.textTertiary,
+                        ),
+                      ),
+                      if (wsConnected &&
+                          q.range != UsageEventsRange.custom) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          width: 6,
+                          height: 6,
+                          decoration: BoxDecoration(
+                            color: c.done,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          '实时同步',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: c.textTertiary,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
               if (state.summary != null) ...[
                 const SizedBox(height: 14),
                 buildMetricsStrip(),
@@ -711,7 +780,15 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                 ),
               ],
               const SizedBox(height: 14),
-              buildRecordsSection(),
+              QingyaFadeSwitcher(
+                duration: const Duration(milliseconds: 200),
+                child: KeyedSubtree(
+                  key: ValueKey(
+                    '${state.loading && state.items.isEmpty}|${state.items.isEmpty}|${q.range.name}|$machineValue|$agentValue|$modelValue',
+                  ),
+                  child: buildRecordsSection(),
+                ),
+              ),
               if (state.items.isNotEmpty) ...[
                 const SizedBox(height: 18),
                 Center(
@@ -771,7 +848,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                     },
                   )
                 : null,
-            titleTrailing: state.initialized
+            titleTrailing: wide && state.initialized
                 ? Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -812,42 +889,43 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                 : null,
             actions: [
               if (expanded) rangeToggle,
-              QingyaHeaderIconButton(
-                icon: Icons.filter_list_rounded,
-                tooltip: '筛选',
-                badgeDot: extraFilterCount > 0,
-                badgeColor: c.primary,
-                onTap: () => _showFilterSheet(
-                  q: q,
-                  machines: machines,
-                  agentOptions: agentOptions,
-                  modelOptions: modelOptions,
-                  machineValue: machineValue,
-                  agentValue: agentValue,
-                  modelValue: modelValue,
+              if (wide)
+                QingyaHeaderIconButton(
+                  icon: Icons.filter_list_rounded,
+                  tooltip: '筛选',
+                  badgeDot: extraFilterCount > 0,
+                  badgeColor: c.primary,
+                  onTap: () => _showFilterSheet(
+                    q: q,
+                    machines: machines,
+                    agentOptions: agentOptions,
+                    modelOptions: modelOptions,
+                    machineValue: machineValue,
+                    agentValue: agentValue,
+                    modelValue: modelValue,
+                  ),
                 ),
-              ),
-              QingyaHeaderIconButton(
-                icon: Icons.refresh_rounded,
-                tooltip: '刷新',
-                loading: state.loading,
-                onTap: () => ref
-                    .read(usageEventsRepositoryProvider.notifier)
-                    .refresh(forceFacets: true),
-              ),
+              if (wide)
+                QingyaHeaderIconButton(
+                  icon: Icons.refresh_rounded,
+                  tooltip: '刷新',
+                  loading: state.loading,
+                  onTap: () => ref
+                      .read(usageEventsRepositoryProvider.notifier)
+                      .refresh(forceFacets: true),
+                ),
             ],
-            bottom: expanded
-                ? null
-                : SingleChildScrollView(
+            bottom: (wide && !expanded)
+                ? SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     child: rangeToggle,
-                  ),
+                  )
+                : null,
           ),
           Expanded(
             child: wide
                 ? scrollBody
-                : RefreshIndicator(
-                    color: c.textPrimary,
+                : QingyaRefreshIndicator(
                     onRefresh: () => ref
                         .read(usageEventsRepositoryProvider.notifier)
                         .refresh(forceFacets: true),
