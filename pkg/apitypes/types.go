@@ -87,12 +87,14 @@ type Session struct {
 }
 
 type ReportRequest struct {
-	MachineID   string    `json:"machine_id"`
-	MachineName string    `json:"machine_name"`
-	Platform    string    `json:"platform"`          // linux | windows
-	Version     string    `json:"version,omitempty"` // monitor binary version
-	Sessions    []Session `json:"sessions"`
-	ReportedAt  time.Time `json:"reported_at"`
+	MachineID    string    `json:"machine_id"`
+	MachineName  string    `json:"machine_name"`
+	Platform     string    `json:"platform"`                // linux | windows
+	Arch         string    `json:"arch,omitempty"`          // monitor GOARCH (e.g. amd64, arm64)
+	Version      string    `json:"version,omitempty"`       // monitor binary version
+	BinarySHA256 string    `json:"binary_sha256,omitempty"` // lowercase hex sha256 of monitor binary
+	Sessions     []Session `json:"sessions"`
+	ReportedAt   time.Time `json:"reported_at"`
 	// FullSnapshot marks this report as the machine's complete session set:
 	// sessions absent from it are pruned. Realtime/partial reporters (e.g. the
 	// pi extension) send false so they upsert their session without deleting
@@ -101,12 +103,14 @@ type ReportRequest struct {
 }
 
 type Machine struct {
-	MachineID   string    `json:"machine_id"`
-	MachineName string    `json:"machine_name"`
-	Platform    string    `json:"platform"`
-	Version     string    `json:"version,omitempty"` // last reported monitor version
-	Online      bool      `json:"online"`
-	LastSeenAt  time.Time `json:"last_seen_at"`
+	MachineID    string    `json:"machine_id"`
+	MachineName  string    `json:"machine_name"`
+	Platform     string    `json:"platform"`
+	Arch         string    `json:"arch,omitempty"`          // last reported monitor GOARCH
+	Version      string    `json:"version,omitempty"`       // last reported monitor version
+	BinarySHA256 string    `json:"binary_sha256,omitempty"` // last reported monitor binary sha256
+	Online       bool      `json:"online"`
+	LastSeenAt   time.Time `json:"last_seen_at"`
 }
 
 type HistoryEntry struct {

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -20,6 +21,8 @@ import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/prototype_widgets.dart';
 
+enum _UpdateDialogAction { cancel, proceed, redownload }
+
 /// 设置页：统一半透明吸顶页头，桌面端居中限宽，技术诊断信息默认折叠收纳。
 class SettingsPage extends ConsumerStatefulWidget {
   const SettingsPage({super.key});
@@ -38,6 +41,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   bool _cancelDownload = false;
   double? _downloadProgress;
   String? _updateHint;
+  String? _cachedInstallerPath;
+  String? _cachedUpdateTag;
+  AppUpdateCheckResult? _cachedUpdateResult;
 
   Future<void> _refreshMonitorLabel() async {
     final s = ref.read(settingsProvider);
@@ -84,45 +90,151 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         return;
       }
       if (!result.hasUpdate) {
-        setState(() => _updateHint = '已是最新（${result.tag}）');
+        setState(() {
+          _updateHint = '已是最新（${result.tag}）';
+          _cachedInstallerPath = null;
+          _cachedUpdateTag = null;
+          _cachedUpdateResult = null;
+        });
         return;
       }
       if (result.apkUrl == null || result.apkUrl!.isEmpty) {
         setState(() => _updateHint = '发现 ${result.tag}，但未找到安装包');
         return;
       }
-      setState(() => _updateHint = '发现 ${result.tag}');
-      final go = await showQingyaAdaptiveSheet<bool>(
+      final cachedPath = await _updater.findCachedInstaller(
+        tag: result.tag,
+        expectedSize: result.assetSize,
+      );
+      if (!mounted) return;
+      setState(() {
+        _updateHint = cachedPath != null
+            ? '已下载 ${result.tag}（可直接安装）'
+            : '发现 ${result.tag}';
+        _cachedUpdateResult = result;
+        if (cachedPath != null) {
+          _cachedInstallerPath = cachedPath;
+          _cachedUpdateTag = result.tag;
+        }
+      });
+      final action = await showQingyaAdaptiveSheet<_UpdateDialogAction>(
         context: context,
-        desktopMaxWidth: 440,
+        desktopMaxWidth: 500,
         builder: (ctx) {
           final c = ctx.qingya;
           final notes = result.releaseNotes.isEmpty
-              ? '当前版本 ${result.localVersion}，是否下载并安装新版本？'
-              : result.releaseNotes.length > 420
-                  ? '${result.releaseNotes.substring(0, 420)}…'
-                  : result.releaseNotes;
+              ? '当前版本 `${result.localVersion}`，是否下载并安装新版本？'
+              : result.releaseNotes;
+          final maxNotesH =
+              (MediaQuery.sizeOf(ctx).height * 0.45).clamp(180.0, 400.0);
           return Padding(
             padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(
-                  '发现新版本 ${result.tag}',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: c.textPrimary,
-                  ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '发现新版本 ${result.tag}',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                    ),
+                    if (cachedPath != null)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.doneSoft,
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.pill),
+                        ),
+                        child: Text(
+                          '已下载',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: c.done,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
                 const SizedBox(height: 10),
-                Text(
-                  notes,
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: c.textSecondary,
-                    height: 1.5,
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: maxNotesH),
+                  child: SingleChildScrollView(
+                    physics: const BouncingScrollPhysics(),
+                    child: MarkdownBody(
+                      data: notes,
+                      selectable: true,
+                      softLineBreak: true,
+                      styleSheet: MarkdownStyleSheet(
+                        p: TextStyle(
+                          fontSize: 13,
+                          height: 1.55,
+                          color: c.textSecondary,
+                        ),
+                        h1: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                        h2: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                        h3: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                        strong: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                        code: qingyaMonoStyle(
+                          size: 12,
+                          color: c.primaryDark,
+                          tabular: false,
+                        ).copyWith(backgroundColor: c.primarySoft),
+                        codeblockDecoration: BoxDecoration(
+                          color: c.surfaceSubtle,
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.sm),
+                        ),
+                        codeblockPadding: const EdgeInsets.all(10),
+                        blockquote: TextStyle(
+                          fontSize: 12.5,
+                          height: 1.5,
+                          color: c.textTertiary,
+                        ),
+                        blockquoteDecoration: BoxDecoration(
+                          border: Border(
+                            left: BorderSide(color: c.primary, width: 3),
+                          ),
+                        ),
+                        blockquotePadding:
+                            const EdgeInsets.fromLTRB(10, 4, 0, 4),
+                        listBullet: TextStyle(
+                          fontSize: 13,
+                          color: c.textSecondary,
+                        ),
+                        horizontalRuleDecoration: BoxDecoration(
+                          border: Border(
+                            top: BorderSide(color: c.divider, width: 1),
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
                 const SizedBox(height: 18),
@@ -130,13 +242,23 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
                     TextButton(
-                      onPressed: () => Navigator.pop(ctx, false),
+                      onPressed: () =>
+                          Navigator.pop(ctx, _UpdateDialogAction.cancel),
                       child: const Text('稍后'),
                     ),
+                    if (cachedPath != null) ...[
+                      const SizedBox(width: 6),
+                      TextButton(
+                        onPressed: () =>
+                            Navigator.pop(ctx, _UpdateDialogAction.redownload),
+                        child: const Text('重新下载'),
+                      ),
+                    ],
                     const SizedBox(width: 8),
                     FilledButton(
-                      onPressed: () => Navigator.pop(ctx, true),
-                      child: const Text('下载安装'),
+                      onPressed: () =>
+                          Navigator.pop(ctx, _UpdateDialogAction.proceed),
+                      child: Text(cachedPath != null ? '直接安装' : '下载安装'),
                     ),
                   ],
                 ),
@@ -145,8 +267,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           );
         },
       );
-      if (go == true && mounted) {
-        await _downloadAndInstall(result);
+      if (!mounted) return;
+      if (action == _UpdateDialogAction.proceed) {
+        if (cachedPath != null) {
+          await _installFromPath(cachedPath, result.tag);
+        } else {
+          await _downloadAndInstall(result);
+        }
+      } else if (action == _UpdateDialogAction.redownload) {
+        await _downloadAndInstall(result, forceRedownload: true);
       }
     } catch (e) {
       if (!mounted) return;
@@ -156,19 +285,41 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
   }
 
-  Future<void> _downloadAndInstall(AppUpdateCheckResult result) async {
+  Future<void> _installFromPath(String path, String tag) async {
+    setState(() {
+      _updateHint = '正在打开安装…';
+      _cachedInstallerPath = path;
+      _cachedUpdateTag = tag;
+    });
+    try {
+      await _updater.installApk(path);
+      if (!mounted) return;
+      setState(() => _updateHint = '已调起系统安装（安装包已保留）');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _updateHint = '$e');
+    }
+  }
+
+  Future<void> _downloadAndInstall(
+    AppUpdateCheckResult result, {
+    bool forceRedownload = false,
+  }) async {
     final url = result.apkUrl;
     if (url == null || url.isEmpty) return;
     setState(() {
       _downloading = true;
       _cancelDownload = false;
       _downloadProgress = 0;
-      _updateHint = '下载中…';
+      _updateHint = forceRedownload ? '正在重新下载…' : '下载中…';
+      _cachedUpdateResult = result;
     });
     try {
       final file = await _updater.downloadApk(
         url: url,
         tag: result.tag,
+        expectedSize: result.assetSize,
+        forceRedownload: forceRedownload,
         isCancelled: () => _cancelDownload,
         onProgress: (received, total) {
           if (!mounted) return;
@@ -187,13 +338,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         },
       );
       if (!mounted) return;
+      // 落盘成功后立即记录缓存路径，若拉起系统安装器失败（如首次需授予未知来源权限）可直接复用安装。
       setState(() {
         _downloadProgress = 1;
+        _cachedInstallerPath = file.path;
+        _cachedUpdateTag = result.tag;
         _updateHint = '正在打开安装…';
       });
       await _updater.installApk(file.path);
       if (!mounted) return;
-      setState(() => _updateHint = '已调起系统安装');
+      setState(() => _updateHint = '已调起系统安装（安装包已保留）');
     } catch (e) {
       if (!mounted) return;
       setState(() => _updateHint = '$e');
@@ -1101,6 +1255,78 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       ),
                     ),
                   ],
+                ),
+              ),
+            if (!_downloading &&
+                _cachedInstallerPath != null &&
+                _cachedUpdateTag != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 16, 12),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: c.surfaceSubtle.withValues(alpha: 0.75),
+                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                    border: Border.all(color: c.hairline),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.install_mobile_rounded,
+                        size: 17,
+                        color: c.done,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '安装包已就绪（$_cachedUpdateTag）',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
+                            color: c.textPrimary,
+                          ),
+                        ),
+                      ),
+                      if (_cachedUpdateResult != null) ...[
+                        TextButton(
+                          onPressed: _checkingUpdate
+                              ? null
+                              : () => unawaited(
+                                    _downloadAndInstall(
+                                      _cachedUpdateResult!,
+                                      forceRedownload: true,
+                                    ),
+                                  ),
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            minimumSize: const Size(0, 32),
+                          ),
+                          child: const Text('重下', style: TextStyle(fontSize: 12)),
+                        ),
+                        const SizedBox(width: 4),
+                      ],
+                      FilledButton(
+                        onPressed: _checkingUpdate
+                            ? null
+                            : () => unawaited(
+                                  _installFromPath(
+                                    _cachedInstallerPath!,
+                                    _cachedUpdateTag!,
+                                  ),
+                                ),
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          minimumSize: const Size(0, 32),
+                        ),
+                        child: const Text('直接安装', style: TextStyle(fontSize: 12)),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             if (settings.demoMode) ...[

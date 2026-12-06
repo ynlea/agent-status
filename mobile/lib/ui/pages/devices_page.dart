@@ -170,16 +170,51 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       case 'delete':
         await showDeleteMachineDialog(context, ref, machine);
       case 'upgrade':
+        if (latestRel != null) {
+          final eval = evaluateMonitorUpgrade(machine, latestRel);
+          if (!eval.needsUpgrade) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  eval.hasDigestVerified
+                      ? '${machine.machineName} 已是最新版本（${eval.targetTag}，校验一致），无需更新'
+                      : '${machine.machineName} 已是最新版本（${eval.targetTag}），无需更新',
+                ),
+              ),
+            );
+            return;
+          }
+          final desc = switch (eval.status) {
+            MonitorUpgradeStatus.digestMismatch =>
+              '版本号同为 ${eval.targetTag}，但程序校验和不一致（本机 ${eval.shortLocalSha} / 官方 ${eval.shortRemoteSha}），是否覆盖同步并自动重启？',
+            MonitorUpgradeStatus.devOrUnknown =>
+              '当前版本为 ${eval.currentVersion.isEmpty ? '未知' : eval.currentVersion}，将更新至正式版 ${eval.targetTag} 并在完成后自动重启。',
+            _ => '将从 ${eval.currentVersion} 更新至 ${eval.targetTag} 并在完成后自动重启。',
+          };
+          await _runSingleMonitorOp(
+            machine: machine,
+            type: 'self_update',
+            payload: {
+              if (eval.targetTag.isNotEmpty) 'target_version': eval.targetTag,
+              if (eval.remoteSha256.isNotEmpty) 'sha256': eval.remoteSha256,
+            },
+            confirmTitle: eval.status == MonitorUpgradeStatus.digestMismatch
+                ? '同步官方构建 · ${machine.machineName}'
+                : '升级 ${machine.machineName}',
+            confirmDesc: desc,
+            okLabel: eval.status == MonitorUpgradeStatus.digestMismatch
+                ? '覆盖同步'
+                : '立即升级',
+            successMsg: '升级指令已发送，设备正在重启',
+          );
+          return;
+        }
         await _runSingleMonitorOp(
           machine: machine,
           type: 'self_update',
-          payload: {
-            if (latestRel != null && latestRel.tag.isNotEmpty)
-              'target_version': latestRel.tag,
-          },
+          payload: const {},
           confirmTitle: '升级 ${machine.machineName}',
-          confirmDesc:
-              '将更新至 ${latestRel?.tag ?? '最新版本'} 并在完成后自动重启。',
+          confirmDesc: '将更新至最新版本并在完成后自动重启。',
           okLabel: '立即升级',
           successMsg: '升级指令已发送，设备正在重启',
         );
@@ -310,11 +345,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     final outdatedOnline = latestRel == null
         ? const <Machine>[]
         : machines
-            .where(
-              (m) =>
-                  m.online &&
-                  isMonitorVersionOutdated(m.version, latestRel.tag),
-            )
+            .where((m) => isMachineUpgradeAvailable(m, latestRel))
             .toList();
 
     final listContent = ListView(
@@ -539,12 +570,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                         showActivityCol: showActivityCol,
                         maxTodayUsage: maxTodayUsage,
                         latestTag: latestRel?.tag,
-                        isOutdated: latestRel != null &&
-                            machines[i].online &&
-                            isMonitorVersionOutdated(
-                              machines[i].version,
-                              latestRel.tag,
-                            ),
+                        isOutdated:
+                            isMachineUpgradeAvailable(machines[i], latestRel),
                         onTap: () => _openDevice(context, machines[i]),
                         onAction: (act) =>
                             _handleRowAction(act, machines[i], latestRel),
@@ -568,12 +595,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                   hourly12: hourly12Map[machines[i].machineId] ?? const [],
                   maxTodayUsage: maxTodayUsage,
                   latestTag: latestRel?.tag,
-                  isOutdated: latestRel != null &&
-                      machines[i].online &&
-                      isMonitorVersionOutdated(
-                        machines[i].version,
-                        latestRel.tag,
-                      ),
+                  isOutdated:
+                      isMachineUpgradeAvailable(machines[i], latestRel),
                   onTap: () => _openDevice(context, machines[i]),
                   onAction: (act) =>
                       _handleRowAction(act, machines[i], latestRel),
@@ -1311,22 +1334,66 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
     }
     setState(() {
       _remoteBusy = true;
-      _remoteHint = '正在检查最新版本…';
+      _remoteHint = '正在检查最新版本与校验和…';
     });
     try {
-      final latest = await client.fetchLatestRelease();
+      // 强制刷新服务端缓存的 Release 元数据，同时静默同步最新设备状态以获取最新版本号与校验和。
+      final latest = await client.fetchLatestRelease(refresh: true);
+      await ref.read(statusRepositoryProvider.notifier).softRefresh();
       if (!mounted) return;
-      final currentVer = (machine?.version ?? '').trim();
-      final targetTag = latest.tag.isNotEmpty ? latest.tag : latest.version;
+      Machine? freshMachine = machine;
+      for (final m in ref.read(statusRepositoryProvider).machines) {
+        if (m.machineId == widget.machineId) {
+          freshMachine = m;
+          break;
+        }
+      }
+      if (freshMachine == null) {
+        _showSnack('未找到设备信息');
+        return;
+      }
+      final eval = evaluateMonitorUpgrade(freshMachine, latest);
+      if (!eval.needsUpgrade) {
+        final msg = eval.hasDigestVerified
+            ? '已是最新版本（${eval.targetTag}，文件校验一致），无需更新'
+            : '已是最新版本（${eval.targetTag}），无需更新';
+        _showSnack(msg);
+        return;
+      }
+
+      final dialogTitle = switch (eval.status) {
+        MonitorUpgradeStatus.digestMismatch => '检测到构建差异',
+        MonitorUpgradeStatus.devOrUnknown => '升级至正式版',
+        _ => '发现新版本',
+      };
+      final dialogContent = switch (eval.status) {
+        MonitorUpgradeStatus.digestMismatch =>
+          '版本号同为 ${eval.targetTag}，但程序文件校验和与官方发布包不一致：\n'
+              '· 当前设备：${eval.shortLocalSha}\n'
+              '· 官方构建：${eval.shortRemoteSha}\n\n'
+              '覆盖同步完成后该设备监测端会自动重启。',
+        MonitorUpgradeStatus.devOrUnknown =>
+          '当前版本：${eval.currentVersion.isEmpty ? '未知' : eval.currentVersion}（非正式发行版本）\n'
+              '目标版本：${eval.targetTag}'
+              '${eval.shortRemoteSha.isNotEmpty ? '\n官方校验：${eval.shortRemoteSha}' : ''}\n\n'
+              '升级完成后该设备监测端会自动重启。',
+        _ =>
+          '当前版本：${eval.currentVersion}\n'
+              '目标版本：${eval.targetTag}'
+              '${eval.shortRemoteSha.isNotEmpty ? '\n官方校验：${eval.shortRemoteSha}' : ''}\n\n'
+              '升级完成后该设备监测端会自动重启。',
+      };
+      final actionLabel = switch (eval.status) {
+        MonitorUpgradeStatus.digestMismatch => '覆盖同步',
+        MonitorUpgradeStatus.devOrUnknown => '升级至正式版',
+        _ => '立即升级',
+      };
+
       final confirm = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('远程升级'),
-          content: Text(
-            '当前版本：${currentVer.isEmpty ? '未知' : currentVer}\n'
-            '目标版本：$targetTag\n\n'
-            '升级完成后该设备监测端会自动重启。',
-          ),
+          title: Text(dialogTitle),
+          content: Text(dialogContent),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(ctx).pop(false),
@@ -1334,27 +1401,31 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
             ),
             FilledButton(
               onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('立即升级'),
+              child: Text(actionLabel),
             ),
           ],
         ),
       );
       if (confirm != true || !mounted) return;
 
-      setState(() => _remoteHint = '正在升级至 $targetTag…');
+      setState(() => _remoteHint = '正在升级至 ${eval.targetTag}…');
       final cmd = await client.runMonitorCommand(
         machineId: widget.machineId,
         type: 'self_update',
-        payload: {'target_version': targetTag},
+        payload: {
+          if (eval.targetTag.isNotEmpty) 'target_version': eval.targetTag,
+          if (eval.remoteSha256.isNotEmpty) 'sha256': eval.remoteSha256,
+        },
         timeout: const Duration(seconds: 120),
       );
       if (!mounted) return;
       if (cmd.isSuccess) {
-        _showSnack('升级成功（$targetTag），设备正在重启');
+        _showSnack('升级成功（${eval.targetTag}），设备正在重启');
         unawaited(
           Future<void>.delayed(const Duration(seconds: 3), () {
             if (mounted) {
               unawaited(ref.read(statusRepositoryProvider.notifier).refresh());
+              ref.invalidate(latestReleaseProvider);
             }
           }),
         );
@@ -1640,10 +1711,10 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
 
     final title = machine?.machineName ?? widget.machineId;
     final online = machine?.online == true;
-    final isOutdated = latestRel != null &&
-        machine != null &&
-        online &&
-        isMonitorVersionOutdated(machine.version, latestRel.tag);
+    final upgradeEval = (latestRel != null && machine != null && online)
+        ? evaluateMonitorUpgrade(machine, latestRel)
+        : null;
+    final isOutdated = upgradeEval?.needsUpgrade == true;
     final deviceUsage = deviceUsageAsync.valueOrNull;
 
     final weekGroups = deviceUsage?.weekTrend.groups ?? const [];
@@ -1732,51 +1803,61 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
               physics: const BouncingScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 36),
               children: [
-                // 远程管理操作卡
+                // 远程管理操作卡（4 格紧凑横排操作条，避免手机端 2×2 换行浪费空间）
                 DashboardCard(
                   title: '远程管理',
                   subtitle: _remoteHint ??
                       (online
-                          ? (isOutdated
-                              ? '发现新版本 ${latestRel.tag}'
-                              : '${platformDisplayName(machine?.platform)} · ${(machine?.version ?? '').isNotEmpty ? machine!.version : '在线'}')
+                          ? (isOutdated && upgradeEval != null
+                              ? (upgradeEval.status ==
+                                      MonitorUpgradeStatus.digestMismatch
+                                  ? '版本号同为 ${upgradeEval.targetTag}，检测到构建差异'
+                                  : '发现可更新版本 ${upgradeEval.targetTag}')
+                              : '${platformDisplayName(machine?.platform)}${(machine?.arch ?? '').isNotEmpty ? ' · ${machine!.arch}' : ''} · ${(machine?.version ?? '').isNotEmpty ? machine!.version : '在线'}')
                           : '设备当前离线'),
-                  child: Wrap(
-                    spacing: 10,
-                    runSpacing: 10,
+                  child: Row(
                     children: [
-                      FilledButton.icon(
-                        onPressed: (!online || _remoteBusy)
-                            ? null
-                            : () => _handleRemoteUpgrade(machine),
-                        icon: const Icon(
-                          Icons.system_update_alt_rounded,
-                          size: 16,
+                      Expanded(
+                        child: _DeviceQuickActionTile(
+                          icon: Icons.system_update_alt_rounded,
+                          label: isOutdated
+                              ? (upgradeEval?.status ==
+                                      MonitorUpgradeStatus.digestMismatch
+                                  ? '同步构建'
+                                  : '立即升级')
+                              : '检查升级',
+                          highlighted: isOutdated,
+                          badgeDot: isOutdated,
+                          enabled: online && !_remoteBusy,
+                          onTap: () => _handleRemoteUpgrade(machine),
                         ),
-                        label: Text(
-                          isOutdated ? '升级至 ${latestRel.tag}' : '检查升级',
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _DeviceQuickActionTile(
+                          icon: Icons.tune_rounded,
+                          label: '采集设置',
+                          enabled: online && !_remoteBusy,
+                          onTap: () => _handleRemoteConfig(machine),
                         ),
                       ),
-                      OutlinedButton.icon(
-                        onPressed: (!online || _remoteBusy)
-                            ? null
-                            : () => _handleRemoteConfig(machine),
-                        icon: const Icon(Icons.tune_rounded, size: 16),
-                        label: const Text('采集设置'),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _DeviceQuickActionTile(
+                          icon: Icons.hub_outlined,
+                          label: '状态接入',
+                          enabled: online && !_remoteBusy,
+                          onTap: () => _handleRemoteStatusConfig(machine),
+                        ),
                       ),
-                      OutlinedButton.icon(
-                        onPressed: (!online || _remoteBusy)
-                            ? null
-                            : () => _handleRemoteStatusConfig(machine),
-                        icon: const Icon(Icons.hub_outlined, size: 16),
-                        label: const Text('状态接入'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: (!online || _remoteBusy)
-                            ? null
-                            : _handleRemoteRescan,
-                        icon: const Icon(Icons.refresh_rounded, size: 16),
-                        label: const Text('重新扫描'),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _DeviceQuickActionTile(
+                          icon: Icons.refresh_rounded,
+                          label: '重新扫描',
+                          enabled: online && !_remoteBusy,
+                          onTap: _handleRemoteRescan,
+                        ),
                       ),
                     ],
                   ),
@@ -1899,8 +1980,17 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                       _DeviceTechRow(label: '设备编号', value: widget.machineId),
                       _DeviceTechRow(
                         label: '系统平台',
-                        value: platformDisplayName(machine?.platform),
+                        value: (machine?.arch ?? '').isNotEmpty
+                            ? '${platformDisplayName(machine?.platform)} (${machine!.arch})'
+                            : platformDisplayName(machine?.platform),
                       ),
+                      if ((machine?.binarySha256 ?? '').isNotEmpty)
+                        _DeviceTechRow(
+                          label: '程序校验',
+                          value: machine!.binarySha256.length >= 12
+                              ? machine.binarySha256.substring(0, 12)
+                              : machine.binarySha256,
+                        ),
                       _DeviceTechRow(
                         label: '最近心跳',
                         value: formatRelativeTime(
@@ -1916,6 +2006,89 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _DeviceQuickActionTile extends StatelessWidget {
+  const _DeviceQuickActionTile({
+    required this.icon,
+    required this.label,
+    required this.enabled,
+    required this.onTap,
+    this.highlighted = false,
+    this.badgeDot = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool enabled;
+  final VoidCallback onTap;
+  final bool highlighted;
+  final bool badgeDot;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final bg = highlighted && enabled
+        ? c.primarySoft
+        : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.65 : 0.85);
+    final borderColor = highlighted && enabled
+        ? c.primary.withValues(alpha: 0.35)
+        : c.hairline;
+    final fg = !enabled
+        ? c.textTertiary.withValues(alpha: 0.55)
+        : (highlighted ? c.primary : c.textPrimary);
+
+    return Material(
+      color: bg,
+      borderRadius: BorderRadius.circular(QingyaRadius.sm),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+        onTap: enabled ? onTap : null,
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            border: Border.all(color: borderColor),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Icon(icon, size: 19, color: fg),
+                  if (badgeDot && enabled)
+                    Positioned(
+                      right: -4,
+                      top: -3,
+                      child: Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          color: c.working,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 5),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: highlighted ? FontWeight.w600 : FontWeight.w500,
+                  color: fg,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

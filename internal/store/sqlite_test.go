@@ -412,3 +412,36 @@ func TestSQLiteDeleteMachineCascadesAllTables(t *testing.T) {
 		t.Fatalf("leftover rows: session_projects=%d usage_hourly_rollups=%d", spCount, hourlyCount)
 	}
 }
+
+func TestSQLiteMachineArchAndBinarySHA256Preserved(t *testing.T) {
+	s, err := NewSQLite(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	sha := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	s.ApplyReport(apitypes.ReportRequest{
+		MachineID:    "m-sha",
+		MachineName:  "Box",
+		Platform:     "linux",
+		Arch:         "AMD64",
+		Version:      "v0.7.0",
+		BinarySHA256: "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+		ReportedAt:   time.Now().UTC(),
+	})
+	// 模拟不带 version/arch/binary_sha256 的局部上报，不应覆盖已有元数据。
+	s.ApplyReport(apitypes.ReportRequest{
+		MachineID:   "m-sha",
+		MachineName: "Box",
+		Platform:    "linux",
+		ReportedAt:  time.Now().UTC(),
+	})
+	list := s.ListMachines()
+	if len(list) != 1 {
+		t.Fatalf("machines=%+v, want 1", list)
+	}
+	if list[0].Arch != "amd64" || list[0].BinarySHA256 != sha || list[0].Version != "v0.7.0" {
+		t.Fatalf("got machine=%+v, want arch=amd64 version=v0.7.0 sha=%s", list[0], sha)
+	}
+}

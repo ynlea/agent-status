@@ -8,6 +8,7 @@ import 'package:go_router/go_router.dart';
 import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/repo/history_repository.dart';
+import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
 import '../../data/repo/status_repository.dart';
 import '../../domain/models.dart';
@@ -54,6 +55,11 @@ const _primaryDestinations = <_NavDestination>[
 ];
 
 const _secondaryDestinations = <_NavDestination>[
+  _NavDestination(
+    label: '订阅额度',
+    icon: Icons.donut_large_outlined,
+    activeIcon: Icons.donut_large_rounded,
+  ),
   _NavDestination(
     label: '调用记录',
     icon: Icons.receipt_long_outlined,
@@ -125,6 +131,7 @@ class _MainShellState extends ConsumerState<MainShell>
     if (state == AppLifecycleState.resumed) {
       unawaited(ref.read(statusRepositoryProvider.notifier).softRefresh());
       unawaited(ref.read(historyRepositoryProvider.notifier).refresh(silent: true));
+      unawaited(ref.read(quotaRepositoryProvider.notifier).refresh(silent: true));
     }
   }
 
@@ -284,6 +291,7 @@ class _MainShellState extends ConsumerState<MainShell>
     final index = widget.navigationShell.currentIndex;
     final snapshot = ref.watch(statusRepositoryProvider);
     final latestRel = ref.watch(latestReleaseProvider).valueOrNull;
+    final quotaAlertCount = ref.watch(quotaRepositoryProvider).lowOrExpired().length;
 
     final confirmCount = snapshot.activeSessions
         .where((s) => s.state == SessionState.confirm)
@@ -292,11 +300,7 @@ class _MainShellState extends ConsumerState<MainShell>
     final outdatedDevicesCount = latestRel == null
         ? 0
         : snapshot.machines
-            .where(
-              (m) =>
-                  m.online &&
-                  isMonitorVersionOutdated(m.version, latestRel.tag),
-            )
+            .where((m) => isMachineUpgradeAvailable(m, latestRel))
             .length;
 
     Widget shellBody;
@@ -316,6 +320,7 @@ class _MainShellState extends ConsumerState<MainShell>
               confirmCount: confirmCount,
               activeCount: activeCount,
               outdatedDevicesCount: outdatedDevicesCount,
+              quotaAlertCount: quotaAlertCount,
               desktopMonitor: _desktopMonitor,
               onTap: _onTap,
               onOpenCommandPalette: _openCommandPalette,
@@ -495,6 +500,7 @@ class _CollapsibleSidebar extends StatelessWidget {
     required this.confirmCount,
     required this.activeCount,
     required this.outdatedDevicesCount,
+    required this.quotaAlertCount,
     required this.desktopMonitor,
     required this.onTap,
     required this.onOpenCommandPalette,
@@ -508,6 +514,7 @@ class _CollapsibleSidebar extends StatelessWidget {
   final int confirmCount;
   final int activeCount;
   final int outdatedDevicesCount;
+  final int quotaAlertCount;
   final DesktopMonitorState desktopMonitor;
   final ValueChanged<int> onTap;
   final VoidCallback onOpenCommandPalette;
@@ -634,8 +641,17 @@ class _CollapsibleSidebar extends StatelessWidget {
                   destination: _secondaryDestinations[0],
                   selected: index == 4,
                   collapsed: collapsed,
-                  badgeCount: 0,
+                  badgeCount: quotaAlertCount,
+                  badgeColor: quotaAlertCount > 0 ? c.confirm : null,
+                  badgeSoft: quotaAlertCount > 0 ? c.confirmSoft : null,
                   onTap: () => onTap(4),
+                ),
+                _SidebarTile(
+                  destination: _secondaryDestinations[1],
+                  selected: index == 5,
+                  collapsed: collapsed,
+                  badgeCount: 0,
+                  onTap: () => onTap(5),
                 ),
               ],
             ),
@@ -653,11 +669,11 @@ class _CollapsibleSidebar extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 _SidebarTile(
-                  destination: _secondaryDestinations[1],
-                  selected: index == 5,
+                  destination: _secondaryDestinations[2],
+                  selected: index == 6,
                   collapsed: collapsed,
                   badgeCount: 0,
-                  onTap: () => onTap(5),
+                  onTap: () => onTap(6),
                 ),
                 if (!connected) ...[
                   const SizedBox(height: 6),

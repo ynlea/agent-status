@@ -205,3 +205,37 @@ func TestMemoryDeleteMachineCascadesAllData(t *testing.T) {
 		t.Fatalf("m2 quotas=%+v, want 1 quota & 1 diag", q2)
 	}
 }
+
+func TestMemoryMachineArchAndBinarySHA256Preserved(t *testing.T) {
+	m := NewMemory(20)
+	sha := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	m.ApplyReport(apitypes.ReportRequest{
+		MachineID:    "m-sha",
+		MachineName:  "Box",
+		Platform:     "linux",
+		Arch:         "arm64",
+		Version:      "v0.7.0",
+		BinarySHA256: sha,
+		ReportedAt:   time.Now().UTC(),
+	})
+	// 用量上报与无元数据局部上报不应清空已有版本/架构/摘要。
+	m.ApplyUsageReport(apitypes.UsageReportRequest{
+		MachineID:   "m-sha",
+		MachineName: "Box",
+		Platform:    "linux",
+		ReportedAt:  time.Now().UTC(),
+	})
+	m.ApplyReport(apitypes.ReportRequest{
+		MachineID:   "m-sha",
+		MachineName: "Box",
+		Platform:    "linux",
+		ReportedAt:  time.Now().UTC(),
+	})
+	list := m.ListMachines()
+	if len(list) != 1 {
+		t.Fatalf("machines=%+v, want 1", list)
+	}
+	if list[0].Arch != "arm64" || list[0].BinarySHA256 != sha || list[0].Version != "v0.7.0" {
+		t.Fatalf("got machine=%+v, want arch=arm64 version=v0.7.0 sha=%s", list[0], sha)
+	}
+}

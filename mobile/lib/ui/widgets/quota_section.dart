@@ -12,6 +12,46 @@ import '../shell/responsive_layout.dart';
 import 'common/dashboard_card.dart';
 import 'common/glass_surface.dart';
 
+/// 跳转到独立的订阅额度页（桌面端走侧栏分支，手机端推入顶层页）。
+void navigateToQuotas(BuildContext context) {
+  if (isWideLayout(context)) {
+    context.go('/quotas');
+  } else {
+    context.push('/mobile-quotas');
+  }
+}
+
+/// 打开单个代理订阅额度的明细弹层（支持远程触发即时刷新）。
+Future<void> showQuotaDetailSheet({
+  required BuildContext context,
+  required WidgetRef ref,
+  required MergedAgentQuota merged,
+  required DateTime now,
+}) async {
+  final primary = merged.primary;
+  await showQingyaAdaptiveSheet<void>(
+    context: context,
+    desktopMaxWidth: 500,
+    builder: (ctx) {
+      return _QuotaDetailSheet(
+        merged: merged,
+        now: now,
+        onTriggerRefresh: primary.machineOnline
+            ? () async {
+                Navigator.of(ctx).pop();
+                await ref
+                    .read(quotaRepositoryProvider.notifier)
+                    .triggerRemoteRefresh(
+                      primary.machineId,
+                      agent: primary.agent,
+                    );
+              }
+            : null,
+      );
+    },
+  );
+}
+
 String formatQuotaCountdown(DateTime? resetsAt, DateTime now, {String fallback = ''}) {
   if (resetsAt == null) return fallback;
   final diff = resetsAt.difference(now);
@@ -90,27 +130,11 @@ class _SubscriptionQuotaSectionState
   }
 
   Future<void> _showQuotaDetail(MergedAgentQuota merged) async {
-    final primary = merged.primary;
-    await showQingyaAdaptiveSheet<void>(
+    await showQuotaDetailSheet(
       context: context,
-      desktopMaxWidth: 500,
-      builder: (ctx) {
-        return _QuotaDetailSheet(
-          merged: merged,
-          now: _now,
-          onTriggerRefresh: primary.machineOnline
-              ? () async {
-                  Navigator.of(ctx).pop();
-                  await ref
-                      .read(quotaRepositoryProvider.notifier)
-                      .triggerRemoteRefresh(
-                        primary.machineId,
-                        agent: primary.agent,
-                      );
-                }
-              : null,
-        );
-      },
+      ref: ref,
+      merged: merged,
+      now: _now,
     );
   }
 
@@ -173,7 +197,7 @@ class _SubscriptionQuotaSectionState
                 for (final item in mergedList)
                   SizedBox(
                     width: cardW,
-                    child: _AgentQuotaTile(
+                    child: AgentQuotaTile(
                       merged: item,
                       now: _now,
                       onTap: () => unawaited(_showQuotaDetail(item)),
@@ -188,8 +212,9 @@ class _SubscriptionQuotaSectionState
   }
 }
 
-class _AgentQuotaTile extends StatefulWidget {
-  const _AgentQuotaTile({
+class AgentQuotaTile extends StatefulWidget {
+  const AgentQuotaTile({
+    super.key,
     required this.merged,
     required this.now,
     required this.onTap,
@@ -200,10 +225,10 @@ class _AgentQuotaTile extends StatefulWidget {
   final VoidCallback onTap;
 
   @override
-  State<_AgentQuotaTile> createState() => _AgentQuotaTileState();
+  State<AgentQuotaTile> createState() => _AgentQuotaTileState();
 }
 
-class _AgentQuotaTileState extends State<_AgentQuotaTile> {
+class _AgentQuotaTileState extends State<AgentQuotaTile> {
   bool _showIdle = false;
 
   @override
@@ -650,7 +675,7 @@ class LowQuotaAlertBanner extends ConsumerWidget {
         borderRadius: BorderRadius.circular(QingyaRadius.md),
         child: InkWell(
           borderRadius: BorderRadius.circular(QingyaRadius.md),
-          onTap: () => context.go('/usage'),
+          onTap: () => navigateToQuotas(context),
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
             decoration: BoxDecoration(
@@ -781,34 +806,21 @@ class _DeviceQuotaCardState extends ConsumerState<DeviceQuotaCard> {
           children: [
             for (var i = 0; i < quotas.length; i++) ...[
               if (i > 0) const SizedBox(height: 10),
-              _AgentQuotaTile(
+              AgentQuotaTile(
                 merged: MergedAgentQuota(
                   primary: quotas[i],
                   sources: [quotas[i]],
                 ),
                 now: _now,
                 onTap: () => unawaited(
-                  showQingyaAdaptiveSheet<void>(
+                  showQuotaDetailSheet(
                     context: context,
-                    desktopMaxWidth: 500,
-                    builder: (ctx) => _QuotaDetailSheet(
-                      merged: MergedAgentQuota(
-                        primary: quotas[i],
-                        sources: [quotas[i]],
-                      ),
-                      now: _now,
-                      onTriggerRefresh: widget.machineOnline
-                          ? () async {
-                              Navigator.of(ctx).pop();
-                              await ref
-                                  .read(quotaRepositoryProvider.notifier)
-                                  .triggerRemoteRefresh(
-                                    widget.machineId,
-                                    agent: quotas[i].agent,
-                                  );
-                            }
-                          : null,
+                    ref: ref,
+                    merged: MergedAgentQuota(
+                      primary: quotas[i],
+                      sources: [quotas[i]],
                     ),
+                    now: _now,
                   ),
                 ),
               ),

@@ -169,11 +169,11 @@ func TestPairingTokenLifecycleAndInstallScripts(t *testing.T) {
 
 	// 4. 服务端直出嵌入式安装脚本（无外网环境可用）。
 	for _, ep := range []struct {
-		path   string
-		substr string
+		path    string
+		substrs []string
 	}{
-		{"/api/v1/install.sh", "--pair-token"},
-		{"/api/v1/install.ps1", "-PairToken"},
+		{"/api/v1/install.sh", []string{"--pair-token", "Restart=always", "AGENT_STATUS_SUPERVISED=1"}},
+		{"/api/v1/install.ps1", []string{"-PairToken", "agent-status.cmd", "AGENT_STATUS_PID_FILE"}},
 	} {
 		r, err := http.Get(ts.URL + ep.path)
 		if err != nil {
@@ -181,8 +181,13 @@ func TestPairingTokenLifecycleAndInstallScripts(t *testing.T) {
 		}
 		b, _ := io.ReadAll(r.Body)
 		r.Body.Close()
-		if r.StatusCode != http.StatusOK || !strings.Contains(string(b), ep.substr) {
-			t.Fatalf("%s status=%d missing %q", ep.path, r.StatusCode, ep.substr)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("%s status=%d", ep.path, r.StatusCode)
+		}
+		for _, sub := range ep.substrs {
+			if !strings.Contains(string(b), sub) {
+				t.Fatalf("%s missing %q", ep.path, sub)
+			}
 		}
 		if ep.path == "/api/v1/install.ps1" {
 			bom := []byte{0xEF, 0xBB, 0xBF}

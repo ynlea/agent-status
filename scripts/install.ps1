@@ -96,7 +96,7 @@ function Write-Done([string]$Message = '完成', [string]$Dir = '') {
     Write-Host '  ╭──────────────────────────────────────────────────────╮' -ForegroundColor Green
     Write-Host "  │  ✦  $Message" -ForegroundColor Green
     if ($Dir) { Write-Host "  │  目录  $Dir" -ForegroundColor DarkGray }
-    Write-Host '  │  提示  install.ps1 status | update | rebuild-usage' -ForegroundColor DarkGray
+    Write-Host '  │  提示  agent-status status | update | restart | uninstall' -ForegroundColor DarkGray
     Write-Host '  ╰──────────────────────────────────────────────────────╯' -ForegroundColor Green
     Write-Host ""
 }
@@ -469,8 +469,18 @@ function Start-Role([string]$RoleName) {
     $logErr = [System.IO.Path]::ChangeExtension($logOut, '.err.log')
     if ($logOut -eq $logErr) { $logErr = "$logOut.err" }
     New-Item -ItemType Directory -Force -Path (Split-Path $logOut) | Out-Null
-    $p = Start-Process -FilePath $info.FilePath -ArgumentList $info.ArgumentList -WorkingDirectory $InstallRoot `
-        -WindowStyle Hidden -PassThru -RedirectStandardOutput $logOut -RedirectStandardError $logErr
+    $prevPidEnv = $env:AGENT_STATUS_PID_FILE
+    $env:AGENT_STATUS_PID_FILE = $pidPath
+    try {
+        $p = Start-Process -FilePath $info.FilePath -ArgumentList $info.ArgumentList -WorkingDirectory $InstallRoot `
+            -WindowStyle Hidden -PassThru -RedirectStandardOutput $logOut -RedirectStandardError $logErr
+    } finally {
+        if ($null -eq $prevPidEnv) {
+            Remove-Item Env:AGENT_STATUS_PID_FILE -ErrorAction SilentlyContinue
+        } else {
+            $env:AGENT_STATUS_PID_FILE = $prevPidEnv
+        }
+    }
     Set-Content -Path $pidPath -Value $p.Id -Encoding ascii
     Write-Log "已启动 $RoleName pid=$($p.Id)"
 }
@@ -540,6 +550,7 @@ if ($Role -eq 'server') {
 if (-not (Test-Path $exe)) { exit 1 }
 $logErr = [System.IO.Path]::ChangeExtension($logOut, '.err.log')
 if ($logOut -eq $logErr) { $logErr = "$logOut.err" }
+$env:AGENT_STATUS_PID_FILE = $pidPath
 $p = Start-Process -FilePath $exe -ArgumentList $argsList -WorkingDirectory $InstallRoot `
     -WindowStyle Hidden -PassThru -RedirectStandardOutput $logOut -RedirectStandardError $logErr
 Set-Content -Path $pidPath -Value $p.Id -Encoding ascii
@@ -568,6 +579,55 @@ function Disable-Role([string]$RoleName) {
     $task = Get-TaskName $RoleName
     Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
     Write-Log "已关闭开机任务 $task"
+}
+
+function Install-CliShim {
+    try {
+        New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+        $shimPath = Join-Path $BinDir 'agent-status.cmd'
+        $shimContent = "@echo off`r`nsetlocal`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0..\install.ps1`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+        Write-Utf8NoBom $shimPath $shimContent
+
+        $normTarget = $BinDir.TrimEnd('\')
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        $parts = @()
+        if ($userPath) {
+            $parts = @($userPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        }
+        $exists = $false
+        foreach ($p in $parts) {
+            if ($p.Trim().TrimEnd('\').Equals($normTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $exists = $true
+                break
+            }
+        }
+        if (-not $exists) {
+            $newUserPath = if ($parts.Count -gt 0) { ($parts + $normTarget) -join ';' } else { $normTarget }
+            [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+            Write-Ok "已将命令目录写入用户 PATH（新开终端可直接运行 agent-status）"
+        }
+        if (-not (($env:Path -split ';') | Where-Object { $_.Trim().TrimEnd('\').Equals($normTarget, [System.StringComparison]::OrdinalIgnoreCase) })) {
+            $env:Path = "$env:Path;$normTarget"
+        }
+        Write-PathLine '命令入口' $shimPath
+    } catch {
+        Write-Warn "写入 agent-status 全局命令失败: $_"
+    }
+}
+
+function Uninstall-CliShim {
+    try {
+        $normTarget = $BinDir.TrimEnd('\')
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        if (-not $userPath) { return }
+        $parts = @($userPath -split ';' | Where-Object {
+            (-not [string]::IsNullOrWhiteSpace($_)) -and
+            (-not $_.Trim().TrimEnd('\').Equals($normTarget, [System.StringComparison]::OrdinalIgnoreCase))
+        })
+        [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
+    } catch {
+        Write-Warn "清理用户 PATH 失败: $_"
+    }
 }
 
 function Expand-Roles([string]$R) {
@@ -864,6 +924,7 @@ function Invoke-Install {
     } catch {
         Write-Warn "无法保存 install.ps1: $_"
     }
+    Install-CliShim
 
     Write-Done '安装完成' $InstallRoot
     Show-Status
@@ -1206,6 +1267,7 @@ function Invoke-Uninstall {
 
         Write-Step '清理 Claude Code hooks'
         Remove-ClaudeHooks
+        Uninstall-CliShim
     } else {
         Write-Info "已保留安装目录：$(Format-PrettyPath $InstallRoot)"
     }

@@ -55,6 +55,8 @@ class Machine {
     required this.online,
     this.lastSeenAt,
     this.version = '',
+    this.arch = '',
+    this.binarySha256 = '',
   });
 
   final String machineId;
@@ -64,6 +66,10 @@ class Machine {
   final DateTime? lastSeenAt;
   /// 监测端二进制版本（如 v0.1.4），服务端从上报里带回
   final String version;
+  /// 监测端运行架构（如 amd64 / arm64）
+  final String arch;
+  /// 监测端当前运行二进制文件的 SHA256（小写 64 位十六进制）
+  final String binarySha256;
 
   factory Machine.fromJson(Map<String, dynamic> json) {
     return Machine(
@@ -73,12 +79,16 @@ class Machine {
       online: json['online'] == true,
       lastSeenAt: _parseTime(json['last_seen_at']),
       version: '${json['version'] ?? ''}'.trim(),
+      arch: '${json['arch'] ?? ''}'.trim().toLowerCase(),
+      binarySha256: '${json['binary_sha256'] ?? ''}'.trim().toLowerCase(),
     );
   }
 
   Machine copyWith({
     bool? online,
     String? version,
+    String? arch,
+    String? binarySha256,
     String? machineName,
   }) =>
       Machine(
@@ -88,6 +98,8 @@ class Machine {
         online: online ?? this.online,
         lastSeenAt: lastSeenAt,
         version: version ?? this.version,
+        arch: arch ?? this.arch,
+        binarySha256: binarySha256 ?? this.binarySha256,
       );
 }
 
@@ -848,6 +860,40 @@ class ReleaseInfo {
   final String tag;
   final DateTime? publishedAt;
   final List<ReleaseAssetInfo> assets;
+
+  /// 按设备系统与架构匹配对应发行包资产；仅在架构明确匹配或该系统唯一资产时返回。
+  ReleaseAssetInfo? assetFor(String platform, String arch) {
+    final normOs = _normalizeAssetOs(platform);
+    if (normOs.isEmpty) return null;
+    final normArch = _normalizeAssetArch(arch);
+    final osMatches = assets
+        .where((a) => _normalizeAssetOs(a.os) == normOs)
+        .toList(growable: false);
+    if (osMatches.isEmpty) return null;
+    if (normArch.isNotEmpty) {
+      for (final a in osMatches) {
+        if (_normalizeAssetArch(a.arch) == normArch) return a;
+      }
+      return null;
+    }
+    if (osMatches.length == 1) return osMatches.first;
+    return null;
+  }
+
+  static String _normalizeAssetOs(String raw) {
+    final s = raw.trim().toLowerCase();
+    if (s.contains('win')) return 'windows';
+    if (s.contains('linux')) return 'linux';
+    if (s.contains('darwin') || s.contains('mac')) return 'darwin';
+    return s;
+  }
+
+  static String _normalizeAssetArch(String raw) {
+    final s = raw.trim().toLowerCase();
+    if (s == 'x86_64' || s == 'x64') return 'amd64';
+    if (s == 'aarch64') return 'arm64';
+    return s;
+  }
 
   factory ReleaseInfo.fromJson(Map<String, dynamic> json) {
     final list =

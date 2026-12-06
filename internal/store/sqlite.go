@@ -165,6 +165,8 @@ CREATE TABLE IF NOT EXISTS session_projects (
 	}
 	// Best-effort upgrades for existing databases.
 	_, _ = s.db.Exec(`ALTER TABLE machines ADD COLUMN version TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE machines ADD COLUMN arch TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE machines ADD COLUMN binary_sha256 TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN cwd TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN last_assistant_message TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE machines ADD COLUMN name_locked INTEGER NOT NULL DEFAULT 0`)
@@ -940,16 +942,20 @@ func (s *SQLiteStore) ApplyReport(req apitypes.ReportRequest) (changed []apitype
 		return nil, false
 	}
 
+	arch := strings.ToLower(strings.TrimSpace(req.Arch))
+	binSHA := strings.ToLower(strings.TrimSpace(req.BinarySHA256))
 	_, err = tx.Exec(`
-INSERT INTO machines(machine_id, machine_name, platform, version, online, last_seen_at)
-VALUES(?,?,?,?,?,?)
+INSERT INTO machines(machine_id, machine_name, platform, arch, version, binary_sha256, online, last_seen_at)
+VALUES(?,?,?,?,?,?,?,?)
 ON CONFLICT(machine_id) DO UPDATE SET
   machine_name=CASE WHEN machines.name_locked = 1 THEN machines.machine_name ELSE excluded.machine_name END,
   platform=excluded.platform,
+  arch=CASE WHEN excluded.arch != '' THEN excluded.arch ELSE machines.arch END,
   version=CASE WHEN excluded.version != '' THEN excluded.version ELSE machines.version END,
+  binary_sha256=CASE WHEN excluded.binary_sha256 != '' THEN excluded.binary_sha256 ELSE machines.binary_sha256 END,
   online=1,
   last_seen_at=excluded.last_seen_at
-`, req.MachineID, req.MachineName, req.Platform, req.Version, 1, now.Format(time.RFC3339Nano))
+`, req.MachineID, req.MachineName, req.Platform, arch, req.Version, binSHA, 1, now.Format(time.RFC3339Nano))
 	if err != nil {
 		return nil, false
 	}
@@ -1145,9 +1151,9 @@ UPDATE machines SET machine_name=?, name_locked=1 WHERE machine_id=?
 	var online int
 	var last string
 	err = s.db.QueryRow(`
-SELECT machine_id, machine_name, platform, COALESCE(version,''), online, last_seen_at
+SELECT machine_id, machine_name, platform, COALESCE(arch,''), COALESCE(version,''), COALESCE(binary_sha256,''), online, last_seen_at
 FROM machines WHERE machine_id=?
-`, machineID).Scan(&m.MachineID, &m.MachineName, &m.Platform, &m.Version, &online, &last)
+`, machineID).Scan(&m.MachineID, &m.MachineName, &m.Platform, &m.Arch, &m.Version, &m.BinarySHA256, &online, &last)
 	if err != nil {
 		return apitypes.Machine{}, err
 	}
@@ -1202,7 +1208,7 @@ func (s *SQLiteStore) DeleteMachine(machineID string) error {
 }
 
 func (s *SQLiteStore) ListMachines() []apitypes.Machine {
-	rows, err := s.rdb().Query(`SELECT machine_id, machine_name, platform, COALESCE(version,''), online, last_seen_at FROM machines`)
+	rows, err := s.rdb().Query(`SELECT machine_id, machine_name, platform, COALESCE(arch,''), COALESCE(version,''), COALESCE(binary_sha256,''), online, last_seen_at FROM machines`)
 	if err != nil {
 		return nil
 	}
@@ -1212,7 +1218,7 @@ func (s *SQLiteStore) ListMachines() []apitypes.Machine {
 		var m apitypes.Machine
 		var online int
 		var last string
-		if err := rows.Scan(&m.MachineID, &m.MachineName, &m.Platform, &m.Version, &online, &last); err != nil {
+		if err := rows.Scan(&m.MachineID, &m.MachineName, &m.Platform, &m.Arch, &m.Version, &m.BinarySHA256, &online, &last); err != nil {
 			continue
 		}
 		m.Online = online == 1

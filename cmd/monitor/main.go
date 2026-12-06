@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -134,7 +135,12 @@ func main() {
 	if err := engine.Start(ctx); err != nil {
 		logger.Warn("状态引擎监听初始化部分降级", "错误", err)
 	}
-	defer engine.Stop()
+	var stopEngineOnce sync.Once
+	stopEngine := func() { stopEngineOnce.Do(engine.Stop) }
+	defer stopEngine()
+
+	startupExePath := monitor.ResolveStartupExecutable()
+	monitor.CleanupOldBackup(startupExePath)
 
 	rep := monitor.NewReporter(cfg)
 	prev := map[string]sessionSnap{}
@@ -192,18 +198,24 @@ func main() {
 	}
 
 	// 监测端远程运维命令通道（self_update / usage config / status config & hooks / quota）。
+	var restartRequested atomic.Bool
 	cc := &monitor.CommandController{
-		Cfg:              cfg,
-		Rep:              rep,
-		Usage:            us,
-		Quota:            qs,
-		State:            engine,
-		Logger:           logger,
-		OnRequestRestart: cancel,
+		Cfg:                cfg,
+		Rep:                rep,
+		Usage:              us,
+		Quota:              qs,
+		State:              engine,
+		Logger:             logger,
+		SelfUpdateExecPath: startupExePath,
+		OnRequestRestart: func() {
+			restartRequested.Store(true)
+			cancel()
+		},
 	}
 	go cc.RunLoop(ctx.Done())
 	logger.Info("已启用远程运维命令通道",
 		"命令拉取秒数", cfg.CommandPollSec,
+		"受托管模式", monitor.IsSupervised(),
 	)
 
 	ticker := time.NewTicker(time.Duration(cfg.ReportIntervalSec) * time.Second)
@@ -219,6 +231,20 @@ func main() {
 			logger.Info("监控端已停止")
 			return
 		case <-ctx.Done():
+			stopEngine()
+			if restartRequested.Load() {
+				if monitor.IsSupervised() {
+					logger.Info("监测端已由托管器接管重启，准备退出", "版本", buildinfo.Version)
+					return
+				}
+				pid, err := monitor.SpawnDetached(startupExePath, []string{"-config", cfg.ConfigPath})
+				if err != nil {
+					logger.Error("自更新后拉起新版本失败", "路径", startupExePath, "错误", err)
+					os.Exit(1)
+				}
+				logger.Info("自更新已拉起新版本进程，当前旧进程退出", "新进程号", pid, "路径", startupExePath)
+				return
+			}
 			logger.Info("监控端收到重启/退出指令，正在优雅退出")
 			return
 		case <-changes:

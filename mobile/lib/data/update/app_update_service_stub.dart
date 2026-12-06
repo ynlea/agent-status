@@ -26,9 +26,18 @@ class AppUpdateService {
     return AppUpdateCheckResult.failure('网页预览模式不支持应用内更新');
   }
 
+  Future<String?> findCachedInstaller({
+    required String tag,
+    int? expectedSize,
+  }) async {
+    return null;
+  }
+
   Future<WebDownloadStub> downloadApk({
     required String url,
     required String tag,
+    int? expectedSize,
+    bool forceRedownload = false,
     void Function(int received, int? total)? onProgress,
     bool Function()? isCancelled,
   }) async {
@@ -56,6 +65,7 @@ class AppUpdateCheckResult {
     this.remoteVersion = '',
     this.localVersion = '',
     this.apkUrl,
+    this.assetSize,
     this.releaseNotes = '',
     this.message,
   });
@@ -71,6 +81,7 @@ class AppUpdateCheckResult {
   final String remoteVersion;
   final String localVersion;
   final String? apkUrl;
+  final int? assetSize;
   final String releaseNotes;
   final String? message;
 }

@@ -2,16 +2,50 @@ package monitor
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/ynlea/agent-status/pkg/apitypes"
 	"github.com/ynlea/agent-status/pkg/buildinfo"
 )
+
+var (
+	binarySHAOnce  sync.Once
+	binarySHACache string
+)
+
+// currentBinarySHA256 首次调用时计算当前运行中的监测端可执行文件 SHA256，用于升级双校验。
+func currentBinarySHA256() string {
+	binarySHAOnce.Do(func() {
+		exe, err := os.Executable()
+		if err != nil || exe == "" {
+			return
+		}
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+			exe = resolved
+		}
+		f, err := os.Open(exe)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return
+		}
+		binarySHACache = hex.EncodeToString(h.Sum(nil))
+	})
+	return binarySHACache
+}
 
 type Reporter struct {
 	Client *http.Client
@@ -86,7 +120,9 @@ func (r *Reporter) Report(sessions []apitypes.Session) error {
 		MachineID:    r.Cfg.MachineID,
 		MachineName:  r.Cfg.MachineName,
 		Platform:     r.platform(),
+		Arch:         runtime.GOARCH,
 		Version:      buildinfo.Version,
+		BinarySHA256: currentBinarySHA256(),
 		Sessions:     sessions,
 		ReportedAt:   time.Now().UTC(),
 		FullSnapshot: &full,

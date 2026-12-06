@@ -12,6 +12,7 @@ import 'ui/desktop/desktop_host.dart';
 import 'ui/pages/devices_page.dart';
 import 'ui/pages/home_page.dart';
 import 'ui/pages/island_preview_page.dart';
+import 'ui/pages/quotas_page.dart';
 import 'ui/pages/request_records_page.dart';
 import 'ui/pages/session_detail_page.dart';
 import 'ui/pages/sessions_page.dart';
@@ -67,6 +68,10 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (_, state) => DeviceDetailPage(
           machineId: state.pathParameters['machineId']!,
         ),
+      ),
+      GoRoute(
+        path: '/mobile-quotas',
+        builder: (_, __) => const QuotasPage(),
       ),
       GoRoute(
         path: '/mobile-records',
@@ -145,7 +150,16 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 4: 调用记录（桌面侧栏直达 / 手机由用量与会话下钻进入）
+          // 4: 订阅额度（桌面侧栏直达 / 手机由顶栏快捷按钮或预警条进入）
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/quotas',
+                builder: (_, __) => const QuotasPage(),
+              ),
+            ],
+          ),
+          // 5: 调用记录（桌面侧栏直达 / 手机由用量与会话下钻进入）
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -154,7 +168,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 5: 设置（桌面侧栏底部 / 手机由顶栏右上角图标进入）
+          // 6: 设置（桌面侧栏底部 / 手机由顶栏右上角图标进入）
           StatefulShellBranch(
             routes: [
               GoRoute(
