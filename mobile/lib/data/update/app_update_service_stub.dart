@@ -22,7 +22,11 @@ class AppUpdateService {
 
   String get platformAssetName => apkAssetName;
 
-  Future<AppUpdateCheckResult> checkLatest(String currentVersion) async {
+  Future<AppUpdateCheckResult> checkLatest(
+    String currentVersion, {
+    String? serverBaseUrl,
+    String? apiKey,
+  }) async {
     return AppUpdateCheckResult.failure('网页预览模式不支持应用内更新');
   }
 
@@ -37,6 +41,7 @@ class AppUpdateService {
     required String url,
     required String tag,
     int? expectedSize,
+    String? authToken,
     bool forceRedownload = false,
     void Function(int received, int? total)? onProgress,
     bool Function()? isCancelled,
@@ -66,6 +71,7 @@ class AppUpdateCheckResult {
     this.localVersion = '',
     this.apkUrl,
     this.assetSize,
+    this.authToken,
     this.releaseNotes = '',
     this.message,
   });
@@ -82,6 +88,7 @@ class AppUpdateCheckResult {
   final String localVersion;
   final String? apkUrl;
   final int? assetSize;
+  final String? authToken;
   final String releaseNotes;
   final String? message;
 }

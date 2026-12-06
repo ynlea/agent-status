@@ -24,7 +24,7 @@ import (
 const (
 	defaultReleaseRepo   = "ynlea/agent-status"
 	releaseMetaCacheTTL  = 15 * time.Minute
-	maxReleaseAssetBytes = 128 << 20 // 128 MiB 上限，防止异常大文件撑爆缓存盘
+	maxReleaseAssetBytes = 256 << 20 // 256 MiB 上限，兼顾监测端与 Android/Windows 安装包
 )
 
 var releaseTagPattern = regexp.MustCompile(`^[vV]?[0-9A-Za-z][0-9A-Za-z._-]{0,63}$`)
@@ -59,7 +59,7 @@ func newReleaseProxy(repo, cacheDir, baseURL string) *releaseProxy {
 		repo:       repo,
 		cacheDir:   cacheDir,
 		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		httpClient: &http.Client{Timeout: 90 * time.Second},
+		httpClient: &http.Client{Timeout: 180 * time.Second},
 		assetURLs:  make(map[string]map[string]string),
 		checksums:  make(map[string]map[string]string),
 	}
@@ -88,15 +88,51 @@ func validTargetArch(goarch string) bool {
 }
 
 func validComponent(comp string) bool {
-	return comp == "monitor" || comp == "server"
+	return comp == "monitor" || comp == "server" || comp == "app"
+}
+
+func validReleaseTarget(component, goos, goarch string) bool {
+	switch component {
+	case "monitor", "server":
+		return validTargetOS(goos) && validTargetArch(goarch)
+	case "app":
+		if goos == "android" {
+			return goarch == "" || goarch == "universal" || goarch == "arm64"
+		}
+		if goos == "windows" {
+			return goarch == "" || goarch == "amd64"
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 func releaseAssetName(component, goos, goarch string) string {
+	if component == "app" {
+		if goos == "android" {
+			return "qingya-android-release.apk"
+		}
+		if goos == "windows" {
+			return "qingya-windows-setup.exe"
+		}
+	}
 	ext := ""
 	if goos == "windows" {
 		ext = ".exe"
 	}
 	return fmt.Sprintf("agent-status-%s-%s-%s%s", component, goos, goarch, ext)
+}
+
+func parseAppAssetName(name string) (osName, arch string, ok bool) {
+	switch name {
+	case "qingya-android-release.apk":
+		return "android", "universal", true
+	case "qingya-windows-setup.exe":
+		return "windows", "amd64", true
+	default:
+		return "", "", false
+	}
 }
 
 func parseMonitorAssetName(name string) (osName, arch string, ok bool) {
@@ -161,10 +197,13 @@ func (p *releaseProxy) localDir() (string, bool) {
 }
 
 func (p *releaseProxy) Latest(ctx context.Context, forceRefresh bool) (apitypes.ReleaseInfoResponse, error) {
+	// 本地目录模式下直接读盘（微秒级），确保工作流同步最新包后立即生效，不受 15 分钟内存缓存延迟影响。
+	_, isLocal := p.localDir()
 	p.metaMu.Lock()
-	if !forceRefresh && p.cachedMeta != nil && time.Since(p.cachedAt) < releaseMetaCacheTTL {
+	if !forceRefresh && !isLocal && p.cachedMeta != nil && time.Since(p.cachedAt) < releaseMetaCacheTTL {
 		cp := *p.cachedMeta
 		cp.Assets = append([]apitypes.ReleaseAsset(nil), p.cachedMeta.Assets...)
+		cp.AppAssets = append([]apitypes.ReleaseAsset(nil), p.cachedMeta.AppAssets...)
 		p.metaMu.Unlock()
 		return cp, nil
 	}
@@ -188,6 +227,7 @@ func (p *releaseProxy) Latest(ctx context.Context, forceRefresh bool) (apitypes.
 	}
 	cp := info
 	cp.Assets = append([]apitypes.ReleaseAsset(nil), info.Assets...)
+	cp.AppAssets = append([]apitypes.ReleaseAsset(nil), info.AppAssets...)
 	p.metaMu.Unlock()
 	return cp, nil
 }
@@ -207,6 +247,7 @@ func (p *releaseProxy) fetchLatestLocal(dir string) (apitypes.ReleaseInfoRespons
 		Tag         string    `json:"tag"`
 		Version     string    `json:"version"`
 		PublishedAt time.Time `json:"published_at"`
+		Notes       string    `json:"notes"`
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "latest.json")); err == nil {
 		_ = json.Unmarshal(b, &meta)
@@ -233,6 +274,19 @@ func (p *releaseProxy) fetchLatestLocal(dir string) (apitypes.ReleaseInfoRespons
 		assetDir = filepath.Join(dir, tag)
 	}
 
+	notes := strings.TrimSpace(meta.Notes)
+	if notes == "" {
+		for _, pth := range []string{
+			filepath.Join(assetDir, "release-notes.md"),
+			filepath.Join(dir, "release-notes.md"),
+		} {
+			if b, err := os.ReadFile(pth); err == nil && len(bytesTrimSpace(b)) > 0 {
+				notes = strings.TrimSpace(string(b))
+				break
+			}
+		}
+	}
+
 	sums := map[string]string{}
 	if f, err := os.Open(filepath.Join(assetDir, "sha256sums.txt")); err == nil {
 		sums = parseSHA256Sums(f)
@@ -244,12 +298,9 @@ func (p *releaseProxy) fetchLatestLocal(dir string) (apitypes.ReleaseInfoRespons
 		return apitypes.ReleaseInfoResponse{}, nil, nil, fmt.Errorf("read local release dir: %w", err)
 	}
 	assets := make([]apitypes.ReleaseAsset, 0)
+	appAssets := make([]apitypes.ReleaseAsset, 0)
 	for _, e := range entries {
 		if e.IsDir() {
-			continue
-		}
-		osName, arch, ok := parseMonitorAssetName(e.Name())
-		if !ok {
 			continue
 		}
 		fi, _ := e.Info()
@@ -257,23 +308,43 @@ func (p *releaseProxy) fetchLatestLocal(dir string) (apitypes.ReleaseInfoRespons
 		if fi != nil {
 			sz = fi.Size()
 		}
-		assets = append(assets, apitypes.ReleaseAsset{
-			Name:      e.Name(),
-			OS:        osName,
-			Arch:      arch,
-			Size:      sz,
-			SHA256:    sums[e.Name()],
-			ProxyPath: fmt.Sprintf("/api/v1/releases/download?version=%s&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
-		})
+		if osName, arch, ok := parseMonitorAssetName(e.Name()); ok {
+			assets = append(assets, apitypes.ReleaseAsset{
+				Name:      e.Name(),
+				OS:        osName,
+				Arch:      arch,
+				Size:      sz,
+				SHA256:    sums[e.Name()],
+				ProxyPath: fmt.Sprintf("/api/v1/releases/download?version=%s&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
+			})
+			continue
+		}
+		if osName, arch, ok := parseAppAssetName(e.Name()); ok {
+			appAssets = append(appAssets, apitypes.ReleaseAsset{
+				Name:      e.Name(),
+				OS:        osName,
+				Arch:      arch,
+				Size:      sz,
+				SHA256:    sums[e.Name()],
+				ProxyPath: fmt.Sprintf("/api/v1/releases/download?version=%s&component=app&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
+			})
+		}
 	}
 	sort.Slice(assets, func(i, j int) bool { return assets[i].Name < assets[j].Name })
+	sort.Slice(appAssets, func(i, j int) bool { return appAssets[i].Name < appAssets[j].Name })
 	info := apitypes.ReleaseInfoResponse{
 		Version:     strings.TrimPrefix(tag, "v"),
 		Tag:         tag,
 		PublishedAt: meta.PublishedAt,
+		Notes:       notes,
 		Assets:      assets,
+		AppAssets:   appAssets,
 	}
 	return info, nil, sums, nil
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
 }
 
 func (p *releaseProxy) fetchLatestCustomHTTP(ctx context.Context, base string) (apitypes.ReleaseInfoResponse, map[string]string, map[string]string, error) {
@@ -352,6 +423,7 @@ func (p *releaseProxy) fetchLatestGitHub(ctx context.Context) (apitypes.ReleaseI
 	}
 	var gh struct {
 		TagName     string    `json:"tag_name"`
+		Body        string    `json:"body"`
 		PublishedAt time.Time `json:"published_at"`
 		Assets      []struct {
 			Name               string `json:"name"`
@@ -380,26 +452,39 @@ func (p *releaseProxy) fetchLatestGitHub(ctx context.Context) (apitypes.ReleaseI
 		sums, _ = p.fetchSHA256URL(ctx, sumsURL)
 	}
 	assets := make([]apitypes.ReleaseAsset, 0)
+	appAssets := make([]apitypes.ReleaseAsset, 0)
 	for _, a := range gh.Assets {
-		osName, arch, ok := parseMonitorAssetName(a.Name)
-		if !ok {
+		if osName, arch, ok := parseMonitorAssetName(a.Name); ok {
+			assets = append(assets, apitypes.ReleaseAsset{
+				Name:      a.Name,
+				OS:        osName,
+				Arch:      arch,
+				Size:      a.Size,
+				SHA256:    sums[a.Name],
+				ProxyPath: fmt.Sprintf("/api/v1/releases/download?version=%s&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
+			})
 			continue
 		}
-		assets = append(assets, apitypes.ReleaseAsset{
-			Name:      a.Name,
-			OS:        osName,
-			Arch:      arch,
-			Size:      a.Size,
-			SHA256:    sums[a.Name],
-			ProxyPath: fmt.Sprintf("/api/v1/releases/download?version=%s&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
-		})
+		if osName, arch, ok := parseAppAssetName(a.Name); ok {
+			appAssets = append(appAssets, apitypes.ReleaseAsset{
+				Name:      a.Name,
+				OS:        osName,
+				Arch:      arch,
+				Size:      a.Size,
+				SHA256:    sums[a.Name],
+				ProxyPath: fmt.Sprintf("/api/v1/releases/download?version=%s&component=app&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
+			})
+		}
 	}
 	sort.Slice(assets, func(i, j int) bool { return assets[i].Name < assets[j].Name })
+	sort.Slice(appAssets, func(i, j int) bool { return appAssets[i].Name < appAssets[j].Name })
 	info := apitypes.ReleaseInfoResponse{
 		Version:     strings.TrimPrefix(tag, "v"),
 		Tag:         tag,
 		PublishedAt: gh.PublishedAt,
+		Notes:       strings.TrimSpace(gh.Body),
 		Assets:      assets,
+		AppAssets:   appAssets,
 	}
 	return info, urls, sums, nil
 }
@@ -486,7 +571,7 @@ func (p *releaseProxy) EnsureAsset(ctx context.Context, version, component, goos
 	}
 	goos = strings.ToLower(strings.TrimSpace(goos))
 	goarch = strings.ToLower(strings.TrimSpace(goarch))
-	if !validComponent(component) || !validTargetOS(goos) || !validTargetArch(goarch) {
+	if !validReleaseTarget(component, goos, goarch) {
 		return "", "", "", "", fmt.Errorf("invalid component/os/arch")
 	}
 
@@ -655,8 +740,8 @@ func (s *Server) handleReleaseDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	goos := strings.ToLower(strings.TrimSpace(q.Get("os")))
 	goarch := strings.ToLower(strings.TrimSpace(q.Get("arch")))
-	if !validComponent(component) || !validTargetOS(goos) || !validTargetArch(goarch) {
-		writeErr(w, http.StatusBadRequest, "invalid_query", "os must be linux|windows, arch must be amd64|arm64, component must be monitor|server")
+	if !validReleaseTarget(component, goos, goarch) {
+		writeErr(w, http.StatusBadRequest, "invalid_query", "invalid component/os/arch")
 		return
 	}
 	if !strings.EqualFold(version, "latest") && !validReleaseTag(version) {

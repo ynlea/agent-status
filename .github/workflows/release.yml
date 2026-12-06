@@ -248,8 +248,12 @@ jobs:
           name: flutter-windows
           path: dist/release
 
-      - name: List assets
-        run: ls -la dist/release
+      - name: Refresh sha256sums with all release assets
+        run: |
+          set -euo pipefail
+          (cd dist/release && sha256sum agent-status-* qingya-* > sha256sums.txt)
+          ls -la dist/release
+          cat dist/release/sha256sums.txt
 
       - name: Build full release notes
         id: notes
@@ -332,3 +336,160 @@ jobs:
               --title "$tag" \
               --notes-file "$notes_file"
           fi
+
+      - name: Stage bundle for mirror sync
+        run: |
+          set -euo pipefail
+          cp -f "${{ steps.notes.outputs.file }}" dist/release/release-notes.md
+
+      - name: Upload full release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/release/*
+          if-no-files-found: error
+
+  sync-mirror:
+    needs: [release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check mirror deploy secrets
+        id: cfg
+        env:
+          MIRROR_HOST: ${{ secrets.MIRROR_HOST }}
+          MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
+        run: |
+          if [ -n "${MIRROR_HOST:-}" ] && [ -n "${MIRROR_SSH_KEY:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "MIRROR_HOST / MIRROR_SSH_KEY 未配置，跳过同步远程软件源。"
+          fi
+
+      - name: Download release bundle
+        if: steps.cfg.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/release
+
+      - name: Generate latest.json
+        if: steps.cfg.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}" python3 - <<'PY'
+          import datetime, json, os, pathlib
+          tag = os.environ["TAG"].strip()
+          notes_path = pathlib.Path("dist/release/release-notes.md")
+          notes = notes_path.read_text(encoding="utf-8").strip() if notes_path.exists() else ""
+          meta = {
+              "tag": tag,
+              "version": tag.lstrip("vV"),
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": notes,
+          }
+          pathlib.Path("dist/release/latest.json").write_text(
+              json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Sync release mirror and update server on mirror server
+        if: steps.cfg.outputs.enabled == 'true'
+        env:
+          MIRROR_HOST: ${{ secrets.MIRROR_HOST }}
+          MIRROR_PORT: ${{ secrets.MIRROR_PORT }}
+          MIRROR_USER: ${{ secrets.MIRROR_USER }}
+          MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PORT="${MIRROR_PORT:-22}"
+          USER_NAME="${MIRROR_USER:-ubuntu}"
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          KEY_FILE="$HOME/.ssh/mirror_deploy"
+          printf '%s\n' "$MIRROR_SSH_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          ssh-keyscan -p "$PORT" -H "$MIRROR_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          SSH_OPTS=(-i "$KEY_FILE" -p "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes)
+
+          REMOTE_BASE="/home/${USER_NAME}/.local/share/agent-status"
+          STAGE_DIR="${REMOTE_BASE}/releases/${TAG}.staging"
+
+          ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
+            "mkdir -p '${REMOTE_BASE}/releases' && rm -rf '${STAGE_DIR}' && mkdir -p '${STAGE_DIR}'"
+
+          rsync -az --timeout=120 -e "ssh -i '${KEY_FILE}' -p '${PORT}' -o BatchMode=yes -o StrictHostKeyChecking=yes" \
+            dist/release/ "${USER_NAME}@${MIRROR_HOST}:${STAGE_DIR}/"
+
+          ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" bash -s -- "$TAG" "$REMOTE_BASE" <<'REMOTE_EOF'
+          set -euo pipefail
+          TAG="$1"
+          REMOTE_BASE="$2"
+          REL_ROOT="${REMOTE_BASE}/releases"
+          STAGE_DIR="${REL_ROOT}/${TAG}.staging"
+          FINAL_DIR="${REL_ROOT}/${TAG}"
+
+          (cd "$STAGE_DIR" && sha256sum -c sha256sums.txt)
+
+          rm -rf "$FINAL_DIR"
+          mv "$STAGE_DIR" "$FINAL_DIR"
+          cp -f "${FINAL_DIR}/latest.json" "${REL_ROOT}/latest.json.tmp"
+          mv -f "${REL_ROOT}/latest.json.tmp" "${REL_ROOT}/latest.json"
+
+          # 保留最近 2 个版本目录，避免磁盘堆积
+          mapfile -t OLD_DIRS < <(find "$REL_ROOT" -mindepth 1 -maxdepth 1 -type d ! -name '*.staging' -printf '%T@ %p\n' | sort -rn | awk 'NR>2 {print $2}')
+          for d in "${OLD_DIRS[@]}"; do
+            if [ "$(basename "$d")" != "$TAG" ]; then
+              rm -rf "$d"
+            fi
+          done
+          rm -rf "${REMOTE_BASE}/data/release-cache"
+
+          # 确保 server.env 指向本机软件源目录
+          ENV_FILE="${REMOTE_BASE}/config/server.env"
+          if [ -f "$ENV_FILE" ]; then
+            if grep -q '^AGENT_STATUS_RELEASE_BASE_URL=' "$ENV_FILE"; then
+              sed -i "s|^AGENT_STATUS_RELEASE_BASE_URL=.*|AGENT_STATUS_RELEASE_BASE_URL=${REL_ROOT}|" "$ENV_FILE"
+            else
+              printf '\nAGENT_STATUS_RELEASE_BASE_URL=%s\n' "$REL_ROOT" >> "$ENV_FILE"
+            fi
+          fi
+
+          # 原子更新服务端二进制并保留最近 5 份备份
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            x86_64|amd64) GOARCH="amd64" ;;
+            aarch64|arm64) GOARCH="arm64" ;;
+            *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
+          esac
+          SRV_SRC="${FINAL_DIR}/agent-status-server-linux-${GOARCH}"
+          SRV_DST="${REMOTE_BASE}/bin/agent-status-server"
+          if [ -f "$SRV_SRC" ]; then
+            TS="$(date +%Y%m%d-%H%M%S)"
+            if [ -f "$SRV_DST" ]; then
+              cp -p "$SRV_DST" "${SRV_DST}.bak.${TS}"
+            fi
+            cp -f "$SRV_SRC" "${SRV_DST}.new"
+            chmod +x "${SRV_DST}.new"
+            mv -f "${SRV_DST}.new" "$SRV_DST"
+            mapfile -t OLD_BAKS < <(ls -1t "${REMOTE_BASE}"/bin/agent-status-server.bak.* 2>/dev/null | tail -n +6 || true)
+            for b in "${OLD_BAKS[@]}"; do
+              rm -f "$b"
+            done
+          fi
+
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+          systemctl --user restart agent-status-server
+          systemctl --user is-active agent-status-server
+
+          ADDR="$(grep -E '^AGENT_STATUS_ADDR=' "$ENV_FILE" | cut -d= -f2- | tr -d '"' || true)"
+          PORT="${ADDR##*:}"
+          PORT="${PORT:-29125}"
+          curl -fsS --retry 5 --retry-delay 1 --retry-connrefused "http://127.0.0.1:${PORT}/healthz"
+          echo ""
+          echo "remote mirror & server synced to ${TAG}"
+          REMOTE_EOF
+          rm -f "$KEY_FILE"
