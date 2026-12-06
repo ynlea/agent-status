@@ -209,13 +209,19 @@ func TestReleaseProxyLocalDirAndChecksum(t *testing.T) {
 	sumBytes := sha256.Sum256(binPayload)
 	sumHex := hex.EncodeToString(sumBytes[:])
 
-	if err := os.WriteFile(filepath.Join(srcDir, "latest.json"), []byte(`{"tag":"v0.9.9"}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(srcDir, "latest.json"), []byte(`{"tag":"v0.9.9","notes":"## v0.9.9\n- 测试说明"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(srcDir, "agent-status-monitor-linux-amd64"), binPayload, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(srcDir, "sha256sums.txt"), []byte(sumHex+"  agent-status-monitor-linux-amd64\n"), 0o644); err != nil {
+	apkPayload := []byte("PK-fake-apk-bytes")
+	apkSumArr := sha256.Sum256(apkPayload)
+	apkSumHex := hex.EncodeToString(apkSumArr[:])
+	if err := os.WriteFile(filepath.Join(srcDir, "qingya-android-release.apk"), apkPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sha256sums.txt"), []byte(sumHex+"  agent-status-monitor-linux-amd64\n"+apkSumHex+"  qingya-android-release.apk\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -246,6 +252,22 @@ func TestReleaseProxyLocalDirAndChecksum(t *testing.T) {
 	}
 	if info.Tag != "v0.9.9" || len(info.Assets) != 1 || info.Assets[0].SHA256 != sumHex {
 		t.Fatalf("unexpected release info: %+v", info)
+	}
+	if info.Notes == "" || len(info.AppAssets) != 1 || info.AppAssets[0].OS != "android" || info.AppAssets[0].SHA256 != apkSumHex {
+		t.Fatalf("unexpected app assets/notes: %+v", info)
+	}
+
+	// 1.5 客户端 APK 本地镜像下载验证
+	apkReq, _ := http.NewRequest(http.MethodGet, ts.URL+info.AppAssets[0].ProxyPath, nil)
+	apkReq.Header.Set("Authorization", "Bearer rel-key")
+	apkRes, err := http.DefaultClient.Do(apkReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apkGot, _ := io.ReadAll(apkRes.Body)
+	apkRes.Body.Close()
+	if apkRes.StatusCode != http.StatusOK || !bytes.Equal(apkGot, apkPayload) || apkRes.Header.Get("X-Content-SHA256") != apkSumHex {
+		t.Fatalf("apk download failed: status=%d sha=%q", apkRes.StatusCode, apkRes.Header.Get("X-Content-SHA256"))
 	}
 
 	// 2. /api/v1/releases/download 校验哈希与缓存落盘

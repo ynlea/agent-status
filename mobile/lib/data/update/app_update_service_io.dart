@@ -41,8 +41,101 @@ class AppUpdateService {
         'X-GitHub-Api-Version': '2022-11-28',
       };
 
-  /// 查询 latest；[currentVersion] 为 package_info 的 version（不含 v）。
-  Future<AppUpdateCheckResult> checkLatest(String currentVersion) async {
+  /// 查询最新版本：若配置了私有服务端且其已同步客户端安装包，优先走服务端国内直连源，失败时自动回退 GitHub Release。
+  Future<AppUpdateCheckResult> checkLatest(
+    String currentVersion, {
+    String? serverBaseUrl,
+    String? apiKey,
+  }) async {
+    final base = (serverBaseUrl ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    final key = (apiKey ?? '').trim();
+    if (base.isNotEmpty && key.isNotEmpty) {
+      final fromServer = await _tryCheckFromServer(
+        currentVersion: currentVersion,
+        baseUrl: base,
+        apiKey: key,
+      );
+      if (fromServer != null) return fromServer;
+    }
+    return _checkFromGitHub(currentVersion);
+  }
+
+  Future<AppUpdateCheckResult?> _tryCheckFromServer({
+    required String currentVersion,
+    required String baseUrl,
+    required String apiKey,
+  }) async {
+    try {
+      final uri = Uri.parse('$baseUrl/api/v1/releases/latest?refresh=1');
+      final res = await _client
+          .get(
+            uri,
+            headers: {
+              'Authorization': 'Bearer $apiKey',
+              'Accept': 'application/json',
+              'User-Agent':
+                  Platform.isWindows ? 'qingya-windows' : 'qingya-android',
+            },
+          )
+          .timeout(const Duration(seconds: 15));
+      if (res.statusCode != 200) return null;
+      final body = jsonDecode(res.body);
+      if (body is! Map<String, dynamic>) return null;
+      final tag = '${body['tag'] ?? body['version'] ?? ''}'.trim();
+      final remote = normalizeVersion(tag);
+      final local = normalizeVersion(currentVersion);
+      if (tag.isEmpty || remote.isEmpty) return null;
+
+      final wantOs = Platform.isWindows ? 'windows' : 'android';
+      final rawAppAssets = body['app_assets'];
+      String? assetUrl;
+      int? assetSize;
+      if (rawAppAssets is List) {
+        for (final a in rawAppAssets) {
+          if (a is! Map) continue;
+          final os = '${a['os'] ?? ''}'.trim().toLowerCase();
+          final name = '${a['name'] ?? ''}'.trim();
+          if (os == wantOs || name == platformAssetName) {
+            final proxyPath = '${a['proxy_path'] ?? ''}'.trim();
+            if (proxyPath.isNotEmpty) {
+              assetUrl = proxyPath.startsWith('http://') ||
+                      proxyPath.startsWith('https://')
+                  ? proxyPath
+                  : '$baseUrl$proxyPath';
+            }
+            final rawSize = a['size'];
+            if (rawSize is num && rawSize > 0) {
+              assetSize = rawSize.toInt();
+            }
+            break;
+          }
+        }
+      }
+      final newer = compareSemver(remote, local) > 0;
+      // 服务端尚未托管当前平台安装包时，回退 GitHub 源，避免用户因旧版服务端错过更新。
+      if (newer && (assetUrl == null || assetUrl.isEmpty)) {
+        return null;
+      }
+      final notes = '${body['notes'] ?? ''}'.trim();
+      return AppUpdateCheckResult(
+        ok: true,
+        hasUpdate: newer,
+        tag: tag.startsWith('v') || tag.startsWith('V') ? tag : 'v$tag',
+        remoteVersion: remote,
+        localVersion: local.isEmpty ? currentVersion : local,
+        apkUrl: assetUrl,
+        assetSize: assetSize,
+        authToken: apiKey,
+        releaseNotes: notes,
+        message: newer ? null : '已是最新版本',
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 查询 GitHub latest；[currentVersion] 为 package_info 的 version（不含 v）。
+  Future<AppUpdateCheckResult> _checkFromGitHub(String currentVersion) async {
     final res = await _client
         .get(_latestUri, headers: _headers)
         .timeout(const Duration(seconds: 20));
@@ -140,6 +233,7 @@ class AppUpdateService {
     required String url,
     required String tag,
     int? expectedSize,
+    String? authToken,
     bool forceRedownload = false,
     void Function(int received, int? total)? onProgress,
     bool Function()? isCancelled,
@@ -158,7 +252,14 @@ class AppUpdateService {
     }
 
     final req = http.Request('GET', Uri.parse(url));
-    req.headers.addAll(_headers);
+    final tok = (authToken ?? '').trim();
+    if (tok.isNotEmpty) {
+      req.headers['Authorization'] = 'Bearer $tok';
+      req.headers['User-Agent'] =
+          Platform.isWindows ? 'qingya-windows' : 'qingya-android';
+    } else {
+      req.headers.addAll(_headers);
+    }
     final streamed = await _client.send(req).timeout(const Duration(seconds: 30));
     if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
       throw AppUpdateException('下载失败（HTTP ${streamed.statusCode}）');
@@ -310,6 +411,7 @@ class AppUpdateCheckResult {
     this.localVersion = '',
     this.apkUrl,
     this.assetSize,
+    this.authToken,
     this.releaseNotes = '',
     this.message,
   });
@@ -328,6 +430,8 @@ class AppUpdateCheckResult {
   final String? apkUrl;
   /// 资产字节大小，用于复用本地缓存安装包时的完整性校验。
   final int? assetSize;
+  /// 若走私有服务端本地镜像源，携带对应鉴权令牌。
+  final String? authToken;
   final String releaseNotes;
   final String? message;
 }

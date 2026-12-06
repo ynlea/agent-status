@@ -50,7 +50,9 @@ type ReleaseInfoResponse struct {
 	Version     string         `json:"version"`
 	Tag         string         `json:"tag"`
 	PublishedAt time.Time      `json:"published_at,omitempty"`
+	Notes       string         `json:"notes,omitempty"`
 	Assets      []ReleaseAsset `json:"assets"`
+	AppAssets   []ReleaseAsset `json:"app_assets,omitempty"`
 }
 
 // MonitorUsageConfigSnapshot is serialized into MachineCommand.ResultJSON by get/update_usage_config.

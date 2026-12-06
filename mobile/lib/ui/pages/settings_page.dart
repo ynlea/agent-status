@@ -83,7 +83,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     });
     try {
       final info = await ref.read(packageInfoProvider.future);
-      final result = await _updater.checkLatest(info.version);
+      final settings = ref.read(settingsProvider);
+      final result = await _updater.checkLatest(
+        info.version,
+        serverBaseUrl: settings.demoMode ? null : settings.baseUrl,
+        apiKey: settings.demoMode ? null : settings.apiKey,
+      );
       if (!mounted) return;
       if (!result.ok) {
         setState(() => _updateHint = result.message ?? '检查失败');
@@ -319,6 +324,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         url: url,
         tag: result.tag,
         expectedSize: result.assetSize,
+        authToken: result.authToken,
         forceRedownload: forceRedownload,
         isCancelled: () => _cancelDownload,
         onProgress: (received, total) {
