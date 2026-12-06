@@ -1,8 +1,127 @@
 #include "flutter_window.h"
 
+#include <flutter/standard_method_codec.h>
+#include <flutter_windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+
+constexpr const char kGeometryChannelName[] = "qingya/window_geometry";
+
+struct MonitorSearchContext {
+  const std::wstring* target_device = nullptr;
+  HMONITOR found = nullptr;
+};
+
+BOOL CALLBACK FindMonitorByDeviceProc(HMONITOR hmon, HDC, LPRECT,
+                                      LPARAM lparam) {
+  auto* ctx = reinterpret_cast<MonitorSearchContext*>(lparam);
+  if (!ctx || !ctx->target_device || ctx->target_device->empty()) {
+    return FALSE;
+  }
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (GetMonitorInfoW(hmon, &mi) && *ctx->target_device == mi.szDevice) {
+    ctx->found = hmon;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+HMONITOR FindMonitorByDeviceName(const std::wstring& device_name) {
+  if (device_name.empty()) {
+    return nullptr;
+  }
+  MonitorSearchContext ctx;
+  ctx.target_device = &device_name;
+  EnumDisplayMonitors(nullptr, nullptr, FindMonitorByDeviceProc,
+                      reinterpret_cast<LPARAM>(&ctx));
+  return ctx.found;
+}
+
+std::wstring GetMonitorDeviceName(HMONITOR monitor) {
+  if (!monitor) {
+    return L"";
+  }
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(monitor, &mi)) {
+    return L"";
+  }
+  return std::wstring(mi.szDevice);
+}
+
+double GetMonitorScale(HMONITOR monitor) {
+  UINT dpi = monitor ? FlutterDesktopGetDpiForMonitor(monitor) : 96;
+  if (dpi == 0) {
+    dpi = 96;
+  }
+  return static_cast<double>(dpi) / 96.0;
+}
+
+LONG ScaleToPhysical(double logical, double scale) {
+  return std::max<LONG>(1, static_cast<LONG>(std::lround(logical * scale)));
+}
+
+RECT ClampRectToWorkArea(const RECT& rect, const RECT& work) {
+  const LONG work_w = std::max<LONG>(1, work.right - work.left);
+  const LONG work_h = std::max<LONG>(1, work.bottom - work.top);
+  const LONG w = std::min<LONG>(std::max<LONG>(1, rect.right - rect.left), work_w);
+  const LONG h = std::min<LONG>(std::max<LONG>(1, rect.bottom - rect.top), work_h);
+  const LONG left = std::clamp(rect.left, work.left, work.right - w);
+  const LONG top = std::clamp(rect.top, work.top, work.bottom - h);
+  return RECT{left, top, left + w, top + h};
+}
+
+template <typename T>
+const T* TryAs(const flutter::EncodableValue* value) {
+  if (!value) {
+    return nullptr;
+  }
+  return std::get_if<T>(
+      static_cast<const flutter::EncodableValue::super*>(value));
+}
+
+bool TryGetDouble(const flutter::EncodableMap& map, const char* key,
+                  double* out) {
+  auto it = map.find(flutter::EncodableValue(key));
+  if (it == map.end()) {
+    return false;
+  }
+  if (const auto* d = TryAs<double>(&it->second)) {
+    *out = *d;
+    return true;
+  }
+  if (const auto* i32 = TryAs<int32_t>(&it->second)) {
+    *out = static_cast<double>(*i32);
+    return true;
+  }
+  if (const auto* i64 = TryAs<int64_t>(&it->second)) {
+    *out = static_cast<double>(*i64);
+    return true;
+  }
+  return false;
+}
+
+bool TryGetBool(const flutter::EncodableMap& map, const char* key, bool* out) {
+  auto it = map.find(flutter::EncodableValue(key));
+  if (it == map.end()) {
+    return false;
+  }
+  if (const auto* b = TryAs<bool>(&it->second)) {
+    *out = *b;
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -25,6 +144,7 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  SetupWindowGeometryChannel();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -40,6 +160,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  geometry_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -47,11 +168,339 @@ void FlutterWindow::OnDestroy() {
   Win32Window::OnDestroy();
 }
 
+void FlutterWindow::SetupWindowGeometryChannel() {
+  geometry_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), kGeometryChannelName,
+          &flutter::StandardMethodCodec::GetInstance());
+
+  geometry_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        HandleGeometryMethodCall(call, std::move(result));
+      });
+}
+
+void FlutterWindow::HandleGeometryMethodCall(
+    const flutter::MethodCall<flutter::EncodableValue>& call,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  const auto& method = call.method_name();
+  const auto* args = TryAs<flutter::EncodableMap>(call.arguments());
+
+  if (method == "captureMainBounds") {
+    result->Success(flutter::EncodableValue(CaptureMainBounds()));
+    return;
+  }
+
+  if (method == "positionIsland") {
+    double width = 0.0;
+    double height = 0.0;
+    bool lock_monitor = false;
+    if (!args || !TryGetDouble(*args, "width", &width) ||
+        !TryGetDouble(*args, "height", &height)) {
+      result->Error("invalid_args", "width and height are required");
+      return;
+    }
+    TryGetBool(*args, "lockMonitor", &lock_monitor);
+    result->Success(flutter::EncodableValue(
+        ApplyIslandPlacement(width, height, lock_monitor)));
+    return;
+  }
+
+  if (method == "setIslandMode") {
+    bool enabled = false;
+    if (args) {
+      TryGetBool(*args, "enabled", &enabled);
+    }
+    island_mode_ = enabled;
+    if (!enabled) {
+      island_monitor_device_.clear();
+      island_logical_width_ = 0.0;
+      island_logical_height_ = 0.0;
+    }
+    result->Success(flutter::EncodableValue(true));
+    return;
+  }
+
+  if (method == "restoreMainBounds") {
+    double default_w = 1180.0;
+    double default_h = 760.0;
+    double min_w = 920.0;
+    double min_h = 620.0;
+    if (args) {
+      TryGetDouble(*args, "defaultWidth", &default_w);
+      TryGetDouble(*args, "defaultHeight", &default_h);
+      TryGetDouble(*args, "minWidth", &min_w);
+      TryGetDouble(*args, "minHeight", &min_h);
+    }
+    bool maximized = false;
+    const bool ok =
+        RestoreMainBounds(default_w, default_h, min_w, min_h, &maximized);
+    flutter::EncodableMap resp;
+    resp[flutter::EncodableValue("restored")] = flutter::EncodableValue(ok);
+    resp[flutter::EncodableValue("maximized")] =
+        flutter::EncodableValue(maximized);
+    result->Success(flutter::EncodableValue(resp));
+    return;
+  }
+
+  if (method == "centerOnActiveDisplay") {
+    double width = 1180.0;
+    double height = 760.0;
+    if (args) {
+      TryGetDouble(*args, "width", &width);
+      TryGetDouble(*args, "height", &height);
+    }
+    result->Success(
+        flutter::EncodableValue(CenterOnActiveDisplay(width, height)));
+    return;
+  }
+
+  result->NotImplemented();
+}
+
+HMONITOR FlutterWindow::ResolveTargetMonitor(
+    const std::wstring& preferred_device, bool prefer_saved_main,
+    bool prefer_cursor) const {
+  if (!preferred_device.empty()) {
+    if (HMONITOR matched = FindMonitorByDeviceName(preferred_device)) {
+      return matched;
+    }
+  }
+  if (prefer_saved_main) {
+    if (!saved_main_monitor_device_.empty()) {
+      if (HMONITOR matched =
+              FindMonitorByDeviceName(saved_main_monitor_device_)) {
+        return matched;
+      }
+    }
+    if (has_saved_main_rect_) {
+      if (HMONITOR matched =
+              MonitorFromRect(&saved_main_rect_, MONITOR_DEFAULTTONEAREST)) {
+        return matched;
+      }
+    }
+  }
+  if (prefer_cursor) {
+    POINT cursor{};
+    if (GetCursorPos(&cursor)) {
+      if (HMONITOR matched =
+              MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)) {
+        return matched;
+      }
+    }
+  }
+  if (HWND hwnd = GetHandle()) {
+    if (HMONITOR matched = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) {
+      return matched;
+    }
+  }
+  const POINT origin{0, 0};
+  return MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+}
+
+bool FlutterWindow::CaptureMainBounds() {
+  HWND hwnd = GetHandle();
+  if (!hwnd || island_mode_) {
+    return false;
+  }
+  if (IsIconic(hwnd)) {
+    return false;
+  }
+  HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  if (mon) {
+    saved_main_monitor_device_ = GetMonitorDeviceName(mon);
+  }
+  const bool maximized = IsZoomed(hwnd) != FALSE;
+  saved_main_maximized_ = maximized;
+  if (!maximized) {
+    RECT rect{};
+    if (GetWindowRect(hwnd, &rect) && rect.right > rect.left &&
+        rect.bottom > rect.top) {
+      saved_main_rect_ = rect;
+      has_saved_main_rect_ = true;
+    }
+  }
+  return true;
+}
+
+void FlutterWindow::ApplyPhysicalBounds(HWND hwnd, HWND insert_after,
+                                        const RECT& target, UINT extra_flags) {
+  const LONG width = std::max<LONG>(1, target.right - target.left);
+  const LONG height = std::max<LONG>(1, target.bottom - target.top);
+  const UINT flags = SWP_NOACTIVATE | extra_flags;
+
+  applying_native_bounds_ = true;
+  SetWindowPos(hwnd, insert_after, target.left, target.top, width, height,
+               flags);
+
+  // Cross-monitor moves between different DPI monitors can trigger
+  // WM_DPICHANGED during the first SetWindowPos; verify and settle once more
+  // on the destination monitor's DPI so final bounds match pixel-for-pixel.
+  RECT actual{};
+  if (GetWindowRect(hwnd, &actual) &&
+      (actual.left != target.left || actual.top != target.top ||
+       actual.right != target.right || actual.bottom != target.bottom)) {
+    SetWindowPos(hwnd, insert_after, target.left, target.top, width, height,
+                 SWP_NOACTIVATE | (insert_after == nullptr ? SWP_NOZORDER : 0U));
+  }
+  applying_native_bounds_ = false;
+}
+
+bool FlutterWindow::ApplyIslandPlacement(double logical_width,
+                                         double logical_height,
+                                         bool lock_monitor) {
+  HWND hwnd = GetHandle();
+  if (!hwnd) {
+    return false;
+  }
+
+  const double safe_w = std::clamp(logical_width, 1.0, 10000.0);
+  const double safe_h = std::clamp(logical_height, 1.0, 10000.0);
+
+  HMONITOR monitor = nullptr;
+  if (lock_monitor || island_monitor_device_.empty()) {
+    monitor = ResolveTargetMonitor(L"", /*prefer_saved_main=*/true,
+                                   /*prefer_cursor=*/true);
+  } else {
+    monitor = ResolveTargetMonitor(island_monitor_device_,
+                                   /*prefer_saved_main=*/false,
+                                   /*prefer_cursor=*/true);
+  }
+  if (!monitor) {
+    return false;
+  }
+
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(monitor, &mi)) {
+    return false;
+  }
+  island_monitor_device_ = mi.szDevice;
+
+  const RECT work = mi.rcWork;
+  const double scale = GetMonitorScale(monitor);
+  const LONG work_w = std::max<LONG>(1, work.right - work.left);
+  const LONG work_h = std::max<LONG>(1, work.bottom - work.top);
+  const LONG phys_w = std::min(ScaleToPhysical(safe_w, scale), work_w);
+  const LONG phys_h = std::min(ScaleToPhysical(safe_h, scale), work_h);
+
+  // Always derive horizontal position from the monitor's physical work-area
+  // center rather than reading current window bounds, preventing any drift.
+  const LONG phys_x =
+      std::clamp(work.left + (work_w - phys_w) / 2, work.left, work.right - phys_w);
+  const LONG phys_y =
+      std::clamp(work.top, work.top, work.bottom - phys_h);
+
+  island_mode_ = true;
+  island_logical_width_ = safe_w;
+  island_logical_height_ = safe_h;
+
+  const RECT target{phys_x, phys_y, phys_x + phys_w, phys_y + phys_h};
+  ApplyPhysicalBounds(hwnd, HWND_TOPMOST, target, SWP_FRAMECHANGED);
+  return true;
+}
+
+bool FlutterWindow::RestoreMainBounds(double default_logical_w,
+                                      double default_logical_h,
+                                      double min_logical_w,
+                                      double min_logical_h,
+                                      bool* out_maximized) {
+  HWND hwnd = GetHandle();
+  if (!hwnd) {
+    return false;
+  }
+  island_mode_ = false;
+  island_monitor_device_.clear();
+  island_logical_width_ = 0.0;
+  island_logical_height_ = 0.0;
+
+  if (out_maximized) {
+    *out_maximized = saved_main_maximized_;
+  }
+
+  HMONITOR monitor = ResolveTargetMonitor(saved_main_monitor_device_,
+                                          /*prefer_saved_main=*/true,
+                                          /*prefer_cursor=*/true);
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (!monitor || !GetMonitorInfoW(monitor, &mi)) {
+    return false;
+  }
+
+  const RECT work = mi.rcWork;
+  const double scale = GetMonitorScale(monitor);
+  const LONG min_phys_w = ScaleToPhysical(min_logical_w, scale);
+  const LONG min_phys_h = ScaleToPhysical(min_logical_h, scale);
+
+  RECT target{};
+  if (has_saved_main_rect_) {
+    const LONG saved_w = saved_main_rect_.right - saved_main_rect_.left;
+    const LONG saved_h = saved_main_rect_.bottom - saved_main_rect_.top;
+    if (saved_w >= min_phys_w / 2 && saved_h >= min_phys_h / 2) {
+      target = ClampRectToWorkArea(saved_main_rect_, work);
+    }
+  }
+  if (target.right <= target.left || target.bottom <= target.top) {
+    const LONG work_w = std::max<LONG>(1, work.right - work.left);
+    const LONG work_h = std::max<LONG>(1, work.bottom - work.top);
+    const LONG phys_w =
+        std::min(ScaleToPhysical(default_logical_w, scale), work_w);
+    const LONG phys_h =
+        std::min(ScaleToPhysical(default_logical_h, scale), work_h);
+    const LONG left = work.left + (work_w - phys_w) / 2;
+    const LONG top = work.top + (work_h - phys_h) / 2;
+    target = RECT{left, top, left + phys_w, top + phys_h};
+  }
+
+  ApplyPhysicalBounds(hwnd, HWND_NOTOPMOST, target, SWP_FRAMECHANGED);
+  return true;
+}
+
+bool FlutterWindow::CenterOnActiveDisplay(double logical_width,
+                                          double logical_height) {
+  HWND hwnd = GetHandle();
+  if (!hwnd) {
+    return false;
+  }
+  HMONITOR monitor = ResolveTargetMonitor(L"", /*prefer_saved_main=*/false,
+                                          /*prefer_cursor=*/true);
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (!monitor || !GetMonitorInfoW(monitor, &mi)) {
+    return false;
+  }
+  const RECT work = mi.rcWork;
+  const double scale = GetMonitorScale(monitor);
+  const LONG work_w = std::max<LONG>(1, work.right - work.left);
+  const LONG work_h = std::max<LONG>(1, work.bottom - work.top);
+  const LONG phys_w =
+      std::min(ScaleToPhysical(logical_width, scale), work_w);
+  const LONG phys_h =
+      std::min(ScaleToPhysical(logical_height, scale), work_h);
+  const LONG left = work.left + (work_w - phys_w) / 2;
+  const LONG top = work.top + (work_h - phys_h) / 2;
+  const RECT target{left, top, left + phys_w, top + phys_h};
+  ApplyPhysicalBounds(hwnd, nullptr, target, SWP_NOZORDER);
+  return true;
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
-  // Give Flutter, including plugins, an opportunity to handle window messages.
+  // In island mode, override WM_GETMINMAXINFO before plugins/OS so Windows'
+  // default SM_CXMINTRACK (~136px) never forces the narrow strip wider.
+  if (island_mode_ && message == WM_GETMINMAXINFO) {
+    auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+    if (mmi != nullptr) {
+      mmi->ptMinTrackSize.x = 1;
+      mmi->ptMinTrackSize.y = 1;
+      return 0;
+    }
+  }
+
+  // Give Flutter, including plugins, an opportunity to handle window messages
+  // (important for WM_DPICHANGED so Flutter updates its devicePixelRatio).
   if (flutter_controller_) {
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
@@ -63,7 +512,40 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
+      break;
+
+    case WM_DPICHANGED:
+      if (applying_native_bounds_) {
+        return 0;
+      }
+      if (island_mode_) {
+        // Re-anchor cleanly on live DPI change while floating in island mode.
+        if (island_logical_width_ > 0.0 && island_logical_height_ > 0.0) {
+          ApplyIslandPlacement(island_logical_width_, island_logical_height_,
+                               /*lock_monitor=*/false);
+        }
+        return 0;
+      }
+      break;
+
+    case WM_DISPLAYCHANGE:
+      if (island_mode_ && !applying_native_bounds_ &&
+          island_logical_width_ > 0.0 && island_logical_height_ > 0.0) {
+        ApplyIslandPlacement(island_logical_width_, island_logical_height_,
+                             /*lock_monitor=*/false);
+      }
+      break;
+
+    case WM_SETTINGCHANGE:
+      if (island_mode_ && !applying_native_bounds_ &&
+          wparam == SPI_SETWORKAREA && island_logical_width_ > 0.0 &&
+          island_logical_height_ > 0.0) {
+        ApplyIslandPlacement(island_logical_width_, island_logical_height_,
+                             /*lock_monitor=*/false);
+      }
       break;
   }
 

@@ -1,20 +1,29 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/painting.dart';
+import 'package:flutter/services.dart';
 import 'package:screen_retriever/screen_retriever.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'desktop_platform.dart';
+import 'island_geometry.dart';
 
 /// 主窗：正常 / 隐藏 / 关窗后变形为岛。
 enum DesktopWindowMode { normal, hidden, island }
 
 /// Windows 主窗控制（单窗方案）。
+///
+/// 定位优先通过 Win32 原生通道 `qingya/window_geometry` 按目标显示器真实物理
+/// 工作区与该屏独立 DPI 一步落位（同时解除岛模式下系统最小追踪宽度限制并接管
+/// `WM_DPICHANGED`），根除反复展开收起向右漂移与多屏混缩错位；非原生通道环境
+/// 回退至固定绝对锚点纯 Dart 定位。
 class QingyaWindowController with WindowListener {
   QingyaWindowController._();
 
   static final QingyaWindowController instance = QingyaWindowController._();
+
+  static const MethodChannel _geometryChannel =
+      MethodChannel('qingya/window_geometry');
 
   DesktopWindowMode _mode = DesktopWindowMode.normal;
   bool _ready = false;
@@ -23,10 +32,13 @@ class QingyaWindowController with WindowListener {
   final _modeController = StreamController<DesktopWindowMode>.broadcast();
   final _closeRequested = StreamController<void>.broadcast();
 
-  /// 关窗/进岛前记住的主窗几何，再打开时还原。
+  /// 关窗/进岛前记住的主窗几何，再打开时还原（Dart 兜底用）。
   Offset? _savedPosition;
   Size? _savedSize;
   bool _savedMaximized = false;
+
+  /// 纯 Dart 回退路径下的灵动岛固定锚点（进岛时锁定显示器与中轴，绝不迭代反读）。
+  IslandAnchor? _islandAnchor;
 
   /// 主窗实色背景，随深浅主题同步，避免深色模式恢复主窗时闪白。
   Color _windowBg = const Color(0xFFF6F5F2);
@@ -51,6 +63,89 @@ class QingyaWindowController with WindowListener {
   bool get isReady => _ready;
   bool get isBackground =>
       _mode == DesktopWindowMode.hidden || _mode == DesktopWindowMode.island;
+
+  // ---------------------------------------------------------------------------
+  // Win32 原生几何通道封装（缺失或调用失败时返回 null/false，自动无缝降级）
+  // ---------------------------------------------------------------------------
+
+  Future<bool> _nativeCaptureMainBounds() async {
+    try {
+      final res =
+          await _geometryChannel.invokeMethod<bool>('captureMainBounds');
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _nativePositionIsland({
+    required double width,
+    required double height,
+    required bool lockMonitor,
+  }) async {
+    try {
+      final res = await _geometryChannel.invokeMethod<bool>(
+        'positionIsland',
+        <String, Object>{
+          'width': width,
+          'height': height,
+          'lockMonitor': lockMonitor,
+        },
+      );
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _nativeSetIslandMode(bool enabled) async {
+    try {
+      await _geometryChannel.invokeMethod<bool>(
+        'setIslandMode',
+        <String, Object>{'enabled': enabled},
+      );
+    } catch (_) {}
+  }
+
+  Future<({bool restored, bool maximized})?> _nativeRestoreMainBounds() async {
+    try {
+      final raw = await _geometryChannel.invokeMapMethod<String, dynamic>(
+        'restoreMainBounds',
+        <String, Object>{
+          'defaultWidth': kDesktopDefaultWidth,
+          'defaultHeight': kDesktopDefaultHeight,
+          'minWidth': kDesktopMinWidth,
+          'minHeight': kDesktopMinHeight,
+        },
+      );
+      if (raw == null) return null;
+      return (
+        restored: raw['restored'] == true,
+        maximized: raw['maximized'] == true,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> _nativeCenterOnActiveDisplay({
+    required double width,
+    required double height,
+  }) async {
+    try {
+      final res = await _geometryChannel.invokeMethod<bool>(
+        'centerOnActiveDisplay',
+        <String, Object>{'width': width, 'height': height},
+      );
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 生命周期与主窗/灵动岛模式切换
+  // ---------------------------------------------------------------------------
 
   Future<void> init() async {
     if (!isQingyaDesktop || _ready) return;
@@ -98,6 +193,7 @@ class QingyaWindowController with WindowListener {
   Future<void> _rememberMainBounds() async {
     // 不要让岛形态的尺寸和最大化状态覆盖主窗记忆。
     if (_mode == DesktopWindowMode.island) return;
+    await _nativeCaptureMainBounds();
     try {
       final size = await windowManager.getSize();
       final pos = await windowManager.getPosition();
@@ -109,9 +205,12 @@ class QingyaWindowController with WindowListener {
       final maximized = await windowManager.isMaximized();
       if (_mode == DesktopWindowMode.island) return;
       _savedMaximized = maximized;
-      _savedSize =
-          Size(size.width.roundToDouble(), size.height.roundToDouble());
-      _savedPosition = Offset(pos.dx.roundToDouble(), pos.dy.roundToDouble());
+      if (!maximized) {
+        _savedSize =
+            Size(size.width.roundToDouble(), size.height.roundToDouble());
+        _savedPosition =
+            Offset(pos.dx.roundToDouble(), pos.dy.roundToDouble());
+      }
     } catch (e) {
       debugPrint('[QingyaWindow] remember bounds: $e');
     }
@@ -128,13 +227,22 @@ class QingyaWindowController with WindowListener {
     if (_transitioning) return;
     _transitioning = true;
     try {
+      _islandAnchor = null;
+      await _nativeSetIslandMode(false);
       await windowManager.setBackgroundColor(_windowBg);
       await _restoreNormalChromeProps();
-      final target = await _targetMainRect();
-      try {
-        await windowManager.setBounds(target);
-      } catch (_) {}
-      if (_savedMaximized) {
+
+      final nativeResult = await _nativeRestoreMainBounds();
+      final shouldMaximize =
+          nativeResult != null ? nativeResult.maximized : _savedMaximized;
+      if (nativeResult == null || !nativeResult.restored) {
+        final target = await _targetMainRect();
+        try {
+          await windowManager.setBounds(target);
+        } catch (_) {}
+      }
+
+      if (shouldMaximize) {
         try {
           await windowManager.maximize();
         } catch (_) {}
@@ -147,6 +255,7 @@ class QingyaWindowController with WindowListener {
     } catch (e, st) {
       debugPrint('[QingyaWindow] showMain failed: $e\n$st');
       _setMode(DesktopWindowMode.normal);
+      await _nativeSetIslandMode(false);
       try {
         await _restoreNormalChromeProps();
         await windowManager.setBackgroundColor(_windowBg);
@@ -189,6 +298,8 @@ class QingyaWindowController with WindowListener {
     if (preferIsland) {
       await enterIslandMode();
     } else {
+      _islandAnchor = null;
+      await _nativeSetIslandMode(false);
       await windowManager.hide();
       _setMode(DesktopWindowMode.hidden);
     }
@@ -201,7 +312,7 @@ class QingyaWindowController with WindowListener {
     if (!isQingyaDesktop || !_ready) return;
     var wait = 0;
     while (_transitioning && wait < 40) {
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await Future<void>.delayed(const Duration(milliseconds: 25));
       wait++;
     }
     if (_transitioning) return;
@@ -222,7 +333,7 @@ class QingyaWindowController with WindowListener {
           await windowManager.unmaximize();
         }
       } catch (_) {}
-      // 最小尺寸必须明显小于细条目标，否则 Windows 会把条卡在 min 上显得压扁。
+      // 最小尺寸明显小于细条目标（同时原生 WM_GETMINMAXINFO 解除 136px 系统下限）。
       await windowManager.setMinimumSize(
         Size((w * 0.4).clamp(1.0, 40.0), (h * 0.4).clamp(1.0, 8.0)),
       );
@@ -233,18 +344,18 @@ class QingyaWindowController with WindowListener {
       await windowManager.setAlwaysOnTop(true);
       await windowManager.setSkipTaskbar(true);
       await windowManager.setResizable(false);
-      final pos = await _islandTopCenterOffset(width: w, height: h);
-      final to = Rect.fromLTWH(pos.dx, pos.dy, w, h);
-      // 先落到目标 HWND，再切 island UI，避免大窗画细条再猛缩造成视觉压缩。
-      await windowManager.setBounds(to, animate: false);
+      // 先落到目标 HWND 并锁定当前显示器锚点，再切 island UI，避免视觉压缩。
+      await _applyIslandBounds(width: w, height: h, lockMonitor: true);
       _setMode(DesktopWindowMode.island);
       await windowManager.show();
-      // Windows 偶发丢掉首帧尺寸，show 后再写一次。
+      // Windows 偶发丢掉首帧尺寸，show 后用同一锁定锚点再校准一次（零漂移）。
       try {
-        await windowManager.setBounds(to, animate: false);
+        await _applyIslandBounds(width: w, height: h, lockMonitor: false);
       } catch (_) {}
     } catch (e, st) {
       debugPrint('[QingyaWindow] enterIslandMode: $e\n$st');
+      _islandAnchor = null;
+      await _nativeSetIslandMode(false);
       // 进岛过程中任一步失败，都不能留下透明、置顶或不可调整大小的主窗。
       await _restoreNormalChromePropsBestEffort();
       try {
@@ -276,30 +387,50 @@ class QingyaWindowController with WindowListener {
     _transitioning = true;
     try {
       if (_mode != DesktopWindowMode.island) return;
-      final w = width.roundToDouble();
-      final h = height.roundToDouble();
-      // 以当前窗水平中心 + 顶边为锚点缩放，避免「重新居中」导致细条左右跳
-      // 不用系统 animate：Windows 上容易和 Flutter 动画叠成卡断
-      double x;
-      double y;
-      try {
-        final cur = await windowManager.getBounds();
-        final centerX = cur.left + cur.width / 2;
-        x = (centerX - w / 2).roundToDouble();
-        y = cur.top.roundToDouble();
-      } catch (_) {
-        final pos = await _islandTopCenterOffset(width: w, height: h);
-        x = pos.dx;
-        y = pos.dy;
-      }
-      if (_mode != DesktopWindowMode.island) return;
-      await windowManager.setBounds(
-        Rect.fromLTWH(x, y, w, h),
-        animate: false,
-      );
+      final w = width.roundToDouble().clamp(1.0, 10000.0);
+      final h = height.roundToDouble().clamp(1.0, 10000.0);
+      // 严格按锁定显示器的绝对锚点重算位置，绝不反读 getBounds() 避免累积右漂。
+      await _applyIslandBounds(width: w, height: h, lockMonitor: false);
     } finally {
       _transitioning = false;
     }
+  }
+
+  /// 统一应用灵动岛几何位置：优先 Win32 原生按目标屏物理工作区 + 独立 DPI 一步落位，
+  /// 失败时回退至固定绝对锚点纯 Dart 定位并钳制在工作区内。
+  Future<void> _applyIslandBounds({
+    required double width,
+    required double height,
+    required bool lockMonitor,
+  }) async {
+    final nativeOk = await _nativePositionIsland(
+      width: width,
+      height: height,
+      lockMonitor: lockMonitor,
+    );
+    if (nativeOk) return;
+
+    final anchor = await _resolveIslandAnchor(lockMonitor: lockMonitor);
+    final rect = computeIslandRect(
+      anchor: anchor,
+      width: width,
+      height: height,
+    );
+    await windowManager.setBounds(rect, animate: false);
+  }
+
+  Future<IslandAnchor> _resolveIslandAnchor({required bool lockMonitor}) async {
+    final info = await _loadDisplays();
+    final target = resolveTargetDisplay(
+      displays: info.all,
+      primary: info.primary,
+      lockedDisplayId: lockMonitor ? null : _islandAnchor?.displayId,
+      preferredBounds: lockMonitor ? _savedMainBounds() : null,
+      cursorPoint: info.cursor,
+    );
+    final anchor = computeIslandAnchor(target);
+    _islandAnchor = anchor;
+    return anchor;
   }
 
   Future<void> hideCompletely() async {
@@ -313,6 +444,8 @@ class QingyaWindowController with WindowListener {
     _transitioning = true;
     try {
       if (_mode == DesktopWindowMode.normal) return;
+      _islandAnchor = null;
+      await _nativeSetIslandMode(false);
       await windowManager.hide();
       _setMode(DesktopWindowMode.hidden);
     } finally {
@@ -323,6 +456,7 @@ class QingyaWindowController with WindowListener {
   Future<void> quitApp() async {
     if (!isQingyaDesktop) return;
     _exitRequested = true;
+    await _nativeSetIslandMode(false);
     try {
       await windowManager.setPreventClose(false);
       await windowManager.destroy();
@@ -379,7 +513,9 @@ class QingyaWindowController with WindowListener {
         const Size(kDesktopMinWidth, kDesktopMinHeight),
       ),
     );
-    await attempt(() => windowManager.setMaximumSize(const Size(10000, 10000)));
+    await attempt(
+      () => windowManager.setMaximumSize(const Size(10000, 10000)),
+    );
 
     if (firstError != null) {
       debugPrint('[QingyaWindow] chrome rollback partial failure: $firstError');
@@ -387,6 +523,7 @@ class QingyaWindowController with WindowListener {
   }
 
   Future<Rect> _targetMainRect() async {
+    final info = await _loadDisplays();
     final size =
         _savedSize ?? const Size(kDesktopDefaultWidth, kDesktopDefaultHeight);
     final safeW =
@@ -395,24 +532,37 @@ class QingyaWindowController with WindowListener {
         size.height < kDesktopMinHeight ? kDesktopDefaultHeight : size.height;
     final pos = _savedPosition;
     if (pos != null) {
-      return Rect.fromLTWH(
+      final raw = Rect.fromLTWH(
         pos.dx.roundToDouble(),
         pos.dy.roundToDouble(),
         safeW.roundToDouble(),
         safeH.roundToDouble(),
       );
+      final targetDisplay = resolveTargetDisplay(
+        displays: info.all,
+        primary: info.primary,
+        preferredBounds: raw,
+        cursorPoint: info.cursor,
+      );
+      return clampRectToWorkArea(raw, targetDisplay.workArea);
     }
     // 没有历史位置时按当前光标所在显示器居中，避免固定坐标落到错误屏幕。
-    final display = await _displayForCursorOrPrimary();
-    final visible = display.visiblePosition ?? Offset.zero;
-    final visibleSize = display.visibleSize ?? display.size;
-    final x = visible.dx + (visibleSize.width - safeW) / 2;
-    final y = visible.dy + (visibleSize.height - safeH) / 2;
-    return Rect.fromLTWH(
-      x.roundToDouble(),
-      y.roundToDouble(),
-      safeW.roundToDouble(),
-      safeH.roundToDouble(),
+    final targetDisplay = resolveTargetDisplay(
+      displays: info.all,
+      primary: info.primary,
+      cursorPoint: info.cursor,
+    );
+    final work = targetDisplay.workArea;
+    final x = work.left + (work.width - safeW) / 2;
+    final y = work.top + (work.height - safeH) / 2;
+    return clampRectToWorkArea(
+      Rect.fromLTWH(
+        x.roundToDouble(),
+        y.roundToDouble(),
+        safeW.roundToDouble(),
+        safeH.roundToDouble(),
+      ),
+      work,
     );
   }
 
@@ -421,13 +571,21 @@ class QingyaWindowController with WindowListener {
     required double width,
     required double height,
   }) async {
+    final nativeOk = await _nativeCenterOnActiveDisplay(
+      width: width,
+      height: height,
+    );
+    if (nativeOk) return;
     try {
-      final display = await _displayForCursorOrPrimary();
-      final visible = display.visiblePosition ?? Offset.zero;
-      final visibleSize = display.visibleSize ?? display.size;
-      final x = (visible.dx + (visibleSize.width - width) / 2).roundToDouble();
-      final y =
-          (visible.dy + (visibleSize.height - height) / 2).roundToDouble();
+      final info = await _loadDisplays();
+      final display = resolveTargetDisplay(
+        displays: info.all,
+        primary: info.primary,
+        cursorPoint: info.cursor,
+      );
+      final work = display.workArea;
+      final x = (work.left + (work.width - width) / 2).roundToDouble();
+      final y = (work.top + (work.height - height) / 2).roundToDouble();
       await windowManager.setPosition(Offset(x, y));
     } catch (e) {
       debugPrint('[QingyaWindow] center on display: $e');
@@ -437,51 +595,40 @@ class QingyaWindowController with WindowListener {
     }
   }
 
-  Future<Display> _displayForCursorOrPrimary({Rect? preferredBounds}) async {
-    final primary = await screenRetriever.getPrimaryDisplay();
-    try {
-      final all = await screenRetriever.getAllDisplays();
-      if (preferredBounds != null) {
-        final savedDisplay =
-            _displayContainingPoint(all, preferredBounds.center);
-        if (savedDisplay != null) return savedDisplay;
-      }
-      final cursor = await screenRetriever.getCursorScreenPoint();
-      final cursorDisplay = _displayContainingPoint(all, cursor);
-      if (cursorDisplay != null) return cursorDisplay;
-    } catch (_) {}
-    return primary;
-  }
-
-  Display? _displayContainingPoint(List<Display> displays, Offset point) {
-    for (final display in displays) {
-      final origin = display.visiblePosition ?? Offset.zero;
-      // 用完整 size 作命中区，兼容任务栏缩小后的 visibleSize。
-      final rect = Rect.fromLTWH(
+  DisplayGeometry _toGeometry(Display d) {
+    final origin = d.visiblePosition ?? Offset.zero;
+    final visibleSize = d.visibleSize ?? d.size;
+    final scale = (d.scaleFactor ?? 1.0).toDouble();
+    return DisplayGeometry(
+      id: d.id,
+      workArea: Rect.fromLTWH(
         origin.dx,
         origin.dy,
-        display.size.width,
-        display.size.height,
-      );
-      if (rect.contains(point)) return display;
-    }
-    return null;
+        visibleSize.width,
+        visibleSize.height,
+      ),
+      scaleFactor: scale > 0 ? scale : 1.0,
+    );
   }
 
-  Future<Offset> _islandTopCenterOffset({
-    required double width,
-    required double height,
-  }) async {
-    // Display 坐标已是逻辑像素，勿再除 scale
-    // 优先使用保存主窗所在的显示器，主窗边界不可用时才看光标和主屏。
-    final display = await _displayForCursorOrPrimary(
-      preferredBounds: _savedMainBounds(),
-    );
-    final visible = display.visiblePosition ?? Offset.zero;
-    final visibleSize = display.visibleSize ?? display.size;
-    final x = (visible.dx + (visibleSize.width - width) / 2).roundToDouble();
-    final y = visible.dy.roundToDouble();
-    return Offset(x, y);
+  Future<
+      ({
+        DisplayGeometry primary,
+        List<DisplayGeometry> all,
+        Offset? cursor,
+      })> _loadDisplays() async {
+    final rawPrimary = await screenRetriever.getPrimaryDisplay();
+    final primary = _toGeometry(rawPrimary);
+    List<DisplayGeometry> all = <DisplayGeometry>[primary];
+    Offset? cursor;
+    try {
+      final rawAll = await screenRetriever.getAllDisplays();
+      if (rawAll.isNotEmpty) {
+        all = rawAll.map(_toGeometry).toList(growable: false);
+      }
+      cursor = await screenRetriever.getCursorScreenPoint();
+    } catch (_) {}
+    return (primary: primary, all: all, cursor: cursor);
   }
 
   Rect? _savedMainBounds() {
@@ -554,6 +701,7 @@ class QingyaWindowController with WindowListener {
     if (_ready) {
       windowManager.removeListener(this);
     }
+    await _nativeSetIslandMode(false);
     await _modeController.close();
     await _closeRequested.close();
   }

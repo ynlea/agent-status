@@ -2,13 +2,18 @@
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
+#include <flutter/encodable_value.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
 
 #include <memory>
+#include <string>
 
 #include "win32_window.h"
 
-// A window that does nothing but host a Flutter view.
+// A window that hosts a Flutter view and provides Win32 physical-pixel window
+// geometry control for the Dynamic Island across multi-monitor / mixed-DPI
+// setups.
 class FlutterWindow : public Win32Window {
  public:
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
@@ -23,11 +28,46 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  void SetupWindowGeometryChannel();
+  void HandleGeometryMethodCall(
+      const flutter::MethodCall<flutter::EncodableValue>& call,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+
+  HMONITOR ResolveTargetMonitor(const std::wstring& preferred_device,
+                                bool prefer_saved_main,
+                                bool prefer_cursor) const;
+  bool CaptureMainBounds();
+  bool ApplyIslandPlacement(double logical_width, double logical_height,
+                            bool lock_monitor);
+  bool RestoreMainBounds(double default_logical_w, double default_logical_h,
+                         double min_logical_w, double min_logical_h,
+                         bool* out_maximized);
+  bool CenterOnActiveDisplay(double logical_width, double logical_height);
+  void ApplyPhysicalBounds(HWND hwnd, HWND insert_after, const RECT& target,
+                           UINT extra_flags);
+
   // The project to run.
   flutter::DartProject project_;
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  // Native window geometry channel for drift-free, mixed-DPI island placement.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      geometry_channel_;
+
+  // Island geometry state (protected against WM_DPICHANGED / SM_CXMINTRACK).
+  bool island_mode_ = false;
+  bool applying_native_bounds_ = false;
+  double island_logical_width_ = 0.0;
+  double island_logical_height_ = 0.0;
+  std::wstring island_monitor_device_;
+
+  // Last captured normal-mode physical bounds and monitor device name.
+  bool has_saved_main_rect_ = false;
+  bool saved_main_maximized_ = false;
+  RECT saved_main_rect_{};
+  std::wstring saved_main_monitor_device_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_
