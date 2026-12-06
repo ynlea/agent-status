@@ -59,6 +59,23 @@ func (h *Hub) SetMonitor(machineID string, c *websocket.Conn) {
 	h.mu.Unlock()
 }
 
+// DisconnectMonitor closes and removes any live monitor websocket for machineID.
+func (h *Hub) DisconnectMonitor(machineID string) {
+	if machineID == "" {
+		return
+	}
+	h.mu.Lock()
+	c, ok := h.monitors[machineID]
+	if ok {
+		delete(h.monitors, machineID)
+		delete(h.monitorOwner, c)
+	}
+	h.mu.Unlock()
+	if ok && c != nil {
+		_ = c.Close()
+	}
+}
+
 // PushToMonitor sends an event to the monitor for machineID.
 // Returns false if no live monitor connection.
 func (h *Hub) PushToMonitor(machineID string, ev apitypes.WSEvent) bool {

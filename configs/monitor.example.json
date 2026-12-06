@@ -11,5 +11,8 @@
   "command_poll_sec": 5,
   "usage_dirs": {},
   "usage_disabled_agents": [],
-  "usage_wsl_mode": "both"
+  "usage_wsl_mode": "both",
+  "quota_enabled": true,
+  "quota_interval_sec": 300,
+  "quota_disabled_agents": []
 }

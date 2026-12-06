@@ -104,3 +104,16 @@ type MonitorStatusConfigSnapshot struct {
 	Agents               []MonitorStatusAgentInfo `json:"agents"`
 	Results              []MonitorStatusOpResult  `json:"results,omitempty"`
 }
+
+// MonitorQuotaConfigSnapshot is serialized into MachineCommand.ResultJSON by get/update_quota_config.
+type MonitorQuotaConfigSnapshot struct {
+	Version             string            `json:"version"`
+	OS                  string            `json:"os"`
+	Arch                string            `json:"arch"`
+	ConfigPath          string            `json:"config_path,omitempty"`
+	QuotaEnabled        bool              `json:"quota_enabled"`
+	QuotaIntervalSec    int               `json:"quota_interval_sec"`
+	QuotaDisabledAgents []string          `json:"quota_disabled_agents"`
+	SupportedAgents     []string          `json:"supported_agents"`
+	Diagnostics         []QuotaDiagnostic `json:"diagnostics,omitempty"`
+}

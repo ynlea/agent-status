@@ -108,3 +108,20 @@ func (r *Reporter) ReportUsage(events []apitypes.UsageEvent) error {
 	}
 	return r.postJSON("/api/v1/usage/report", reqBody)
 }
+
+// ReportQuotas posts latest subscription quota snapshots & diagnostics for this machine.
+func (r *Reporter) ReportQuotas(fullSnapshot bool, snapshots []apitypes.AgentQuotaSnapshot, diagnostics []apitypes.QuotaDiagnostic) error {
+	if snapshots == nil {
+		snapshots = []apitypes.AgentQuotaSnapshot{}
+	}
+	reqBody := apitypes.QuotaReportRequest{
+		MachineID:    r.Cfg.MachineID,
+		MachineName:  r.Cfg.MachineName,
+		Platform:     r.platform(),
+		ReportedAt:   time.Now().UTC(),
+		FullSnapshot: fullSnapshot,
+		Snapshots:    snapshots,
+		Diagnostics:  diagnostics,
+	}
+	return r.postJSON("/api/v1/quotas/report", reqBody)
+}

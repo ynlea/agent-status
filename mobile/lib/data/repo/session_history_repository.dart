@@ -146,6 +146,28 @@ class SessionHistoryRepository extends StateNotifier<SessionHistoryState> {
     await refresh();
   }
 
+  /// 设备被删除后移除对应历史会话并清理失效设备筛选。
+  void onMachineDeleted(String machineId) {
+    final mid = machineId.trim();
+    if (mid.isEmpty) return;
+    final nextQuery = state.query.machineId == mid
+        ? state.query.copyWith(machineId: '')
+        : state.query;
+    final nextItems =
+        state.items.where((e) => e.machineId != mid).toList();
+    final removed = state.items.length - nextItems.length;
+    state = state.copyWith(
+      query: nextQuery,
+      items: nextItems,
+      total: state.total > 0
+          ? (state.total - removed).clamp(0, state.total)
+          : state.total,
+    );
+    if (state.initialized && !_settings.demoMode) {
+      unawaited(refresh());
+    }
+  }
+
   Future<void> refresh() async {
     final s = _settings;
     if (!s.isConfigured) {

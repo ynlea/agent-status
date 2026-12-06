@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/api/rest_client.dart';
+import '../../data/desktop/desktop_monitor.dart';
 import '../../data/prefs/settings_store.dart';
 import '../../data/repo/history_repository.dart';
 import '../../data/repo/release_provider.dart';
@@ -24,6 +25,7 @@ import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/empty_state.dart';
+import '../widgets/quota_section.dart';
 import '../widgets/session_card.dart';
 import '../widgets/status_dot.dart';
 import 'session_detail_page.dart';
@@ -165,6 +167,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
         _openDevice(context, machine);
       case 'rename':
         await showRenameMachineDialog(context, ref, machine);
+      case 'delete':
+        await showDeleteMachineDialog(context, ref, machine);
       case 'upgrade':
         await _runSingleMonitorOp(
           machine: machine,
@@ -1201,6 +1205,18 @@ class _DeviceActionMenu extends StatelessWidget {
           height: 40,
           child: Text('重命名', style: TextStyle(fontSize: 13)),
         ),
+        PopupMenuItem(
+          value: 'delete',
+          height: 40,
+          child: Text(
+            '删除设备',
+            style: TextStyle(
+              fontSize: 13,
+              color: c.confirm,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ),
       ],
       child: Container(
         width: 34,
@@ -1671,6 +1687,31 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                   tooltip: '重命名',
                   onTap: () => showRenameMachineDialog(context, ref, machine!),
                 ),
+              if (machine != null)
+                QingyaHeaderIconButton(
+                  icon: Icons.delete_outline_rounded,
+                  tooltip: '删除设备',
+                  onTap: () async {
+                    final deleted = await showDeleteMachineDialog(
+                      context,
+                      ref,
+                      machine!,
+                    );
+                    if (!deleted || !context.mounted) return;
+                    if (widget.embedded) {
+                      final stack = QingyaDrawerStack.maybeOf(context);
+                      if (stack != null) {
+                        stack.closeAll();
+                      } else {
+                        Navigator.of(context).pop();
+                      }
+                    } else if (context.canPop()) {
+                      context.pop();
+                    } else {
+                      context.go('/devices');
+                    }
+                  },
+                ),
               if (widget.embedded)
                 QingyaHeaderIconButton(
                   icon: Icons.close_rounded,
@@ -1741,6 +1782,10 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                   ),
                 ),
                 const SizedBox(height: 14),
+                DeviceQuotaCard(
+                  machineId: widget.machineId,
+                  machineOnline: online,
+                ),
                 // 近期趋势与渠道占比
                 DashboardCard(
                   title: '近 7 天用量',
@@ -1997,6 +2042,154 @@ Future<void> showRenameMachineDialog(
       );
     }
   }
+}
+
+/// 弹出删除设备二次确认层，确认后直接永久删除该设备及其关联的全部数据。
+Future<bool> showDeleteMachineDialog(
+  BuildContext context,
+  WidgetRef ref,
+  Machine machine,
+) async {
+  final settings = ref.read(settingsProvider);
+  final isLocalMonitor = !settings.demoMode &&
+      settings.desktopMonitorEnabled &&
+      DesktopMonitorController.instance.isLocalMachine(machine.machineId);
+
+  final deleted = await showQingyaAdaptiveSheet<bool>(
+    context: context,
+    desktopMaxWidth: 440,
+    builder: (ctx) {
+      var deleting = false;
+      String? errorText;
+      return StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final c = ctx.qingya;
+          final extraHint = isLocalMonitor
+              ? '检测到这是本机内置监测设备，确认删除时会同时关闭「自动监测本机」，避免删除后立刻重新上报。'
+              : (machine.online
+                  ? '该设备当前在线。如果远端监测端仍在运行，后续上报会重新生成记录，建议同时停用对应监测端。'
+                  : null);
+
+          Future<void> submit() async {
+            if (deleting) return;
+            setModalState(() {
+              deleting = true;
+              errorText = null;
+            });
+            try {
+              await ref
+                  .read(statusRepositoryProvider.notifier)
+                  .deleteMachine(machine.machineId);
+              if (ctx.mounted) {
+                Navigator.of(ctx).pop(true);
+              }
+            } catch (e) {
+              if (ctx.mounted) {
+                setModalState(() {
+                  deleting = false;
+                  errorText = '删除失败：$e';
+                });
+              }
+            }
+          }
+
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '删除设备',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    color: c.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '将永久删除「${machine.machineName}」及其关联的全部会话、历史记录、用量统计与额度数据，删除后无法恢复。',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    height: 1.5,
+                    color: c.textSecondary,
+                  ),
+                ),
+                if (extraHint != null) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: c.confirmSoft,
+                      borderRadius: BorderRadius.circular(QingyaRadius.md),
+                      border: Border.all(
+                        color: c.confirm.withValues(alpha: 0.28),
+                      ),
+                    ),
+                    child: Text(
+                      extraHint,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        height: 1.45,
+                        color: c.confirm,
+                      ),
+                    ),
+                  ),
+                ],
+                if (errorText != null) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    errorText!,
+                    style: TextStyle(fontSize: 12.5, color: c.confirm),
+                  ),
+                ],
+                const SizedBox(height: 18),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    TextButton(
+                      onPressed:
+                          deleting ? null : () => Navigator.of(ctx).pop(false),
+                      child: const Text('取消'),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: c.confirm,
+                        foregroundColor: Colors.white,
+                      ),
+                      onPressed: deleting ? null : submit,
+                      child: deleting
+                          ? const SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Text('确认删除'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        },
+      );
+    },
+  );
+
+  if (deleted == true && context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已删除「${machine.machineName}」')),
+    );
+  }
+  return deleted == true;
 }
 
 /// 打开「添加设备」配对弹层（手机端底部毛玻璃抽屉，桌面端居中毛玻璃弹窗）。

@@ -5,7 +5,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
 import '../api/ws_client.dart';
+import '../desktop/desktop_monitor.dart';
 import '../prefs/settings_store.dart';
+import 'quota_repository.dart';
+import 'session_history_repository.dart';
+import 'usage_cache.dart';
 import 'usage_events_repository.dart';
 
 /// 生成会话集合的状态指纹（按会话键与状态排序），用于检测状态流转变化。
@@ -26,6 +30,8 @@ class StatusSnapshot {
     this.error,
     this.connected = false,
     this.historyTriggerSeq = 0,
+    this.machineDeletedSeq = 0,
+    this.lastDeletedMachineId = '',
   });
 
   final List<Machine> machines;
@@ -35,6 +41,9 @@ class StatusSnapshot {
   final bool connected;
   /// 每次收到实时状态流转或检测到会话状态变化时递增，驱动近期动态自动同步。
   final int historyTriggerSeq;
+  /// 每次有设备被永久删除时递增，通知下游统计与历史缓存同步刷新。
+  final int machineDeletedSeq;
+  final String lastDeletedMachineId;
 
   List<Session> get activeSessions => sortActiveSessions(
         sessions.where((s) => s.isRoot).map((s) {
@@ -63,6 +72,8 @@ class StatusSnapshot {
     bool clearError = false,
     bool? connected,
     int? historyTriggerSeq,
+    int? machineDeletedSeq,
+    String? lastDeletedMachineId,
   }) {
     return StatusSnapshot(
       machines: machines ?? this.machines,
@@ -71,6 +82,8 @@ class StatusSnapshot {
       error: clearError ? null : (error ?? this.error),
       connected: connected ?? this.connected,
       historyTriggerSeq: historyTriggerSeq ?? this.historyTriggerSeq,
+      machineDeletedSeq: machineDeletedSeq ?? this.machineDeletedSeq,
+      lastDeletedMachineId: lastDeletedMachineId ?? this.lastDeletedMachineId,
     );
   }
 }
@@ -196,6 +209,81 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     state = state.copyWith(machines: machines, sessions: sessions);
   }
 
+  /// 永久删除设备及其关联的全部服务端数据。
+  /// 若删除的是当前桌面端正在托管的本机内置监测设备，先关闭本机内置监测避免删除后立刻重新上报。
+  Future<void> deleteMachine(String machineId) async {
+    final s = _settings;
+    final mid = machineId.trim();
+    if (mid.isEmpty) {
+      throw Exception('设备标识不能为空');
+    }
+    if (s.demoMode) {
+      _applyMachineDeleted(mid);
+      return;
+    }
+    if (!s.isConfigured) {
+      throw Exception('未配置服务器');
+    }
+
+    final stopLocalMonitor = s.desktopMonitorEnabled &&
+        DesktopMonitorController.instance.isLocalMachine(mid);
+    if (stopLocalMonitor) {
+      await _ref
+          .read(settingsProvider.notifier)
+          .save(s.copyWith(desktopMonitorEnabled: false));
+    }
+
+    try {
+      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      await client.deleteMachine(mid);
+    } catch (_) {
+      if (stopLocalMonitor) {
+        final cur = _ref.read(settingsProvider);
+        if (!cur.desktopMonitorEnabled) {
+          await _ref
+              .read(settingsProvider.notifier)
+              .save(cur.copyWith(desktopMonitorEnabled: true));
+        }
+      }
+      rethrow;
+    }
+
+    _applyMachineDeleted(mid);
+  }
+
+  void _applyMachineDeleted(String machineId) {
+    final mid = machineId.trim();
+    if (mid.isEmpty) return;
+    final existed = state.machines.any((m) => m.machineId == mid) ||
+        state.sessions.any((s) => s.machineId == mid);
+    if (!existed && state.lastDeletedMachineId == mid) {
+      return;
+    }
+    final machines = state.machines.where((m) => m.machineId != mid).toList();
+    final sessions = state.sessions.where((s) => s.machineId != mid).toList();
+    state = state.copyWith(
+      machines: machines,
+      sessions: sessions,
+      historyTriggerSeq: state.historyTriggerSeq + 1,
+      machineDeletedSeq: state.machineDeletedSeq + 1,
+      lastDeletedMachineId: mid,
+    );
+    final curSettings = _ref.read(settingsProvider);
+    if (curSettings.notifyMutedMachines.contains(mid)) {
+      final nextMuted =
+          curSettings.notifyMutedMachines.where((e) => e != mid).toList();
+      unawaited(
+        _ref
+            .read(settingsProvider.notifier)
+            .save(curSettings.copyWith(notifyMutedMachines: nextMuted)),
+      );
+    }
+    unawaited(UsageDiskCache(_ref.read(sharedPrefsProvider)).clearAll());
+    _ref.read(usageEventsRepositoryProvider.notifier).onMachineDeleted(mid);
+    _ref.read(sessionHistoryRepositoryProvider.notifier).onMachineDeleted(mid);
+    _ref.read(quotaRepositoryProvider.notifier).onMachineDeleted(mid);
+  }
+
   /// 轻量全量刷新（不打断 WS）。供轮询与回前台调用。
   Future<void> softRefresh() async {
     final s = _settings;
@@ -282,6 +370,10 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
           m,
         ];
         state = state.copyWith(machines: machines, connected: true);
+      } else if (type == 'machine_deleted') {
+        final machineId = '${payload['machine_id'] ?? ''}'.trim();
+        _applyMachineDeleted(machineId);
+        state = state.copyWith(connected: true);
       } else if (type == 'usage_updated') {
         final machineId = '${payload['machine_id'] ?? ''}'.trim();
         final rawAccepted = payload['accepted'];
@@ -298,6 +390,9 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
               agents: agents,
               accepted: accepted,
             );
+        state = state.copyWith(connected: true);
+      } else if (type == 'quota_updated') {
+        _ref.read(quotaRepositoryProvider.notifier).onQuotaUpdated();
         state = state.copyWith(connected: true);
       } else if (type == 'notification') {
         // 状态推送也写进列表，避免只靠 20s 轮询才看到变化。

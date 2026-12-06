@@ -1,10 +1,14 @@
 package store
 
 import (
+	"errors"
 	"time"
 
 	"github.com/ynlea/agent-status/pkg/apitypes"
 )
+
+// ErrMachineNotFound indicates the target machine_id does not exist in the store.
+var ErrMachineNotFound = errors.New("machine not found")
 
 // Store is the persistence boundary for server and mock.
 type Store interface {
@@ -12,6 +16,8 @@ type Store interface {
 	ListMachines() []apitypes.Machine
 	// RenameMachine sets a user-facing machine name and locks it against monitor overwrites.
 	RenameMachine(machineID, name string) (apitypes.Machine, error)
+	// DeleteMachine permanently deletes a machine and all associated records.
+	DeleteMachine(machineID string) error
 	ListSessions(machineID string) []apitypes.Session
 	ListHistory(limit int) []apitypes.HistoryEntry
 	// ListHistoryFiltered returns newest-first history filtered by machine/agent/session.
@@ -33,6 +39,11 @@ type Store interface {
 	ListUsageEvents(q apitypes.UsageEventsQuery) (apitypes.UsageEventsResponse, error)
 	// RebuildSessionRollups recomputes materialized session rollups from raw usage events.
 	RebuildSessionRollups() error
+
+	// ApplyQuotaReport upserts subscription quota snapshots & diagnostics reported by one machine.
+	ApplyQuotaReport(req apitypes.QuotaReportRequest) (updated int)
+	// ListQuotas returns latest subscription quota snapshots & diagnostics filtered by machine/agent.
+	ListQuotas(q apitypes.QuotaQuery) apitypes.QuotaListResponse
 
 	// LookupModelPrice resolves unit prices for cost estimation.
 	LookupModelPrice(model string) (ModelPrice, bool)

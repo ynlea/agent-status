@@ -14,6 +14,9 @@ const (
 	CommandTypeGetUsageConfig    = "get_usage_config"
 	CommandTypeGetStatusConfig   = "get_status_config"
 	CommandTypeSetupStatusHooks  = "setup_status_hooks"
+	CommandTypeRefreshQuota      = "refresh_quota"
+	CommandTypeGetQuotaConfig    = "get_quota_config"
+	CommandTypeUpdateQuotaConfig = "update_quota_config"
 
 	CommandStatusQueued    = "queued"
 	CommandStatusRunning   = "running"
@@ -28,7 +31,9 @@ func ValidMonitorCommandType(t string) bool {
 	switch t {
 	case CommandTypeSelfUpdate, CommandTypeUpdateUsageConfig,
 		CommandTypeRescanUsage, CommandTypeGetUsageConfig,
-		CommandTypeGetStatusConfig, CommandTypeSetupStatusHooks:
+		CommandTypeGetStatusConfig, CommandTypeSetupStatusHooks,
+		CommandTypeRefreshQuota, CommandTypeGetQuotaConfig,
+		CommandTypeUpdateQuotaConfig:
 		return true
 	default:
 		return false
@@ -66,6 +71,9 @@ type CommandPayload struct {
 	InstallAgents        []string          `json:"install_agents,omitempty"`
 	UninstallAgents      []string          `json:"uninstall_agents,omitempty"`
 	InstallAll           bool              `json:"install_all,omitempty"`
+	QuotaAgent           string            `json:"quota_agent,omitempty"`
+	QuotaDisabledAgents  *[]string         `json:"quota_disabled_agents,omitempty"`
+	QuotaIntervalSec     *int              `json:"quota_interval_sec,omitempty"`
 }
 
 // MachineCommand is a queued remote action for one machine.

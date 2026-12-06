@@ -1449,3 +1449,296 @@ class MonitorStatusConfig {
     );
   }
 }
+
+/// 单个订阅限额窗口（5小时/周/月/点数）。
+class QuotaBucket {
+  const QuotaBucket({
+    required this.id,
+    required this.label,
+    required this.window,
+    this.group = '',
+    this.windowMinutes = 0,
+    this.remainingPct,
+    this.usedPct,
+    this.usedValue,
+    this.limitValue,
+    this.unit = '',
+    this.resetsAt,
+    this.resetText = '',
+    this.idle = false,
+  });
+
+  final String id;
+  final String group;
+  final String label;
+  final String window;
+  final int windowMinutes;
+  final double? remainingPct;
+  final double? usedPct;
+  final double? usedValue;
+  final double? limitValue;
+  final String unit;
+  final DateTime? resetsAt;
+  final String resetText;
+  final bool idle;
+
+  /// 统一剩余比例（0..100），兼容仅返回 usedPct 的数据源。
+  double? get effectiveRemainingPct {
+    if (remainingPct != null) return remainingPct!.clamp(0.0, 100.0);
+    if (usedPct != null) return (100.0 - usedPct!).clamp(0.0, 100.0);
+    return null;
+  }
+
+  /// 统一已用比例（0..100）。
+  double? get effectiveUsedPct {
+    if (usedPct != null) return usedPct!.clamp(0.0, 100.0);
+    if (remainingPct != null) return (100.0 - remainingPct!).clamp(0.0, 100.0);
+    return null;
+  }
+
+  /// 计算当前时刻在该窗口内线性“应剩余比例”刻度（0..1），无法计算时返回 null。
+  double? expectedRemainingFraction(DateTime now) {
+    if (windowMinutes <= 0 || resetsAt == null) return null;
+    final leftSec = resetsAt!.difference(now).inSeconds;
+    final totalSec = windowMinutes * 60;
+    if (leftSec <= 0 || leftSec > totalSec) return null;
+    return (leftSec / totalSec).clamp(0.0, 1.0);
+  }
+
+  String get windowTagZh {
+    switch (window) {
+      case '5h':
+        return '5小时';
+      case 'daily':
+        return '每日';
+      case 'weekly':
+        return '每周';
+      case 'monthly':
+        return '每月';
+      case 'credits':
+        return '额度';
+      default:
+        return label.isNotEmpty ? label : '限额';
+    }
+  }
+
+  factory QuotaBucket.fromJson(Map<String, dynamic> json) {
+    return QuotaBucket(
+      id: '${json['id'] ?? ''}'.trim(),
+      group: '${json['group'] ?? ''}'.trim(),
+      label: '${json['label'] ?? ''}'.trim(),
+      window: '${json['window'] ?? 'other'}'.trim().toLowerCase(),
+      windowMinutes: _asInt(json['window_minutes']),
+      remainingPct: _asDouble(json['remaining_pct']),
+      usedPct: _asDouble(json['used_pct']),
+      usedValue: _asDouble(json['used_value']),
+      limitValue: _asDouble(json['limit_value']),
+      unit: '${json['unit'] ?? ''}'.trim(),
+      resetsAt: _parseTime(json['resets_at']),
+      resetText: '${json['reset_text'] ?? ''}'.trim(),
+      idle: json['idle'] == true,
+    );
+  }
+}
+
+/// 单台机器上单个已登录代理的订阅额度快照。
+class AgentQuotaSnapshot {
+  const AgentQuotaSnapshot({
+    required this.machineId,
+    required this.agent,
+    this.machineName = '',
+    this.machineOnline = false,
+    this.accountKey = 'default',
+    this.accountLabel = '',
+    this.planTier = '',
+    this.source = '',
+    this.status = 'ok',
+    this.errorReason = '',
+    this.buckets = const [],
+    this.capturedAt,
+    this.updatedAt,
+  });
+
+  final String machineId;
+  final String machineName;
+  final bool machineOnline;
+  final String agent;
+  final String accountKey;
+  final String accountLabel;
+  final String planTier;
+  final String source;
+  final String status;
+  final String errorReason;
+  final List<QuotaBucket> buckets;
+  final DateTime? capturedAt;
+  final DateTime? updatedAt;
+
+  bool get isHealthy => status == 'ok';
+  bool get isAuthExpired => status == 'auth_expired';
+  bool get isRateLimited => status == 'rate_limited';
+  bool get isStale => status == 'stale' || !machineOnline;
+
+  /// 非闲置窗口列表；如果全组均未消耗则回退返回全部窗口避免卡片空白。
+  List<QuotaBucket> get activeBuckets {
+    final active = buckets.where((b) => !b.idle).toList();
+    return active.isNotEmpty ? active : buckets;
+  }
+
+  List<QuotaBucket> get idleBuckets {
+    final active = buckets.where((b) => !b.idle).toList();
+    if (active.isEmpty) return const [];
+    return buckets.where((b) => b.idle).toList();
+  }
+
+  /// 该代理最紧张窗口的剩余百分比（用于低额度预警与排序）。
+  double? get lowestRemainingPct {
+    double? best;
+    for (final b in activeBuckets) {
+      final rem = b.effectiveRemainingPct;
+      if (rem == null) continue;
+      if (best == null || rem < best) {
+        best = rem;
+      }
+    }
+    return best;
+  }
+
+  factory AgentQuotaSnapshot.fromJson(Map<String, dynamic> json) {
+    final rawBuckets =
+        (json['buckets'] as List? ?? const []).cast<Map<String, dynamic>>();
+    return AgentQuotaSnapshot(
+      machineId: '${json['machine_id'] ?? ''}'.trim(),
+      machineName: '${json['machine_name'] ?? ''}'.trim(),
+      machineOnline: json['machine_online'] == true,
+      agent: '${json['agent'] ?? ''}'.trim().toLowerCase(),
+      accountKey: '${json['account_key'] ?? 'default'}'.trim(),
+      accountLabel: '${json['account_label'] ?? ''}'.trim(),
+      planTier: '${json['plan_tier'] ?? ''}'.trim(),
+      source: '${json['source'] ?? ''}'.trim(),
+      status: '${json['status'] ?? 'ok'}'.trim().toLowerCase(),
+      errorReason: '${json['error_reason'] ?? ''}'.trim(),
+      buckets: rawBuckets.map(QuotaBucket.fromJson).toList(),
+      capturedAt: _parseTime(json['captured_at']),
+      updatedAt: _parseTime(json['updated_at']),
+    );
+  }
+}
+
+/// 单台机器上单个代理的本地登录探测诊断。
+class QuotaDiagnostic {
+  const QuotaDiagnostic({
+    required this.agent,
+    this.installed = false,
+    this.loggedIn = false,
+    this.disabled = false,
+    this.source = '',
+    this.status = '',
+    this.message = '',
+  });
+
+  final String agent;
+  final bool installed;
+  final bool loggedIn;
+  final bool disabled;
+  final String source;
+  final String status;
+  final String message;
+
+  factory QuotaDiagnostic.fromJson(Map<String, dynamic> json) {
+    return QuotaDiagnostic(
+      agent: '${json['agent'] ?? ''}'.trim().toLowerCase(),
+      installed: json['installed'] == true,
+      loggedIn: json['logged_in'] == true,
+      disabled: json['disabled'] == true,
+      source: '${json['source'] ?? ''}'.trim(),
+      status: '${json['status'] ?? ''}'.trim().toLowerCase(),
+      message: '${json['message'] ?? ''}'.trim(),
+    );
+  }
+}
+
+/// GET /api/v1/quotas 响应模型。
+class QuotaListData {
+  const QuotaListData({
+    this.quotas = const [],
+    this.diagnostics = const {},
+  });
+
+  final List<AgentQuotaSnapshot> quotas;
+  final Map<String, List<QuotaDiagnostic>> diagnostics;
+
+  factory QuotaListData.fromJson(Map<String, dynamic> json) {
+    final rawQuotas =
+        (json['quotas'] as List? ?? const []).cast<Map<String, dynamic>>();
+    final diags = <String, List<QuotaDiagnostic>>{};
+    final rawDiagMap = json['diagnostics'];
+    if (rawDiagMap is Map) {
+      rawDiagMap.forEach((k, v) {
+        if (v is List) {
+          diags['$k'] = v
+              .whereType<Map>()
+              .map((e) => QuotaDiagnostic.fromJson(e.cast<String, dynamic>()))
+              .toList();
+        }
+      });
+    }
+    return QuotaListData(
+      quotas: rawQuotas.map(AgentQuotaSnapshot.fromJson).toList(),
+      diagnostics: diags,
+    );
+  }
+}
+
+/// 多台设备登录同一账号时的聚合展示项：取最新快照并保留全部来源设备列表。
+class MergedAgentQuota {
+  const MergedAgentQuota({
+    required this.primary,
+    required this.sources,
+  });
+
+  final AgentQuotaSnapshot primary;
+  final List<AgentQuotaSnapshot> sources;
+
+  List<String> get machineNames {
+    final out = <String>[];
+    final seen = <String>{};
+    for (final s in sources) {
+      final name = s.machineName.isNotEmpty ? s.machineName : s.machineId;
+      if (name.isNotEmpty && seen.add(name)) {
+        out.add(name);
+      }
+    }
+    return out;
+  }
+}
+
+/// 将多设备快照按 (agent, accountKey) 合并去重（同一账号多机登录只展示最新一张卡）。
+/// 若 accountKey 为 default，则按单台设备独立展示，避免误合不同账号。
+List<MergedAgentQuota> mergeQuotasForDisplay(List<AgentQuotaSnapshot> raw) {
+  final groups = <String, List<AgentQuotaSnapshot>>{};
+  for (final q in raw) {
+    final acc = q.accountKey.trim().toLowerCase();
+    final key = (acc.isNotEmpty && acc != 'default')
+        ? '${q.agent}|$acc'
+        : '${q.agent}|${q.machineId}|default';
+    groups.putIfAbsent(key, () => <AgentQuotaSnapshot>[]).add(q);
+  }
+  final out = <MergedAgentQuota>[];
+  for (final list in groups.values) {
+    list.sort((a, b) {
+      // 优先健康且在线的最新快照。
+      if (a.isHealthy != b.isHealthy) return a.isHealthy ? -1 : 1;
+      if (a.machineOnline != b.machineOnline) return a.machineOnline ? -1 : 1;
+      final ta = a.capturedAt ?? a.updatedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+      final tb = b.capturedAt ?? b.updatedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+      return tb.compareTo(ta);
+    });
+    out.add(MergedAgentQuota(primary: list.first, sources: list));
+  }
+  out.sort((a, b) {
+    final cmp = a.primary.agent.compareTo(b.primary.agent);
+    if (cmp != 0) return cmp;
+    return a.primary.accountKey.compareTo(b.primary.accountKey);
+  });
+  return out;
+}

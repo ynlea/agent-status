@@ -84,6 +84,17 @@ class RestClient {
     });
   }
 
+  /// 永久删除设备及其关联的全部服务端数据（会话、历史、用量与额度）。
+  Future<void> deleteMachine(String machineId) async {
+    final res = await http
+        .delete(
+          _u('/api/v1/machines/${Uri.encodeComponent(machineId)}'),
+          headers: _headers,
+        )
+        .timeout(const Duration(seconds: 30));
+    _ensureOk(res);
+  }
+
   Future<UsageSummary> fetchUsageSummary({
     required DateTime from,
     required DateTime to,
@@ -388,7 +399,43 @@ class RestClient {
     );
   }
 
-  /// 下发监测端自身远程运维命令（self_update / get_usage_config / update_usage_config / rescan_usage）。
+  /// 查询服务端保存的已登录代理订阅额度快照及设备诊断。
+  Future<QuotaListData> fetchQuotas({
+    String? machineId,
+    String? agent,
+  }) async {
+    final q = <String, String>{};
+    if (machineId != null && machineId.isNotEmpty) q['machine_id'] = machineId;
+    if (agent != null && agent.isNotEmpty) q['agent'] = agent;
+    final uri = _u('/api/v1/quotas').replace(
+      queryParameters: q.isEmpty ? null : q,
+    );
+    final res = await http
+        .get(uri, headers: _headers)
+        .timeout(const Duration(seconds: 20));
+    _ensureOk(res);
+    return QuotaListData.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
+  }
+
+  /// 远程触发指定设备立即刷新订阅额度。
+  Future<MachineCommand> refreshMachineQuota(
+    String machineId, {
+    String? agent,
+  }) {
+    return runMonitorCommand(
+      machineId: machineId,
+      type: 'refresh_quota',
+      payload: {
+        if (agent != null && agent.trim().isNotEmpty)
+          'quota_agent': agent.trim(),
+      },
+      timeout: const Duration(seconds: 45),
+    );
+  }
+
+  /// 下发监测端自身远程运维命令（self_update / get_usage_config / update_usage_config / rescan_usage / refresh_quota）。
   Future<MachineCommand> runMonitorCommand({
     required String machineId,
     required String type,

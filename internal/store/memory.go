@@ -43,6 +43,8 @@ type Memory struct {
 	prices          *priceCache
 	commands        map[string]apitypes.MachineCommand
 	pairingTokens   map[string]memoryPairingToken
+	quotas          map[quotaStoreKey]apitypes.AgentQuotaSnapshot
+	quotaDiags      map[string][]apitypes.QuotaDiagnostic
 }
 
 func NewMemory(maxHistory int) *Memory {
@@ -60,6 +62,8 @@ func NewMemory(maxHistory int) *Memory {
 		prices:          newPriceCache(),
 		commands:        make(map[string]apitypes.MachineCommand),
 		pairingTokens:   make(map[string]memoryPairingToken),
+		quotas:          make(map[quotaStoreKey]apitypes.AgentQuotaSnapshot),
+		quotaDiags:      make(map[string][]apitypes.QuotaDiagnostic),
 	}
 	for _, p := range bundledPublicPrices {
 		m.prices.upsert(p, SourceBundled)
@@ -264,6 +268,57 @@ func (m *Memory) RenameMachine(machineID, name string) (apitypes.Machine, error)
 		}
 	}
 	return prev, nil
+}
+
+// DeleteMachine 永久删除设备及其关联的会话、历史、用量、命令与额度数据。
+func (m *Memory) DeleteMachine(machineID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	machineID = strings.TrimSpace(machineID)
+	if machineID == "" {
+		return fmt.Errorf("machine_id required")
+	}
+	if _, ok := m.machines[machineID]; !ok {
+		return ErrMachineNotFound
+	}
+	delete(m.machines, machineID)
+	delete(m.nameLocked, machineID)
+	for k := range m.sessions {
+		if k.MachineID == machineID {
+			delete(m.sessions, k)
+		}
+	}
+	for k := range m.sessionProjects {
+		if k.MachineID == machineID {
+			delete(m.sessionProjects, k)
+		}
+	}
+	if len(m.history) > 0 {
+		kept := make([]apitypes.HistoryEntry, 0, len(m.history))
+		for _, e := range m.history {
+			if e.MachineID != machineID {
+				kept = append(kept, e)
+			}
+		}
+		m.history = kept
+	}
+	for k, ev := range m.usage {
+		if ev.MachineID == machineID {
+			delete(m.usage, k)
+		}
+	}
+	for id, cmd := range m.commands {
+		if cmd.MachineID == machineID {
+			delete(m.commands, id)
+		}
+	}
+	for k := range m.quotas {
+		if k.MachineID == machineID {
+			delete(m.quotas, k)
+		}
+	}
+	delete(m.quotaDiags, machineID)
+	return nil
 }
 
 func (m *Memory) ListMachines() []apitypes.Machine {

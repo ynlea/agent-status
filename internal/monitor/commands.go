@@ -81,6 +81,7 @@ type CommandController struct {
 	Cfg    *Config
 	Rep    *Reporter
 	Usage  *UsageSyncer
+	Quota  *QuotaSyncer
 	State  *StateEngine
 	Logger *slog.Logger
 

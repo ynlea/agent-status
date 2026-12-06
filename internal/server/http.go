@@ -51,6 +51,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/usage/breakdown", s.requireAuth(s.handleUsageBreakdown))
 	mux.HandleFunc("/api/v1/usage/session", s.requireAuth(s.handleUsageSession))
 	mux.HandleFunc("/api/v1/usage/events", s.requireAuth(s.handleUsageEvents))
+	mux.HandleFunc("/api/v1/quotas/report", s.requireAuth(s.handleQuotaReport))
+	mux.HandleFunc("/api/v1/quotas", s.requireAuth(s.handleQuotas))
 	mux.HandleFunc("/api/v1/sessions/history", s.requireAuth(s.handleSessionHistory))
 	mux.HandleFunc("/api/v1/commands/pull", s.requireAuth(s.handleCommandsPull))
 	mux.HandleFunc("/api/v1/commands/", s.requireAuth(s.handleCommandSub))
@@ -302,6 +304,35 @@ func (s *Server) handleMachineSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// DELETE /api/v1/machines/{id}
+	if len(parts) == 1 && r.Method == http.MethodDelete {
+		if err := s.Store.DeleteMachine(machineID); err != nil {
+			if errors.Is(err, store.ErrMachineNotFound) || strings.Contains(err.Error(), "not found") {
+				writeErr(w, http.StatusNotFound, "not_found", err.Error())
+				return
+			}
+			s.log().Error("删除设备失败", "设备标识", machineID, "error", err)
+			writeErr(w, http.StatusInternalServerError, "internal_error", "failed to delete machine")
+			return
+		}
+		if s.Hub != nil {
+			s.Hub.DisconnectMonitor(machineID)
+			s.Hub.Broadcast(apitypes.WSEvent{
+				Type: apitypes.WSMachineDeleted,
+				Payload: apitypes.MachineDeletedPayload{
+					MachineID: machineID,
+					At:        time.Now().UTC(),
+				},
+			})
+		}
+		s.log().Info("设备已删除", "设备标识", machineID)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":         true,
+			"machine_id": machineID,
+		})
+		return
+	}
+
 	// POST /api/v1/machines/{id}/commands
 	if len(parts) == 2 && parts[1] == "commands" {
 		if r.Method != http.MethodPost {
@@ -335,11 +366,11 @@ func (s *Server) handleMachineSub(w http.ResponseWriter, r *http.Request) {
 
 	// GET /api/v1/machines/{id}/sessions
 	if r.Method != http.MethodGet {
-		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or PATCH required")
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET, PATCH or DELETE required")
 		return
 	}
 	if len(parts) != 2 || parts[1] != "sessions" {
-		writeErr(w, http.StatusNotFound, "not_found", "use /api/v1/machines/{id}/sessions|commands or PATCH /api/v1/machines/{id}")
+		writeErr(w, http.StatusNotFound, "not_found", "use /api/v1/machines/{id}/sessions|commands or PATCH/DELETE /api/v1/machines/{id}")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -722,6 +753,67 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"history": s.Store.ListHistoryFiltered(hq),
 	})
+}
+
+func (s *Server) handleQuotaReport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+		return
+	}
+	var req apitypes.QuotaReportRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(req.MachineID) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "machine_id required")
+		return
+	}
+	updated := s.Store.ApplyQuotaReport(req)
+	if s.Hub != nil {
+		agentSet := map[string]struct{}{}
+		agents := make([]string, 0, len(req.Snapshots))
+		for _, snap := range req.Snapshots {
+			a := strings.ToLower(strings.TrimSpace(snap.Agent))
+			if a == "" {
+				continue
+			}
+			if _, ok := agentSet[a]; !ok {
+				agentSet[a] = struct{}{}
+				agents = append(agents, a)
+			}
+		}
+		s.Hub.Broadcast(apitypes.WSEvent{
+			Type: apitypes.WSQuotaUpdated,
+			Payload: apitypes.QuotaUpdatedPayload{
+				MachineID: req.MachineID,
+				Agents:    agents,
+				Count:     updated,
+				At:        time.Now().UTC(),
+			},
+		})
+	}
+	s.log().Info("订阅额度上报已入库",
+		"设备标识", req.MachineID,
+		"快照数", updated,
+		"诊断数", len(req.Diagnostics),
+	)
+	writeJSON(w, http.StatusOK, apitypes.QuotaReportResponse{
+		OK:      true,
+		Updated: updated,
+	})
+}
+
+func (s *Server) handleQuotas(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
+		return
+	}
+	q := apitypes.QuotaQuery{
+		MachineID: strings.TrimSpace(r.URL.Query().Get("machine_id")),
+		Agent:     strings.TrimSpace(r.URL.Query().Get("agent")),
+	}
+	writeJSON(w, http.StatusOK, s.Store.ListQuotas(q))
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {

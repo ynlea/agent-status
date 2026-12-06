@@ -58,6 +58,17 @@ type Config struct {
 	// UsageWSLMode controls Windows WSL home discovery: both (default) | native-only | wsl-only | wsl-first | native-first.
 	UsageWSLMode string `json:"usage_wsl_mode,omitempty"`
 
+	// QuotaEnabled turns on subscription quota polling & reporting (default true).
+	QuotaEnabled *bool `json:"quota_enabled,omitempty"`
+	// QuotaIntervalSec is how often to refresh subscription quotas (default 300s).
+	QuotaIntervalSec int `json:"quota_interval_sec,omitempty"`
+	// QuotaDisabledAgents disables subscription quota collection for listed agent slugs.
+	QuotaDisabledAgents []string `json:"quota_disabled_agents,omitempty"`
+	// QuotaStateFile stores cached quota snapshots & backoff metadata (default ~/.agent-status/quota-cache.json).
+	QuotaStateFile string `json:"quota_state_file,omitempty"`
+	// QuotaPushDir stores local statusline push snapshots (default ~/.agent-status/quota-push).
+	QuotaPushDir string `json:"quota_push_dir,omitempty"`
+
 	// CommandPollSec is how often to pull remote commands (default 5). 0 disables polling fallback.
 	CommandPollSec int `json:"command_poll_sec,omitempty"`
 
@@ -85,6 +96,108 @@ func (c *Config) FileWatchEnabled() bool {
 		return true
 	}
 	return *c.CodexFileWatch
+}
+
+func (c *Config) QuotaSyncEnabled() bool {
+	if c == nil || c.QuotaEnabled == nil {
+		return true
+	}
+	return *c.QuotaEnabled
+}
+
+func (c *Config) EffectiveQuotaIntervalSec() int {
+	if c == nil || c.QuotaIntervalSec <= 0 {
+		return 300
+	}
+	if c.QuotaIntervalSec < 60 {
+		return 60
+	}
+	return c.QuotaIntervalSec
+}
+
+func (c *Config) EffectiveQuotaStateFile() string {
+	if c != nil && strings.TrimSpace(c.QuotaStateFile) != "" {
+		return c.QuotaStateFile
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".agent-status", "quota-cache.json")
+}
+
+func (c *Config) EffectiveQuotaPushDir() string {
+	if c != nil && strings.TrimSpace(c.QuotaPushDir) != "" {
+		return c.QuotaPushDir
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".agent-status", "quota-push")
+}
+
+func (c *Config) QuotaAgentDisabled(agent string) bool {
+	if c == nil {
+		return true
+	}
+	want := strings.ToLower(strings.TrimSpace(agent))
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, item := range c.QuotaDisabledAgents {
+		if strings.ToLower(strings.TrimSpace(item)) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Config) QuotaConfigSnapshot(diags []apitypes.QuotaDiagnostic) apitypes.MonitorQuotaConfigSnapshot {
+	c.mu.RLock()
+	disabled := append([]string{}, c.QuotaDisabledAgents...)
+	interval := c.QuotaIntervalSec
+	cfgPath := c.ConfigPath
+	enabled := c.QuotaSyncEnabled()
+	c.mu.RUnlock()
+	if interval <= 0 {
+		interval = 300
+	}
+	sort.Strings(disabled)
+	return apitypes.MonitorQuotaConfigSnapshot{
+		Version:             buildinfo.Version,
+		OS:                  runtime.GOOS,
+		Arch:                runtime.GOARCH,
+		ConfigPath:          cfgPath,
+		QuotaEnabled:        enabled,
+		QuotaIntervalSec:    interval,
+		QuotaDisabledAgents: disabled,
+		SupportedAgents:     SupportedQuotaAgents(),
+		Diagnostics:         diags,
+	}
+}
+
+func (c *Config) ApplyQuotaUpdate(disabled *[]string, intervalSec *int) apitypes.MonitorQuotaConfigSnapshot {
+	c.mu.Lock()
+	if disabled != nil {
+		seen := map[string]struct{}{}
+		clean := make([]string, 0, len(*disabled))
+		for _, item := range *disabled {
+			s := strings.ToLower(strings.TrimSpace(item))
+			if s == "" {
+				continue
+			}
+			if _, dup := seen[s]; dup {
+				continue
+			}
+			seen[s] = struct{}{}
+			clean = append(clean, s)
+		}
+		sort.Strings(clean)
+		c.QuotaDisabledAgents = clean
+	}
+	if intervalSec != nil && *intervalSec > 0 {
+		v := *intervalSec
+		if v < 60 {
+			v = 60
+		}
+		c.QuotaIntervalSec = v
+	}
+	c.mu.Unlock()
+	return c.QuotaConfigSnapshot(nil)
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -136,6 +249,17 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if c.UsageDiscoverSec <= 0 {
 		c.UsageDiscoverSec = 600
+	}
+	if c.QuotaIntervalSec <= 0 {
+		c.QuotaIntervalSec = 300
+	}
+	if c.QuotaStateFile == "" {
+		home, _ := os.UserHomeDir()
+		c.QuotaStateFile = filepath.Join(home, ".agent-status", "quota-cache.json")
+	}
+	if c.QuotaPushDir == "" {
+		home, _ := os.UserHomeDir()
+		c.QuotaPushDir = filepath.Join(home, ".agent-status", "quota-push")
 	}
 	// CommandPollSec default 5; explicit 0 disables command polling fallback.
 	if c.CommandPollSec < 0 {

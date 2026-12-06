@@ -239,6 +239,29 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     });
   }
 
+  /// 设备被删除后清理失效筛选与本地明细，并在页面已加载时静默刷新。
+  void onMachineDeleted(String machineId) {
+    final mid = machineId.trim();
+    if (mid.isEmpty) return;
+    _liveRefreshTimer?.cancel();
+    final nextQuery = state.query.machineId == mid
+        ? state.query.copyWith(machineId: '')
+        : state.query;
+    final nextItems =
+        state.items.where((e) => e.machineId != mid).toList();
+    state = state.copyWith(
+      query: nextQuery,
+      items: nextItems,
+      pendingNewCount: 0,
+    );
+    if (!state.initialized || _settings.demoMode) return;
+    if (!_pageVisible) {
+      _dirtyWhileHidden = true;
+      return;
+    }
+    unawaited(refresh(forceFacets: true, silent: true));
+  }
+
   Future<void> ensureLoaded() async {
     if (state.initialized || state.loading) return;
     await refresh();

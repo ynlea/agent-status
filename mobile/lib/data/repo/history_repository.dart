@@ -72,7 +72,17 @@ class HistoryRepository extends StateNotifier<HistorySnapshot> {
       return;
     }
     if (s.demoMode) {
-      state = HistorySnapshot(entries: _demoHistory());
+      final status = _ref.read(statusRepositoryProvider);
+      if (status.machines.isNotEmpty || status.machineDeletedSeq > 0) {
+        final aliveIds = status.machines.map((m) => m.machineId).toSet();
+        state = HistorySnapshot(
+          entries: _demoHistory()
+              .where((e) => aliveIds.contains(e.machineId))
+              .toList(),
+        );
+      } else {
+        state = HistorySnapshot(entries: _demoHistory());
+      }
       return;
     }
     if (!silent) {
@@ -251,6 +261,7 @@ final deviceUsageProvider =
 final machinesTodayUsageProvider =
     FutureProvider.autoDispose<Map<String, UsageMetrics>>((ref) async {
   final s = ref.watch(settingsProvider);
+  ref.watch(statusRepositoryProvider.select((st) => st.machineDeletedSeq));
   if (!s.isConfigured) return const {};
   if (s.demoMode) {
     return const {

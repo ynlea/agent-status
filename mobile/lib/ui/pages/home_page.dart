@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/repo/history_repository.dart';
+import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
 import '../../data/repo/session_history_repository.dart';
 import '../../data/repo/status_repository.dart';
@@ -22,6 +23,7 @@ import '../widgets/common/glass_surface.dart';
 import '../widgets/common/interactive_stat_tiles.dart';
 import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/empty_state.dart';
+import '../widgets/quota_section.dart';
 import 'devices_page.dart';
 import 'session_detail_page.dart';
 
@@ -42,6 +44,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     await Future.wait([
       ref.read(statusRepositoryProvider.notifier).refresh(),
       ref.read(historyRepositoryProvider.notifier).refresh(),
+      ref.read(quotaRepositoryProvider.notifier).refresh(silent: true),
     ]);
     ref.invalidate(todayOverviewUsageProvider);
     ref.invalidate(latestReleaseProvider);
@@ -579,6 +582,7 @@ class _HomePageState extends ConsumerState<HomePage> {
           ),
           const SizedBox(height: 16),
         ],
+        const LowQuotaAlertBanner(),
         statTiles,
         SizedBox(height: wide ? 18 : 14),
         if (expanded) ...[
