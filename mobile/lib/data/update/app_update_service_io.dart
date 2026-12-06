@@ -13,6 +13,7 @@ class AppUpdateService {
     this.repoName = 'agent-status',
     this.apkAssetName = 'qingya-android-release.apk',
     this.windowsSetupAssetName = 'qingya-windows-setup.exe',
+    this.cacheRootPath,
   }) : _client = client ?? http.Client();
 
   final http.Client _client;
@@ -20,6 +21,7 @@ class AppUpdateService {
   final String repoName;
   final String apkAssetName;
   final String windowsSetupAssetName;
+  final String? cacheRootPath;
 
   static const _installChannel = MethodChannel('qingya/updater');
 
@@ -198,17 +200,26 @@ class AppUpdateService {
   }
 
   Future<File> _installerFileForTag(String tag) async {
-    final dir = await getTemporaryDirectory();
-    final outDir = Directory('${dir.path}/updates');
+    final rawRoot = cacheRootPath != null && cacheRootPath!.trim().isNotEmpty
+        ? cacheRootPath!.trim()
+        : (await getTemporaryDirectory()).path;
+    final sep = Platform.pathSeparator;
+    final root = Platform.isWindows
+        ? normalizeWindowsInstallerPath(rawRoot)
+        : rawRoot;
+    final baseDir = root.endsWith(sep)
+        ? root.substring(0, root.length - 1)
+        : root;
+    final outDir = Directory('$baseDir${sep}updates');
     if (!await outDir.exists()) {
       await outDir.create(recursive: true);
     }
     final safeTag = tag.replaceAll(RegExp(r'[^0-9A-Za-z._-]'), '_');
     final ext = Platform.isWindows ? 'exe' : 'apk';
-    return File('${outDir.path}/qingya-$safeTag.$ext');
+    return File('${outDir.path}${sep}qingya-$safeTag.$ext');
   }
 
-  /// 检查本地是否已有对应版本的完整缓存安装包；存在且大小校验通过时直接返回路径以复用。
+  /// 检查本地是否已有对应版本的完整缓存安装包；存在且校验通过时直接返回路径以复用。
   Future<String?> findCachedInstaller({
     required String tag,
     int? expectedSize,
@@ -222,7 +233,15 @@ class AppUpdateService {
       if (expectedSize != null && expectedSize > 0 && len != expectedSize) {
         return null;
       }
-      return file.path;
+      if (Platform.isWindows && !await hasValidWindowsPeHeaderFile(file)) {
+        try {
+          await file.delete();
+        } catch (_) {}
+        return null;
+      }
+      return Platform.isWindows
+          ? normalizeWindowsInstallerPath(file.path)
+          : file.path;
     } catch (_) {
       return null;
     }
@@ -305,6 +324,10 @@ class AppUpdateService {
       if (await partFile.exists()) await partFile.delete();
       throw AppUpdateException('安装包下载不完整，请重试');
     }
+    if (Platform.isWindows && !await hasValidWindowsPeHeaderFile(partFile)) {
+      if (await partFile.exists()) await partFile.delete();
+      throw AppUpdateException('安装包文件格式异常，请重试');
+    }
     if (await finalFile.exists()) {
       await finalFile.delete();
     }
@@ -349,23 +372,81 @@ class AppUpdateService {
     }
   }
 
-  /// 调起 Windows 安装程序（Inno Setup 等生成的 setup.exe）。
+  /// 调起 Windows 安装程序（Inno Setup 生成的 setup.exe）。
+  ///
+  /// 优先通过 Win32 原生通道（ShellExecuteExW）启动，确保正确经过系统外壳处理
+  /// UAC 提权与 SmartScreen；旧版未注册通道环境回退至 explorer.exe。
   Future<void> installWindowsSetup(String path) async {
     if (!Platform.isWindows) {
       throw AppUpdateException('仅支持 Windows 安装');
     }
-    final file = File(path);
+    final normalized = normalizeWindowsInstallerPath(path);
+    if (normalized.isEmpty) {
+      throw AppUpdateException('安装包路径为空');
+    }
+    final file = File(normalized);
     if (!await file.exists()) {
-      throw AppUpdateException('安装包不存在');
+      throw AppUpdateException('安装包不存在，请重新下载');
+    }
+    final len = await file.length();
+    if (len <= 0 || !await hasValidWindowsPeHeaderFile(file)) {
+      try {
+        await file.delete();
+      } catch (_) {}
+      throw AppUpdateException('安装包已损坏，请点击重下');
+    }
+    try {
+      await _installChannel.invokeMethod<bool>(
+        'launchInstaller',
+        {'path': normalized},
+      );
+      return;
+    } on MissingPluginException {
+      // 未注册原生通道时回退至系统外壳，避免直接 CreateProcess 遇到提权报错。
+    } on PlatformException catch (e) {
+      if (e.code == 'cancelled') {
+        throw AppUpdateException('已取消安装');
+      }
+      if (e.code == 'file_not_found') {
+        throw AppUpdateException('安装包不存在，请重新下载');
+      }
+      throw AppUpdateException('无法打开安装程序：${e.message ?? e.code}');
     }
     try {
       await Process.start(
-        path,
-        const [],
+        'explorer.exe',
+        [normalized],
         mode: ProcessStartMode.detached,
       );
     } catch (e) {
       throw AppUpdateException('无法打开安装程序：$e');
+    }
+  }
+
+  /// 将 Windows 安装包路径统一规范为反斜杠分隔，避免混合斜杠导致外壳启动异常。
+  static String normalizeWindowsInstallerPath(String path) {
+    return path.trim().replaceAll('/', r'\');
+  }
+
+  /// 校验字节头是否为有效 Windows PE 可执行文件魔数（MZ）。
+  static bool isValidWindowsPeHeader(List<int> bytes) {
+    return bytes.length >= 2 && bytes[0] == 0x4D && bytes[1] == 0x5A;
+  }
+
+  /// 读取文件前两个字节并校验是否为有效 Windows PE 可执行文件。
+  static Future<bool> hasValidWindowsPeHeaderFile(File file) async {
+    RandomAccessFile? raf;
+    try {
+      if (!await file.exists()) return false;
+      raf = await file.open(mode: FileMode.read);
+      final header = await raf.read(2);
+      return isValidWindowsPeHeader(header);
+    } catch (_) {
+      return false;
+    } finally {
+      try {
+        await raf?.close();
+      } catch (_) {}
     }
   }
 

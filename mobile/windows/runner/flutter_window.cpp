@@ -2,17 +2,20 @@
 
 #include <flutter/standard_method_codec.h>
 #include <flutter_windows.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
 
 namespace {
 
 constexpr const char kGeometryChannelName[] = "qingya/window_geometry";
+constexpr const char kUpdaterChannelName[] = "qingya/updater";
 
 struct MonitorSearchContext {
   const std::wstring* target_device = nullptr;
@@ -121,6 +124,34 @@ bool TryGetBool(const flutter::EncodableMap& map, const char* key, bool* out) {
   return false;
 }
 
+bool TryGetString(const flutter::EncodableMap& map, const char* key,
+                  std::string* out) {
+  auto it = map.find(flutter::EncodableValue(key));
+  if (it == map.end()) {
+    return false;
+  }
+  if (const auto* s = TryAs<std::string>(&it->second)) {
+    *out = *s;
+    return true;
+  }
+  return false;
+}
+
+std::wstring Utf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) {
+    return L"";
+  }
+  const int needed = MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) {
+    return L"";
+  }
+  std::wstring wide(static_cast<size_t>(needed), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                      wide.data(), needed);
+  return wide;
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -145,6 +176,7 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   SetupWindowGeometryChannel();
+  SetupUpdaterChannel();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -160,6 +192,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  updater_channel_.reset();
   geometry_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -178,6 +211,80 @@ void FlutterWindow::SetupWindowGeometryChannel() {
       [this](const auto& call, auto result) {
         HandleGeometryMethodCall(call, std::move(result));
       });
+}
+
+void FlutterWindow::SetupUpdaterChannel() {
+  updater_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), kUpdaterChannelName,
+          &flutter::StandardMethodCodec::GetInstance());
+
+  updater_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        HandleUpdaterMethodCall(call, std::move(result));
+      });
+}
+
+void FlutterWindow::HandleUpdaterMethodCall(
+    const flutter::MethodCall<flutter::EncodableValue>& call,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  if (call.method_name() != "launchInstaller") {
+    result->NotImplemented();
+    return;
+  }
+  const auto* args = TryAs<flutter::EncodableMap>(call.arguments());
+  std::string raw_path;
+  if (!args || !TryGetString(*args, "path", &raw_path) || raw_path.empty()) {
+    result->Error("invalid_args", "path is required");
+    return;
+  }
+  std::string raw_args;
+  TryGetString(*args, "arguments", &raw_args);
+
+  std::wstring wpath = Utf8ToWide(raw_path);
+  if (wpath.empty()) {
+    result->Error("invalid_path", "Invalid installer path encoding");
+    return;
+  }
+  std::replace(wpath.begin(), wpath.end(), L'/', L'\\');
+
+  const DWORD attrs = GetFileAttributesW(wpath.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES ||
+      (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    result->Error("file_not_found", "Installer file not found");
+    return;
+  }
+
+  std::wstring wdir;
+  const size_t slash = wpath.find_last_of(L'\\');
+  if (slash != std::wstring::npos && slash > 0) {
+    wdir = wpath.substr(0, slash);
+  }
+  const std::wstring wargs = Utf8ToWide(raw_args);
+
+  // Use ShellExecuteExW with SEE_MASK_NOASYNC and desktop owner (nullptr) so
+  // UAC / SmartScreen / Inno Setup handoff finishes before qingya.exe exits.
+  SHELLEXECUTEINFOW sei{};
+  sei.cbSize = sizeof(sei);
+  sei.fMask = SEE_MASK_NOASYNC;
+  sei.hwnd = nullptr;
+  sei.lpVerb = L"open";
+  sei.lpFile = wpath.c_str();
+  sei.lpParameters = wargs.empty() ? nullptr : wargs.c_str();
+  sei.lpDirectory = wdir.empty() ? nullptr : wdir.c_str();
+  sei.nShow = SW_SHOWNORMAL;
+
+  if (!ShellExecuteExW(&sei)) {
+    const DWORD err = GetLastError();
+    if (err == ERROR_CANCELLED) {
+      result->Error("cancelled", "User cancelled installer launch");
+      return;
+    }
+    result->Error("launch_failed",
+                  "ShellExecuteExW failed with error " + std::to_string(err));
+    return;
+  }
+  result->Success(flutter::EncodableValue(true));
 }
 
 void FlutterWindow::HandleGeometryMethodCall(

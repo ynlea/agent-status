@@ -13,12 +13,14 @@ class AppUpdateService {
     this.repoName = 'agent-status',
     this.apkAssetName = 'qingya-android-release.apk',
     this.windowsSetupAssetName = 'qingya-windows-setup.exe',
+    this.cacheRootPath,
   });
 
   final String repoOwner;
   final String repoName;
   final String apkAssetName;
   final String windowsSetupAssetName;
+  final String? cacheRootPath;
 
   String get platformAssetName => apkAssetName;
 
@@ -56,6 +58,12 @@ class AppUpdateService {
   Future<void> installWindowsSetup(String path) async {
     throw AppUpdateException('网页预览模式不支持应用内安装');
   }
+
+  static String normalizeWindowsInstallerPath(String path) =>
+      path.trim().replaceAll('/', r'\');
+
+  static bool isValidWindowsPeHeader(List<int> bytes) =>
+      bytes.length >= 2 && bytes[0] == 0x4D && bytes[1] == 0x5A;
 
   static String normalizeVersion(String raw) => raw.trim();
 

@@ -32,6 +32,10 @@ class FlutterWindow : public Win32Window {
   void HandleGeometryMethodCall(
       const flutter::MethodCall<flutter::EncodableValue>& call,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void SetupUpdaterChannel();
+  void HandleUpdaterMethodCall(
+      const flutter::MethodCall<flutter::EncodableValue>& call,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 
   HMONITOR ResolveTargetMonitor(const std::wstring& preferred_device,
                                 bool prefer_saved_main,
@@ -55,6 +59,10 @@ class FlutterWindow : public Win32Window {
   // Native window geometry channel for drift-free, mixed-DPI island placement.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       geometry_channel_;
+
+  // Native updater channel using ShellExecuteW for reliable UAC/installer launch.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      updater_channel_;
 
   // Island geometry state (protected against WM_DPICHANGED / SM_CXMINTRACK).
   bool island_mode_ = false;

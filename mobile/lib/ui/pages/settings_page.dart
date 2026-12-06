@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_platform.dart';
+import '../../data/desktop/tray_controller.dart';
 import '../../data/monitor/monitor_bridge.dart';
 import '../../data/prefs/package_info_provider.dart';
 import '../../data/prefs/settings_store.dart';
@@ -38,6 +39,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   final _updater = AppUpdateService();
   bool _checkingUpdate = false;
   bool _downloading = false;
+  bool _installing = false;
   bool _cancelDownload = false;
   double? _downloadProgress;
   String? _updateHint;
@@ -291,7 +293,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }
 
   Future<void> _installFromPath(String path, String tag) async {
+    if (_installing) return;
     setState(() {
+      _installing = true;
       _updateHint = '正在打开安装…';
       _cachedInstallerPath = path;
       _cachedUpdateTag = tag;
@@ -299,10 +303,38 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     try {
       await _updater.installApk(path);
       if (!mounted) return;
-      setState(() => _updateHint = '已调起系统安装（安装包已保留）');
+      if (isQingyaDesktop) {
+        setState(() => _updateHint = '安装程序已启动，即将退出轻芽以完成安装…');
+        // 主动停止内置采集端并退出主程序，避免覆盖安装时文件被占用。
+        unawaited(
+          Future<void>.delayed(
+            const Duration(milliseconds: 450),
+            () => TrayController.instance.quit(),
+          ),
+        );
+        return;
+      }
+      setState(() {
+        _installing = false;
+        _updateHint = '已调起系统安装（安装包已保留）';
+      });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _updateHint = '$e');
+      final msg = '$e';
+      final clearCached =
+          msg.contains('安装包已损坏') || msg.contains('安装包不存在');
+      setState(() {
+        _installing = false;
+        _updateHint = msg;
+        if (clearCached) {
+          _cachedInstallerPath = null;
+        }
+      });
+      if (msg != '已取消安装') {
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(msg)));
+      }
     }
   }
 
@@ -311,7 +343,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     bool forceRedownload = false,
   }) async {
     final url = result.apkUrl;
-    if (url == null || url.isEmpty) return;
+    if (url == null || url.isEmpty || _installing) return;
+    var exitingDesktop = false;
     setState(() {
       _downloading = true;
       _cancelDownload = false;
@@ -347,21 +380,42 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       // 落盘成功后立即记录缓存路径，若拉起系统安装器失败（如首次需授予未知来源权限）可直接复用安装。
       setState(() {
         _downloadProgress = 1;
+        _installing = true;
         _cachedInstallerPath = file.path;
         _cachedUpdateTag = result.tag;
         _updateHint = '正在打开安装…';
       });
       await _updater.installApk(file.path);
       if (!mounted) return;
+      if (isQingyaDesktop) {
+        exitingDesktop = true;
+        setState(() => _updateHint = '安装程序已启动，即将退出轻芽以完成安装…');
+        unawaited(
+          Future<void>.delayed(
+            const Duration(milliseconds: 450),
+            () => TrayController.instance.quit(),
+          ),
+        );
+        return;
+      }
       setState(() => _updateHint = '已调起系统安装（安装包已保留）');
     } catch (e) {
       if (!mounted) return;
-      setState(() => _updateHint = '$e');
+      final msg = '$e';
+      setState(() => _updateHint = msg);
+      if (msg != '已取消下载' && msg != '已取消安装') {
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(msg)));
+      }
     } finally {
       if (mounted) {
         setState(() {
           _downloading = false;
           _downloadProgress = null;
+          if (!exitingDesktop) {
+            _installing = false;
+          }
         });
       }
     }
@@ -1229,7 +1283,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   : (_checkingUpdate
                       ? '检查中…'
                       : (_updateHint ?? '检查新版本')),
-              onTap: (_checkingUpdate || _downloading) ? null : _checkForUpdate,
+              onTap: (_checkingUpdate || _downloading || _installing)
+                  ? null
+                  : _checkForUpdate,
             ),
             if (_downloading)
               Padding(
@@ -1300,7 +1356,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       ),
                       if (_cachedUpdateResult != null) ...[
                         TextButton(
-                          onPressed: _checkingUpdate
+                          onPressed: (_checkingUpdate || _installing)
                               ? null
                               : () => unawaited(
                                     _downloadAndInstall(
@@ -1317,7 +1373,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         const SizedBox(width: 4),
                       ],
                       FilledButton(
-                        onPressed: _checkingUpdate
+                        onPressed: (_checkingUpdate || _installing)
                             ? null
                             : () => unawaited(
                                   _installFromPath(
@@ -1329,7 +1385,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           padding: const EdgeInsets.symmetric(horizontal: 12),
                           minimumSize: const Size(0, 32),
                         ),
-                        child: const Text('直接安装', style: TextStyle(fontSize: 12)),
+                        child: Text(
+                          _installing ? '启动中…' : '直接安装',
+                          style: const TextStyle(fontSize: 12),
+                        ),
                       ),
                     ],
                   ),
