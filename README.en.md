@@ -191,7 +191,6 @@ Workstations / Servers (Linux · Windows · WSL)
 | [API Contract (v1)](docs/api.md) | Authentication, session state semantics, REST endpoints, and WebSocket event payloads |
 | [OpenAPI Spec](api/openapi.yaml) | Machine-readable HTTP API schema |
 | [Qingya Client Guide](mobile/README.md) | Running Flutter locally, Windows packaging script, and mock server integration (ZH) |
-| [Pi Subagents Integration](docs/pi-subagents-trellis-integration.md) | Integrating `pi-subagents` status reporting on Pi (ZH) |
 | [Example Configs](configs/monitor.example.json) | Monitor config template plus [Claude Hooks](configs/claude-hooks.example.json) and [DeepSeek Harness Hooks](configs/dsh-hooks.example.json) |
 
 ## Development

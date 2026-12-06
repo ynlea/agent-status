@@ -1,18 +1,13 @@
 # 轻芽（Qingya）Flutter 客户端
 
-按 `source/原型图.png` 重做的只读监控 App：首页活跃会话 / 设备 / 设置。
+跨平台编码 Agent 状态监控与用量可观测客户端，覆盖 **Windows 桌面端**、**Android 移动端** 与 **Web 预览容器**；自适应布局支持浅色 / 深色双主题，界面预览见仓库根目录 `README.md`（`docs/images/readme/`）。
 
-界面示意见仓库根目录 README 的「轻芽界面预览」（`docs/screenshots/`）。更新截图：
+## 核心功能
 
-```bash
-# 需本机有 test/fonts/NotoSansCJK-SC-Regular.otf（见 test/prototype_visual_test.dart）
-flutter test test/prototype_visual_test.dart --update-goldens
-cp test/goldens/welcome.png ../docs/screenshots/qingya-welcome.png
-cp test/goldens/home.png ../docs/screenshots/qingya-home.png
-cp test/goldens/devices.png ../docs/screenshots/qingya-devices.png
-cp test/goldens/device_detail.png ../docs/screenshots/qingya-device-detail.png
-cp test/goldens/settings.png ../docs/screenshots/qingya-settings.png
-```
+- **总览与实时会话**：今日核心指标、趋势曲线、26 代理实时状态与全量历史会话检索
+- **用量分析与调用记录**：多周期趋势、24 周热力图、7×24 工作节律、词元构成、多维排行与准实时调用明细
+- **订阅额度与设备运维**：15 渠道订阅窗口余量与倒计时预警、一次性配对接入、远程升级与渠道启停
+- **桌面端增强**：可折叠侧栏、`Ctrl+K` 命令面板、自定义标题栏、系统托盘、桌面灵动岛与自动托管内置 `agent-status-monitor.exe`
 
 ## 运行
 
@@ -29,33 +24,39 @@ flutter run
 cd mobile
 flutter config --enable-windows-desktop
 flutter pub get
-# 建议先关 Impeller 对比字体清晰度（runner 发版默认也已关闭）
+# 建议关闭 Impeller 保持 Windows 字体清晰度（发版默认已关闭）
 flutter run -d windows --no-enable-impeller
-# 或 release 构建 + 安装包
+# Release 构建 + 安装包（Inno Setup 6）
 .\scripts\package_windows.ps1
 ```
 
-- 侧栏导航 + 宽屏主从分栏；自定义标题栏；关主窗缩到托盘。
-- 字体：系统 `Microsoft YaHei UI`；默认 `enable-impeller=false` 减轻 Windows 发糊。
-- 检查更新资产名：`qingya-windows-setup.exe`（与 Android 共用 pubspec 版本）。
-- 本机 Agent 上报请用独立 monitor，桌面端只读。
+- 字体：打包 `Inter` / `JetBrainsMono` 搭配系统 `Microsoft YaHei UI`。
+- 更新资产：`qingya-windows-setup.exe`（与 Android 共用 `pubspec.yaml` 版本号），优先走私有服务端本地软件源，失败时回退 GitHub Releases。
+- 关闭主窗口默认缩到系统托盘，灵动岛与内置监测端保持运行；仅托盘「退出」结束进程。
 
-首次进入可点 **「先用演示数据看看」** 预览 UI；或 **开始配置** 填写服务地址与密钥。
+### Web 预览容器
 
-接 mock：
+```bash
+docker build -f mobile/Dockerfile.web -t qingya-web-preview ./mobile
+docker run -d -p 18080:8080 \
+  -e PREVIEW_SERVER_URL="https://<你的服务端地址>" \
+  -e PREVIEW_API_KEY="<你的密钥>" \
+  qingya-web-preview
+```
+
+### 本地联调（Mock / 演示模式）
+
+首次进入可点 **「先用演示数据看看」** 离线预览界面，或连接本地内存态 Mock 服务：
 
 ```bash
 # 仓库根目录
 go run ./cmd/mock -addr :8080 -key dev-secret
-# App 设置：http://<主机IP>:8080  +  dev-secret
+# 客户端填写：http://<主机IP>:8080 + dev-secret
 ```
 
-## 素材
+## 目录结构
 
-来自 `source/ui-chroma/flutter_assets/`，已拷入 `assets/images/`。
-
-## 结构
-
-- `lib/theme` — 暖色 Theme
-- `lib/ui` — 页面与组件
-- `lib/data` — REST / WS / 本地配置
+- `lib/theme` — 深浅双主题色板与圆角/字体规范
+- `lib/domain` — 数据模型、26 代理元数据与格式化器
+- `lib/data` — REST / WebSocket 客户端、缓存仓库、更新服务与桌面端桥接
+- `lib/ui` — 自适应壳层、页面、图表组件与桌面灵动岛

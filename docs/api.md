@@ -27,7 +27,7 @@ Wrong/missing key → `401` with:
 
 Priority when merging: `confirm` > `working` > `done` > `idle`.
 
-Agents: `codex` | `claude`. Platforms: `linux` | `windows`.
+Agents: canonical lowercase slugs across all 26 supported coding agents (`claude`, `codex`, `antigravity`, `gemini`, `copilot`, `opencode`, `pi`, `omp`, `omo`, `dsh`, `kimi`, `qwen`, `openclaw`, `hermes`, `cline`, `roo`, `kilo`, `amp`, `droid`, `goose`, `zed`, `kiro`, `grok`, `zcode`, `codebuddy`, `workbuddy`). Platforms: `linux` | `windows`.
 
 ## REST
 
@@ -92,7 +92,7 @@ Monitor batch upsert of token usage events (idempotent by `dedupe_key`, scoped w
 
 Notes:
 
-- `agent`: `claude` | `codex`
+- `agent`: canonical lowercase slug (`claude`, `codex`, `antigravity`, etc.; matches `^[a-z0-9][a-z0-9_-]{0,31}$`)
 - Codex `input_tokens` must already be **billed** (`raw input - cached`)
 - Zero-token empty events are ignored
 - Batch size max 2000
@@ -304,5 +304,14 @@ Uses `/api/v1/machines/{id}/commands`, `/api/v1/monitor/ws`, `/api/v1/commands/p
 - Optional backward-compatible fields `confidence` (`"exact"` | `"inferred"`) and `attention_reason` (short human-readable confirm reason such as `等待命令审批` / `等待用户提问` / `等待方案审批`).
 - Pure file/WAL inferred channels (`confidence: "inferred"`) only transition `working <-> idle` and never fabricate `done` or `confirm`.
 - Subagent rows (`parent_session_id != ""`) remain in `WSSessionUpsert` for detail trees while solo subagent `done` transitions suppress standalone `WSNotification` pushes.
+
+### Device Management & Subscription Quotas
+
+- `PATCH /api/v1/machines/{id}` — locks a custom `machine_name` server-side so subsequent monitor heartbeats do not overwrite it.
+- `DELETE /api/v1/machines/{id}` — permanently removes a machine and cascades its sessions, history, usage events, and quota snapshots.
+- `POST /api/v1/quotas/report` — monitor batch upsert of subscription quota snapshots and per-machine diagnostics across 15 supported providers.
+- `GET /api/v1/quotas` (optional `machine_id`, `agent`) — returns `{ quotas, diagnostics }` for the client quota page and low-balance alerts.
+- Monitor command `refresh_quota` (optional `quota_agent`) — triggers an immediate remote quota refresh on a target machine.
+
 
 

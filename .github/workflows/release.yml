@@ -394,7 +394,7 @@ jobs:
           )
           PY
 
-      - name: Sync release mirror and update server on mirror server
+      - name: Sync release mirror and update remote server
         if: steps.cfg.outputs.enabled == 'true'
         env:
           MIRROR_HOST: ${{ secrets.MIRROR_HOST }}

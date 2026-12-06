@@ -10,6 +10,8 @@ projects.lnk
 .claude/
 .codex/
 .pi/
+.trellis/
+AGENTS.md
 
 # --- runtime data ---
 *.db
@@ -58,10 +60,6 @@ mobile/.dart_tool/
 mobile/.flutter-plugins-dependencies
 mobile/build/
 mobile/**/local.properties
-
-# --- source design intermediates (keep icons / flutter_assets / metadata) ---
-source/**/boards-generated/
-source/**/boards-normalized/
 
 # --- local node tooling (not part of product) ---
 node_modules/

@@ -171,7 +171,7 @@ git push origin v0.1.0
 # 在仓库 Actions / Releases 页面查看结果
 ```
 
-说明：当前 Android release 使用 **debug 签名**（与工程 gradle 配置一致），便于无 keystore 的 CI；正式上架商店前需换成正式签名。iOS 未纳入本 workflow（需要 macOS runner 与证书）。
+说明：CI 正式发版使用仓库 Secrets 注入的 release keystore 为 Android APK 签名（`ANDROID_KEYSTORE_BASE64` 等）；本机开发联调可用默认 debug 签名。iOS 暂未纳入本 workflow（需要 macOS runner 与证书）。
 
 ### 本机手动
 

@@ -191,7 +191,6 @@ $s='https://<你的服务端地址>'; irm "$s/api/v1/install.ps1" -OutFile "$env
 | [API 契约（v1）](docs/api.md) | 认证方式、状态枚举、状态/用量/历史/额度 REST 接口与 WebSocket 事件格式 |
 | [OpenAPI 规范](api/openapi.yaml) | 机器可读的完整 HTTP 接口定义 |
 | [轻芽客户端说明](mobile/README.md) | Flutter 运行方式、Windows 桌面端打包脚本与本地联调指引 |
-| [Pi 子代理集成](docs/pi-subagents-trellis-integration.md) | Pi 平台通过 `pi-subagents` 接入与状态上报示例 |
 | [示例配置](configs/monitor.example.json) | 监测端配置模板，以及 [Claude Hooks](configs/claude-hooks.example.json) / [DeepSeek Harness Hooks](configs/dsh-hooks.example.json) 示例 |
 
 ## 开发与构建

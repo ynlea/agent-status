@@ -157,9 +157,9 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       final friendly = msg.contains('SocketException') ||
               msg.contains('Failed host lookup') ||
               msg.contains('Network is unreachable')
-          ? '无法访问服务器（网络/权限/域名）。请确认已装最新包，地址形如 https://status.example.com'
+          ? '无法访问服务器（网络/权限/域名）。请确认服务端在线且地址填写正确（形如 https://status.example.com）'
           : msg.contains('TimeoutException')
-              ? '连接超时，请检查 网络连接与服务端是否在线'
+              ? '连接超时，请检查网络连接与服务端是否在线'
               : msg;
       state = state.copyWith(
         loading: false,
