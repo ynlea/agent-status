@@ -276,8 +276,11 @@ jobs:
               echo "### 提交变更"
               echo
               # 完整列出提交标题，正文直接展示（不是 compare 链接）
-              if git rev-parse "${prev}" >/dev/null 2>&1; then
+              if git merge-base "${prev}" "${tag}" >/dev/null 2>&1; then
                 git log --reverse --pretty=format:'- %s (%h)' "${prev}..${tag}"
+                echo
+              elif git rev-parse "${prev}" >/dev/null 2>&1; then
+                git log --reverse --pretty=format:'- %s (%h)' -n 10 "${tag}"
                 echo
               else
                 echo "- （无法解析上一标签，改为列出本 tag 指向提交）"
