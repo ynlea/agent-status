@@ -404,11 +404,16 @@ jobs:
           MIRROR_PORT: ${{ secrets.MIRROR_PORT }}
           MIRROR_USER: ${{ secrets.MIRROR_USER }}
           MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
+          MIRROR_GH_PROXY: ${{ secrets.MIRROR_GH_PROXY }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           PORT="${MIRROR_PORT:-22}"
           USER_NAME="${MIRROR_USER:-ubuntu}"
+          # 默认内置两个实测可用的免部署公共加速源，亦可通过 MIRROR_GH_PROXY 覆盖（逗号分隔）
+          PROXY_LIST="${MIRROR_GH_PROXY:-https://ghfast.top/,https://gh-proxy.com/}"
+
           mkdir -p "$HOME/.ssh"
           chmod 700 "$HOME/.ssh"
           KEY_FILE="$HOME/.ssh/mirror_deploy"
@@ -416,16 +421,116 @@ jobs:
           chmod 600 "$KEY_FILE"
           ssh-keyscan -p "$PORT" -H "$MIRROR_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null
           SSH_OPTS=(-i "$KEY_FILE" -p "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes)
+          SCP_OPTS=(-i "$KEY_FILE" -P "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes)
 
           REMOTE_BASE="/home/${USER_NAME}/.local/share/agent-status"
           STAGE_DIR="${REMOTE_BASE}/releases/${TAG}.staging"
 
+          # 1) 创建临时目录，仅经 SSH 直传体积不足 3KB 的真实校验清单与版本元数据（不信任第三方代理的哈希）
           ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
             "mkdir -p '${REMOTE_BASE}/releases' && rm -rf '${STAGE_DIR}' && mkdir -p '${STAGE_DIR}'"
 
-          rsync -az --timeout=120 -e "ssh -i '${KEY_FILE}' -p '${PORT}' -o BatchMode=yes -o StrictHostKeyChecking=yes" \
-            dist/release/ "${USER_NAME}@${MIRROR_HOST}:${STAGE_DIR}/"
+          scp "${SCP_OPTS[@]}" \
+            dist/release/sha256sums.txt \
+            dist/release/latest.json \
+            dist/release/release-notes.md \
+            "${USER_NAME}@${MIRROR_HOST}:${STAGE_DIR}/"
 
+          # 2) 服务器端先复用旧版本哈希一致的文件，其余通过加速源列表 4 路并发拉取并逐个校验真实 SHA-256
+          MISSING_OUT="$(ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
+            bash -s -- "$TAG" "$REMOTE_BASE" "$REPO" "$PROXY_LIST" <<'PULL_EOF'
+          set -euo pipefail
+          TAG="$1"
+          REMOTE_BASE="$2"
+          REPO="$3"
+          PROXY_LIST="$4"
+          REL_ROOT="${REMOTE_BASE}/releases"
+          STAGE_DIR="${REL_ROOT}/${TAG}.staging"
+          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+          MISS_DIR="${STAGE_DIR}/.missing"
+          mkdir -p "$MISS_DIR"
+
+          fetch_one() {
+            local expect="$1" name="$2"
+            local dst="${STAGE_DIR}/${name}"
+            local part="${dst}.part"
+
+            # 优先从已有版本目录复用哈希完全相同的未改动产物
+            for prev in "${REL_ROOT}"/v*/"${name}"; do
+              [ -f "$prev" ] || continue
+              local cur_sum
+              cur_sum="$(sha256sum "$prev" | awk '{print $1}')"
+              if [ "$cur_sum" = "$expect" ]; then
+                cp -f "$prev" "$dst"
+                echo "[reuse] ${name}" >&2
+                return 0
+              fi
+            done
+
+            # 按加速源列表顺序拉取，最后尝试直连 GitHub；每次下载后必须与 SSH 直传的真实哈希一致
+            IFS=',' read -r -a proxies <<< "$PROXY_LIST"
+            proxies+=("")
+            for raw_p in "${proxies[@]}"; do
+              local p="${raw_p#"${raw_p%%[![:space:]]*}"}"
+              p="${p%"${p##*[![:space:]]}"}"
+              local url="${BASE_URL}/${name}"
+              if [ -n "$p" ]; then
+                p="${p%/}/"
+                url="${p}${url}"
+              fi
+              rm -f "$part"
+              if curl -fsSL --retry 2 --connect-timeout 10 --speed-time 20 --speed-limit 51200 --max-time 180 -o "$part" "$url" 2>/dev/null; then
+                local got
+                got="$(sha256sum "$part" | awk '{print $1}')"
+                if [ "$got" = "$expect" ]; then
+                  mv -f "$part" "$dst"
+                  echo "[pull] ${name} ok" >&2
+                  return 0
+                fi
+              fi
+              rm -f "$part"
+            done
+
+            echo "[miss] ${name}" >&2
+            printf '%s\n' "$name" > "${MISS_DIR}/${name}.miss"
+            return 0
+          }
+
+          # 4 路并发拉取全部发行版产物
+          MAX_JOBS=4
+          while read -r sum fname; do
+            [ -n "${sum:-}" ] && [ -n "${fname:-}" ] || continue
+            fname="${fname#\*}"
+            while [ "$(jobs -rp | wc -l)" -ge "$MAX_JOBS" ]; do
+              sleep 0.2
+            done
+            fetch_one "$sum" "$fname" &
+          done < "${STAGE_DIR}/sha256sums.txt"
+          wait
+
+          for mf in "${MISS_DIR}"/*.miss; do
+            [ -f "$mf" ] && cat "$mf"
+          done
+          rm -rf "$MISS_DIR"
+          PULL_EOF
+          )"
+
+          # 3) 若个别文件未能通过加速源拉取，自动回退为 4 路并发无压缩直传补齐
+          if [ -n "${MISSING_OUT:-}" ]; then
+            echo "加速源未命中的文件，回退并发直传："
+            printf '%s\n' "$MISSING_OUT"
+            MAX_UP=4
+            while IFS= read -r fname; do
+              [ -n "$fname" ] || continue
+              while [ "$(jobs -rp | wc -l)" -ge "$MAX_UP" ]; do
+                sleep 0.2
+              done
+              scp "${SCP_OPTS[@]}" "dist/release/${fname}" "${USER_NAME}@${MIRROR_HOST}:${STAGE_DIR}/${fname}" &
+            done <<< "$MISSING_OUT"
+            wait
+          fi
+
+          # 4) 全量 SHA-256 校验通过后原子切换软件源目录并升级重启服务端
           ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" bash -s -- "$TAG" "$REMOTE_BASE" <<'REMOTE_EOF'
           set -euo pipefail
           TAG="$1"
