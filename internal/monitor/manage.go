@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -138,6 +139,57 @@ func (p *CommandController) runMonitorCommand(cmd apitypes.MachineCommand) (stri
 		raw, err := json.Marshal(snap)
 		return string(raw), err
 
+	case apitypes.CommandTypeRefreshQuota:
+		if p.Quota == nil {
+			return "", fmt.Errorf("quota syncer is disabled on this monitor")
+		}
+		agent := strings.TrimSpace(cmd.Payload.QuotaAgent)
+		if p.SyncRescanForTest {
+			n, err := p.Quota.SyncOnce(context.Background(), agent, true)
+			if err != nil {
+				return "", fmt.Errorf("refresh quota: %w", err)
+			}
+			raw, err := json.Marshal(map[string]interface{}{
+				"refreshed": true,
+				"agent":     agent,
+				"count":     n,
+			})
+			return string(raw), err
+		}
+		p.Quota.TriggerAsyncRefresh(agent)
+		raw, err := json.Marshal(map[string]interface{}{
+			"refreshed": true,
+			"agent":     agent,
+		})
+		return string(raw), err
+
+	case apitypes.CommandTypeGetQuotaConfig:
+		var diags []apitypes.QuotaDiagnostic
+		if p.Quota != nil {
+			diags = p.Quota.Diagnostics()
+		}
+		snap := p.Cfg.QuotaConfigSnapshot(diags)
+		raw, err := json.Marshal(snap)
+		return string(raw), err
+
+	case apitypes.CommandTypeUpdateQuotaConfig:
+		snap := p.Cfg.ApplyQuotaUpdate(cmd.Payload.QuotaDisabledAgents, cmd.Payload.QuotaIntervalSec)
+		if cfgPath := strings.TrimSpace(p.Cfg.ConfigPath); cfgPath != "" {
+			if err := persistQuotaConfigToFile(cfgPath, snap); err != nil {
+				return "", fmt.Errorf("persist quota config: %w", err)
+			}
+		}
+		if p.Quota != nil {
+			if p.SyncRescanForTest {
+				_, _ = p.Quota.SyncOnce(context.Background(), "", true)
+			} else {
+				p.Quota.TriggerAsyncRefresh("")
+			}
+			snap.Diagnostics = p.Quota.Diagnostics()
+		}
+		raw, err := json.Marshal(snap)
+		return string(raw), err
+
 	case apitypes.CommandTypeSelfUpdate:
 		return p.executeSelfUpdate(cmd.Payload)
 
@@ -197,6 +249,37 @@ func persistStatusConfigToFile(cfgPath string, disabled []string, modes map[stri
 		delete(rawMap, "status_modes")
 	} else {
 		rawMap["status_modes"] = modes
+	}
+	out, err := json.MarshalIndent(rawMap, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		return err
+	}
+	tmp := cfgPath + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, cfgPath)
+}
+
+func persistQuotaConfigToFile(cfgPath string, snap apitypes.MonitorQuotaConfigSnapshot) error {
+	rawMap := map[string]interface{}{}
+	if data, err := os.ReadFile(cfgPath); err == nil {
+		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+		_ = json.Unmarshal(data, &rawMap)
+	}
+	if len(snap.QuotaDisabledAgents) == 0 {
+		delete(rawMap, "quota_disabled_agents")
+	} else {
+		rawMap["quota_disabled_agents"] = snap.QuotaDisabledAgents
+	}
+	if snap.QuotaIntervalSec > 0 && snap.QuotaIntervalSec != 300 {
+		rawMap["quota_interval_sec"] = snap.QuotaIntervalSec
+	} else {
+		delete(rawMap, "quota_interval_sec")
 	}
 	out, err := json.MarshalIndent(rawMap, "", "  ")
 	if err != nil {

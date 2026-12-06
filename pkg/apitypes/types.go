@@ -150,12 +150,20 @@ const (
 	WSNotification     = "notification"
 	WSMachineOnline    = "machine_online"
 	WSMachineOffline   = "machine_offline"
+	WSMachineDeleted   = "machine_deleted"
 	WSError            = "error"
 	WSMonitorCommand   = "monitor_command"   // server → monitor: leased command payload
 	WSMonitorHello     = "monitor_hello"     // monitor → server (optional)
 	WSCommandAvailable = "command_available" // optional notify
 	WSUsageUpdated     = "usage_updated"     // server → app: new usage events persisted
+	WSQuotaUpdated     = "quota_updated"     // server → app: subscription quota snapshots updated
 )
+
+// MachineDeletedPayload is pushed over /api/v1/ws when a machine and its associated data are deleted.
+type MachineDeletedPayload struct {
+	MachineID string    `json:"machine_id"`
+	At        time.Time `json:"at"`
+}
 
 // UsageUpdatedPayload is pushed over /api/v1/ws whenever new usage events are accepted.
 type UsageUpdatedPayload struct {

@@ -106,6 +106,14 @@ class UsageDiskCache {
     await _prefs.setString(key, jsonEncode(payload));
   }
 
+  /// 清除全部用量磁盘缓存，确保设备删除后不会残留旧统计数据。
+  Future<void> clearAll() async {
+    final keys = _prefs.getKeys().where((k) => k.startsWith(_prefix)).toList();
+    for (final k in keys) {
+      await _prefs.remove(k);
+    }
+  }
+
   Map<String, dynamic> _summaryJson(UsageSummary s) => {
         'from': s.from?.toIso8601String(),
         'to': s.to?.toIso8601String(),

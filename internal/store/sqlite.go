@@ -235,6 +235,9 @@ CREATE INDEX IF NOT EXISTS idx_pairing_tokens_expires ON pairing_tokens(expires_
 	if err := s.initHourlyRollupSchema(); err != nil {
 		return err
 	}
+	if err := s.initQuotaSchema(); err != nil {
+		return err
+	}
 	return s.seedModelPrices()
 }
 
@@ -1151,6 +1154,51 @@ FROM machines WHERE machine_id=?
 	m.Online = online == 1
 	m.LastSeenAt, _ = time.Parse(time.RFC3339Nano, last)
 	return m, nil
+}
+
+// DeleteMachine 在单个事务内永久删除设备及其关联的全部表数据并重建检索索引。
+func (s *SQLiteStore) DeleteMachine(machineID string) error {
+	machineID = strings.TrimSpace(machineID)
+	if machineID == "" {
+		return fmt.Errorf("machine_id required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(`DELETE FROM machines WHERE machine_id=?`, machineID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrMachineNotFound
+	}
+
+	cleanupStmts := []string{
+		`DELETE FROM sessions WHERE machine_id=?`,
+		`DELETE FROM history WHERE machine_id=?`,
+		`DELETE FROM usage_events WHERE machine_id=?`,
+		`DELETE FROM usage_hourly_rollups WHERE machine_id=?`,
+		`DELETE FROM session_projects WHERE machine_id=?`,
+		`DELETE FROM session_rollups WHERE machine_id=?`,
+		`DELETE FROM machine_commands WHERE machine_id=?`,
+		`DELETE FROM agent_quotas WHERE machine_id=?`,
+		`DELETE FROM machine_quota_diagnostics WHERE machine_id=?`,
+	}
+	for _, stmt := range cleanupStmts {
+		if _, err := tx.Exec(stmt, machineID); err != nil {
+			return err
+		}
+	}
+	if s.ftsEnabled {
+		if _, err := tx.Exec(`INSERT INTO session_rollups_fts(session_rollups_fts) VALUES('rebuild')`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteStore) ListMachines() []apitypes.Machine {

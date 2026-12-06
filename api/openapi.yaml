@@ -40,6 +40,37 @@ paths:
           description: machine list
         "401":
           $ref: "#/components/responses/Error"
+  /api/v1/machines/{id}:
+    patch:
+      summary: Rename a machine and lock display name
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: updated machine
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+    delete:
+      summary: Permanently delete a machine and all associated data
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: deleted
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
   /api/v1/machines/{id}/sessions:
     get:
       summary: List sessions for a machine
@@ -66,6 +97,31 @@ paths:
       responses:
         "200":
           description: history newest first
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/quotas/report:
+    post:
+      summary: Monitor report subscription quota snapshots and diagnostics
+      responses:
+        "200":
+          description: accepted
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/quotas:
+    get:
+      summary: List latest subscription quota snapshots for logged-in agents
+      parameters:
+        - name: machine_id
+          in: query
+          schema: { type: string }
+        - name: agent
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: quota snapshots and per-machine diagnostics
         "401":
           $ref: "#/components/responses/Error"
   /api/v1/commands/pull:

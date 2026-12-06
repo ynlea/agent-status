@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -302,5 +303,112 @@ func TestSQLiteConfidenceAndAttentionReason(t *testing.T) {
 	list = s.ListSessions("m1")
 	if len(list) != 1 || list[0].AttentionReason != "" || list[0].State != apitypes.StateWorking {
 		t.Fatalf("expected attention_reason cleared: %+v", list)
+	}
+}
+
+func TestSQLiteDeleteMachineCascadesAllTables(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "delete.db")
+	s, err := NewSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	now := time.Date(2026, 8, 2, 10, 30, 0, 0, time.UTC)
+	for _, mid := range []string{"m1", "m2"} {
+		_, _ = s.ApplyReport(apitypes.ReportRequest{
+			MachineID: mid, MachineName: "主机-" + mid, Platform: "linux", ReportedAt: now,
+			Sessions: []apitypes.Session{
+				{Agent: "claude", SessionID: "sess-" + mid, DisplayName: "项目-" + mid, Cwd: "/repo/" + mid, State: apitypes.StateWorking, UpdatedAt: now},
+			},
+		})
+		s.ApplyUsageReport(apitypes.UsageReportRequest{
+			MachineID: mid, MachineName: "主机-" + mid, Platform: "linux", ReportedAt: now,
+			Events: []apitypes.UsageEvent{
+				{DedupeKey: "u-" + mid, Agent: "claude", Model: "claude-sonnet-4-6", SessionID: "sess-" + mid, OccurredAt: now, InputTokens: 200, OutputTokens: 80},
+			},
+		})
+		_, _ = s.EnqueueCommand(mid, apitypes.EnqueueCommandRequest{Type: apitypes.CommandTypeRescanUsage})
+		s.ApplyQuotaReport(apitypes.QuotaReportRequest{
+			MachineID: mid, MachineName: "主机-" + mid, Platform: "linux", ReportedAt: now,
+			Snapshots: []apitypes.AgentQuotaSnapshot{
+				{Agent: "claude", AccountKey: "acct-" + mid, Status: "ok", CapturedAt: now},
+			},
+			Diagnostics: []apitypes.QuotaDiagnostic{
+				{Agent: "claude", Status: "ok"},
+			},
+		})
+	}
+
+	if err := s.DeleteMachine("m1"); err != nil {
+		t.Fatalf("DeleteMachine m1: %v", err)
+	}
+	if err := s.DeleteMachine("m1"); !errors.Is(err, ErrMachineNotFound) {
+		t.Fatalf("second DeleteMachine err=%v, want ErrMachineNotFound", err)
+	}
+
+	machines := s.ListMachines()
+	if len(machines) != 1 || machines[0].MachineID != "m2" {
+		t.Fatalf("machines=%+v, want only m2", machines)
+	}
+	if got := s.ListSessions("m1"); len(got) != 0 {
+		t.Fatalf("m1 sessions=%+v, want empty", got)
+	}
+	if got := s.ListSessions("m2"); len(got) != 1 {
+		t.Fatalf("m2 sessions=%+v, want 1", got)
+	}
+	if got := s.ListHistoryFiltered(apitypes.HistoryQuery{MachineID: "m1", Limit: 20}); len(got) != 0 {
+		t.Fatalf("m1 history=%+v, want empty", got)
+	}
+	if got := s.ListHistoryFiltered(apitypes.HistoryQuery{MachineID: "m2", Limit: 20}); len(got) == 0 {
+		t.Fatalf("m2 history unexpectedly empty")
+	}
+
+	// 验证 usage_events 与 usage_hourly_rollups 均已清除，且总计只剩 m2。
+	from := now.Add(-2 * time.Hour)
+	to := now.Add(2 * time.Hour)
+	allSum := s.UsageSummary(apitypes.UsageQuery{From: from, To: to})
+	if allSum.EventCount != 1 || allSum.RealUsage != 280 {
+		t.Fatalf("total usage after delete=%+v, want 1 event / 280", allSum)
+	}
+	m1Sum := s.UsageSummary(apitypes.UsageQuery{From: from, To: to, MachineID: "m1"})
+	if m1Sum.EventCount != 0 || m1Sum.RealUsage != 0 {
+		t.Fatalf("m1 usage=%+v, want zero", m1Sum)
+	}
+	ev1, err := s.ListUsageEvents(apitypes.UsageEventsQuery{From: from, To: to, MachineID: "m1"})
+	if err != nil || len(ev1.Items) != 0 {
+		t.Fatalf("m1 usage events=%+v err=%v, want empty", ev1, err)
+	}
+
+	// 验证 session_rollups 与 FTS5 索引已同步清理且不损坏。
+	sh1 := s.ListSessionHistory(apitypes.SessionHistoryQuery{Query: "项目-m1", RollupSubagents: true})
+	if sh1.Total != 0 || len(sh1.Items) != 0 {
+		t.Fatalf("m1 session history search=%+v, want empty", sh1)
+	}
+	sh2 := s.ListSessionHistory(apitypes.SessionHistoryQuery{Query: "项目-m2", RollupSubagents: true})
+	if sh2.Total != 1 || len(sh2.Items) != 1 || sh2.Items[0].MachineID != "m2" {
+		t.Fatalf("m2 session history search=%+v, want 1 item", sh2)
+	}
+
+	// 验证 commands、quotas、session_projects 等表均已清除。
+	if cmds, err := s.PullCommands("m1", 10); err != nil || len(cmds) != 0 {
+		t.Fatalf("m1 commands=%+v err=%v, want empty", cmds, err)
+	}
+	if cmds, err := s.PullCommands("m2", 10); err != nil || len(cmds) != 1 {
+		t.Fatalf("m2 commands=%+v err=%v, want 1", cmds, err)
+	}
+	q1 := s.ListQuotas(apitypes.QuotaQuery{MachineID: "m1"})
+	if len(q1.Quotas) != 0 || len(q1.Diagnostics) != 0 {
+		t.Fatalf("m1 quotas=%+v, want empty", q1)
+	}
+	q2 := s.ListQuotas(apitypes.QuotaQuery{MachineID: "m2"})
+	if len(q2.Quotas) != 1 || len(q2.Diagnostics) != 1 {
+		t.Fatalf("m2 quotas=%+v, want 1", q2)
+	}
+	var spCount, hourlyCount int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM session_projects WHERE machine_id='m1'`).Scan(&spCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM usage_hourly_rollups WHERE machine_id='m1'`).Scan(&hourlyCount)
+	if spCount != 0 || hourlyCount != 0 {
+		t.Fatalf("leftover rows: session_projects=%d usage_hourly_rollups=%d", spCount, hourlyCount)
 	}
 }

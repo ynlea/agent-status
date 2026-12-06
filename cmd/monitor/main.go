@@ -57,6 +57,17 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "quota":
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+			if err := runQuotaSubcommand(logger); err != nil {
+				logger.Error("订阅额度查询失败", "错误", err)
+				os.Exit(1)
+			}
+			return
+		case "statusline":
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+			runStatuslineSubcommand()
+			return
 		}
 	}
 
@@ -145,6 +156,12 @@ func main() {
 				logger.Warn("用量单次同步失败", "错误", err)
 			}
 		}
+		if cfg.QuotaSyncEnabled() {
+			qs := monitor.NewQuotaSyncer(cfg, rep, logger)
+			if _, err := qs.SyncOnce(ctx, "", true); err != nil {
+				logger.Warn("订阅额度单次同步失败", "错误", err)
+			}
+		}
 		return
 	}
 
@@ -168,11 +185,18 @@ func main() {
 		go us.RunLoop(ctx.Done())
 	}
 
-	// 监测端远程运维命令通道（self_update / usage config / status config & hooks）。
+	var qs *monitor.QuotaSyncer
+	if cfg.QuotaSyncEnabled() {
+		qs = monitor.NewQuotaSyncer(cfg, rep, logger)
+		go qs.RunLoop(ctx.Done())
+	}
+
+	// 监测端远程运维命令通道（self_update / usage config / status config & hooks / quota）。
 	cc := &monitor.CommandController{
 		Cfg:              cfg,
 		Rep:              rep,
 		Usage:            us,
+		Quota:            qs,
 		State:            engine,
 		Logger:           logger,
 		OnRequestRestart: cancel,
@@ -455,6 +479,85 @@ func runDoctorSubcommand() error {
 		fmt.Printf("提示: %s\n", w)
 	}
 	return nil
+}
+
+// runQuotaSubcommand 实现 `agent-status-monitor quota [--agent <slug>] [--json]`，
+// 便于本地直接查看当前机器已登录代理的订阅额度与诊断信息。
+func runQuotaSubcommand(logger *slog.Logger) error {
+	fs := flag.NewFlagSet("quota", flag.ContinueOnError)
+	cfgPath := fs.String("config", envOr("AGENT_STATUS_MONITOR_CONFIG", "monitor.json"), "config path")
+	agentFlag := fs.String("agent", "", "optional single agent slug (e.g. antigravity, codex, claude)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		return err
+	}
+	cfg, _ := monitor.LoadConfig(*cfgPath)
+	qs := monitor.NewQuotaSyncer(cfg, nil, logger)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	snaps, diags := qs.Collect(ctx, *agentFlag, true)
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]interface{}{
+			"quotas":      snaps,
+			"diagnostics": diags,
+		})
+	}
+	if len(snaps) == 0 {
+		fmt.Println("当前机器未检测到已登录的订阅代理额度。")
+	}
+	for _, s := range snaps {
+		fmt.Printf("[%s] 状态=%s 来源=%s", s.Agent, s.Status, s.Source)
+		if s.PlanTier != "" {
+			fmt.Printf(" 套餐=%s", s.PlanTier)
+		}
+		if s.AccountLabel != "" {
+			fmt.Printf(" 账号=%s", s.AccountLabel)
+		}
+		fmt.Println()
+		for _, b := range s.Buckets {
+			rem := "-"
+			if b.RemainingPct != nil {
+				rem = fmt.Sprintf("%.1f%%", *b.RemainingPct)
+			}
+			grp := ""
+			if b.Group != "" {
+				grp = b.Group + " / "
+			}
+			idle := ""
+			if b.Idle {
+				idle = " (未消耗)"
+			}
+			fmt.Printf("  - %s%s [%s]: 剩余 %s%s", grp, b.Label, b.Window, rem, idle)
+			if b.ResetsAt != nil {
+				fmt.Printf(" (重置: %s)", b.ResetsAt.Local().Format("01-02 15:04"))
+			}
+			fmt.Println()
+		}
+	}
+	return nil
+}
+
+// runStatuslineSubcommand 实现 `agent-status-monitor statusline --agent <claude|antigravity>`，
+// 读取工具 statusLine 标准输入中的限额字段并写入本地缓存（严格零网络、失败静默退出 0）。
+func runStatuslineSubcommand() {
+	fs := flag.NewFlagSet("statusline", flag.ContinueOnError)
+	cfgPath := fs.String("config", envOr("AGENT_STATUS_MONITOR_CONFIG", "monitor.json"), "config path")
+	agent := fs.String("agent", "", "agent slug (claude|antigravity)")
+	pushDirFlag := fs.String("push-dir", "", "optional quota push dir override")
+	_ = fs.Parse(os.Args[1:])
+
+	pushDir := strings.TrimSpace(*pushDirFlag)
+	if pushDir == "" {
+		if cfg, err := monitor.LoadConfig(*cfgPath); err == nil {
+			pushDir = cfg.EffectiveQuotaPushDir()
+		} else {
+			home, _ := os.UserHomeDir()
+			pushDir = filepath.Join(home, ".agent-status", "quota-push")
+		}
+	}
+	_ = monitor.ProcessStatuslineQuota(*agent, pushDir, os.Stdin, time.Now().UTC())
 }
 
 func envOr(k, def string) string {

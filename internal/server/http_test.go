@@ -776,3 +776,115 @@ func TestUsageReportBroadcastsWSUsageUpdated(t *testing.T) {
 		t.Fatalf("unexpected usage_updated broadcasts: %+v", got)
 	}
 }
+
+func TestDeleteMachineEndpointBroadcastAndDisconnectMonitor(t *testing.T) {
+	srv := &Server{Store: store.NewMemory(50), Hub: NewHub(), Key: "dev-secret"}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	now := time.Now().UTC()
+	for _, mid := range []string{"m-del", "m-keep"} {
+		_, _ = srv.Store.ApplyReport(apitypes.ReportRequest{
+			MachineID: mid, MachineName: "node-" + mid, Platform: "linux", ReportedAt: now,
+			Sessions: []apitypes.Session{
+				{Agent: "claude", SessionID: "s-" + mid, DisplayName: "demo", State: apitypes.StateWorking, UpdatedAt: now},
+			},
+		})
+	}
+
+	// 1. 未鉴权删除应返回 401
+	unauthReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/machines/m-del", nil)
+	unauthRes, err := http.DefaultClient.Do(unauthReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthRes.Body.Close()
+	if unauthRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth delete status=%d, want 401", unauthRes.StatusCode)
+	}
+
+	// 2. 连接应用端 WS 与被删除设备的监控端命令 WS
+	hdr := http.Header{}
+	hdr.Set("Authorization", "Bearer dev-secret")
+	appWS, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/ws", hdr)
+	if err != nil {
+		t.Fatalf("app ws dial: %v", err)
+	}
+	defer appWS.Close()
+
+	monWS, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/monitor/ws?machine_id=m-del", hdr)
+	if err != nil {
+		t.Fatalf("monitor ws dial: %v", err)
+	}
+	defer monWS.Close()
+	// 先消费建连后立即推送的 command_available，确保服务端已完成 SetMonitor 注册。
+	_ = monWS.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, _, err := monWS.ReadMessage(); err != nil {
+		t.Fatalf("monitor ws initial message: %v", err)
+	}
+
+	// 3. 删除设备
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/machines/m-del", nil)
+	delReq.Header.Set("Authorization", "Bearer dev-secret")
+	delRes, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var delBody struct {
+		OK        bool   `json:"ok"`
+		MachineID string `json:"machine_id"`
+	}
+	_ = json.NewDecoder(delRes.Body).Decode(&delBody)
+	delRes.Body.Close()
+	if delRes.StatusCode != http.StatusOK || !delBody.OK || delBody.MachineID != "m-del" {
+		t.Fatalf("delete status=%d body=%+v", delRes.StatusCode, delBody)
+	}
+
+	// 4. 重复删除应返回 404
+	delAgainReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/machines/m-del", nil)
+	delAgainReq.Header.Set("Authorization", "Bearer dev-secret")
+	delAgainRes, err := http.DefaultClient.Do(delAgainReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delAgainRes.Body.Close()
+	if delAgainRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("second delete status=%d, want 404", delAgainRes.StatusCode)
+	}
+
+	// 5. 应用端 WS 应收到 machine_deleted 广播
+	_ = appWS.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	var gotDeleted *apitypes.MachineDeletedPayload
+	for {
+		_, data, err := appWS.ReadMessage()
+		if err != nil {
+			break
+		}
+		var env struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(data, &env) == nil && env.Type == apitypes.WSMachineDeleted {
+			var p apitypes.MachineDeletedPayload
+			if json.Unmarshal(env.Payload, &p) == nil {
+				gotDeleted = &p
+				break
+			}
+		}
+	}
+	if gotDeleted == nil || gotDeleted.MachineID != "m-del" {
+		t.Fatalf("expected machine_deleted ws event for m-del, got %+v", gotDeleted)
+	}
+
+	// 6. 被删设备的监控端 WS 应被服务端主动断开
+	_ = monWS.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, _, err := monWS.ReadMessage(); err == nil {
+		t.Fatalf("expected monitor ws to be closed after delete")
+	}
+
+	// 7. 仅保留 m-keep
+	machines := srv.Store.ListMachines()
+	if len(machines) != 1 || machines[0].MachineID != "m-keep" {
+		t.Fatalf("remaining machines=%+v, want only m-keep", machines)
+	}
+}

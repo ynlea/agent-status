@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../data/repo/quota_repository.dart';
 import '../../data/repo/session_history_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_events_repository.dart';
@@ -22,6 +23,7 @@ import '../widgets/common/glass_surface.dart';
 import '../widgets/common/interactive_stat_tiles.dart';
 import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/empty_state.dart';
+import '../widgets/quota_section.dart';
 
 /// 用量分析中心：
 /// - 吸顶激活筛选条 + 4 格可联动核心指标卡（点选直驱主趋势图与多维排行）
@@ -465,6 +467,10 @@ class _UsagePageState extends ConsumerState<UsagePage> {
                 ),
               ),
             ),
+            SubscriptionQuotaSection(
+              machineId: machineValue.isEmpty ? null : machineValue,
+              agent: agentValue.isEmpty ? null : agentValue,
+            ),
             const DashboardCard(
               child: EmptyState(
                 icon: Icons.bar_chart_rounded,
@@ -635,6 +641,10 @@ class _UsagePageState extends ConsumerState<UsagePage> {
               child: const Text('查看调用明细 ›', style: TextStyle(fontSize: 12)),
             ),
           ),
+          SubscriptionQuotaSection(
+            machineId: machineValue.isEmpty ? null : machineValue,
+            agent: agentValue.isEmpty ? null : agentValue,
+          ),
           statTiles,
           SizedBox(height: wide ? 18 : 14),
           trendCard,
@@ -732,9 +742,16 @@ class _UsagePageState extends ConsumerState<UsagePage> {
                 icon: Icons.refresh_rounded,
                 tooltip: '刷新',
                 loading: snap.loading,
-                onTap: () => ref
-                    .read(usageRepositoryProvider.notifier)
-                    .refresh(forceNetwork: true),
+                onTap: () {
+                  unawaited(
+                    ref.read(quotaRepositoryProvider.notifier).refresh(silent: true),
+                  );
+                  unawaited(
+                    ref
+                        .read(usageRepositoryProvider.notifier)
+                        .refresh(forceNetwork: true),
+                  );
+                },
               ),
             ],
             bottom: expanded
@@ -749,9 +766,16 @@ class _UsagePageState extends ConsumerState<UsagePage> {
                 ? scrollBody
                 : RefreshIndicator(
                     color: c.textPrimary,
-                    onRefresh: () => ref
-                        .read(usageRepositoryProvider.notifier)
-                        .refresh(forceNetwork: true),
+                    onRefresh: () async {
+                      await Future.wait([
+                        ref
+                            .read(quotaRepositoryProvider.notifier)
+                            .refresh(silent: true),
+                        ref
+                            .read(usageRepositoryProvider.notifier)
+                            .refresh(forceNetwork: true),
+                      ]);
+                    },
                     child: scrollBody,
                   ),
           ),

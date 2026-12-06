@@ -12,6 +12,7 @@ class DesktopMonitorState {
     this.supported = true,
     this.running = false,
     this.statusLabel = '未启动',
+    this.machineId = '',
     this.binaryPath = '',
     this.configPath = '',
     this.pid,
@@ -22,6 +23,7 @@ class DesktopMonitorState {
   final bool supported;
   final bool running;
   final String statusLabel;
+  final String machineId;
   final String binaryPath;
   final String configPath;
   final int? pid;
@@ -32,6 +34,7 @@ class DesktopMonitorState {
     bool? supported,
     bool? running,
     String? statusLabel,
+    String? machineId,
     String? binaryPath,
     String? configPath,
     int? pid,
@@ -44,6 +47,7 @@ class DesktopMonitorState {
       supported: supported ?? this.supported,
       running: running ?? this.running,
       statusLabel: statusLabel ?? this.statusLabel,
+      machineId: machineId ?? this.machineId,
       binaryPath: binaryPath ?? this.binaryPath,
       configPath: configPath ?? this.configPath,
       pid: clearPid ? null : (pid ?? this.pid),
@@ -73,6 +77,19 @@ class DesktopMonitorController {
 
   DesktopMonitorState get state => _state;
   Stream<DesktopMonitorState> get stateStream => _controller.stream;
+
+  /// 判断指定 machineId 是否对应当前桌面端托管的本机内置监测设备。
+  bool isLocalMachine(String machineId) {
+    if (!_supported) return false;
+    final target = machineId.trim();
+    if (target.isEmpty) return false;
+    final current = _state.machineId.trim();
+    if (current.isNotEmpty) {
+      return current == target;
+    }
+    final host = Platform.localHostname.trim();
+    return host.isNotEmpty && host == target;
+  }
 
   Process? _proc;
   Timer? _restartTimer;
@@ -159,10 +176,12 @@ class DesktopMonitorController {
       _legacyCleaned = true;
     }
 
-    final cfgPath = await _syncManagedConfig(
+    final synced = await _syncManagedConfig(
       baseUrl: baseUrl,
       apiKey: apiKey,
     );
+    final cfgPath = synced.path;
+    final machineId = synced.machineId;
 
     _stopping = false;
     _activeSignature = signature;
@@ -193,6 +212,7 @@ class DesktopMonitorController {
         _state.copyWith(
           running: true,
           pid: proc.pid,
+          machineId: machineId,
           binaryPath: binPath,
           configPath: cfgPath,
           legacyCleaned: _legacyCleaned,
@@ -208,6 +228,7 @@ class DesktopMonitorController {
         _state.copyWith(
           running: false,
           clearPid: true,
+          machineId: machineId,
           binaryPath: binPath,
           configPath: cfgPath,
           statusLabel: '启动失败',
@@ -326,7 +347,7 @@ class DesktopMonitorController {
     return null;
   }
 
-  Future<String> _syncManagedConfig({
+  Future<({String path, String machineId})> _syncManagedConfig({
     required String baseUrl,
     required String apiKey,
   }) async {
@@ -385,7 +406,10 @@ class DesktopMonitorController {
     final tmpFile = File('${cfgFile.path}.tmp');
     await tmpFile.writeAsString('$encoded\n', flush: true);
     await tmpFile.rename(cfgFile.path);
-    return cfgFile.path;
+    return (
+      path: cfgFile.path,
+      machineId: (doc['machine_id'] ?? '').toString().trim(),
+    );
   }
 
   /// 自动停用并清理旧版独立采集器服务（计划任务 / systemd 用户服务 / 旧 PID），避免双采重复上报。

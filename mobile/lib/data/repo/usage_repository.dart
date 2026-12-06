@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models.dart';
@@ -258,7 +260,17 @@ class UsageSnapshot {
 }
 
 class UsageRepository extends StateNotifier<UsageSnapshot> {
-  UsageRepository(this._ref) : super(const UsageSnapshot());
+  UsageRepository(this._ref) : super(const UsageSnapshot()) {
+    _ref.listen<int>(
+      statusRepositoryProvider.select((s) => s.machineDeletedSeq),
+      (prev, next) {
+        if (next != prev && next > 0) {
+          final mid = _ref.read(statusRepositoryProvider).lastDeletedMachineId;
+          unawaited(onMachineDeleted(mid));
+        }
+      },
+    );
+  }
 
   final Ref _ref;
   int _reqSeq = 0;
@@ -282,6 +294,26 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
   Future<void> setQuery(UsageQueryState query) async {
     state = state.copyWith(query: query);
     await refresh();
+  }
+
+  /// 设备被删除后清除本地磁盘缓存、重置失效筛选并强制拉取最新统计。
+  Future<void> onMachineDeleted(String machineId) async {
+    await _cache.clearAll();
+    _lastRangeScope = null;
+    _lastHeatmapScope = null;
+    _heatmapLoadedAt = null;
+    _lastRhythmScope = null;
+    _rhythmLoadedAt = null;
+    _lastAgentsScope = null;
+    _agentsLoadedAt = null;
+    final nextQuery = state.query.machineId == machineId
+        ? state.query.copyWith(clearMachine: true)
+        : state.query;
+    final hadData = state.summary != null || state.breakdown != null;
+    state = state.copyWith(query: nextQuery, clearData: true);
+    if (hadData || _settings.isConfigured) {
+      await refresh(forceNetwork: true);
+    }
   }
 
   Future<void> refresh({bool forceNetwork = false}) async {
