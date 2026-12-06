@@ -27,6 +27,16 @@ func IsSupervised() bool {
 	return strings.TrimSpace(os.Getenv("INVOCATION_ID")) != ""
 }
 
+// NeedsNonZeroExitForRestart 判断是否运行在早期未配置 Restart=always 的 systemd 服务单元下
+//（仅检测到 INVOCATION_ID 而未显式设置 AGENT_STATUS_SUPERVISED）。
+func NeedsNonZeroExitForRestart() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(EnvSupervised)))
+	if v == "1" || v == "true" || v == "yes" {
+		return false
+	}
+	return strings.TrimSpace(os.Getenv("INVOCATION_ID")) != ""
+}
+
 // ResolveStartupExecutable 在进程启动初期解析当前可执行文件绝对路径，
 // 避免自更新把原文件重命名为 .bak 之后再调用 os.Executable() 拿到旧路径。
 func ResolveStartupExecutable() string {
