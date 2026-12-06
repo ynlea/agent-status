@@ -41,14 +41,29 @@ class HistoryRepository extends StateNotifier<HistorySnapshot> {
         unawaited(refresh());
       }
     });
-    _ref.listen<int>(
-      statusRepositoryProvider.select((s) => s.sessions.length),
-      (_, __) => unawaited(refresh(silent: true)),
+    // 监听状态流转序号与会话状态指纹，确保现有会话从工作中变为已完成时也能及时刷新近期动态。
+    _ref.listen<String>(
+      statusRepositoryProvider.select(
+        (s) => '${s.historyTriggerSeq}|${sessionStateSignature(s.sessions)}',
+      ),
+      (_, __) => scheduleRefresh(),
     );
     unawaited(refresh());
   }
 
   final Ref _ref;
+  Timer? _debounce;
+
+  /// 防抖静默刷新，合并连续到达的 session_upsert 与 notification 推送。
+  void scheduleRefresh({
+    Duration delay = const Duration(milliseconds: 250),
+  }) {
+    _debounce?.cancel();
+    _debounce = Timer(delay, () {
+      if (!mounted) return;
+      unawaited(refresh(silent: true));
+    });
+  }
 
   Future<void> refresh({bool silent = false}) async {
     final s = _ref.read(settingsProvider);
@@ -66,13 +81,21 @@ class HistoryRepository extends StateNotifier<HistorySnapshot> {
     try {
       final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
       final entries = await client.fetchHistory(limit: 80);
+      if (!mounted) return;
       state = HistorySnapshot(entries: entries);
     } catch (e) {
+      if (!mounted) return;
       state = state.copyWith(
         loading: false,
         error: state.entries.isEmpty ? e.toString() : null,
       );
     }
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    super.dispose();
   }
 }
 
@@ -142,6 +165,19 @@ final sessionHistoryProvider =
     FutureProvider.autoDispose.family<List<HistoryEntry>, SessionUsageKey>(
   (ref, key) async {
     final s = ref.watch(settingsProvider);
+    // 订阅当前会话状态，流转时自动重新拉取该会话的状态记录。
+    ref.watch(
+      statusRepositoryProvider.select((snap) {
+        for (final sess in snap.sessions) {
+          if (sess.machineId == key.machineId &&
+              sess.agent == key.agent &&
+              sess.sessionId == key.sessionId) {
+            return sess.state;
+          }
+        }
+        return null;
+      }),
+    );
     if (!s.isConfigured) return const [];
     if (s.demoMode) {
       return _demoHistory()

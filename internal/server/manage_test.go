@@ -184,6 +184,15 @@ func TestPairingTokenLifecycleAndInstallScripts(t *testing.T) {
 		if r.StatusCode != http.StatusOK || !strings.Contains(string(b), ep.substr) {
 			t.Fatalf("%s status=%d missing %q", ep.path, r.StatusCode, ep.substr)
 		}
+		if ep.path == "/api/v1/install.ps1" {
+			bom := []byte{0xEF, 0xBB, 0xBF}
+			if !bytes.HasPrefix(b, bom) {
+				t.Fatalf("%s missing UTF-8 BOM required by Windows PowerShell 5.1", ep.path)
+			}
+			if bytes.HasPrefix(b[len(bom):], bom) {
+				t.Fatalf("%s has duplicate UTF-8 BOM", ep.path)
+			}
+		}
 	}
 }
 

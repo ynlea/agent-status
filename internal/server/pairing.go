@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +11,8 @@ import (
 	"github.com/ynlea/agent-status/pkg/apitypes"
 	"github.com/ynlea/agent-status/scripts"
 )
+
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 
 func (s *Server) resolvePublicBaseURL(r *http.Request) string {
 	if u := strings.TrimRight(strings.TrimSpace(s.PublicURL), "/"); u != "" {
@@ -166,6 +169,10 @@ func (s *Server) handleInstallPS1(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
+		// Windows PowerShell 5.1 解析本地 .ps1 文件时，缺少 UTF-8 BOM 会按系统默认编码（如 GBK）解析并报错。
+		if !bytes.HasPrefix(scripts.InstallPS1, utf8BOM) {
+			_, _ = w.Write(utf8BOM)
+		}
 		_, _ = w.Write(scripts.InstallPS1)
 	}
 }

@@ -1,4 +1,4 @@
-# agent-status 安装与本机管理（Windows PowerShell）
+﻿# agent-status 安装与本机管理（Windows PowerShell）
 # 交互：irm https://raw.githubusercontent.com/ynlea/agent-status/main/scripts/install.ps1 | iex
 # 非交互：
 #   .\install.ps1 install -Role monitor -ServerUrl http://127.0.0.1:29125 -Key KEY -Yes
@@ -37,6 +37,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 $Repo = if ($env:AGENT_STATUS_REPO) { $env:AGENT_STATUS_REPO } else { 'ynlea/agent-status' }
 $InstallRoot = if ($env:AGENT_STATUS_HOME) { $env:AGENT_STATUS_HOME } else { Join-Path $env:LOCALAPPDATA 'agent-status' }
 $BinDir = Join-Path $InstallRoot 'bin'
@@ -291,7 +292,8 @@ function Install-Binary([string]$RoleName) {
     if ($FromServer) {
         if (-not $ServerUrl) { Die '-FromServer 需要指定 -ServerUrl（或 -Server）' }
         if (-not $Key) { Die '-FromServer 需要密钥或 -PairToken' }
-        $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'amd64' }
+        $archRaw = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+        $arch = if ($archRaw -match 'ARM64') { 'arm64' } else { 'amd64' }
         $asset = "agent-status-$RoleName-windows-$arch.exe"
         $url = "$($ServerUrl.TrimEnd('/'))/api/v1/releases/download?version=$Version&os=windows&arch=$arch&component=$RoleName"
         $tmp = Join-Path $env:TEMP $asset
@@ -674,7 +676,7 @@ function Show-Status {
             }
         }
         if ($r -eq 'monitor' -and (Test-Path (Join-Path $ConfigDir 'monitor.json'))) {
-            $j = Get-Content (Join-Path $ConfigDir 'monitor.json') -Raw | ConvertFrom-Json
+            $j = Get-Content (Join-Path $ConfigDir 'monitor.json') -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($j.server_url) { Write-Kv 'URL' $j.server_url }
             $hostName = if ($j.machine_name) { $j.machine_name } else { $j.machine_id }
             if ($hostName) { Write-Kv '机器' $hostName }
@@ -688,7 +690,7 @@ function Show-Status {
 function Get-ExistingMonitorConfig {
     $path = Join-Path $ConfigDir 'monitor.json'
     if (-not (Test-Path $path)) { return $null }
-    try { return (Get-Content $path -Raw | ConvertFrom-Json) } catch { return $null }
+    try { return (Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
 }
 
 function Get-ExistingServerKey {
@@ -712,7 +714,8 @@ function Invoke-PairingExchange {
         platform     = 'windows'
     } | ConvertTo-Json -Compress
     try {
-        $resp = Invoke-RestMethod -Method Post -Uri $uri -ContentType 'application/json' -Body $body
+        $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+        $resp = Invoke-RestMethod -Method Post -Uri $uri -ContentType 'application/json; charset=utf-8' -Body $bodyBytes
     } catch {
         Die "一次性配对失败（配对码无效或已过期）：$_"
     }
@@ -880,7 +883,7 @@ function Invoke-Config {
             } else {
                 $p = Join-Path $ConfigDir 'monitor.json'
                 if (Test-Path $p) {
-                    $j = Get-Content $p -Raw | ConvertFrom-Json
+                    $j = Get-Content $p -Raw -Encoding UTF8 | ConvertFrom-Json
                     $j.key = '****'
                     $j | ConvertTo-Json
                 }
@@ -920,7 +923,7 @@ function Invoke-Config {
                 'machine-id' { $k = 'machine_id' }
                 'machine-name' { $k = 'machine_name' }
             }
-            $j = Get-Content $p -Raw | ConvertFrom-Json
+            $j = Get-Content $p -Raw -Encoding UTF8 | ConvertFrom-Json
             $j | Add-Member -NotePropertyName $k -NotePropertyValue $v -Force
             Write-Utf8NoBom $p ($j | ConvertTo-Json)
             Write-Log "已更新 $p 的 $k"
@@ -1282,9 +1285,9 @@ function Read-ActionMenu {
 # When piped via irm | iex, $PSCommandPath may be empty; still allow running as function-like
 if ([string]::IsNullOrWhiteSpace($Command)) { $Command = 'install' }
 
-# 无显式命令参数 + 交互终端：弹出操作菜单（含卸载）
-$autoCommand = -not $PSBoundParameters.ContainsKey('Command')
-if ((Test-Interactive) -and $autoCommand -and -not $Yes) {
+# 无参数 + 交互终端：弹出操作菜单（含卸载）
+$noArgs = ($PSBoundParameters.Count -eq 0)
+if ((Test-Interactive) -and $noArgs -and -not $Yes) {
     $pick = Read-ActionMenu
     $Command = $pick.Command
     if ($pick.Purge) { $Purge = $true }

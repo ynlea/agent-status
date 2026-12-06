@@ -9,9 +9,9 @@ import '../common/dashboard_card.dart';
 import '../empty_state.dart';
 import 'usage_trend_chart.dart';
 
-/// 固定槽位多维排行矩阵（借鉴 oh-my-cpa Insights RankingPanel）：
+/// 固定槽位多维排行矩阵：
 /// - 桌面端固定 2×2 等高展示「模型 / 渠道」与「项目 / 设备」，形成空间肌肉记忆
-/// - 行内 48px 极简比例微条、无硬分割线；选中项轻抬起并淡化同组非选中项
+/// - 底部整行细进度条清晰呈现相对占比，避免行内挤占模型名；选中项轻抬起并淡化同组非选中项
 class MultiDimRankingGrid extends StatelessWidget {
   const MultiDimRankingGrid({
     super.key,
@@ -359,105 +359,200 @@ class _RankingRowItem extends StatelessWidget {
             onTap: onTap,
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-              child: Row(
-                children: [
-                  if (dotColor != null) ...[
-                    Container(
-                      width: 7,
-                      height: 7,
-                      decoration: BoxDecoration(
-                        color: dotColor,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                  Expanded(
-                    child: Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: monoName
-                                ? qingyaMonoStyle(
-                                    size: 12,
-                                    weight: selected
-                                        ? FontWeight.w600
-                                        : FontWeight.w500,
-                                    color: c.textPrimary,
-                                    tabular: false,
-                                  )
-                                : TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: selected
-                                        ? FontWeight.w600
-                                        : FontWeight.w500,
-                                    color: c.textPrimary,
-                                  ),
-                          ),
-                        ),
-                        if (subtitle != null && subtitle!.isNotEmpty) ...[
-                          const SizedBox(width: 6),
-                          Text(
-                            subtitle!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: c.textTertiary,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    valueText,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      color: valueColor,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  // 48px 极简比例微条（借鉴 oh-my-cpa ranking-bar）
-                  SizedBox(
-                    width: 44,
-                    height: 4,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final compact = constraints.maxWidth < 420;
+                  final barColor = dotColor ??
+                      (selected ? c.primary : c.textSecondary.withValues(alpha: 0.72));
+                  final nameStyle = monoName
+                      ? qingyaMonoStyle(
+                          size: 12,
+                          weight: selected ? FontWeight.w600 : FontWeight.w500,
+                          color: c.textPrimary,
+                          tabular: false,
+                          height: 1.3,
+                        )
+                      : TextStyle(
+                          fontSize: 12.5,
+                          fontWeight:
+                              selected ? FontWeight.w600 : FontWeight.w500,
+                          color: c.textPrimary,
+                          height: 1.3,
+                        );
+
+                  final progressBar = SizedBox(
+                    height: 3,
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(2),
                       child: Stack(
                         children: [
                           Positioned.fill(
-                            child: ColoredBox(color: c.divider),
+                            child: ColoredBox(
+                              color: c.surfaceSubtle.withValues(
+                                alpha: c.isDark ? 0.85 : 1.0,
+                              ),
+                            ),
                           ),
                           FractionallySizedBox(
                             widthFactor: barRatio,
-                            child: ColoredBox(
-                              color: dotColor ?? c.textSecondary,
-                            ),
+                            child: ColoredBox(color: barColor),
                           ),
                         ],
                       ),
                     ),
-                  ),
-                  SizedBox(
-                    width: 40,
-                    child: Text(
-                      shareText,
-                      textAlign: TextAlign.right,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: c.textTertiary,
-                        fontFeatures: kTabularFigures,
+                  );
+
+                  if (compact) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (dotColor != null) ...[
+                              Padding(
+                                padding: const EdgeInsets.only(top: 5),
+                                child: Container(
+                                  width: 7,
+                                  height: 7,
+                                  decoration: BoxDecoration(
+                                    color: dotColor,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    name,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: nameStyle,
+                                  ),
+                                  if (subtitle != null &&
+                                      subtitle!.isNotEmpty) ...[
+                                    const SizedBox(height: 1),
+                                    Text(
+                                      subtitle!,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: c.textTertiary,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Column(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                Text(
+                                  valueText,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: valueColor,
+                                    fontFeatures: kTabularFigures,
+                                  ),
+                                ),
+                                const SizedBox(height: 1),
+                                Text(
+                                  shareText,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: c.textTertiary,
+                                    fontFeatures: kTabularFigures,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        progressBar,
+                      ],
+                    );
+                  }
+
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          if (dotColor != null) ...[
+                            Container(
+                              width: 7,
+                              height: 7,
+                              decoration: BoxDecoration(
+                                color: dotColor,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                          ],
+                          Expanded(
+                            child: Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: nameStyle,
+                                  ),
+                                ),
+                                if (subtitle != null &&
+                                    subtitle!.isNotEmpty) ...[
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    subtitle!,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Text(
+                            valueText,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: valueColor,
+                              fontFeatures: kTabularFigures,
+                            ),
+                          ),
+                          SizedBox(
+                            width: 48,
+                            child: Text(
+                              shareText,
+                              textAlign: TextAlign.right,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: c.textTertiary,
+                                fontFeatures: kTabularFigures,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                  ),
-                ],
+                      const SizedBox(height: 5),
+                      progressBar,
+                    ],
+                  );
+                },
               ),
             ),
           ),

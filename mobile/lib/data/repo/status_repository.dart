@@ -8,6 +8,16 @@ import '../api/ws_client.dart';
 import '../prefs/settings_store.dart';
 import 'usage_events_repository.dart';
 
+/// 生成会话集合的状态指纹（按会话键与状态排序），用于检测状态流转变化。
+String sessionStateSignature(List<Session> sessions) {
+  if (sessions.isEmpty) return '';
+  final entries = [
+    for (final s in sessions)
+      '${s.machineId}|${s.agent}|${s.sessionId}|${s.state.name}',
+  ]..sort();
+  return entries.join('\n');
+}
+
 class StatusSnapshot {
   const StatusSnapshot({
     this.machines = const [],
@@ -15,6 +25,7 @@ class StatusSnapshot {
     this.loading = false,
     this.error,
     this.connected = false,
+    this.historyTriggerSeq = 0,
   });
 
   final List<Machine> machines;
@@ -22,6 +33,8 @@ class StatusSnapshot {
   final bool loading;
   final String? error;
   final bool connected;
+  /// 每次收到实时状态流转或检测到会话状态变化时递增，驱动近期动态自动同步。
+  final int historyTriggerSeq;
 
   List<Session> get activeSessions => sortActiveSessions(
         sessions.where((s) => s.isRoot).map((s) {
@@ -49,6 +62,7 @@ class StatusSnapshot {
     String? error,
     bool clearError = false,
     bool? connected,
+    int? historyTriggerSeq,
   }) {
     return StatusSnapshot(
       machines: machines ?? this.machines,
@@ -56,6 +70,7 @@ class StatusSnapshot {
       loading: loading ?? this.loading,
       error: clearError ? null : (error ?? this.error),
       connected: connected ?? this.connected,
+      historyTriggerSeq: historyTriggerSeq ?? this.historyTriggerSeq,
     );
   }
 }
@@ -118,6 +133,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
         machines: machines,
         sessions: sessions,
         connected: true,
+        historyTriggerSeq: state.historyTriggerSeq + 1,
       );
       _bindWs(s);
       // WS 为主；轮询兜底再缩短一点
@@ -198,17 +214,21 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       final sessions = <Session>[
         for (final list in sessionLists) ...list,
       ];
+      final changed =
+          sessionStateSignature(state.sessions) != sessionStateSignature(sessions);
       state = state.copyWith(
         machines: machines,
         sessions: sessions,
         connected: true,
         clearError: true,
         loading: false,
+        historyTriggerSeq:
+            changed ? state.historyTriggerSeq + 1 : state.historyTriggerSeq,
       );
     } catch (_) {}
   }
 
-  void _upsertSession(Session session) {
+  void _upsertSession(Session session, {bool bumpHistory = false}) {
     String? name = session.machineName;
     for (final m in state.machines) {
       if (m.machineId == session.machineId) {
@@ -225,7 +245,12 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       ),
       next,
     ];
-    state = state.copyWith(sessions: list, connected: true);
+    state = state.copyWith(
+      sessions: list,
+      connected: true,
+      historyTriggerSeq:
+          bumpHistory ? state.historyTriggerSeq + 1 : state.historyTriggerSeq,
+    );
   }
 
   void _bindWs(AppSettings s) {
@@ -233,7 +258,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     _ws = ws;
     ws.onEvent = (type, payload) {
       if (type == 'session_upsert') {
-        _upsertSession(Session.fromJson(payload));
+        _upsertSession(Session.fromJson(payload), bumpHistory: true);
       } else if (type == 'session_remove') {
         final machineId = '${payload['machine_id'] ?? ''}';
         final sessionId = '${payload['session_id'] ?? ''}';
@@ -245,7 +270,11 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
                   (agent.isEmpty || e.agent == agent)),
             )
             .toList();
-        state = state.copyWith(sessions: list, connected: true);
+        state = state.copyWith(
+          sessions: list,
+          connected: true,
+          historyTriggerSeq: state.historyTriggerSeq + 1,
+        );
       } else if (type == 'machine_online' || type == 'machine_offline') {
         final m = Machine.fromJson(payload);
         final machines = [
@@ -335,9 +364,13 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
                   : (existing?.parentSessionId ?? ''),
               source: existing?.source ?? '',
             ),
+            bumpHistory: true,
           );
         } else {
-          state = state.copyWith(connected: true);
+          state = state.copyWith(
+            connected: true,
+            historyTriggerSeq: state.historyTriggerSeq + 1,
+          );
         }
       }
     };

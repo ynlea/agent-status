@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/desktop/island_controller.dart';
+import '../../data/desktop/island_models.dart';
 import '../../data/desktop/tray_controller.dart';
 import '../../data/desktop/window_controller.dart';
 import '../../domain/models.dart';
@@ -78,17 +79,22 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
         color: const Color(0x00000000),
         child: Align(
           alignment: Alignment.topCenter,
-          child: IslandSurface(
-            viewModel: island,
-            standalone: true,
-            onOpenSession: widget.onOpenSession,
-            onOpenMain: () =>
-                unawaited(QingyaWindowController.instance.showMain()),
-            onHoverEnter: ctrl.onHoverEnter,
-            onHoverExit: ctrl.onHoverExit,
-            onTap: ctrl.onTap,
-            onCollapse: ctrl.collapse,
-            onAnnouncementFinished: ctrl.onAnnouncementFinished,
+          child: Padding(
+            padding: EdgeInsets.only(
+              top: island.phase == IslandPhase.strip ? 3 : 4,
+            ),
+            child: IslandSurface(
+              viewModel: island,
+              standalone: true,
+              onOpenSession: widget.onOpenSession,
+              onOpenMain: () =>
+                  unawaited(QingyaWindowController.instance.showMain()),
+              onHoverEnter: ctrl.onHoverEnter,
+              onHoverExit: ctrl.onHoverExit,
+              onTap: ctrl.onTap,
+              onCollapse: ctrl.collapse,
+              onAnnouncementFinished: ctrl.onAnnouncementFinished,
+            ),
           ),
         ),
       );

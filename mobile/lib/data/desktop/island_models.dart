@@ -245,10 +245,12 @@ class IslandViewModel {
     required bool notifyConfirm,
     required bool notifyWorking,
     required bool notifyDone,
+    bool Function(Session session)? allowSession,
   }) {
     // activeSessions 已是 root；这里再兜底一次防漏过滤。
     final filtered = activeSessions.where((s) {
       if (!s.isRoot) return false;
+      if (allowSession != null) return allowSession(s);
       return switch (s.state) {
         SessionState.confirm => notifyConfirm,
         SessionState.working => notifyWorking,
@@ -356,13 +358,17 @@ class IslandViewModel {
     required bool notifyConfirm,
     required bool notifyWorking,
     required bool notifyDone,
+    bool Function(Session session)? allowSession,
   }) {
-    bool allowed(SessionState st) => switch (st) {
-          SessionState.confirm => notifyConfirm,
-          SessionState.working => notifyWorking,
-          SessionState.done => notifyDone,
-          SessionState.idle => false,
-        };
+    bool allowed(Session s) {
+      if (allowSession != null) return allowSession(s);
+      return switch (s.state) {
+        SessionState.confirm => notifyConfirm,
+        SessionState.working => notifyWorking,
+        SessionState.done => notifyDone,
+        SessionState.idle => false,
+      };
+    }
 
     // 只播报 root；子会话状态变化应体现在折叠后的主会话上。
     final prevMap = {
@@ -372,7 +378,7 @@ class IslandViewModel {
     final out = <IslandAnnouncement>[];
     for (final s in next) {
       if (!s.isRoot) continue;
-      if (!allowed(s.state)) continue;
+      if (!allowed(s)) continue;
       final old = prevMap[sessionKey(s)];
       if (old == null || old.state != s.state) {
         out.add(IslandAnnouncement.fromSession(s));

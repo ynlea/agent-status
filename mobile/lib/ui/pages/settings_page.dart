@@ -10,7 +10,9 @@ import '../../data/monitor/monitor_bridge.dart';
 import '../../data/prefs/package_info_provider.dart';
 import '../../data/prefs/settings_store.dart';
 import '../../data/repo/status_repository.dart';
+import '../../data/repo/usage_repository.dart';
 import '../../data/update/app_update_service.dart';
+import '../../domain/formatters.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
@@ -205,20 +207,380 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
   }
 
+  String _formatMinute(int totalMinutes) {
+    final clamped = totalMinutes.clamp(0, 1439);
+    final hh = (clamped ~/ 60).toString().padLeft(2, '0');
+    final mm = (clamped % 60).toString().padLeft(2, '0');
+    return '$hh:$mm';
+  }
+
+  Future<void> _pickDndTime({
+    required AppSettings settings,
+    required bool isStart,
+    required Future<void> Function(AppSettings next) saveLocal,
+  }) async {
+    final cur =
+        isStart ? settings.notifyDndStartMinute : settings.notifyDndEndMinute;
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(hour: cur ~/ 60, minute: cur % 60),
+      helpText: isStart ? '选择免打扰开始时间' : '选择免打扰结束时间',
+      cancelText: '取消',
+      confirmText: '确定',
+    );
+    if (picked == null || !mounted) return;
+    final nextMin = picked.hour * 60 + picked.minute;
+    await saveLocal(
+      isStart
+          ? settings.copyWith(notifyDndStartMinute: nextMin)
+          : settings.copyWith(notifyDndEndMinute: nextMin),
+    );
+  }
+
+  Future<void> _showDeviceNotifySheet({
+    required AppSettings settings,
+    required List<Machine> machines,
+    required Future<void> Function(AppSettings next) saveLocal,
+  }) async {
+    final muted = <String>{...settings.notifyMutedMachines};
+    final knownIds = {for (final m in machines) m.machineId};
+    final extraMutedIds = [
+      for (final id in settings.notifyMutedMachines)
+        if (!knownIds.contains(id)) id,
+    ];
+    final sortedMachines = [...machines]..sort((a, b) {
+        if (a.online != b.online) return a.online ? -1 : 1;
+        return a.machineName.compareTo(b.machineName);
+      });
+
+    await showQingyaAdaptiveSheet<void>(
+      context: context,
+      desktopMaxWidth: 460,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            final c = ctx.qingya;
+            final allIds = <String>[
+              for (final m in sortedMachines) m.machineId,
+              ...extraMutedIds,
+            ];
+            final allMuted = allIds.isNotEmpty &&
+                allIds.every((id) => muted.contains(id));
+
+            return SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 22),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        '设备通知范围',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      const Spacer(),
+                      if (allIds.isNotEmpty)
+                        TextButton(
+                          onPressed: () => setModalState(() {
+                            if (allMuted) {
+                              muted.clear();
+                            } else {
+                              muted
+                                ..clear()
+                                ..addAll(allIds);
+                            }
+                          }),
+                          child: Text(allMuted ? '全部开启' : '全部静音'),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '关闭某台设备后，不再弹出该设备的提醒；新接入设备默认开启。',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: c.textTertiary,
+                      height: 1.4,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  if (allIds.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 22),
+                      child: Center(
+                        child: Text(
+                          '暂未接入设备',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: c.textTertiary,
+                          ),
+                        ),
+                      ),
+                    )
+                  else ...[
+                    for (var i = 0; i < sortedMachines.length; i++) ...[
+                      if (i > 0) Divider(height: 1, color: c.divider),
+                      _SettingsSwitchRow(
+                        label: sortedMachines[i].machineName,
+                        subtitle:
+                            '${platformDisplayName(sortedMachines[i].platform)} · ${sortedMachines[i].online ? '在线' : '离线'}',
+                        dotColor:
+                            sortedMachines[i].online ? c.online : c.offline,
+                        value: !muted.contains(sortedMachines[i].machineId),
+                        onChanged: (enabled) => setModalState(() {
+                          if (enabled) {
+                            muted.remove(sortedMachines[i].machineId);
+                          } else {
+                            muted.add(sortedMachines[i].machineId);
+                          }
+                        }),
+                      ),
+                    ],
+                    for (final id in extraMutedIds) ...[
+                      Divider(height: 1, color: c.divider),
+                      _SettingsSwitchRow(
+                        label: id,
+                        subtitle: '已离线或未在列表中',
+                        dotColor: c.offline,
+                        value: !muted.contains(id),
+                        onChanged: (enabled) => setModalState(() {
+                          if (enabled) {
+                            muted.remove(id);
+                          } else {
+                            muted.add(id);
+                          }
+                        }),
+                      ),
+                    ],
+                  ],
+                  const SizedBox(height: 16),
+                  FilledButton(
+                    onPressed: () {
+                      Navigator.of(ctx).pop();
+                      unawaited(
+                        saveLocal(
+                          settings.copyWith(
+                            notifyMutedMachines: muted.toList(),
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('保存'),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _showAgentNotifySheet({
+    required AppSettings settings,
+    required List<String> activeAgents,
+    required Future<void> Function(AppSettings next) saveLocal,
+  }) async {
+    final muted = <String>{
+      for (final a in settings.notifyMutedAgents) a.trim().toLowerCase(),
+    };
+    final primaryAgents = <String>[];
+    final seen = <String>{};
+    void addPrimary(String raw) {
+      final norm = raw.trim().toLowerCase();
+      if (norm.isEmpty || !seen.add(norm)) return;
+      primaryAgents.add(norm);
+    }
+
+    for (final a in activeAgents) {
+      addPrimary(a);
+    }
+    for (final a in defaultUsageAgentOptions) {
+      addPrimary(a);
+    }
+    for (final a in muted) {
+      addPrimary(a);
+    }
+    final extraAgents = [
+      for (final a in knownUsageAgentSlugs)
+        if (!seen.contains(a)) a,
+    ];
+    var showMore = false;
+
+    await showQingyaAdaptiveSheet<void>(
+      context: context,
+      desktopMaxWidth: 480,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            final c = ctx.qingya;
+            final shown = showMore
+                ? <String>[...primaryAgents, ...extraAgents]
+                : primaryAgents;
+            final allMuted =
+                shown.isNotEmpty && shown.every((a) => muted.contains(a));
+
+            return SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 22),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        '渠道通知范围',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      const Spacer(),
+                      TextButton(
+                        onPressed: () => setModalState(() {
+                          if (allMuted) {
+                            muted.clear();
+                          } else {
+                            muted
+                              ..clear()
+                              ..addAll(shown);
+                          }
+                        }),
+                        child: Text(allMuted ? '全部开启' : '全部静音'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '深色表示开启提醒，点击可静音对应渠道；未列出的新渠道默认开启。',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: c.textTertiary,
+                      height: 1.4,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final ag in shown)
+                        FilterPill(
+                          label: agentDisplayName(ag),
+                          selected: !muted.contains(ag),
+                          dotColor: c.agentColor(ag),
+                          onTap: () => setModalState(() {
+                            if (muted.contains(ag)) {
+                              muted.remove(ag);
+                            } else {
+                              muted.add(ag);
+                            }
+                          }),
+                        ),
+                    ],
+                  ),
+                  if (extraAgents.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        onPressed: () =>
+                            setModalState(() => showMore = !showMore),
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 4,
+                          ),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        icon: Icon(
+                          showMore
+                              ? Icons.expand_less_rounded
+                              : Icons.expand_more_rounded,
+                          size: 16,
+                        ),
+                        label: Text(
+                          showMore
+                              ? '收起更多渠道'
+                              : '展开全部渠道（+${extraAgents.length}）',
+                          style: const TextStyle(fontSize: 12.5),
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 16),
+                  FilledButton(
+                    onPressed: () {
+                      Navigator.of(ctx).pop();
+                      unawaited(
+                        saveLocal(
+                          settings.copyWith(
+                            notifyMutedAgents: muted.toList(),
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('保存'),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
     final wide = isWideLayout(context);
     final settings = ref.watch(settingsProvider);
     final snapshot = ref.watch(statusRepositoryProvider);
-    final allNotifications =
-        settings.notifyConfirm && settings.notifyWorking && settings.notifyDone;
+    final reportedAgents = ref.watch(
+      usageRepositoryProvider.select((s) => s.availableAgents),
+    );
+    final activeAgents = <String>[
+      ...reportedAgents,
+      for (final sess in snapshot.sessions) sess.agent,
+    ];
+
+    Future<void> saveLocal(AppSettings next) async {
+      await ref.read(settingsProvider.notifier).save(next);
+      if (!mounted) return;
+      setState(() {
+        _monitorStatus = MonitorBridge.lastStatus;
+        _desktopMonitor = DesktopMonitorController.instance.state;
+      });
+    }
 
     Future<void> save(AppSettings next) async {
       await ref.read(settingsProvider.notifier).save(next);
       await ref.read(statusRepositoryProvider.notifier).refresh();
       await _refreshMonitorLabel();
     }
+
+    final anyStateEnabled =
+        settings.notifyConfirm || settings.notifyWorking || settings.notifyDone;
+    final notifySummary = !settings.notifyEnabled
+        ? '已暂停全部提醒，重新开启后保留下方设置'
+        : (!anyStateEnabled
+            ? '总开关已开，请在下方为需要的状态选择提醒方式'
+            : '需确认${settings.notifyConfirmLevel.labelZh} · 工作中${settings.notifyWorkingLevel.labelZh} · 已完成${settings.notifyDoneLevel.labelZh}');
+
+    final mutedMachineCount = settings.notifyMutedMachines.length;
+    final mutedAgentCount = settings.notifyMutedAgents.length;
+    final deviceScopeLabel =
+        mutedMachineCount == 0 ? '全部设备' : '已静音 $mutedMachineCount 台';
+    final agentScopeLabel =
+        mutedAgentCount == 0 ? '全部渠道' : '已静音 $mutedAgentCount 个';
 
     final hasDiagnostics = _desktopMonitor.pid != null ||
         _desktopMonitor.binaryPath.isNotEmpty ||
@@ -353,37 +715,211 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           children: [
             _SettingsSwitchRow(
               label: '接收通知',
-              value: allNotifications,
-              onChanged: (value) => save(
-                settings.copyWith(
-                  notifyConfirm: value,
-                  notifyWorking: value,
-                  notifyDone: value,
+              subtitle: notifySummary,
+              value: settings.notifyEnabled,
+              onChanged: (value) =>
+                  saveLocal(settings.copyWith(notifyEnabled: value)),
+            ),
+            IgnorePointer(
+              ignoring: !settings.notifyEnabled,
+              child: AnimatedOpacity(
+                duration: const Duration(milliseconds: 160),
+                opacity: settings.notifyEnabled ? 1.0 : 0.45,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Divider(
+                      height: 1,
+                      indent: 16,
+                      endIndent: 16,
+                      color: c.divider,
+                    ),
+                    _NotifyLevelRow(
+                      label: '需确认',
+                      dotColor: c.confirm,
+                      value: settings.notifyConfirmLevel,
+                      onChanged: (level) => saveLocal(
+                        settings.copyWith(notifyConfirmLevel: level),
+                      ),
+                    ),
+                    Divider(
+                      height: 1,
+                      indent: 16,
+                      endIndent: 16,
+                      color: c.divider,
+                    ),
+                    _NotifyLevelRow(
+                      label: '工作中',
+                      dotColor: c.working,
+                      value: settings.notifyWorkingLevel,
+                      onChanged: (level) => saveLocal(
+                        settings.copyWith(notifyWorkingLevel: level),
+                      ),
+                    ),
+                    Divider(
+                      height: 1,
+                      indent: 16,
+                      endIndent: 16,
+                      color: c.divider,
+                    ),
+                    _NotifyLevelRow(
+                      label: '已完成',
+                      dotColor: c.done,
+                      value: settings.notifyDoneLevel,
+                      onChanged: (level) => saveLocal(
+                        settings.copyWith(notifyDoneLevel: level),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+                      child: Text(
+                        isQingyaDesktop
+                            ? '强提醒：灵动岛弹出播报 · 静默：仅顶部微光与列表更新 · 关闭：不提醒'
+                            : '强提醒：横幅响铃震动 · 静默：仅安静入通知栏 · 关闭：不提醒',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: c.textTertiary,
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                    Divider(
+                      height: 1,
+                      indent: 16,
+                      endIndent: 16,
+                      color: c.divider,
+                    ),
+                    _SettingsValueRow(
+                      icon: Icons.dns_outlined,
+                      label: '设备范围',
+                      value: deviceScopeLabel,
+                      accentValue: mutedMachineCount > 0,
+                      onTap: () => unawaited(
+                        _showDeviceNotifySheet(
+                          settings: settings,
+                          machines: snapshot.machines,
+                          saveLocal: saveLocal,
+                        ),
+                      ),
+                    ),
+                    Divider(
+                      height: 1,
+                      indent: 46,
+                      endIndent: 16,
+                      color: c.divider,
+                    ),
+                    _SettingsValueRow(
+                      icon: Icons.hub_outlined,
+                      label: '渠道范围',
+                      value: agentScopeLabel,
+                      accentValue: mutedAgentCount > 0,
+                      onTap: () => unawaited(
+                        _showAgentNotifySheet(
+                          settings: settings,
+                          activeAgents: activeAgents,
+                          saveLocal: saveLocal,
+                        ),
+                      ),
+                    ),
+                    if (!isQingyaDesktop) ...[
+                      Divider(
+                        height: 1,
+                        indent: 16,
+                        endIndent: 16,
+                        color: c.divider,
+                      ),
+                      _SettingsSwitchRow(
+                        label: '应用在前台时不弹窗',
+                        subtitle: '正在查看轻芽时避免系统横幅重复打断',
+                        value: settings.notifyMuteInForeground,
+                        onChanged: (value) => saveLocal(
+                          settings.copyWith(notifyMuteInForeground: value),
+                        ),
+                      ),
+                    ],
+                    Divider(
+                      height: 1,
+                      indent: 16,
+                      endIndent: 16,
+                      color: c.divider,
+                    ),
+                    _SettingsSwitchRow(
+                      label: '免打扰时段',
+                      subtitle: settings.notifyDndEnabled
+                          ? '每日 ${_formatMinute(settings.notifyDndStartMinute)} — ${_formatMinute(settings.notifyDndEndMinute)} 暂停推送'
+                          : '在指定时段内暂停提醒',
+                      value: settings.notifyDndEnabled,
+                      onChanged: (value) => saveLocal(
+                        settings.copyWith(notifyDndEnabled: value),
+                      ),
+                    ),
+                    if (settings.notifyDndEnabled) ...[
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: _TimeSlotButton(
+                                label: '开始',
+                                timeText: _formatMinute(
+                                  settings.notifyDndStartMinute,
+                                ),
+                                onTap: () => unawaited(
+                                  _pickDndTime(
+                                    settings: settings,
+                                    isStart: true,
+                                    saveLocal: saveLocal,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 10),
+                              child: Text(
+                                '至',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: c.textTertiary,
+                                ),
+                              ),
+                            ),
+                            Expanded(
+                              child: _TimeSlotButton(
+                                label: '结束',
+                                timeText: _formatMinute(
+                                  settings.notifyDndEndMinute,
+                                ),
+                                onTap: () => unawaited(
+                                  _pickDndTime(
+                                    settings: settings,
+                                    isStart: false,
+                                    saveLocal: saveLocal,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Divider(
+                        height: 1,
+                        indent: 16,
+                        endIndent: 16,
+                        color: c.divider,
+                      ),
+                      _SettingsSwitchRow(
+                        label: '允许「需确认」穿透免打扰',
+                        subtitle: '等待审批或提问时仍及时提醒',
+                        value: settings.notifyDndAllowConfirm,
+                        onChanged: (value) => saveLocal(
+                          settings.copyWith(notifyDndAllowConfirm: value),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
-            ),
-            Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
-            _SettingsSwitchRow(
-              label: '需确认',
-              dotColor: c.confirm,
-              value: settings.notifyConfirm,
-              onChanged: (value) =>
-                  save(settings.copyWith(notifyConfirm: value)),
-            ),
-            Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
-            _SettingsSwitchRow(
-              label: '工作中',
-              dotColor: c.working,
-              value: settings.notifyWorking,
-              onChanged: (value) =>
-                  save(settings.copyWith(notifyWorking: value)),
-            ),
-            Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
-            _SettingsSwitchRow(
-              label: '已完成',
-              dotColor: c.done,
-              value: settings.notifyDone,
-              onChanged: (value) => save(settings.copyWith(notifyDone: value)),
             ),
           ],
         ),
@@ -752,6 +1288,118 @@ class _SettingsSwitchRow extends StatelessWidget {
             const SizedBox(width: 12),
             Switch(value: value, onChanged: onChanged),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _NotifyLevelRow extends StatelessWidget {
+  const _NotifyLevelRow({
+    required this.label,
+    required this.dotColor,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final String label;
+  final Color dotColor;
+  final NotificationLevel value;
+  final ValueChanged<NotificationLevel> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 52),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 9, 14, 9),
+        child: Row(
+          children: [
+            Container(
+              width: 8,
+              height: 8,
+              decoration: BoxDecoration(
+                color: value.isEnabled
+                    ? dotColor
+                    : dotColor.withValues(alpha: 0.32),
+                shape: BoxShape.circle,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                  color: value.isEnabled ? c.textPrimary : c.textSecondary,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            SegmentedToggle<NotificationLevel>(
+              compact: true,
+              value: value,
+              options: const [
+                (NotificationLevel.off, '关闭'),
+                (NotificationLevel.silent, '静默'),
+                (NotificationLevel.alert, '强提醒'),
+              ],
+              onChanged: onChanged,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TimeSlotButton extends StatelessWidget {
+  const _TimeSlotButton({
+    required this.label,
+    required this.timeText,
+    required this.onTap,
+  });
+
+  final String label;
+  final String timeText;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Material(
+      color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.72 : 0.85),
+      borderRadius: BorderRadius.circular(QingyaRadius.sm),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          child: Row(
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: c.textTertiary,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                timeText,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: c.textPrimary,
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

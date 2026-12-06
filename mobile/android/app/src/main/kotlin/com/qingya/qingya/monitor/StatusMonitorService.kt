@@ -87,14 +87,16 @@ class StatusMonitorService : Service() {
                         }
                         is WsEvent.Notification -> {
                             val cfg = MonitorConfigStore.read(this@StatusMonitorService)
-                            val st = SessionState.parse(ev.payload.state)
-                            val allow = when (st) {
-                                SessionState.Confirm -> cfg.notifyRed
-                                SessionState.Working -> cfg.notifyYellow
-                                SessionState.Done -> cfg.notifyGreen
-                                SessionState.Idle -> false
+                            val level = cfg.resolveLevel(
+                                payload = ev.payload,
+                                isForeground = MonitorConfigStore.isAppForeground(this@StatusMonitorService),
+                            )
+                            when (level) {
+                                MonitorConfigStore.LEVEL_ALERT ->
+                                    notifier.notifyState(ev.payload, silent = false)
+                                MonitorConfigStore.LEVEL_SILENT ->
+                                    notifier.notifyState(ev.payload, silent = true)
                             }
-                            if (allow) notifier.notifyState(ev.payload)
                             // 状态变化后尽快刷一次计数
                             refreshStatsIfPossible()
                             promoteForeground(connected.get(), statsDetail(connected.get()))
