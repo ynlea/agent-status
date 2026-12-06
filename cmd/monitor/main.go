@@ -234,6 +234,11 @@ func main() {
 			stopEngine()
 			if restartRequested.Load() {
 				if monitor.IsSupervised() {
+					// 兼容早期安装脚本写入 Restart=on-failure 的旧 systemd 服务，用非零退出码可靠触发重启。
+					if monitor.NeedsNonZeroExitForRestart() {
+						logger.Info("监测端运行在旧版托管服务下，以非零状态退出以触发重启", "版本", buildinfo.Version)
+						os.Exit(42)
+					}
 					logger.Info("监测端已由托管器接管重启，准备退出", "版本", buildinfo.Version)
 					return
 				}

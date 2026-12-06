@@ -24,4 +24,12 @@ func TestIsSupervisedDetection(t *testing.T) {
 	if !IsSupervised() {
 		t.Fatalf("expected supervised when INVOCATION_ID is set")
 	}
+	if !NeedsNonZeroExitForRestart() {
+		t.Fatalf("expected NeedsNonZeroExitForRestart when only INVOCATION_ID is set")
+	}
+
+	t.Setenv(EnvSupervised, "1")
+	if NeedsNonZeroExitForRestart() {
+		t.Fatalf("expected NeedsNonZeroExitForRestart=false when %s=1", EnvSupervised)
+	}
 }
