@@ -584,7 +584,27 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
           )
         else
           Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (!wide)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(2, 0, 2, 10),
+                  child: Row(
+                    children: [
+                      OnlineDot(online: onlineCount > 0, size: 7),
+                      const SizedBox(width: 7),
+                      Text(
+                        '在线 $onlineCount / ${machines.length} 台',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          fontFeatures: kTabularFigures,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               for (var i = 0; i < machines.length; i++) ...[
                 if (i > 0) const SizedBox(height: 12),
                 _DeviceCard(
@@ -615,8 +635,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
               child: listContent,
             ),
           )
-        : RefreshIndicator(
-            color: c.textPrimary,
+        : QingyaRefreshIndicator(
             onRefresh: _refresh,
             child: listContent,
           );
@@ -627,7 +646,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
         children: [
           QingyaGlassHeader(
             title: '设备',
-            titleTrailing: machines.isNotEmpty
+            titleTrailing: wide && machines.isNotEmpty
                 ? Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 8,
@@ -661,15 +680,15 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                 QingyaHeaderIconButton(
                   icon: Icons.add_rounded,
                   tooltip: '添加设备',
-                  highlighted: true,
                   onTap: () => showAddDevicePairingDialog(context, ref),
                 ),
-              QingyaHeaderIconButton(
-                icon: Icons.refresh_rounded,
-                tooltip: '刷新',
-                loading: status.loading || _batchUpgrading,
-                onTap: _refresh,
-              ),
+              if (wide)
+                QingyaHeaderIconButton(
+                  icon: Icons.refresh_rounded,
+                  tooltip: '刷新',
+                  loading: status.loading || _batchUpgrading,
+                  onTap: _refresh,
+                ),
             ],
           ),
           Expanded(child: scrollBody),

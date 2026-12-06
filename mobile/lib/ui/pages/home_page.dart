@@ -637,31 +637,42 @@ class _HomePageState extends ConsumerState<HomePage> {
             ),
             child: SizedBox(
               height: 196,
-              child: _mobileChartTab == 0
-                  ? (sortedAgentGroups.isEmpty || totalAgentUsage <= 0
-                      ? const Center(
-                          child: EmptyState(
-                            compact: true,
-                            icon: Icons.hub_outlined,
-                            title: '今日暂无用量',
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 220),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                child: _mobileChartTab == 0
+                    ? KeyedSubtree(
+                        key: const ValueKey('channels'),
+                        child: sortedAgentGroups.isEmpty || totalAgentUsage <= 0
+                            ? const Center(
+                                child: EmptyState(
+                                  compact: true,
+                                  icon: Icons.hub_outlined,
+                                  title: '今日暂无用量',
+                                ),
+                              )
+                            : SingleChildScrollView(
+                                physics: const BouncingScrollPhysics(),
+                                child: buildAgentShareList(maxItems: 5),
+                              ),
+                      )
+                    : KeyedSubtree(
+                        key: const ValueKey('trend'),
+                        child: Center(
+                          child: MiniTrendChart(
+                            labels: [for (final p in trendPoints) p.label],
+                            values: [
+                              for (final p in trendPoints)
+                                p.metrics.realUsage.toDouble(),
+                            ],
+                            valueFormatter: (v) =>
+                                formatTokens(v.round(), empty: '0'),
+                            height: 176,
                           ),
-                        )
-                      : SingleChildScrollView(
-                          physics: const BouncingScrollPhysics(),
-                          child: buildAgentShareList(maxItems: 5),
-                        ))
-                  : Center(
-                      child: MiniTrendChart(
-                        labels: [for (final p in trendPoints) p.label],
-                        values: [
-                          for (final p in trendPoints)
-                            p.metrics.realUsage.toDouble(),
-                        ],
-                        valueFormatter: (v) =>
-                            formatTokens(v.round(), empty: '0'),
-                        height: 176,
+                        ),
                       ),
-                    ),
+              ),
             ),
           ),
           const SizedBox(height: 14),
@@ -680,8 +691,7 @@ class _HomePageState extends ConsumerState<HomePage> {
               child: listContent,
             ),
           )
-        : RefreshIndicator(
-            color: c.textPrimary,
+        : QingyaRefreshIndicator(
             onRefresh: _refreshAll,
             child: listContent,
           );
@@ -694,24 +704,20 @@ class _HomePageState extends ConsumerState<HomePage> {
             title: '总览',
             showMobileSettings: true,
             actions: [
-              if (!wide)
-                QingyaHeaderActionPill(
-                  label: '额度',
-                  icon: Icons.donut_large_rounded,
-                  onTap: () => navigateToQuotas(context),
-                ),
+              if (!wide) const QuotaHeaderIconButton(),
               if (!wide)
                 QingyaHeaderIconButton(
                   icon: Icons.search_rounded,
                   tooltip: '搜索',
                   onTap: () => unawaited(showQingyaCommandPalette(context, ref)),
                 ),
-              QingyaHeaderIconButton(
-                icon: Icons.refresh_rounded,
-                tooltip: '刷新',
-                loading: status.loading,
-                onTap: _refreshAll,
-              ),
+              if (wide)
+                QingyaHeaderIconButton(
+                  icon: Icons.refresh_rounded,
+                  tooltip: '刷新',
+                  loading: status.loading,
+                  onTap: _refreshAll,
+                ),
             ],
           ),
           Expanded(child: scrollBody),

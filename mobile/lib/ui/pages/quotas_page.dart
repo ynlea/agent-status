@@ -12,6 +12,7 @@ import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
+import '../widgets/common/skeleton.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/quota_section.dart';
 
@@ -164,51 +165,65 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
           ),
           const SizedBox(height: 14),
         ],
-        if (mergedList.isEmpty && !quotaState.loading)
-          const DashboardCard(
-            child: EmptyState(
-              icon: Icons.donut_large_rounded,
-              title: '暂未检测到已登录的订阅代理',
-              subtitle: '在线设备登录受支持的代理后，会自动采集并显示 5 小时与周限额',
-            ),
-          )
-        else if (mergedList.isNotEmpty)
-          DashboardCard(
-            title: '已登录代理',
-            subtitle:
-                '当前共 ${mergedList.length} 个已登录账号 · 倒计时本地实时计算，点击卡片可查看明细或远程刷新',
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final maxW = constraints.maxWidth;
-                final cols = maxW >= 960 ? 3 : (maxW >= 600 ? 2 : 1);
-                const gap = 12.0;
-                final cardW =
-                    cols == 1 ? maxW : (maxW - gap * (cols - 1)) / cols;
-                return Wrap(
-                  spacing: gap,
-                  runSpacing: gap,
-                  children: [
-                    for (final item in mergedList)
-                      SizedBox(
-                        width: cardW,
-                        child: AgentQuotaTile(
-                          merged: item,
-                          now: _now,
-                          onTap: () => unawaited(
-                            showQuotaDetailSheet(
-                              context: context,
-                              ref: ref,
-                              merged: item,
-                              now: _now,
-                            ),
-                          ),
+        QingyaFadeSwitcher(
+          child: mergedList.isEmpty && quotaState.loading
+              ? const KeyedSubtree(
+                  key: ValueKey('quotas-loading'),
+                  child: QingyaQuotasSkeleton(),
+                )
+              : mergedList.isEmpty
+                  ? const KeyedSubtree(
+                      key: ValueKey('quotas-empty'),
+                      child: DashboardCard(
+                        child: EmptyState(
+                          icon: Icons.donut_large_rounded,
+                          title: '暂未检测到已登录的订阅代理',
+                          subtitle: '在线设备登录受支持的代理后，会自动采集并显示 5 小时与周限额',
                         ),
                       ),
-                  ],
-                );
-              },
-            ),
-          ),
+                    )
+                  : KeyedSubtree(
+                      key: ValueKey('quotas-data-$activeMachine-${mergedList.length}'),
+                      child: DashboardCard(
+                        title: '已登录代理',
+                        subtitle:
+                            '当前共 ${mergedList.length} 个已登录账号 · 倒计时本地实时计算，点击卡片可查看明细或远程刷新',
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final maxW = constraints.maxWidth;
+                            final cols =
+                                maxW >= 960 ? 3 : (maxW >= 600 ? 2 : 1);
+                            const gap = 12.0;
+                            final cardW = cols == 1
+                                ? maxW
+                                : (maxW - gap * (cols - 1)) / cols;
+                            return Wrap(
+                              spacing: gap,
+                              runSpacing: gap,
+                              children: [
+                                for (final item in mergedList)
+                                  SizedBox(
+                                    width: cardW,
+                                    child: AgentQuotaTile(
+                                      merged: item,
+                                      now: _now,
+                                      onTap: () => unawaited(
+                                        showQuotaDetailSheet(
+                                          context: context,
+                                          ref: ref,
+                                          merged: item,
+                                          now: _now,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+        ),
         if (diagGroups.isNotEmpty) ...[
           const SizedBox(height: 14),
           DashboardCard(
@@ -310,8 +325,7 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
               child: listContent,
             ),
           )
-        : RefreshIndicator(
-            color: c.textPrimary,
+        : QingyaRefreshIndicator(
             onRefresh: _refresh,
             child: listContent,
           );
@@ -336,12 +350,13 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                   )
                 : null,
             actions: [
-              QingyaHeaderIconButton(
-                icon: Icons.refresh_rounded,
-                tooltip: '刷新额度',
-                loading: quotaState.loading,
-                onTap: _refresh,
-              ),
+              if (wide)
+                QingyaHeaderIconButton(
+                  icon: Icons.refresh_rounded,
+                  tooltip: '刷新额度',
+                  loading: quotaState.loading,
+                  onTap: _refresh,
+                ),
             ],
           ),
           Expanded(child: scrollBody),
@@ -365,20 +380,37 @@ class _MachineFilterChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    return Material(
-      color: selected ? c.textPrimary : c.surfaceSubtle,
-      borderRadius: BorderRadius.circular(QingyaRadius.pill),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(QingyaRadius.pill),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: selected ? c.card : c.textSecondary,
+    void handleTap() {
+      qingyaHapticSelection();
+      onTap();
+    }
+
+    return QingyaTapScale(
+      onTap: handleTap,
+      pressedScale: 0.96,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutCubic,
+        decoration: BoxDecoration(
+          color: selected ? c.textPrimary : c.surfaceSubtle,
+          borderRadius: BorderRadius.circular(QingyaRadius.pill),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(QingyaRadius.pill),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(QingyaRadius.pill),
+            onTap: handleTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: selected ? c.card : c.textSecondary,
+                ),
+              ),
             ),
           ),
         ),

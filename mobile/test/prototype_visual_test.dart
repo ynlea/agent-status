@@ -91,7 +91,7 @@ void main() {
     await tester.tap(find.text('会话'));
     await tester.pumpAndSettle();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('历史'), findsOneWidget);
+    expect(find.byTooltip('历史会话'), findsOneWidget);
 
     // 3. 设备列表与详情推入
     await tester.tap(find.text('设备'));

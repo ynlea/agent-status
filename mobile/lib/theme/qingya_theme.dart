@@ -888,6 +888,15 @@ class QingyaTheme {
     );
 
     return base.copyWith(
+      pageTransitionsTheme: const PageTransitionsTheme(
+        builders: {
+          TargetPlatform.android: _QingyaPageTransitionsBuilder(),
+          TargetPlatform.iOS: _QingyaPageTransitionsBuilder(),
+          TargetPlatform.macOS: _QingyaPageTransitionsBuilder(),
+          TargetPlatform.linux: _QingyaPageTransitionsBuilder(),
+          TargetPlatform.windows: _QingyaPageTransitionsBuilder(),
+        },
+      ),
       appBarTheme: AppBarTheme(
         backgroundColor: Colors.transparent,
         foregroundColor: p.textPrimary,
@@ -1079,6 +1088,38 @@ class QingyaTheme {
             EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// 轻柔侧滑淡入路由转场（避免生硬弹出，同时兼顾移动端跟手观感与桌面端干脆节奏）。
+class _QingyaPageTransitionsBuilder extends PageTransitionsBuilder {
+  const _QingyaPageTransitionsBuilder();
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    if (route.isFirst) return child;
+    final curved = CurvedAnimation(
+      parent: animation,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    final slide = Tween<Offset>(
+      begin: const Offset(0.055, 0),
+      end: Offset.zero,
+    ).animate(curved);
+    return FadeTransition(
+      opacity: curved,
+      child: SlideTransition(
+        position: slide,
+        child: child,
       ),
     );
   }

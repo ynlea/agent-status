@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../../theme/qingya_theme.dart';
 import '../empty_state.dart';
 import 'glass_surface.dart';
+import 'skeleton.dart';
 
 /// 同步微滚动数字：数值变化时轻盈竖向滑动过渡，避免生硬闪烁。
 class QingyaRollingText extends StatelessWidget {
@@ -679,36 +680,39 @@ class ChartSurface extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.qingya;
+    final Widget content;
+    if (isLoading) {
+      content = KeyedSubtree(
+        key: const ValueKey('loading'),
+        child: QingyaChartSkeleton(height: height),
+      );
+    } else if (isEmpty) {
+      content = KeyedSubtree(
+        key: const ValueKey('empty'),
+        child: Center(
+          child: EmptyState(
+            compact: true,
+            icon: emptyIcon,
+            title: emptyTitle,
+          ),
+        ),
+      );
+    } else {
+      content = KeyedSubtree(
+        key: const ValueKey('content'),
+        child: child,
+      );
+    }
+
     return SizedBox(
       height: height,
       width: double.infinity,
-      child: isLoading
-          ? Container(
-              decoration: BoxDecoration(
-                color: c.surfaceSubtle.withValues(alpha: 0.55),
-                borderRadius: BorderRadius.circular(QingyaRadius.sm),
-              ),
-              child: Center(
-                child: SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: c.textTertiary,
-                  ),
-                ),
-              ),
-            )
-          : isEmpty
-              ? Center(
-                  child: EmptyState(
-                    compact: true,
-                    icon: emptyIcon,
-                    title: emptyTitle,
-                  ),
-                )
-              : child,
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 220),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        child: content,
+      ),
     );
   }
 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -20,6 +21,7 @@ import 'ui/pages/settings_page.dart';
 import 'ui/pages/usage_page.dart';
 import 'ui/pages/welcome_page.dart';
 import 'ui/shell/main_shell.dart';
+import 'ui/shell/responsive_layout.dart';
 
 final rootNavigatorKey = GlobalKey<NavigatorState>();
 
@@ -81,11 +83,17 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: '/mobile-settings',
         builder: (_, __) => const SettingsPage(),
       ),
-      StatefulShellRoute.indexedStack(
+      StatefulShellRoute(
         builder: (context, state, navigationShell) {
           return MainShell(
             navigationShell: navigationShell,
             location: state.matchedLocation,
+          );
+        },
+        navigatorContainerBuilder: (context, navigationShell, children) {
+          return _AnimatedBranchContainer(
+            currentIndex: navigationShell.currentIndex,
+            children: children,
           );
         },
         branches: [
@@ -237,9 +245,24 @@ class QingyaApp extends ConsumerWidget {
         final mq = MediaQuery.of(context);
         final scale = mq.textScaler.scale(14) / 14.0;
         final clamped = scale.clamp(0.9, 1.25);
-        final content = DesktopHost(
-          onOpenSession: (session) => _openSession(ref, session),
-          child: child ?? const SizedBox.shrink(),
+        final isDark = Theme.of(context).brightness == Brightness.dark;
+        final overlayStyle = SystemUiOverlayStyle(
+          statusBarColor: Colors.transparent,
+          statusBarIconBrightness:
+              isDark ? Brightness.light : Brightness.dark,
+          statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
+          systemNavigationBarColor: Colors.transparent,
+          systemNavigationBarDividerColor: Colors.transparent,
+          systemNavigationBarIconBrightness:
+              isDark ? Brightness.light : Brightness.dark,
+          systemNavigationBarContrastEnforced: false,
+        );
+        final content = AnnotatedRegion<SystemUiOverlayStyle>(
+          value: overlayStyle,
+          child: DesktopHost(
+            onOpenSession: (session) => _openSession(ref, session),
+            child: child ?? const SizedBox.shrink(),
+          ),
         );
         if (clamped == scale) return content;
         return MediaQuery(
@@ -247,6 +270,113 @@ class QingyaApp extends ConsumerWidget {
           child: content,
         );
       },
+    );
+  }
+}
+
+/// 主导航分支柔和切换容器：
+/// - 切换时提供轻淡入与微幅上浮过渡，与悬浮毛玻璃底栏动效保持一致
+/// - 过渡完成后将非当前分支设为 Offstage，既保留各页滚动位置又避免额外绘制开销
+class _AnimatedBranchContainer extends StatefulWidget {
+  const _AnimatedBranchContainer({
+    required this.currentIndex,
+    required this.children,
+  });
+
+  final int currentIndex;
+  final List<Widget> children;
+
+  @override
+  State<_AnimatedBranchContainer> createState() =>
+      _AnimatedBranchContainerState();
+}
+
+class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  int? _exitingIndex;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 200),
+      value: 1.0,
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.completed && _exitingIndex != null) {
+          if (mounted) setState(() => _exitingIndex = null);
+        }
+      });
+  }
+
+  @override
+  void didUpdateWidget(covariant _AnimatedBranchContainer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.currentIndex != widget.currentIndex) {
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _exitingIndex = null;
+        _controller.value = 1.0;
+      } else {
+        _exitingIndex = oldWidget.currentIndex;
+        _controller.forward(from: 0.0);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final wide = isWideLayout(context);
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (context, _) {
+        final t = Curves.easeOutCubic.transform(_controller.value.clamp(0.0, 1.0));
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            for (var i = 0; i < widget.children.length; i++)
+              _buildBranch(i, t: t, wide: wide),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildBranch(int index, {required double t, required bool wide}) {
+    final isCurrent = index == widget.currentIndex;
+    final isExiting = index == _exitingIndex && !isCurrent && t < 1.0;
+    final visible = isCurrent || isExiting;
+
+    Widget child = TickerMode(
+      enabled: isCurrent,
+      child: IgnorePointer(
+        ignoring: !isCurrent,
+        child: widget.children[index],
+      ),
+    );
+
+    if (visible && t < 1.0) {
+      final opacity = isCurrent ? t : (1.0 - t);
+      child = Opacity(
+        opacity: opacity.clamp(0.0, 1.0),
+        child: isCurrent && !wide
+            ? FractionalTranslation(
+                translation: Offset(0, (1.0 - t) * 0.014),
+                child: child,
+              )
+            : child,
+      );
+    }
+
+    return Offstage(
+      offstage: !visible,
+      child: child,
     );
   }
 }
