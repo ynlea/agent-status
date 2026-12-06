@@ -191,6 +191,9 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	// Prefer locked/custom machine name after store merge (not raw monitor hostname).
 	machineName := req.MachineName
 	platform := req.Platform
+	arch := req.Arch
+	version := req.Version
+	binarySHA := req.BinarySHA256
 	for _, mac := range s.Store.ListMachines() {
 		if mac.MachineID == req.MachineID {
 			if mac.MachineName != "" {
@@ -198,6 +201,15 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 			}
 			if mac.Platform != "" {
 				platform = mac.Platform
+			}
+			if mac.Arch != "" {
+				arch = mac.Arch
+			}
+			if mac.Version != "" {
+				version = mac.Version
+			}
+			if mac.BinarySHA256 != "" {
+				binarySHA = mac.BinarySHA256
 			}
 			break
 		}
@@ -212,11 +224,14 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		s.Hub.Broadcast(apitypes.WSEvent{
 			Type: apitypes.WSMachineOnline,
 			Payload: apitypes.Machine{
-				MachineID:   req.MachineID,
-				MachineName: machineName,
-				Platform:    platform,
-				Online:      true,
-				LastSeenAt:  time.Now().UTC(),
+				MachineID:    req.MachineID,
+				MachineName:  machineName,
+				Platform:     platform,
+				Arch:         arch,
+				Version:      version,
+				BinarySHA256: binarySHA,
+				Online:       true,
+				LastSeenAt:   time.Now().UTC(),
 			},
 		})
 	}

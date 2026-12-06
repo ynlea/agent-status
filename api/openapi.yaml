@@ -218,6 +218,9 @@ components:
         machine_id: { type: string }
         machine_name: { type: string }
         platform: { type: string, enum: [linux, windows] }
+        arch: { type: string }
+        version: { type: string }
+        binary_sha256: { type: string }
         reported_at: { type: string, format: date-time }
         sessions:
           type: array

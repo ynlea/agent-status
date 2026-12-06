@@ -70,6 +70,7 @@ class AppUpdateService {
 
     final want = platformAssetName;
     String? assetUrl;
+    int? assetSize;
     final assets = body['assets'];
     if (assets is List) {
       for (final a in assets) {
@@ -78,6 +79,10 @@ class AppUpdateService {
         if (name == want) {
           final url = '${a['browser_download_url'] ?? ''}'.trim();
           if (url.isNotEmpty) assetUrl = url;
+          final rawSize = a['size'];
+          if (rawSize is num && rawSize > 0) {
+            assetSize = rawSize.toInt();
+          }
           break;
         }
       }
@@ -91,6 +96,7 @@ class AppUpdateService {
       remoteVersion: remote,
       localVersion: local.isEmpty ? currentVersion : local,
       apkUrl: assetUrl,
+      assetSize: assetSize,
       releaseNotes: notes,
       message: newer
           ? (assetUrl == null ? '发现新版本，但未找到安装包' : null)
@@ -98,21 +104,7 @@ class AppUpdateService {
     );
   }
 
-  /// 下载安装包，[onProgress] 为 0~1（未知总长时为 null 进度用 received 字节）。
-  Future<File> downloadApk({
-    required String url,
-    required String tag,
-    void Function(int received, int? total)? onProgress,
-    bool Function()? isCancelled,
-  }) async {
-    final req = http.Request('GET', Uri.parse(url));
-    req.headers.addAll(_headers);
-    final streamed = await _client.send(req).timeout(const Duration(seconds: 30));
-    if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
-      throw AppUpdateException('下载失败（HTTP ${streamed.statusCode}）');
-    }
-    final rawTotal = streamed.contentLength;
-    final total = (rawTotal != null && rawTotal > 0) ? rawTotal : null;
+  Future<File> _installerFileForTag(String tag) async {
     final dir = await getTemporaryDirectory();
     final outDir = Directory('${dir.path}/updates');
     if (!await outDir.exists()) {
@@ -120,11 +112,68 @@ class AppUpdateService {
     }
     final safeTag = tag.replaceAll(RegExp(r'[^0-9A-Za-z._-]'), '_');
     final ext = Platform.isWindows ? 'exe' : 'apk';
-    final file = File('${outDir.path}/qingya-$safeTag.$ext');
-    if (await file.exists()) {
-      await file.delete();
+    return File('${outDir.path}/qingya-$safeTag.$ext');
+  }
+
+  /// 检查本地是否已有对应版本的完整缓存安装包；存在且大小校验通过时直接返回路径以复用。
+  Future<String?> findCachedInstaller({
+    required String tag,
+    int? expectedSize,
+  }) async {
+    if (tag.trim().isEmpty) return null;
+    try {
+      final file = await _installerFileForTag(tag);
+      if (!await file.exists()) return null;
+      final len = await file.length();
+      if (len <= 0) return null;
+      if (expectedSize != null && expectedSize > 0 && len != expectedSize) {
+        return null;
+      }
+      return file.path;
+    } catch (_) {
+      return null;
     }
-    final sink = file.openWrite();
+  }
+
+  /// 下载安装包（默认优先复用本地完整缓存；使用 .part 临时文件原子落盘，避免中断污染缓存）。
+  Future<File> downloadApk({
+    required String url,
+    required String tag,
+    int? expectedSize,
+    bool forceRedownload = false,
+    void Function(int received, int? total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    if (!forceRedownload) {
+      final cachedPath = await findCachedInstaller(
+        tag: tag,
+        expectedSize: expectedSize,
+      );
+      if (cachedPath != null) {
+        final cached = File(cachedPath);
+        final len = await cached.length();
+        onProgress?.call(len, len);
+        return cached;
+      }
+    }
+
+    final req = http.Request('GET', Uri.parse(url));
+    req.headers.addAll(_headers);
+    final streamed = await _client.send(req).timeout(const Duration(seconds: 30));
+    if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+      throw AppUpdateException('下载失败（HTTP ${streamed.statusCode}）');
+    }
+    final rawTotal = streamed.contentLength;
+    final total = (rawTotal != null && rawTotal > 0)
+        ? rawTotal
+        : ((expectedSize != null && expectedSize > 0) ? expectedSize : null);
+
+    final finalFile = await _installerFileForTag(tag);
+    final partFile = File('${finalFile.path}.part');
+    if (await partFile.exists()) {
+      await partFile.delete();
+    }
+    final sink = partFile.openWrite();
     var received = 0;
     try {
       await for (final chunk in streamed.stream) {
@@ -138,16 +187,49 @@ class AppUpdateService {
       await sink.flush();
     } catch (e) {
       await sink.close();
-      if (await file.exists()) {
-        await file.delete();
+      if (await partFile.exists()) {
+        await partFile.delete();
       }
       rethrow;
     }
     await sink.close();
     if (received <= 0) {
+      if (await partFile.exists()) await partFile.delete();
       throw AppUpdateException('下载文件为空');
     }
-    return file;
+    final wantBytes = (expectedSize != null && expectedSize > 0)
+        ? expectedSize
+        : total;
+    if (wantBytes != null && wantBytes > 0 && received != wantBytes) {
+      if (await partFile.exists()) await partFile.delete();
+      throw AppUpdateException('安装包下载不完整，请重试');
+    }
+    if (await finalFile.exists()) {
+      await finalFile.delete();
+    }
+    await partFile.rename(finalFile.path);
+    await _pruneOldInstallers(finalFile);
+    return finalFile;
+  }
+
+  /// 清理旧版本的缓存安装包，避免临时目录堆积。
+  Future<void> _pruneOldInstallers(File keep) async {
+    try {
+      final parent = keep.parent;
+      final keepPath = keep.path;
+      await for (final entity in parent.list()) {
+        if (entity is! File) continue;
+        if (entity.path == keepPath) continue;
+        final name = entity.uri.pathSegments.isNotEmpty
+            ? entity.uri.pathSegments.last
+            : '';
+        if (name.startsWith('qingya-')) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
   }
 
   /// 安装：Android 走 MethodChannel；Windows 调起 setup.exe。
@@ -227,6 +309,7 @@ class AppUpdateCheckResult {
     this.remoteVersion = '',
     this.localVersion = '',
     this.apkUrl,
+    this.assetSize,
     this.releaseNotes = '',
     this.message,
   });
@@ -243,6 +326,8 @@ class AppUpdateCheckResult {
   final String localVersion;
   /// 下载地址（历史字段名 apkUrl；Windows 下为 setup.exe URL）。
   final String? apkUrl;
+  /// 资产字节大小，用于复用本地缓存安装包时的完整性校验。
+  final int? assetSize;
   final String releaseNotes;
   final String? message;
 }

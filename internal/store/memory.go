@@ -106,18 +106,28 @@ func (m *Memory) ApplyReport(req apitypes.ReportRequest) (changed []apitypes.Ses
 	if ver == "" && ok {
 		ver = prev.Version
 	}
+	arch := strings.ToLower(strings.TrimSpace(req.Arch))
+	if arch == "" && ok {
+		arch = prev.Arch
+	}
+	binSHA := strings.ToLower(strings.TrimSpace(req.BinarySHA256))
+	if binSHA == "" && ok {
+		binSHA = prev.BinarySHA256
+	}
 	// Prefer locked/custom display name for sessions, history, and notifications.
 	name := req.MachineName
 	if ok && m.nameLocked[req.MachineID] && prev.MachineName != "" {
 		name = prev.MachineName
 	}
 	m.machines[req.MachineID] = apitypes.Machine{
-		MachineID:   req.MachineID,
-		MachineName: name,
-		Platform:    req.Platform,
-		Version:     ver,
-		Online:      true,
-		LastSeenAt:  now,
+		MachineID:    req.MachineID,
+		MachineName:  name,
+		Platform:     req.Platform,
+		Arch:         arch,
+		Version:      ver,
+		BinarySHA256: binSHA,
+		Online:       true,
+		LastSeenAt:   now,
 	}
 
 	keep := make(map[sessionKey]struct{}, len(req.Sessions))
@@ -395,11 +405,14 @@ func (m *Memory) ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, du
 		platform = prev.Platform
 	}
 	m.machines[req.MachineID] = apitypes.Machine{
-		MachineID:   req.MachineID,
-		MachineName: name,
-		Platform:    platform,
-		Online:      true,
-		LastSeenAt:  now,
+		MachineID:    req.MachineID,
+		MachineName:  name,
+		Platform:     platform,
+		Arch:         prev.Arch,
+		Version:      prev.Version,
+		BinarySHA256: prev.BinarySHA256,
+		Online:       true,
+		LastSeenAt:   now,
 	}
 	for _, raw := range req.Events {
 		e, ok := sanitizeUsageEvent(req.MachineID, raw)

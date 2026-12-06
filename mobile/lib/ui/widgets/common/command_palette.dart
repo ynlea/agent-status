@@ -265,6 +265,18 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
+        title: '查看订阅额度',
+        icon: Icons.donut_large_outlined,
+        onSelect: () => closeAnd(() {
+          if (wide) {
+            navCtx.go('/quotas');
+          } else {
+            navCtx.push('/mobile-quotas');
+          }
+        }),
+      ),
+      _PaletteItem(
+        kind: _PaletteItemKind.action,
         title: '查看调用记录',
         icon: Icons.receipt_long_outlined,
         onSelect: () => closeAnd(() {

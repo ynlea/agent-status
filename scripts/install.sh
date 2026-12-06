@@ -708,10 +708,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=AGENT_STATUS_SUPERVISED=1
 ExecStart=${BIN_DIR}/agent-status-monitor -config ${CONFIG_DIR}/monitor.json
 WorkingDirectory=${INSTALL_ROOT}
-Restart=on-failure
-RestartSec=5
+Restart=always
+RestartSec=3
 StandardOutput=append:${LOG_DIR}/monitor.log
 StandardError=append:${LOG_DIR}/monitor.log
 

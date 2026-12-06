@@ -695,6 +695,12 @@ class _HomePageState extends ConsumerState<HomePage> {
             showMobileSettings: true,
             actions: [
               if (!wide)
+                QingyaHeaderActionPill(
+                  label: '额度',
+                  icon: Icons.donut_large_rounded,
+                  onTap: () => navigateToQuotas(context),
+                ),
+              if (!wide)
                 QingyaHeaderIconButton(
                   icon: Icons.search_rounded,
                   tooltip: '搜索',

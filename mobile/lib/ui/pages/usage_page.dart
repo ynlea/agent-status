@@ -467,10 +467,6 @@ class _UsagePageState extends ConsumerState<UsagePage> {
                 ),
               ),
             ),
-            SubscriptionQuotaSection(
-              machineId: machineValue.isEmpty ? null : machineValue,
-              agent: agentValue.isEmpty ? null : agentValue,
-            ),
             const DashboardCard(
               child: EmptyState(
                 icon: Icons.bar_chart_rounded,
@@ -641,10 +637,6 @@ class _UsagePageState extends ConsumerState<UsagePage> {
               child: const Text('查看调用明细 ›', style: TextStyle(fontSize: 12)),
             ),
           ),
-          SubscriptionQuotaSection(
-            machineId: machineValue.isEmpty ? null : machineValue,
-            agent: agentValue.isEmpty ? null : agentValue,
-          ),
           statTiles,
           SizedBox(height: wide ? 18 : 14),
           trendCard,
@@ -719,6 +711,17 @@ class _UsagePageState extends ConsumerState<UsagePage> {
                   ),
                 ),
               ],
+              if (!wide)
+                QingyaHeaderIconButton(
+                  icon: Icons.donut_large_rounded,
+                  tooltip: '订阅额度',
+                  badgeDot: ref
+                      .watch(quotaRepositoryProvider)
+                      .lowOrExpired()
+                      .isNotEmpty,
+                  badgeColor: c.confirm,
+                  onTap: () => navigateToQuotas(context),
+                ),
               QingyaHeaderActionPill(
                 label: '记录',
                 icon: Icons.receipt_long_outlined,
@@ -744,9 +747,6 @@ class _UsagePageState extends ConsumerState<UsagePage> {
                 loading: snap.loading,
                 onTap: () {
                   unawaited(
-                    ref.read(quotaRepositoryProvider.notifier).refresh(silent: true),
-                  );
-                  unawaited(
                     ref
                         .read(usageRepositoryProvider.notifier)
                         .refresh(forceNetwork: true),
@@ -766,16 +766,9 @@ class _UsagePageState extends ConsumerState<UsagePage> {
                 ? scrollBody
                 : RefreshIndicator(
                     color: c.textPrimary,
-                    onRefresh: () async {
-                      await Future.wait([
-                        ref
-                            .read(quotaRepositoryProvider.notifier)
-                            .refresh(silent: true),
-                        ref
-                            .read(usageRepositoryProvider.notifier)
-                            .refresh(forceNetwork: true),
-                      ]);
-                    },
+                    onRefresh: () => ref
+                        .read(usageRepositoryProvider.notifier)
+                        .refresh(forceNetwork: true),
                     child: scrollBody,
                   ),
           ),

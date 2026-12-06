@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import '../../domain/models.dart';
+import '../update/app_update_service.dart';
 
 /// 桌面端内置监测进程状态快照（Windows / Linux）。
 class DesktopMonitorState {
@@ -157,7 +158,8 @@ class DesktopMonitorController {
   }) async {
     await _stopChild(statusLabel: '启动中…');
 
-    final binPath = await _resolveBundledBinary();
+    final bundledPath = await _resolveBundledBinary();
+    final binPath = await _prepareRunnableBinary(bundledPath);
     if (binPath == null) {
       _emit(
         _state.copyWith(
@@ -191,6 +193,9 @@ class DesktopMonitorController {
         binPath,
         ['-config', cfgPath],
         workingDirectory: File(binPath).parent.path,
+        environment: const {
+          'AGENT_STATUS_SUPERVISED': '1',
+        },
         runInShell: false,
       );
       _proc = proc;
@@ -345,6 +350,111 @@ class DesktopMonitorController {
       if (await File(p).exists()) return p;
     }
     return null;
+  }
+
+  /// 将随桌面安装包分发的内置监测端同步到用户可写目录运行：
+  /// 1) 避免安装到 Program Files 等受保护目录时远程 self_update 无权限替换文件；
+  /// 2) 仅在首次运行或安装包自带版本更新时覆盖，绝不降级已远程升级过的新版本。
+  Future<String?> _prepareRunnableBinary(String? bundledPath) async {
+    final sep = Platform.pathSeparator;
+    final binName = Platform.isWindows
+        ? 'agent-status-monitor.exe'
+        : 'agent-status-monitor';
+    final stagedDir = _userMonitorBinDir();
+    final stagedPath = '$stagedDir$sep$binName';
+    final stagedFile = File(stagedPath);
+    final hasStaged = await stagedFile.exists();
+
+    if (bundledPath == null) {
+      return hasStaged ? stagedPath : null;
+    }
+
+    try {
+      final dir = Directory(stagedDir);
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final shouldCopy = !hasStaged ||
+          await _shouldRefreshStagedBinary(
+            bundledPath: bundledPath,
+            stagedPath: stagedPath,
+          );
+      if (shouldCopy) {
+        final tmpPath = '$stagedPath.stage';
+        final tmpFile = File(tmpPath);
+        if (await tmpFile.exists()) {
+          await tmpFile.delete();
+        }
+        await File(bundledPath).copy(tmpPath);
+        if (!Platform.isWindows) {
+          await _runQuiet('chmod', ['+x', tmpPath]);
+        }
+        if (await stagedFile.exists()) {
+          await stagedFile.delete();
+        }
+        await tmpFile.rename(stagedPath);
+      }
+      return stagedPath;
+    } catch (e) {
+      debugPrint('[DesktopMonitor] 同步监测端到用户目录失败，回退直接运行: $e');
+      return hasStaged ? stagedPath : bundledPath;
+    }
+  }
+
+  String _userMonitorBinDir() {
+    final sep = Platform.pathSeparator;
+    if (Platform.isWindows) {
+      final localApp = Platform.environment['LOCALAPPDATA'] ??
+          '${Platform.environment['USERPROFILE'] ?? ''}${sep}AppData${sep}Local';
+      return '$localApp${sep}Qingya${sep}bin';
+    }
+    final xdgData = Platform.environment['XDG_DATA_HOME'] ??
+        '${Platform.environment['HOME'] ?? ''}$sep.local${sep}share';
+    return '$xdgData${sep}qingya${sep}bin';
+  }
+
+  Future<bool> _shouldRefreshStagedBinary({
+    required String bundledPath,
+    required String stagedPath,
+  }) async {
+    final bundledVer = await _probeBinaryVersion(bundledPath);
+    final stagedVer = await _probeBinaryVersion(stagedPath);
+    final semverRe = RegExp(r'^\d+(\.\d+)*$');
+    final bNorm = AppUpdateService.normalizeVersion(bundledVer);
+    final sNorm = AppUpdateService.normalizeVersion(stagedVer);
+    final bValid = semverRe.hasMatch(bNorm);
+    final sValid = semverRe.hasMatch(sNorm);
+
+    if (bValid && sValid) {
+      return AppUpdateService.compareSemver(bNorm, sNorm) > 0;
+    }
+    if (bValid && !sValid) {
+      return true;
+    }
+    if (!bValid && sValid) {
+      return false;
+    }
+    try {
+      final bStat = await File(bundledPath).stat();
+      final sStat = await File(stagedPath).stat();
+      return bStat.modified.isAfter(sStat.modified);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<String> _probeBinaryVersion(String path) async {
+    try {
+      final res = await Process.run(
+        path,
+        const ['-version'],
+        runInShell: false,
+      ).timeout(const Duration(seconds: 3));
+      if (res.exitCode != 0) return '';
+      return '${res.stdout}'.trim();
+    } catch (_) {
+      return '';
+    }
   }
 
   Future<({String path, String machineId})> _syncManagedConfig({
