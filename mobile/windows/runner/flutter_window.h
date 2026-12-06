@@ -47,6 +47,9 @@ class FlutterWindow : public Win32Window {
                          double min_logical_w, double min_logical_h,
                          bool* out_maximized);
   bool CenterOnActiveDisplay(double logical_width, double logical_height);
+  void ApplyIslandWindowStyle(HWND hwnd);
+  void RestoreMainWindowStyle(HWND hwnd);
+  void CenterIslandClientArea(HWND hwnd, const RECT& work, LONG phys_y);
   void ApplyPhysicalBounds(HWND hwnd, HWND insert_after, const RECT& target,
                            UINT extra_flags);
 
@@ -64,16 +67,19 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       updater_channel_;
 
-  // Island geometry state (protected against WM_DPICHANGED / SM_CXMINTRACK).
+  // Island geometry state (protected against WM_DPICHANGED / SM_CXMIN clamping).
   bool island_mode_ = false;
+  bool island_style_applied_ = false;
   bool applying_native_bounds_ = false;
   double island_logical_width_ = 0.0;
   double island_logical_height_ = 0.0;
   std::wstring island_monitor_device_;
 
-  // Last captured normal-mode physical bounds and monitor device name.
+  // Last captured normal-mode physical bounds, Win32 style, and monitor device.
   bool has_saved_main_rect_ = false;
+  bool has_saved_main_style_ = false;
   bool saved_main_maximized_ = false;
+  DWORD saved_main_style_ = 0;
   RECT saved_main_rect_{};
   std::wstring saved_main_monitor_device_;
 };

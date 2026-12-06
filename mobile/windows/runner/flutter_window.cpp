@@ -319,10 +319,13 @@ void FlutterWindow::HandleGeometryMethodCall(
       TryGetBool(*args, "enabled", &enabled);
     }
     island_mode_ = enabled;
-    if (!enabled) {
+    if (enabled) {
+      ApplyIslandWindowStyle(GetHandle());
+    } else {
       island_monitor_device_.clear();
       island_logical_width_ = 0.0;
       island_logical_height_ = 0.0;
+      RestoreMainWindowStyle(GetHandle());
     }
     result->Success(flutter::EncodableValue(true));
     return;
@@ -413,6 +416,16 @@ bool FlutterWindow::CaptureMainBounds() {
   if (IsIconic(hwnd)) {
     return false;
   }
+  if (!island_style_applied_) {
+    const DWORD style =
+        static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    constexpr DWORD kPopupStyle = static_cast<DWORD>(WS_POPUP);
+    constexpr DWORD kOverlappedStyle = static_cast<DWORD>(WS_OVERLAPPEDWINDOW);
+    if ((style & kPopupStyle) == 0) {
+      saved_main_style_ = style | kOverlappedStyle;
+      has_saved_main_style_ = true;
+    }
+  }
   HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
   if (mon) {
     saved_main_monitor_device_ = GetMonitorDeviceName(mon);
@@ -428,6 +441,108 @@ bool FlutterWindow::CaptureMainBounds() {
     }
   }
   return true;
+}
+
+void FlutterWindow::ApplyIslandWindowStyle(HWND hwnd) {
+  if (!hwnd) {
+    return;
+  }
+  if (IsZoomed(hwnd)) {
+    ShowWindow(hwnd, SW_RESTORE);
+  }
+  constexpr DWORD kPopupStyle = static_cast<DWORD>(WS_POPUP);
+  constexpr DWORD kOverlappedStyle = static_cast<DWORD>(WS_OVERLAPPEDWINDOW);
+  constexpr DWORD kChromeMask = static_cast<DWORD>(
+      WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
+      WS_SYSMENU | WS_DLGFRAME | WS_BORDER);
+  const DWORD current =
+      static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+  if (!has_saved_main_style_ && !island_style_applied_) {
+    saved_main_style_ = (current & ~kPopupStyle) | kOverlappedStyle;
+    has_saved_main_style_ = true;
+  }
+  // Remove WS_CAPTION/WS_SYSMENU and switch to WS_POPUP so Windows win32k
+  // never clamps the narrow strip (108px) up to SM_CXMIN (~136-160px).
+  const DWORD popup_style = (current & ~kChromeMask) | kPopupStyle;
+  island_style_applied_ = true;
+  if (popup_style != current) {
+    applying_native_bounds_ = true;
+    SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(popup_style));
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                     SWP_FRAMECHANGED);
+    applying_native_bounds_ = false;
+  }
+}
+
+void FlutterWindow::RestoreMainWindowStyle(HWND hwnd) {
+  if (!hwnd || !island_style_applied_) {
+    return;
+  }
+  constexpr DWORD kPopupStyle = static_cast<DWORD>(WS_POPUP);
+  constexpr DWORD kOverlappedStyle = static_cast<DWORD>(WS_OVERLAPPEDWINDOW);
+  constexpr DWORD kVisibleStyle = static_cast<DWORD>(WS_VISIBLE);
+  const DWORD current =
+      static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+  const DWORD visible_bit = current & kVisibleStyle;
+  const DWORD base = has_saved_main_style_
+                         ? saved_main_style_
+                         : ((current & ~kPopupStyle) | kOverlappedStyle);
+  const DWORD restored = (base & ~kVisibleStyle) | visible_bit;
+  island_style_applied_ = false;
+  if (restored != current) {
+    applying_native_bounds_ = true;
+    SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(restored));
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                     SWP_FRAMECHANGED);
+    applying_native_bounds_ = false;
+  }
+}
+
+void FlutterWindow::CenterIslandClientArea(HWND hwnd, const RECT& work,
+                                           LONG phys_y) {
+  if (!hwnd) {
+    return;
+  }
+  RECT client{};
+  POINT client_origin{0, 0};
+  RECT win{};
+  if (!GetClientRect(hwnd, &client) ||
+      !ClientToScreen(hwnd, &client_origin) ||
+      !GetWindowRect(hwnd, &win)) {
+    return;
+  }
+  const LONG client_w = std::max<LONG>(1, client.right - client.left);
+  const LONG client_h = std::max<LONG>(1, client.bottom - client.top);
+
+  // Ensure Flutter's child view HWND always matches the outer client area.
+  if (flutter_controller_ && flutter_controller_->view()) {
+    HWND child = flutter_controller_->view()->GetNativeWindow();
+    if (child) {
+      RECT child_rect{};
+      if (!GetClientRect(child, &child_rect) ||
+          (child_rect.right - child_rect.left) != client_w ||
+          (child_rect.bottom - child_rect.top) != client_h) {
+        MoveWindow(child, 0, 0, client_w, client_h, TRUE);
+      }
+    }
+  }
+
+  // Re-center using the actual rendered client surface width & screen origin,
+  // guaranteeing zero rightward offset even if the OS ever alters window size.
+  const LONG work_w = std::max<LONG>(1, work.right - work.left);
+  const LONG clamped_w = std::min(client_w, work_w);
+  const LONG desired_client_left = std::clamp(
+      work.left + (work_w - clamped_w) / 2, work.left, work.right - clamped_w);
+  const LONG dx = desired_client_left - client_origin.x;
+  const LONG dy = phys_y - win.top;
+  if (dx != 0 || dy != 0) {
+    applying_native_bounds_ = true;
+    SetWindowPos(hwnd, HWND_TOPMOST, win.left + dx, win.top + dy, 0, 0,
+                 SWP_NOACTIVATE | SWP_NOSIZE);
+    applying_native_bounds_ = false;
+  }
 }
 
 void FlutterWindow::ApplyPhysicalBounds(HWND hwnd, HWND insert_after,
@@ -501,9 +616,11 @@ bool FlutterWindow::ApplyIslandPlacement(double logical_width,
   island_mode_ = true;
   island_logical_width_ = safe_w;
   island_logical_height_ = safe_h;
+  ApplyIslandWindowStyle(hwnd);
 
   const RECT target{phys_x, phys_y, phys_x + phys_w, phys_y + phys_h};
   ApplyPhysicalBounds(hwnd, HWND_TOPMOST, target, SWP_FRAMECHANGED);
+  CenterIslandClientArea(hwnd, work, phys_y);
   return true;
 }
 
@@ -520,6 +637,7 @@ bool FlutterWindow::RestoreMainBounds(double default_logical_w,
   island_monitor_device_.clear();
   island_logical_width_ = 0.0;
   island_logical_height_ = 0.0;
+  RestoreMainWindowStyle(hwnd);
 
   if (out_maximized) {
     *out_maximized = saved_main_maximized_;
@@ -595,8 +713,9 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
-  // In island mode, override WM_GETMINMAXINFO before plugins/OS so Windows'
-  // default SM_CXMINTRACK (~136px) never forces the narrow strip wider.
+  // In island mode, override WM_GETMINMAXINFO and WM_NCCALCSIZE before plugins
+  // and OS defaults so the WS_POPUP island never gets non-client insets or
+  // minimum-width clamping.
   if (island_mode_ && message == WM_GETMINMAXINFO) {
     auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
     if (mmi != nullptr) {
@@ -604,6 +723,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       mmi->ptMinTrackSize.y = 1;
       return 0;
     }
+  }
+  if (island_mode_ && message == WM_NCCALCSIZE && wparam != 0) {
+    return 0;
   }
 
   // Give Flutter, including plugins, an opportunity to handle window messages

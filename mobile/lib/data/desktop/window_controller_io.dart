@@ -333,7 +333,9 @@ class QingyaWindowController with WindowListener {
           await windowManager.unmaximize();
         }
       } catch (_) {}
-      // 最小尺寸明显小于细条目标（同时原生 WM_GETMINMAXINFO 解除 136px 系统下限）。
+      // 先切原生 WS_POPUP 样式，彻底去掉 WS_CAPTION 导致的系统最小宽度钳制。
+      await _nativeSetIslandMode(true);
+      // 最小尺寸明显小于细条目标（同时原生 WM_GETMINMAXINFO 解除系统下限）。
       await windowManager.setMinimumSize(
         Size((w * 0.4).clamp(1.0, 40.0), (h * 0.4).clamp(1.0, 8.0)),
       );
