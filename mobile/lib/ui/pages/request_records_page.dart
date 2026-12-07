@@ -342,8 +342,6 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
     final viewport = viewportOf(context);
     final wide = viewport != QingyaViewport.compact;
     final expanded = viewport == QingyaViewport.expanded;
-    // 安全列宽断点：确保 8 列调用表在任何情况下都不挤压中间列
-    final useTable = width >= 1120;
 
     ref.listen<String>(
       usageEventsRepositoryProvider.select((s) => s.query.query),
@@ -358,6 +356,10 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
     );
 
     final state = ref.watch(usageEventsRepositoryProvider);
+    // 安全列宽断点：确保桌面数据表在动态列开启时依然舒展不挤压
+    final showTtftCol = state.items.any((e) => e.ttftMs > 0);
+    final showTpsCol = state.items.any((e) => e.tps != null && e.tps! > 0);
+    final useTable = width >= ((showTtftCol && showTpsCol) ? 1240 : 1120);
     final machines =
         ref.watch(statusRepositoryProvider.select((s) => s.machines));
     final wsConnected =
@@ -409,32 +411,82 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
     Widget buildMetricsStrip() {
       final sum = state.summary;
       if (sum == null) return const SizedBox.shrink();
-      return MetricStrip(
-        items: [
-          MetricStripItem(
-            label: '调用次数',
-            value: formatCompactInt(sum.eventCount),
-            accent: c.agentPi,
+      final tpsModeLabel = formatTpsModeLabel(sum.tpsMode);
+      final ttftSub = (sum.p50TtftMs != null || sum.p90TtftMs != null)
+          ? 'P50 ${formatTtftMs(sum.p50TtftMs)} · P90 ${formatTtftMs(sum.p90TtftMs)}'
+          : (sum.ttftCount > 0 ? '${sum.ttftCount} 次样本' : null);
+      final tpsSub = (sum.peakTps != null && sum.peakTps! > 0)
+          ? '峰值 ${formatTps(sum.peakTps)}'
+          : (sum.tpsCount > 0 ? '${sum.tpsCount} 次样本' : null);
+      final cacheSub = (sum.cacheSavedUsd != null && sum.cacheSavedUsd! > 0)
+          ? '命中 ${formatTokens(sum.cacheHitTokens, empty: '0')} · 省 ${formatCacheSavedUsd(sum.cacheSavedUsd)}'
+          : formatTokens(sum.cacheHitTokens, empty: '0');
+
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          MetricStrip(
+            items: [
+              MetricStripItem(
+                label: '调用次数',
+                value: formatCompactInt(sum.eventCount),
+                accent: c.agentPi,
+              ),
+              MetricStripItem(
+                label: '总用量',
+                value: formatTokens(sum.realUsage, empty: '0'),
+                accent: c.primary,
+                subtext:
+                    '入 ${formatTokens(sum.inputTokens, empty: '0')} · 出 ${formatTokens(sum.outputTotal, empty: '0')}',
+              ),
+              MetricStripItem(
+                label: '估算费用',
+                value: formatUsd(sum.estimatedCostUsd, priced: sum.priced),
+                accent: c.agentOpencode,
+                badge: sum.priced ? null : '部分未定价',
+              ),
+              MetricStripItem(
+                label: '缓存命中',
+                value: formatPercent(sum.cacheHitRate),
+                accent: c.done,
+                progress: sum.cacheHitRate,
+                subtext: cacheSub,
+              ),
+            ],
           ),
-          MetricStripItem(
-            label: '总用量',
-            value: formatTokens(sum.realUsage, empty: '0'),
-            accent: c.primary,
-            subtext:
-                '入 ${formatTokens(sum.inputTokens, empty: '0')} · 出 ${formatTokens(sum.outputTotal, empty: '0')}',
-          ),
-          MetricStripItem(
-            label: '估算费用',
-            value: formatUsd(sum.estimatedCostUsd, priced: sum.priced),
-            accent: c.agentOpencode,
-            badge: sum.priced ? null : '部分未定价',
-          ),
-          MetricStripItem(
-            label: '缓存命中',
-            value: formatPercent(sum.cacheHitRate),
-            accent: c.done,
-            progress: sum.cacheHitRate,
-            subtext: formatTokens(sum.cacheHitTokens, empty: '0'),
+          const SizedBox(height: 10),
+          MetricStrip(
+            items: [
+              MetricStripItem(
+                label: '平均首字',
+                value: formatTtftMs(sum.avgTtftMs),
+                accent: c.working,
+                subtext: ttftSub,
+              ),
+              MetricStripItem(
+                label: '平均速度',
+                value: formatTps(sum.avgTps),
+                accent: c.agentCodex,
+                badge: tpsModeLabel.isNotEmpty ? tpsModeLabel : null,
+                subtext: tpsSub,
+              ),
+              MetricStripItem(
+                label: '峰值速度',
+                value: formatTps(sum.peakTps),
+                accent: c.done,
+                subtext: sum.peakTps != null && sum.peakTps! > 0
+                    ? '持续流式峰值'
+                    : null,
+              ),
+              MetricStripItem(
+                label: '缓存节省',
+                value: formatCacheSavedUsd(sum.cacheSavedUsd),
+                accent: c.agentOpencode,
+                subtext: sum.cacheHitTokens > 0
+                    ? '命中 ${formatTokens(sum.cacheHitTokens, empty: '0')}'
+                    : null,
+              ),
+            ],
           ),
         ],
       );
@@ -487,36 +539,50 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                   color: c.surfaceSubtle.withValues(alpha: 0.55),
                   border: Border(bottom: BorderSide(color: c.divider)),
                 ),
-                child: const Row(
+                child: Row(
                   children: [
-                    SizedBox(width: 88, child: _TableHeadCell(label: '时间')),
-                    SizedBox(width: 10),
-                    SizedBox(
-                      width: 138,
+                    const SizedBox(width: 88, child: _TableHeadCell(label: '时间')),
+                    const SizedBox(width: 10),
+                    const SizedBox(
+                      width: 134,
                       child: _TableHeadCell(label: '渠道 / 设备'),
                     ),
-                    SizedBox(width: 10),
-                    Expanded(flex: 3, child: _TableHeadCell(label: '模型')),
-                    SizedBox(width: 10),
-                    Expanded(flex: 3, child: _TableHeadCell(label: '会话')),
-                    SizedBox(width: 10),
-                    SizedBox(
-                      width: 112,
-                      child: _TableHeadCell(label: '输入 / 输出', alignEnd: true),
+                    const SizedBox(width: 10),
+                    const Expanded(flex: 3, child: _TableHeadCell(label: '模型')),
+                    const SizedBox(width: 10),
+                    const Expanded(flex: 3, child: _TableHeadCell(label: '会话')),
+                    const SizedBox(width: 10),
+                    const SizedBox(
+                      width: 118,
+                      child: _TableHeadCell(label: '输入 / 上下文', alignEnd: true),
                     ),
-                    SizedBox(width: 10),
-                    SizedBox(
-                      width: 90,
+                    const SizedBox(width: 10),
+                    const SizedBox(
+                      width: 86,
                       child: _TableHeadCell(label: '缓存', alignEnd: true),
                     ),
-                    SizedBox(width: 10),
-                    SizedBox(
-                      width: 64,
+                    if (showTtftCol) ...[
+                      const SizedBox(width: 10),
+                      const SizedBox(
+                        width: 62,
+                        child: _TableHeadCell(label: '首字', alignEnd: true),
+                      ),
+                    ],
+                    if (showTpsCol) ...[
+                      const SizedBox(width: 10),
+                      const SizedBox(
+                        width: 82,
+                        child: _TableHeadCell(label: '速度', alignEnd: true),
+                      ),
+                    ],
+                    const SizedBox(width: 10),
+                    const SizedBox(
+                      width: 62,
                       child: _TableHeadCell(label: '耗时', alignEnd: true),
                     ),
-                    SizedBox(width: 10),
-                    SizedBox(
-                      width: 78,
+                    const SizedBox(width: 10),
+                    const SizedBox(
+                      width: 74,
                       child: _TableHeadCell(label: '费用', alignEnd: true),
                     ),
                   ],
@@ -526,6 +592,8 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                 if (i > 0) Divider(height: 1, color: c.divider),
                 _RecordTableRow(
                   item: state.items[i],
+                  showTtftCol: showTtftCol,
+                  showTpsCol: showTpsCol,
                   onTap: () => _openRecordDetail(state.items[i]),
                 ),
               ],
@@ -969,10 +1037,14 @@ class _TableHeadCell extends StatelessWidget {
 class _RecordTableRow extends StatelessWidget {
   const _RecordTableRow({
     required this.item,
+    required this.showTtftCol,
+    required this.showTpsCol,
     required this.onTap,
   });
 
   final UsageEventItem item;
+  final bool showTtftCol;
+  final bool showTpsCol;
   final VoidCallback onTap;
 
   @override
@@ -1023,7 +1095,7 @@ class _RecordTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 138,
+                width: 134,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -1090,7 +1162,7 @@ class _RecordTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 112,
+                width: 118,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
@@ -1106,27 +1178,41 @@ class _RecordTableRow extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 2),
-                    Text(
-                      '总 ${formatTokens(item.realUsage, empty: '0')}',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontFeatures: kTabularFigures,
-                        color: c.textTertiary,
-                      ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            '上下文 ${formatTokens(item.totalContextTokens, empty: '0')}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontFeatures: kTabularFigures,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                        ),
+                        if (item.promptTier > 0) ...[
+                          const SizedBox(width: 4),
+                          _PromptTierPill(tier: item.promptTier),
+                        ],
+                      ],
                     ),
                   ],
                 ),
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 90,
+                width: 86,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     Text(
                       item.cacheHitTokens > 0
                           ? formatTokens(item.cacheHitTokens, empty: '0')
-                          : '—',
+                          : '--',
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w600,
@@ -1136,7 +1222,18 @@ class _RecordTableRow extends StatelessWidget {
                             : c.textTertiary,
                       ),
                     ),
-                    if (item.cacheHitRate != null) ...[
+                    if (item.cacheSavedUsd != null &&
+                        item.cacheSavedUsd! > 0) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        '省 ${formatCacheSavedUsd(item.cacheSavedUsd)}',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontFeatures: kTabularFigures,
+                          color: c.textTertiary,
+                        ),
+                      ),
+                    ] else if (item.cacheHitRate != null) ...[
                       const SizedBox(height: 2),
                       Text(
                         formatPercent(item.cacheHitRate),
@@ -1150,11 +1247,66 @@ class _RecordTableRow extends StatelessWidget {
                   ],
                 ),
               ),
+              if (showTtftCol) ...[
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 62,
+                  child: Text(
+                    formatTtftMs(item.ttftMs),
+                    textAlign: TextAlign.end,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontFeatures: kTabularFigures,
+                      color: item.ttftMs > 0
+                          ? c.textSecondary
+                          : c.textTertiary,
+                    ),
+                  ),
+                ),
+              ],
+              if (showTpsCol) ...[
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 82,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Text(
+                        formatTps(item.tps),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: item.tps != null && item.tps! > 0
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                          fontFeatures: kTabularFigures,
+                          color: item.tps != null && item.tps! > 0
+                              ? c.textPrimary
+                              : c.textTertiary,
+                        ),
+                      ),
+                      if (item.tps != null &&
+                          item.tps! > 0 &&
+                          formatTpsModeLabel(item.tpsMode).isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          formatTpsModeLabel(item.tpsMode),
+                          style: TextStyle(
+                            fontSize: 10,
+                            color: c.textTertiary,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
               const SizedBox(width: 10),
               SizedBox(
-                width: 64,
+                width: 62,
                 child: Text(
-                  formatDurationMs(item.durationMs),
+                  formatDurationMs(item.durationMs, empty: '--'),
                   textAlign: TextAlign.end,
                   style: TextStyle(
                     fontSize: 12,
@@ -1167,7 +1319,7 @@ class _RecordTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 78,
+                width: 74,
                 child: Text(
                   formatUsd(item.estimatedCostUsd, priced: item.priced),
                   textAlign: TextAlign.end,
@@ -1298,13 +1450,62 @@ class _CompactRecordCard extends StatelessWidget {
                             color: c.done,
                           ),
                         ),
+                      if (item.totalContextTokens > 0)
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              '上下文 ${formatTokens(item.totalContextTokens, empty: '0')}',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontFeatures: kTabularFigures,
+                                color: c.textTertiary,
+                              ),
+                            ),
+                            if (item.promptTier > 0) ...[
+                              const SizedBox(width: 4),
+                              _PromptTierPill(tier: item.promptTier),
+                            ],
+                          ],
+                        ),
+                      if (item.ttftMs > 0)
+                        Text(
+                          '首字 ${formatTtftMs(item.ttftMs)}',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontFeatures: kTabularFigures,
+                            color: c.working,
+                          ),
+                        ),
+                      if (item.tps != null && item.tps! > 0)
+                        Text(
+                          formatTpsModeLabel(item.tpsMode).isNotEmpty
+                              ? '${formatTps(item.tps)} (${formatTpsModeLabel(item.tpsMode)})'
+                              : formatTps(item.tps),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w500,
+                            fontFeatures: kTabularFigures,
+                            color: c.agentCodex,
+                          ),
+                        ),
                       if (item.durationMs > 0)
                         Text(
-                          formatDurationMs(item.durationMs),
+                          formatDurationMs(item.durationMs, empty: '--'),
                           style: TextStyle(
                             fontSize: 11.5,
                             fontFeatures: kTabularFigures,
                             color: c.textTertiary,
+                          ),
+                        ),
+                      if (item.cacheSavedUsd != null &&
+                          item.cacheSavedUsd! > 0)
+                        Text(
+                          '省 ${formatCacheSavedUsd(item.cacheSavedUsd)}',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontFeatures: kTabularFigures,
+                            color: c.done,
                           ),
                         ),
                     ],
@@ -1518,10 +1719,46 @@ class _RequestRecordDetailView extends StatelessWidget {
                     label: '缓存命中',
                     value: formatPercent(item.cacheHitRate),
                     accent: c.done,
+                    subtext: item.cacheSavedUsd != null &&
+                            item.cacheSavedUsd! > 0
+                        ? '节省 ${formatCacheSavedUsd(item.cacheSavedUsd)}'
+                        : null,
                   ),
                   MetricStripItem(
                     label: '耗时',
-                    value: formatDurationMs(item.durationMs),
+                    value: formatDurationMs(item.durationMs, empty: '--'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              MetricStrip(
+                items: [
+                  MetricStripItem(
+                    label: '首字延时',
+                    value: formatTtftMs(item.ttftMs),
+                    accent: c.working,
+                    badge: item.bufferedTail ? '尾包批冲' : null,
+                  ),
+                  MetricStripItem(
+                    label: '生成速度',
+                    value: formatTps(item.tps),
+                    accent: c.agentCodex,
+                    badge: formatTpsModeLabel(item.tpsMode).isNotEmpty
+                        ? formatTpsModeLabel(item.tpsMode)
+                        : null,
+                  ),
+                  MetricStripItem(
+                    label: '上下文',
+                    value: formatTokens(item.totalContextTokens, empty: '--'),
+                    accent: c.agentPi,
+                    badge: formatPromptTierLabel(item.promptTier).isNotEmpty
+                        ? formatPromptTierLabel(item.promptTier)
+                        : null,
+                  ),
+                  MetricStripItem(
+                    label: '缓存节省',
+                    value: formatCacheSavedUsd(item.cacheSavedUsd),
+                    accent: c.done,
                   ),
                 ],
               ),
@@ -1601,6 +1838,27 @@ class _RequestRecordDetailView extends StatelessWidget {
                       label: '缓存写入',
                       value: formatCompactInt(item.cacheWriteTokens),
                     ),
+                    _DetailKVRow(
+                      label: '上下文输入',
+                      value: formatCompactInt(item.totalContextTokens),
+                    ),
+                    _DetailKVRow(
+                      label: '有效输出',
+                      value: formatCompactInt(item.outputTotal),
+                    ),
+                    _DetailKVRow(
+                      label: '首字延时',
+                      value: formatTtftMs(item.ttftMs),
+                    ),
+                    _DetailKVRow(
+                      label: '流式耗时',
+                      value: formatDurationMs(item.streamingMs, empty: '--'),
+                    ),
+                    if (formatTpsModeLabel(item.tpsMode).isNotEmpty)
+                      _DetailKVRow(
+                        label: '速度口径',
+                        value: formatTpsModeLabel(item.tpsMode),
+                      ),
                     if (item.cwd.isNotEmpty)
                       _DetailKVRow(
                         label: '工作目录',
@@ -1626,6 +1884,36 @@ class _RequestRecordDetailView extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _PromptTierPill extends StatelessWidget {
+  const _PromptTierPill({required this.tier});
+
+  final int tier;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final label = formatPromptTierLabel(tier);
+    if (label.isEmpty) return const SizedBox.shrink();
+    final isHigh = tier >= 2;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      decoration: BoxDecoration(
+        color: isHigh ? c.confirmSoft : c.workingSoft,
+        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 9.5,
+          fontWeight: FontWeight.w600,
+          color: isHigh ? c.confirm : c.working,
+          fontFeatures: kTabularFigures,
+        ),
+      ),
     );
   }
 }

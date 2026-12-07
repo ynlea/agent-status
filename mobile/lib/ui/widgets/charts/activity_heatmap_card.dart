@@ -345,6 +345,20 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
                                                   }
                                                   return GestureDetector(
                                                     onTap: () {
+                                                      final sameSelected =
+                                                          _selectedDay != null &&
+                                                              _localDayKey(
+                                                                    _selectedDay!,
+                                                                  ) ==
+                                                                  dayKey;
+                                                      if (sameSelected &&
+                                                          canDrill) {
+                                                        widget.onSelectDay!(
+                                                          item.day,
+                                                          item.metrics!,
+                                                        );
+                                                        return;
+                                                      }
                                                       setState(() {
                                                         _selectedDay = item.day;
                                                         _selectedMetrics =
@@ -414,7 +428,7 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
                         minimumSize: Size.zero,
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
-                      child: const Text('查看会话 ›'),
+                      child: const Text('查看日报 ›'),
                     ),
                   ],
                 ],

@@ -890,6 +890,7 @@ class _SessionHistoryListPageState
                         ('real_usage', '按消耗'),
                         ('cost', '按费用'),
                         ('duration', '按耗时'),
+                        ('tps', '按速度'),
                       ])
                         FilterPill(
                           label: lbl,
@@ -1001,8 +1002,8 @@ class _SessionHistoryListPageState
     final c = context.qingya;
     final width = MediaQuery.sizeOf(context).width;
     final wide = isWideLayout(context);
-    // 安全断点：仅在足够宽裕时展示 7 列桌面数据表，中等宽度自动切精致卡片
-    final useTable = width >= 1080;
+    // 安全断点：仅在足够宽裕时展示 8 列桌面数据表，中等宽度自动切精致卡片
+    final useTable = width >= 1150;
 
     final status = ref.watch(statusRepositoryProvider);
     final hist = ref.watch(sessionHistoryRepositoryProvider);
@@ -1266,6 +1267,16 @@ class _SessionHistoryListPageState
                           alignEnd: true,
                           sorted: hq.sort == 'duration',
                           onTap: () => updateSort('duration'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      SizedBox(
+                        width: 80,
+                        child: _TableHeadCell(
+                          label: '速度',
+                          alignEnd: true,
+                          sorted: hq.sort == 'tps',
+                          onTap: () => updateSort('tps'),
                         ),
                       ),
                       const SizedBox(width: 10),
@@ -1608,6 +1619,47 @@ class _HistoryTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
+                width: 80,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      formatTps(item.metrics.avgTps),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: item.metrics.avgTps != null &&
+                                item.metrics.avgTps! > 0
+                            ? FontWeight.w600
+                            : FontWeight.w400,
+                        color: item.metrics.avgTps != null &&
+                                item.metrics.avgTps! > 0
+                            ? c.textPrimary
+                            : c.textTertiary,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                    if (item.metrics.avgTtftMs != null &&
+                        item.metrics.avgTtftMs! > 0) ...[
+                      const SizedBox(height: 1.5),
+                      Text(
+                        '首字 ${formatTtftMs(item.metrics.avgTtftMs)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: c.textTertiary,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              SizedBox(
                 width: 82,
                 child: Text(
                   formatTokens(item.metrics.realUsage, empty: '0'),
@@ -1773,6 +1825,37 @@ class _HistorySessionCard extends StatelessWidget {
                                 style: TextStyle(
                                   fontSize: 11.5,
                                   color: c.textTertiary,
+                                  fontFeatures: kTabularFigures,
+                                ),
+                              ),
+                            if (item.metrics.avgTps != null &&
+                                item.metrics.avgTps! > 0)
+                              Text(
+                                formatTps(item.metrics.avgTps),
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: c.agentCodex,
+                                  fontFeatures: kTabularFigures,
+                                ),
+                              ),
+                            if (item.metrics.avgTtftMs != null &&
+                                item.metrics.avgTtftMs! > 0)
+                              Text(
+                                '首字 ${formatTtftMs(item.metrics.avgTtftMs)}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: c.working,
+                                  fontFeatures: kTabularFigures,
+                                ),
+                              ),
+                            if (item.metrics.cacheSavedUsd != null &&
+                                item.metrics.cacheSavedUsd! > 0)
+                              Text(
+                                '省 ${formatCacheSavedUsd(item.metrics.cacheSavedUsd)}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: c.done,
                                   fontFeatures: kTabularFigures,
                                 ),
                               ),

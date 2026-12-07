@@ -45,8 +45,8 @@ class _HomePageState extends ConsumerState<HomePage> {
       ref.read(statusRepositoryProvider.notifier).refresh(),
       ref.read(historyRepositoryProvider.notifier).refresh(),
       ref.read(quotaRepositoryProvider.notifier).refresh(silent: true),
+      ref.read(todayOverviewUsageProvider.notifier).refresh(),
     ]);
-    ref.invalidate(todayOverviewUsageProvider);
     ref.invalidate(latestReleaseProvider);
   }
 
@@ -582,7 +582,6 @@ class _HomePageState extends ConsumerState<HomePage> {
           ),
           const SizedBox(height: 16),
         ],
-        const LowQuotaAlertBanner(),
         statTiles,
         SizedBox(height: wide ? 18 : 14),
         if (expanded) ...[

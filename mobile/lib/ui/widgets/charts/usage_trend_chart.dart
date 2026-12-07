@@ -9,7 +9,7 @@ import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 import '../common/dashboard_card.dart';
 
-enum UsageTrendMetric { tokens, cost, events, hitRate }
+enum UsageTrendMetric { tokens, cost, events, hitRate, tps, ttft }
 
 enum UsageTrendStyle { area, bar, stackedArea, stackedAgent }
 
@@ -31,6 +31,8 @@ class UsageTrendPoint {
         UsageTrendMetric.cost => metrics.estimatedCostUsd ?? 0.0,
         UsageTrendMetric.events => metrics.eventCount.toDouble(),
         UsageTrendMetric.hitRate => ((metrics.cacheHitRate ?? 0.0) * 100.0),
+        UsageTrendMetric.tps => metrics.avgTps ?? 0.0,
+        UsageTrendMetric.ttft => (metrics.avgTtftMs ?? 0).toDouble(),
       };
 
   double agentValueOf(String agent, UsageTrendMetric metric) {
@@ -41,6 +43,8 @@ class UsageTrendPoint {
       UsageTrendMetric.cost => m.estimatedCostUsd ?? 0.0,
       UsageTrendMetric.events => m.eventCount.toDouble(),
       UsageTrendMetric.hitRate => ((m.cacheHitRate ?? 0.0) * 100.0),
+      UsageTrendMetric.tps => m.avgTps ?? 0.0,
+      UsageTrendMetric.ttft => (m.avgTtftMs ?? 0).toDouble(),
     };
   }
 }
@@ -105,9 +109,20 @@ List<UsageTrendPoint> buildUsageTrendPoints({
 
   UsageMetrics sumMetrics(Iterable<UsageMetrics> list) {
     var input = 0, output = 0, reason = 0, cw = 0, ch = 0, real = 0, events = 0;
+    var totalDur = 0;
     double cost = 0;
+    double saved = 0;
     var hasCost = false;
+    var hasSaved = false;
     var priced = false;
+    var ttftWeightedSum = 0.0;
+    var ttftCount = 0;
+    var streamTpsWeightedSum = 0.0;
+    var streamTpsCount = 0;
+    var wholeTpsWeightedSum = 0.0;
+    var wholeTpsCount = 0;
+    double? peakTps;
+
     for (final m in list) {
       input += m.inputTokens;
       output += m.outputTokens;
@@ -116,13 +131,50 @@ List<UsageTrendPoint> buildUsageTrendPoints({
       ch += m.cacheHitTokens;
       real += m.realUsage;
       events += m.eventCount;
+      totalDur += m.totalDurationMs;
       if (m.estimatedCostUsd != null) {
         cost += m.estimatedCostUsd!;
         hasCost = true;
       }
+      if (m.cacheSavedUsd != null && m.cacheSavedUsd! > 0) {
+        saved += m.cacheSavedUsd!;
+        hasSaved = true;
+      }
       if (m.priced) priced = true;
+      if (m.avgTtftMs != null && m.avgTtftMs! > 0) {
+        final w = m.ttftCount > 0 ? m.ttftCount : 1;
+        ttftWeightedSum += m.avgTtftMs! * w;
+        ttftCount += w;
+      }
+      if (m.avgTps != null && m.avgTps! > 0) {
+        final w = m.tpsCount > 0 ? m.tpsCount : 1;
+        if (m.tpsMode == 'stream') {
+          streamTpsWeightedSum += m.avgTps! * w;
+          streamTpsCount += w;
+        } else {
+          wholeTpsWeightedSum += m.avgTps! * w;
+          wholeTpsCount += w;
+        }
+      }
+      if (m.peakTps != null &&
+          m.peakTps! > 0 &&
+          (peakTps == null || m.peakTps! > peakTps)) {
+        peakTps = m.peakTps;
+      }
     }
     final denom = ch + cw + input;
+    double? avgTps;
+    var tpsMode = '';
+    var tpsCount = 0;
+    if (streamTpsCount > 0) {
+      avgTps = streamTpsWeightedSum / streamTpsCount;
+      tpsMode = 'stream';
+      tpsCount = streamTpsCount;
+    } else if (wholeTpsCount > 0) {
+      avgTps = wholeTpsWeightedSum / wholeTpsCount;
+      tpsMode = 'whole';
+      tpsCount = wholeTpsCount;
+    }
     return UsageMetrics(
       inputTokens: input,
       outputTokens: output,
@@ -132,8 +184,16 @@ List<UsageTrendPoint> buildUsageTrendPoints({
       realUsage: real,
       cacheHitRate: denom > 0 ? ch / denom : null,
       estimatedCostUsd: hasCost ? cost : null,
+      cacheSavedUsd: hasSaved ? saved : null,
       eventCount: events,
       priced: priced,
+      avgTtftMs: ttftCount > 0 ? (ttftWeightedSum / ttftCount).round() : null,
+      ttftCount: ttftCount,
+      avgTps: avgTps,
+      peakTps: peakTps,
+      tpsMode: tpsMode,
+      tpsCount: tpsCount,
+      totalDurationMs: totalDur,
     );
   }
 
@@ -306,6 +366,8 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
         UsageTrendMetric.cost => formatUsd(v),
         UsageTrendMetric.events => '${v.round()} 次',
         UsageTrendMetric.hitRate => '${v.toStringAsFixed(1)}%',
+        UsageTrendMetric.tps => formatTps(v),
+        UsageTrendMetric.ttft => formatTtftMs(v.round()),
       };
 
   String _formatAxis(double v) => switch (_metric) {
@@ -314,6 +376,12 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
           v <= 0 ? '\$0' : '\$${v.toStringAsFixed(v < 1 ? 2 : 1)}',
         UsageTrendMetric.events => formatAxisNumber(v),
         UsageTrendMetric.hitRate => '${v.round()}%',
+        UsageTrendMetric.tps => v <= 0 ? '0' : '${v.round()}/s',
+        UsageTrendMetric.ttft => v <= 0
+            ? '0'
+            : (v < 1000
+                ? '${v.round()}ms'
+                : '${(v / 1000).toStringAsFixed(v >= 10000 ? 0 : 1)}s'),
       };
 
   List<String> _orderedAgents() {
@@ -348,7 +416,10 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final canStack = _hasAgentData && _metric != UsageTrendMetric.hitRate;
+    final canStack = _hasAgentData &&
+        _metric != UsageTrendMetric.hitRate &&
+        _metric != UsageTrendMetric.tps &&
+        _metric != UsageTrendMetric.ttft;
     final effectiveStyle =
         ((_style == UsageTrendStyle.stackedAgent ||
                     _style == UsageTrendStyle.stackedArea) &&
@@ -369,6 +440,8 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
       UsageTrendMetric.cost => c.agentOpencode,
       UsageTrendMetric.events => c.agentPi,
       UsageTrendMetric.hitRate => c.done,
+      UsageTrendMetric.tps => c.agentCodex,
+      UsageTrendMetric.ttft => c.working,
     };
 
     final chartArea = widget.points.isEmpty
@@ -386,37 +459,58 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
             stats: stats,
           );
 
+    final wide = isWideLayout(context);
+    final peakAvgText =
+        '峰值 ${_formatVal(stats.peak)} · 均值 ${_formatVal(stats.avg)}';
+    final styleToggle = _ChartStyleIconToggle(
+      value: effectiveStyle,
+      canStack: canStack,
+      onChanged: (v) => setState(() => _style = v),
+    );
+
     return DashboardCard(
       title: widget.title,
       subtitle: widget.subtitle,
       expandChild: widget.expandHeight,
       trailing: widget.allowControls
-          ? Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (widget.points.isNotEmpty) ...[
-                  Text(
-                    '峰值 ${_formatVal(stats.peak)} · 均值 ${_formatVal(stats.avg)}',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: c.textTertiary,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                ],
-                _ChartStyleIconToggle(
-                  value: effectiveStyle,
-                  canStack: canStack,
-                  onChanged: (v) => setState(() => _style = v),
-                ),
-              ],
-            )
+          ? (wide
+              ? Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (widget.points.isNotEmpty) ...[
+                      Text(
+                        peakAvgText,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: c.textTertiary,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                    ],
+                    styleToggle,
+                  ],
+                )
+              : styleToggle)
           : null,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: widget.expandHeight ? MainAxisSize.max : MainAxisSize.min,
         children: [
+          // 手机窄屏将峰值/均值摘要移至图表上方独立一行，避免挤压顶栏标题或发生横向溢出。
+          if (!wide && widget.allowControls && widget.points.isNotEmpty) ...[
+            Text(
+              peakAvgText,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                color: c.textTertiary,
+                fontFeatures: kTabularFigures,
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
           if (widget.allowControls && widget.showMetricTabs) ...[
             // 极简下划线指标切换条（Vercel 风格，取代成排边框药丸）
             Container(
@@ -446,6 +540,16 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
                       label: '缓存命中率',
                       selected: _metric == UsageTrendMetric.hitRate,
                       onTap: () => _selectMetric(UsageTrendMetric.hitRate),
+                    ),
+                    _UnderlineMetricTab(
+                      label: '生成速度',
+                      selected: _metric == UsageTrendMetric.tps,
+                      onTap: () => _selectMetric(UsageTrendMetric.tps),
+                    ),
+                    _UnderlineMetricTab(
+                      label: '首字延时',
+                      selected: _metric == UsageTrendMetric.ttft,
+                      onTap: () => _selectMetric(UsageTrendMetric.ttft),
                     ),
                   ],
                 ),
@@ -653,74 +757,70 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
         ],
     };
 
-    return MouseRegion(
-      onHover: (event) =>
-          trackball.show(event.localPosition.dx, event.localPosition.dy, 'pixel'),
-      onExit: (_) => trackball.hide(),
-      child: SfCartesianChart(
-        margin: const EdgeInsets.fromLTRB(2, 8, 8, 2),
-        plotAreaBorderWidth: 0,
-        trackballBehavior: trackball,
-        // 手机端关闭会与页面竖向滚动冲突的捏合平移，保留单指轻点与横向滑看
-        zoomPanBehavior: isWideLayout(context) ? _zoomPan : null,
-        primaryXAxis: CategoryAxis(
-          majorGridLines: const MajorGridLines(width: 0),
-          majorTickLines: const MajorTickLines(size: 0),
-          axisLine: AxisLine(color: c.divider, width: 1),
-          labelPlacement: style == UsageTrendStyle.area ||
-                  style == UsageTrendStyle.stackedArea
-              ? LabelPlacement.onTicks
-              : LabelPlacement.betweenTicks,
-          edgeLabelPlacement: EdgeLabelPlacement.shift,
-          labelIntersectAction: AxisLabelIntersectAction.hide,
-          labelStyle: TextStyle(
+    // 直接由 SfCartesianChart 原生处理鼠标悬停与离场，避免外层 MouseRegion
+    // 把含 Y 轴宽度的外框坐标传入 plot 区域坐标系导致光标整体右偏。
+    return SfCartesianChart(
+      margin: const EdgeInsets.fromLTRB(2, 8, 8, 2),
+      plotAreaBorderWidth: 0,
+      trackballBehavior: trackball,
+      // 手机端关闭会与页面竖向滚动冲突的捏合平移，保留单指轻点与横向滑看
+      zoomPanBehavior: isWideLayout(context) ? _zoomPan : null,
+      primaryXAxis: CategoryAxis(
+        majorGridLines: const MajorGridLines(width: 0),
+        majorTickLines: const MajorTickLines(size: 0),
+        axisLine: AxisLine(color: c.divider, width: 1),
+        labelPlacement: style == UsageTrendStyle.area ||
+                style == UsageTrendStyle.stackedArea
+            ? LabelPlacement.onTicks
+            : LabelPlacement.betweenTicks,
+        edgeLabelPlacement: EdgeLabelPlacement.shift,
+        labelIntersectAction: AxisLabelIntersectAction.hide,
+        labelStyle: TextStyle(
+          fontSize: 10,
+          color: c.textTertiary,
+          fontFeatures: kTabularFigures,
+        ),
+      ),
+      primaryYAxis: NumericAxis(
+        minimum: 0,
+        maximum: _metric == UsageTrendMetric.hitRate ? 100 : null,
+        desiredIntervals: 3,
+        axisLine: const AxisLine(width: 0),
+        majorTickLines: const MajorTickLines(size: 0),
+        majorGridLines: MajorGridLines(
+          color: c.divider,
+          width: 1,
+        ),
+        axisLabelFormatter: (AxisLabelRenderDetails details) => ChartAxisLabel(
+          _formatAxis(details.value.toDouble()),
+          TextStyle(
             fontSize: 10,
             color: c.textTertiary,
             fontFeatures: kTabularFigures,
           ),
         ),
-        primaryYAxis: NumericAxis(
-          minimum: 0,
-          maximum: _metric == UsageTrendMetric.hitRate ? 100 : null,
-          desiredIntervals: 3,
-          axisLine: const AxisLine(width: 0),
-          majorTickLines: const MajorTickLines(size: 0),
-          majorGridLines: MajorGridLines(
-            color: c.divider,
-            width: 1,
-          ),
-          axisLabelFormatter: (AxisLabelRenderDetails details) =>
-              ChartAxisLabel(
-            _formatAxis(details.value.toDouble()),
-            TextStyle(
-              fontSize: 10,
-              color: c.textTertiary,
-              fontFeatures: kTabularFigures,
-            ),
-          ),
-          plotBands: showAvgBand
-              ? [
-                  PlotBand(
-                    start: stats.avg,
-                    end: stats.avg,
-                    borderWidth: 1.1,
-                    dashArray: const [5, 4],
-                    borderColor: accent.withValues(alpha: 0.48),
-                    text: '均值 ${_formatVal(stats.avg)}',
-                    horizontalTextAlignment: TextAnchor.end,
-                    verticalTextAlignment: TextAnchor.start,
-                    textStyle: TextStyle(
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w700,
-                      color: accent,
-                      fontFeatures: kTabularFigures,
-                    ),
+        plotBands: showAvgBand
+            ? [
+                PlotBand(
+                  start: stats.avg,
+                  end: stats.avg,
+                  borderWidth: 1.1,
+                  dashArray: const [5, 4],
+                  borderColor: accent.withValues(alpha: 0.48),
+                  text: '均值 ${_formatVal(stats.avg)}',
+                  horizontalTextAlignment: TextAnchor.end,
+                  verticalTextAlignment: TextAnchor.start,
+                  textStyle: TextStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w700,
+                    color: accent,
+                    fontFeatures: kTabularFigures,
                   ),
-                ]
-              : const <PlotBand>[],
-        ),
-        series: seriesList,
+                ),
+              ]
+            : const <PlotBand>[],
       ),
+      series: seriesList,
     );
   }
 
@@ -938,6 +1038,31 @@ class _TrackballTooltipCard extends StatelessWidget {
                   ),
                 ),
               ],
+              if (metric == UsageTrendMetric.tps &&
+                  point.metrics.tpsMode.isNotEmpty) ...[
+                const SizedBox(width: 6),
+                Text(
+                  formatTpsModeLabel(point.metrics.tpsMode),
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: sub,
+                  ),
+                ),
+              ],
+              if (metric == UsageTrendMetric.ttft &&
+                  point.metrics.ttftCount > 0) ...[
+                const SizedBox(width: 6),
+                Text(
+                  '${point.metrics.ttftCount} 次',
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: sub,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+              ],
             ],
           ),
           if (activeAgents.isNotEmpty) ...[
@@ -1088,65 +1213,60 @@ class MiniTrendChart extends StatelessWidget {
 
     return SizedBox(
       height: height,
-      child: MouseRegion(
-        onHover: (e) =>
-            trackball.show(e.localPosition.dx, e.localPosition.dy, 'pixel'),
-        onExit: (_) => trackball.hide(),
-        child: SfCartesianChart(
-          margin: const EdgeInsets.fromLTRB(0, 6, 4, 0),
-          plotAreaBorderWidth: 0,
-          trackballBehavior: trackball,
-          primaryXAxis: CategoryAxis(
-            majorGridLines: const MajorGridLines(width: 0),
-            majorTickLines: const MajorTickLines(size: 0),
-            axisLine: AxisLine(color: c.divider, width: 1),
-            labelPlacement: LabelPlacement.onTicks,
-            edgeLabelPlacement: EdgeLabelPlacement.shift,
-            labelIntersectAction: AxisLabelIntersectAction.hide,
-            labelStyle: TextStyle(
-              fontSize: 9.5,
-              color: c.textTertiary,
-              fontFeatures: kTabularFigures,
-            ),
+      child: SfCartesianChart(
+        margin: const EdgeInsets.fromLTRB(0, 6, 4, 0),
+        plotAreaBorderWidth: 0,
+        trackballBehavior: trackball,
+        primaryXAxis: CategoryAxis(
+          majorGridLines: const MajorGridLines(width: 0),
+          majorTickLines: const MajorTickLines(size: 0),
+          axisLine: AxisLine(color: c.divider, width: 1),
+          labelPlacement: LabelPlacement.onTicks,
+          edgeLabelPlacement: EdgeLabelPlacement.shift,
+          labelIntersectAction: AxisLabelIntersectAction.hide,
+          labelStyle: TextStyle(
+            fontSize: 9.5,
+            color: c.textTertiary,
+            fontFeatures: kTabularFigures,
           ),
-          primaryYAxis: NumericAxis(
-            isVisible: false,
-            minimum: 0,
-            majorGridLines: MajorGridLines(
-              color: c.divider,
-              width: 1,
-              dashArray: const [3, 3],
-            ),
-          ),
-          series: <CartesianSeries<_MiniPoint, String>>[
-            SplineAreaSeries<_MiniPoint, String>(
-              dataSource: pts,
-              xValueMapper: (p, _) => p.label,
-              yValueMapper: (p, _) => p.value,
-              splineType: SplineType.monotonic,
-              borderColor: accent,
-              borderWidth: 2.1,
-              borderDrawMode: BorderDrawMode.top,
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  accent.withValues(alpha: c.isDark ? 0.30 : 0.22),
-                  accent.withValues(alpha: 0.0),
-                ],
-              ),
-              markerSettings: MarkerSettings(
-                isVisible: pts.length <= 10,
-                width: 5,
-                height: 5,
-                color: c.card,
-                borderColor: accent,
-                borderWidth: 1.8,
-              ),
-              animationDuration: 420,
-            ),
-          ],
         ),
+        primaryYAxis: NumericAxis(
+          isVisible: false,
+          minimum: 0,
+          majorGridLines: MajorGridLines(
+            color: c.divider,
+            width: 1,
+            dashArray: const [3, 3],
+          ),
+        ),
+        series: <CartesianSeries<_MiniPoint, String>>[
+          SplineAreaSeries<_MiniPoint, String>(
+            dataSource: pts,
+            xValueMapper: (p, _) => p.label,
+            yValueMapper: (p, _) => p.value,
+            splineType: SplineType.monotonic,
+            borderColor: accent,
+            borderWidth: 2.1,
+            borderDrawMode: BorderDrawMode.top,
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                accent.withValues(alpha: c.isDark ? 0.30 : 0.22),
+                accent.withValues(alpha: 0.0),
+              ],
+            ),
+            markerSettings: MarkerSettings(
+              isVisible: pts.length <= 10,
+              width: 5,
+              height: 5,
+              color: c.card,
+              borderColor: accent,
+              borderWidth: 1.8,
+            ),
+            animationDuration: 420,
+          ),
+        ],
       ),
     );
   }
