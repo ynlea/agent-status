@@ -232,29 +232,53 @@ class QingyaWindowController with WindowListener {
     if (_transitioning) return;
     _transitioning = true;
     try {
+      final wasMinimized = await windowManager.isMinimized();
+
+      // 已处于主窗模式（例如最小化到任务栏或被其他窗口遮挡）：避免重设边界触发最大化闪烁。
+      if (_mode == DesktopWindowMode.normal) {
+        if (wasMinimized) {
+          await windowManager.restore();
+        }
+        await windowManager.setSkipTaskbar(false);
+        await windowManager.show();
+        await windowManager.focus();
+        _focused = true;
+        return;
+      }
+
       _islandAnchor = null;
       await _nativeSetIslandMode(false);
+      if (wasMinimized) {
+        await windowManager.restore();
+      }
       await windowManager.setBackgroundColor(_windowBg);
       await _restoreNormalChromeProps();
 
-      final nativeResult = await _nativeRestoreMainBounds();
-      final shouldMaximize =
-          nativeResult != null ? nativeResult.maximized : _savedMaximized;
-      if (nativeResult == null || !nativeResult.restored) {
-        final target = await _targetMainRect();
-        try {
-          await windowManager.setBounds(target);
-        } catch (_) {}
-      }
+      // 托盘隐藏期间若窗口原本仍保持最大化，直接展示聚焦，避免先还原再最大化的抖动。
+      final alreadyMaximized = await windowManager.isMaximized();
+      if (!alreadyMaximized) {
+        final nativeResult = await _nativeRestoreMainBounds();
+        final shouldMaximize =
+            nativeResult != null ? nativeResult.maximized : _savedMaximized;
+        if (nativeResult == null || !nativeResult.restored) {
+          final target = await _targetMainRect();
+          try {
+            await windowManager.setBounds(target);
+          } catch (_) {}
+        }
 
-      if (shouldMaximize) {
-        try {
-          await windowManager.maximize();
-        } catch (_) {}
+        if (shouldMaximize && !(await windowManager.isMaximized())) {
+          try {
+            await windowManager.maximize();
+          } catch (_) {}
+        }
       }
       _setMode(DesktopWindowMode.normal);
       await windowManager.setSkipTaskbar(false);
       await windowManager.setBackgroundColor(_windowBg);
+      if (await windowManager.isMinimized()) {
+        await windowManager.restore();
+      }
       await windowManager.show();
       await windowManager.focus();
       _focused = true;
@@ -263,6 +287,9 @@ class QingyaWindowController with WindowListener {
       _setMode(DesktopWindowMode.normal);
       await _nativeSetIslandMode(false);
       try {
+        if (await windowManager.isMinimized()) {
+          await windowManager.restore();
+        }
         await _restoreNormalChromeProps();
         await windowManager.setBackgroundColor(_windowBg);
         await windowManager.setMinimumSize(

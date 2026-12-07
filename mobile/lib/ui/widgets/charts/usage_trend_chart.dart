@@ -262,11 +262,15 @@ List<UsageTrendPoint> buildUsageTrendPoints({
     return out;
   }
 
+  final hasRepeatedHourLabel = byHour && slots.length > 24;
   return [
     for (final slot in slots)
       UsageTrendPoint(
         label: byHour
-            ? '${slot.hour.toString().padLeft(2, '0')}:00'
+            ? (hasRepeatedHourLabel
+                ? '${slot.month.toString().padLeft(2, '0')}-${slot.day.toString().padLeft(2, '0')} '
+                    '${slot.hour.toString().padLeft(2, '0')}:00'
+                : '${slot.hour.toString().padLeft(2, '0')}:00')
             : '${slot.month.toString().padLeft(2, '0')}-${slot.day.toString().padLeft(2, '0')}',
         title: byHour
             ? '${slot.month.toString().padLeft(2, '0')}-${slot.day.toString().padLeft(2, '0')} '

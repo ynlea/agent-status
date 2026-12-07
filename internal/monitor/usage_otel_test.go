@@ -257,3 +257,43 @@ func TestUsageSyncerOtelAntiDoubleCounting(t *testing.T) {
 		t.Fatalf("expected AvgTTFTMs=(750+1200)/2=975, got %v", sum3.AvgTTFTMs)
 	}
 }
+
+func TestParseOtelTimingFileNoTrailingNewline(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. 完整 JSON 对象无尾随换行符：仅上报一次并推进偏移，二次扫描零重复。
+	completePath := filepath.Join(dir, "no-nl.jsonl")
+	line := `{"name":"gen_ai.chat","startTime":[1743500000,0],"endTime":[1743500004,0],"attributes":{"gen_ai.response.model":"claude-sonnet-4-6","gen_ai.usage.output_tokens":200,"gen_ai.response.time_to_first_chunk":0.5}}`
+	if err := os.WriteFile(completePath, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p1, off1, err := ParseOtelTimingFile(completePath, "claude", 0)
+	if err != nil || len(p1) != 1 {
+		t.Fatalf("expected 1 patch for complete JSON without trailing newline, got len=%d err=%v", len(p1), err)
+	}
+	if off1 != int64(len(line)) {
+		t.Fatalf("expected offset advanced to %d, got %d", len(line), off1)
+	}
+	p2, off2, err := ParseOtelTimingFile(completePath, "claude", off1)
+	if err != nil || len(p2) != 0 || off2 != off1 {
+		t.Fatalf("expected 0 patches on reread, got len=%d off=%d err=%v", len(p2), off2, err)
+	}
+
+	// 2. 写入中的半截 JSON（无换行且非合法 JSON）：不推进偏移也不误报，写完整后精确上报一次。
+	partialPath := filepath.Join(dir, "partial.jsonl")
+	half1 := line[:len(line)/2]
+	if err := os.WriteFile(partialPath, []byte(half1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pp1, poff1, err := ParseOtelTimingFile(partialPath, "claude", 0)
+	if err != nil || len(pp1) != 0 || poff1 != 0 {
+		t.Fatalf("expected partial JSON skipped without advancing offset, got len=%d off=%d err=%v", len(pp1), poff1, err)
+	}
+	if err := os.WriteFile(partialPath, []byte(line+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pp2, poff2, err := ParseOtelTimingFile(partialPath, "claude", poff1)
+	if err != nil || len(pp2) != 1 || poff2 != int64(len(line)+1) {
+		t.Fatalf("expected 1 patch after write completed, got len=%d off=%d err=%v", len(pp2), poff2, err)
+	}
+}

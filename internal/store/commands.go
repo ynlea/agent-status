@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ynlea/agent-status/pkg/apitypes"
 )
@@ -19,6 +21,7 @@ const (
 	SelfUpdateLeaseSec           = 90
 	SelfUpdateAwaitingOnlineSec  = 90
 	SelfUpdateMaxRunningTotalSec = 600 // 即使持续续租，单次升级最长不超过 10 分钟
+	MaxCommandRecentSec          = 365 * 24 * 3600
 )
 
 func newCommandID() string {
@@ -27,6 +30,42 @@ func newCommandID() string {
 		return fmt.Sprintf("cmd-%d", time.Now().UnixNano())
 	}
 	return "cmd-" + hex.EncodeToString(b[:])
+}
+
+// ValidateReleaseDownloadURL 严格校验远程升级 download_url 白名单：
+// 仅允许空字符串或以 /api/v1/releases/download 开头的本站相对路径，拒绝任意协议/主机、双斜杠、路径穿越及控制/空白字符。
+func ValidateReleaseDownloadURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("download_url must not contain whitespace or control characters")
+		}
+	}
+	if strings.HasPrefix(raw, "//") || strings.Contains(raw, `\`) {
+		return fmt.Errorf("download_url must be a relative /api/v1/releases/download path")
+	}
+	if strings.Contains(raw, "..") || strings.Contains(strings.ToLower(raw), "%2e%2e") {
+		return fmt.Errorf("download_url must not contain path traversal")
+	}
+	if raw != "/api/v1/releases/download" && !strings.HasPrefix(raw, "/api/v1/releases/download?") {
+		return fmt.Errorf("download_url must start with /api/v1/releases/download")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid download_url: %w", err)
+	}
+	if u.Scheme != "" || u.Host != "" || u.Opaque != "" || u.User != nil || u.Fragment != "" {
+		return fmt.Errorf("download_url must not include scheme, host, userinfo, or fragment")
+	}
+	if u.Path != "/api/v1/releases/download" || u.RawPath != "" {
+		return fmt.Errorf("download_url path must be /api/v1/releases/download")
+	}
+	if _, err := url.ParseQuery(u.RawQuery); err != nil {
+		return fmt.Errorf("invalid download_url query: %w", err)
+	}
+	return nil
 }
 
 func validateEnqueue(machineID string, req apitypes.EnqueueCommandRequest) error {
@@ -40,6 +79,9 @@ func validateEnqueue(machineID string, req apitypes.EnqueueCommandRequest) error
 	if app != "" && app != apitypes.CommandAppMonitor {
 		return fmt.Errorf("app must be monitor")
 	}
+	if err := ValidateReleaseDownloadURL(req.Payload.DownloadURL); err != nil {
+		return err
+	}
 	if req.Type == apitypes.CommandTypeUpdateUsageConfig && req.Payload.UsageWSLMode != nil {
 		mode := strings.ToLower(strings.TrimSpace(*req.Payload.UsageWSLMode))
 		switch mode {
@@ -51,13 +93,34 @@ func validateEnqueue(machineID string, req apitypes.EnqueueCommandRequest) error
 	return nil
 }
 
+// truncateUTF8Bytes 按最大字节数做 UTF-8 字符边界安全截断，避免截断中文等多字节字符产生非法 UTF-8。
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	lastValid := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		lastValid = i
+	}
+	return s[:lastValid]
+}
+
 func truncateResultJSON(raw string) string {
 	raw = strings.TrimSpace(raw)
 	const maxLen = 65536
-	if len(raw) > maxLen {
-		return raw[:maxLen]
-	}
-	return raw
+	return truncateUTF8Bytes(raw, maxLen)
+}
+
+func truncateErrorMessage(msg string) string {
+	msg = strings.TrimSpace(msg)
+	const maxLen = 500
+	return truncateUTF8Bytes(msg, maxLen)
 }
 
 func sanitizeResultStatus(status string) (string, error) {
@@ -72,10 +135,17 @@ func sanitizeResultStatus(status string) (string, error) {
 func truncateStageMessage(msg string) string {
 	msg = strings.TrimSpace(msg)
 	const maxLen = 300
-	if len(msg) > maxLen {
-		return msg[:maxLen]
+	return truncateUTF8Bytes(msg, maxLen)
+}
+
+func ClampCommandRecentSec(sec int) int {
+	if sec <= 0 {
+		return 0
 	}
-	return msg
+	if sec > MaxCommandRecentSec {
+		return MaxCommandRecentSec
+	}
+	return sec
 }
 
 func clampProgress(p int) int {
@@ -147,10 +217,15 @@ func matchesSelfUpdateTarget(cmd apitypes.MachineCommand, reportVersion, reportS
 	if wantVer == "" || strings.EqualFold(wantVer, "latest") {
 		wantVer = strings.TrimSpace(cmd.Payload.TargetVersion)
 	}
-	if wantVer != "" && !strings.EqualFold(wantVer, "latest") && reportVersion != "" {
-		if normalizeVersionTag(reportVersion) == normalizeVersionTag(wantVer) {
-			return true
+	if wantVer != "" && !strings.EqualFold(wantVer, "latest") {
+		if reportVersion != "" {
+			return normalizeVersionTag(reportVersion) == normalizeVersionTag(wantVer)
 		}
+		// 明确指定了目标版本但上报缺失版本号（且上方未能通过 SHA 匹配）时，绝不落入旧版本不等的宽松分支。
+		if wantSHA == "" {
+			return false
+		}
+		return false
 	}
 
 	// 若目标 SHA/版本不完整，则仅当校验和或版本号明确不同于旧版本时视为新版本上线。
@@ -203,6 +278,19 @@ func runningTimedOut(cmd apitypes.MachineCommand, now time.Time) (bool, string) 
 	runningCut := now.Add(-time.Duration(CommandRunningTimeoutSec) * time.Second)
 	if (cmd.StartedAt != nil && cmd.StartedAt.Before(runningCut)) || (cmd.LeaseUntil != nil && cmd.LeaseUntil.Before(now)) {
 		return true, "running timeout"
+	}
+	return false, ""
+}
+
+func commandTimedOut(cmd apitypes.MachineCommand, now time.Time) (bool, string) {
+	switch cmd.Status {
+	case apitypes.CommandStatusQueued:
+		queuedCut := now.Add(-time.Duration(CommandQueuedTimeoutSec) * time.Second)
+		if cmd.CreatedAt.Before(queuedCut) {
+			return true, "queued timeout"
+		}
+	case apitypes.CommandStatusRunning:
+		return runningTimedOut(cmd, now)
 	}
 	return false, ""
 }

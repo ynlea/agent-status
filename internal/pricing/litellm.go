@@ -170,9 +170,15 @@ func MapLiteLLMModel(rawKey string, entry liteLLMModelEntry) (store.ModelPrice, 
 	if ctxWin <= 0 {
 		ctxWin = entry.MaxTokens
 	}
+	if ctxWin < 0 {
+		ctxWin = 0
+	}
 	maxOut := entry.MaxOutputTokens
 	if maxOut <= 0 && entry.MaxInputTokens > 0 && entry.MaxTokens > 0 && entry.MaxTokens <= entry.MaxInputTokens {
 		maxOut = entry.MaxTokens
+	}
+	if maxOut < 0 {
+		maxOut = 0
 	}
 	provider := store.NormalizeProvider(entry.LiteLLMProvider)
 	if provider == "" {
@@ -217,7 +223,11 @@ func validPerTokenToPerM(v *float64) (float64, bool) {
 	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 {
 		return 0, false
 	}
-	return *v * 1e6, true
+	perM := *v * 1e6
+	if math.IsNaN(perM) || math.IsInf(perM, 0) || perM < 0 {
+		return 0, false
+	}
+	return perM, true
 }
 
 func scoreLiteLLMCandidate(rawKey string, p store.ModelPrice) int {
@@ -282,7 +292,7 @@ func RunCombinedLoop(ctx context.Context, cfg CombinedConfig, w PriceWriter, int
 				log("openrouter price sync ok", "fetched", res.Fetched, "upserted", res.Upserted, "skipped", res.Skipped)
 			}
 		}
-		if upserted > 0 {
+		if upserted > 0 && ctx.Err() == nil {
 			if rb, ok := w.(interface{ RebuildSessionRollups() error }); ok {
 				if err := rb.RebuildSessionRollups(); err != nil {
 					log("rebuild session rollups failed", "error", err)

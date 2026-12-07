@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1050,5 +1051,176 @@ func TestBatchUpgradeProgressAndOnlineWS(t *testing.T) {
 	}
 	if !sawCompleted {
 		t.Fatalf("expected WS command_updated succeeded event for %s", cmdM1.ID)
+	}
+}
+
+func TestUpgradeDownloadURLAllowlistAndTimeoutWSBroadcast(t *testing.T) {
+	st := store.NewMemory(50)
+	srv := &Server{Key: "sec", Store: st, Hub: NewHub()}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	auth := func(req *http.Request) {
+		req.Header.Set("Authorization", "Bearer sec")
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	// 1. 单设备下发与批量升级均应拒绝非法 download_url（400），且批量接口不得部分入队。
+	badBatch, _ := json.Marshal(apitypes.BatchUpgradeRequest{
+		Targets: []apitypes.BatchUpgradeTarget{
+			{MachineID: "m-ok", TargetVersion: "v2.0.0", DownloadURL: "/api/v1/releases/download?version=v2.0.0&os=linux&arch=amd64"},
+			{MachineID: "m-bad", TargetVersion: "v2.0.0", DownloadURL: "https://evil.example/payload"},
+		},
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/upgrades/batch", bytes.NewReader(badBatch))
+	auth(req)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid batch download_url, got %d", res.StatusCode)
+	}
+	if cmds := st.ListCommands(apitypes.CommandListQuery{}); len(cmds) != 0 {
+		t.Fatalf("invalid batch must not partially enqueue valid targets, got %+v", cmds)
+	}
+
+	badSingle, _ := json.Marshal(apitypes.EnqueueCommandRequest{
+		App:  apitypes.CommandAppMonitor,
+		Type: apitypes.CommandTypeSelfUpdate,
+		Payload: apitypes.CommandPayload{
+			DownloadURL: "//evil.example/api/v1/releases/download",
+		},
+	})
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/machines/m1/commands", bytes.NewReader(badSingle))
+	auth(req2)
+	res2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid single command download_url, got %d", res2.StatusCode)
+	}
+
+	// 2. handleReport 必须使用本次请求原始 Version/BinarySHA256，不被库里陈旧 SHA 毒化确认流程。
+	st.ApplyReport(apitypes.ReportRequest{
+		MachineID:    "m-sha",
+		MachineName:  "node-sha",
+		Platform:     "linux",
+		Version:      "v1.0.0",
+		BinarySHA256: "1111111111111111111111111111111111111111111111111111111111111111",
+		ReportedAt:   time.Now().UTC(),
+	})
+	cmdSha, err := st.EnqueueCommand("m-sha", apitypes.EnqueueCommandRequest{
+		App:  apitypes.CommandAppMonitor,
+		Type: apitypes.CommandTypeSelfUpdate,
+		Payload: apitypes.CommandPayload{
+			TargetVersion: "v2.0.0",
+			SHA256:        "2222222222222222222222222222222222222222222222222222222222222222",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.PullCommands("m-sha", 1)
+	_, _ = st.UpdateCommandProgress(cmdSha.ID, apitypes.CommandProgressRequest{
+		MachineID: "m-sha",
+		Stage:     apitypes.CommandStageAwaitingOnline,
+		Progress:  100,
+	})
+	// 新版本上报仅带 Version="v2.0.0" 未带 BinarySHA256：不应被库里旧 SHA "1111..." 回填导致校验失败！
+	repBody, _ := json.Marshal(apitypes.ReportRequest{
+		MachineID:   "m-sha",
+		MachineName: "node-sha",
+		Platform:    "linux",
+		Version:     "v2.0.0",
+		ReportedAt:  time.Now().UTC(),
+	})
+	repReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/report", bytes.NewReader(repBody))
+	auth(repReq)
+	repRes, err := http.DefaultClient.Do(repReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repRes.Body.Close()
+	gotSha, _ := st.GetCommand(cmdSha.ID)
+	if gotSha.Status != apitypes.CommandStatusSucceeded {
+		t.Fatalf("expected report with Version=v2.0.0 to confirm without stale DB SHA poisoning, got %+v", gotSha)
+	}
+
+	// 3. 只读 GET /api/v1/commands 与 GET /api/v1/commands/{id} 不得吞掉超时事件，清理循环仍需广播 WS command_updated(timed_out)。
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws?key=sec"
+	appWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appWS.Close()
+
+	cmdExp, err := st.EnqueueCommand("m-timeout", apitypes.EnqueueCommandRequest{
+		App:  apitypes.CommandAppMonitor,
+		Type: apitypes.CommandTypeSelfUpdate,
+		Payload: apitypes.CommandPayload{
+			TargetVersion: "v2.0.0",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 先模拟读接口轮询，再推进时间触发清理广播。
+	gReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/commands/"+cmdExp.ID, nil)
+	auth(gReq)
+	gRes, err := http.DefaultClient.Do(gReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gRes.Body.Close()
+
+	lReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/commands?active_only=true", nil)
+	auth(lReq)
+	lRes, err := http.DefaultClient.Do(lReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lRes.Body.Close()
+
+	future := time.Now().UTC().Add(time.Duration(store.CommandQueuedTimeoutSec+30) * time.Second)
+	if n := srv.expireAndBroadcastCommands(future); n != 1 {
+		t.Fatalf("expected 1 expired command broadcast, got %d", n)
+	}
+
+	_ = appWS.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	sawTimedOut := false
+	for {
+		_, data, err := appWS.ReadMessage()
+		if err != nil {
+			break
+		}
+		var env struct {
+			Type    string                  `json:"type"`
+			Payload apitypes.MachineCommand `json:"payload"`
+		}
+		if json.Unmarshal(data, &env) == nil && env.Type == apitypes.WSCommandUpdated {
+			if env.Payload.ID == cmdExp.ID && env.Payload.Status == apitypes.CommandStatusTimedOut {
+				sawTimedOut = true
+				break
+			}
+		}
+	}
+	if !sawTimedOut {
+		t.Fatalf("expected WS command_updated timed_out event for %s", cmdExp.ID)
+	}
+}
+
+func TestWriteJSONEncodingFailureReturns500(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeJSON(rec, http.StatusOK, map[string]float64{"bad": math.NaN()})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 when JSON marshal fails, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	var errBody apitypes.ErrorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil || errBody.Error.Code != "internal_error" {
+		t.Fatalf("expected valid JSON error body, got %q err=%v", rec.Body.String(), err)
 	}
 }

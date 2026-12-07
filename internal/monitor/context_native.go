@@ -215,80 +215,175 @@ func agCheckpointSummaryTokens(s agDecodedStep) int64 {
 	return 0
 }
 
+const (
+	maxAntigravityGenBlobBytes   = 16 << 20 // 16 MiB
+	maxAntigravityStepBlobBytes  = 2 << 20  // 2 MiB per step_payload BLOB
+	maxAntigravityMetaBlobBytes  = 1 << 20  // 1 MiB per metadata BLOB
+	maxAntigravityTotalStepBytes = 32 << 20 // 32 MiB cumulative step payload budget
+
+	maxOpenClawTailRows          = 5000
+	maxOpenClawSessionRows       = 2000
+	maxOpenClawRecentSessions    = 100
+	maxOpenClawReportRows        = 500
+	maxOpenClawTotalDecodedBytes = 32 << 20 // 32 MiB cumulative event decode budget
+)
+
+type agStepSummary struct {
+	stepType        int64
+	status          int64
+	estTokens       int64
+	isCheckpoint    bool
+	ckIdx           int64
+	ckSummaryTokens int64
+	hasPlanner      bool
+}
+
 // ParseAntigravityContextBreakdown 优先从 Antigravity 本地 conversations/<id>.db 解码原生分类明细，
 // 若数据库缺失或无明细字段则回退到 transcript.jsonl 估算并按最后一次实报输入校准。
 func ParseAntigravityContextBreakdown(transcriptPath string) (*apitypes.SessionContextBreakdown, bool) {
-	convID := antigravityConvIDFromPath(transcriptPath)
-	if convID == "" {
-		return nil, false
-	}
-	if snap, ok := parseAntigravityDBContextBreakdown(antigravityConvDBPath(transcriptPath), convID); ok {
-		return snap, true
-	}
-	return parseAntigravityTranscriptContextBreakdown(transcriptPath, convID)
+	snap, ok, _ := parseAntigravityContextBreakdownWithErr(transcriptPath)
+	return snap, ok
 }
 
-func parseAntigravityDBContextBreakdown(dbPath, convID string) (*apitypes.SessionContextBreakdown, bool) {
+func parseAntigravityContextBreakdownWithErr(transcriptPath string) (*apitypes.SessionContextBreakdown, bool, error) {
+	convID := antigravityConvIDFromPath(transcriptPath)
+	if convID == "" {
+		return nil, false, nil
+	}
+	snap, ok, err := parseAntigravityDBContextBreakdown(antigravityConvDBPath(transcriptPath), convID)
+	if err != nil {
+		return nil, false, err
+	}
+	if ok {
+		return snap, true, nil
+	}
+	tSnap, tOK := parseAntigravityTranscriptContextBreakdown(transcriptPath, convID)
+	return tSnap, tOK, nil
+}
+
+func parseAntigravityDBContextBreakdown(dbPath, convID string) (*apitypes.SessionContextBreakdown, bool, error) {
 	if dbPath == "" {
-		return nil, false
+		return nil, false, nil
 	}
 	info, err := os.Stat(dbPath)
-	if err != nil || info.IsDir() {
-		return nil, false
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if info.IsDir() {
+		return nil, false, nil
 	}
 	db, err := openReadOnlySQLite(dbPath)
 	if err != nil {
-		return nil, false
+		return nil, false, err
 	}
 	defer db.Close()
 
-	if !sqliteTableExists(db, "gen_metadata") {
-		return nil, false
+	hasGen, err := sqliteTableExistsErr(db, "gen_metadata")
+	if err != nil {
+		return nil, false, err
+	}
+	if !hasGen {
+		return nil, false, nil
 	}
 	var genBlob []byte
-	if err := db.QueryRow(`SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1`).Scan(&genBlob); err != nil || len(genBlob) == 0 {
-		return nil, false
+	err = db.QueryRow(
+		`SELECT CASE WHEN LENGTH(data) <= ? THEN data ELSE NULL END FROM gen_metadata ORDER BY idx DESC LIMIT 1`,
+		maxAntigravityGenBlobBytes,
+	).Scan(&genBlob)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if len(genBlob) == 0 {
+		return nil, false, nil
 	}
 	gen := decodePBFields(genBlob)
 	chat := decodePBFields(pbLastBytes(gen, 1))
 	if len(chat) == 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	chatStart := decodePBFields(pbLastBytes(chat, 9))
 	cwm := decodePBFields(pbLastBytes(chatStart, 10))
 	breakdown := decodePBFields(pbLastBytes(cwm, 3))
 	if len(breakdown) == 0 {
-		return nil, false
+		return nil, false, nil
 	}
 
-	var steps []agDecodedStep
-	if sqliteTableExists(db, "steps") {
+	var steps []agStepSummary
+	hasSteps, err := sqliteTableExistsErr(db, "steps")
+	if err != nil {
+		return nil, false, err
+	}
+	if hasSteps {
 		hasPayload := sqliteColumnExists(db, "steps", "step_payload")
-		q := `SELECT step_type, status, metadata, NULL FROM steps ORDER BY idx`
+		var rows *sql.Rows
+		var qErr error
 		if hasPayload {
-			q = `SELECT step_type, status, metadata, step_payload FROM steps ORDER BY idx`
+			rows, qErr = db.Query(
+				`SELECT step_type, status,
+				        CASE WHEN LENGTH(metadata) <= ? THEN metadata ELSE NULL END,
+				        CASE WHEN LENGTH(step_payload) <= ? THEN step_payload ELSE NULL END
+				 FROM steps ORDER BY idx`,
+				maxAntigravityMetaBlobBytes, maxAntigravityStepBlobBytes,
+			)
+		} else {
+			rows, qErr = db.Query(
+				`SELECT step_type, status,
+				        CASE WHEN LENGTH(metadata) <= ? THEN metadata ELSE NULL END,
+				        NULL
+				 FROM steps ORDER BY idx`,
+				maxAntigravityMetaBlobBytes,
+			)
 		}
-		if rows, qErr := db.Query(q); qErr == nil {
-			for rows.Next() {
-				var stType, stStatus int64
-				var metaBytes, payloadBytes []byte
-				if rows.Scan(&stType, &stStatus, &metaBytes, &payloadBytes) != nil {
-					continue
-				}
-				pb := decodePBFields(payloadBytes)
-				if v, ok := pbLastInt64(pb, 1); ok && v > 0 {
-					stType = v
-				}
-				if v, ok := pbLastInt64(pb, 4); ok && v > 0 {
-					stStatus = v
-				}
-				md := decodePBFields(pbLastBytes(pb, 5))
-				if len(md) == 0 {
-					md = decodePBFields(metaBytes)
-				}
-				steps = append(steps, agDecodedStep{stepType: stType, status: stStatus, pb: pb, md: md})
+		if qErr != nil {
+			return nil, false, qErr
+		}
+		var totalStepBytes int64
+		for rows.Next() {
+			var stType, stStatus int64
+			var metaBytes, payloadBytes []byte
+			if rows.Scan(&stType, &stStatus, &metaBytes, &payloadBytes) != nil {
+				continue
 			}
-			_ = rows.Close()
+			var pb map[int][]pbFieldVal
+			if len(payloadBytes) > 0 && totalStepBytes+int64(len(payloadBytes)) <= maxAntigravityTotalStepBytes {
+				totalStepBytes += int64(len(payloadBytes))
+				pb = decodePBFields(payloadBytes)
+			}
+			if v, ok := pbLastInt64(pb, 1); ok && v > 0 {
+				stType = v
+			}
+			if v, ok := pbLastInt64(pb, 4); ok && v > 0 {
+				stStatus = v
+			}
+			md := decodePBFields(pbLastBytes(pb, 5))
+			if len(md) == 0 && len(metaBytes) > 0 && totalStepBytes+int64(len(metaBytes)) <= maxAntigravityTotalStepBytes {
+				totalStepBytes += int64(len(metaBytes))
+				md = decodePBFields(metaBytes)
+			}
+			dec := agDecodedStep{stepType: stType, status: stStatus, pb: pb, md: md}
+			sum := agStepSummary{
+				stepType:   stType,
+				status:     stStatus,
+				estTokens:  agStepEstimateTokens(dec),
+				hasPlanner: len(pbLastBytes(pb, agPayloadPlannerResponse)) > 0,
+			}
+			if ck := decodePBFields(pbLastBytes(pb, agPayloadCheckpoint)); len(ck) > 0 {
+				sum.isCheckpoint = true
+				sum.ckIdx, _ = pbLastInt64(ck, 1)
+				sum.ckSummaryTokens = agCheckpointSummaryTokens(dec)
+			}
+			steps = append(steps, sum)
+		}
+		rErr := rows.Err()
+		_ = rows.Close()
+		if rErr != nil {
+			return nil, false, rErr
 		}
 	}
 
@@ -301,17 +396,16 @@ func parseAntigravityDBContextBreakdown(dbPath, convID string) (*apitypes.Sessio
 		}
 	}
 	for i := len(steps) - 1; i >= 0; i-- {
-		if ck := decodePBFields(pbLastBytes(steps[i].pb, agPayloadCheckpoint)); len(ck) > 0 && steps[i].status == agStepStatusDone {
+		if steps[i].isCheckpoint && steps[i].status == agStepStatusDone {
 			hasLaterPlanner := false
 			for j := i + 1; j < len(steps); j++ {
-				if len(pbLastBytes(steps[j].pb, agPayloadPlannerResponse)) > 0 && steps[j].status == agStepStatusDone {
+				if steps[j].hasPlanner && steps[j].status == agStepStatusDone {
 					hasLaterPlanner = true
 					break
 				}
 			}
 			if !hasLaterPlanner {
-				ckIdx, _ := pbLastInt64(ck, 1)
-				if genCkIdx < ckIdx {
+				if genCkIdx < steps[i].ckIdx {
 					newerCkPos = i
 				}
 			}
@@ -381,9 +475,9 @@ func parseAntigravityDBContextBreakdown(dbPath, convID string) (*apitypes.Sessio
 
 	// 将 chat_messages 拆分为用户消息、模型回复、工具结果、压缩摘要与子代理通知。
 	if newerCkPos >= 0 {
-		acc.compactionSummary += agCheckpointSummaryTokens(steps[newerCkPos])
+		acc.compactionSummary += steps[newerCkPos].ckSummaryTokens
 		for i := newerCkPos + 1; i < len(steps); i++ {
-			tok := agStepEstimateTokens(steps[i])
+			tok := steps[i].estTokens
 			switch agStepBucket("", steps[i].stepType) {
 			case "user":
 				acc.userMessages += tok
@@ -451,7 +545,7 @@ func parseAntigravityDBContextBreakdown(dbPath, convID string) (*apitypes.Sessio
 			// 无细粒度 chat_items 时，按 steps 估算比例分配 chatTok。
 			var su, sa, st, sck, ssub, smcp int64
 			for _, s := range steps {
-				tok := agStepEstimateTokens(s)
+				tok := s.estTokens
 				switch agStepBucket("", s.stepType) {
 				case "user":
 					su += tok
@@ -484,7 +578,7 @@ func parseAntigravityDBContextBreakdown(dbPath, convID string) (*apitypes.Sessio
 
 	total := acc.total()
 	if total <= 0 {
-		return nil, false
+		return nil, false, nil
 	}
 
 	planner := decodePBFields(pbLastBytes(gen, 3))
@@ -518,7 +612,7 @@ func parseAntigravityDBContextBreakdown(dbPath, convID string) (*apitypes.Sessio
 		UserMessages:      acc.userMessages,
 		SystemOverhead:    acc.systemOverhead,
 	}
-	return &snap, true
+	return &snap, true, nil
 }
 
 func parseAntigravityTranscriptContextBreakdown(path, convID string) (*apitypes.SessionContextBreakdown, bool) {
@@ -668,7 +762,7 @@ func parseOpenClawSystemPromptReport(raw map[string]interface{}) (openClawPrompt
 	return out, out.systemPrompt+out.userRules+out.skills+out.systemTools+out.mcpTools > 0
 }
 
-func loadOpenClawPromptReports(db *sql.DB, dbPath string) map[string]openClawPromptOverhead {
+func loadOpenClawPromptReports(db *sql.DB, dbPath string) (map[string]openClawPromptOverhead, error) {
 	reports := map[string]openClawPromptOverhead{}
 	recordReport := func(sid string, obj map[string]interface{}) {
 		if obj == nil {
@@ -697,8 +791,12 @@ func loadOpenClawPromptReports(db *sql.DB, dbPath string) map[string]openClawPro
 		}
 	}
 
-	// 1. schema 24+ 独立快照表 session_entry_snapshots
-	if sqliteTableExists(db, "session_entry_snapshots") {
+	// 1. schema 24+ 独立快照表 session_entry_snapshots（按 rowid 倒序限量读取，避免全表扫描）
+	hasSnapTbl, err := sqliteTableExistsErr(db, "session_entry_snapshots")
+	if err != nil {
+		return nil, err
+	}
+	if hasSnapTbl {
 		cols := sqliteTableColumns(db, "session_entry_snapshots")
 		jsonCol := firstMatchingCol(cols, "snapshot_json", "payload_json", "data", "value_json", "entry_json")
 		sidCol := firstMatchingCol(cols, "session_id", "session_key", "node_id", "id")
@@ -707,24 +805,37 @@ func loadOpenClawPromptReports(db *sql.DB, dbPath string) map[string]openClawPro
 			if sidCol != "" {
 				selSID = "COALESCE(" + sidCol + ", '')"
 			}
-			if rows, err := db.Query(`SELECT ` + selSID + `, COALESCE(` + jsonCol + `, '') FROM session_entry_snapshots`); err == nil {
-				for rows.Next() {
-					var sid, raw string
-					if rows.Scan(&sid, &raw) == nil && strings.Contains(raw, "systemPrompt") {
-						var obj map[string]interface{}
-						if json.Unmarshal([]byte(raw), &obj) == nil {
-							recordReport(sid, obj)
-						}
+			rows, qErr := db.Query(
+				`SELECT `+selSID+`, COALESCE(`+jsonCol+`, '') FROM session_entry_snapshots ORDER BY rowid DESC LIMIT ?`,
+				maxOpenClawReportRows,
+			)
+			if qErr != nil {
+				return nil, qErr
+			}
+			for rows.Next() {
+				var sid, raw string
+				if rows.Scan(&sid, &raw) == nil && strings.Contains(raw, "systemPrompt") {
+					var obj map[string]interface{}
+					if json.Unmarshal([]byte(raw), &obj) == nil {
+						recordReport(sid, obj)
 					}
 				}
-				_ = rows.Close()
+			}
+			rErr := rows.Err()
+			_ = rows.Close()
+			if rErr != nil {
+				return nil, rErr
 			}
 		}
 	}
 
-	// 2. session_nodes / sessions 表中的 entry_json
+	// 2. session_nodes / sessions 表中的 entry_json（按 rowid 倒序限量读取）
 	for _, tbl := range []string{"session_nodes", "sessions"} {
-		if !sqliteTableExists(db, tbl) {
+		hasTbl, tErr := sqliteTableExistsErr(db, tbl)
+		if tErr != nil {
+			return nil, tErr
+		}
+		if !hasTbl {
 			continue
 		}
 		cols := sqliteTableColumns(db, tbl)
@@ -737,17 +848,26 @@ func loadOpenClawPromptReports(db *sql.DB, dbPath string) map[string]openClawPro
 		if sidCol != "" {
 			selSID = "COALESCE(" + sidCol + ", '')"
 		}
-		if rows, err := db.Query(`SELECT ` + selSID + `, COALESCE(` + jsonCol + `, '') FROM ` + tbl); err == nil {
-			for rows.Next() {
-				var sid, raw string
-				if rows.Scan(&sid, &raw) == nil && strings.Contains(raw, "systemPromptReport") {
-					var obj map[string]interface{}
-					if json.Unmarshal([]byte(raw), &obj) == nil {
-						recordReport(sid, obj)
-					}
+		rows, qErr := db.Query(
+			`SELECT `+selSID+`, COALESCE(`+jsonCol+`, '') FROM `+tbl+` ORDER BY rowid DESC LIMIT ?`,
+			maxOpenClawReportRows,
+		)
+		if qErr != nil {
+			return nil, qErr
+		}
+		for rows.Next() {
+			var sid, raw string
+			if rows.Scan(&sid, &raw) == nil && strings.Contains(raw, "systemPromptReport") {
+				var obj map[string]interface{}
+				if json.Unmarshal([]byte(raw), &obj) == nil {
+					recordReport(sid, obj)
 				}
 			}
-			_ = rows.Close()
+		}
+		rErr := rows.Err()
+		_ = rows.Close()
+		if rErr != nil {
+			return nil, rErr
 		}
 	}
 
@@ -763,7 +883,7 @@ func loadOpenClawPromptReports(db *sql.DB, dbPath string) map[string]openClawPro
 			}
 		}
 	}
-	return reports
+	return reports, nil
 }
 
 func sqliteTableColumns(db *sql.DB, table string) []string {
@@ -803,20 +923,44 @@ func ParseOpenClawContextBreakdowns(dbPath string, cutoff time.Time) ([]apitypes
 	}
 	defer db.Close()
 
-	if !sqliteTableExists(db, "transcript_events") {
-		return nil, nil
-	}
-	reports := loadOpenClawPromptReports(db, dbPath)
-	hasZstd := sqliteColumnExists(db, "transcript_events", "event_zstd")
-	q := `SELECT COALESCE(session_id,''), COALESCE(event_json,''), NULL FROM transcript_events ORDER BY rowid ASC`
-	if hasZstd {
-		q = `SELECT COALESCE(session_id,''), COALESCE(event_json,''), event_zstd FROM transcript_events ORDER BY rowid ASC`
-	}
-	rows, err := db.Query(q)
+	hasEvents, err := sqliteTableExistsErr(db, "transcript_events")
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	if !hasEvents {
+		return nil, nil
+	}
+	reports, err := loadOpenClawPromptReports(db, dbPath)
+	if err != nil {
+		return nil, err
+	}
+	hasZstd := sqliteColumnExists(db, "transcript_events", "event_zstd")
+
+	// 先从尾部有界窗口发现近期活跃会话 ID，避免每 5 秒全表扫描历史事件。
+	sidRows, err := db.Query(
+		`SELECT DISTINCT session_id FROM (
+			SELECT COALESCE(session_id, '') AS session_id
+			FROM transcript_events
+			ORDER BY rowid DESC
+			LIMIT ?
+		) WHERE session_id != '' LIMIT ?`,
+		maxOpenClawTailRows, maxOpenClawRecentSessions,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var recentSIDs []string
+	for sidRows.Next() {
+		var sid string
+		if sidRows.Scan(&sid) == nil && strings.TrimSpace(sid) != "" {
+			recentSIDs = append(recentSIDs, strings.TrimSpace(sid))
+		}
+	}
+	if rErr := sidRows.Err(); rErr != nil {
+		_ = sidRows.Close()
+		return nil, rErr
+	}
+	_ = sidRows.Close()
 
 	type sessState struct {
 		acc    contextBucketAcc
@@ -825,36 +969,87 @@ func ParseOpenClawContextBreakdowns(dbPath string, cutoff time.Time) ([]apitypes
 		lastAt time.Time
 	}
 	bySess := map[string]*sessState{}
+	var decodedBytes int64
 
-	for rows.Next() {
-		var sid, eventJSON string
-		var eventZstd []byte
-		if rows.Scan(&sid, &eventJSON, &eventZstd) != nil {
-			continue
+	consumeRows := func(rows *sql.Rows) error {
+		defer rows.Close()
+		for rows.Next() {
+			if decodedBytes >= maxOpenClawTotalDecodedBytes {
+				break
+			}
+			var sid, eventJSON string
+			var eventZstd []byte
+			if rows.Scan(&sid, &eventJSON, &eventZstd) != nil {
+				continue
+			}
+			rawLine := strings.TrimSpace(eventJSON)
+			if rawLine == "" && len(eventZstd) > 0 {
+				if dec, decErr := decompressZstdBytes(eventZstd); decErr == nil {
+					rawLine = strings.TrimSpace(string(dec))
+				}
+			}
+			if rawLine == "" {
+				continue
+			}
+			decodedBytes += int64(len(rawLine))
+			var rec map[string]interface{}
+			if json.Unmarshal([]byte(rawLine), &rec) != nil {
+				continue
+			}
+			sid = firstNonEmptyStr(strings.TrimSpace(sid), strField(rec, "sessionId"), strField(rec, "session_id"))
+			if sid == "" {
+				continue
+			}
+			st := bySess[sid]
+			if st == nil {
+				st = &sessState{}
+				bySess[sid] = st
+			}
+			applyPiFamilyContextRecord(rec, &st.acc, &st.anchor, &st.model, &st.lastAt, nil)
 		}
-		rawLine := strings.TrimSpace(eventJSON)
-		if rawLine == "" && len(eventZstd) > 0 {
-			if dec, decErr := decompressZstdBytes(eventZstd); decErr == nil {
-				rawLine = strings.TrimSpace(string(dec))
+		return rows.Err()
+	}
+
+	zstdSelect := "NULL AS event_zstd"
+	if hasZstd {
+		zstdSelect = "CASE WHEN LENGTH(event_zstd) <= " + strconv.Itoa(maxZstdBlockBytes) + " THEN event_zstd ELSE NULL END AS event_zstd"
+	}
+	jsonSelect := "CASE WHEN LENGTH(event_json) <= " + strconv.Itoa(maxZstdBlockBytes) + " THEN COALESCE(event_json,'') ELSE '' END AS event_json"
+
+	if len(recentSIDs) > 0 {
+		q := `SELECT session_id, event_json, event_zstd FROM (
+			SELECT rowid, COALESCE(session_id,'') AS session_id, ` + jsonSelect + `, ` + zstdSelect + `
+			FROM transcript_events
+			WHERE session_id = ?
+			ORDER BY rowid DESC
+			LIMIT ?
+		) ORDER BY rowid ASC`
+		for _, sid := range recentSIDs {
+			if decodedBytes >= maxOpenClawTotalDecodedBytes {
+				break
+			}
+			rows, qErr := db.Query(q, sid, maxOpenClawSessionRows)
+			if qErr != nil {
+				return nil, qErr
+			}
+			if err := consumeRows(rows); err != nil {
+				return nil, err
 			}
 		}
-		if rawLine == "" {
-			continue
+	} else {
+		q := `SELECT session_id, event_json, event_zstd FROM (
+			SELECT rowid, COALESCE(session_id,'') AS session_id, ` + jsonSelect + `, ` + zstdSelect + `
+			FROM transcript_events
+			ORDER BY rowid DESC
+			LIMIT ?
+		) ORDER BY rowid ASC`
+		rows, qErr := db.Query(q, maxOpenClawTailRows)
+		if qErr != nil {
+			return nil, qErr
 		}
-		var rec map[string]interface{}
-		if json.Unmarshal([]byte(rawLine), &rec) != nil {
-			continue
+		if err := consumeRows(rows); err != nil {
+			return nil, err
 		}
-		sid = firstNonEmptyStr(strings.TrimSpace(sid), strField(rec, "sessionId"), strField(rec, "session_id"))
-		if sid == "" {
-			continue
-		}
-		st := bySess[sid]
-		if st == nil {
-			st = &sessState{}
-			bySess[sid] = st
-		}
-		applyPiFamilyContextRecord(rec, &st.acc, &st.anchor, &st.model, &st.lastAt, nil)
 	}
 
 	var out []apitypes.SessionContextBreakdown
@@ -890,5 +1085,5 @@ func ParseOpenClawContextBreakdowns(dbPath string, cutoff time.Time) ([]apitypes
 			out = append(out, snap)
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }

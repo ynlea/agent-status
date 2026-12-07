@@ -68,11 +68,27 @@ int _compareUpgradeCommands(MachineCommand a, MachineCommand b) {
 }
 
 class UpgradeRepository extends StateNotifier<UpgradeState> {
-  UpgradeRepository(this._ref) : super(const UpgradeState()) {
+  UpgradeRepository(
+    this._ref, {
+    RestClient Function(String baseUrl, String apiKey)? clientFactory,
+    Duration pollInterval = const Duration(seconds: 3),
+    Duration statusSyncDelay = const Duration(milliseconds: 800),
+  })  : _clientFactory = clientFactory ?? _defaultRestClient,
+        _pollInterval = pollInterval,
+        _statusSyncDelay = statusSyncDelay,
+        super(const UpgradeState()) {
     _ref.listen<AppSettings>(settingsProvider, (prev, next) {
       if (prev?.baseUrl != next.baseUrl ||
           prev?.apiKey != next.apiKey ||
           prev?.demoMode != next.demoMode) {
+        _epoch++;
+        _mutationSeq++;
+        _lastLocalTouchSeq.clear();
+        _deletedMachinesSeq.clear();
+        _activePoll?.cancel();
+        _activePoll = null;
+        _refreshStatusDebounce?.cancel();
+        _refreshStatusDebounce = null;
         state = const UpgradeState();
         unawaited(syncFromServer());
       }
@@ -80,7 +96,17 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
     unawaited(syncFromServer());
   }
 
+  static RestClient _defaultRestClient(String baseUrl, String apiKey) =>
+      RestClient(baseUrl: baseUrl, apiKey: apiKey);
+
   final Ref _ref;
+  final RestClient Function(String baseUrl, String apiKey) _clientFactory;
+  final Duration _pollInterval;
+  final Duration _statusSyncDelay;
+  int _epoch = 0;
+  int _mutationSeq = 0;
+  final Map<String, int> _lastLocalTouchSeq = <String, int>{};
+  final Map<String, int> _deletedMachinesSeq = <String, int>{};
   Timer? _activePoll;
   Timer? _refreshStatusDebounce;
 
@@ -89,7 +115,7 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
   RestClient? _client() {
     final s = _settings;
     if (!s.isConfigured || s.demoMode) return null;
-    return RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+    return _clientFactory(s.baseUrl, s.apiKey);
   }
 
   /// 从后端同步所有进行中及最近 15 分钟内的升级任务，确保页面离开后状态不丢失。
@@ -99,6 +125,8 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
       _syncPollTimer();
       return;
     }
+    final gen = _epoch;
+    final startMutationSeq = _mutationSeq;
     state = state.copyWith(loading: true);
     try {
       final list = await client.fetchCommands(
@@ -106,28 +134,78 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
         recentSec: 900,
         limit: 100,
       );
-      final nextMap = <String, MachineCommand>{};
+      if (!mounted || gen != _epoch) return;
+
+      final serverByMachine = <String, MachineCommand>{};
       for (final cmd in list) {
         if (!cmd.isSelfUpdate || cmd.machineId.isEmpty) continue;
-        final existing = nextMap[cmd.machineId];
+        final existing = serverByMachine[cmd.machineId];
         if (existing == null || _shouldReplace(existing, cmd)) {
-          nextMap[cmd.machineId] = cmd;
+          serverByMachine[cmd.machineId] = cmd;
         }
       }
-      state = state.copyWith(byMachine: nextMap, loading: false);
+
+      final prevByMachine = state.byMachine;
+      final merged = <String, MachineCommand>{};
+      final nextDismissed = Set<String>.from(state.dismissedIds);
+      var observedTerminalTransition = false;
+
+      for (final entry in serverByMachine.entries) {
+        final mid = entry.key;
+        final serverCmd = entry.value;
+        if ((_deletedMachinesSeq[mid] ?? 0) > startMutationSeq) {
+          continue;
+        }
+        final prev = prevByMachine[mid];
+        final chosen =
+            (prev == null || _shouldReplace(prev, serverCmd)) ? serverCmd : prev;
+        merged[mid] = chosen;
+        if (chosen.isActive) {
+          nextDismissed.remove(chosen.id);
+        }
+        if ((chosen.isSuccess || chosen.isRolledBack) &&
+            prev != null &&
+            (prev.isActive || prev.id != chosen.id)) {
+          observedTerminalTransition = true;
+        }
+      }
+
+      // 保留在本次拉取期间通过实时推送/本地入队写入的新设备指令，避免被旧快照抹掉。
+      for (final entry in prevByMachine.entries) {
+        final mid = entry.key;
+        if (merged.containsKey(mid)) continue;
+        final touched = _lastLocalTouchSeq[mid] ?? 0;
+        final deleted = _deletedMachinesSeq[mid] ?? 0;
+        if (touched > startMutationSeq && deleted <= touched) {
+          merged[mid] = entry.value;
+        }
+      }
+
+      state = state.copyWith(
+        byMachine: merged,
+        dismissedIds: nextDismissed,
+        loading: false,
+      );
       _syncPollTimer();
+      if (observedTerminalTransition) {
+        _scheduleStatusSync();
+      }
     } catch (_) {
+      if (!mounted || gen != _epoch) return;
       state = state.copyWith(loading: false);
     }
   }
 
   /// 接收 WebSocket 实时推送的 `command_updated` 事件。
   void onCommandUpdated(MachineCommand cmd) {
+    if (!mounted) return;
     if (!cmd.isSelfUpdate || cmd.machineId.isEmpty) return;
     final prev = state.byMachine[cmd.machineId];
     if (prev != null && !_shouldReplace(prev, cmd)) {
       return;
     }
+    _mutationSeq++;
+    _lastLocalTouchSeq[cmd.machineId] = _mutationSeq;
     final nextMap = Map<String, MachineCommand>.from(state.byMachine)
       ..[cmd.machineId] = cmd;
     final nextDismissed = Set<String>.from(state.dismissedIds);
@@ -156,6 +234,7 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
     if (client == null) {
       throw Exception('当前无法执行远程升级');
     }
+    final gen = _epoch;
     final cmd = await client.enqueueCommandFull(
       machineId: machine.machineId,
       app: 'monitor',
@@ -166,7 +245,9 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
         if (sha256.trim().isNotEmpty) 'sha256': sha256.trim(),
       },
     );
-    onCommandUpdated(cmd);
+    if (mounted && gen == _epoch) {
+      onCommandUpdated(cmd);
+    }
     return cmd;
   }
 
@@ -179,6 +260,7 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
     if (client == null) {
       throw Exception('当前无法执行远程升级');
     }
+    final gen = _epoch;
     final defaultTag = latest.tag.isNotEmpty ? latest.tag : latest.version;
     final items = <Map<String, dynamic>>[];
     for (final m in targets) {
@@ -196,8 +278,10 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
       targets: items,
       targetVersion: defaultTag,
     );
-    for (final cmd in res.commands) {
-      onCommandUpdated(cmd);
+    if (mounted && gen == _epoch) {
+      for (final cmd in res.commands) {
+        onCommandUpdated(cmd);
+      }
     }
     return res;
   }
@@ -219,6 +303,9 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
   }
 
   void onMachineDeleted(String machineId) {
+    if (!mounted) return;
+    _mutationSeq++;
+    _deletedMachinesSeq[machineId] = _mutationSeq;
     if (!state.byMachine.containsKey(machineId)) return;
     final nextMap = Map<String, MachineCommand>.from(state.byMachine)
       ..remove(machineId);
@@ -228,30 +315,49 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
 
   bool _shouldReplace(MachineCommand prev, MachineCommand next) {
     if (prev.id == next.id) {
-      // 同一条指令：终态不被迟到的进行中事件覆盖；其余按更新时间或阶段前进覆盖。
+      // 同一条指令：终态不被迟到的进行中事件覆盖；其余按更新时间或阶段/进度前进覆盖。
       if (prev.isTerminal && next.isActive) return false;
       if (prev.isActive && next.isTerminal) return true;
       final pu = prev.updatedAt;
       final nu = next.updatedAt;
-      if (pu != null && nu != null && nu.isBefore(pu)) {
+      if (pu != null && nu != null) {
+        if (nu.isBefore(pu)) return false;
+        if (nu.isAfter(pu)) return true;
+      } else if (pu != null && nu == null) {
         return false;
+      }
+      if (prev.isActive && next.isActive) {
+        final ps = prev.upgradeStepIndex;
+        final ns = next.upgradeStepIndex;
+        if (ns < ps) return false;
+        if (ns == ps && next.progress < prev.progress) return false;
       }
       return true;
     }
-    // 不同指令：优先保留创建时间更新的；若一方活跃一方已结束，活跃优先。
+    // 不同指令：创建时间严格更早的旧指令不能覆盖新指令；否则活跃指令优先。
+    final pc = prev.createdAt;
+    final nc = next.createdAt;
+    if (pc != null && nc != null) {
+      if (nc.isBefore(pc)) return false;
+      if (nc.isAfter(pc)) return true;
+    }
     if (prev.isActive != next.isActive) {
       return next.isActive;
     }
-    final pc = prev.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
-    final nc = next.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
-    return !nc.isBefore(pc);
+    final pt = pc ?? DateTime.fromMillisecondsSinceEpoch(0);
+    final nt = nc ?? DateTime.fromMillisecondsSinceEpoch(0);
+    return !nt.isBefore(pt);
   }
 
   void _syncPollTimer() {
+    if (!mounted) return;
     if (state.hasActive && _client() != null) {
       _activePoll ??= Timer.periodic(
-        const Duration(seconds: 3),
-        (_) => unawaited(syncFromServer()),
+        _pollInterval,
+        (_) {
+          if (!mounted) return;
+          unawaited(syncFromServer());
+        },
       );
     } else {
       _activePoll?.cancel();
@@ -260,8 +366,10 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
   }
 
   void _scheduleStatusSync() {
+    final gen = _epoch;
     _refreshStatusDebounce?.cancel();
-    _refreshStatusDebounce = Timer(const Duration(milliseconds: 800), () {
+    _refreshStatusDebounce = Timer(_statusSyncDelay, () {
+      if (!mounted || gen != _epoch) return;
       unawaited(_ref.read(statusRepositoryProvider.notifier).softRefresh());
       _ref.invalidate(latestReleaseProvider);
     });
@@ -269,6 +377,7 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
 
   @override
   void dispose() {
+    _epoch++;
     _activePoll?.cancel();
     _refreshStatusDebounce?.cancel();
     super.dispose();

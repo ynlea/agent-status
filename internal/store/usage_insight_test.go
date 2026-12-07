@@ -299,3 +299,136 @@ func TestUsageInsightAllKinds(t *testing.T) {
 		})
 	}
 }
+
+func TestUsageInsightSQLiteMemoryParityAndMoverBoundary(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	curFrom := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
+	curTo := time.Date(2026, 12, 6, 23, 59, 59, 999_999_999, time.UTC)
+
+	sq, err := NewSQLite(filepath.Join(t.TempDir(), "parity.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sq.Close()
+	mem := NewMemory(100)
+
+	seed := func(st Store) {
+		// 两台不同 machine_id 但同名 "WorkPC" 的设备。
+		for _, mid := range []string{"m-dup-1", "m-dup-2"} {
+			st.ApplyReport(apitypes.ReportRequest{
+				MachineID:   mid,
+				MachineName: "WorkPC",
+				Platform:    "linux",
+				ReportedAt:  now,
+			})
+		}
+		// 1) 同模型不同变体（前缀 / 点号 / 日期后缀）+ 恰好落在 curFrom 边界的事件。
+		st.ApplyUsageReport(apitypes.UsageReportRequest{
+			MachineID:   "m-dup-1",
+			MachineName: "WorkPC",
+			Platform:    "linux",
+			ReportedAt:  now,
+			Events: []apitypes.UsageEvent{
+				{
+					DedupeKey:      "v1",
+					Agent:          "claude",
+					Model:          "anthropic/claude-sonnet-4.6",
+					SessionID:      "s1",
+					Cwd:            "/repo/app",
+					OccurredAt:     curFrom, // 精确落在 from 边界，mover 上期绝不能重复计入！
+					InputTokens:    1000,
+					OutputTokens:   200,
+					CacheHitTokens: 4000,
+					DurationMs:     3000,
+					TTFTMs:         500,
+					StreamingMs:    2500,
+				},
+				{
+					DedupeKey:      "v2",
+					Agent:          "claude",
+					Model:          "claude-sonnet-4-6-20260217",
+					SessionID:      "s1",
+					Cwd:            "/repo/app",
+					OccurredAt:     curFrom.Add(2 * time.Hour),
+					InputTokens:    1500,
+					OutputTokens:   300,
+					CacheHitTokens: 6000,
+					DurationMs:     4000,
+					TTFTMs:         800,
+					StreamingMs:    3200,
+				},
+				{
+					// 上期事件（前一天）
+					DedupeKey:      "prev-1",
+					Agent:          "claude",
+					Model:          "claude-sonnet-4-6",
+					SessionID:      "s-prev",
+					Cwd:            "/repo/app",
+					OccurredAt:     curFrom.Add(-2 * time.Hour),
+					InputTokens:    500,
+					OutputTokens:   100,
+					CacheHitTokens: 2000,
+				},
+			},
+		})
+		// 2) 第二台同名设备 m-dup-2 的事件。
+		st.ApplyUsageReport(apitypes.UsageReportRequest{
+			MachineID:   "m-dup-2",
+			MachineName: "WorkPC",
+			Platform:    "linux",
+			ReportedAt:  now,
+			Events: []apitypes.UsageEvent{
+				{
+					DedupeKey:      "v3",
+					Agent:          "claude",
+					Model:          "claude-sonnet-4-6",
+					SessionID:      "s2",
+					Cwd:            "/repo/app",
+					OccurredAt:     curFrom.Add(3 * time.Hour),
+					InputTokens:    2000,
+					OutputTokens:   400,
+					CacheHitTokens: 8000,
+				},
+			},
+		})
+	}
+	seed(sq)
+	seed(mem)
+
+	// A. Model 变体归一化一致性（SQLite == Memory == 3 条事件）。
+	qModel := apitypes.UsageInsightQuery{Kind: "model", Key: "claude-sonnet-4-6", From: curFrom, To: curTo}
+	sqModel := sq.UsageInsight(qModel)
+	memModel := mem.UsageInsight(qModel)
+	if sqModel.Summary.EventCount != 3 || memModel.Summary.EventCount != 3 || sqModel.Summary.RealUsage != memModel.Summary.RealUsage {
+		t.Fatalf("model parity mismatch: sqlite=%+v memory=%+v", sqModel.Summary, memModel.Summary)
+	}
+
+	// B. 同名设备 "WorkPC" 必须聚合全部重名设备（3 条事件），按精确 machine_id "m-dup-2" 则只命中 1 条。
+	qMacName := apitypes.UsageInsightQuery{Kind: "machine", Key: "WorkPC", From: curFrom, To: curTo}
+	sqMac := sq.UsageInsight(qMacName)
+	memMac := mem.UsageInsight(qMacName)
+	if sqMac.Summary.EventCount != 3 || memMac.Summary.EventCount != 3 || sqMac.Summary.RealUsage != memMac.Summary.RealUsage {
+		t.Fatalf("duplicate machine name parity mismatch: sqlite=%+v memory=%+v", sqMac.Summary, memMac.Summary)
+	}
+	qMacID := apitypes.UsageInsightQuery{Kind: "machine", Key: "m-dup-2", From: curFrom, To: curTo}
+	if sq.UsageInsight(qMacID).Summary.EventCount != 1 || mem.UsageInsight(qMacID).Summary.EventCount != 1 {
+		t.Fatalf("exact machine_id insight mismatch: sqlite=%d mem=%d", sq.UsageInsight(qMacID).Summary.EventCount, mem.UsageInsight(qMacID).Summary.EventCount)
+	}
+
+	// C. mover 自动上期窗口：精确落在 curFrom 的 v1 只能计入本期，绝不能被上期重复计入。
+	qMover := apitypes.UsageInsightQuery{
+		Kind:     "mover",
+		MoverDim: "model",
+		Key:      "claude-sonnet-4-6",
+		From:     curFrom,
+		To:       curTo,
+	}
+	sqMv := sq.UsageInsight(qMover)
+	memMv := mem.UsageInsight(qMover)
+	if sqMv.Summary.EventCount != 3 || sqMv.BaselineSummary == nil || sqMv.BaselineSummary.EventCount != 1 {
+		t.Fatalf("sqlite mover boundary double-count: cur=%+v prev=%+v", sqMv.Summary, sqMv.BaselineSummary)
+	}
+	if memMv.Summary.EventCount != 3 || memMv.BaselineSummary == nil || memMv.BaselineSummary.EventCount != 1 {
+		t.Fatalf("memory mover boundary double-count: cur=%+v prev=%+v", memMv.Summary, memMv.BaselineSummary)
+	}
+}

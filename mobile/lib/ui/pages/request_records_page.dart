@@ -24,7 +24,14 @@ import 'session_detail_page.dart';
 /// - 修正中等窗口表格挤压：>=1120 展示数据表，以下自动切换精致卡片
 /// - 底层标识、路径与去重键统一收进详情页折叠区
 class RequestRecordsPage extends ConsumerStatefulWidget {
-  const RequestRecordsPage({super.key});
+  const RequestRecordsPage({
+    super.key,
+    this.managedByShell = false,
+  });
+
+  /// 桌面端挂载在 MainShell 分支 5 时，由 MainShell 统一按当前页签同步可见状态；
+  /// 移动端作为独立顶层路由 `/mobile-records` 推入时由本页自行维护可见状态。
+  final bool managedByShell;
 
   @override
   ConsumerState<RequestRecordsPage> createState() => _RequestRecordsPageState();
@@ -43,7 +50,9 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
     _scrollCtrl.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _eventsRepo.setPageVisible(true);
+      if (!widget.managedByShell) {
+        _eventsRepo.setPageVisible(true);
+      }
       _eventsRepo.setNearTop(true);
       final q = ref.read(usageEventsRepositoryProvider).query.query;
       if (q.isNotEmpty && _searchCtrl.text != q) {
@@ -55,7 +64,9 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
 
   @override
   void dispose() {
-    _eventsRepo.setPageVisible(false);
+    if (!widget.managedByShell) {
+      _eventsRepo.setPageVisible(false);
+    }
     _searchDebounce?.cancel();
     _scrollCtrl.removeListener(_onScroll);
     _scrollCtrl.dispose();

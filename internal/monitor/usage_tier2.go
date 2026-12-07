@@ -1099,7 +1099,7 @@ func ParseKiroSQLite(dbPath string) ([]apitypes.UsageEvent, error) {
 				if v := secs*1000 + nanos/1_000_000; v > 0 && v <= 3600*1000 {
 					ttftMs = v
 				}
-			} else if v := maxZero(firstInt64Field(rm, "time_to_first_chunk_ms", "ttft_ms")); v > 0 && v <= 3600*1000 {
+			} else if v := maxZero(firstInt64Field(rm, "time_to_first_chunk", "time_to_first_chunk_ms", "ttft_ms")); v > 0 && v <= 3600*1000 {
 				ttftMs = v
 			}
 			if durMs > 0 && ttftMs > 0 && durMs > ttftMs {

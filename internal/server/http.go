@@ -229,16 +229,19 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 新版本重启后首次心跳上报时，核对并自动推进处于 awaiting_online 的升级任务为完成。
+	// 仅使用本次心跳显式携带的版本/SHA256，避免从 machines 表回填旧值导致误判或覆盖新版本校验。
 	upgradeConfirmed := false
-	if confirmedCmd, ok := s.Store.ConfirmSelfUpdateOnline(req.MachineID, version, binarySHA, time.Now().UTC()); ok && confirmedCmd != nil {
-		upgradeConfirmed = true
-		s.log().Info("远程升级新版本已上线确认",
-			"设备标识", req.MachineID,
-			"命令标识", confirmedCmd.ID,
-			"版本", version,
-		)
-		s.broadcastCommand(*confirmedCmd)
-		s.notifyMonitorCommands(req.MachineID)
+	if strings.TrimSpace(req.Version) != "" || strings.TrimSpace(req.BinarySHA256) != "" {
+		if confirmedCmd, ok := s.Store.ConfirmSelfUpdateOnline(req.MachineID, req.Version, req.BinarySHA256, time.Now().UTC()); ok && confirmedCmd != nil {
+			upgradeConfirmed = true
+			s.log().Info("远程升级新版本已上线确认",
+				"设备标识", req.MachineID,
+				"命令标识", confirmedCmd.ID,
+				"版本", req.Version,
+			)
+			s.broadcastCommand(*confirmedCmd)
+			s.notifyMonitorCommands(req.MachineID)
+		}
 	}
 
 	versionChanged := (version != "" && version != prevVersion) || (binarySHA != "" && binarySHA != prevBinarySHA)
@@ -459,7 +462,7 @@ func (s *Server) handleCommandsList(w http.ResponseWriter, r *http.Request) {
 	}
 	if raw := strings.TrimSpace(r.URL.Query().Get("recent_sec")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			q.RecentSec = n
+			q.RecentSec = store.ClampCommandRecentSec(n)
 		}
 	}
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
@@ -492,6 +495,13 @@ func (s *Server) handleBatchUpgrade(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "too many targets (max 100)")
 		return
 	}
+	// 先校验所有目标的 download_url 白名单，任一非法即整体返回 400，避免部分入队或静默跳过。
+	for _, t := range req.Targets {
+		if err := store.ValidateReleaseDownloadURL(t.DownloadURL); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+	}
 
 	seen := make(map[string]struct{}, len(req.Targets))
 	commands := make([]apitypes.MachineCommand, 0, len(req.Targets))
@@ -516,7 +526,7 @@ func (s *Server) handleBatchUpgrade(w http.ResponseWriter, r *http.Request) {
 			Type: apitypes.CommandTypeSelfUpdate,
 			Payload: apitypes.CommandPayload{
 				TargetVersion: ver,
-				DownloadURL:   strings.TrimSpace(t.DownloadURL),
+				DownloadURL:   t.DownloadURL,
 				SHA256:        strings.TrimSpace(t.SHA256),
 			},
 		}
@@ -841,16 +851,23 @@ func (s *Server) handleUsageInsight(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
 		return
 	}
+	const maxInsightSpan = 366 * 24 * time.Hour
+
 	qv := r.URL.Query()
 	kind := strings.ToLower(strings.TrimSpace(qv.Get("kind")))
-	if kind == "" {
+	switch kind {
+	case "model", "agent", "project", "machine", "day", "rhythm", "mover":
+	case "":
 		writeErr(w, http.StatusBadRequest, "invalid_query", "kind required")
+		return
+	default:
+		writeErr(w, http.StatusBadRequest, "invalid_query", "invalid kind (use model|agent|project|machine|day|rhythm|mover)")
 		return
 	}
 	q := apitypes.UsageInsightQuery{
 		Kind:      kind,
 		Key:       strings.TrimSpace(qv.Get("key")),
-		MoverDim:  strings.TrimSpace(qv.Get("mover_dim")),
+		MoverDim:  strings.ToLower(strings.TrimSpace(qv.Get("mover_dim"))),
 		Weekday:   -1,
 		Hour:      -1,
 		MachineID: strings.TrimSpace(qv.Get("machine_id")),
@@ -859,6 +876,21 @@ func (s *Server) handleUsageInsight(w http.ResponseWriter, r *http.Request) {
 	if kind != "rhythm" && q.Key == "" {
 		writeErr(w, http.StatusBadRequest, "invalid_query", "key required")
 		return
+	}
+	if kind == "day" {
+		d, err := time.Parse("2006-01-02", q.Key)
+		if err != nil || d.Format("2006-01-02") != q.Key {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid day key (use YYYY-MM-DD)")
+			return
+		}
+	}
+	if kind == "mover" && q.MoverDim != "" {
+		switch q.MoverDim {
+		case "model", "agent", "project", "machine":
+		default:
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid mover_dim (use model|agent|project|machine)")
+			return
+		}
 	}
 	if raw := strings.TrimSpace(qv.Get("weekday")); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -907,6 +939,30 @@ func (s *Server) handleUsageInsight(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		q.PrevTo = t
+	}
+	if !q.From.IsZero() && !q.To.IsZero() {
+		if q.To.Before(q.From) {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "to must be >= from")
+			return
+		}
+		if q.To.Sub(q.From) > maxInsightSpan {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "time range too large (max 366 days)")
+			return
+		}
+	}
+	if q.PrevFrom.IsZero() != q.PrevTo.IsZero() {
+		writeErr(w, http.StatusBadRequest, "invalid_query", "prev_from and prev_to must both be specified")
+		return
+	}
+	if !q.PrevFrom.IsZero() && !q.PrevTo.IsZero() {
+		if q.PrevTo.Before(q.PrevFrom) {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "prev_to must be >= prev_from")
+			return
+		}
+		if q.PrevTo.Sub(q.PrevFrom) > maxInsightSpan {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "previous time range too large (max 366 days)")
+			return
+		}
 	}
 	if raw := strings.TrimSpace(qv.Get("tz_offset_min")); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -1227,6 +1283,14 @@ func (s *Server) handleMonitorWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) expireAndBroadcastCommands(now time.Time) int {
+	expired := s.Store.ExpireCommandsReturning(now)
+	for _, cmd := range expired {
+		s.broadcastCommand(cmd)
+	}
+	return len(expired)
+}
+
 // RunCleanupLoop periodically cleans history, marks stale machines offline, and expires stale commands.
 func (s *Server) RunCleanupLoop(stop <-chan struct{}, every time.Duration, historyTTLSec int64, historyMax int, machineOfflineSec int64) {
 	if every <= 0 {
@@ -1241,9 +1305,7 @@ func (s *Server) RunCleanupLoop(stop <-chan struct{}, every time.Duration, histo
 		case <-stop:
 			return
 		case <-cmdTick.C:
-			for _, expired := range s.Store.ExpireCommandsReturning(time.Now().UTC()) {
-				s.broadcastCommand(expired)
-			}
+			s.expireAndBroadcastCommands(time.Now().UTC())
 		case <-t.C:
 			del, off := s.Store.Cleanup(historyTTLSec, historyMax, machineOfflineSec)
 			if del > 0 || off > 0 {
@@ -1254,9 +1316,17 @@ func (s *Server) RunCleanupLoop(stop <-chan struct{}, every time.Duration, histo
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		slog.Default().Error("JSON 响应序列化失败", "status", status, "error", err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"code":"internal_error","message":"failed to encode JSON response"}}` + "\n"))
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(append(data, '\n'))
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {

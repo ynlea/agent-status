@@ -211,16 +211,222 @@ class _InsightMiniTrendChartState extends State<InsightMiniTrendChart> {
   }
 }
 
-class _DualTrendPoint {
-  const _DualTrendPoint({
+class DualTrendPoint {
+  const DualTrendPoint({
     required this.label,
     required this.curr,
     required this.prev,
+    this.prevLabel = '',
   });
 
   final String label;
+  final String prevLabel;
   final double curr;
   final double prev;
+}
+
+DateTime? _parseInsightBucketSlot(String rawKey, bool byHour) {
+  final k = rawKey.trim();
+  if (k.length < 10) return null;
+  final y = int.tryParse(k.substring(0, 4));
+  final m = int.tryParse(k.substring(5, 7));
+  final d = int.tryParse(k.substring(8, 10));
+  if (y == null || m == null || d == null) return null;
+  if (!byHour) {
+    return DateTime.utc(y, m, d);
+  }
+  if (k.length < 13) return DateTime.utc(y, m, d);
+  final h = int.tryParse(k.substring(11, 13));
+  if (h == null) return null;
+  return DateTime.utc(y, m, d, h);
+}
+
+DateTime _floorInsightSlot(DateTime dt, bool byHour) {
+  final local = dt.toLocal();
+  return DateTime.utc(
+    local.year,
+    local.month,
+    local.day,
+    byHour ? local.hour : 0,
+  );
+}
+
+int _insightSlotDiff(DateTime start, DateTime end, bool byHour) {
+  final diff = end.difference(start);
+  return byHour ? diff.inHours : diff.inDays;
+}
+
+DateTime _addInsightSlots(DateTime base, int count, bool byHour) {
+  return base.add(byHour ? Duration(hours: count) : Duration(days: count));
+}
+
+String _formatInsightSlotLabel(
+  DateTime slot, {
+  required bool byHour,
+  required bool multiDayHour,
+}) {
+  final mm = slot.month.toString().padLeft(2, '0');
+  final dd = slot.day.toString().padLeft(2, '0');
+  if (byHour) {
+    final hh = slot.hour.toString().padLeft(2, '0');
+    return multiDayHour ? '$mm-$dd $hh:00' : '$hh:00';
+  }
+  return '$mm-$dd';
+}
+
+/// 将稀疏的本期与上期趋势桶按相对时间槽位（天/小时偏移）对齐：
+/// - 两条曲线按各自周期起点的偏移量一一对齐，缺失桶自动补 0
+/// - X 轴始终按本期时间单调递增，不会因上期桶数更多而回跳到上期日期
+List<DualTrendPoint> alignDualComparePoints({
+  required List<UsageBreakdownGroup> current,
+  required List<UsageBreakdownGroup> previous,
+  required bool byHour,
+  bool byCost = false,
+  DateTime? currentFrom,
+  DateTime? currentTo,
+  DateTime? previousFrom,
+  DateTime? previousTo,
+}) {
+  double valOf(UsageMetrics? m) {
+    if (m == null) return 0;
+    return byCost ? (m.estimatedCostUsd ?? 0) : m.realUsage.toDouble();
+  }
+
+  if (current.isEmpty && previous.isEmpty) return const [];
+
+  final currMap = <DateTime, double>{};
+  final prevMap = <DateTime, double>{};
+  DateTime? cMin;
+  DateTime? cMax;
+  DateTime? pMin;
+  DateTime? pMax;
+
+  for (final g in current) {
+    final slot = _parseInsightBucketSlot(g.key, byHour);
+    if (slot == null) continue;
+    currMap[slot] = (currMap[slot] ?? 0) + valOf(g.metrics);
+    if (cMin == null || slot.isBefore(cMin)) cMin = slot;
+    if (cMax == null || slot.isAfter(cMax)) cMax = slot;
+  }
+  for (final g in previous) {
+    final slot = _parseInsightBucketSlot(g.key, byHour);
+    if (slot == null) continue;
+    prevMap[slot] = (prevMap[slot] ?? 0) + valOf(g.metrics);
+    if (pMin == null || slot.isBefore(pMin)) pMin = slot;
+    if (pMax == null || slot.isAfter(pMax)) pMax = slot;
+  }
+
+  // 兜底：若键值均非标准日期/小时格式，保持单调编号而不倒跳。
+  if (currMap.isEmpty && prevMap.isEmpty) {
+    final len = math.max(current.length, previous.length);
+    return [
+      for (var i = 0; i < len; i++)
+        DualTrendPoint(
+          label: i < current.length ? current[i].key : '#${i + 1}',
+          prevLabel: i < previous.length ? previous[i].key : '',
+          curr: i < current.length ? valOf(current[i].metrics) : 0,
+          prev: i < previous.length ? valOf(previous[i].metrics) : 0,
+        ),
+    ];
+  }
+
+  late DateTime currStart;
+  if (currentFrom != null) {
+    currStart = _floorInsightSlot(currentFrom, byHour);
+    if (cMin != null && cMin.isBefore(currStart)) {
+      currStart = cMin;
+    }
+  } else if (cMin != null) {
+    currStart = cMin;
+  } else {
+    // 仅有上期数据时，将 X 轴顺延至上期之后的相邻周期，避免回跳旧日期。
+    currStart = _addInsightSlots(pMax!, 1, byHour);
+  }
+
+  late DateTime prevStart;
+  if (previousFrom != null) {
+    prevStart = _floorInsightSlot(previousFrom, byHour);
+    if (pMin != null && pMin.isBefore(prevStart)) {
+      prevStart = pMin;
+    }
+  } else if (pMin != null) {
+    if (currentFrom != null && currentTo != null) {
+      final expectedSpan = math.max(
+        1,
+        _insightSlotDiff(
+              _floorInsightSlot(currentFrom, byHour),
+              _floorInsightSlot(currentTo, byHour),
+              byHour,
+            ) +
+            1,
+      );
+      final shifted = _addInsightSlots(currStart, -expectedSpan, byHour);
+      final prevWindowEnd = _addInsightSlots(currStart, -1, byHour);
+      if (!pMin.isBefore(shifted) && !pMax!.isAfter(prevWindowEnd)) {
+        prevStart = shifted;
+      } else {
+        prevStart = pMin;
+      }
+    } else {
+      prevStart = pMin;
+    }
+  } else {
+    prevStart = currStart;
+  }
+
+  var slotCount = 1;
+  if (currentTo != null) {
+    final diff = _insightSlotDiff(
+      currStart,
+      _floorInsightSlot(currentTo, byHour),
+      byHour,
+    );
+    if (diff + 1 > slotCount) slotCount = diff + 1;
+  }
+  if (cMax != null) {
+    final diff = _insightSlotDiff(currStart, cMax, byHour);
+    if (diff + 1 > slotCount) slotCount = diff + 1;
+  }
+  if (previousFrom != null && previousTo != null) {
+    final diff = _insightSlotDiff(
+      prevStart,
+      _floorInsightSlot(previousTo, byHour),
+      byHour,
+    );
+    if (diff + 1 > slotCount) slotCount = diff + 1;
+  }
+  if (pMax != null) {
+    final diff = _insightSlotDiff(prevStart, pMax, byHour);
+    if (diff + 1 > slotCount) slotCount = diff + 1;
+  }
+
+  final maxSlots = byHour ? 96 : 180;
+  slotCount = slotCount.clamp(1, maxSlots);
+  final multiDayHour = byHour && slotCount > 24;
+
+  return [
+    for (var i = 0; i < slotCount; i++)
+      () {
+        final cSlot = _addInsightSlots(currStart, i, byHour);
+        final pSlot = _addInsightSlots(prevStart, i, byHour);
+        return DualTrendPoint(
+          label: _formatInsightSlotLabel(
+            cSlot,
+            byHour: byHour,
+            multiDayHour: multiDayHour,
+          ),
+          prevLabel: prevMap.isNotEmpty || previousFrom != null
+              ? _formatInsightSlotLabel(
+                  pSlot,
+                  byHour: byHour,
+                  multiDayHour: multiDayHour,
+                )
+              : '',
+          curr: currMap[cSlot] ?? 0,
+          prev: prevMap[pSlot] ?? 0,
+        );
+      }(),
+  ];
 }
 
 /// 周期异动「本期对比上期」双线重叠折线图（实线=本期，虚线=上期）。
@@ -230,11 +436,19 @@ class InsightDualCompareChart extends StatefulWidget {
     required this.current,
     required this.previous,
     required this.byHour,
+    this.currentFrom,
+    this.currentTo,
+    this.previousFrom,
+    this.previousTo,
   });
 
   final List<UsageBreakdownGroup> current;
   final List<UsageBreakdownGroup> previous;
   final bool byHour;
+  final DateTime? currentFrom;
+  final DateTime? currentTo;
+  final DateTime? previousFrom;
+  final DateTime? previousTo;
 
   @override
   State<InsightDualCompareChart> createState() =>
@@ -244,43 +458,17 @@ class InsightDualCompareChart extends StatefulWidget {
 class _InsightDualCompareChartState extends State<InsightDualCompareChart> {
   bool _byCost = false;
 
-  double _val(UsageMetrics? m) {
-    if (m == null) return 0;
-    return _byCost ? (m.estimatedCostUsd ?? 0) : m.realUsage.toDouble();
-  }
-
-  List<_DualTrendPoint> _align() {
-    final len = math.max(widget.current.length, widget.previous.length);
-    if (len == 0) return const [];
-    final out = <_DualTrendPoint>[];
-    for (var i = 0; i < len; i++) {
-      final cg = i < widget.current.length ? widget.current[i] : null;
-      final pg = i < widget.previous.length ? widget.previous[i] : null;
-      var label = '#${i + 1}';
-      if (cg != null) {
-        final k = cg.key;
-        if (widget.byHour && k.length >= 13) {
-          label = '${k.substring(11, 13)}:00';
-        } else if (k.length >= 10) {
-          label = k.substring(5, 10);
-        } else {
-          label = k;
-        }
-      } else if (pg != null) {
-        final k = pg.key;
-        label = widget.byHour && k.length >= 13
-            ? '${k.substring(11, 13)}:00'
-            : (k.length >= 10 ? k.substring(5, 10) : k);
-      }
-      out.add(
-        _DualTrendPoint(
-          label: label,
-          curr: _val(cg?.metrics),
-          prev: _val(pg?.metrics),
-        ),
-      );
-    }
-    return out;
+  List<DualTrendPoint> _align() {
+    return alignDualComparePoints(
+      current: widget.current,
+      previous: widget.previous,
+      byHour: widget.byHour,
+      byCost: _byCost,
+      currentFrom: widget.currentFrom,
+      currentTo: widget.currentTo,
+      previousFrom: widget.previousFrom,
+      previousTo: widget.previousTo,
+    );
   }
 
   @override
@@ -362,10 +550,14 @@ class _InsightDualCompareChartState extends State<InsightDualCompareChart> {
                   borderColor: c.hairline,
                   borderWidth: 1,
                   builder: (dynamic data, _, __, ___, ____) {
-                    final p = data as _DualTrendPoint;
+                    final p = data as DualTrendPoint;
                     String fmt(double v) => _byCost
                         ? formatUsd(v)
                         : formatTokens(v.round(), empty: '0');
+                    final headerLabel =
+                        p.prevLabel.isNotEmpty && p.prevLabel != p.label
+                            ? '本期 ${p.label} · 上期 ${p.prevLabel}'
+                            : p.label;
                     return Padding(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 10,
@@ -376,7 +568,7 @@ class _InsightDualCompareChartState extends State<InsightDualCompareChart> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            p.label,
+                            headerLabel,
                             style: TextStyle(
                               fontSize: 11,
                               color: c.textTertiary,
@@ -407,8 +599,8 @@ class _InsightDualCompareChartState extends State<InsightDualCompareChart> {
                     );
                   },
                 ),
-                series: <CartesianSeries<_DualTrendPoint, String>>[
-                  SplineAreaSeries<_DualTrendPoint, String>(
+                series: <CartesianSeries<DualTrendPoint, String>>[
+                  SplineAreaSeries<DualTrendPoint, String>(
                     name: '本期',
                     dataSource: pts,
                     xValueMapper: (p, _) => p.label,
@@ -419,7 +611,7 @@ class _InsightDualCompareChartState extends State<InsightDualCompareChart> {
                     splineType: SplineType.monotonic,
                     animationDuration: 360,
                   ),
-                  SplineSeries<_DualTrendPoint, String>(
+                  SplineSeries<DualTrendPoint, String>(
                     name: '上期',
                     dataSource: pts,
                     xValueMapper: (p, _) => p.label,

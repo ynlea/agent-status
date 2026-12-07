@@ -4,10 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -310,4 +313,248 @@ func TestPairAndWriteConfig(t *testing.T) {
 	if _, err := monitor.PairAndWriteConfig(cfgPath, ts.URL, tok, "edge-01", "边缘节点"); err == nil {
 		t.Fatalf("expected error on reused pairing token")
 	}
+}
+
+func TestSelfUpdateDownloadURLSecurity(t *testing.T) {
+	goodBin := []byte("VALID-EXTERNAL-BINARY-v2.0.0\n")
+	goodSumArr := sha256.Sum256(goodBin)
+	goodSHA := hex.EncodeToString(goodSumArr[:])
+	forgedSHA := strings.Repeat("a", 64)
+
+	var extAuthMu sync.Mutex
+	var extAuthSeen []string
+	extHTTPS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		extAuthMu.Lock()
+		extAuthSeen = append(extAuthSeen, r.Header.Get("Authorization"))
+		extAuthMu.Unlock()
+		// 外部服务故意伪造 X-Content-SHA256，验证监测端既不信任它也不携带 Authorization。
+		w.Header().Set("X-Content-SHA256", forgedSHA)
+		w.Header().Set("X-Release-Version", "v9.9.9-forged")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(goodBin)
+	}))
+	defer extHTTPS.Close()
+
+	extHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("plain HTTP external download_url must never be contacted: %s", r.URL.String())
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(goodBin)
+	}))
+	defer extHTTP.Close()
+
+	runOneCmd := func(t *testing.T, serverHandler http.Handler, payload apitypes.CommandPayload) (apitypes.CommandResultRequest, []byte) {
+		t.Helper()
+		var (
+			resMu   sync.Mutex
+			resDone = make(chan apitypes.CommandResultRequest, 1)
+			pulled  atomic.Bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/api/v1/commands/pull":
+				if pulled.Swap(true) {
+					_ = json.NewEncoder(w).Encode(apitypes.CommandsPullResponse{Commands: []apitypes.MachineCommand{}})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(apitypes.CommandsPullResponse{
+					Commands: []apitypes.MachineCommand{{
+						ID:        "cmd-sec-1",
+						MachineID: "m-sec",
+						App:       apitypes.CommandAppMonitor,
+						Type:      apitypes.CommandTypeSelfUpdate,
+						Payload:   payload,
+					}},
+				})
+				return
+			case strings.HasSuffix(r.URL.Path, "/progress"):
+				w.WriteHeader(http.StatusOK)
+				return
+			case strings.HasSuffix(r.URL.Path, "/result"):
+				var req apitypes.CommandResultRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				resMu.Lock()
+				select {
+				case resDone <- req:
+				default:
+				}
+				resMu.Unlock()
+				w.WriteHeader(http.StatusOK)
+				return
+			default:
+				if serverHandler != nil {
+					serverHandler.ServeHTTP(w, r)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		workDir := t.TempDir()
+		fakeExe := filepath.Join(workDir, "agent-status-monitor")
+		orig := []byte("ORIGINAL-BIN\n")
+		if err := os.WriteFile(fakeExe, orig, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := &monitor.Config{
+			ServerURL:      srv.URL,
+			Key:            "super-secret-api-key",
+			MachineID:      "m-sec",
+			MachineName:    "SecBox",
+			CommandPollSec: 1,
+		}
+		rep := monitor.NewReporter(cfg)
+		// 复用 TLS 测试服务端 Transport 以便验证 HTTPS 外部地址。
+		rep.Client = &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: extHTTPS.Client().Transport,
+		}
+		cc := &monitor.CommandController{
+			Cfg:                       cfg,
+			Rep:                       rep,
+			SelfUpdateExecPath:        fakeExe,
+			SelfUpdatePrecheckForTest: func(string) error { return nil },
+		}
+		stop := make(chan struct{})
+		go cc.RunLoop(stop)
+		defer close(stop)
+
+		select {
+		case res := <-resDone:
+			finalBytes, _ := os.ReadFile(fakeExe)
+			return res, finalBytes
+		case <-time.After(6 * time.Second):
+			t.Fatalf("timeout waiting for command result")
+			return apitypes.CommandResultRequest{}, nil
+		}
+	}
+
+	t.Run("rejects_external_http", func(t *testing.T) {
+		res, bin := runOneCmd(t, nil, apitypes.CommandPayload{
+			DownloadURL: extHTTP.URL + "/monitor.bin",
+			SHA256:      goodSHA,
+		})
+		if res.Status != apitypes.CommandStatusFailed {
+			t.Fatalf("expected failed for external http://, got %+v", res)
+		}
+		if string(bin) != "ORIGINAL-BIN\n" {
+			t.Fatalf("binary must remain unchanged")
+		}
+	})
+
+	t.Run("rejects_external_https_without_payload_sha256", func(t *testing.T) {
+		res, bin := runOneCmd(t, nil, apitypes.CommandPayload{
+			DownloadURL: extHTTPS.URL + "/monitor.bin",
+		})
+		if res.Status != apitypes.CommandStatusFailed {
+			t.Fatalf("expected failed when external https lacks payload.SHA256, got %+v", res)
+		}
+		if string(bin) != "ORIGINAL-BIN\n" {
+			t.Fatalf("binary must remain unchanged")
+		}
+	})
+
+	t.Run("external_https_with_payload_sha256_strips_auth_and_ignores_header_sha", func(t *testing.T) {
+		extAuthMu.Lock()
+		extAuthSeen = nil
+		extAuthMu.Unlock()
+
+		res, bin := runOneCmd(t, nil, apitypes.CommandPayload{
+			DownloadURL:   extHTTPS.URL + "/monitor.bin",
+			TargetVersion: "v2.0.0",
+			SHA256:        goodSHA,
+		})
+		if res.Status != apitypes.CommandStatusSucceeded {
+			t.Fatalf("expected succeeded for external https with explicit sha256, got %+v", res)
+		}
+		if string(bin) != string(goodBin) {
+			t.Fatalf("expected replaced binary")
+		}
+		extAuthMu.Lock()
+		seen := append([]string(nil), extAuthSeen...)
+		extAuthMu.Unlock()
+		if len(seen) == 0 {
+			t.Fatalf("expected external https server to receive request")
+		}
+		for _, hdr := range seen {
+			if hdr != "" {
+				t.Fatalf("API key leaked to external host in Authorization header: %q", hdr)
+			}
+		}
+	})
+
+	t.Run("same_origin_release_download_sends_auth_and_trusts_header_sha", func(t *testing.T) {
+		var gotAuth string
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/releases/download" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			gotAuth = r.Header.Get("Authorization")
+			w.Header().Set("X-Content-SHA256", goodSHA)
+			w.Header().Set("X-Release-Version", "v2.0.0")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(goodBin)
+		})
+		res, bin := runOneCmd(t, handler, apitypes.CommandPayload{
+			DownloadURL: "/api/v1/releases/download?version=v2.0.0",
+		})
+		if res.Status != apitypes.CommandStatusSucceeded {
+			t.Fatalf("expected succeeded for same-origin release download, got %+v", res)
+		}
+		if gotAuth != "Bearer super-secret-api-key" {
+			t.Fatalf("expected Authorization header on same-origin release download, got %q", gotAuth)
+		}
+		if string(bin) != string(goodBin) {
+			t.Fatalf("expected replaced binary")
+		}
+	})
+
+	t.Run("rejects_same_origin_path_traversal_and_protocol_relative", func(t *testing.T) {
+		for _, badURL := range []string{
+			"//evil.example/api/v1/releases/download?v=1",
+			"/api/v1/releases/download/../../other",
+			"/api/v1/other",
+		} {
+			res, _ := runOneCmd(t, nil, apitypes.CommandPayload{
+				DownloadURL: badURL,
+			})
+			if res.Status != apitypes.CommandStatusFailed {
+				t.Fatalf("expected failed for bad download_url %q, got %+v", badURL, res)
+			}
+		}
+	})
+
+	t.Run("redirect_to_external_strips_auth_and_distrusts_header_sha", func(t *testing.T) {
+		extAuthMu.Lock()
+		extAuthSeen = nil
+		extAuthMu.Unlock()
+
+		redirHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, extHTTPS.URL+"/redirected.bin", http.StatusFound)
+		})
+		// Without payload.SHA256, redirect to external host must fail (cannot trust external X-Content-SHA256).
+		resFail, _ := runOneCmd(t, redirHandler, apitypes.CommandPayload{
+			DownloadURL: "/api/v1/releases/download?version=v2.0.0",
+		})
+		if resFail.Status != apitypes.CommandStatusFailed {
+			t.Fatalf("expected failed when redirected externally without payload.SHA256, got %+v", resFail)
+		}
+		// With explicit payload.SHA256, redirect to HTTPS succeeds while stripping Authorization.
+		resOK, _ := runOneCmd(t, redirHandler, apitypes.CommandPayload{
+			DownloadURL: "/api/v1/releases/download?version=v2.0.0",
+			SHA256:      goodSHA,
+		})
+		if resOK.Status != apitypes.CommandStatusSucceeded {
+			t.Fatalf("expected succeeded when redirected to external https with payload.SHA256, got %+v", resOK)
+		}
+		extAuthMu.Lock()
+		seen := append([]string(nil), extAuthSeen...)
+		extAuthMu.Unlock()
+		for _, hdr := range seen {
+			if hdr != "" {
+				t.Fatalf("Authorization leaked across redirect to external host: %q", hdr)
+			}
+		}
+	})
 }

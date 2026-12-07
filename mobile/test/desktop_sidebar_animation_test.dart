@@ -132,4 +132,66 @@ void main() {
       expect(tester.getSize(homeFinder).width, closeTo(1211.0, 0.5));
     },
   );
+
+  testWidgets(
+    'Offstage tabs exclude keyboard focus and semantics while hidden',
+    (tester) async {
+      await pumpDesktopApp(tester);
+
+      final homeFinder = find.byType(HomePage, skipOffstage: false);
+      final homeFocusBefore = tester.widget<ExcludeFocus>(
+        find.ancestor(
+          of: homeFinder,
+          matching: find.byType(ExcludeFocus),
+        ).first,
+      );
+      final homeSemanticsBefore = tester.widget<ExcludeSemantics>(
+        find.ancestor(
+          of: homeFinder,
+          matching: find.byType(ExcludeSemantics),
+        ).first,
+      );
+      expect(homeFocusBefore.excluding, isFalse);
+      expect(homeSemanticsBefore.excluding, isFalse);
+
+      // 切换到「设备」页：隐藏的「总览」分支同时排除焦点与语义，当前「设备」分支保持可达
+      await tester.tap(find.text('设备'));
+      await tester.pumpAndSettle();
+
+      final homeFocusHidden = tester.widget<ExcludeFocus>(
+        find
+            .ancestor(
+              of: homeFinder,
+              matching: find.byType(ExcludeFocus, skipOffstage: false),
+            )
+            .first,
+      );
+      final homeSemanticsHidden = tester.widget<ExcludeSemantics>(
+        find
+            .ancestor(
+              of: homeFinder,
+              matching: find.byType(ExcludeSemantics, skipOffstage: false),
+            )
+            .first,
+      );
+      expect(homeFocusHidden.excluding, isTrue);
+      expect(homeSemanticsHidden.excluding, isTrue);
+
+      final devicesFinder = find.byType(DevicesPage);
+      final devicesFocus = tester.widget<ExcludeFocus>(
+        find.ancestor(
+          of: devicesFinder,
+          matching: find.byType(ExcludeFocus),
+        ).first,
+      );
+      final devicesSemantics = tester.widget<ExcludeSemantics>(
+        find.ancestor(
+          of: devicesFinder,
+          matching: find.byType(ExcludeSemantics),
+        ).first,
+      );
+      expect(devicesFocus.excluding, isFalse);
+      expect(devicesSemantics.excluding, isFalse);
+    },
+  );
 }

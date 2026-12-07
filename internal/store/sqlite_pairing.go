@@ -51,19 +51,18 @@ func (s *SQLiteStore) CreatePairingToken(ttl time.Duration, label string) (strin
 	now := time.Now().UTC()
 	exp := now.Add(ttl)
 	hash := hashPairingToken(raw)
-	label = strings.TrimSpace(label)
-	if len(label) > 120 {
-		label = label[:120]
-	}
+	label = truncateUTF8Bytes(strings.TrimSpace(label), 120)
 
 	// 顺手清理早已过期或已使用的旧令牌，保持表轻量。
-	_, _ = s.db.Exec(`DELETE FROM pairing_tokens WHERE expires_at < ? OR (used_at != '' AND used_at < ?)`,
-		now.Format(time.RFC3339Nano), now.Add(-24*time.Hour).Format(time.RFC3339Nano))
+	nowStr := formatSQLiteTime(now)
+	oldCut := formatSQLiteTime(now.Add(-24 * time.Hour))
+	_, _ = s.db.Exec(`DELETE FROM pairing_tokens WHERE `+sqliteNormTSExpr("expires_at")+` < ? OR (used_at != '' AND `+sqliteNormTSExpr("used_at")+` < ?)`,
+		nowStr, oldCut)
 
 	_, err = s.db.Exec(`
 INSERT INTO pairing_tokens(token_hash, label, created_at, expires_at, used_at, used_machine_id)
 VALUES(?, ?, ?, ?, '', '')`,
-		hash, label, now.Format(time.RFC3339Nano), exp.Format(time.RFC3339Nano))
+		hash, label, nowStr, formatSQLiteTime(exp))
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -77,14 +76,15 @@ func (s *SQLiteStore) ConsumePairingToken(rawToken, machineID string) (bool, err
 	}
 	now := time.Now().UTC()
 	hash := hashPairingToken(rawToken)
+	nowStr := formatSQLiteTime(now)
 	res, err := s.db.Exec(`
 UPDATE pairing_tokens
 SET used_at = ?, used_machine_id = ?
-WHERE token_hash = ? AND used_at = '' AND expires_at > ?`,
-		now.Format(time.RFC3339Nano),
+WHERE token_hash = ? AND used_at = '' AND `+sqliteNormTSExpr("expires_at")+` > ?`,
+		nowStr,
 		strings.TrimSpace(machineID),
 		hash,
-		now.Format(time.RFC3339Nano),
+		nowStr,
 	)
 	if err != nil {
 		return false, err

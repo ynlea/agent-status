@@ -1,8 +1,10 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -22,23 +24,6 @@ func (s *SQLiteStore) EnqueueCommand(machineID string, req apitypes.EnqueueComma
 	req.App = apitypes.CommandAppMonitor
 
 	now := time.Now().UTC()
-	_ = s.ExpireCommands(now)
-
-	if req.Type == apitypes.CommandTypeSelfUpdate {
-		row := s.db.QueryRow(`
-SELECT `+commandSelectCols+`
-FROM machine_commands
-WHERE machine_id=? AND type=? AND status IN (?, ?)
-ORDER BY created_at DESC
-LIMIT 1`,
-			machineID, apitypes.CommandTypeSelfUpdate,
-			apitypes.CommandStatusQueued, apitypes.CommandStatusRunning,
-		)
-		if existing, err := scanCommandFull(row); err == nil {
-			return existing, ErrUpgradeInProgress
-		}
-	}
-
 	upd := now
 	cmd := apitypes.MachineCommand{
 		ID:        newCommandID(),
@@ -58,13 +43,56 @@ LIMIT 1`,
 	if err != nil {
 		return apitypes.MachineCommand{}, err
 	}
-	nowStr := now.Format(time.RFC3339Nano)
-	_, err = s.db.Exec(`
+	nowStr := formatSQLiteTime(now)
+
+	var existingActive apitypes.MachineCommand
+	err = s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		if req.Type == apitypes.CommandTypeSelfUpdate {
+			row := conn.QueryRowContext(ctx, `
+SELECT `+commandSelectCols+`
+FROM machine_commands
+WHERE machine_id=? AND type=? AND status IN (?, ?)
+ORDER BY created_at DESC
+LIMIT 1`,
+				machineID, apitypes.CommandTypeSelfUpdate,
+				apitypes.CommandStatusQueued, apitypes.CommandStatusRunning,
+			)
+			if existing, scanErr := scanCommandFull(row); scanErr == nil {
+				if expired, reason := commandTimedOut(existing, now); expired {
+					stageMsg := existing.StageMessage
+					if reason == "queued timeout" {
+						stageMsg = "等待设备响应超时"
+					} else {
+						stageMsg = reason
+					}
+					if _, uErr := conn.ExecContext(ctx, `
+UPDATE machine_commands
+SET status=?, stage_message=?, error_message=?, finished_at=?, updated_at=?, lease_until=NULL
+WHERE id=? AND status=?`,
+						apitypes.CommandStatusTimedOut, stageMsg, reason, nowStr, nowStr, existing.ID, existing.Status,
+					); uErr != nil {
+						return uErr
+					}
+				} else {
+					existingActive = existing
+					return ErrUpgradeInProgress
+				}
+			} else if scanErr != sql.ErrNoRows {
+				return scanErr
+			}
+		}
+
+		_, execErr := conn.ExecContext(ctx, `
 INSERT INTO machine_commands(
   id, machine_id, app, type, payload_json, status, stage, stage_message, progress, error_message, created_at, updated_at
 ) VALUES(?,?,?,?,?,?,?,?,0,'',?,?)`,
-		cmd.ID, cmd.MachineID, cmd.App, cmd.Type, string(raw), cmd.Status, cmd.Stage, cmd.StageMessage, nowStr, nowStr)
+			cmd.ID, cmd.MachineID, cmd.App, cmd.Type, string(raw), cmd.Status, cmd.Stage, cmd.StageMessage, nowStr, nowStr)
+		return execErr
+	})
 	if err != nil {
+		if errors.Is(err, ErrUpgradeInProgress) {
+			return existingActive, ErrUpgradeInProgress
+		}
 		return apitypes.MachineCommand{}, err
 	}
 	return cmd, nil
@@ -122,7 +150,7 @@ LIMIT ?`, machineID, apitypes.CommandStatusQueued, limit)
 		return nil, err
 	}
 
-	nowStr := now.Format(time.RFC3339Nano)
+	nowStr := formatSQLiteTime(now)
 	out := make([]apitypes.MachineCommand, 0, len(pending))
 	for _, cmd := range pending {
 		leaseSec := CommandLeaseSec
@@ -141,7 +169,7 @@ WHERE id=? AND status=?`,
 			cmd.StageMessage,
 			nowStr,
 			nowStr,
-			leaseUntil.Format(time.RFC3339Nano),
+			formatSQLiteTime(leaseUntil),
 			cmd.ID,
 			apitypes.CommandStatusQueued,
 		)
@@ -195,7 +223,7 @@ func (s *SQLiteStore) UpdateCommandProgress(id string, req apitypes.CommandProgr
 		return cmd, nil
 	}
 
-	nowStr := now.Format(time.RFC3339Nano)
+	nowStr := formatSQLiteTime(now)
 	started := cmd.StartedAt
 	if cmd.Status == apitypes.CommandStatusQueued {
 		cmd.Status = apitypes.CommandStatusRunning
@@ -218,14 +246,14 @@ func (s *SQLiteStore) UpdateCommandProgress(id string, req apitypes.CommandProgr
 
 	startedStr := nowStr
 	if cmd.StartedAt != nil {
-		startedStr = cmd.StartedAt.Format(time.RFC3339Nano)
+		startedStr = formatSQLiteTime(*cmd.StartedAt)
 	}
 	_, err = tx.Exec(`
 UPDATE machine_commands
 SET status=?, stage=?, stage_message=?, progress=?, result_json=?, started_at=?, updated_at=?, lease_until=?
 WHERE id=?`,
 		cmd.Status, cmd.Stage, cmd.StageMessage, cmd.Progress, cmd.ResultJSON,
-		startedStr, nowStr, lu.Format(time.RFC3339Nano), id,
+		startedStr, nowStr, formatSQLiteTime(lu), id,
 	)
 	if err != nil {
 		return apitypes.MachineCommand{}, err
@@ -271,15 +299,12 @@ func (s *SQLiteStore) CompleteCommand(id string, req apitypes.CommandResultReque
 		return apitypes.MachineCommand{}, fmt.Errorf("command not completable in status %s", cmd.Status)
 	}
 
-	errMsg := strings.TrimSpace(req.ErrorMessage)
-	if len(errMsg) > 500 {
-		errMsg = errMsg[:500]
-	}
+	errMsg := truncateErrorMessage(req.ErrorMessage)
 	resJSON := cmd.ResultJSON
 	if strings.TrimSpace(req.ResultJSON) != "" {
 		resJSON = truncateResultJSON(req.ResultJSON)
 	}
-	nowStr := now.Format(time.RFC3339Nano)
+	nowStr := formatSQLiteTime(now)
 
 	if shouldDeferSelfUpdateToOnline(cmd, req, resJSON) {
 		lu := now.Add(time.Duration(SelfUpdateAwaitingOnlineSec) * time.Second)
@@ -296,7 +321,7 @@ UPDATE machine_commands
 SET status=?, stage=?, stage_message=?, progress=?, result_json=?, updated_at=?, lease_until=?
 WHERE id=?`,
 			cmd.Status, cmd.Stage, cmd.StageMessage, cmd.Progress, cmd.ResultJSON,
-			nowStr, lu.Format(time.RFC3339Nano), id,
+			nowStr, formatSQLiteTime(lu), id,
 		)
 		if err != nil {
 			return apitypes.MachineCommand{}, err
@@ -368,65 +393,90 @@ func (s *SQLiteStore) ConfirmSelfUpdateOnline(machineID, version, binarySHA stri
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	_ = s.ExpireCommands(now)
 
-	tx, err := s.db.Begin()
-	if err != nil {
-		return nil, false
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	row := tx.QueryRow(`
+	// 快速只读预检：绝大多数心跳并无 awaiting_online 升级任务，避免获取写锁或吞掉超时事件。
+	preRow := s.rdb().QueryRow(`
 SELECT `+commandSelectCols+`
 FROM machine_commands
-WHERE machine_id=? AND type=? AND status=? AND stage IN (?, ?)
+WHERE machine_id=? AND type=? AND status=? AND stage=?
 ORDER BY created_at DESC
 LIMIT 1`,
 		machineID, apitypes.CommandTypeSelfUpdate, apitypes.CommandStatusRunning,
-		apitypes.CommandStageAwaitingOnline, apitypes.CommandStageRestarting,
+		apitypes.CommandStageAwaitingOnline,
 	)
-	cmd, err := scanCommandFull(row)
-	if err != nil {
+	preCmd, preErr := scanCommandFull(preRow)
+	if preErr != nil {
 		return nil, false
 	}
-	if !matchesSelfUpdateTarget(cmd, version, binarySHA) {
+	if expired, _ := runningTimedOut(preCmd, now); expired {
+		return nil, false
+	}
+	if !matchesSelfUpdateTarget(preCmd, version, binarySHA) {
 		return nil, false
 	}
 
-	cmd.Status = apitypes.CommandStatusSucceeded
-	cmd.Stage = apitypes.CommandStageCompleted
-	cmd.Progress = 100
-	ver := strings.TrimSpace(version)
-	if ver != "" {
-		cmd.StageMessage = fmt.Sprintf("新版本 %s 已上线", ver)
-	} else {
-		cmd.StageMessage = "新版本已上线"
-	}
-	nowStr := now.Format(time.RFC3339Nano)
-	_, err = tx.Exec(`
+	var confirmed apitypes.MachineCommand
+	var ok bool
+	err := s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		row := conn.QueryRowContext(ctx, `
+SELECT `+commandSelectCols+`
+FROM machine_commands
+WHERE machine_id=? AND type=? AND status=? AND stage=?
+ORDER BY created_at DESC
+LIMIT 1`,
+			machineID, apitypes.CommandTypeSelfUpdate, apitypes.CommandStatusRunning,
+			apitypes.CommandStageAwaitingOnline,
+		)
+		cmd, err := scanCommandFull(row)
+		if err != nil {
+			return nil
+		}
+		if expired, _ := runningTimedOut(cmd, now); expired {
+			return nil
+		}
+		if !matchesSelfUpdateTarget(cmd, version, binarySHA) {
+			return nil
+		}
+
+		cmd.Status = apitypes.CommandStatusSucceeded
+		cmd.Stage = apitypes.CommandStageCompleted
+		cmd.Progress = 100
+		ver := strings.TrimSpace(version)
+		if ver != "" {
+			cmd.StageMessage = fmt.Sprintf("新版本 %s 已上线", ver)
+		} else {
+			cmd.StageMessage = "新版本已上线"
+		}
+		nowStr := formatSQLiteTime(now)
+		res, err := conn.ExecContext(ctx, `
 UPDATE machine_commands
 SET status=?, stage=?, stage_message=?, progress=?, finished_at=?, updated_at=?, lease_until=NULL
-WHERE id=? AND status=?`,
-		cmd.Status, cmd.Stage, cmd.StageMessage, cmd.Progress, nowStr, nowStr,
-		cmd.ID, apitypes.CommandStatusRunning,
-	)
-	if err != nil {
+WHERE id=? AND status=? AND stage=?`,
+			cmd.Status, cmd.Stage, cmd.StageMessage, cmd.Progress, nowStr, nowStr,
+			cmd.ID, apitypes.CommandStatusRunning, apitypes.CommandStageAwaitingOnline,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			ft := now
+			upd := now
+			cmd.FinishedAt = &ft
+			cmd.UpdatedAt = &upd
+			cmd.LeaseUntil = nil
+			confirmed = cmd
+			ok = true
+		}
+		return nil
+	})
+	if err != nil || !ok {
 		return nil, false
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, false
-	}
-	ft := now
-	upd := now
-	cmd.FinishedAt = &ft
-	cmd.UpdatedAt = &upd
-	cmd.LeaseUntil = nil
-	return &cmd, true
+	return &confirmed, true
 }
 
 func (s *SQLiteStore) GetCommand(id string) (apitypes.MachineCommand, error) {
-	_ = s.ExpireCommands(time.Now().UTC())
-	row := s.db.QueryRow(`
+	row := s.rdb().QueryRow(`
 SELECT `+commandSelectCols+`
 FROM machine_commands WHERE id=?`, id)
 	cmd, err := scanCommandFull(row)
@@ -441,7 +491,6 @@ FROM machine_commands WHERE id=?`, id)
 
 func (s *SQLiteStore) ListCommands(q apitypes.CommandListQuery) []apitypes.MachineCommand {
 	now := time.Now().UTC()
-	_ = s.ExpireCommands(now)
 
 	limit := q.Limit
 	if limit <= 0 {
@@ -450,6 +499,7 @@ func (s *SQLiteStore) ListCommands(q apitypes.CommandListQuery) []apitypes.Machi
 	if limit > 200 {
 		limit = 200
 	}
+	recentSec := ClampCommandRecentSec(q.RecentSec)
 	var (
 		clauses []string
 		args    []interface{}
@@ -465,19 +515,23 @@ func (s *SQLiteStore) ListCommands(q apitypes.CommandListQuery) []apitypes.Machi
 	if q.ActiveOnly {
 		clauses = append(clauses, "status IN (?, ?)")
 		args = append(args, apitypes.CommandStatusQueued, apitypes.CommandStatusRunning)
-	} else if q.RecentSec > 0 {
-		cutStr := now.Add(-time.Duration(q.RecentSec) * time.Second).Format(time.RFC3339Nano)
-		clauses = append(clauses, "(status IN (?, ?) OR COALESCE(finished_at, updated_at, created_at) >= ?)")
+	} else if recentSec > 0 {
+		cutStr := formatSQLiteTime(now.Add(-time.Duration(recentSec) * time.Second))
+		refExpr := sqliteNormTSExpr("COALESCE(finished_at, updated_at, created_at)")
+		clauses = append(clauses, "(status IN (?, ?) OR "+refExpr+" >= ?)")
 		args = append(args, apitypes.CommandStatusQueued, apitypes.CommandStatusRunning, cutStr)
 	}
 	sqlStr := "SELECT " + commandSelectCols + " FROM machine_commands"
 	if len(clauses) > 0 {
 		sqlStr += " WHERE " + strings.Join(clauses, " AND ")
 	}
-	sqlStr += " ORDER BY created_at DESC LIMIT ?"
-	args = append(args, limit)
+	sqlStr += " ORDER BY created_at DESC"
+	if !q.ActiveOnly {
+		sqlStr += " LIMIT ?"
+		args = append(args, limit)
+	}
 
-	rows, err := s.db.Query(sqlStr, args...)
+	rows, err := s.rdb().Query(sqlStr, args...)
 	if err != nil {
 		return []apitypes.MachineCommand{}
 	}
@@ -488,7 +542,15 @@ func (s *SQLiteStore) ListCommands(q apitypes.CommandListQuery) []apitypes.Machi
 		if err != nil {
 			continue
 		}
+		if q.ActiveOnly {
+			if expired, _ := commandTimedOut(cmd, now); expired {
+				continue
+			}
+		}
 		out = append(out, cmd)
+		if len(out) >= limit {
+			break
+		}
 	}
 	return out
 }
@@ -501,78 +563,63 @@ func (s *SQLiteStore) ExpireCommandsReturning(now time.Time) []apitypes.MachineC
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.Query(`
+	var expired []apitypes.MachineCommand
+	err := s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `
 SELECT `+commandSelectCols+`
 FROM machine_commands
 WHERE status IN (?, ?)`, apitypes.CommandStatusQueued, apitypes.CommandStatusRunning)
-	if err != nil {
-		return nil
-	}
-	var candidates []apitypes.MachineCommand
-	for rows.Next() {
-		cmd, err := scanCommandFull(rows)
 		if err != nil {
-			continue
+			return err
 		}
-		candidates = append(candidates, cmd)
-	}
-	rows.Close()
+		var candidates []apitypes.MachineCommand
+		for rows.Next() {
+			cmd, err := scanCommandFull(rows)
+			if err != nil {
+				continue
+			}
+			candidates = append(candidates, cmd)
+		}
+		_ = rows.Close()
 
-	queuedCut := now.Add(-time.Duration(CommandQueuedTimeoutSec) * time.Second)
-	nowStr := now.Format(time.RFC3339Nano)
-	var expired []apitypes.MachineCommand
-
-	for _, cmd := range candidates {
-		var reason string
-		switch cmd.Status {
-		case apitypes.CommandStatusQueued:
-			if cmd.CreatedAt.Before(queuedCut) {
-				reason = "queued timeout"
+		nowStr := formatSQLiteTime(now)
+		for _, cmd := range candidates {
+			ok, reason := commandTimedOut(cmd, now)
+			if !ok || reason == "" {
+				continue
 			}
-		case apitypes.CommandStatusRunning:
-			if ok, r := runningTimedOut(cmd, now); ok {
-				reason = r
+			stageMsg := cmd.StageMessage
+			if cmd.Type == apitypes.CommandTypeSelfUpdate {
+				if reason == "queued timeout" {
+					stageMsg = "等待设备响应超时"
+				} else {
+					stageMsg = reason
+				}
 			}
-		}
-		if reason == "" {
-			continue
-		}
-		stageMsg := cmd.StageMessage
-		if cmd.Type == apitypes.CommandTypeSelfUpdate {
-			if reason == "queued timeout" {
-				stageMsg = "等待设备响应超时"
-			} else {
-				stageMsg = reason
-			}
-		}
-		res, err := tx.Exec(`
+			res, err := conn.ExecContext(ctx, `
 UPDATE machine_commands
 SET status=?, stage_message=?, error_message=?, finished_at=?, updated_at=?, lease_until=NULL
 WHERE id=? AND status=?`,
-			apitypes.CommandStatusTimedOut, stageMsg, reason, nowStr, nowStr, cmd.ID, cmd.Status,
-		)
-		if err != nil {
-			continue
+				apitypes.CommandStatusTimedOut, stageMsg, reason, nowStr, nowStr, cmd.ID, cmd.Status,
+			)
+			if err != nil {
+				continue
+			}
+			if c, _ := res.RowsAffected(); c > 0 {
+				cmd.Status = apitypes.CommandStatusTimedOut
+				cmd.ErrorMessage = reason
+				cmd.StageMessage = stageMsg
+				ft := now
+				upd := now
+				cmd.FinishedAt = &ft
+				cmd.UpdatedAt = &upd
+				cmd.LeaseUntil = nil
+				expired = append(expired, cmd)
+			}
 		}
-		if c, _ := res.RowsAffected(); c > 0 {
-			cmd.Status = apitypes.CommandStatusTimedOut
-			cmd.ErrorMessage = reason
-			cmd.StageMessage = stageMsg
-			ft := now
-			upd := now
-			cmd.FinishedAt = &ft
-			cmd.UpdatedAt = &upd
-			cmd.LeaseUntil = nil
-			expired = append(expired, cmd)
-		}
-	}
-	if err := tx.Commit(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return nil
 	}
 	return expired

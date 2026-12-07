@@ -157,12 +157,10 @@ func (s *SQLiteStore) ListUsageEvents(q apitypes.UsageEventsQuery) (apitypes.Usa
 	var baseWhere []string
 	var baseArgs []interface{}
 	if !q.From.IsZero() {
-		baseWhere = append(baseWhere, "e.occurred_at >= ?")
-		baseArgs = append(baseArgs, q.From.UTC().Format(time.RFC3339Nano))
+		baseWhere, baseArgs = appendTimeBoundLower(baseWhere, baseArgs, "e.occurred_at", q.From)
 	}
 	if !q.To.IsZero() {
-		baseWhere = append(baseWhere, "e.occurred_at <= ?")
-		baseArgs = append(baseArgs, q.To.UTC().Format(time.RFC3339Nano))
+		baseWhere, baseArgs = appendTimeBoundUpper(baseWhere, baseArgs, "e.occurred_at", q.To)
 	}
 	if mid := strings.TrimSpace(q.MachineID); mid != "" {
 		baseWhere = append(baseWhere, "e.machine_id = ?")
@@ -210,9 +208,11 @@ LEFT JOIN sessions ss ON ss.machine_id = e.machine_id AND ss.agent = e.agent AND
 	var summaryPtr *apitypes.UsageMetrics
 	if cur == nil {
 		var buckets map[usageCostKey]usageCostBucket
+		var rollupTiming hourlyTimingSums
+		var hasExactRollupTiming bool
 		if !hasSearch && strings.TrimSpace(q.SessionID) == "" {
 			// 无关键词和会话筛选时直接复用按小时物化汇总表，9 万+ 行全量首页压到毫秒级。
-			buckets = s.aggregateCostBucketsFast(apitypes.UsageQuery{
+			buckets, rollupTiming, hasExactRollupTiming = s.aggregateCostBucketsFastWithTiming(apitypes.UsageQuery{
 				From:      q.From,
 				To:        q.To,
 				MachineID: strings.TrimSpace(q.MachineID),
@@ -258,7 +258,10 @@ GROUP BY e.model, e.prompt_tier, has_rep`
 			metrics.EstimatedCostUSD = &zero
 			metrics.Priced = true
 		} else {
-			s.enrichEventsSummaryTiming(baseWhere, baseArgs, joinClause, hasSearch, &metrics)
+			if hasExactRollupTiming {
+				rollupTiming.applyAveragesTo(&metrics)
+			}
+			s.enrichEventsSummaryTiming(baseWhere, baseArgs, joinClause, hasSearch, &metrics, rollupTiming.totalTimedSamples(), hasExactRollupTiming)
 		}
 		total := int(metrics.EventCount)
 		totalPtr = &total
@@ -475,7 +478,7 @@ func (m *Memory) ListUsageEvents(q apitypes.UsageEventsQuery) (apitypes.UsageEve
 		}
 		matched = append(matched, candidate{
 			ev:            e,
-			occurredAtRaw: e.OccurredAt.UTC().Format(time.RFC3339Nano),
+			occurredAtRaw: formatSQLiteTime(e.OccurredAt),
 			machineName:   machineName,
 			title:         title,
 			cwd:           cwd,

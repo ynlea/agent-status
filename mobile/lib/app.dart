@@ -173,7 +173,8 @@ final routerProvider = Provider<GoRouter>((ref) {
             routes: [
               GoRoute(
                 path: '/records',
-                builder: (_, __) => const RequestRecordsPage(),
+                builder: (_, __) =>
+                    const RequestRecordsPage(managedByShell: true),
               ),
             ],
           ),
@@ -210,30 +211,29 @@ class QingyaApp extends ConsumerWidget {
   final ThemeData? darkTheme;
 
   void _openSession(WidgetRef ref, Session session) {
-    _openSessionByIds(
-      ref,
-      machineId: session.machineId,
-      agent: session.agent,
-      sessionId: session.sessionId,
+    unawaited(
+      _openSessionByIds(
+        ref,
+        machineId: session.machineId,
+        agent: session.agent,
+        sessionId: session.sessionId,
+      ),
     );
   }
 
-  void _openSessionByIds(
+  Future<void> _openSessionByIds(
     WidgetRef ref, {
     required String machineId,
     required String agent,
     required String sessionId,
-  }) {
-    unawaited(QingyaWindowController.instance.showMain());
+  }) async {
+    await QingyaWindowController.instance.showMain();
     final router = ref.read(routerProvider);
     final path =
         '/sessions/${Uri.encodeComponent(machineId)}/${Uri.encodeComponent(agent)}/${Uri.encodeComponent(sessionId)}';
-    Future<void>.delayed(const Duration(milliseconds: 100), () {
-      router.go('/sessions');
-      Future<void>.delayed(const Duration(milliseconds: 16), () {
-        router.push(path);
-      });
-    });
+    router.go('/sessions');
+    await Future<void>.delayed(const Duration(milliseconds: 16));
+    router.push(path);
   }
 
   @override
@@ -276,12 +276,13 @@ class QingyaApp extends ConsumerWidget {
           value: overlayStyle,
           child: DesktopHost(
             onOpenSession: (session) => _openSession(ref, session),
-            onOpenSessionByIds: (machineId, agent, sessionId) =>
-                _openSessionByIds(
-              ref,
-              machineId: machineId,
-              agent: agent,
-              sessionId: sessionId,
+            onOpenSessionByIds: (machineId, agent, sessionId) => unawaited(
+              _openSessionByIds(
+                ref,
+                machineId: machineId,
+                agent: agent,
+                sessionId: sessionId,
+              ),
             ),
             child: child ?? const SizedBox.shrink(),
           ),
@@ -398,9 +399,15 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
 
     return Offstage(
       offstage: !visible,
-      child: _FrozenConstraints(
-        frozen: !visible,
-        child: child,
+      child: ExcludeFocus(
+        excluding: !visible,
+        child: ExcludeSemantics(
+          excluding: !visible,
+          child: _FrozenConstraints(
+            frozen: !visible,
+            child: child,
+          ),
+        ),
       ),
     );
   }

@@ -41,16 +41,16 @@ func isShellWrapperComm(comm string) bool {
 // walkOwnerPID walks process ancestry upward using lookup(pid) -> (ppid, comm, ok).
 // It skips intermediate shell wrappers (e.g. Claude running hook via `sh -c` or Windows `cmd /c`)
 // and stops on an agent-name match or the first non-shell ancestor.
-// If only shell wrappers are observed and no non-shell ancestor can be resolved, returns 0 so
-// callers fall back to staleness windows instead of binding to a short-lived shell PID.
+// If startPID is missing from the process snapshot (already exited) or only shell wrappers
+// are observed with no non-shell ancestor, returns 0 so callers fall back to staleness windows
+// instead of binding to a dead or short-lived PID.
 func walkOwnerPID(startPID int, agent string, lookup func(int) (int, string, bool)) int {
 	if startPID <= 1 {
-		return startPID
+		return 0
 	}
 	want := strings.ToLower(strings.TrimSpace(agent))
 	cur := startPID
 	firstNonShell := 0
-	sawShell := false
 	for depth := 0; depth < 6 && cur > 1; depth++ {
 		ppid, comm, ok := lookup(cur)
 		if !ok {
@@ -60,9 +60,7 @@ func walkOwnerPID(startPID int, agent string, lookup func(int) (int, string, boo
 		if want != "" && strings.Contains(normComm, want) {
 			return cur
 		}
-		if isShellWrapperComm(normComm) {
-			sawShell = true
-		} else if firstNonShell == 0 {
+		if !isShellWrapperComm(normComm) && firstNonShell == 0 {
 			firstNonShell = cur
 		}
 		if ppid <= 1 || ppid == cur {
@@ -70,13 +68,7 @@ func walkOwnerPID(startPID int, agent string, lookup func(int) (int, string, boo
 		}
 		cur = ppid
 	}
-	if firstNonShell > 0 {
-		return firstNonShell
-	}
-	if sawShell {
-		return 0
-	}
-	return startPID
+	return firstNonShell
 }
 
 // MatchProcessAgent identifies an agent slug from a process comm / cmdline string.

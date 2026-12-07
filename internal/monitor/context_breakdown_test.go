@@ -7,9 +7,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/ynlea/agent-status/pkg/apitypes"
 	_ "modernc.org/sqlite"
 )
@@ -415,5 +417,105 @@ func TestUsageSyncerReportsContextSnapshots(t *testing.T) {
 	}
 	if len(received) != 0 {
 		t.Fatalf("unchanged file should not re-report context snapshot, got %d", len(received))
+	}
+}
+
+func TestContextBreakdownEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339)
+
+	// 1. OpenCode / Kilo / ZCode SQLite 使用秒级 Unix time_updated 不被毫秒阈值误滤掉
+	ocSecPath := filepath.Join(dir, "opencode-sec.db")
+	ocDB, err := sql.Open("sqlite", ocSecPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = ocDB.Exec(`
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+`)
+	nowSec := now.Unix()
+	_, _ = ocDB.Exec(`INSERT INTO message VALUES('m1','oc-sec-1',?,?,?)`, nowSec, nowSec, `{"role":"user"}`)
+	_, _ = ocDB.Exec(`INSERT INTO message VALUES('m2','oc-sec-1',?,?,?)`, nowSec+1, nowSec+1, `{"role":"assistant","modelID":"claude-sonnet-4-6","tokens":{"input":500,"output":40,"cache":{"read":1500,"write":0}}}`)
+	_, _ = ocDB.Exec(`INSERT INTO part VALUES('p1','m1','oc-sec-1',?,?)`, nowSec, `{"type":"text","text":"unix seconds query"}`)
+	_ = ocDB.Close()
+	if list, err := ParseOpenCodeSchemaContextBreakdowns(ocSecPath, "opencode", now.Add(-time.Hour)); err != nil || len(list) != 1 || list[0].SessionID != "oc-sec-1" || list[0].ContextUsed != 2000 {
+		t.Fatalf("opencode unix-seconds time_updated mismatch: len=%d err=%v list=%+v", len(list), err, list)
+	}
+
+	// 2. Hermes \x00json: 多模态 base64 图片消息必须折叠为 ~1000 词元，避免按纯文本算爆成数十万词元
+	hermesPath := filepath.Join(dir, "hermes-mm.db")
+	hDB, err := sql.Open("sqlite", hermesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = hDB.Exec(`
+CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT, started_at REAL);
+CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, active INTEGER, _compressed_summary INTEGER, display_kind TEXT);
+`)
+	hugeBase64 := strings.Repeat("A", 400*1024)
+	mmContent := "\x00json:" + `[{"type":"text","text":"describe this screenshot"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + hugeBase64 + `"}}]`
+	_, _ = hDB.Exec(`INSERT INTO sessions VALUES('h-mm','claude-sonnet-4-6', ?)`, float64(now.Unix()))
+	_, _ = hDB.Exec(`INSERT INTO messages(session_id,role,content,active,_compressed_summary,display_kind) VALUES('h-mm','user',?,1,0,'')`, mmContent)
+	_ = hDB.Close()
+	hList, err := ParseHermesContextBreakdowns(hermesPath, now.Add(-time.Hour))
+	if err != nil || len(hList) != 1 {
+		t.Fatalf("hermes multimodal failed: len=%d err=%v", len(hList), err)
+	}
+	if hList[0].UserMessages > 2000 || hList[0].UserMessages < 900 {
+		t.Fatalf("expected folded multimodal image tokens (~1000), got user_messages=%d (base64 leaked!)", hList[0].UserMessages)
+	}
+
+	// 3. Claude 流式同 message.id 分片：首片 usage 为 0、尾片含真实 usage（及 cache_creation）必须正确锚定
+	claudeStream := filepath.Join(dir, "claude-stream.jsonl")
+	claudeData := "" +
+		`{"type":"user","sessionId":"cl-stream","timestamp":"` + nowStr + `","message":{"role":"user","content":"hello"}}` + "\n" +
+		`{"type":"assistant","sessionId":"cl-stream","timestamp":"` + nowStr + `","message":{"id":"msg_same","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"thinking","thinking":"hmm"}],"usage":{"input_tokens":0,"output_tokens":0}}}` + "\n" +
+		`{"type":"assistant","sessionId":"cl-stream","timestamp":"` + nowStr + `","message":{"id":"msg_same","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":600,"cache_read_input_tokens":4400,"cache_creation":{"ephemeral_5m_input_tokens":1000},"output_tokens":20}}}` + "\n"
+	if err := os.WriteFile(claudeStream, []byte(claudeData), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cl, ok := ParseClaudeFamilyContextBreakdown(claudeStream, "claude")
+	if !ok || cl.ContextUsed != 6000 {
+		t.Fatalf("claude streaming same-id usage anchor mismatch: ok=%v cb=%+v", ok, cl)
+	}
+
+	// 4. DSH 多轮重复 request/header 不得覆盖掉历史 MCP 工具调用结果，且 zst 压缩文件在解压上限内正常解析
+	dshDir := filepath.Join(dir, "dsh-mcp")
+	_ = os.MkdirAll(dshDir, 0o755)
+	dshPlain := "" +
+		`{"type":"session","id":"dsh-mcp","time":1796600000000}` + "\n" +
+		`{"type":"request/header","time":1796600001000,"data":{"header":{"config":{"model":"deepseek-v4"},"tools":["read","mcp__ctx__search"]}}}` + "\n" +
+		`{"type":"tool/call","time":1796600002000,"data":{"callId":"c1","name":"mcp__ctx__search"}}` + "\n" +
+		`{"type":"tool/result","time":1796600003000,"data":{"message":{"toolCallId":"c1","content":"` + strings.Repeat("mcp-doc-result ", 100) + `"}}}` + "\n" +
+		`{"type":"request/header","time":1796600004000,"data":{"header":{"config":{"model":"deepseek-v4"},"tools":["read","mcp__ctx__search"]}}}` + "\n" +
+		`{"type":"assistant/message","time":1796600005000,"data":{"message":{"role":"assistant","content":[{"type":"text","text":"done"}]},"usage":{"inputTokens":2000,"cacheReadTokens":0,"outputTokens":20}}}` + "\n"
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zstData := enc.EncodeAll([]byte(dshPlain), nil)
+	_ = enc.Close()
+	dshZstPath := filepath.Join(dshDir, "session.v4.jsonl.zst")
+	if err := os.WriteFile(dshZstPath, zstData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dshCB, ok := ParseDSHContextBreakdown(dshZstPath)
+	if !ok || dshCB == nil {
+		t.Fatalf("expected DSH zst breakdown")
+	}
+	// Header mcp tool def (~120) + mcp tool/result (~375) must both be preserved (> 400).
+	if dshCB.MCPTools <= 300 {
+		t.Fatalf("DSH second request/header overwrote prior MCP tool results: mcp_tools=%d cb=%+v", dshCB.MCPTools, dshCB)
+	}
+
+	// 5. SQLite 提取错误向上透传，绝不静默返回 nil 误推进 ContextModNs
+	badDB := filepath.Join(dir, "corrupt.db")
+	if err := os.WriteFile(badDB, []byte("not-a-sqlite-file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractContextSnapshotsForPath("openclaw-db", badDB, now.Add(-time.Hour)); err == nil {
+		t.Fatalf("expected error propagated for corrupt/locked openclaw SQLite db")
 	}
 }

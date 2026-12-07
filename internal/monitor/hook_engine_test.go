@@ -245,6 +245,23 @@ func TestWalkOwnerPIDSkipsShellWrappersAndMatchProcessAgentOrdering(t *testing.T
 		t.Fatalf("orphan cmd.exe ownerPID=%d want 0", gotOrphan)
 	}
 
+	// If startPID is already dead/missing from the Windows/Unix process snapshot, return 0 rather than falling back to dead startPID.
+	emptySnap := map[int]struct {
+		ppid int
+		comm string
+	}{
+		14004: {ppid: 1, comm: "Antigravity.exe"},
+	}
+	if gotMissing := walkOwnerPID(54321, "antigravity", func(pid int) (int, string, bool) {
+		n, ok := emptySnap[pid]
+		return n.ppid, n.comm, ok
+	}); gotMissing != 0 {
+		t.Fatalf("missing/dead startPID ownerPID=%d want 0", gotMissing)
+	}
+	if gotInit := walkOwnerPID(1, "claude", func(int) (int, string, bool) { return 0, "systemd", true }); gotInit != 0 {
+		t.Fatalf("startPID=1 ownerPID=%d want 0", gotInit)
+	}
+
 	// Strict process matcher ordering: omp BEFORE pi, omo BEFORE opencode.
 	if slug := MatchProcessAgent("node", "/usr/local/bin/omp --session abc"); slug != "omp" {
 		t.Fatalf("omp matched %q want omp", slug)

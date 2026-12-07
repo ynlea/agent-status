@@ -2,6 +2,7 @@ package pricing
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -154,5 +155,44 @@ func TestSyncModelMetadataPersistence(t *testing.T) {
 	}
 	if p.CacheReadPerM < 0.19 || p.CacheReadPerM > 0.21 {
 		t.Fatalf("expected preserved cache read price after openrouter merge: %+v", p)
+	}
+}
+
+func TestLiteLLMFloatOverflowAndNaNGuards(t *testing.T) {
+	fPtr := func(v float64) *float64 { return &v }
+	cases := []struct {
+		name string
+		val  *float64
+	}{
+		{"nil", nil},
+		{"nan", fPtr(math.NaN())},
+		{"pos_inf", fPtr(math.Inf(1))},
+		{"neg_inf", fPtr(math.Inf(-1))},
+		{"negative", fPtr(-1e-6)},
+		{"overflow_1e305", fPtr(1e305)},
+		{"overflow_maxfloat", fPtr(math.MaxFloat64)},
+	}
+	for _, tc := range cases {
+		if v, ok := validPerTokenToPerM(tc.val); ok {
+			t.Fatalf("case %s should be rejected, got v=%v", tc.name, v)
+		}
+		if _, ok := MapLiteLLMModel("openai/test-bad", liteLLMModelEntry{
+			Mode:               "chat",
+			InputCostPerToken:  tc.val,
+			OutputCostPerToken: fPtr(0.000001),
+		}); ok {
+			t.Fatalf("case %s should reject model mapping", tc.name)
+		}
+	}
+	// 负窗口/负输出上限应被规整为 0。
+	p, ok := MapLiteLLMModel("openai/test-ok", liteLLMModelEntry{
+		Mode:               "chat",
+		MaxInputTokens:     -10,
+		MaxOutputTokens:    -20,
+		InputCostPerToken:  fPtr(0.000002),
+		OutputCostPerToken: fPtr(0.000006),
+	})
+	if !ok || p.ContextWindow != 0 || p.MaxOutputTokens != 0 {
+		t.Fatalf("expected sanitized valid model, got ok=%v p=%+v", ok, p)
 	}
 }

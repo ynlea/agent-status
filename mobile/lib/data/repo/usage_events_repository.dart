@@ -167,9 +167,28 @@ class UsageEventsState {
 }
 
 class UsageEventsRepository extends StateNotifier<UsageEventsState> {
-  UsageEventsRepository(this._ref) : super(const UsageEventsState());
+  UsageEventsRepository(
+    this._ref, {
+    RestClient Function(String baseUrl, String apiKey)? clientFactory,
+    Duration liveDebounce = const Duration(milliseconds: 1200),
+  })  : _clientFactory = clientFactory ?? _defaultRestClient,
+        _liveDebounce = liveDebounce,
+        super(const UsageEventsState()) {
+    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
+      if (prev?.baseUrl != next.baseUrl ||
+          prev?.apiKey != next.apiKey ||
+          prev?.demoMode != next.demoMode) {
+        _handleSettingsChanged();
+      }
+    });
+  }
+
+  static RestClient _defaultRestClient(String baseUrl, String apiKey) =>
+      RestClient(baseUrl: baseUrl, apiKey: apiKey);
 
   final Ref _ref;
+  final RestClient Function(String baseUrl, String apiKey) _clientFactory;
+  final Duration _liveDebounce;
   static const int _pageSize = 50;
   int _seq = 0;
   String? _lastFacetScope;
@@ -179,21 +198,59 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
   bool _dirtyWhileHidden = false;
   Timer? _liveRefreshTimer;
 
+  bool get isPageVisible => _pageVisible;
+
   AppSettings get _settings => _ref.read(settingsProvider);
 
   @override
   void dispose() {
+    _seq++;
     _liveRefreshTimer?.cancel();
     super.dispose();
   }
 
-  /// 记录调用记录页是否处于可见状态；从其他页切回且期间有新上报时自动静默刷新。
+  void _handleSettingsChanged() {
+    _seq++;
+    _liveRefreshTimer?.cancel();
+    _liveRefreshTimer = null;
+    _lastFacetScope = null;
+    _facetLoadedAt = null;
+    _dirtyWhileHidden = false;
+    final wasInitialized = state.initialized;
+    // 切换服务端地址/密钥或演示模式时立即清空旧环境缓存，避免跨环境串数据。
+    state = const UsageEventsState();
+    if (_pageVisible) {
+      unawaited(refresh(forceFacets: true));
+    } else if (wasInitialized) {
+      _dirtyWhileHidden = true;
+    }
+  }
+
+  /// 记录调用记录页是否处于可见状态；隐藏时取消待执行防抖，回到页面且有新上报或未初始化时自动加载。
   void setPageVisible(bool visible) {
     _pageVisible = visible;
-    if (visible && _dirtyWhileHidden && state.initialized) {
+    if (!visible) {
+      _liveRefreshTimer?.cancel();
+      _liveRefreshTimer = null;
+      return;
+    }
+    if (!state.initialized) {
+      unawaited(ensureLoaded());
+    } else if (_dirtyWhileHidden) {
       _dirtyWhileHidden = false;
       unawaited(refresh(silent: true));
     }
+  }
+
+  /// 应用从后台回到前台时，若调用记录页正可见且处于顶部附近则静默同步一次。
+  void onAppResumed() {
+    if (!mounted || !_pageVisible || !state.initialized) return;
+    if (state.query.range == UsageEventsRange.custom) return;
+    if (!_nearTop) {
+      _dirtyWhileHidden = true;
+      return;
+    }
+    unawaited(refresh(silent: true));
   }
 
   /// 记录列表是否位于顶部附近；用户向下浏览历史时只累计待刷新计数，不打断滚动位置。
@@ -233,7 +290,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     }
     // 1.2s 防抖，合并高频连续上报，静默更新首屏与顶部汇总指标。
     _liveRefreshTimer?.cancel();
-    _liveRefreshTimer = Timer(const Duration(milliseconds: 1200), () {
+    _liveRefreshTimer = Timer(_liveDebounce, () {
       if (!mounted || !_pageVisible || !_nearTop) return;
       unawaited(refresh(silent: true));
     });
@@ -293,7 +350,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
 
     if (s.demoMode) {
       await Future<void>.delayed(const Duration(milliseconds: 40));
-      if (seq != _seq) return;
+      if (!mounted || seq != _seq) return;
       final demo = demoUsageEventsPage(state.query);
       state = state.copyWith(
         items: demo.items,
@@ -324,7 +381,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     }
 
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final client = _clientFactory(s.baseUrl, s.apiKey);
       final q = state.query;
       final (from, to) = q.window();
       final facetScope =
@@ -389,7 +446,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
       final agents =
           agentsFuture != null ? await agentsFuture : state.availableAgents;
 
-      if (seq != _seq) return;
+      if (!mounted || seq != _seq) return;
       if (needFacets) {
         _lastFacetScope = facetScope;
         _facetLoadedAt = DateTime.now();
@@ -409,7 +466,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
         clearError: true,
       );
     } catch (e) {
-      if (seq != _seq) return;
+      if (!mounted || seq != _seq) return;
       if (silent) {
         return;
       }
@@ -435,7 +492,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     final seq = _seq;
     state = state.copyWith(loadingMore: true, clearError: true);
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final client = _clientFactory(s.baseUrl, s.apiKey);
       final q = state.query;
       final (from, to) = q.window();
       final page = await client.fetchUsageEvents(
@@ -449,7 +506,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
         limit: _pageSize,
         cursor: state.nextCursor,
       );
-      if (seq != _seq) return;
+      if (!mounted || seq != _seq) return;
       state = state.copyWith(
         items: [...state.items, ...page.items],
         total: page.total ?? state.total,
@@ -459,7 +516,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
         loadingMore: false,
       );
     } catch (e) {
-      if (seq != _seq) return;
+      if (!mounted || seq != _seq) return;
       state = state.copyWith(loadingMore: false, error: e.toString());
     }
   }

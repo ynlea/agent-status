@@ -41,7 +41,8 @@ constexpr PROPERTYKEY kPkeyAppUserModelId = {
     5};
 
 constexpr wchar_t kAppDisplayName[] = L"\u8F7B\u82BD";
-constexpr size_t kMaxTrackedToasts = 32;
+constexpr size_t kMaxTrackedToasts = 64;
+constexpr size_t kMaxPendingActivations = 64;
 constexpr size_t kMaxToastTagLen = 16;
 
 class ScopedHString {
@@ -210,7 +211,20 @@ void WriteRegistryAumidMetadata(const std::wstring& exe_dir) {
   ::RegCloseKey(key);
 }
 
-bool ShortcutHasExpectedAumid(const std::wstring& lnk_path) {
+std::wstring GetKnownFolderPathString(REFKNOWNFOLDERID folder_id) {
+  PWSTR raw_path = nullptr;
+  if (FAILED(::SHGetKnownFolderPath(folder_id, 0, nullptr, &raw_path)) ||
+      raw_path == nullptr) {
+    return L"";
+  }
+  std::wstring path(raw_path);
+  ::CoTaskMemFree(raw_path);
+  return path;
+}
+
+bool ShortcutMatchesAumidAndOptionalTarget(
+    const std::wstring& lnk_path,
+    const std::wstring* expected_target) {
   ComPtr<IShellLinkW> shell_link;
   if (FAILED(::CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&shell_link)))) {
@@ -235,7 +249,43 @@ bool ShortcutHasExpectedAumid(const std::wstring& lnk_path) {
     }
     ::PropVariantClear(&pv);
   }
-  return matches;
+  if (!matches) {
+    return false;
+  }
+  if (expected_target != nullptr && !expected_target->empty()) {
+    constexpr int kTargetPathCap = 4096;
+    wchar_t target_buf[kTargetPathCap] = {};
+    if (FAILED(shell_link->GetPath(target_buf, kTargetPathCap, nullptr,
+                                   SLGP_RAWPATH)) ||
+        target_buf[0] == L'\0') {
+      return false;
+    }
+    if (::_wcsicmp(target_buf, expected_target->c_str()) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool HasInstalledStartMenuShortcut(const std::wstring& programs_dir) {
+  if (programs_dir.empty()) {
+    return false;
+  }
+  static constexpr const wchar_t* kInstallerCandidates[] = {
+      L"\\Qingya\\Qingya.lnk",
+      L"\\Qingya\\\u8F7B\u82BD.lnk",
+      L"\\\u8F7B\u82BD\\\u8F7B\u82BD.lnk",
+      L"\\\u8F7B\u82BD\\Qingya.lnk",
+      L"\\\u8F7B\u82BD.lnk",
+  };
+  for (const wchar_t* rel : kInstallerCandidates) {
+    const std::wstring candidate = programs_dir + rel;
+    if (FileExists(candidate) &&
+        ShortcutMatchesAumidAndOptionalTarget(candidate, nullptr)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void EnsureStartMenuShortcut(const std::wstring& exe_path,
@@ -243,28 +293,29 @@ void EnsureStartMenuShortcut(const std::wstring& exe_path,
   if (exe_path.empty()) {
     return;
   }
-  PWSTR raw_programs = nullptr;
-  if (FAILED(::SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr,
-                                    &raw_programs)) ||
-      raw_programs == nullptr) {
+  const std::wstring user_programs =
+      GetKnownFolderPathString(FOLDERID_Programs);
+  if (user_programs.empty()) {
     return;
   }
-  const std::wstring programs_dir(raw_programs);
-  ::CoTaskMemFree(raw_programs);
+  const std::wstring common_programs =
+      GetKnownFolderPathString(FOLDERID_CommonPrograms);
 
-  // Inno Setup creates "<Programs>\Qingya\Qingya.lnk" with AppUserModelID.
-  // Skip creating a second shortcut only when the installed one already
-  // carries the expected AppUserModelID (older installs may lack it).
-  const std::wstring installed_shortcut =
-      programs_dir + L"\\Qingya\\Qingya.lnk";
-  if (FileExists(installed_shortcut) &&
-      ShortcutHasExpectedAumid(installed_shortcut)) {
+  // Skip creating a duplicate "<Programs>\Qingya.lnk" when an installer
+  // shortcut ("Qingya.lnk" or "轻芽.lnk") already carries the right AUMID.
+  if (HasInstalledStartMenuShortcut(user_programs) ||
+      HasInstalledStartMenuShortcut(common_programs)) {
     return;
   }
 
-  // Dev / portable run: create or refresh "<Programs>\Qingya.lnk" so WinRT
-  // ToastNotificationManager accepts ynlea.Qingya reliably.
-  const std::wstring dev_shortcut = programs_dir + L"\\Qingya.lnk";
+  // Dev / portable run: reuse existing "<Programs>\Qingya.lnk" when its AUMID
+  // and executable target already match; otherwise create/update it and notify
+  // Windows Shell so ToastNotificationManager picks it up immediately.
+  const std::wstring dev_shortcut = user_programs + L"\\Qingya.lnk";
+  if (FileExists(dev_shortcut) &&
+      ShortcutMatchesAumidAndOptionalTarget(dev_shortcut, &exe_path)) {
+    return;
+  }
 
   ComPtr<IShellLinkW> shell_link;
   if (FAILED(::CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
@@ -290,11 +341,17 @@ void EnsureStartMenuShortcut(const std::wstring& exe_path,
   }
 
   ComPtr<IPersistFile> persist_file;
-  if (SUCCEEDED(shell_link.As(&persist_file))) {
-    persist_file->Save(dev_shortcut.c_str(), TRUE);
+  if (SUCCEEDED(shell_link.As(&persist_file)) &&
+      SUCCEEDED(persist_file->Save(dev_shortcut.c_str(), TRUE))) {
+    ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
   }
 }
 
+// Thread-safe bounded queue delivering in-process WinRT toast activation
+// callbacks back to the Flutter UI thread. Note: in-process add_Activated
+// handles clicks while Qingya is running (including tray/island mode);
+// cold-launch activation after process exit would require an out-of-proc COM
+// INotificationActivationCallback LocalServer.
 struct ActivationBridge {
   explicit ActivationBridge(HWND target) : hwnd(target) {}
 
@@ -305,6 +362,9 @@ struct ActivationBridge {
       if (!alive || hwnd == nullptr) {
         return;
       }
+      while (pending.size() >= kMaxPendingActivations) {
+        pending.pop_front();
+      }
       pending.push_back(std::move(payload));
       notify_hwnd = hwnd;
     }
@@ -314,7 +374,11 @@ struct ActivationBridge {
   std::vector<std::string> Drain() {
     std::vector<std::string> out;
     std::lock_guard<std::mutex> lock(mutex);
-    out.swap(pending);
+    out.reserve(pending.size());
+    while (!pending.empty()) {
+      out.push_back(std::move(pending.front()));
+      pending.pop_front();
+    }
     return out;
   }
 
@@ -328,7 +392,7 @@ struct ActivationBridge {
   std::mutex mutex;
   HWND hwnd = nullptr;
   bool alive = true;
-  std::vector<std::string> pending;
+  std::deque<std::string> pending;
 };
 
 class ToastActivatedCallback final : public ToastActivatedHandler,
@@ -694,7 +758,11 @@ bool ToastNotifier::Show(const ToastRequest& req, std::string* error_out) {
   }
 
   if (has_handler) {
-    impl_->TrackToast(wide_tag, std::move(toast), token);
+    std::wstring track_key;
+    if (!wide_tag.empty()) {
+      track_key = wide_group + L"\x1f" + wide_tag;
+    }
+    impl_->TrackToast(track_key, std::move(toast), token);
   }
   return true;
 }

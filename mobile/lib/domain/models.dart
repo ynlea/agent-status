@@ -867,18 +867,35 @@ class MachineCommand {
   bool get isTimedOut => status == 'timed_out';
   bool get isSelfUpdate => type == 'self_update';
 
-  /// 当前处于 5 步升级流程中的索引（0..4；全部完成为 5）。
+  /// 当前处于 5 步升级流程中的索引（0..4；全部完成为 5；未知失败阶段为 -1）。
   int get upgradeStepIndex {
     if (isSuccess || stage == UpgradeStage.completed) return 5;
-    return switch (stage) {
-      UpgradeStage.downloading => 1,
-      UpgradeStage.verifying => 2,
-      UpgradeStage.restarting => 3,
-      UpgradeStage.awaitingOnline => 4,
-      UpgradeStage.rolledBack => 4,
-      _ => status == 'running' ? 1 : 0,
-    };
+    final explicit = _stepIndexForStage(stage);
+    if (explicit != null) return explicit;
+    if (stage == UpgradeStage.failed || status == 'failed') {
+      final map = resultMap;
+      if (map != null) {
+        final fromResult = _stepIndexForStage(
+          '${map['failed_stage'] ?? map['stage'] ?? ''}'.trim(),
+        );
+        if (fromResult != null) return fromResult;
+      }
+      if (progress >= 100) return 2;
+      if (progress > 0) return 1;
+      return -1;
+    }
+    return status == 'running' ? 1 : 0;
   }
+
+  static int? _stepIndexForStage(String rawStage) => switch (rawStage) {
+        UpgradeStage.queued => 0,
+        UpgradeStage.downloading => 1,
+        UpgradeStage.verifying => 2,
+        UpgradeStage.restarting => 3,
+        UpgradeStage.awaitingOnline => 4,
+        UpgradeStage.rolledBack => 4,
+        _ => null,
+      };
 
   /// 紧凑状态标签（用于列表行与卡片徽章）。
   String get shortStageLabel {
@@ -969,6 +986,57 @@ class BatchUpgradeResult {
 
   final List<MachineCommand> commands;
   final List<String> skipped;
+
+  Set<String> get _skippedSet =>
+      skipped.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet();
+
+  Set<String> get _commandMachineSet =>
+      commands.map((c) => c.machineId.trim()).where((e) => e.isNotEmpty).toSet();
+
+  /// 本次新进入升级队列的设备数（返回了新指令且不在 skipped 中）。
+  int get startedCount {
+    final skip = _skippedSet;
+    return commands.where((c) => !skip.contains(c.machineId.trim())).length;
+  }
+
+  /// 因已在升级队列中而被去重跳过的设备数（同时出现在 skipped 与 commands 中）。
+  int get alreadyQueuedCount {
+    final cmdMids = _commandMachineSet;
+    return _skippedSet.where(cmdMids.contains).length;
+  }
+
+  /// 入队失败或未能受理的设备数（在 skipped 中但未返回对应指令）。
+  int get failedCount {
+    final cmdMids = _commandMachineSet;
+    return _skippedSet.where((mid) => !cmdMids.contains(mid)).length;
+  }
+
+  /// 生成批量提交反馈文案，准确区分新入队、已在队列与提交失败。
+  String buildFeedbackMessage() {
+    final started = startedCount;
+    final alreadyQueued = alreadyQueuedCount;
+    final failed = failedCount;
+    if (started > 0) {
+      final notes = <String>[
+        if (alreadyQueued > 0) '$alreadyQueued 台已在队列中',
+        if (failed > 0) '$failed 台提交失败',
+      ];
+      if (notes.isEmpty) {
+        return '已提交 $started 台设备至后端升级队列，可随时切换页面查看进度';
+      }
+      return '已提交 $started 台设备至后端升级队列（${notes.join('，')}）';
+    }
+    if (alreadyQueued > 0 && failed > 0) {
+      return '$alreadyQueued 台设备已在升级队列中，另有 $failed 台提交失败';
+    }
+    if (alreadyQueued > 0) {
+      return '目标设备均已在升级队列中';
+    }
+    if (failed > 0) {
+      return '$failed 台设备提交升级失败，请检查设备状态后重试';
+    }
+    return '未提交任何设备进入升级队列';
+  }
 
   factory BatchUpgradeResult.fromJson(Map<String, dynamic> json) {
     final rawCmds = json['commands'];

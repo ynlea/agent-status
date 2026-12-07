@@ -51,8 +51,14 @@ func NewSQLite(path string) (*SQLiteStore, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	s.ensureRollupsPopulated()
-	s.ensureHourlyRollupsPopulated()
+	if err := s.ensureRollupsPopulated(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.ensureHourlyRollupsPopulated(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	// 文件型 WAL 库启用独立只读多连接池，避免前端并发查询被写连接串行排队阻塞。
 	if dsn := sqliteReadOnlyDSN(path); dsn != "" {
@@ -78,6 +84,11 @@ func (s *SQLiteStore) Close() error {
 
 func (s *SQLiteStore) migrate() error {
 	_, err := s.db.Exec(`
+CREATE TABLE IF NOT EXISTS schema_meta (
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS machines (
   machine_id   TEXT PRIMARY KEY,
   machine_name TEXT NOT NULL,
@@ -166,60 +177,80 @@ CREATE TABLE IF NOT EXISTS session_projects (
 	if err != nil {
 		return err
 	}
-	// Best-effort upgrades for existing databases.
-	_, _ = s.db.Exec(`ALTER TABLE machines ADD COLUMN version TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE machines ADD COLUMN arch TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE machines ADD COLUMN binary_sha256 TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN cwd TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN last_assistant_message TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE machines ADD COLUMN name_locked INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN started_at TEXT`)
-	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN parent_session_id TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN confidence TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN attention_reason TEXT NOT NULL DEFAULT ''`)
-	// 扩展用量事件列：子代理归并、1h 缓存写、工具实报费用、长上下文档位、耗时与轮次。
-	_, _ = s.db.Exec(`ALTER TABLE usage_events ADD COLUMN parent_session_id TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE usage_events ADD COLUMN cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE usage_events ADD COLUMN reported_cost_usd REAL NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE usage_events ADD COLUMN prompt_tier INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE usage_events ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE usage_events ADD COLUMN ttft_ms INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE usage_events ADD COLUMN streaming_ms INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE usage_events ADD COLUMN is_turn_start INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_usage_parent_sid ON usage_events(machine_id, agent, parent_session_id)`)
-	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_usage_at_key ON usage_events(occurred_at DESC, dedupe_key DESC)`)
-	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_usage_timing_at ON usage_events(occurred_at) WHERE ttft_ms > 0 OR duration_ms > 0 OR streaming_ms > 0`)
-	// 扩展模型价表列：1h 缓存写、长上下文阶梯价及模型目录元数据。
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN cache_write_1h_per_mtok REAL NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN long_ctx_threshold INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN input_above_per_mtok REAL NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN output_above_per_mtok REAL NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN cache_read_above_per_mtok REAL NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN cache_write_above_per_mtok REAL NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN display_name TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN provider TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN context_window INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN max_output_tokens INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN released_at TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN deprecation_date TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE model_prices ADD COLUMN capabilities_json TEXT NOT NULL DEFAULT '[]'`)
-	// Approximate first-seen for rows that predate the column.
-	_, _ = s.db.Exec(`UPDATE sessions SET started_at = updated_at WHERE started_at IS NULL OR started_at = ''`)
-	// Durable session→project map (survives session row deletion).
-	_, _ = s.db.Exec(`
-CREATE TABLE IF NOT EXISTS session_projects (
-  machine_id   TEXT NOT NULL,
-  agent        TEXT NOT NULL,
-  session_id   TEXT NOT NULL,
-  machine_name TEXT NOT NULL DEFAULT '',
-  cwd          TEXT NOT NULL DEFAULT '',
-  display_name TEXT NOT NULL DEFAULT '',
-  updated_at   TEXT NOT NULL,
-  PRIMARY KEY (machine_id, agent, session_id)
-)`)
-	// Backfill once from current sessions (best-effort).
-	_, _ = s.db.Exec(`
-INSERT INTO session_projects(machine_id, agent, session_id, machine_name, cwd, display_name, updated_at)
+	// 增量列升级：仅忽略 duplicate column name，其余锁/IO/语法错误一律上抛。
+	addCols := []struct {
+		table string
+		def   string
+	}{
+		{"machines", "version TEXT NOT NULL DEFAULT ''"},
+		{"machines", "arch TEXT NOT NULL DEFAULT ''"},
+		{"machines", "binary_sha256 TEXT NOT NULL DEFAULT ''"},
+		{"machines", "name_locked INTEGER NOT NULL DEFAULT 0"},
+		{"sessions", "cwd TEXT NOT NULL DEFAULT ''"},
+		{"sessions", "last_assistant_message TEXT NOT NULL DEFAULT ''"},
+		{"sessions", "started_at TEXT"},
+		{"sessions", "parent_session_id TEXT NOT NULL DEFAULT ''"},
+		{"sessions", "confidence TEXT NOT NULL DEFAULT ''"},
+		{"sessions", "attention_reason TEXT NOT NULL DEFAULT ''"},
+		// 扩展用量事件列：子代理归并、1h 缓存写、工具实报费用、长上下文档位、耗时与轮次。
+		{"usage_events", "parent_session_id TEXT NOT NULL DEFAULT ''"},
+		{"usage_events", "cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0"},
+		{"usage_events", "reported_cost_usd REAL NOT NULL DEFAULT 0"},
+		{"usage_events", "prompt_tier INTEGER NOT NULL DEFAULT 0"},
+		{"usage_events", "duration_ms INTEGER NOT NULL DEFAULT 0"},
+		{"usage_events", "ttft_ms INTEGER NOT NULL DEFAULT 0"},
+		{"usage_events", "streaming_ms INTEGER NOT NULL DEFAULT 0"},
+		{"usage_events", "is_turn_start INTEGER NOT NULL DEFAULT 0"},
+		// 扩展模型价表列：1h 缓存写、长上下文阶梯价及模型目录元数据。
+		{"model_prices", "cache_write_1h_per_mtok REAL NOT NULL DEFAULT 0"},
+		{"model_prices", "long_ctx_threshold INTEGER NOT NULL DEFAULT 0"},
+		{"model_prices", "input_above_per_mtok REAL NOT NULL DEFAULT 0"},
+		{"model_prices", "output_above_per_mtok REAL NOT NULL DEFAULT 0"},
+		{"model_prices", "cache_read_above_per_mtok REAL NOT NULL DEFAULT 0"},
+		{"model_prices", "cache_write_above_per_mtok REAL NOT NULL DEFAULT 0"},
+		{"model_prices", "display_name TEXT NOT NULL DEFAULT ''"},
+		{"model_prices", "provider TEXT NOT NULL DEFAULT ''"},
+		{"model_prices", "context_window INTEGER NOT NULL DEFAULT 0"},
+		{"model_prices", "max_output_tokens INTEGER NOT NULL DEFAULT 0"},
+		{"model_prices", "released_at TEXT NOT NULL DEFAULT ''"},
+		{"model_prices", "deprecation_date TEXT NOT NULL DEFAULT ''"},
+		{"model_prices", "capabilities_json TEXT NOT NULL DEFAULT '[]'"},
+		// 扩展远程命令表列。
+		{"machine_commands", "result_json TEXT NOT NULL DEFAULT ''"},
+		{"machine_commands", "stage TEXT NOT NULL DEFAULT ''"},
+		{"machine_commands", "stage_message TEXT NOT NULL DEFAULT ''"},
+		{"machine_commands", "progress INTEGER NOT NULL DEFAULT 0"},
+		{"machine_commands", "updated_at TEXT"},
+	}
+	for _, col := range addCols {
+		if _, err := s.execAddColumn(col.table, col.def); err != nil {
+			return err
+		}
+	}
+
+	// 兼容旧库：在建立活跃自升级部分唯一索引前，若历史上曾并发写入重复活跃升级行，仅保留最新一条。
+	if _, err := s.db.Exec(`
+UPDATE machine_commands
+SET status = 'cancelled',
+    error_message = CASE WHEN error_message = '' THEN 'superseded duplicate self_update' ELSE error_message END,
+    finished_at = COALESCE(finished_at, updated_at, created_at)
+WHERE type = 'self_update' AND status IN ('queued', 'running')
+  AND rowid NOT IN (
+    SELECT MAX(rowid)
+    FROM machine_commands
+    WHERE type = 'self_update' AND status IN ('queued', 'running')
+    GROUP BY machine_id
+  )
+`); err != nil {
+		return err
+	}
+
+	postDDL := []string{
+		`CREATE INDEX IF NOT EXISTS idx_usage_parent_sid ON usage_events(machine_id, agent, parent_session_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_at_key ON usage_events(occurred_at DESC, dedupe_key DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_timing_at ON usage_events(occurred_at) WHERE ttft_ms > 0 OR duration_ms > 0 OR streaming_ms > 0`,
+		`UPDATE sessions SET started_at = updated_at WHERE started_at IS NULL OR started_at = ''`,
+		`INSERT INTO session_projects(machine_id, agent, session_id, machine_name, cwd, display_name, updated_at)
 SELECT machine_id, agent, session_id, COALESCE(machine_name,''), COALESCE(cwd,''), COALESCE(display_name,''), updated_at
 FROM sessions
 WHERE COALESCE(cwd,'') != '' OR COALESCE(display_name,'') != ''
@@ -227,28 +258,21 @@ ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
   machine_name=CASE WHEN excluded.machine_name != '' THEN excluded.machine_name ELSE session_projects.machine_name END,
   cwd=CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE session_projects.cwd END,
   display_name=CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE session_projects.display_name END,
-  updated_at=excluded.updated_at
-`)
-	// 扩展远程命令与配对令牌表结构；清理已废弃的供应商表。
-	_, _ = s.db.Exec(`DROP TABLE IF EXISTS provider_snapshots`)
-	_, _ = s.db.Exec(`DROP TABLE IF EXISTS provider_machine_meta`)
-	_, _ = s.db.Exec(`ALTER TABLE machine_commands ADD COLUMN result_json TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE machine_commands ADD COLUMN stage TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE machine_commands ADD COLUMN stage_message TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE machine_commands ADD COLUMN progress INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE machine_commands ADD COLUMN updated_at TEXT`)
-	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_machine_commands_type_status ON machine_commands(type, status, created_at DESC)`)
-	_, _ = s.db.Exec(`
-CREATE TABLE IF NOT EXISTS pairing_tokens (
+  updated_at=excluded.updated_at`,
+		`DROP TABLE IF EXISTS provider_snapshots`,
+		`DROP TABLE IF EXISTS provider_machine_meta`,
+		`CREATE INDEX IF NOT EXISTS idx_machine_commands_type_status ON machine_commands(type, status, created_at DESC)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_machine_commands_active_self_update ON machine_commands(machine_id) WHERE type = 'self_update' AND status IN ('queued', 'running')`,
+		`CREATE TABLE IF NOT EXISTS pairing_tokens (
   token_hash      TEXT PRIMARY KEY,
   label           TEXT NOT NULL DEFAULT '',
   created_at      TEXT NOT NULL,
   expires_at      TEXT NOT NULL,
   used_at         TEXT NOT NULL DEFAULT '',
   used_machine_id TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_pairing_tokens_expires ON pairing_tokens(expires_at);
-CREATE TABLE IF NOT EXISTS session_context_snapshots (
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_pairing_tokens_expires ON pairing_tokens(expires_at)`,
+		`CREATE TABLE IF NOT EXISTS session_context_snapshots (
   machine_id         TEXT NOT NULL,
   agent              TEXT NOT NULL,
   session_id         TEXT NOT NULL,
@@ -270,9 +294,14 @@ CREATE TABLE IF NOT EXISTS session_context_snapshots (
   user_messages      INTEGER NOT NULL DEFAULT 0,
   system_overhead    INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (machine_id, agent, session_id)
-);
-CREATE INDEX IF NOT EXISTS idx_ctx_snap_machine_sid ON session_context_snapshots(machine_id, session_id);
-`)
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_ctx_snap_machine_sid ON session_context_snapshots(machine_id, session_id)`,
+	}
+	for _, stmt := range postDDL {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return err
+		}
+	}
 	if err := s.initSessionRollupSchema(); err != nil {
 		return err
 	}
@@ -280,6 +309,9 @@ CREATE INDEX IF NOT EXISTS idx_ctx_snap_machine_sid ON session_context_snapshots
 		return err
 	}
 	if err := s.initQuotaSchema(); err != nil {
+		return err
+	}
+	if err := s.normalizeLegacyTimestamps(); err != nil {
 		return err
 	}
 	return s.seedModelPrices()
@@ -417,6 +449,7 @@ FROM model_prices`)
 			return err
 		}
 		p.Capabilities = decodeCapabilitiesJSON(capsJSON)
+		p = sanitizeModelPrice(p)
 		list = append(list, p)
 	}
 	if err := rows.Err(); err != nil {
@@ -439,6 +472,10 @@ func (s *SQLiteStore) UpsertModelPrice(p ModelPrice, source string) error {
 	if id == "" {
 		return fmt.Errorf("empty model id")
 	}
+	if err := validateModelPriceFloats(p); err != nil {
+		return err
+	}
+	p = sanitizeModelPrice(p)
 	if source == "" {
 		source = SourceBundled
 	}
@@ -462,9 +499,10 @@ func (s *SQLiteStore) UpsertModelPrice(p ModelPrice, source string) error {
 		}
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatSQLiteTime(time.Now().UTC())
 	p.Provider = NormalizeProvider(p.Provider)
 	p.Capabilities = NormalizeCapabilities(p.Capabilities)
+	p = sanitizeModelPrice(p)
 	capsJSON := encodeCapabilitiesJSON(p.Capabilities)
 	_, err = s.db.Exec(`
 INSERT INTO model_prices(
@@ -537,7 +575,7 @@ ON CONFLICT(machine_id) DO UPDATE SET
   platform=CASE WHEN excluded.platform != '' THEN excluded.platform ELSE machines.platform END,
   online=1,
   last_seen_at=excluded.last_seen_at
-`, req.MachineID, req.MachineName, req.Platform, 1, now.Format(time.RFC3339Nano))
+`, req.MachineID, req.MachineName, req.Platform, 1, formatSQLiteTime(now))
 
 	seenProj := map[string]struct{}{}
 	touchedRaw := map[rollupTargetKey]struct{}{}
@@ -560,7 +598,7 @@ ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
   cwd=CASE WHEN session_projects.cwd = '' AND excluded.cwd != '' THEN excluded.cwd ELSE session_projects.cwd END,
   display_name=CASE WHEN session_projects.display_name = '' AND excluded.display_name != '' THEN excluded.display_name ELSE session_projects.display_name END,
   updated_at=CASE WHEN (session_projects.cwd = '' AND excluded.cwd != '') OR (session_projects.display_name = '' AND excluded.display_name != '') THEN excluded.updated_at ELSE session_projects.updated_at END
-`, e.MachineID, e.Agent, e.SessionID, req.MachineName, e.Cwd, e.SessionTitle, now.Format(time.RFC3339Nano))
+`, e.MachineID, e.Agent, e.SessionID, req.MachineName, e.Cwd, e.SessionTitle, formatSQLiteTime(now))
 			}
 		}
 		repCost := 0.0
@@ -573,32 +611,57 @@ ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
 			isTurn = 1
 		}
 		res, err := tx.Exec(`
-INSERT INTO usage_events(
+INSERT OR IGNORE INTO usage_events(
   dedupe_key, machine_id, agent, model, session_id, parent_session_id, occurred_at,
   input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_write_1h_tokens,
   cache_hit_tokens, reported_cost_usd, prompt_tier, duration_ms, ttft_ms, streaming_ms, is_turn_start, created_at
 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-ON CONFLICT(dedupe_key) DO UPDATE SET
-  model = CASE WHEN (usage_events.model = '' OR usage_events.model = 'unknown') AND excluded.model != '' AND excluded.model != 'unknown' THEN excluded.model ELSE usage_events.model END,
-  parent_session_id = CASE WHEN usage_events.parent_session_id = '' AND excluded.parent_session_id != '' THEN excluded.parent_session_id ELSE usage_events.parent_session_id END,
-  reported_cost_usd = CASE WHEN usage_events.reported_cost_usd = 0 AND excluded.reported_cost_usd > 0 THEN excluded.reported_cost_usd ELSE usage_events.reported_cost_usd END,
-  duration_ms = CASE WHEN usage_events.duration_ms = 0 AND excluded.duration_ms > 0 THEN excluded.duration_ms ELSE usage_events.duration_ms END,
-  ttft_ms = CASE WHEN usage_events.ttft_ms = 0 AND excluded.ttft_ms > 0 THEN excluded.ttft_ms ELSE usage_events.ttft_ms END,
-  streaming_ms = CASE WHEN usage_events.streaming_ms = 0 AND excluded.streaming_ms > 0 THEN excluded.streaming_ms ELSE usage_events.streaming_ms END
-WHERE ((usage_events.model = '' OR usage_events.model = 'unknown') AND excluded.model != '' AND excluded.model != 'unknown')
-   OR (usage_events.parent_session_id = '' AND excluded.parent_session_id != '')
-   OR (usage_events.reported_cost_usd = 0 AND excluded.reported_cost_usd > 0)
-   OR (usage_events.duration_ms = 0 AND excluded.duration_ms > 0)
-   OR (usage_events.ttft_ms = 0 AND excluded.ttft_ms > 0)
-   OR (usage_events.streaming_ms = 0 AND excluded.streaming_ms > 0)
-`, e.DedupeKey, e.MachineID, e.Agent, e.Model, e.SessionID, e.ParentSessionID, e.OccurredAt.UTC().Format(time.RFC3339Nano),
+`, e.DedupeKey, e.MachineID, e.Agent, e.Model, e.SessionID, e.ParentSessionID, formatSQLiteTime(e.OccurredAt),
 			e.InputTokens, e.OutputTokens, e.ReasoningTokens, e.CacheWriteTokens, e.CacheWrite1hTokens,
-			e.CacheHitTokens, repCost, tier, e.DurationMs, e.TTFTMs, e.StreamingMs, isTurn, now.Format(time.RFC3339Nano))
+			e.CacheHitTokens, repCost, tier, e.DurationMs, e.TTFTMs, e.StreamingMs, isTurn, formatSQLiteTime(now))
 		if err != nil {
 			continue
 		}
 		n, _ := res.RowsAffected()
-		if n == 0 {
+		changedRow := n > 0
+		if !changedRow {
+			// 重复 dedupe_key：读取既有记录并用 mergeTimingTriple 保持回填三元组内部自洽（绝不写出 ttft_ms > duration_ms）。
+			var oldModel, oldParent string
+			var oldRep float64
+			var oldDur, oldTTFT, oldStream int64
+			if qErr := tx.QueryRow(`
+SELECT model, COALESCE(parent_session_id,''), reported_cost_usd, duration_ms, ttft_ms, streaming_ms
+FROM usage_events WHERE dedupe_key = ?`, e.DedupeKey).Scan(&oldModel, &oldParent, &oldRep, &oldDur, &oldTTFT, &oldStream); qErr == nil {
+				newModel := oldModel
+				if isUnknownUsageModel(oldModel) && !isUnknownUsageModel(e.Model) {
+					newModel = e.Model
+				}
+				newParent := oldParent
+				if oldParent == "" && e.ParentSessionID != "" {
+					newParent = e.ParentSessionID
+				}
+				newRep := oldRep
+				if oldRep == 0 && repCost > 0 {
+					newRep = repCost
+				}
+				newDur, newTTFT, newStream, timingChanged := mergeTimingTriple(
+					oldDur, oldTTFT, oldStream,
+					e.DurationMs, e.TTFTMs, e.StreamingMs,
+				)
+				if newModel != oldModel || newParent != oldParent || newRep != oldRep || timingChanged {
+					if uRes, uErr := tx.Exec(`
+UPDATE usage_events
+SET model = ?, parent_session_id = ?, reported_cost_usd = ?, duration_ms = ?, ttft_ms = ?, streaming_ms = ?
+WHERE dedupe_key = ?`,
+						newModel, newParent, newRep, newDur, newTTFT, newStream, e.DedupeKey); uErr == nil {
+						if un, _ := uRes.RowsAffected(); un > 0 {
+							changedRow = true
+						}
+					}
+				}
+			}
+		}
+		if !changedRow {
 			duplicates++
 		} else {
 			accepted++
@@ -619,18 +682,20 @@ WHERE ((usage_events.model = '' OR usage_events.model = 'unknown') AND excluded.
 			if !ok {
 				continue
 			}
-			winStart := patch.OccurredAt.UTC().Add(-timingPatchMatchWindow).Format(time.RFC3339Nano)
-			winEnd := patch.OccurredAt.UTC().Add(timingPatchMatchWindow).Format(time.RFC3339Nano)
+			pWhere := []string{"machine_id = ?", "agent = ?"}
+			pArgs := []interface{}{req.MachineID, patch.Agent}
+			pWhere, pArgs = appendTimeBoundLower(pWhere, pArgs, "occurred_at", patch.OccurredAt.UTC().Add(-timingPatchMatchWindow))
+			pWhere, pArgs = appendTimeBoundUpper(pWhere, pArgs, "occurred_at", patch.OccurredAt.UTC().Add(timingPatchMatchWindow))
 			rows, qErr := tx.Query(`
 SELECT dedupe_key, model, session_id, parent_session_id, occurred_at, output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
 FROM usage_events
-WHERE machine_id = ? AND agent = ? AND occurred_at >= ? AND occurred_at <= ?
-`, req.MachineID, patch.Agent, winStart, winEnd)
+WHERE `+strings.Join(pWhere, " AND "), pArgs...)
 			if qErr != nil {
 				continue
 			}
 			var bestKey, bestSID, bestParent string
 			var bestOcc time.Time
+			var bestDur, bestTTFT, bestStream int64
 			bestScore := -1
 			bestDiff := int64(1<<62 - 1)
 			for rows.Next() {
@@ -639,7 +704,7 @@ WHERE machine_id = ? AND agent = ? AND occurred_at >= ? AND occurred_at <= ?
 				if err := rows.Scan(&dk, &model, &sid, &parent, &occRaw, &outTok, &reasonTok, &durMs, &ttftMs, &streamMs); err != nil {
 					continue
 				}
-				occ, err := time.Parse(time.RFC3339Nano, occRaw)
+				occ, err := parseSQLiteTime(occRaw)
 				if err != nil {
 					continue
 				}
@@ -656,21 +721,26 @@ WHERE machine_id = ? AND agent = ? AND occurred_at >= ? AND occurred_at <= ?
 					bestSID = sid
 					bestParent = parent
 					bestOcc = occ
+					bestDur = durMs
+					bestTTFT = ttftMs
+					bestStream = streamMs
 				}
 			}
 			_ = rows.Close()
 			if bestKey == "" {
 				continue
 			}
+			newDur, newTTFT, newStream, changed := mergeTimingTriple(
+				bestDur, bestTTFT, bestStream,
+				patch.DurationMs, patch.TTFTMs, patch.StreamingMs,
+			)
+			if !changed {
+				continue
+			}
 			res, uErr := tx.Exec(`
-UPDATE usage_events SET
-  duration_ms = CASE WHEN duration_ms = 0 AND ? > 0 THEN ? ELSE duration_ms END,
-  ttft_ms = CASE WHEN ttft_ms = 0 AND ? > 0 THEN ? ELSE ttft_ms END,
-  streaming_ms = CASE WHEN streaming_ms = 0 AND ? > 0 THEN ? ELSE streaming_ms END
-WHERE dedupe_key = ?
-  AND ((duration_ms = 0 AND ? > 0) OR (ttft_ms = 0 AND ? > 0) OR (streaming_ms = 0 AND ? > 0))
-`, patch.DurationMs, patch.DurationMs, patch.TTFTMs, patch.TTFTMs, patch.StreamingMs, patch.StreamingMs,
-				bestKey, patch.DurationMs, patch.TTFTMs, patch.StreamingMs)
+UPDATE usage_events
+SET duration_ms = ?, ttft_ms = ?, streaming_ms = ?
+WHERE dedupe_key = ?`, newDur, newTTFT, newStream, bestKey)
 			if uErr != nil {
 				continue
 			}
@@ -719,12 +789,10 @@ func (s *SQLiteStore) usageWhere(q apitypes.UsageQuery) (string, []interface{}) 
 		where []string
 	)
 	if !q.From.IsZero() {
-		where = append(where, "occurred_at >= ?")
-		args = append(args, q.From.UTC().Format(time.RFC3339Nano))
+		where, args = appendTimeBoundLower(where, args, "occurred_at", q.From)
 	}
 	if !q.To.IsZero() {
-		where = append(where, "occurred_at <= ?")
-		args = append(args, q.To.UTC().Format(time.RFC3339Nano))
+		where, args = appendTimeBoundUpper(where, args, "occurred_at", q.To)
 	}
 	if q.MachineID != "" {
 		where = append(where, "machine_id = ?")
@@ -773,9 +841,13 @@ func (s *SQLiteStore) aggregateCostBucketsRaw(q apitypes.UsageQuery) map[usageCo
 }
 
 func (s *SQLiteStore) UsageSummary(q apitypes.UsageQuery) apitypes.UsageSummaryResponse {
-	resp := finalizeSummaryFromCostMap(s.LookupModelPrice, q, s.aggregateCostBucketsFast(q))
+	buckets, ts, usedRollup := s.aggregateCostBucketsFastWithTiming(q)
+	resp := finalizeSummaryFromCostMap(s.LookupModelPrice, q, buckets)
 	if resp.EventCount > 0 {
-		s.enrichSummaryTiming(q, &resp.UsageMetrics)
+		if usedRollup {
+			ts.applyAveragesTo(&resp.UsageMetrics)
+		}
+		s.enrichSummaryTiming(q, &resp.UsageMetrics, ts.totalTimedSamples(), usedRollup)
 	}
 	return resp
 }
@@ -784,24 +856,24 @@ func (s *SQLiteStore) UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakd
 	groupBy := validateGroupBy(q.GroupBy)
 	if groupBy == "session" {
 		resp := s.usageBreakdownBySession(q)
-		s.enrichBreakdownTiming(q, "session", &resp)
+		s.enrichBreakdownTiming(q, "session", &resp, 0, false)
 		return resp
 	}
 	if groupBy == "project" {
 		resp := s.usageBreakdownByProject(q)
-		s.enrichBreakdownTiming(q, "project", &resp)
+		s.enrichBreakdownTiming(q, "project", &resp, 0, false)
 		return resp
 	}
-	if resp, ok := s.usageBreakdownFast(q, groupBy); ok {
+	if resp, totalTimed, ok := s.usageBreakdownFast(q, groupBy); ok {
 		// 时间桶（day/hour）的均值已由小时物化表直接算好；维度排行补充精确分位数与稳健峰值。
 		if groupBy == "model" || groupBy == "agent" || groupBy == "machine" {
-			s.enrichBreakdownTiming(q, groupBy, &resp)
+			s.enrichBreakdownTiming(q, groupBy, &resp, totalTimed, true)
 		}
 		return resp
 	}
 	if groupBy == "machine" {
 		resp := s.usageBreakdownByMachine(q)
-		s.enrichBreakdownTiming(q, "machine", &resp)
+		s.enrichBreakdownTiming(q, "machine", &resp, 0, false)
 		return resp
 	}
 	clause, args := s.usageWhere(q)
@@ -861,7 +933,7 @@ func (s *SQLiteStore) UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakd
 		addRowToCostMap(groups[gkey], model, tier, hasRep == 1, repCost, cw1h, in, outn, reason, cw, ch, n)
 	}
 	resp := finalizeBreakdownFromCostMap(s.LookupModelPrice, q, groupBy, groups, nil)
-	s.enrichBreakdownTiming(q, groupBy, &resp)
+	s.enrichBreakdownTiming(q, groupBy, &resp, 0, false)
 	return resp
 }
 
@@ -1120,12 +1192,10 @@ func (s *SQLiteStore) usageWherePrefixed(q apitypes.UsageQuery, prefix string) (
 		where []string
 	)
 	if !q.From.IsZero() {
-		where = append(where, prefix+"occurred_at >= ?")
-		args = append(args, q.From.UTC().Format(time.RFC3339Nano))
+		where, args = appendTimeBoundLower(where, args, prefix+"occurred_at", q.From)
 	}
 	if !q.To.IsZero() {
-		where = append(where, prefix+"occurred_at <= ?")
-		args = append(args, q.To.UTC().Format(time.RFC3339Nano))
+		where, args = appendTimeBoundUpper(where, args, prefix+"occurred_at", q.To)
 	}
 	if q.MachineID != "" {
 		where = append(where, prefix+"machine_id = ?")
@@ -1180,7 +1250,7 @@ ON CONFLICT(machine_id) DO UPDATE SET
   binary_sha256=CASE WHEN excluded.binary_sha256 != '' THEN excluded.binary_sha256 ELSE machines.binary_sha256 END,
   online=1,
   last_seen_at=excluded.last_seen_at
-`, req.MachineID, req.MachineName, req.Platform, arch, req.Version, binSHA, 1, now.Format(time.RFC3339Nano))
+`, req.MachineID, req.MachineName, req.Platform, arch, req.Version, binSHA, 1, formatSQLiteTime(now))
 	if err != nil {
 		return nil, false
 	}
@@ -1219,11 +1289,8 @@ SELECT state, started_at FROM sessions WHERE machine_id=? AND agent=? AND sessio
 		if sess.State == apitypes.StateWorking {
 			enteringWorking := !exists || oldState != string(apitypes.StateWorking)
 			if !enteringWorking && exists && oldStarted.Valid && oldStarted.String != "" {
-				if tt, perr := time.Parse(time.RFC3339Nano, oldStarted.String); perr == nil {
-					startedSQL = tt.Format(time.RFC3339Nano)
-					sess.StartedAt = &tt
-				} else if tt, perr := time.Parse(time.RFC3339, oldStarted.String); perr == nil {
-					startedSQL = tt.Format(time.RFC3339Nano)
+				if tt, perr := parseSQLiteTime(oldStarted.String); perr == nil {
+					startedSQL = formatSQLiteTime(tt)
 					sess.StartedAt = &tt
 				}
 			}
@@ -1232,7 +1299,7 @@ SELECT state, started_at FROM sessions WHERE machine_id=? AND agent=? AND sessio
 				if tt.IsZero() {
 					tt = now
 				}
-				startedSQL = tt.Format(time.RFC3339Nano)
+				startedSQL = formatSQLiteTime(tt)
 				sess.StartedAt = &tt
 			}
 		}
@@ -1245,7 +1312,7 @@ SELECT state, started_at FROM sessions WHERE machine_id=? AND agent=? AND sessio
 			_, err = tx.Exec(`
 INSERT INTO history(machine_id, machine_name, agent, session_id, display_name, from_state, to_state, message, at)
 VALUES(?,?,?,?,?,?,?,?,?)
-`, sess.MachineID, sess.MachineName, sess.Agent, sess.SessionID, sess.DisplayName, string(from), string(sess.State), sess.Message, sess.UpdatedAt.Format(time.RFC3339Nano))
+`, sess.MachineID, sess.MachineName, sess.Agent, sess.SessionID, sess.DisplayName, string(from), string(sess.State), sess.Message, formatSQLiteTime(sess.UpdatedAt))
 			if err != nil {
 				return nil, false
 			}
@@ -1266,7 +1333,7 @@ ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
   parent_session_id=excluded.parent_session_id,
   started_at=excluded.started_at,
   updated_at=excluded.updated_at
-`, sess.MachineID, sess.Agent, sess.SessionID, sess.MachineName, sess.DisplayName, string(sess.State), sess.Confidence, sess.AttentionReason, sess.Message, sess.Cwd, sess.LastAssistantMessage, sess.ParentSessionID, startedSQL, sess.UpdatedAt.Format(time.RFC3339Nano))
+`, sess.MachineID, sess.Agent, sess.SessionID, sess.MachineName, sess.DisplayName, string(sess.State), sess.Confidence, sess.AttentionReason, sess.Message, sess.Cwd, sess.LastAssistantMessage, sess.ParentSessionID, startedSQL, formatSQLiteTime(sess.UpdatedAt))
 		if err != nil {
 			return nil, false
 		}
@@ -1280,7 +1347,7 @@ ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
   cwd=CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE session_projects.cwd END,
   display_name=CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE session_projects.display_name END,
   updated_at=excluded.updated_at
-`, sess.MachineID, sess.Agent, sess.SessionID, sess.MachineName, sess.Cwd, sess.DisplayName, sess.UpdatedAt.Format(time.RFC3339Nano))
+`, sess.MachineID, sess.Agent, sess.SessionID, sess.MachineName, sess.Cwd, sess.DisplayName, formatSQLiteTime(sess.UpdatedAt))
 			if err != nil {
 				return nil, false
 			}
@@ -1327,7 +1394,7 @@ SELECT agent, session_id, display_name, state, message FROM sessions WHERE machi
 				_, err = tx.Exec(`
 INSERT INTO history(machine_id, machine_name, agent, session_id, display_name, from_state, to_state, message, at)
 VALUES(?,?,?,?,?,?,?,?,?)
-`, req.MachineID, effectiveName, r.agent, r.sid, r.display, r.state, string(apitypes.StateIdle), r.message, now.Format(time.RFC3339Nano))
+`, req.MachineID, effectiveName, r.agent, r.sid, r.display, r.state, string(apitypes.StateIdle), r.message, formatSQLiteTime(now))
 				if err != nil {
 					return nil, false
 				}
@@ -1517,11 +1584,11 @@ WHERE rollup_kind=0 AND machine_id=? AND agent=? AND session_id=?`,
 			list[i].RealUsage = sum
 			continue
 		}
-		// 汇总表尚无该会话时，按 idx_usage_session_at 索引点查。
+		// 汇总表尚无该会话时，按 idx_usage_session_at 索引点查（+agent 避免 SQLite 误选 idx_usage_parent_sid）。
 		_ = rdb.QueryRow(`
 SELECT COALESCE(SUM(input_tokens + output_tokens + cache_write_tokens + cache_hit_tokens), 0)
 FROM usage_events
-WHERE machine_id=? AND session_id=? AND agent=?`,
+WHERE machine_id=? AND session_id=? AND +agent=?`,
 			mid, sid, ag).Scan(&sum)
 		list[i].RealUsage = sum
 	}
@@ -1534,7 +1601,8 @@ func (s *SQLiteStore) SessionUsage(q apitypes.SessionUsageQuery) apitypes.Sessio
 	if machineID == "" || sessionID == "" {
 		return buildSessionUsageResponse(s.LookupModelPrice, q, nil)
 	}
-	// 使用 UNION ALL 分别命中 idx_usage_session_at 与 idx_usage_parent_sid，避免 OR 退化为大表扫描。
+	// 使用 UNION ALL 分别命中 idx_usage_session_at 与 idx_usage_parent_sid；
+	// 不在 SQL 外层加 ORDER BY occurred_at（避免 SQLite 为归并排序改走 idx_usage_agent_at 全扫描），交由 buildSessionUsageResponse 按时间排序。
 	var sqlStr string
 	var args []interface{}
 	if agent != "" {
@@ -1542,40 +1610,28 @@ func (s *SQLiteStore) SessionUsage(q apitypes.SessionUsageQuery) apitypes.Sessio
 SELECT agent, model, session_id, parent_session_id, occurred_at,
        input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_write_1h_tokens,
        cache_hit_tokens, reported_cost_usd, duration_ms, ttft_ms, streaming_ms, is_turn_start
-FROM (
-  SELECT agent, model, session_id, parent_session_id, occurred_at,
-         input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_write_1h_tokens,
-         cache_hit_tokens, reported_cost_usd, duration_ms, ttft_ms, streaming_ms, is_turn_start
-  FROM usage_events
-  WHERE machine_id = ? AND session_id = ? AND agent = ?
-  UNION ALL
-  SELECT agent, model, session_id, parent_session_id, occurred_at,
-         input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_write_1h_tokens,
-         cache_hit_tokens, reported_cost_usd, duration_ms, ttft_ms, streaming_ms, is_turn_start
-  FROM usage_events
-  WHERE machine_id = ? AND agent = ? AND parent_session_id = ? AND session_id != ?
-)
-ORDER BY occurred_at ASC`
+FROM usage_events
+WHERE machine_id = ? AND session_id = ? AND +agent = ?
+UNION ALL
+SELECT agent, model, session_id, parent_session_id, occurred_at,
+       input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_write_1h_tokens,
+       cache_hit_tokens, reported_cost_usd, duration_ms, ttft_ms, streaming_ms, is_turn_start
+FROM usage_events
+WHERE machine_id = ? AND agent = ? AND parent_session_id = ? AND session_id != ?`
 		args = []interface{}{machineID, sessionID, agent, machineID, agent, sessionID, sessionID}
 	} else {
 		sqlStr = `
 SELECT agent, model, session_id, parent_session_id, occurred_at,
        input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_write_1h_tokens,
        cache_hit_tokens, reported_cost_usd, duration_ms, ttft_ms, streaming_ms, is_turn_start
-FROM (
-  SELECT agent, model, session_id, parent_session_id, occurred_at,
-         input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_write_1h_tokens,
-         cache_hit_tokens, reported_cost_usd, duration_ms, ttft_ms, streaming_ms, is_turn_start
-  FROM usage_events
-  WHERE machine_id = ? AND session_id = ?
-  UNION ALL
-  SELECT agent, model, session_id, parent_session_id, occurred_at,
-         input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_write_1h_tokens,
-         cache_hit_tokens, reported_cost_usd, duration_ms, ttft_ms, streaming_ms, is_turn_start
-  FROM usage_events
-  WHERE machine_id = ? AND parent_session_id = ? AND session_id != ?
-)
-ORDER BY occurred_at ASC`
+FROM usage_events
+WHERE machine_id = ? AND session_id = ?
+UNION ALL
+SELECT agent, model, session_id, parent_session_id, occurred_at,
+       input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_write_1h_tokens,
+       cache_hit_tokens, reported_cost_usd, duration_ms, ttft_ms, streaming_ms, is_turn_start
+FROM usage_events
+WHERE machine_id = ? AND parent_session_id = ? AND session_id != ?`
 		args = []interface{}{machineID, sessionID, machineID, sessionID, sessionID}
 	}
 	rows, err := s.rdb().Query(sqlStr, args...)
@@ -1700,11 +1756,9 @@ FROM history`+clause+` ORDER BY id DESC LIMIT ?
 
 func (s *SQLiteStore) Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineAfter int64) (historyDeleted int, machinesOffline int) {
 	now := time.Now().UTC()
-	// Expire stale remote commands (queued/running timeouts) on the periodic cleanup path.
-	_ = s.ExpireCommands(now)
 	if maxAgeSeconds > 0 {
-		cut := now.Add(-time.Duration(maxAgeSeconds) * time.Second).Format(time.RFC3339Nano)
-		res, err := s.db.Exec(`DELETE FROM history WHERE at < ?`, cut)
+		cut := formatSQLiteTime(now.Add(-time.Duration(maxAgeSeconds) * time.Second))
+		res, err := s.db.Exec(`DELETE FROM history WHERE `+sqliteNormTSExpr("at")+` < ?`, cut)
 		if err == nil {
 			n, _ := res.RowsAffected()
 			historyDeleted += int(n)
@@ -1723,8 +1777,8 @@ func (s *SQLiteStore) Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineA
 		}
 	}
 	if machineOfflineAfter > 0 {
-		cut := now.Add(-time.Duration(machineOfflineAfter) * time.Second).Format(time.RFC3339Nano)
-		res, err := s.db.Exec(`UPDATE machines SET online=0 WHERE online=1 AND last_seen_at < ?`, cut)
+		cut := formatSQLiteTime(now.Add(-time.Duration(machineOfflineAfter) * time.Second))
+		res, err := s.db.Exec(`UPDATE machines SET online=0 WHERE online=1 AND `+sqliteNormTSExpr("last_seen_at")+` < ?`, cut)
 		if err == nil {
 			n, _ := res.RowsAffected()
 			machinesOffline = int(n)

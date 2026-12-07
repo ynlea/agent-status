@@ -75,8 +75,11 @@ func snapshotWindowsProcessTree() map[int]winProcInfo {
 // ResolveHookOwnerPID walks past intermediate `cmd.exe` / `pwsh.exe` wrappers on Windows
 // to bind hook markers to the long-lived host agent process instead of the short-lived shell.
 func ResolveHookOwnerPID(startPID int, agent string) int {
-	if startPID <= 0 {
+	if startPID <= 1 {
 		startPID = os.Getppid()
+	}
+	if startPID <= 1 {
+		return 0
 	}
 	procs := snapshotWindowsProcessTree()
 	if len(procs) == 0 {

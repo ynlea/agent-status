@@ -81,6 +81,12 @@ func (m *Memory) LookupModelPrice(model string) (ModelPrice, bool) {
 }
 
 func (m *Memory) UpsertModelPrice(p ModelPrice, source string) error {
+	if NormalizeModelID(p.ModelID) == "" {
+		return fmt.Errorf("empty model id")
+	}
+	if err := validateModelPriceFloats(p); err != nil {
+		return err
+	}
 	m.prices.upsert(p, source)
 	return nil
 }
@@ -454,16 +460,13 @@ func (m *Memory) ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, du
 				old.ReportedCostUSD = e.ReportedCostUSD
 				updated = true
 			}
-			if old.DurationMs == 0 && e.DurationMs > 0 {
-				old.DurationMs = e.DurationMs
-				updated = true
-			}
-			if old.TTFTMs == 0 && e.TTFTMs > 0 {
-				old.TTFTMs = e.TTFTMs
-				updated = true
-			}
-			if old.StreamingMs == 0 && e.StreamingMs > 0 {
-				old.StreamingMs = e.StreamingMs
+			if dur, ttft, stream, tc := mergeTimingTriple(
+				old.DurationMs, old.TTFTMs, old.StreamingMs,
+				e.DurationMs, e.TTFTMs, e.StreamingMs,
+			); tc {
+				old.DurationMs = dur
+				old.TTFTMs = ttft
+				old.StreamingMs = stream
 				updated = true
 			}
 			if updated {
@@ -506,20 +509,13 @@ func (m *Memory) ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, du
 			continue
 		}
 		ev := m.usage[bestKey]
-		updated := false
-		if ev.DurationMs == 0 && patch.DurationMs > 0 {
-			ev.DurationMs = patch.DurationMs
-			updated = true
-		}
-		if ev.TTFTMs == 0 && patch.TTFTMs > 0 {
-			ev.TTFTMs = patch.TTFTMs
-			updated = true
-		}
-		if ev.StreamingMs == 0 && patch.StreamingMs > 0 {
-			ev.StreamingMs = patch.StreamingMs
-			updated = true
-		}
-		if updated {
+		if dur, ttft, stream, updated := mergeTimingTriple(
+			ev.DurationMs, ev.TTFTMs, ev.StreamingMs,
+			patch.DurationMs, patch.TTFTMs, patch.StreamingMs,
+		); updated {
+			ev.DurationMs = dur
+			ev.TTFTMs = ttft
+			ev.StreamingMs = stream
 			m.usage[bestKey] = ev
 			accepted++
 		}
@@ -1059,9 +1055,6 @@ func (m *Memory) Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineAfter 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
-	// Expire stale remote commands (queued/running timeouts) on the periodic cleanup path.
-	m.ensureCommandMaps()
-	_ = m.expireCommandsLocked(now)
 	if maxAgeSeconds > 0 {
 		cut := now.Add(-time.Duration(maxAgeSeconds) * time.Second)
 		kept := m.history[:0]

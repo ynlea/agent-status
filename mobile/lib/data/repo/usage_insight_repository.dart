@@ -297,24 +297,31 @@ UsageInsightData buildDemoUsageInsight(UsageInsightRequest req) {
   final trend = <UsageBreakdownGroup>[];
   final prevTrend = <UsageBreakdownGroup>[];
   if (trendByHour) {
+    final prevAnchor = req.prevTo ?? to.subtract(const Duration(days: 1));
+    final prevDay =
+        '${prevAnchor.year.toString().padLeft(4, '0')}-${prevAnchor.month.toString().padLeft(2, '0')}-${prevAnchor.day.toString().padLeft(2, '0')}';
     for (var h = 0; h < 24; h++) {
       final wave = (h >= 9 && h <= 23) ? (0.4 + ((h + seed) % 5) * 0.25) : 0.08;
       final d = req.kind == 'day' && req.key.length == 10
           ? req.key
           : '${to.year.toString().padLeft(4, '0')}-${to.month.toString().padLeft(2, '0')}-${to.day.toString().padLeft(2, '0')}';
-      final key = '${d}T${h.toString().padLeft(2, '0')}';
-      trend.add(UsageBreakdownGroup(key: key, metrics: mkMetrics(wave * 0.14, ttft: 760 + (h % 4) * 90)));
-      prevTrend.add(UsageBreakdownGroup(key: key, metrics: mkMetrics(wave * 0.095)));
+      final hh = h.toString().padLeft(2, '0');
+      trend.add(UsageBreakdownGroup(key: '${d}T$hh', metrics: mkMetrics(wave * 0.14, ttft: 760 + (h % 4) * 90)));
+      prevTrend.add(UsageBreakdownGroup(key: '${prevDay}T$hh', metrics: mkMetrics(wave * 0.095)));
     }
   } else {
     final days = to.difference(from).inDays.clamp(3, 14);
+    final prevAnchor = req.prevTo ?? to.subtract(Duration(days: days));
     for (var i = days - 1; i >= 0; i--) {
       final d = to.subtract(Duration(days: i));
+      final pd = prevAnchor.subtract(Duration(days: i));
       final key =
           '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+      final prevKey =
+          '${pd.year.toString().padLeft(4, '0')}-${pd.month.toString().padLeft(2, '0')}-${pd.day.toString().padLeft(2, '0')}';
       final w = 0.55 + ((i * 3 + seed) % 5) * 0.22;
       trend.add(UsageBreakdownGroup(key: key, metrics: mkMetrics(w * 0.28)));
-      prevTrend.add(UsageBreakdownGroup(key: key, metrics: mkMetrics(w * 0.19)));
+      prevTrend.add(UsageBreakdownGroup(key: prevKey, metrics: mkMetrics(w * 0.19)));
     }
   }
 

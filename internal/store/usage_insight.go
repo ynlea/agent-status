@@ -45,7 +45,7 @@ func resolveInsightWindow(q apitypes.UsageInsightQuery) (from, to, prevFrom, pre
 
 	if kind == "day" {
 		dayStr := strings.TrimSpace(q.Key)
-		if d, err := time.Parse("2006-01-02", dayStr); err == nil {
+		if d, err := time.Parse("2006-01-02", dayStr); err == nil && d.Format("2006-01-02") == dayStr {
 			localStart := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, time.UTC)
 			from = localStart.Add(-tzOff)
 			to = from.Add(24*time.Hour - time.Nanosecond)
@@ -53,6 +53,12 @@ func resolveInsightWindow(q apitypes.UsageInsightQuery) (from, to, prevFrom, pre
 			prevTo = from.Add(-time.Nanosecond)
 			return from, to, prevFrom, prevTo
 		}
+		// 非法日期兜底为有界 24 小时窗口，避免直接调用时 prevFrom/prevTo 为零值触发全表扫描。
+		to = now
+		from = now.Add(-24 * time.Hour)
+		prevFrom = from.Add(-24 * time.Hour)
+		prevTo = from.Add(-time.Nanosecond)
+		return from, to, prevFrom, prevTo
 	}
 
 	from = q.From.UTC()
@@ -77,28 +83,64 @@ func resolveInsightWindow(q apitypes.UsageInsightQuery) (from, to, prevFrom, pre
 			if span <= 0 {
 				span = 24 * time.Hour
 			}
-			prevTo = from
-			prevFrom = from.Add(-span)
+			prevTo = from.Add(-time.Nanosecond)
+			if to.Nanosecond() == 999_999_999 && from.Nanosecond() == 0 {
+				prevFrom = prevTo.Add(-span)
+			} else {
+				prevFrom = from.Add(-span)
+			}
+		} else if prevTo.Equal(from) && prevFrom.Before(from) {
+			// 调用方传入紧邻边界 prev_to == from 时收敛 1ns，避免边界事件在两期重复计入。
+			prevTo = from.Add(-time.Nanosecond)
 		}
 	}
 	return from, to, prevFrom, prevTo
 }
 
-func resolveMachineTarget(key string, machines []apitypes.Machine) (string, *apitypes.Machine) {
+// resolveMachineTargets 确定性解析设备筛选目标：优先精确匹配 machine_id，其次匹配全部同名 machine_name（不漏掉重名设备）。
+func resolveMachineTargets(key string, machines []apitypes.Machine) (targetIDs []string, primaryID string, matched *apitypes.Machine) {
 	k := strings.TrimSpace(key)
-	for i := range machines {
-		if machines[i].MachineID == k || machines[i].MachineName == k {
-			mc := machines[i]
-			return mc.MachineID, &mc
-		}
+	if k == "" {
+		return nil, "", nil
 	}
-	for i := range machines {
-		if strings.EqualFold(machines[i].MachineID, k) || strings.EqualFold(machines[i].MachineName, k) {
-			mc := machines[i]
-			return mc.MachineID, &mc
+	sorted := make([]apitypes.Machine, len(machines))
+	copy(sorted, machines)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].MachineID < sorted[j].MachineID
+	})
+
+	collect := func(pred func(apitypes.Machine) bool) []apitypes.Machine {
+		var out []apitypes.Machine
+		for _, mc := range sorted {
+			if pred(mc) {
+				out = append(out, mc)
+			}
 		}
+		return out
 	}
-	return k, nil
+
+	passes := []func(apitypes.Machine) bool{
+		func(mc apitypes.Machine) bool { return mc.MachineID == k },
+		func(mc apitypes.Machine) bool { return mc.MachineName == k },
+		func(mc apitypes.Machine) bool { return strings.EqualFold(mc.MachineID, k) },
+		func(mc apitypes.Machine) bool { return strings.EqualFold(mc.MachineName, k) },
+	}
+	for _, pred := range passes {
+		hits := collect(pred)
+		if len(hits) == 0 {
+			continue
+		}
+		ids := make([]string, len(hits))
+		for i, mc := range hits {
+			ids[i] = mc.MachineID
+		}
+		if len(hits) == 1 {
+			mc := hits[0]
+			return ids, mc.MachineID, &mc
+		}
+		return ids, "", nil
+	}
+	return nil, "", nil
 }
 
 func splitProjectKey(key string) (host, path string, hasHost bool) {
@@ -119,31 +161,49 @@ func shortPathBase(raw string) string {
 	return strings.TrimSpace(raw)
 }
 
-func insightEntityMatch(row insightEventRow, dim, key, targetMachineID string) bool {
+func insightEntityMatch(row insightEventRow, dim, key string, targetMachineIDs []string) bool {
+	k := strings.TrimSpace(key)
 	switch dim {
 	case "model":
-		if row.Event.Model == key {
+		if row.Event.Model == k {
 			return true
 		}
-		nk := NormalizeModelID(key)
+		nk := NormalizeModelID(k)
 		return nk != "" && NormalizeModelID(row.Event.Model) == nk
 	case "agent":
-		return strings.EqualFold(row.Event.Agent, key)
+		return strings.EqualFold(row.Event.Agent, k)
 	case "machine":
-		if targetMachineID != "" && row.Event.MachineID == targetMachineID {
-			return true
+		if len(targetMachineIDs) > 0 {
+			for _, id := range targetMachineIDs {
+				if row.Event.MachineID == id {
+					return true
+				}
+			}
+			return false
 		}
-		return row.Event.MachineID == key || row.MachineName == key
+		return row.Event.MachineID == k || strings.EqualFold(row.Event.MachineID, k) ||
+			row.MachineName == k || strings.EqualFold(row.MachineName, k)
 	case "project":
-		if row.ProjectKey == key {
+		if row.ProjectKey == k {
 			return true
 		}
-		host, path, hasHost := splitProjectKey(key)
+		host, path, hasHost := splitProjectKey(k)
 		if !hasHost {
 			return strings.TrimSpace(row.Cwd) == path
 		}
 		rowHost, rowPath, _ := splitProjectKey(row.ProjectKey)
-		return strings.EqualFold(rowHost, host) && rowPath == path
+		if rowPath != path {
+			return false
+		}
+		if strings.EqualFold(rowHost, host) || strings.EqualFold(row.Event.MachineID, host) {
+			return true
+		}
+		for _, id := range targetMachineIDs {
+			if row.Event.MachineID == id {
+				return true
+			}
+		}
+		return false
 	default:
 		return true
 	}
@@ -161,20 +221,20 @@ func (s *SQLiteStore) UsageInsight(q apitypes.UsageInsightQuery) apitypes.UsageI
 		entityDim = normalizeMoverDim(q.MoverDim)
 	}
 
+	var targetMachineIDs []string
 	targetMachineID := ""
 	var matchedMachine *apitypes.Machine
 	if entityDim == "machine" {
-		targetMachineID, matchedMachine = resolveMachineTarget(q.Key, machines)
+		targetMachineIDs, targetMachineID, matchedMachine = resolveMachineTargets(q.Key, machines)
 	} else if entityDim == "project" {
 		if host, _, hasHost := splitProjectKey(q.Key); hasHost && host != "" {
-			if mid, mac := resolveMachineTarget(host, machines); mac != nil {
-				targetMachineID = mid
-				matchedMachine = mac
-			}
+			targetMachineIDs, targetMachineID, matchedMachine = resolveMachineTargets(host, machines)
 		}
 	}
 
-	// 构造 SQL 预过滤条件，尽量走索引缩小扫描范围。
+	// 构造 SQL 预过滤条件，保持与 Memory 实现口径完全一致：
+	// - model 维度不在 SQL 层做精确 model=? 过滤，确保按 NormalizeModelID 命中所有规范等价变体；
+	// - machine/project 维度仅在唯一确定单个 machine_id 时下推 machine_id=?，避免重名设备或显示名回退漏行。
 	baseFilter := apitypes.UsageQuery{
 		From:        from,
 		To:          to,
@@ -184,17 +244,15 @@ func (s *SQLiteStore) UsageInsight(q apitypes.UsageInsightQuery) apitypes.UsageI
 	}
 	entityQuery := baseFilter
 	switch entityDim {
-	case "model":
-		entityQuery.Model = strings.TrimSpace(q.Key)
 	case "agent":
 		entityQuery.Agent = strings.TrimSpace(q.Key)
 	case "machine":
-		if targetMachineID != "" {
-			entityQuery.MachineID = targetMachineID
+		if len(targetMachineIDs) == 1 {
+			entityQuery.MachineID = targetMachineIDs[0]
 		}
 	case "project":
-		if entityQuery.MachineID == "" && targetMachineID != "" {
-			entityQuery.MachineID = targetMachineID
+		if entityQuery.MachineID == "" && len(targetMachineIDs) == 1 {
+			entityQuery.MachineID = targetMachineIDs[0]
 		}
 	}
 
@@ -242,7 +300,7 @@ func (s *SQLiteStore) UsageInsight(q apitypes.UsageInsightQuery) apitypes.UsageI
 	return buildUsageInsight(
 		q, kind, entityDim,
 		from, to, prevFrom, prevTo,
-		targetMachineID, matchedMachine,
+		targetMachineIDs, targetMachineID, matchedMachine,
 		s.LookupModelPrice, allPrices,
 		curRows, prevRows, baseline,
 	)
@@ -252,7 +310,7 @@ func (s *SQLiteStore) loadInsightEventRows(q apitypes.UsageQuery) []insightEvent
 	clause, args := s.usageWhere(q)
 	rows, err := s.rdb().Query(`
 SELECT
-  machine_id, agent, COALESCE(session_id,''), COALESCE(parent_session_id,''),
+  dedupe_key, machine_id, agent, COALESCE(session_id,''), COALESCE(parent_session_id,''),
   model, occurred_at,
   input_tokens, output_tokens, reasoning_tokens,
   cache_write_tokens, cache_write_1h_tokens, cache_hit_tokens,
@@ -266,19 +324,19 @@ FROM usage_events`+clause, args...)
 	machineNames, projMeta, liveMeta := s.loadProjectAndSessionMetaMaps()
 	var out []insightEventRow
 	for rows.Next() {
-		var mid, agent, sid, pid, model, atS string
+		var dk, mid, agent, sid, pid, model, atS string
 		var in, outn, reason, cw, cw1h, ch int64
 		var rep float64
 		var dur, ttft, strm int64
 		var isTurn int
 		if err := rows.Scan(
-			&mid, &agent, &sid, &pid, &model, &atS,
+			&dk, &mid, &agent, &sid, &pid, &model, &atS,
 			&in, &outn, &reason, &cw, &cw1h, &ch,
 			&rep, &dur, &ttft, &strm, &isTurn,
 		); err != nil {
 			continue
 		}
-		at, err := time.Parse(time.RFC3339Nano, atS)
+		at, err := parseSQLiteTime(atS)
 		if err != nil {
 			continue
 		}
@@ -334,6 +392,7 @@ FROM usage_events`+clause, args...)
 			}
 		}
 		ev := apitypes.UsageEvent{
+			DedupeKey:          dk,
 			MachineID:          mid,
 			Agent:              agent,
 			Model:              model,
@@ -381,16 +440,14 @@ func (m *Memory) UsageInsight(q apitypes.UsageInsightQuery) apitypes.UsageInsigh
 		entityDim = normalizeMoverDim(q.MoverDim)
 	}
 
+	var targetMachineIDs []string
 	targetMachineID := ""
 	var matchedMachine *apitypes.Machine
 	if entityDim == "machine" {
-		targetMachineID, matchedMachine = resolveMachineTarget(q.Key, machines)
+		targetMachineIDs, targetMachineID, matchedMachine = resolveMachineTargets(q.Key, machines)
 	} else if entityDim == "project" {
 		if host, _, hasHost := splitProjectKey(q.Key); hasHost && host != "" {
-			if mid, mac := resolveMachineTarget(host, machines); mac != nil {
-				targetMachineID = mid
-				matchedMachine = mac
-			}
+			targetMachineIDs, targetMachineID, matchedMachine = resolveMachineTargets(host, machines)
 		}
 	}
 
@@ -403,17 +460,15 @@ func (m *Memory) UsageInsight(q apitypes.UsageInsightQuery) apitypes.UsageInsigh
 	}
 	entityQuery := baseFilter
 	switch entityDim {
-	case "model":
-		entityQuery.Model = strings.TrimSpace(q.Key)
 	case "agent":
 		entityQuery.Agent = strings.TrimSpace(q.Key)
 	case "machine":
-		if targetMachineID != "" {
-			entityQuery.MachineID = targetMachineID
+		if len(targetMachineIDs) == 1 {
+			entityQuery.MachineID = targetMachineIDs[0]
 		}
 	case "project":
-		if entityQuery.MachineID == "" && targetMachineID != "" {
-			entityQuery.MachineID = targetMachineID
+		if entityQuery.MachineID == "" && len(targetMachineIDs) == 1 {
+			entityQuery.MachineID = targetMachineIDs[0]
 		}
 	}
 
@@ -460,7 +515,7 @@ func (m *Memory) UsageInsight(q apitypes.UsageInsightQuery) apitypes.UsageInsigh
 	return buildUsageInsight(
 		q, kind, entityDim,
 		from, to, prevFrom, prevTo,
-		targetMachineID, matchedMachine,
+		targetMachineIDs, targetMachineID, matchedMachine,
 		m.LookupModelPrice, allPrices,
 		curRows, prevRows, baseline,
 	)
@@ -852,7 +907,10 @@ func countCacheAnomalies(sessEvents map[string][]apitypes.UsageEvent) int {
 			continue
 		}
 		sort.Slice(evs, func(i, j int) bool {
-			return evs[i].OccurredAt.Before(evs[j].OccurredAt)
+			if !evs[i].OccurredAt.Equal(evs[j].OccurredAt) {
+				return evs[i].OccurredAt.Before(evs[j].OccurredAt)
+			}
+			return evs[i].DedupeKey < evs[j].DedupeKey
 		})
 		_, cnt := BuildSessionContextTrace(evs)
 		total += cnt
@@ -1026,10 +1084,26 @@ func selectCompareModels(all []ModelPrice, targetNorm string) []apitypes.ModelPr
 
 var zhWeekdays = []string{"周一", "周二", "周三", "周四", "周五", "周六", "周日"}
 
+func sortInsightEventRowsDesc(rows []insightEventRow) {
+	sort.Slice(rows, func(i, j int) bool {
+		if !rows[i].Event.OccurredAt.Equal(rows[j].Event.OccurredAt) {
+			return rows[i].Event.OccurredAt.After(rows[j].Event.OccurredAt)
+		}
+		if rows[i].Event.DedupeKey != rows[j].Event.DedupeKey {
+			return rows[i].Event.DedupeKey > rows[j].Event.DedupeKey
+		}
+		if rows[i].Event.MachineID != rows[j].Event.MachineID {
+			return rows[i].Event.MachineID < rows[j].Event.MachineID
+		}
+		return rows[i].Event.SessionID < rows[j].Event.SessionID
+	})
+}
+
 func buildUsageInsight(
 	q apitypes.UsageInsightQuery,
 	kind, entityDim string,
 	from, to, prevFrom, prevTo time.Time,
+	targetMachineIDs []string,
 	targetMachineID string,
 	matchedMachine *apitypes.Machine,
 	lookup PriceLookup,
@@ -1045,10 +1119,12 @@ func buildUsageInsight(
 		trendGroupBy = "hour"
 	}
 
+	// 先按时间倒序 + dedupe_key 确定性排序，确保单会话 600 条缓存异常采样上限在 SQLite 与 Memory 之间完全一致。
+	sortInsightEventRowsDesc(curRows)
 	curAgg := newInsightAgg()
 	for _, r := range curRows {
 		if kind == "model" || kind == "agent" || kind == "project" || kind == "machine" || kind == "mover" {
-			if !insightEntityMatch(r, entityDim, q.Key, targetMachineID) {
+			if !insightEntityMatch(r, entityDim, q.Key, targetMachineIDs) {
 				continue
 			}
 		}
@@ -1169,6 +1245,8 @@ func buildUsageInsight(
 				ls := matchedMachine.LastSeenAt
 				extra.LastSeen = &ls
 			}
+		} else if len(targetMachineIDs) > 1 {
+			extra.MachineName = strings.TrimSpace(q.Key)
 		}
 		resp.HourProfile = finalizeFixedBuckets(lookup, hourKeys, curAgg.hourBuckets, curAgg.hourTiming)
 		resp.ByAgent = finalizeInsightGroups(lookup, usageQ, "agent", curAgg.agentBuckets, curAgg.agentTiming, 8)
@@ -1251,9 +1329,10 @@ func buildUsageInsight(
 			resp.Title = strings.TrimSpace(q.Key)
 		}
 
+		sortInsightEventRowsDesc(prevRows)
 		prevAgg := newInsightAgg()
 		for _, r := range prevRows {
-			if !insightEntityMatch(r, entityDim, q.Key, targetMachineID) {
+			if !insightEntityMatch(r, entityDim, q.Key, targetMachineIDs) {
 				continue
 			}
 			prevAgg.add(r, tzOff, trendByHour)

@@ -25,6 +25,7 @@ type fileCursor struct {
 	LastCwd      string             `json:"last_cwd,omitempty"`
 	LastParent   string             `json:"last_parent,omitempty"`
 	LastTotal    codexTotalBaseline `json:"last_total,omitempty"`
+	CodexTurn    codexTurnState     `json:"codex_turn,omitempty"`
 	ContextModNs int64              `json:"context_mod_ns,omitempty"`
 	ContextSize  int64              `json:"context_size,omitempty"`
 }
@@ -405,8 +406,18 @@ func (u *UsageSyncer) SyncOnce() error {
 				}
 			}
 			var ctxSnaps []apitypes.SessionContextBreakdown
+			ctxModNext, ctxSizeNext := cur.ContextModNs, cur.ContextSize
+			var ctxErr error
 			if needCtx {
-				ctxSnaps = extractContextSnapshotsForPath(kind, path, ctxCutoff)
+				ctxSnaps, ctxErr = extractContextSnapshotsForPath(kind, path, ctxCutoff)
+				if ctxErr != nil {
+					u.Logger.Warn("提取上下文快照失败，稍后重试", "类型", kind, "路径", path, "错误", ctxErr)
+				} else {
+					ctxModNext, ctxSizeNext = dbSigMod, dbSigSize
+				}
+			}
+			if usageUnchanged && ctxErr != nil {
+				continue
 			}
 			next := fileCursor{
 				Size:         size,
@@ -415,8 +426,8 @@ func (u *UsageSyncer) SyncOnce() error {
 				WalModNs:     walModNs,
 				Watermark:    newWM,
 				Kind:         kind,
-				ContextModNs: dbSigMod,
-				ContextSize:  dbSigSize,
+				ContextModNs: ctxModNext,
+				ContextSize:  ctxSizeNext,
 			}
 			if len(events) > 0 || len(ctxSnaps) > 0 {
 				batch = append(batch, events...)
@@ -431,7 +442,7 @@ func (u *UsageSyncer) SyncOnce() error {
 					}
 					return err
 				}
-			} else {
+			} else if next != cur {
 				u.state.Files[path] = next
 				dirty = true
 			}
@@ -500,9 +511,17 @@ func (u *UsageSyncer) SyncOnce() error {
 			}
 			var ctxSnaps []apitypes.SessionContextBreakdown
 			ctxModNext, ctxSizeNext := cur.ContextModNs, cur.ContextSize
-			if supportsContextBreakdownKind(kind) && (needCtx || len(events) > 0) && (isRecent || len(events) > 0) {
-				ctxSnaps = extractContextSnapshotsForPath(kind, path, ctxCutoff)
-				ctxModNext, ctxSizeNext = modNs, info.Size()
+			var ctxErr error
+			if supportsContextBreakdownKind(kind) && isRecent && (needCtx || !usageUnchanged) {
+				ctxSnaps, ctxErr = extractContextSnapshotsForPath(kind, path, ctxCutoff)
+				if ctxErr != nil {
+					u.Logger.Warn("提取上下文快照失败，稍后重试", "类型", kind, "路径", path, "错误", ctxErr)
+				} else {
+					ctxModNext, ctxSizeNext = modNs, info.Size()
+				}
+			}
+			if usageUnchanged && ctxErr != nil {
+				continue
 			}
 			next := fileCursor{
 				Size:         info.Size(),
@@ -524,7 +543,7 @@ func (u *UsageSyncer) SyncOnce() error {
 					}
 					return err
 				}
-			} else {
+			} else if next != cur {
 				u.state.Files[path] = next
 				dirty = true
 			}
@@ -543,8 +562,12 @@ func (u *UsageSyncer) SyncOnce() error {
 
 		// Fully caught up and size stable: no open, no parse (unless context snapshot needs refresh).
 		if info.Size() == cur.Offset {
+			updated := false
 			if needCtxOnly {
-				if snaps := extractContextSnapshotsForPath(kind, path, ctxCutoff); len(snaps) > 0 {
+				snaps, ctxErr := extractContextSnapshotsForPath(kind, path, ctxCutoff)
+				if ctxErr != nil {
+					u.Logger.Warn("提取上下文快照失败，稍后重试", "类型", kind, "路径", path, "错误", ctxErr)
+				} else if len(snaps) > 0 {
 					cur.Size = info.Size()
 					cur.Kind = kind
 					cur.ContextModNs = ctxSigMod
@@ -561,14 +584,18 @@ func (u *UsageSyncer) SyncOnce() error {
 						return err
 					}
 					continue
+				} else {
+					cur.ContextModNs = ctxSigMod
+					cur.ContextSize = ctxSigSize
+					updated = true
 				}
-				cur.ContextModNs = ctxSigMod
-				cur.ContextSize = ctxSigSize
-				dirty = true
 			}
-			if cur.Size != info.Size() || cur.Kind == "" || cur.ContextModNs != ctxSigMod {
+			if cur.Size != info.Size() || cur.Kind == "" {
 				cur.Size = info.Size()
 				cur.Kind = kind
+				updated = true
+			}
+			if updated {
 				u.state.Files[path] = cur
 				dirty = true
 			}
@@ -600,7 +627,7 @@ func (u *UsageSyncer) SyncOnce() error {
 					}
 					return err
 				}
-			} else {
+			} else if next != cur {
 				u.state.Files[path] = next
 				dirty = true
 			}
@@ -613,6 +640,7 @@ func (u *UsageSyncer) SyncOnce() error {
 		lastCwd := cur.LastCwd
 		lastParent := cur.LastParent
 		lastTotal := cur.LastTotal
+		codexTurn := cur.CodexTurn
 		switch kind {
 		case "claude":
 			events, newOff, err = ParseClaudeUsageFile(path, cur.Offset)
@@ -659,7 +687,7 @@ func (u *UsageSyncer) SyncOnce() error {
 				u.ensureCodexRootIndex()
 				skip = codexReplaySkipCount(path, u.codexRootIndex)
 			}
-			events, newOff, lastModel, lastTotal, err = ParseCodexUsageFile(path, cur.Offset, cur.LastModel, cur.LastTotal, skip)
+			events, newOff, lastModel, lastTotal, codexTurn, err = ParseCodexUsageFileWithState(path, cur.Offset, cur.LastModel, cur.LastTotal, cur.CodexTurn, skip)
 			if err == nil && len(events) > 0 {
 				for i := range events {
 					p := events[i].ParentSessionID
@@ -676,6 +704,9 @@ func (u *UsageSyncer) SyncOnce() error {
 							lastParent = p
 						}
 					}
+					if codexTurn.DedupeKey != "" && events[i].DedupeKey == codexTurn.DedupeKey {
+						codexTurn.ParentSessionID = events[i].ParentSessionID
+					}
 				}
 			}
 		}
@@ -685,9 +716,14 @@ func (u *UsageSyncer) SyncOnce() error {
 		}
 		var ctxSnaps []apitypes.SessionContextBreakdown
 		ctxModNext, ctxSizeNext := cur.ContextModNs, cur.ContextSize
-		if supportsContextBreakdownKind(kind) && (isRecentFile || len(events) > 0) {
-			ctxSnaps = extractContextSnapshotsForPath(kind, path, ctxCutoff)
-			ctxModNext, ctxSizeNext = ctxSigMod, ctxSigSize
+		if supportsContextBreakdownKind(kind) && isRecentFile {
+			var ctxErr error
+			ctxSnaps, ctxErr = extractContextSnapshotsForPath(kind, path, ctxCutoff)
+			if ctxErr != nil {
+				u.Logger.Warn("提取上下文快照失败，稍后重试", "类型", kind, "路径", path, "错误", ctxErr)
+			} else {
+				ctxModNext, ctxSizeNext = ctxSigMod, ctxSigSize
+			}
 		}
 		next := fileCursor{
 			Offset:       newOff,
@@ -697,6 +733,7 @@ func (u *UsageSyncer) SyncOnce() error {
 			LastCwd:      lastCwd,
 			LastParent:   lastParent,
 			LastTotal:    lastTotal,
+			CodexTurn:    codexTurn,
 			ContextModNs: ctxModNext,
 			ContextSize:  ctxSizeNext,
 		}
@@ -714,7 +751,7 @@ func (u *UsageSyncer) SyncOnce() error {
 				}
 				return err
 			}
-		} else {
+		} else if next != cur {
 			// No events: advancing offset is local-only and safe.
 			u.state.Files[path] = next
 			dirty = true
@@ -1282,13 +1319,15 @@ func usageKindAgent(kind string) string {
 }
 
 func usageKindOrInfer(kind, path string) string {
+	if strings.HasPrefix(kind, "otel-") && len(kind) > len("otel-") {
+		return kind
+	}
 	switch kind {
 	case "claude", "codex", "pi", "omp", "omo",
 		"opencode-db", "opencode-json",
 		"gemini-json", "gemini-jsonl",
 		"dsh", "antigravity",
 		"copilot-state", "copilot-db", "copilot-otel",
-		"otel-qwen", "otel-gemini", "otel-codex", "otel-copilot", "otel-claude",
 		"kimi", "qwen",
 		"openclaw-db", "openclaw-jsonl",
 		"hermes-db",

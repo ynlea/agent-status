@@ -1,6 +1,8 @@
 package store
 
 import (
+	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -40,9 +42,68 @@ type ModelPrice struct {
 	UpdatedAt            string
 }
 
+func isValidPriceFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}
+
+func sanitizePriceFloat(v float64) float64 {
+	if !isValidPriceFloat(v) {
+		return 0
+	}
+	return v
+}
+
+// validateModelPriceFloats 拒绝任何 NaN / Inf / 负值单价，避免脏浮点污染价格缓存或导致 JSON 编码失败。
+func validateModelPriceFloats(p ModelPrice) error {
+	fields := []struct {
+		name string
+		val  float64
+	}{
+		{"input_per_mtok", p.InputPerM},
+		{"output_per_mtok", p.OutputPerM},
+		{"cache_read_per_mtok", p.CacheReadPerM},
+		{"cache_write_per_mtok", p.CacheWritePerM},
+		{"cache_write_1h_per_mtok", p.CacheWrite1hPerM},
+		{"input_above_per_mtok", p.InputAbovePerM},
+		{"output_above_per_mtok", p.OutputAbovePerM},
+		{"cache_read_above_per_mtok", p.CacheReadAbovePerM},
+		{"cache_write_above_per_mtok", p.CacheWriteAbovePerM},
+	}
+	for _, f := range fields {
+		if !isValidPriceFloat(f.val) {
+			return fmt.Errorf("invalid price float %s: %v", f.name, f.val)
+		}
+	}
+	return nil
+}
+
+// sanitizeModelPrice 清洗读入或展示的定价与元数据字段，确保绝不包含 NaN / Inf 或非法负值。
+func sanitizeModelPrice(p ModelPrice) ModelPrice {
+	p.InputPerM = sanitizePriceFloat(p.InputPerM)
+	p.OutputPerM = sanitizePriceFloat(p.OutputPerM)
+	p.CacheReadPerM = sanitizePriceFloat(p.CacheReadPerM)
+	p.CacheWritePerM = sanitizePriceFloat(p.CacheWritePerM)
+	p.CacheWrite1hPerM = sanitizePriceFloat(p.CacheWrite1hPerM)
+	p.InputAbovePerM = sanitizePriceFloat(p.InputAbovePerM)
+	p.OutputAbovePerM = sanitizePriceFloat(p.OutputAbovePerM)
+	p.CacheReadAbovePerM = sanitizePriceFloat(p.CacheReadAbovePerM)
+	p.CacheWriteAbovePerM = sanitizePriceFloat(p.CacheWriteAbovePerM)
+	if p.LongContextThreshold < 0 {
+		p.LongContextThreshold = 0
+	}
+	if p.ContextWindow < 0 {
+		p.ContextWindow = 0
+	}
+	if p.MaxOutputTokens < 0 {
+		p.MaxOutputTokens = 0
+	}
+	p.Capabilities = NormalizeCapabilities(p.Capabilities)
+	return p
+}
+
 // ToAPI 将内部定价结构转为接口返回模型。
 func (p ModelPrice) ToAPI() apitypes.ModelPriceInfo {
-	caps := NormalizeCapabilities(p.Capabilities)
+	p = sanitizeModelPrice(p)
 	return apitypes.ModelPriceInfo{
 		ModelID:              p.ModelID,
 		DisplayName:          p.DisplayName,
@@ -61,7 +122,7 @@ func (p ModelPrice) ToAPI() apitypes.ModelPriceInfo {
 		MaxOutputTokens:      p.MaxOutputTokens,
 		ReleasedAt:           p.ReleasedAt,
 		DeprecationDate:      p.DeprecationDate,
-		Capabilities:         caps,
+		Capabilities:         p.Capabilities,
 		Source:               p.Source,
 		UpdatedAt:            p.UpdatedAt,
 	}
@@ -255,6 +316,10 @@ func (c *priceCache) upsert(p ModelPrice, source string) bool {
 	if id == "" {
 		return false
 	}
+	if err := validateModelPriceFloats(p); err != nil {
+		return false
+	}
+	p = sanitizeModelPrice(p)
 	p.ModelID = id
 	if source == "" {
 		source = SourceBundled
@@ -343,6 +408,7 @@ func (c *priceCache) loadAll(rows []ModelPrice) {
 		if id == "" {
 			continue
 		}
+		p = sanitizeModelPrice(p)
 		p.ModelID = id
 		if _, ok := c.byID[id]; !ok {
 			c.order = append(c.order, id)
@@ -523,7 +589,11 @@ func EstimateBucketCostUSD(lookup PriceLookup, model string, promptTier int, cw1
 	in := float64(m.InputTokens) / 1e6 * inRate
 	cr := float64(m.CacheHitTokens) / 1e6 * crRate
 	cw := float64(cw5m)/1e6*cw5mRate + float64(cw1h)/1e6*cw1hRate
-	return in + out + cr + cw, true
+	total := in + out + cr + cw
+	if !isValidPriceFloat(total) {
+		return 0, false
+	}
+	return total, true
 }
 
 // EstimateBucketCacheSavedUSD 计算缓存命中相对于同档位普通输入的节省金额（美元）。
@@ -551,7 +621,11 @@ func EstimateBucketCacheSavedUSD(lookup PriceLookup, model string, promptTier in
 	if diff <= 0 {
 		return 0, true
 	}
-	return float64(cacheHitTokens) / 1e6 * diff, true
+	saved := float64(cacheHitTokens) / 1e6 * diff
+	if !isValidPriceFloat(saved) {
+		return 0, false
+	}
+	return saved, true
 }
 
 // EstimateCostUSDLookup estimates cost using the provided lookup.

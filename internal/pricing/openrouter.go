@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -105,18 +107,75 @@ func SyncOpenRouter(ctx context.Context, cfg Config, w PriceWriter) (Result, err
 		return res, fmt.Errorf("openrouter models json: %w", err)
 	}
 	res.Fetched = len(parsed.Data)
+	// 同一规范模型名在 OpenRouter 中可能包含 :free / :beta / :nitro 等变体，先按评分收敛出唯一最佳条目以保证确定性。
+	best := make(map[string]openRouterCandidate, len(parsed.Data))
 	for _, m := range parsed.Data {
 		p, ok := MapOpenRouterModelFull(m)
 		if !ok {
 			res.Skipped++
 			continue
 		}
-		if err := w.UpsertModelPrice(p, store.SourceOpenRouter); err != nil {
+		cand := openRouterCandidate{
+			rawID: strings.TrimSpace(m.ID),
+			price: p,
+			score: scoreOpenRouterCandidate(m.ID, p),
+		}
+		if prev, exists := best[p.ModelID]; exists {
+			if cand.score > prev.score ||
+				(cand.score == prev.score && (len(cand.rawID) < len(prev.rawID) || (len(cand.rawID) == len(prev.rawID) && cand.rawID < prev.rawID))) {
+				best[p.ModelID] = cand
+			}
+			continue
+		}
+		best[p.ModelID] = cand
+	}
+
+	keys := make([]string, 0, len(best))
+	for k := range best {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		if err := w.UpsertModelPrice(best[k].price, store.SourceOpenRouter); err != nil {
 			return res, err
 		}
 		res.Upserted++
 	}
 	return res, nil
+}
+
+type openRouterCandidate struct {
+	rawID string
+	price store.ModelPrice
+	score int
+}
+
+func scoreOpenRouterCandidate(rawID string, p store.ModelPrice) int {
+	score := 0
+	if p.InputPerM > 0 || p.OutputPerM > 0 {
+		score += 100
+	}
+	// 无冒号后缀的标准模型优先于 :free / :beta / :nitro / :extended 等变体。
+	if !strings.Contains(rawID, ":") {
+		score += 50
+	}
+	if p.CacheReadPerM > 0 {
+		score += 10
+	}
+	if p.CacheWritePerM > 0 {
+		score += 5
+	}
+	if p.ContextWindow > 0 {
+		score += 4
+	}
+	if p.MaxOutputTokens > 0 {
+		score += 2
+	}
+	if p.ReleasedAt != "" {
+		score += 1
+	}
+	return score
 }
 
 // MapOpenRouterModel converts per-token USD strings to ModelPrice (USD / 1M).
@@ -142,8 +201,15 @@ func MapOpenRouterModelFull(m openRouterModel) (store.ModelPrice, bool) {
 	if ctxWin <= 0 {
 		ctxWin = m.TopProvider.ContextLength
 	}
+	if ctxWin < 0 {
+		ctxWin = 0
+	}
 	p.ContextWindow = ctxWin
-	p.MaxOutputTokens = m.TopProvider.MaxCompletionTokens
+	maxOut := m.TopProvider.MaxCompletionTokens
+	if maxOut < 0 {
+		maxOut = 0
+	}
+	p.MaxOutputTokens = maxOut
 	if m.Created > 0 {
 		p.ReleasedAt = time.Unix(m.Created, 0).UTC().Format("2006-01-02")
 	}
@@ -203,10 +269,14 @@ func perTokenToPerM(s string) (float64, bool) {
 		return 0, false
 	}
 	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || f < 0 {
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
 		return 0, false
 	}
-	return f * 1e6, true
+	perM := f * 1e6
+	if math.IsNaN(perM) || math.IsInf(perM, 0) || perM < 0 {
+		return 0, false
+	}
+	return perM, true
 }
 
 func truncate(s string, n int) string {

@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"bufio"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"os"
@@ -121,7 +122,6 @@ func ParseClaudeFamilyContextBreakdown(path, agent string) (*apitypes.SessionCon
 
 	var acc contextBucketAcc
 	toolNames := map[string]string{}
-	seenMsgUsage := map[string]struct{}{}
 	var anchor int64
 	var sid, model string
 	var lastAt time.Time
@@ -194,18 +194,20 @@ func ParseClaudeFamilyContextBreakdown(path, agent string) (*apitypes.SessionCon
 						usage = mapField(rec, "usage")
 					}
 					if usage != nil {
-						mid := firstNonEmptyStr(strField(msg, "id"), strField(rec, "uuid"))
-						if mid == "" {
-							mid = "anon"
-						}
-						if _, seen := seenMsgUsage[mid]; !seen || mid == "anon" {
-							seenMsgUsage[mid] = struct{}{}
-							in := maxZero(int64Field(usage, "input_tokens"))
-							cr := maxZero(int64Field(usage, "cache_read_input_tokens"))
-							cw := maxZero(int64Field(usage, "cache_creation_input_tokens"))
-							if in+cr+cw > 0 {
-								anchor = in + cr + cw
+						in := maxZero(int64Field(usage, "input_tokens"))
+						cr := maxZero(int64Field(usage, "cache_read_input_tokens"))
+						cw := maxZero(int64Field(usage, "cache_creation_input_tokens"))
+						if cc := mapField(usage, "cache_creation"); cc != nil {
+							cw5m := maxZero(int64Field(cc, "ephemeral_5m_input_tokens"))
+							cw1h := maxZero(int64Field(cc, "ephemeral_1h_input_tokens"))
+							if cw == 0 {
+								cw = cw5m + cw1h
+							} else if cw1h > cw {
+								cw = cw1h
 							}
+						}
+						if in+cr+cw > 0 {
+							anchor = in + cr + cw
 						}
 					}
 				case "message":
@@ -464,6 +466,8 @@ func extractPlainText(v interface{}) string {
 	switch x := v.(type) {
 	case string:
 		return x
+	case map[string]interface{}:
+		return firstNonEmptyStr(strField(x, "text"), strField(x, "content"))
 	case []interface{}:
 		var b strings.Builder
 		for _, item := range x {
@@ -492,7 +496,11 @@ func ParseOpenCodeSchemaContextBreakdowns(dbPath, agent string, cutoff time.Time
 	}
 	defer db.Close()
 
-	if !sqliteTableExists(db, "message") {
+	hasMsg, err := sqliteTableExistsErr(db, "message")
+	if err != nil {
+		return nil, err
+	}
+	if !hasMsg {
 		return nil, nil
 	}
 	agent = strings.ToLower(strings.TrimSpace(agent))
@@ -500,13 +508,18 @@ func ParseOpenCodeSchemaContextBreakdowns(dbPath, agent string, cutoff time.Time
 		agent = "opencode"
 	}
 
-	cutoffMs := int64(0)
-	if !cutoff.IsZero() {
-		cutoffMs = cutoff.UnixMilli()
+	// 1. 找出近期有更新的会话 ID 列表（同时兼容毫秒与秒级 Unix 时间戳）
+	var sRows *sql.Rows
+	if cutoff.IsZero() {
+		sRows, err = db.Query(`SELECT DISTINCT session_id FROM message`)
+	} else {
+		cutoffMs := cutoff.UnixMilli()
+		cutoffSec := cutoff.Unix()
+		sRows, err = db.Query(
+			`SELECT DISTINCT session_id FROM message WHERE time_updated >= ? OR (time_updated < 1000000000000 AND time_updated >= ?)`,
+			cutoffMs, cutoffSec,
+		)
 	}
-
-	// 1. 找出近期有更新的会话 ID 列表
-	sRows, err := db.Query(`SELECT DISTINCT session_id FROM message WHERE time_updated >= ?`, cutoffMs)
 	if err != nil {
 		return nil, err
 	}
@@ -517,12 +530,19 @@ func ParseOpenCodeSchemaContextBreakdowns(dbPath, agent string, cutoff time.Time
 			sessionIDs = append(sessionIDs, strings.TrimSpace(sid))
 		}
 	}
+	if sErr := sRows.Err(); sErr != nil {
+		_ = sRows.Close()
+		return nil, sErr
+	}
 	_ = sRows.Close()
 	if len(sessionIDs) == 0 {
 		return nil, nil
 	}
 
-	hasPart := sqliteTableExists(db, "part")
+	hasPart, err := sqliteTableExistsErr(db, "part")
+	if err != nil {
+		return nil, err
+	}
 	hasMsgSeq := sqliteColumnExists(db, "message", "sequence")
 	hasPartSeq := hasPart && sqliteColumnExists(db, "part", "sequence")
 
@@ -548,7 +568,7 @@ func ParseOpenCodeSchemaContextBreakdowns(dbPath, agent string, cutoff time.Time
 		// 读取会话所有消息头（获取 role、model、实报 tokens 及 ZCode semantics）
 		mRows, mErr := db.Query(`SELECT id, time_created, time_updated, data FROM message WHERE session_id = ? `+msgOrder, sid)
 		if mErr != nil {
-			continue
+			return nil, mErr
 		}
 		type msgEntry struct {
 			id   string
@@ -604,77 +624,86 @@ func ParseOpenCodeSchemaContextBreakdowns(dbPath, agent string, cutoff time.Time
 				}
 			}
 		}
+		if mrErr := mRows.Err(); mrErr != nil {
+			_ = mRows.Close()
+			return nil, mrErr
+		}
 		_ = mRows.Close()
 
 		if hasPart {
 			pRows, pErr := db.Query(`SELECT message_id, data FROM part WHERE session_id = ? `+partOrder, sid)
-			if pErr == nil {
-				for pRows.Next() {
-					var mid, raw string
-					if pRows.Scan(&mid, &raw) != nil {
-						continue
-					}
-					var part map[string]interface{}
-					if json.Unmarshal([]byte(raw), &part) != nil {
-						continue
-					}
-					pt := strings.ToLower(strField(part, "type"))
-					role := msgRoles[mid]
-					semKind := msgSemanticsKind[mid]
-					semOrigin := msgSemanticsOrigin[mid]
-
-					switch pt {
-					case "compaction":
-						tok := estimateAnyTokens(part["summary"]) + estimateAnyTokens(part["text"])
-						acc.resetForCompaction(tok)
-					case "subtask":
-						acc.subagentNotices += estimateTextTokens(strField(part, "prompt")) + estimateTextTokens(strField(part, "description"))
-					case "reasoning":
-						acc.assistantReplies += estimateTextTokens(strField(part, "text"))
-					case "tool":
-						tName := strField(part, "tool")
-						st := mapField(part, "state")
-						tok := estimateTextTokens(tName)
-						if st != nil {
-							tok += estimateAnyTokens(st["input"]) + estimateAnyTokens(st["output"]) + estimateAnyTokens(st["error"])
-						}
-						acc.addToolTokens(tName, tok)
-					case "text":
-						txt := strField(part, "text")
-						tok := estimateTextTokens(txt)
-						if tok <= 0 {
-							continue
-						}
-						switch {
-						case semKind == "compact_summary":
-							acc.resetForCompaction(tok)
-						case semKind == "background_notification":
-							acc.subagentNotices += tok
-						case semOrigin == "system" || semOrigin == "agent_runtime":
-							acc.systemOverhead += tok
-						case role == "user":
-							if syn, _ := part["synthetic"].(bool); syn {
-								acc.systemOverhead += tok
-							} else if isSubagentNotificationText(txt) {
-								acc.subagentNotices += tok
-							} else if isInjectedRulesText(txt) {
-								acc.userRules += tok
-							} else {
-								acc.userMessages += tok
-							}
-						default:
-							acc.assistantReplies += tok
-						}
-					case "file":
-						tok := estimateAnyTokens(part["source"]) + estimateTextTokens(strField(part, "filename"))
-						if tok == 0 {
-							tok = 200
-						}
-						acc.toolResults += tok
-					}
-				}
-				_ = pRows.Close()
+			if pErr != nil {
+				return nil, pErr
 			}
+			for pRows.Next() {
+				var mid, raw string
+				if pRows.Scan(&mid, &raw) != nil {
+					continue
+				}
+				var part map[string]interface{}
+				if json.Unmarshal([]byte(raw), &part) != nil {
+					continue
+				}
+				pt := strings.ToLower(strField(part, "type"))
+				role := msgRoles[mid]
+				semKind := msgSemanticsKind[mid]
+				semOrigin := msgSemanticsOrigin[mid]
+
+				switch pt {
+				case "compaction":
+					tok := estimateAnyTokens(part["summary"]) + estimateAnyTokens(part["text"])
+					acc.resetForCompaction(tok)
+				case "subtask":
+					acc.subagentNotices += estimateTextTokens(strField(part, "prompt")) + estimateTextTokens(strField(part, "description"))
+				case "reasoning":
+					acc.assistantReplies += estimateTextTokens(strField(part, "text"))
+				case "tool":
+					tName := strField(part, "tool")
+					st := mapField(part, "state")
+					tok := estimateTextTokens(tName)
+					if st != nil {
+						tok += estimateAnyTokens(st["input"]) + estimateAnyTokens(st["output"]) + estimateAnyTokens(st["error"])
+					}
+					acc.addToolTokens(tName, tok)
+				case "text":
+					txt := strField(part, "text")
+					tok := estimateTextTokens(txt)
+					if tok <= 0 {
+						continue
+					}
+					switch {
+					case semKind == "compact_summary":
+						acc.resetForCompaction(tok)
+					case semKind == "background_notification":
+						acc.subagentNotices += tok
+					case semOrigin == "system" || semOrigin == "agent_runtime":
+						acc.systemOverhead += tok
+					case role == "user":
+						if syn, _ := part["synthetic"].(bool); syn {
+							acc.systemOverhead += tok
+						} else if isSubagentNotificationText(txt) {
+							acc.subagentNotices += tok
+						} else if isInjectedRulesText(txt) {
+							acc.userRules += tok
+						} else {
+							acc.userMessages += tok
+						}
+					default:
+						acc.assistantReplies += tok
+					}
+				case "file":
+					tok := estimateAnyTokens(part["source"]) + estimateTextTokens(strField(part, "filename"))
+					if tok == 0 {
+						tok = 200
+					}
+					acc.toolResults += tok
+				}
+			}
+			if prErr := pRows.Err(); prErr != nil {
+				_ = pRows.Close()
+				return nil, prErr
+			}
+			_ = pRows.Close()
 		} else if len(msgList) == 0 {
 			continue
 		}
@@ -987,11 +1016,11 @@ func ParseDSHContextBreakdown(path string) (*apitypes.SessionContextBreakdown, b
 	sid := filepath.Base(filepath.Dir(path))
 	var acc contextBucketAcc
 	toolNames := map[string]string{}
-	var anchor, ctxLimit int64
+	var anchor, ctxLimit, lastHeaderMCPTools int64
 	var model string
 	var lastAt time.Time
 
-	r := bufio.NewReader(rc)
+	r := bufio.NewReader(io.LimitReader(rc, maxContextScanBytes))
 	for {
 		line, readErr := r.ReadString('\n')
 		trim := strings.TrimSpace(line)
@@ -1030,7 +1059,8 @@ func ParseDSHContextBreakdown(path string) (*apitypes.SessionContextBreakdown, b
 						for _, t := range toolsRaw {
 							if tm, ok := t.(map[string]interface{}); ok {
 								tok := estimateAnyTokens(tm)
-								if isMCPToolName(strField(tm, "name")) {
+								tName := firstNonEmptyStr(strField(tm, "name"), strField(mapField(tm, "function"), "name"))
+								if isMCPToolName(tName) {
 									mcpT += tok
 								} else {
 									sysT += tok
@@ -1047,9 +1077,9 @@ func ParseDSHContextBreakdown(path string) (*apitypes.SessionContextBreakdown, b
 						if sysT > 0 {
 							acc.systemTools = sysT
 						}
-						if mcpT > 0 {
-							acc.mcpTools = mcpT
-						}
+						// 仅替换上一轮 header 带来的 MCP 工具定义估算，保留对话中已累计的 MCP 工具调用结果。
+						acc.mcpTools = maxZero(acc.mcpTools-lastHeaderMCPTools) + mcpT
+						lastHeaderMCPTools = mcpT
 					}
 				case "system/message":
 					if msg := mapField(data, "message"); msg != nil {
@@ -1708,11 +1738,22 @@ func ParseGooseContextBreakdowns(dbPath string, cutoff time.Time) ([]apitypes.Se
 		return nil, err
 	}
 	defer db.Close()
-	if !sqliteTableExists(db, "sessions") || !sqliteTableExists(db, "messages") {
+	hasSessions, err := sqliteTableExistsErr(db, "sessions")
+	if err != nil {
+		return nil, err
+	}
+	hasMessages, err := sqliteTableExistsErr(db, "messages")
+	if err != nil {
+		return nil, err
+	}
+	if !hasSessions || !hasMessages {
 		return nil, nil
 	}
 
-	hasLedger := sqliteTableExists(db, "usage_ledger")
+	hasLedger, err := sqliteTableExistsErr(db, "usage_ledger")
+	if err != nil {
+		return nil, err
+	}
 	hasModelCfg := sqliteColumnExists(db, "sessions", "model_config_json")
 	hasUpdated := sqliteColumnExists(db, "sessions", "updated_at")
 	hasSysOverride := sqliteColumnExists(db, "sessions", "system_prompt_override")
@@ -1755,6 +1796,10 @@ func ParseGooseContextBreakdowns(dbPath string, cutoff time.Time) ([]apitypes.Se
 			updatedAt:   at,
 		})
 	}
+	if srErr := sRows.Err(); srErr != nil {
+		_ = sRows.Close()
+		return nil, srErr
+	}
 	_ = sRows.Close()
 
 	var out []apitypes.SessionContextBreakdown
@@ -1787,7 +1832,7 @@ func ParseGooseContextBreakdowns(dbPath string, cutoff time.Time) ([]apitypes.Se
 
 		mRows, mErr := db.Query(`SELECT COALESCE(role,''), COALESCE(content_json,'') FROM messages WHERE session_id = ? ORDER BY id ASC`, s.id)
 		if mErr != nil {
-			continue
+			return nil, mErr
 		}
 		toolNames := map[string]string{}
 		for mRows.Next() {
@@ -1830,6 +1875,10 @@ func ParseGooseContextBreakdowns(dbPath string, cutoff time.Time) ([]apitypes.Se
 				classifyAnthropicBlocks(strings.ToLower(role), content, toolNames, &acc)
 			}
 		}
+		if mrErr := mRows.Err(); mrErr != nil {
+			_ = mRows.Close()
+			return nil, mrErr
+		}
 		_ = mRows.Close()
 
 		snap, ok := reconcileContextBreakdown(acc, anchor, true, apitypes.SessionContextBreakdown{
@@ -1853,7 +1902,15 @@ func ParseHermesContextBreakdowns(dbPath string, cutoff time.Time) ([]apitypes.S
 		return nil, err
 	}
 	defer db.Close()
-	if !sqliteTableExists(db, "sessions") || !sqliteTableExists(db, "messages") {
+	hasSessions, err := sqliteTableExistsErr(db, "sessions")
+	if err != nil {
+		return nil, err
+	}
+	hasMessages, err := sqliteTableExistsErr(db, "messages")
+	if err != nil {
+		return nil, err
+	}
+	if !hasSessions || !hasMessages {
 		return nil, nil
 	}
 
@@ -1882,6 +1939,10 @@ func ParseHermesContextBreakdowns(dbPath string, cutoff time.Time) ([]apitypes.S
 			continue
 		}
 		sessions = append(sessions, hSess{id: strings.TrimSpace(sid), model: strings.TrimSpace(model), at: at})
+	}
+	if srErr := sRows.Err(); srErr != nil {
+		_ = sRows.Close()
+		return nil, srErr
 	}
 	_ = sRows.Close()
 
@@ -1923,7 +1984,7 @@ func ParseHermesContextBreakdowns(dbPath string, cutoff time.Time) ([]apitypes.S
 FROM messages WHERE session_id = ?` + whereActive + ` ORDER BY id ASC`
 		mRows, mErr := db.Query(q, s.id)
 		if mErr != nil {
-			continue
+			return nil, mErr
 		}
 		var acc contextBucketAcc
 		for mRows.Next() {
@@ -1932,9 +1993,22 @@ FROM messages WHERE session_id = ?` + whereActive + ` ORDER BY id ASC`
 			if mRows.Scan(&role, &content, &compressed, &dk, &reasoning, &toolCalls, &toolName) != nil {
 				continue
 			}
-			// Hermes 多模态内容带 \x00json: 前缀
-			content = strings.TrimPrefix(content, "\x00json:")
-			tok := estimateTextTokens(content)
+			// Hermes 多模态内容带 \x00json: 前缀：解析为结构化 JSON 以折叠 base64 图片载荷，防止词元暴涨。
+			var tok int64
+			classifyText := content
+			if strings.HasPrefix(content, "\x00json:") {
+				rawJSON := strings.TrimPrefix(content, "\x00json:")
+				var parsed interface{}
+				if json.Unmarshal([]byte(rawJSON), &parsed) == nil {
+					tok = estimateAnyTokens(parsed)
+					classifyText = extractPlainText(parsed)
+				} else {
+					tok = estimateTextTokens(rawJSON)
+					classifyText = rawJSON
+				}
+			} else {
+				tok = estimateTextTokens(content)
+			}
 			if reasoning != "" {
 				acc.assistantReplies += estimateTextTokens(reasoning)
 			}
@@ -1958,14 +2032,18 @@ FROM messages WHERE session_id = ?` + whereActive + ` ORDER BY id ASC`
 			case "assistant":
 				acc.assistantReplies += tok
 			case "user":
-				if isSubagentNotificationText(content) {
+				if isSubagentNotificationText(classifyText) {
 					acc.subagentNotices += tok
-				} else if isInjectedRulesText(content) {
+				} else if isInjectedRulesText(classifyText) {
 					acc.userRules += tok
 				} else {
 					acc.userMessages += tok
 				}
 			}
+		}
+		if mrErr := mRows.Err(); mrErr != nil {
+			_ = mRows.Close()
+			return nil, mrErr
 		}
 		_ = mRows.Close()
 
@@ -1987,19 +2065,20 @@ FROM messages WHERE session_id = ?` + whereActive + ` ORDER BY id ASC`
 // ==================== 统一路由入口 ====================
 
 // extractContextSnapshotsForPath 按渠道类型为单文件或单数据库提取最新有效上下文构成快照。
-func extractContextSnapshotsForPath(kind, path string, cutoff time.Time) []apitypes.SessionContextBreakdown {
+// 若底层 SQLite 遇到短暂锁冲突或 I/O 错误会向上透传，调用方不得推进上下文游标。
+func extractContextSnapshotsForPath(kind, path string, cutoff time.Time) ([]apitypes.SessionContextBreakdown, error) {
 	var single *apitypes.SessionContextBreakdown
 	var ok bool
+	var err error
 
 	switch kind {
 	case "antigravity":
-		single, ok = ParseAntigravityContextBreakdown(path)
-	case "openclaw-db":
-		list, err := ParseOpenClawContextBreakdowns(path, cutoff)
-		if err == nil {
-			return list
+		single, ok, err = parseAntigravityContextBreakdownWithErr(path)
+		if err != nil {
+			return nil, err
 		}
-		return nil
+	case "openclaw-db":
+		return ParseOpenClawContextBreakdowns(path, cutoff)
 	case "openclaw-jsonl":
 		single, ok = ParsePiFamilyContextBreakdown(path, "openclaw")
 	case "claude":
@@ -2011,23 +2090,11 @@ func extractContextSnapshotsForPath(kind, path string, cutoff time.Time) []apity
 	case "codex":
 		single, ok = ParseCodexContextBreakdown(path)
 	case "opencode-db":
-		list, err := ParseOpenCodeSchemaContextBreakdowns(path, "opencode", cutoff)
-		if err == nil {
-			return list
-		}
-		return nil
+		return ParseOpenCodeSchemaContextBreakdowns(path, "opencode", cutoff)
 	case "kilo-db":
-		list, err := ParseOpenCodeSchemaContextBreakdowns(path, "kilo", cutoff)
-		if err == nil {
-			return list
-		}
-		return nil
+		return ParseOpenCodeSchemaContextBreakdowns(path, "kilo", cutoff)
 	case "zcode-db":
-		list, err := ParseOpenCodeSchemaContextBreakdowns(path, "zcode", cutoff)
-		if err == nil {
-			return list
-		}
-		return nil
+		return ParseOpenCodeSchemaContextBreakdowns(path, "zcode", cutoff)
 	case "copilot-state":
 		single, ok = ParseCopilotContextBreakdown(path)
 	case "pi", "omp", "omo":
@@ -2051,25 +2118,17 @@ func extractContextSnapshotsForPath(kind, path string, cutoff time.Time) []apity
 	case "cline-cli":
 		single, ok = ParseClineCLIContextBreakdown(path)
 	case "goose-db":
-		list, err := ParseGooseContextBreakdowns(path, cutoff)
-		if err == nil {
-			return list
-		}
-		return nil
+		return ParseGooseContextBreakdowns(path, cutoff)
 	case "hermes-db":
-		list, err := ParseHermesContextBreakdowns(path, cutoff)
-		if err == nil {
-			return list
-		}
-		return nil
+		return ParseHermesContextBreakdowns(path, cutoff)
 	default:
-		return nil
+		return nil, nil
 	}
 
 	if ok && single != nil {
-		return []apitypes.SessionContextBreakdown{*single}
+		return []apitypes.SessionContextBreakdown{*single}, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // supportsContextBreakdownKind 判断渠道类型是否支持提取上下文窗口构成快照。

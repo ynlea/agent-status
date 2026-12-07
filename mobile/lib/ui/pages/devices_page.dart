@@ -114,11 +114,9 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
           .read(upgradeRepositoryProvider.notifier)
           .startBatchUpgrade(targets: targets, latest: latest);
       if (!mounted) return;
-      final started = res.commands.length - res.skipped.length;
-      final msg = started > 0
-          ? '已提交 $started 台设备至后端升级队列，可随时切换页面查看进度'
-          : '目标设备均已在升级队列中';
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(res.buildFeedbackMessage())),
+      );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(

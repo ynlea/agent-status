@@ -27,10 +27,16 @@ func IsPIDAlive(pid int) bool {
 // ResolveHookOwnerPID walks past intermediate `sh -c` wrappers on Linux to find
 // the actual host agent PID that spawned this hook process.
 func ResolveHookOwnerPID(startPID int, agent string) int {
-	if startPID <= 0 {
+	if startPID <= 1 {
 		startPID = os.Getppid()
 	}
+	if startPID <= 1 {
+		return 0
+	}
 	if runtime.GOOS != "linux" {
+		if !IsPIDAlive(startPID) {
+			return 0
+		}
 		return startPID
 	}
 	return walkOwnerPID(startPID, agent, readLinuxProcParentAndComm)

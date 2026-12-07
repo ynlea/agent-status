@@ -25,13 +25,28 @@ func (m *Memory) EnqueueCommand(machineID string, req apitypes.EnqueueCommandReq
 	defer m.mu.Unlock()
 	m.ensureCommandMaps()
 	now := time.Now().UTC()
-	m.expireCommandsLocked(now)
 
 	if req.Type == apitypes.CommandTypeSelfUpdate {
-		for _, existing := range m.commands {
+		for id, existing := range m.commands {
 			if existing.MachineID == machineID &&
 				existing.Type == apitypes.CommandTypeSelfUpdate &&
 				!apitypes.CommandTerminal(existing.Status) {
+				if expired, reason := commandTimedOut(existing, now); expired {
+					existing.Status = apitypes.CommandStatusTimedOut
+					existing.ErrorMessage = reason
+					if reason == "queued timeout" {
+						existing.StageMessage = "等待设备响应超时"
+					} else {
+						existing.StageMessage = reason
+					}
+					ft := now
+					upd := now
+					existing.FinishedAt = &ft
+					existing.UpdatedAt = &upd
+					existing.LeaseUntil = nil
+					m.commands[id] = existing
+					continue
+				}
 				return existing, ErrUpgradeInProgress
 			}
 		}
@@ -185,10 +200,7 @@ func (m *Memory) CompleteCommand(id string, req apitypes.CommandResultRequest) (
 	if apitypes.CommandTerminal(cmd.Status) {
 		return cmd, nil
 	}
-	errMsg := strings.TrimSpace(req.ErrorMessage)
-	if len(errMsg) > 500 {
-		errMsg = errMsg[:500]
-	}
+	errMsg := truncateErrorMessage(req.ErrorMessage)
 	resJSON := cmd.ResultJSON
 	if strings.TrimSpace(req.ResultJSON) != "" {
 		resJSON = truncateResultJSON(req.ResultJSON)
@@ -260,14 +272,16 @@ func (m *Memory) ConfirmSelfUpdateOnline(machineID, version, binarySHA string, n
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.ensureCommandMaps()
-	m.expireCommandsLocked(now)
 
 	var candidate *apitypes.MachineCommand
 	for _, c := range m.commands {
 		if c.MachineID != machineID || c.Type != apitypes.CommandTypeSelfUpdate || c.Status != apitypes.CommandStatusRunning {
 			continue
 		}
-		if c.Stage != apitypes.CommandStageAwaitingOnline && c.Stage != apitypes.CommandStageRestarting {
+		if c.Stage != apitypes.CommandStageAwaitingOnline {
+			continue
+		}
+		if expired, _ := runningTimedOut(c, now); expired {
 			continue
 		}
 		copyCmd := c
@@ -301,10 +315,11 @@ func (m *Memory) ConfirmSelfUpdateOnline(machineID, version, binarySHA string, n
 }
 
 func (m *Memory) GetCommand(id string) (apitypes.MachineCommand, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ensureCommandMaps()
-	m.expireCommandsLocked(time.Now().UTC())
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.commands == nil {
+		return apitypes.MachineCommand{}, fmt.Errorf("command not found")
+	}
 	cmd, ok := m.commands[id]
 	if !ok {
 		return apitypes.MachineCommand{}, fmt.Errorf("command not found")
@@ -313,11 +328,12 @@ func (m *Memory) GetCommand(id string) (apitypes.MachineCommand, error) {
 }
 
 func (m *Memory) ListCommands(q apitypes.CommandListQuery) []apitypes.MachineCommand {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ensureCommandMaps()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.commands == nil {
+		return []apitypes.MachineCommand{}
+	}
 	now := time.Now().UTC()
-	m.expireCommandsLocked(now)
 
 	limit := q.Limit
 	if limit <= 0 {
@@ -326,9 +342,10 @@ func (m *Memory) ListCommands(q apitypes.CommandListQuery) []apitypes.MachineCom
 	if limit > 200 {
 		limit = 200
 	}
+	recentSec := ClampCommandRecentSec(q.RecentSec)
 	var recentCut time.Time
-	if q.RecentSec > 0 {
-		recentCut = now.Add(-time.Duration(q.RecentSec) * time.Second)
+	if recentSec > 0 {
+		recentCut = now.Add(-time.Duration(recentSec) * time.Second)
 	}
 
 	out := make([]apitypes.MachineCommand, 0)
@@ -340,8 +357,13 @@ func (m *Memory) ListCommands(q apitypes.CommandListQuery) []apitypes.MachineCom
 			continue
 		}
 		terminal := apitypes.CommandTerminal(c.Status)
-		if q.ActiveOnly && terminal {
-			continue
+		if q.ActiveOnly {
+			if terminal {
+				continue
+			}
+			if expired, _ := commandTimedOut(c, now); expired {
+				continue
+			}
 		}
 		if !q.ActiveOnly && terminal && !recentCut.IsZero() {
 			refTime := c.CreatedAt
@@ -427,10 +449,7 @@ func (m *Memory) CreatePairingToken(ttl time.Duration, label string) (string, ti
 	now := time.Now().UTC()
 	exp := now.Add(ttl)
 	hash := hashPairingToken(raw)
-	label = strings.TrimSpace(label)
-	if len(label) > 120 {
-		label = label[:120]
-	}
+	label = truncateUTF8Bytes(strings.TrimSpace(label), 120)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

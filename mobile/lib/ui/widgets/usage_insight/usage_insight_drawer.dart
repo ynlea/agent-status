@@ -790,6 +790,10 @@ class _UsageInsightDrawerContentState
             current: d.trend,
             previous: d.previousTrend,
             byHour: byHour,
+            currentFrom: d.from ?? _req.from,
+            currentTo: d.to ?? _req.to,
+            previousFrom: _req.prevFrom,
+            previousTo: _req.prevTo,
           ),
         );
         if (d.modelInfo != null) {

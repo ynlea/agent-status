@@ -101,7 +101,11 @@ class DesktopMonitorController {
   int _consecutiveFailures = 0;
   DateTime? _lastStartedAt;
   int _upgradeFastCrashes = 0;
+  int _consecutiveExit43 = 0;
   String _activeBinPath = '';
+
+  @visibleForTesting
+  static const int maxConsecutiveExit43 = 2;
 
   void _emit(DesktopMonitorState next) {
     _state = next;
@@ -144,6 +148,7 @@ class DesktopMonitorController {
     final s = _lastSettings;
     if (s == null) return;
     _activeSignature = '';
+    _consecutiveExit43 = 0;
     await _stopChild(statusLabel: '正在重启…');
     await apply(s);
   }
@@ -284,6 +289,7 @@ class DesktopMonitorController {
     if (code == 0) {
       _consecutiveFailures = 0;
       _upgradeFastCrashes = 0;
+      _consecutiveExit43 = 0;
       _emit(
         _state.copyWith(
           running: false,
@@ -303,32 +309,56 @@ class DesktopMonitorController {
       return;
     }
 
-    // 退出码 43 表示新版本已在内部完成自动回滚，立即重启还原后的旧版本。
+    final uptime = _lastStartedAt == null
+        ? const Duration(minutes: 1)
+        : DateTime.now().difference(_lastStartedAt!);
+
+    // 退出码 43 表示新版本已在内部完成自动回滚，立即重启还原后的旧版本；
+    // 若短时间内连续多次返回 43，则转入指数退避，防止无限快速死循环。
     if (code == 43) {
-      _consecutiveFailures = 0;
+      final decision = evaluateExit43(
+        consecutiveExit43: _consecutiveExit43,
+        uptime: uptime,
+      );
+      _consecutiveExit43 = decision.nextConsecutiveExit43;
       _upgradeFastCrashes = 0;
+      if (decision.fastRestart) {
+        _consecutiveFailures = 0;
+        _emit(
+          _state.copyWith(
+            running: false,
+            clearPid: true,
+            statusLabel: '升级异常已回滚，正在恢复旧版本…',
+            clearError: true,
+          ),
+        );
+        _restartTimer?.cancel();
+        _restartTimer = Timer(const Duration(milliseconds: 500), () {
+          final s = _lastSettings;
+          if (!_stopping && s != null) {
+            _activeSignature = '';
+            unawaited(apply(s));
+          }
+        });
+        return;
+      }
+      _consecutiveFailures++;
       _emit(
         _state.copyWith(
           running: false,
           clearPid: true,
-          statusLabel: '升级异常已回滚，正在恢复旧版本…',
-          clearError: true,
+          statusLabel: '回滚重启过于频繁，已退避重试',
+          lastError: '监测进程连续 $_consecutiveExit43 次触发回滚退出（43）',
         ),
       );
-      _restartTimer?.cancel();
-      _restartTimer = Timer(const Duration(milliseconds: 500), () {
-        final s = _lastSettings;
-        if (!_stopping && s != null) {
-          _activeSignature = '';
-          unawaited(apply(s));
-        }
-      });
+      _scheduleRetry(signature);
       return;
     }
 
-    final uptime = _lastStartedAt == null
-        ? const Duration(minutes: 1)
-        : DateTime.now().difference(_lastStartedAt!);
+    if (uptime.inSeconds >= 25) {
+      _consecutiveExit43 = 0;
+    }
+
     if (uptime.inSeconds < 25 && _activeBinPath.isNotEmpty) {
       _upgradeFastCrashes++;
       if (_upgradeFastCrashes >= 2 &&
@@ -372,23 +402,76 @@ class DesktopMonitorController {
     _scheduleRetry(signature);
   }
 
+  /// 评估连续退出码 43 是否仍允许快速重启；超过上限后转为退避，避免死循环。
+  @visibleForTesting
+  static ({bool fastRestart, int nextConsecutiveExit43}) evaluateExit43({
+    required int consecutiveExit43,
+    required Duration uptime,
+    int maxFastRestarts = maxConsecutiveExit43,
+  }) {
+    final base = uptime.inSeconds >= 25 ? 0 : consecutiveExit43;
+    final next = base + 1;
+    return (fastRestart: next <= maxFastRestarts, nextConsecutiveExit43: next);
+  }
+
+  /// 读取与可执行文件同级的 `.upgrade.json` 标记；缺失或损坏时返回 null。
+  @visibleForTesting
+  static Future<Map<String, dynamic>?> readUpgradeMarker(String binPath) async {
+    try {
+      final markerFile = File('$binPath.upgrade.json');
+      if (!await markerFile.exists()) return null;
+      final raw = await markerFile.readAsString();
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      return decoded.cast<String, dynamic>();
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 桌面端托管层兜底回滚：当新版本二进制在进入主循环前就闪退/无法拉起时，
-  /// 还原 `.bak` 并在 `.upgrade.json` 中标记已回滚，待旧版启动后回报服务端。
+  /// 优先还原 `marker['backup_path']`（回退 `$binPath.bak`），带重命名失败恢复，
+  /// 并在 `.upgrade.json` 中标记已回滚，待旧版启动后回报服务端。
   Future<bool> _tryRollbackAfterUpgradeFailure(
     String binPath,
     String reason,
-  ) async {
+  ) {
+    return tryRollbackAfterUpgradeFailure(binPath, reason);
+  }
+
+  @visibleForTesting
+  static Future<bool> tryRollbackAfterUpgradeFailure(
+    String binPath,
+    String reason, {
+    Future<void> Function(String from, String to)? renameFile,
+  }) async {
+    Future<void> moveFile(String from, String to) async {
+      if (renameFile != null) {
+        await renameFile(from, to);
+      } else {
+        await File(from).rename(to);
+      }
+    }
+
     try {
       final markerFile = File('$binPath.upgrade.json');
-      final bakFile = File('$binPath.bak');
-      if (!await markerFile.exists() || !await bakFile.exists()) {
+      final marker = await readUpgradeMarker(binPath);
+      if (marker == null || marker['rolled_back'] == true) {
         return false;
       }
-      final raw = await markerFile.readAsString();
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map) return false;
-      final marker = decoded.cast<String, dynamic>();
-      if (marker['rolled_back'] == true) {
+
+      // 优先使用 marker 中记录的 backup_path，未配置或文件不存在时回退至 `$binPath.bak`。
+      final configuredBackup = (marker['backup_path'] ?? '').toString().trim();
+      File? bakFile;
+      if (configuredBackup.isNotEmpty && await File(configuredBackup).exists()) {
+        bakFile = File(configuredBackup);
+      } else {
+        final fallbackBak = File('$binPath.bak');
+        if (await fallbackBak.exists()) {
+          bakFile = fallbackBak;
+        }
+      }
+      if (bakFile == null) {
         return false;
       }
 
@@ -398,11 +481,30 @@ class DesktopMonitorController {
           await brokenFile.delete();
         } catch (_) {}
       }
+
       final curFile = File(binPath);
+      var movedCurrentAside = false;
       if (await curFile.exists()) {
-        await curFile.rename(brokenFile.path);
+        await moveFile(curFile.path, brokenFile.path);
+        movedCurrentAside = true;
       }
-      await bakFile.rename(binPath);
+
+      try {
+        await moveFile(bakFile.path, binPath);
+      } catch (e) {
+        // 备份还原失败时尽力把原文件移回，避免两侧都没有可执行文件。
+        if (movedCurrentAside && await brokenFile.exists()) {
+          try {
+            await moveFile(brokenFile.path, binPath);
+          } catch (_) {}
+        }
+        rethrow;
+      }
+
+      if (!Platform.isWindows) {
+        await _runQuietStatic('chmod', ['+x', binPath]);
+      }
+
       try {
         if (await brokenFile.exists()) {
           await brokenFile.delete();
@@ -411,9 +513,19 @@ class DesktopMonitorController {
 
       marker['rolled_back'] = true;
       marker['rollback_err'] = reason;
+      final encoded = '${jsonEncode(marker)}\n';
       final tmpMarker = File('${markerFile.path}.tmp');
-      await tmpMarker.writeAsString('${jsonEncode(marker)}\n');
-      await tmpMarker.rename(markerFile.path);
+      try {
+        await tmpMarker.writeAsString(encoded, flush: true);
+        await tmpMarker.rename(markerFile.path);
+      } catch (_) {
+        await markerFile.writeAsString(encoded, flush: true);
+        try {
+          if (await tmpMarker.exists()) {
+            await tmpMarker.delete();
+          }
+        } catch (_) {}
+      }
       return true;
     } catch (e) {
       debugPrint('[DesktopMonitor] rollback failed: $e');
@@ -488,7 +600,9 @@ class DesktopMonitorController {
 
   /// 将随桌面安装包分发的内置监测端同步到用户可写目录运行：
   /// 1) 避免安装到 Program Files 等受保护目录时远程 self_update 无权限替换文件；
-  /// 2) 仅在首次运行或安装包自带版本更新时覆盖，绝不降级已远程升级过的新版本。
+  /// 2) 仅在首次运行或安装包自带版本更新时覆盖，绝不降级已远程升级过的新版本；
+  /// 3) 存在待验证/待上报回滚的 `.upgrade.json` 时绝不用安装包旧文件静默覆盖，
+  ///    若新版本预检失败则先执行备份回滚。
   Future<String?> _prepareRunnableBinary(String? bundledPath) async {
     final sep = Platform.pathSeparator;
     final binName = Platform.isWindows
@@ -496,22 +610,69 @@ class DesktopMonitorController {
         : 'agent-status-monitor';
     final stagedDir = _userMonitorBinDir();
     final stagedPath = '$stagedDir$sep$binName';
+    return prepareRunnableBinaryAt(
+      stagedPath: stagedPath,
+      bundledPath: bundledPath,
+      probeVersion: _probeBinaryVersion,
+      rollback: _tryRollbackAfterUpgradeFailure,
+    );
+  }
+
+  @visibleForTesting
+  static Future<String?> prepareRunnableBinaryAt({
+    required String stagedPath,
+    required String? bundledPath,
+    Future<String> Function(String path)? probeVersion,
+    Future<bool> Function(String binPath, String reason)? rollback,
+  }) async {
+    final probe = probeVersion ?? _probeBinaryVersionStatic;
+    final doRollback = rollback ?? tryRollbackAfterUpgradeFailure;
     final stagedFile = File(stagedPath);
     final hasStaged = await stagedFile.exists();
 
+    final marker = await readUpgradeMarker(stagedPath);
+    final hasPendingUpgrade = marker != null && marker['rolled_back'] != true;
+    final hasRollbackMarker = marker != null && marker['rolled_back'] == true;
+
+    if (hasPendingUpgrade) {
+      final stagedVersion = hasStaged ? await probe(stagedPath) : '';
+      if (stagedVersion.isNotEmpty) {
+        // 新版本待验证期间绝不用安装包内置旧版覆盖，直接启动以完成上线确认。
+        return stagedPath;
+      }
+      // 预检失败（缺失或 -version 异常）时优先回滚备份，而不是被安装包旧版静默覆盖。
+      final rolledBack = await doRollback(
+        stagedPath,
+        '新版本预检失败，已自动回滚旧版',
+      );
+      if (rolledBack) {
+        return stagedPath;
+      }
+      if (await stagedFile.exists()) {
+        return stagedPath;
+      }
+    } else if (hasRollbackMarker) {
+      // 已回滚但尚未向服务端上报回滚结果：保持还原后的旧版启动上报并清理标记。
+      if (hasStaged && (await probe(stagedPath)).isNotEmpty) {
+        return stagedPath;
+      }
+    }
+
+    final stagedExistsNow = await stagedFile.exists();
     if (bundledPath == null) {
-      return hasStaged ? stagedPath : null;
+      return stagedExistsNow ? stagedPath : null;
     }
 
     try {
-      final dir = Directory(stagedDir);
+      final dir = stagedFile.parent;
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
-      final shouldCopy = !hasStaged ||
-          await _shouldRefreshStagedBinary(
+      final shouldCopy = !stagedExistsNow ||
+          await shouldRefreshStagedBinary(
             bundledPath: bundledPath,
             stagedPath: stagedPath,
+            probeVersion: probe,
           );
       if (shouldCopy) {
         final tmpPath = '$stagedPath.stage';
@@ -521,7 +682,7 @@ class DesktopMonitorController {
         }
         await File(bundledPath).copy(tmpPath);
         if (!Platform.isWindows) {
-          await _runQuiet('chmod', ['+x', tmpPath]);
+          await _runQuietStatic('chmod', ['+x', tmpPath]);
         }
         if (await stagedFile.exists()) {
           await stagedFile.delete();
@@ -531,7 +692,7 @@ class DesktopMonitorController {
       return stagedPath;
     } catch (e) {
       debugPrint('[DesktopMonitor] 同步监测端到用户目录失败，回退直接运行: $e');
-      return hasStaged ? stagedPath : bundledPath;
+      return await stagedFile.exists() ? stagedPath : bundledPath;
     }
   }
 
@@ -547,12 +708,20 @@ class DesktopMonitorController {
     return '$xdgData${sep}qingya${sep}bin';
   }
 
-  Future<bool> _shouldRefreshStagedBinary({
+  @visibleForTesting
+  static Future<bool> shouldRefreshStagedBinary({
     required String bundledPath,
     required String stagedPath,
+    Future<String> Function(String path)? probeVersion,
   }) async {
-    final bundledVer = await _probeBinaryVersion(bundledPath);
-    final stagedVer = await _probeBinaryVersion(stagedPath);
+    final probe = probeVersion ?? _probeBinaryVersionStatic;
+    final marker = await readUpgradeMarker(stagedPath);
+    if (marker != null && marker['rolled_back'] != true) {
+      // 存在待验证升级事务时禁止用安装包内置版本覆盖。
+      return false;
+    }
+    final bundledVer = await probe(bundledPath);
+    final stagedVer = await probe(stagedPath);
     final semverRe = RegExp(r'^\d+(\.\d+)*$');
     final bNorm = AppUpdateService.normalizeVersion(bundledVer);
     final sNorm = AppUpdateService.normalizeVersion(stagedVer);
@@ -577,7 +746,10 @@ class DesktopMonitorController {
     }
   }
 
-  Future<String> _probeBinaryVersion(String path) async {
+  Future<String> _probeBinaryVersion(String path) =>
+      _probeBinaryVersionStatic(path);
+
+  static Future<String> _probeBinaryVersionStatic(String path) async {
     try {
       final res = await Process.run(
         path,
@@ -766,6 +938,13 @@ class DesktopMonitorController {
   }
 
   Future<void> _runQuiet(
+    String exe,
+    List<String> args, {
+    Duration timeout = const Duration(seconds: 5),
+  }) =>
+      _runQuietStatic(exe, args, timeout: timeout);
+
+  static Future<void> _runQuietStatic(
     String exe,
     List<String> args, {
     Duration timeout = const Duration(seconds: 5),

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -298,31 +299,99 @@ func persistQuotaConfigToFile(cfgPath string, snap apitypes.MonitorQuotaConfigSn
 	return os.Rename(tmp, cfgPath)
 }
 
-func (p *CommandController) resolveSelfUpdateURL(payload apitypes.CommandPayload) (string, error) {
+func normalizedURLOrigin(u *url.URL) (scheme, host, port string, ok bool) {
+	if u == nil {
+		return "", "", "", false
+	}
+	scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", "", "", false
+	}
+	if u.User != nil {
+		return "", "", "", false
+	}
+	host = strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", "", "", false
+	}
+	port = u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return scheme, host, port, true
+}
+
+func isTrustedServerReleaseURL(baseU, targetU *url.URL) bool {
+	bs, bh, bp, bok := normalizedURLOrigin(baseU)
+	ts, th, tp, tok := normalizedURLOrigin(targetU)
+	if !bok || !tok || bs != ts || bh != th || bp != tp {
+		return false
+	}
+	if strings.Contains(targetU.Path, "..") || strings.Contains(strings.ToLower(targetU.RawPath), "%2e") {
+		return false
+	}
+	basePrefix := strings.TrimSuffix(path.Clean("/"+strings.TrimPrefix(baseU.Path, "/")), "/")
+	if basePrefix == "/" {
+		basePrefix = ""
+	}
+	wantPath := basePrefix + "/api/v1/releases/download"
+	cleanPath := path.Clean(targetU.Path)
+	return cleanPath == wantPath || strings.HasPrefix(cleanPath, wantPath+"/")
+}
+
+// resolveSelfUpdateURL 解析升级下载地址，并返回是否严格属于同源服务端的 /api/v1/releases/download 接口。
+// 非同源地址强制要求 https://，绝不携带 API Key，且不信任响应头中的 X-Content-SHA256。
+func (p *CommandController) resolveSelfUpdateURL(payload apitypes.CommandPayload) (string, bool, error) {
 	base, err := p.Rep.baseURL()
 	if err != nil {
-		return "", err
+		return "", false, err
+	}
+	baseU, err := url.Parse(base)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid server_url: %w", err)
 	}
 	dl := strings.TrimSpace(payload.DownloadURL)
+	var rawURL string
 	if dl != "" {
+		if strings.HasPrefix(dl, "//") {
+			return "", false, fmt.Errorf("invalid download_url: protocol-relative url not allowed")
+		}
 		if strings.HasPrefix(dl, "/") {
-			return base + dl, nil
+			rawURL = base + dl
+		} else if strings.HasPrefix(strings.ToLower(dl), "http://") || strings.HasPrefix(strings.ToLower(dl), "https://") {
+			rawURL = dl
+		} else {
+			return "", false, fmt.Errorf("invalid download_url scheme")
 		}
-		if strings.HasPrefix(dl, "http://") || strings.HasPrefix(dl, "https://") {
-			return dl, nil
+	} else {
+		ver := strings.TrimSpace(payload.TargetVersion)
+		if ver == "" {
+			ver = "latest"
 		}
-		return "", fmt.Errorf("invalid download_url scheme")
+		q := url.Values{}
+		q.Set("version", ver)
+		q.Set("os", runtime.GOOS)
+		q.Set("arch", runtime.GOARCH)
+		q.Set("component", "monitor")
+		rawURL = base + "/api/v1/releases/download?" + q.Encode()
 	}
-	ver := strings.TrimSpace(payload.TargetVersion)
-	if ver == "" {
-		ver = "latest"
+	targetU, err := url.Parse(rawURL)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid download_url: %w", err)
 	}
-	q := url.Values{}
-	q.Set("version", ver)
-	q.Set("os", runtime.GOOS)
-	q.Set("arch", runtime.GOARCH)
-	q.Set("component", "monitor")
-	return base + "/api/v1/releases/download?" + q.Encode(), nil
+	scheme, _, _, ok := normalizedURLOrigin(targetU)
+	if !ok {
+		return "", false, fmt.Errorf("invalid download_url origin")
+	}
+	trusted := isTrustedServerReleaseURL(baseU, targetU)
+	if !trusted && scheme != "https" {
+		return "", false, fmt.Errorf("external download_url must use https scheme")
+	}
+	return targetU.String(), trusted, nil
 }
 
 // RunSelfCheck verifies monitor configuration and basic server reachability during upgrade preflight.
@@ -449,9 +518,19 @@ func (p *CommandController) executeSelfUpdate(cmd apitypes.MachineCommand) (stri
 		exePath = resolved
 	}
 
-	dlURL, err := p.resolveSelfUpdateURL(payload)
+	dlURL, trustedServer, err := p.resolveSelfUpdateURL(payload)
 	if err != nil {
 		return "", apitypes.CommandStageDownloading, false, err
+	}
+
+	payloadSHA := strings.ToLower(strings.TrimSpace(payload.SHA256))
+	if !trustedServer {
+		if len(payloadSHA) != 64 {
+			return "", apitypes.CommandStageVerifying, false, fmt.Errorf("external download_url requires explicit sha256 checksum")
+		}
+		if _, err := hex.DecodeString(payloadSHA); err != nil {
+			return "", apitypes.CommandStageVerifying, false, fmt.Errorf("invalid sha256 checksum format")
+		}
 	}
 
 	// 步骤 2：下载新版本安装包（节流上报进度并续期租约）
@@ -461,10 +540,35 @@ func (p *CommandController) executeSelfUpdate(cmd apitypes.MachineCommand) (stri
 	if err != nil {
 		return "", apitypes.CommandStageDownloading, false, err
 	}
-	req.Header.Set("Authorization", "Bearer "+p.Cfg.Key)
+	if trustedServer {
+		req.Header.Set("Authorization", "Bearer "+p.Cfg.Key)
+	}
 	req.Header.Set("User-Agent", "agent-status-monitor/"+buildinfo.Version)
 
-	client := &http.Client{Timeout: 180 * time.Second}
+	baseStr, _ := p.Rep.baseURL()
+	baseU, _ := url.Parse(baseStr)
+	stayedTrusted := trustedServer
+	client := &http.Client{
+		Timeout: 180 * time.Second,
+		CheckRedirect: func(redirReq *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			scheme, _, _, ok := normalizedURLOrigin(redirReq.URL)
+			if !ok {
+				return fmt.Errorf("invalid redirect target")
+			}
+			if stayedTrusted && isTrustedServerReleaseURL(baseU, redirReq.URL) {
+				return nil
+			}
+			stayedTrusted = false
+			redirReq.Header.Del("Authorization")
+			if scheme != "https" {
+				return fmt.Errorf("refusing redirect to non-https external url")
+			}
+			return nil
+		},
+	}
 	if p.Rep != nil && p.Rep.Client != nil && p.Rep.Client.Transport != nil {
 		client.Transport = p.Rep.Client.Transport
 	}
@@ -478,14 +582,15 @@ func (p *CommandController) executeSelfUpdate(cmd apitypes.MachineCommand) (stri
 		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("download update status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	hdrSHA := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Content-SHA256")))
-	payloadSHA := strings.ToLower(strings.TrimSpace(payload.SHA256))
-	if payloadSHA != "" && hdrSHA != "" && payloadSHA != hdrSHA {
-		return "", apitypes.CommandStageVerifying, false, fmt.Errorf("checksum mismatch between command payload and server header")
-	}
 	expectedSHA := payloadSHA
-	if expectedSHA == "" {
-		expectedSHA = hdrSHA
+	if stayedTrusted {
+		hdrSHA := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Content-SHA256")))
+		if payloadSHA != "" && hdrSHA != "" && payloadSHA != hdrSHA {
+			return "", apitypes.CommandStageVerifying, false, fmt.Errorf("checksum mismatch between command payload and server header")
+		}
+		if expectedSHA == "" {
+			expectedSHA = hdrSHA
+		}
 	}
 	if len(expectedSHA) != 64 {
 		return "", apitypes.CommandStageVerifying, false, fmt.Errorf("missing valid sha256 checksum for self_update")
@@ -547,7 +652,10 @@ func (p *CommandController) executeSelfUpdate(cmd apitypes.MachineCommand) (stri
 	// 步骤 4：写入升级事务标记，保留旧版备份并原子替换
 	p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageRestarting, "预检通过，正在备份旧版并替换程序", 100, 90, "")
 
-	toVer := strings.TrimSpace(resp.Header.Get("X-Release-Version"))
+	toVer := ""
+	if stayedTrusted {
+		toVer = strings.TrimSpace(resp.Header.Get("X-Release-Version"))
+	}
 	if toVer == "" {
 		toVer = strings.TrimSpace(payload.TargetVersion)
 	}

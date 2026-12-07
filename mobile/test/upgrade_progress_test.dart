@@ -36,7 +36,79 @@ void main() {
     expect(rolledBack.isTerminal, isTrue);
     expect(rolledBack.isRolledBack, isTrue);
     expect(rolledBack.shortStageLabel, '已回滚旧版');
+
+    // 兜底 stage == 'failed' 不应误把步骤 1（「排队」）标红失败
+    const genericFailed = MachineCommand(
+      id: 'cmd-fail-generic',
+      machineId: 'm1',
+      app: 'monitor',
+      type: 'self_update',
+      status: 'failed',
+      stage: UpgradeStage.failed,
+      errorMessage: 'unknown error',
+    );
+    expect(genericFailed.upgradeStepIndex, -1);
+
+    // 若已知下载进度或 resultJson 阶段信息，则准确落到对应步骤
+    const failedDuringDownload = MachineCommand(
+      id: 'cmd-fail-dl',
+      machineId: 'm1',
+      app: 'monitor',
+      type: 'self_update',
+      status: 'failed',
+      stage: UpgradeStage.failed,
+      progress: 55,
+    );
+    expect(failedDuringDownload.upgradeStepIndex, 1);
+
+    const failedAfterDownload = MachineCommand(
+      id: 'cmd-fail-verify',
+      machineId: 'm1',
+      app: 'monitor',
+      type: 'self_update',
+      status: 'failed',
+      stage: UpgradeStage.failed,
+      progress: 100,
+    );
+    expect(failedAfterDownload.upgradeStepIndex, 2);
+
+    const failedWithResultStage = MachineCommand(
+      id: 'cmd-fail-restart',
+      machineId: 'm1',
+      app: 'monitor',
+      type: 'self_update',
+      status: 'failed',
+      stage: UpgradeStage.failed,
+      resultJson: '{"failed_stage":"restarting"}',
+    );
+    expect(failedWithResultStage.upgradeStepIndex, 3);
   });
+
+  testWidgets(
+    'UpgradeStepBar does not falsely mark step 1 (排队) as failed on generic stage=failed',
+    (tester) async {
+      const genericFailed = MachineCommand(
+        id: 'cmd-fail',
+        machineId: 'm-prod',
+        app: 'monitor',
+        type: 'self_update',
+        status: 'failed',
+        stage: UpgradeStage.failed,
+        errorMessage: '执行失败',
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: QingyaTheme.light(),
+          home: const Scaffold(
+            body: UpgradeStepBar(command: genericFailed),
+          ),
+        ),
+      );
+      // 通用 failed 未知具体失败阶段，不在任何步骤节点上伪造红叉（特别是步骤 1 排队）
+      expect(find.byIcon(Icons.close_rounded), findsNothing);
+      expect(find.text('1'), findsOneWidget);
+    },
+  );
 
   testWidgets('UpgradeDeviceProgressCard renders 5 steps and rollback notice',
       (tester) async {

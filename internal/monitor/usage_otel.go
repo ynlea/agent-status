@@ -74,16 +74,27 @@ func discoverLocalOtelFilesWithHome(
 
 	// 1. monitor.json 手动覆盖（支持 otel_files 与 usage_dirs["<agent>-otel"]）
 	if cfg != nil {
+		type otelCand struct {
+			agent string
+			path  string
+		}
+		var cands []otelCand
 		cfg.mu.RLock()
 		for ag, p := range cfg.OtelFiles {
-			addCandidate(ag, p)
+			cands = append(cands, otelCand{agent: ag, path: p})
 		}
-		for _, ag := range otelSupportedAgents {
-			if p := cfg.UsageDirs[ag+"-otel"]; p != "" {
-				addCandidate(ag, p)
+		for k, p := range cfg.UsageDirs {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if strings.HasSuffix(lk, "-otel") && p != "" {
+				if ag := strings.TrimSuffix(lk, "-otel"); ag != "" {
+					cands = append(cands, otelCand{agent: ag, path: p})
+				}
 			}
 		}
 		cfg.mu.RUnlock()
+		for _, c := range cands {
+			addCandidate(c.agent, c.path)
+		}
 	}
 
 	// 2. 自动读取各工具本地配置文件与标准环境变量
@@ -212,16 +223,24 @@ func ParseOtelTimingFile(path, agent string, fromOffset int64) (patches []apityp
 	for {
 		line, readErr := r.ReadString('\n')
 		if len(line) > 0 {
-			pos += int64(len(line))
 			trim := strings.TrimSpace(line)
+			if readErr == io.EOF && !strings.HasSuffix(line, "\n") {
+				// 文件末尾无换行：仅当已是完整有效 JSON（或纯空白）时消费并推进偏移，
+				// 若仍处于写入中的半截 JSON 则保持偏移不变等待下轮读取，严防重复上报。
+				if trim == "" {
+					pos += int64(len(line))
+				} else if strings.HasPrefix(trim, "{") && json.Valid([]byte(trim)) {
+					pos += int64(len(line))
+					patches = append(patches, extractOtelPatchesFromLine(trim, agent, fallbackAt)...)
+				}
+				break
+			}
+			pos += int64(len(line))
 			if trim != "" && strings.HasPrefix(trim, "{") {
 				patches = append(patches, extractOtelPatchesFromLine(trim, agent, fallbackAt)...)
 			}
 		}
 		if readErr == io.EOF {
-			if !strings.HasSuffix(line, "\n") && len(line) > 0 {
-				pos -= int64(len(line))
-			}
 			break
 		}
 		if readErr != nil {

@@ -13,6 +13,7 @@ import '../../data/repo/history_repository.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
 import '../../data/repo/status_repository.dart';
+import '../../data/repo/usage_events_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
@@ -103,12 +104,14 @@ class _MainShellState extends ConsumerState<MainShell>
   StreamSubscription<DesktopMonitorState>? _desktopMonSub;
   TodayOverviewRepository? _overviewRepo;
   UsageRepository? _usageRepo;
+  UsageEventsRepository? _recordsRepo;
 
   void _syncTabVisibility() {
     if (!mounted) return;
     final idx = widget.navigationShell.currentIndex;
     final overviewVisible = idx == 0 || idx == 2;
     final usageVisible = idx == 3;
+    final recordsVisible = idx == 5;
     if (overviewVisible || _overviewRepo != null) {
       _overviewRepo ??= ref.read(todayOverviewUsageProvider.notifier);
       _overviewRepo!.setPageVisible(overviewVisible);
@@ -116,6 +119,10 @@ class _MainShellState extends ConsumerState<MainShell>
     if (usageVisible || _usageRepo != null) {
       _usageRepo ??= ref.read(usageRepositoryProvider.notifier);
       _usageRepo!.setPageVisible(usageVisible);
+    }
+    if (recordsVisible || _recordsRepo != null) {
+      _recordsRepo ??= ref.read(usageEventsRepositoryProvider.notifier);
+      _recordsRepo!.setPageVisible(recordsVisible);
     }
   }
 
@@ -153,6 +160,7 @@ class _MainShellState extends ConsumerState<MainShell>
   void dispose() {
     _overviewRepo?.setPageVisible(false);
     _usageRepo?.setPageVisible(false);
+    _recordsRepo?.setPageVisible(false);
     unawaited(_desktopMonSub?.cancel() ?? Future.value());
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -166,6 +174,7 @@ class _MainShellState extends ConsumerState<MainShell>
       unawaited(ref.read(quotaRepositoryProvider.notifier).refresh(silent: true));
       _overviewRepo?.onAppResumed();
       _usageRepo?.onAppResumed();
+      _recordsRepo?.onAppResumed();
     }
   }
 

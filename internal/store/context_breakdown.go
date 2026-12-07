@@ -125,7 +125,7 @@ ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
   mcp_tools = excluded.mcp_tools,
   user_messages = excluded.user_messages,
   system_overhead = excluded.system_overhead
-WHERE excluded.updated_at >= session_context_snapshots.updated_at
+WHERE `+sqliteNormTSExpr("excluded.updated_at")+` >= `+sqliteNormTSExpr("session_context_snapshots.updated_at")+`
   AND (
     session_context_snapshots.context_used != excluded.context_used OR
     session_context_snapshots.context_limit != CASE WHEN excluded.context_limit > 0 THEN excluded.context_limit ELSE session_context_snapshots.context_limit END OR
@@ -144,7 +144,7 @@ WHERE excluded.updated_at >= session_context_snapshots.updated_at
     session_context_snapshots.user_messages != excluded.user_messages OR
     session_context_snapshots.system_overhead != excluded.system_overhead
   )
-`, machineID, b.Agent, b.SessionID, b.Model, b.ContextUsed, b.ContextLimit, b.RequestBudget, b.Source, b.UpdatedAt.Format(time.RFC3339Nano),
+`, machineID, b.Agent, b.SessionID, b.Model, b.ContextUsed, b.ContextLimit, b.RequestBudget, b.Source, formatSQLiteTime(b.UpdatedAt),
 		b.ToolResults, b.AssistantReplies, b.SubagentNotices, b.SystemTools, b.UserRules, b.SystemPrompt,
 		b.CompactionSummary, b.Skills, b.MCPTools, b.UserMessages, b.SystemOverhead)
 	if err != nil {
@@ -171,7 +171,7 @@ SELECT agent, session_id, model, context_used, context_limit, request_budget, so
        compaction_summary, skills, mcp_tools, user_messages, system_overhead
 FROM session_context_snapshots
 WHERE machine_id = ? AND session_id = ?
-ORDER BY updated_at DESC
+ORDER BY `+sqliteNormTSExpr("updated_at")+` DESC
 LIMIT 1`, machineID, sessionID)
 	}
 	var b apitypes.SessionContextBreakdown

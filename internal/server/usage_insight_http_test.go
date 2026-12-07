@@ -104,9 +104,21 @@ func TestUsagePricingAndInsightHTTP(t *testing.T) {
 	}
 
 	// 3. validation error check
-	respBad := doGet("/api/v1/usage/insight?kind=model")
-	defer respBad.Body.Close()
-	if respBad.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 when key missing, got %d", respBad.StatusCode)
+	badPaths := []string{
+		"/api/v1/usage/insight?kind=model",
+		"/api/v1/usage/insight?kind=bogus&key=x",
+		"/api/v1/usage/insight?kind=day&key=not-a-date",
+		"/api/v1/usage/insight?kind=day&key=2026-02-30",
+		"/api/v1/usage/insight?kind=mover&mover_dim=invalid&key=claude",
+		"/api/v1/usage/insight?kind=model&key=claude-sonnet-4-6&from=2026-12-06T12:00:00Z&to=2026-12-05T12:00:00Z",
+		"/api/v1/usage/insight?kind=model&key=claude-sonnet-4-6&from=2024-01-01T00:00:00Z&to=2026-12-06T00:00:00Z",
+		"/api/v1/usage/insight?kind=mover&mover_dim=model&key=claude-sonnet-4-6&prev_from=2026-12-05T00:00:00Z",
+	}
+	for _, p := range badPaths {
+		respBad := doGet(p)
+		respBad.Body.Close()
+		if respBad.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", p, respBad.StatusCode)
+		}
 	}
 }

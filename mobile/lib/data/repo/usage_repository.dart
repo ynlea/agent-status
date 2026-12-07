@@ -89,7 +89,19 @@ class UsageQueryState {
 
   List<DateTime> trendSlots([DateTime? now]) {
     final n = now ?? DateTime.now();
-    if (trendByHour) {
+    if (trendByHourAt(n)) {
+      if (preset == UsageRangePreset.custom) {
+        final (from, to) = window(n);
+        final start = DateTime(from.year, from.month, from.day, from.hour);
+        final end = DateTime(to.year, to.month, to.day, to.hour);
+        final out = <DateTime>[];
+        var t = start;
+        while (!t.isAfter(end) && out.length < 48) {
+          out.add(t);
+          t = t.add(const Duration(hours: 1));
+        }
+        return out.isEmpty ? [start] : out;
+      }
       final end = DateTime(n.year, n.month, n.day, n.hour);
       if (preset == UsageRangePreset.today) {
         final start = DateTime(n.year, n.month, n.day);
@@ -142,11 +154,13 @@ class UsageQueryState {
 
   bool get trendBucketed => preset == UsageRangePreset.all && !trendByHour;
 
-  bool get trendByHour {
-    final (from, to) = window();
+  bool trendByHourAt([DateTime? now]) {
+    final (from, to) = window(now);
     return !to.difference(from).isNegative &&
         to.difference(from) <= const Duration(hours: 24);
   }
+
+  bool get trendByHour => trendByHourAt();
 
   String get trendGroupBy => trendByHour ? 'hour' : 'day';
   String get agentTrendGroupBy => trendByHour ? 'hour_agent' : 'day_agent';

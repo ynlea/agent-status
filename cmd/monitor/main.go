@@ -126,48 +126,20 @@ func main() {
 	}
 
 	startupExePath := monitor.ResolveStartupExecutable()
-	upgradeMarker, _ := monitor.LoadUpgradeMarker(startupExePath)
-	supervisedChild := strings.TrimSpace(os.Getenv(monitor.EnvUpgradeReadyFile)) == ""
-
-	rollbackAndExit := func(reason string) {
-		logger.Error("触发升级自动回滚", "原因", reason, "路径", startupExePath)
-		if upgradeMarker != nil {
-			bakPath := upgradeMarker.BackupPath
-			if bakPath == "" {
-				bakPath = startupExePath + ".bak"
-			}
-			if err := monitor.RestoreBackupBinary(startupExePath, bakPath); err != nil {
-				logger.Error("还原旧版本程序失败", "错误", err)
-			} else {
-				upgradeMarker.RolledBack = true
-				upgradeMarker.RollbackErr = reason
-				_ = monitor.SaveUpgradeMarker(startupExePath, upgradeMarker)
-				logger.Info("已还原旧版本程序，等待重新拉起并向服务端回报回滚结果")
-			}
-		}
-		os.Exit(43)
-	}
+	// 诊断/单次执行标志（-print-sessions / -once）绝不参与升级启动计数或触发回滚。
+	trackUpgradeBoot := !*printOnly && !*once && strings.TrimSpace(os.Getenv(monitor.EnvUpgradeReadyFile)) == ""
+	upgradeGuard := monitor.NewManagedUpgradeGuard(startupExePath, trackUpgradeBoot, logger)
 
 	cfg, err := monitor.LoadConfig(*cfgPath)
 	if err != nil {
 		logger.Error("加载监控配置失败", "错误", err, "路径", *cfgPath)
-		if upgradeMarker != nil && !upgradeMarker.RolledBack && supervisedChild {
-			rollbackAndExit("新版本加载配置文件失败: " + err.Error())
-		}
+		upgradeGuard.HandleConfigLoadFailure(err)
 		os.Exit(2)
 	}
 	if abs, err := filepath.Abs(*cfgPath); err == nil {
 		cfg.ConfigPath = abs
 	} else {
 		cfg.ConfigPath = *cfgPath
-	}
-
-	if upgradeMarker != nil && !upgradeMarker.RolledBack && supervisedChild {
-		upgradeMarker.BootCount++
-		_ = monitor.SaveUpgradeMarker(startupExePath, upgradeMarker)
-		if upgradeMarker.BootCount > monitor.UpgradeStartupMaxBoots {
-			rollbackAndExit("新版本连续启动未能连回服务端，已自动回滚旧版")
-		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -183,6 +155,10 @@ func main() {
 		return
 	}
 
+	rep := monitor.NewReporter(cfg)
+	upgradeGuard.SetReporter(rep)
+	upgradeGuard.RecordBootOrRollback()
+
 	if err := engine.Start(ctx); err != nil {
 		logger.Warn("状态引擎监听初始化部分降级", "错误", err)
 	}
@@ -190,43 +166,8 @@ func main() {
 	stopEngine := func() { stopEngineOnce.Do(engine.Stop) }
 	defer stopEngine()
 
-	rep := monitor.NewReporter(cfg)
 	prev := map[string]sessionSnap{}
 	var reportMu sync.Mutex
-	var firstReportOK atomic.Bool
-	var onFirstReportOnce sync.Once
-
-	handleFirstHealthyReport := func() {
-		firstReportOK.Store(true)
-		onFirstReportOnce.Do(func() {
-			if upgradeMarker != nil && upgradeMarker.RolledBack {
-				msg := strings.TrimSpace(upgradeMarker.RollbackErr)
-				if msg == "" {
-					msg = "新版本启动异常，已自动回滚至旧版本"
-				}
-				if upgradeMarker.CommandID != "" {
-					if err := rep.CompleteCommandWithDetails(
-						upgradeMarker.CommandID,
-						apitypes.CommandStatusRolledBack,
-						apitypes.CommandStageRolledBack,
-						msg,
-						msg,
-						"",
-					); err != nil {
-						logger.Warn("回报回滚状态失败", "命令标识", upgradeMarker.CommandID, "错误", err)
-					} else {
-						logger.Info("已向服务端回报升级回滚结果", "命令标识", upgradeMarker.CommandID)
-					}
-				}
-				monitor.RemoveUpgradeMarker(startupExePath)
-				_ = os.Remove(startupExePath + ".broken")
-				return
-			}
-			// 仅在首次健康上报成功后，才通知旧进程就绪并清理旧版 .bak 备份。
-			monitor.SignalUpgradeReady()
-			monitor.CleanupUpgradeArtifacts(startupExePath)
-		})
-	}
 
 	doReport := func(reason string) {
 		reportMu.Lock()
@@ -235,25 +176,13 @@ func main() {
 			logger.Warn("上报会话状态失败", "原因", reason, "错误", err)
 			return
 		}
-		handleFirstHealthyReport()
+		if !*once {
+			upgradeGuard.HandleFirstHealthyReport(ctx)
+		}
 	}
 
 	// 托管模式下若存在待验证升级标记，在观察期内未能成功上报则自动还原旧版并触发重启。
-	if upgradeMarker != nil && !upgradeMarker.RolledBack && supervisedChild && !*once {
-		verifyTimeout := monitor.UpgradeVerifyTimeout()
-		go func() {
-			timer := time.NewTimer(verifyTimeout)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return
-			case <-timer.C:
-				if !firstReportOK.Load() {
-					rollbackAndExit(fmt.Sprintf("新版本启动后 %s 内未能连回服务端，已自动回滚旧版", verifyTimeout))
-				}
-			}
-		}()
-	}
+	upgradeGuard.StartWatchdog(ctx, monitor.UpgradeVerifyTimeout())
 
 	if *once {
 		doReport("once")
@@ -369,29 +298,65 @@ func main() {
 					rbMsg := "新版本启动异常，已自动回滚至旧版本"
 					if rbErr := monitor.RestoreBackupBinary(startupExePath, startupExePath+".bak"); rbErr != nil {
 						logger.Error("还原旧版本失败", "错误", rbErr)
+						errDetail := err.Error() + "; rollback: " + rbErr.Error()
+						reported := false
 						if cmdID != "" {
-							_ = rep.CompleteCommandWithDetails(
+							if repErr := rep.CompleteCommandWithDetails(
 								cmdID,
 								apitypes.CommandStatusFailed,
 								apitypes.CommandStageRestarting,
 								"新版本启动失败且回滚失败: "+rbErr.Error(),
-								err.Error()+"; rollback: "+rbErr.Error(),
+								errDetail,
 								"",
-							)
+							); repErr == nil {
+								reported = true
+							}
+						}
+						if reported || cmdID == "" {
+							monitor.RemoveUpgradeMarker(startupExePath)
+						} else {
+							m, _ := monitor.LoadUpgradeMarker(startupExePath)
+							if m == nil {
+								m = &monitor.UpgradeMarker{CommandID: cmdID, MachineID: cfg.MachineID}
+							}
+							m.RolledBack = true
+							m.RollbackFailed = true
+							m.RollbackErr = errDetail
+							_ = monitor.SaveUpgradeMarker(startupExePath, m)
 						}
 						os.Exit(1)
 					}
-					monitor.RemoveUpgradeMarker(startupExePath)
 					_ = os.Remove(readyFile)
+					// 先保存回滚标记再向服务端回报；仅在服务端确认后才清除标记，避免离线回滚丢状态。
+					marker, _ := monitor.LoadUpgradeMarker(startupExePath)
+					if marker == nil {
+						marker = &monitor.UpgradeMarker{
+							CommandID:  cmdID,
+							MachineID:  cfg.MachineID,
+							BackupPath: startupExePath + ".bak",
+						}
+					}
+					if marker.CommandID == "" {
+						marker.CommandID = cmdID
+					}
+					marker.RolledBack = true
+					marker.RollbackErr = err.Error()
+					_ = monitor.SaveUpgradeMarker(startupExePath, marker)
 					if cmdID != "" {
-						_ = rep.CompleteCommandWithDetails(
+						if repErr := rep.CompleteCommandWithDetails(
 							cmdID,
 							apitypes.CommandStatusRolledBack,
 							apitypes.CommandStageRolledBack,
 							rbMsg,
 							err.Error(),
 							"",
-						)
+						); repErr != nil {
+							logger.Warn("独立模式回报回滚状态失败，保留标记待旧版重连后补报", "命令标识", cmdID, "错误", repErr)
+						} else {
+							monitor.RemoveUpgradeMarker(startupExePath)
+						}
+					} else {
+						monitor.RemoveUpgradeMarker(startupExePath)
 					}
 					if oldPID, spawnErr := monitor.SpawnDetached(startupExePath, []string{"-config", cfg.ConfigPath}); spawnErr != nil {
 						logger.Error("回滚后拉起旧版本失败", "错误", spawnErr)

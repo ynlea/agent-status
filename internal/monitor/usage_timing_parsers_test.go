@@ -229,3 +229,28 @@ func TestUsageSyncerHealTimingBackfill(t *testing.T) {
 		t.Fatalf("second healTimingBackfill should be a no-op")
 	}
 }
+
+func TestKiroDBNumericTimeToFirstChunk(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "data.sqlite3")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE conversations_v2 (key TEXT, conversation_id TEXT, value TEXT)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	val := `{"history":[{"request_metadata":{"model_id":"claude-sonnet-4-6","input_token_count":1000,"output_token_count":200,"request_start_timestamp_ms":1765100000000,"stream_end_timestamp_ms":1765100003420,"time_to_first_chunk":420}}]}`
+	if _, err := db.Exec(`INSERT INTO conversations_v2 VALUES('/work/kiro', 'kiro-s-num', ?)`, val); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	evs, err := ParseKiroSQLite(dbPath)
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("ParseKiroSQLite evs=%+v err=%v", evs, err)
+	}
+	if evs[0].TTFTMs != 420 || evs[0].DurationMs != 3420 || evs[0].StreamingMs != 3000 {
+		t.Fatalf("kiro numeric time_to_first_chunk mismatch: %+v", evs[0])
+	}
+}

@@ -87,19 +87,7 @@ func sanitizeUsageEvent(machineID string, e apitypes.UsageEvent) (apitypes.Usage
 	if e.CacheWrite1hTokens > e.CacheWriteTokens {
 		e.CacheWrite1hTokens = e.CacheWriteTokens
 	}
-	e.DurationMs = clampTimingMs(e.DurationMs)
-	e.TTFTMs = clampTimingMs(e.TTFTMs)
-	e.StreamingMs = clampTimingMs(e.StreamingMs)
-	if e.DurationMs == 0 && e.TTFTMs > 0 && e.StreamingMs > 0 {
-		e.DurationMs = clampTimingMs(e.TTFTMs + e.StreamingMs)
-	}
-	if e.StreamingMs == 0 && e.DurationMs > 0 && e.TTFTMs > 0 && e.DurationMs > e.TTFTMs {
-		e.StreamingMs = e.DurationMs - e.TTFTMs
-	}
-	if e.TTFTMs > 0 && e.DurationMs > 0 && e.TTFTMs > e.DurationMs {
-		e.DurationMs = e.TTFTMs
-		e.StreamingMs = 0
-	}
+	e.DurationMs, e.TTFTMs, e.StreamingMs = normalizeTimingTriple(e.DurationMs, e.TTFTMs, e.StreamingMs)
 	if e.ReportedCostUSD != nil {
 		v := *e.ReportedCostUSD
 		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
@@ -449,8 +437,11 @@ func eventMatches(e apitypes.UsageEvent, q apitypes.UsageQuery) bool {
 	if q.Agent != "" && !strings.EqualFold(e.Agent, q.Agent) {
 		return false
 	}
-	if q.Model != "" && e.Model != q.Model && NormalizeModelID(e.Model) != NormalizeModelID(q.Model) {
-		return false
+	if q.Model != "" && e.Model != q.Model {
+		nk := NormalizeModelID(q.Model)
+		if nk == "" || NormalizeModelID(e.Model) != nk {
+			return false
+		}
 	}
 	return true
 }

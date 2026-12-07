@@ -57,6 +57,77 @@ func clampTimingMs(ms int64) int64 {
 	return ms
 }
 
+// normalizeTimingTriple 统一规整单次调用的三元计时（duration_ms / ttft_ms / streaming_ms），
+// 确保满足 ttft_ms <= duration_ms、streaming_ms <= duration_ms 且 ttft_ms + streaming_ms <= duration_ms。
+func normalizeTimingTriple(durationMs, ttftMs, streamingMs int64) (dur, ttft, stream int64) {
+	dur = clampTimingMs(durationMs)
+	ttft = clampTimingMs(ttftMs)
+	stream = clampTimingMs(streamingMs)
+
+	if dur == 0 && ttft > 0 && stream > 0 {
+		dur = clampTimingMs(ttft + stream)
+	}
+	if stream == 0 && dur > 0 && ttft > 0 && dur > ttft {
+		stream = dur - ttft
+	}
+	if ttft > 0 && dur > 0 && ttft > dur {
+		// 异常数据保护：首字延时不可能大于总耗时，优先以两者较大值作为总耗时。
+		dur = ttft
+		stream = 0
+	}
+	if stream > 0 && dur > 0 && stream > dur {
+		if ttft > 0 {
+			if sum := clampTimingMs(ttft + stream); sum > 0 {
+				dur = sum
+			} else {
+				stream = dur - ttft
+			}
+		} else {
+			dur = stream
+		}
+	}
+	if ttft > 0 && stream > 0 && dur > 0 && ttft+stream > dur {
+		stream = dur - ttft
+	}
+	return dur, ttft, stream
+}
+
+// mergeTimingTriple 将增量回填或 OTel 计时补丁合并进已有事件计时三元组，保持严格内部自洽（绝不写出 ttft_ms > duration_ms）。
+func mergeTimingTriple(oldDur, oldTTFT, oldStream, newDur, newTTFT, newStream int64) (dur, ttft, stream int64, changed bool) {
+	origDur, origTTFT, origStream := oldDur, oldTTFT, oldStream
+	oldDur, oldTTFT, oldStream = normalizeTimingTriple(oldDur, oldTTFT, oldStream)
+	newDur, newTTFT, newStream = normalizeTimingTriple(newDur, newTTFT, newStream)
+
+	dur, ttft, stream = oldDur, oldTTFT, oldStream
+	if dur == 0 && newDur > 0 {
+		dur = newDur
+	}
+	if ttft == 0 && newTTFT > 0 {
+		ttft = newTTFT
+	}
+	if stream == 0 && newStream > 0 {
+		stream = newStream
+	}
+	// 当旧记录仅有粗略 duration_ms 而新回填带来更大 ttft_ms 或 ttft+stream 时，优先用更完整的 incoming duration 或收敛 streaming_ms。
+	if ttft > 0 && dur > 0 && ttft > dur {
+		if newDur >= ttft {
+			dur = newDur
+		} else {
+			dur = ttft
+		}
+	}
+	if ttft > 0 && stream > 0 && dur > 0 && ttft+stream > dur {
+		if newDur >= ttft+stream {
+			dur = newDur
+		} else {
+			stream = dur - ttft
+		}
+	}
+	dur, ttft, stream = normalizeTimingTriple(dur, ttft, stream)
+	changed = dur != origDur || ttft != origTTFT || stream != origStream
+	return dur, ttft, stream, changed
+}
+
 // IsBufferedTailFlush 识别缓冲瞬发毛刺：整体耗时较长，但最后极短时间内一次性刷出大量词元。
 func IsBufferedTailFlush(effOut, streamingMs, durationMs int64) bool {
 	return durationMs > 0 &&
@@ -75,21 +146,7 @@ func ResolveCallSpeed(outTokens, reasoningTokens, durationMs, ttftMs, streamingM
 		reasoningTokens = 0
 	}
 	effOut := outTokens + reasoningTokens
-	dur := clampTimingMs(durationMs)
-	ttft := clampTimingMs(ttftMs)
-	stream := clampTimingMs(streamingMs)
-
-	if dur == 0 && ttft > 0 && stream > 0 {
-		dur = clampTimingMs(ttft + stream)
-	}
-	if stream == 0 && dur > 0 && ttft > 0 && dur > ttft {
-		stream = dur - ttft
-	}
-	if ttft > 0 && dur > 0 && ttft > dur {
-		// 异常数据保护：首字延时不可能大于总耗时，优先以两者较大值作为总耗时。
-		dur = ttft
-		stream = 0
-	}
+	dur, ttft, stream := normalizeTimingTriple(durationMs, ttftMs, streamingMs)
 
 	buffered := IsBufferedTailFlush(effOut, stream, dur)
 	isStreamed := stream >= minStreamDurationMs && effOut >= minStreamOutputTokens && !buffered
@@ -239,6 +296,30 @@ func (a *TimingAggregator) ApplyTo(m *apitypes.UsageMetrics) {
 	}
 }
 
+// ApplyQuantilesAndPeakOnly 仅用有界近期样本补齐分位数（P50/P90）与稳健峰值，保留物化表已算好的全量精确均值。
+func (a *TimingAggregator) ApplyQuantilesAndPeakOnly(m *apitypes.UsageMetrics) {
+	if a == nil || m == nil {
+		return
+	}
+	ttftPool := a.genuineTTFT
+	if len(ttftPool) == 0 {
+		ttftPool = a.bufferedTTFT
+	}
+	if len(ttftPool) > 0 {
+		sorted := make([]int64, len(ttftPool))
+		copy(sorted, ttftPool)
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+		p50 := percentileInt64(sorted, 0.50)
+		p90 := percentileInt64(sorted, 0.90)
+		m.P50TTFTMs = &p50
+		m.P90TTFTMs = &p90
+	}
+	if pk, ok := robustPeakTPS(a.peaks); ok {
+		v := round1(pk)
+		m.PeakTPS = &v
+	}
+}
+
 func percentileInt64(sorted []int64, p float64) int64 {
 	if len(sorted) == 0 {
 		return 0
@@ -325,20 +406,24 @@ func robustPeakTPS(candidates []peakCandidate) (float64, bool) {
 
 // hourlyTimingSums 保存按小时物化汇总表中可直接累加的计时与吞吐量总和。
 type hourlyTimingSums struct {
-	TTFTSumMs  int64
-	TTFTCount  int64
-	StreamOut  int64
-	StreamMs   int64
-	StreamCnt  int64
-	WholeOut   int64
-	WholeMs    int64
-	WholeCnt   int64
-	DurationMs int64
+	TTFTSumMs    int64
+	TTFTCount    int64
+	BufTTFTSumMs int64
+	BufTTFTCount int64
+	StreamOut    int64
+	StreamMs     int64
+	StreamCnt    int64
+	WholeOut     int64
+	WholeMs      int64
+	WholeCnt     int64
+	DurationMs   int64
 }
 
 func (h *hourlyTimingSums) add(o hourlyTimingSums) {
 	h.TTFTSumMs += o.TTFTSumMs
 	h.TTFTCount += o.TTFTCount
+	h.BufTTFTSumMs += o.BufTTFTSumMs
+	h.BufTTFTCount += o.BufTTFTCount
 	h.StreamOut += o.StreamOut
 	h.StreamMs += o.StreamMs
 	h.StreamCnt += o.StreamCnt
@@ -348,6 +433,39 @@ func (h *hourlyTimingSums) add(o hourlyTimingSums) {
 	h.DurationMs += o.DurationMs
 }
 
+func (h *hourlyTimingSums) addCall(outTokens, reasoningTokens, durationMs, ttftMs, streamingMs int64) {
+	sp := ResolveCallSpeed(outTokens, reasoningTokens, durationMs, ttftMs, streamingMs)
+	h.DurationMs += sp.DurationMs
+	if sp.TTFTMs > 0 {
+		if sp.BufferedTail {
+			h.BufTTFTSumMs += sp.TTFTMs
+			h.BufTTFTCount++
+		} else {
+			h.TTFTSumMs += sp.TTFTMs
+			h.TTFTCount++
+		}
+	}
+	if sp.TPS != nil && sp.TPSDurationMs > 0 && sp.EffectiveOutput > 0 {
+		if sp.TPSMode == "stream" {
+			h.StreamOut += sp.EffectiveOutput
+			h.StreamMs += sp.TPSDurationMs
+			h.StreamCnt++
+		} else {
+			h.WholeOut += sp.EffectiveOutput
+			h.WholeMs += sp.TPSDurationMs
+			h.WholeCnt++
+		}
+	}
+}
+
+func (h hourlyTimingSums) totalTimedSamples() int64 {
+	n := h.TTFTCount + h.BufTTFTCount
+	if tps := h.StreamCnt + h.WholeCnt; tps > n {
+		n = tps
+	}
+	return n
+}
+
 func (h hourlyTimingSums) applyAveragesTo(m *apitypes.UsageMetrics) {
 	if m == nil {
 		return
@@ -355,10 +473,16 @@ func (h hourlyTimingSums) applyAveragesTo(m *apitypes.UsageMetrics) {
 	if h.DurationMs > 0 && m.TotalDurationMs == 0 {
 		m.TotalDurationMs = h.DurationMs
 	}
-	if h.TTFTCount > 0 && m.AvgTTFTMs == nil {
-		avg := int64(math.Round(float64(h.TTFTSumMs) / float64(h.TTFTCount)))
-		m.AvgTTFTMs = &avg
-		m.TTFTCount = h.TTFTCount
+	if m.AvgTTFTMs == nil {
+		if h.TTFTCount > 0 {
+			avg := int64(math.Round(float64(h.TTFTSumMs) / float64(h.TTFTCount)))
+			m.AvgTTFTMs = &avg
+			m.TTFTCount = h.TTFTCount
+		} else if h.BufTTFTCount > 0 {
+			avg := int64(math.Round(float64(h.BufTTFTSumMs) / float64(h.BufTTFTCount)))
+			m.AvgTTFTMs = &avg
+			m.TTFTCount = h.BufTTFTCount
+		}
 	}
 	if m.AvgTPS == nil {
 		if h.StreamMs > 0 && h.StreamOut > 0 {
@@ -493,15 +617,7 @@ func sanitizeTimingPatch(raw apitypes.UsageTimingPatch) (apitypes.UsageTimingPat
 	}
 	p.Model = strings.TrimSpace(p.Model)
 	p.SessionID = strings.TrimSpace(p.SessionID)
-	p.DurationMs = clampTimingMs(p.DurationMs)
-	p.TTFTMs = clampTimingMs(p.TTFTMs)
-	p.StreamingMs = clampTimingMs(p.StreamingMs)
-	if p.StreamingMs == 0 && p.TTFTMs > 0 && p.DurationMs > p.TTFTMs {
-		p.StreamingMs = p.DurationMs - p.TTFTMs
-	}
-	if p.DurationMs == 0 && p.TTFTMs > 0 && p.StreamingMs > 0 {
-		p.DurationMs = clampTimingMs(p.TTFTMs + p.StreamingMs)
-	}
+	p.DurationMs, p.TTFTMs, p.StreamingMs = normalizeTimingTriple(p.DurationMs, p.TTFTMs, p.StreamingMs)
 	if p.DurationMs == 0 && p.TTFTMs == 0 && p.StreamingMs == 0 {
 		return p, false
 	}
