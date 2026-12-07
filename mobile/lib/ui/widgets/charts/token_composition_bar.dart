@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
+import '../common/agent_icon.dart';
 import '../common/dashboard_card.dart';
 
 /// 五段词元解剖条卡（借鉴 oh-my-cpa TokenAnatomyStrip）：
@@ -626,14 +627,7 @@ class AgentShareBar extends StatelessWidget {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Container(
-                      width: 7,
-                      height: 7,
-                      decoration: BoxDecoration(
-                        color: c.agentColor(item.key),
-                        shape: BoxShape.circle,
-                      ),
-                    ),
+                    AgentIcon(agent: item.key, size: 14),
                     const SizedBox(width: 6),
                     Text(
                       agentDisplayName(item.key),

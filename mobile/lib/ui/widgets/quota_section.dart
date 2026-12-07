@@ -9,6 +9,7 @@ import '../../domain/agent_meta.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
+import 'common/agent_icon.dart';
 import 'common/dashboard_card.dart';
 import 'common/glass_surface.dart';
 
@@ -282,22 +283,12 @@ class _AgentQuotaTileState extends State<AgentQuotaTile> {
             children: [
               Row(
                 children: [
-                  Container(
-                    width: 24,
-                    height: 24,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: agentColor.withValues(alpha: c.isDark ? 0.22 : 0.14),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      agentShortCode(snap.agent),
-                      style: qingyaMonoStyle(
-                        size: 10,
-                        weight: FontWeight.w700,
-                        color: agentColor,
-                      ),
-                    ),
+                  AgentIcon(
+                    agent: snap.agent,
+                    size: 16,
+                    framed: true,
+                    frameSize: 26,
+                    borderRadius: 7,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -594,6 +585,14 @@ class _QuotaDetailSheet extends StatelessWidget {
         children: [
           Row(
             children: [
+              AgentIcon(
+                agent: snap.agent,
+                size: 18,
+                framed: true,
+                frameSize: 28,
+                borderRadius: 8,
+              ),
+              const SizedBox(width: 9),
               Text(
                 '${agentDisplayName(snap.agent)} 订阅额度',
                 style: TextStyle(
@@ -806,6 +805,8 @@ class _DeviceQuotaCardState extends ConsumerState<DeviceQuotaCard> {
                     padding: const EdgeInsets.only(bottom: 4),
                     child: Row(
                       children: [
+                        AgentIcon(agent: d.agent, size: 14),
+                        const SizedBox(width: 7),
                         Text(
                           agentDisplayName(d.agent),
                           style: TextStyle(

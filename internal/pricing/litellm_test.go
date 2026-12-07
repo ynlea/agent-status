@@ -196,3 +196,62 @@ func TestLiteLLMFloatOverflowAndNaNGuards(t *testing.T) {
 		t.Fatalf("expected sanitized valid model, got ok=%v p=%+v", ok, p)
 	}
 }
+
+func TestSyncLiteLLMToleratesStringTokensAndMalformedEntries(t *testing.T) {
+	liteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"sample_spec": {
+				"max_tokens": "int",
+				"max_input_tokens": "int",
+				"max_output_tokens": "int",
+				"supports_vision": "bool",
+				"input_cost_per_token": "float"
+			},
+			"broken/entry": {
+				"mode": "chat",
+				"input_cost_per_token": "not-a-float",
+				"output_cost_per_token": 0.000001
+			},
+			"anthropic/claude-test-flex": {
+				"mode": "chat",
+				"litellm_provider": "anthropic",
+				"max_input_tokens": "200000",
+				"max_output_tokens": 8192.0,
+				"max_tokens": "invalid-placeholder",
+				"supports_vision": "true",
+				"supports_reasoning": true,
+				"input_cost_per_token": 0.000003,
+				"output_cost_per_token": 0.000015
+			}
+		}`))
+	}))
+	defer liteSrv.Close()
+
+	st, err := store.NewSQLite(filepath.Join(t.TempDir(), "flex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	res, err := SyncLiteLLM(context.Background(), LiteLLMConfig{
+		URL:        liteSrv.URL,
+		HTTPClient: liteSrv.Client(),
+	}, st)
+	if err != nil {
+		t.Fatalf("SyncLiteLLM should tolerate sample_spec and malformed entries, got err=%v", err)
+	}
+	if res.Fetched != 3 || res.Upserted != 1 || res.Skipped != 2 {
+		t.Fatalf("unexpected sync result: %+v", res)
+	}
+	p, ok := st.LookupModelPrice("claude-test-flex")
+	if !ok {
+		t.Fatal("claude-test-flex missing")
+	}
+	if p.ContextWindow != 200000 || p.MaxOutputTokens != 8192 {
+		t.Fatalf("unexpected flex token limits: %+v", p)
+	}
+	if len(p.Capabilities) != 2 {
+		t.Fatalf("expected vision + reasoning caps, got %+v", p.Capabilities)
+	}
+}

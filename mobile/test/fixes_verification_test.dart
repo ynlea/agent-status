@@ -547,12 +547,16 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(
-        find.text('接收通知'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
+      // 手机端设置主页先呈现 4 组入口，点击「通知提醒」进入二级子页后再调整各状态挡位
+      expect(find.text('连接与服务'), findsOneWidget);
+      expect(find.text('通知提醒'), findsOneWidget);
+      expect(find.text('外观与显示'), findsOneWidget);
+      expect(find.text('关于与更新'), findsOneWidget);
+
+      await tester.tap(find.text('通知提醒'));
       await tester.pumpAndSettle();
+
+      expect(find.text('接收通知'), findsOneWidget);
 
       // Master switch starts enabled; tap the second '关闭' (for 工作中)
       final offButtons = find.text('关闭');

@@ -408,6 +408,7 @@ class _UsagePageState extends ConsumerState<UsagePage> {
                           FilterPill(
                             label: agentDisplayName(ag),
                             selected: selectedAgent == ag,
+                            agent: ag,
                             dotColor: c.agentColor(ag),
                             onTap: () =>
                                 setModalState(() => selectedAgent = ag),
@@ -625,53 +626,54 @@ class _UsagePageState extends ConsumerState<UsagePage> {
       );
 
       final tpsModeLabel = formatTpsModeLabel(m.tpsMode);
-      final performanceStrip = MetricStrip(
+      final ttftTooltipParts = <String>[
+        if (m.p50TtftMs != null) 'P50 ${formatTtftMs(m.p50TtftMs)}',
+        if (m.p90TtftMs != null) 'P90 ${formatTtftMs(m.p90TtftMs)}',
+        if (m.ttftCount > 0) '${m.ttftCount} 次样本',
+      ];
+      final performanceStrip = CompactPerfStrip(
         items: [
-          MetricStripItem(
+          CompactPerfItem(
             label: '平均首字',
             value: formatTtftMs(m.avgTtftMs),
             accent: c.working,
-            badge: _selectedMetric == UsageTrendMetric.ttft ? '趋势中' : null,
-            badgeColor:
-                _selectedMetric == UsageTrendMetric.ttft ? c.working : null,
-            badgeBg:
-                _selectedMetric == UsageTrendMetric.ttft ? c.workingSoft : null,
-            subtext: (m.p50TtftMs != null || m.p90TtftMs != null)
-                ? 'P50 ${formatTtftMs(m.p50TtftMs)} · P90 ${formatTtftMs(m.p90TtftMs)}'
-                : (m.ttftCount > 0 ? '${m.ttftCount} 次样本' : null),
+            active: _selectedMetric == UsageTrendMetric.ttft,
+            hint: m.p50TtftMs != null ? 'P50 ${formatTtftMs(m.p50TtftMs)}' : null,
+            tooltip: ttftTooltipParts.isEmpty
+                ? '点击在下方趋势图查看首字延时'
+                : '${ttftTooltipParts.join(' · ')}（点击切换首字趋势）',
             onTap: () => setState(() => _selectedMetric = UsageTrendMetric.ttft),
           ),
-          MetricStripItem(
+          CompactPerfItem(
             label: '平均速度',
             value: formatTps(m.avgTps),
             accent: c.agentCodex,
-            badge: _selectedMetric == UsageTrendMetric.tps
-                ? '趋势中'
-                : (tpsModeLabel.isNotEmpty ? tpsModeLabel : null),
-            badgeColor:
-                _selectedMetric == UsageTrendMetric.tps ? c.agentCodex : null,
-            badgeBg: _selectedMetric == UsageTrendMetric.tps
-                ? c.agentCodexSoft
-                : null,
-            subtext: m.tpsCount > 0
-                ? '${m.tpsCount} 次样本${tpsModeLabel.isNotEmpty ? ' · $tpsModeLabel' : ''}'
-                : null,
+            active: _selectedMetric == UsageTrendMetric.tps,
+            tag: tpsModeLabel.isNotEmpty ? tpsModeLabel : null,
+            tooltip: m.tpsCount > 0
+                ? '${m.tpsCount} 次样本${tpsModeLabel.isNotEmpty ? ' · $tpsModeLabel' : ''}（点击切换速度趋势）'
+                : '点击在下方趋势图查看生成速度',
             onTap: () => setState(() => _selectedMetric = UsageTrendMetric.tps),
           ),
-          MetricStripItem(
+          CompactPerfItem(
             label: '峰值速度',
             value: formatTps(m.peakTps),
             accent: c.done,
-            subtext: m.peakTps != null && m.peakTps! > 0 ? '持续流式峰值' : null,
+            tooltip: m.peakTps != null && m.peakTps! > 0
+                ? '持续流式峰值（点击切换速度趋势）'
+                : '暂无峰值样本',
             onTap: () => setState(() => _selectedMetric = UsageTrendMetric.tps),
           ),
-          MetricStripItem(
+          CompactPerfItem(
             label: '缓存节省',
             value: formatCacheSavedUsd(m.cacheSavedUsd),
             accent: c.agentOpencode,
-            subtext: m.cacheHitTokens > 0
+            hint: m.cacheHitTokens > 0
                 ? '命中 ${formatTokens(m.cacheHitTokens, empty: '0')}'
                 : null,
+            tooltip: m.cacheHitTokens > 0
+                ? '缓存命中 ${formatTokens(m.cacheHitTokens, empty: '0')}，估算节省费用'
+                : '缓存命中节省费用',
           ),
         ],
       );
@@ -797,9 +799,9 @@ class _UsagePageState extends ConsumerState<UsagePage> {
             ),
           ),
           statTiles,
-          SizedBox(height: wide ? 14 : 10),
+          SizedBox(height: wide ? 10 : 8),
           performanceStrip,
-          SizedBox(height: wide ? 18 : 14),
+          SizedBox(height: wide ? 16 : 12),
           trendCard,
           SizedBox(height: wide ? 18 : 14),
           anatomyCard,

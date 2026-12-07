@@ -7,7 +7,9 @@ import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
+import '../common/agent_icon.dart';
 import '../common/dashboard_card.dart';
+import '../common/model_icon.dart';
 
 enum _MiniChartMetric { tokens, cost, ttft, tps }
 
@@ -996,17 +998,32 @@ class InsightShareListCard extends StatelessWidget {
                           Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Padding(
-                                padding: const EdgeInsets.only(top: 5),
-                                child: Container(
-                                  width: 7,
-                                  height: 7,
-                                  decoration: BoxDecoration(
-                                    color: barColor,
-                                    shape: BoxShape.circle,
+                              if (dimension == 'agent')
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 1),
+                                  child: AgentIcon(agent: g.key, size: 14),
+                                )
+                              else if (dimension == 'model')
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 1),
+                                  child: ModelIcon(
+                                    model: g.key,
+                                    size: 14,
+                                    fallbackColor: barColor,
+                                  ),
+                                )
+                              else
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 5),
+                                  child: Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      color: barColor,
+                                      shape: BoxShape.circle,
+                                    ),
                                   ),
                                 ),
-                              ),
                               const SizedBox(width: 7),
                               Expanded(
                                 child: Column(
@@ -1071,14 +1088,23 @@ class InsightShareListCard extends StatelessWidget {
                         else
                           Row(
                             children: [
-                              Container(
-                                width: 7,
-                                height: 7,
-                                decoration: BoxDecoration(
-                                  color: barColor,
-                                  shape: BoxShape.circle,
+                              if (dimension == 'agent')
+                                AgentIcon(agent: g.key, size: 14)
+                              else if (dimension == 'model')
+                                ModelIcon(
+                                  model: g.key,
+                                  size: 14,
+                                  fallbackColor: barColor,
+                                )
+                              else
+                                Container(
+                                  width: 7,
+                                  height: 7,
+                                  decoration: BoxDecoration(
+                                    color: barColor,
+                                    shape: BoxShape.circle,
+                                  ),
                                 ),
-                              ),
                               const SizedBox(width: 7),
                               Expanded(
                                 child: Row(

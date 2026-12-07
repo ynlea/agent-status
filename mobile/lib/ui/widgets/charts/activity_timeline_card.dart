@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
+import '../common/agent_icon.dart';
 import '../common/dashboard_card.dart';
 
 /// 实时状态流转时间线（接入 GET /api/v1/history）。
@@ -156,6 +157,8 @@ class _TimelineRow extends StatelessWidget {
                             ),
                           ),
                           const SizedBox(width: 6),
+                          AgentIcon(agent: entry.agent, size: 13),
+                          const SizedBox(width: 4),
                           Text(
                             agentDisplayName(entry.agent),
                             style: TextStyle(

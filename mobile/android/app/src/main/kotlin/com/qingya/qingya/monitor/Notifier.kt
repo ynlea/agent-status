@@ -6,18 +6,28 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.StyleSpan
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import com.qingya.qingya.MainActivity
 import com.qingya.qingya.R
+import java.util.EnumMap
 
 class Notifier(private val context: Context) {
     companion object {
@@ -25,8 +35,14 @@ class Notifier(private val context: Context) {
         const val CHANNEL_ID = "qingya_alert_v3"
         const val SILENT_CHANNEL_ID = "qingya_silent_v1"
         const val ONGOING_CHANNEL_ID = "qingya_ongoing_v2"
+        const val ONGOING_NOTIF_ID = 42
+        const val LATEST_STATE_NOTIF_ID = 100
+        const val UPDATE_NOTIF_ID = 9001
+        const val ACTION_OPEN_FROM_NOTIFICATION = "com.qingya.qingya.OPEN_FROM_NOTIFICATION"
         private val VIBRATE_PATTERN = longArrayOf(0, 220, 120, 220)
     }
+
+    private val badgeCache = EnumMap<SessionState, Bitmap>(SessionState::class.java)
 
     fun ensureChannel() {
         val mgr = context.getSystemService(NotificationManager::class.java) ?: return
@@ -86,70 +102,47 @@ class Notifier(private val context: Context) {
 
     fun notifyState(payload: NotificationPayload, silent: Boolean = false) {
         ensureChannel()
-        val st = SessionState.parse(payload.state)
-        if (st == SessionState.Idle) return
+        val formatted = NotificationFormatter.format(payload) ?: return
+        val accent = accentColorRes(formatted.state)
 
-        val stateLabel = when (st) {
-            SessionState.Confirm -> "需确认"
-            SessionState.Working -> "工作中"
-            SessionState.Done -> "已完成"
-            SessionState.Idle -> return
-        }
-        val accent = when (st) {
-            SessionState.Confirm -> R.color.qingya_confirm
-            SessionState.Working -> R.color.qingya_working
-            SessionState.Done -> R.color.qingya_done
-            SessionState.Idle -> R.color.qingya_brand
-        }
-        val emoji = when (st) {
-            SessionState.Confirm -> "🔴"
-            SessionState.Working -> "🟡"
-            SessionState.Done -> "🟢"
-            SessionState.Idle -> ""
-        }
-
-        val machine = payload.machineName.ifBlank { payload.machineId }.ifBlank { "未知设备" }
-        val agent = payload.agent.ifBlank { "agent" }
-        val task = payload.message.trim().ifBlank {
-            payload.displayName.ifBlank { payload.sessionId }.ifBlank { "会话更新" }
-        }
-        val project = payload.displayName.ifBlank { payload.sessionId }
-
-        val title = "$emoji 轻芽 · $stateLabel"
-        val summary = "$machine · $agent"
-        val detail = buildString {
-            append(task)
-            if (project.isNotBlank() && project != task) {
-                append('\n')
-                append(project)
-            }
-            append('\n')
-            append(summary)
-        }
-
-        val notifId = (payload.machineId + "|" + payload.sessionId + "|" + payload.state).hashCode()
         val openApp = openAppIntent(
-            requestCode = notifId,
+            requestCode = LATEST_STATE_NOTIF_ID,
             machineId = payload.machineId,
+            agent = payload.agent,
             sessionId = payload.sessionId,
             state = payload.state,
         )
-        val largeIcon = runCatching {
-            BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
-        }.getOrNull()
+
+        val bigText: CharSequence = if (formatted.expandedLead != null) {
+            SpannableStringBuilder().apply {
+                val leadEnd = formatted.expandedLead.length
+                append(formatted.expandedLead)
+                setSpan(
+                    StyleSpan(Typeface.BOLD),
+                    0,
+                    leadEnd,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+                append('\n')
+                append(formatted.expandedBody)
+            }
+        } else {
+            formatted.expandedBody
+        }
+
+        val bigStyle = NotificationCompat.BigTextStyle()
+            .setBigContentTitle(formatted.title)
+            .bigText(bigText)
+            .apply {
+                formatted.subText?.let { setSummaryText(it) }
+            }
 
         val channelId = if (silent) SILENT_CHANNEL_ID else CHANNEL_ID
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_stat_qingya)
-            .setContentTitle(title)
-            .setContentText(task)
-            .setSubText(summary)
-            .setStyle(
-                NotificationCompat.BigTextStyle()
-                    .setBigContentTitle(title)
-                    .bigText(detail)
-                    .setSummaryText(summary),
-            )
+            .setContentTitle(formatted.title)
+            .setContentText(formatted.collapsedText)
+            .setStyle(bigStyle)
             .setColor(ContextCompat.getColor(context, accent))
             .setColorized(false)
             .setPriority(if (silent) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH)
@@ -158,11 +151,14 @@ class Notifier(private val context: Context) {
             .setAutoCancel(true)
             .setOnlyAlertOnce(silent)
             .setSilent(silent)
+            .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
             .setContentIntent(openApp)
-            .setTicker("$stateLabel · $machine")
+            .setTicker(formatted.ticker)
             .setWhen(System.currentTimeMillis())
             .setShowWhen(true)
             .setNumber(1)
+
+        formatted.subText?.let { builder.setSubText(it) }
 
         if (!silent) {
             builder
@@ -170,16 +166,190 @@ class Notifier(private val context: Context) {
                 .setVibrate(VIBRATE_PATTERN)
         }
 
-        if (largeIcon != null) {
-            builder.setLargeIcon(largeIcon)
-        }
+        stateBadge(formatted.state)?.let { builder.setLargeIcon(it) }
 
+        val mgr = context.getSystemService(NotificationManager::class.java)
+        prepareSingleSlot(
+            mgr = mgr,
+            targetChannelId = channelId,
+            forceResetSlot = !silent,
+        )
         runCatching {
-            NotificationManagerCompat.from(context).notify(notifId, builder.build())
+            NotificationManagerCompat.from(context).notify(LATEST_STATE_NOTIF_ID, builder.build())
         }
         if (!silent) {
             vibrate()
         }
+    }
+
+    private fun accentColorRes(state: SessionState): Int = when (state) {
+        SessionState.Confirm -> R.color.qingya_confirm
+        SessionState.Working -> R.color.qingya_working
+        SessionState.Done -> R.color.qingya_done
+        SessionState.Idle -> R.color.qingya_brand
+    }
+
+    /**
+     * 维护单槽位状态通知：
+     * - 清理旧版本遗留的其他状态通知（不影响常驻监听与更新下载通知）；
+     * - 强提醒或跨通道切换（静默 <-> 强提醒）时先取消同槽位旧通知，确保重新弹窗与通道生效。
+     */
+    private fun prepareSingleSlot(
+        mgr: NotificationManager?,
+        targetChannelId: String,
+        forceResetSlot: Boolean,
+    ) {
+        if (mgr == null) return
+        runCatching {
+            var slotActive = false
+            var channelChanged = false
+            for (active in mgr.activeNotifications) {
+                val id = active.id
+                if (id == ONGOING_NOTIF_ID || id == UPDATE_NOTIF_ID) continue
+                if (id == LATEST_STATE_NOTIF_ID) {
+                    slotActive = true
+                    if (active.notification?.channelId != targetChannelId) {
+                        channelChanged = true
+                    }
+                } else {
+                    mgr.cancel(active.tag, id)
+                }
+            }
+            if (slotActive && (forceResetSlot || channelChanged)) {
+                mgr.cancel(LATEST_STATE_NOTIF_ID)
+            }
+        }
+    }
+
+    private fun stateBadge(state: SessionState): Bitmap? {
+        synchronized(badgeCache) {
+            badgeCache[state]?.takeIf { !it.isRecycled }?.let { return it }
+        }
+        val badge = runCatching { drawStateBadge(state) }.getOrNull() ?: return null
+        synchronized(badgeCache) {
+            badgeCache[state] = badge
+        }
+        return badge
+    }
+
+    private fun drawStateBadge(state: SessionState): Bitmap {
+        val size = runCatching {
+            context.resources.getDimensionPixelSize(android.R.dimen.notification_large_icon_width)
+        }.getOrDefault(128).coerceAtLeast(96)
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val cx = size / 2f
+        val cy = size / 2f
+        val fillColor = ContextCompat.getColor(context, accentColorRes(state))
+
+        // 外层柔和光晕 + 内层实心状态圆底，深浅主题下边缘保持清晰且有呼吸留白。
+        val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = ColorUtils.setAlphaComponent(fillColor, 38)
+        }
+        canvas.drawCircle(cx, cy, size * 0.46f, haloPaint)
+
+        val coreRadius = size * 0.37f
+        val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = fillColor
+        }
+        canvas.drawCircle(cx, cy, coreRadius, corePaint)
+
+        val glyphFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.WHITE
+        }
+        val glyphStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.WHITE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+
+        when (state) {
+            SessionState.Confirm -> {
+                glyphStroke.strokeWidth = coreRadius * 0.24f
+                canvas.drawLine(
+                    cx,
+                    cy - coreRadius * 0.42f,
+                    cx,
+                    cy + coreRadius * 0.08f,
+                    glyphStroke,
+                )
+                canvas.drawCircle(cx, cy + coreRadius * 0.40f, coreRadius * 0.135f, glyphFill)
+            }
+            SessionState.Working -> {
+                val sidePaint = Paint(glyphFill).apply { alpha = 190 }
+                val offset = coreRadius * 0.44f
+                canvas.drawCircle(cx - offset, cy, coreRadius * 0.125f, sidePaint)
+                canvas.drawCircle(cx, cy, coreRadius * 0.155f, glyphFill)
+                canvas.drawCircle(cx + offset, cy, coreRadius * 0.125f, sidePaint)
+            }
+            SessionState.Done -> {
+                glyphStroke.strokeWidth = coreRadius * 0.22f
+                val path = Path().apply {
+                    moveTo(cx - coreRadius * 0.38f, cy + coreRadius * 0.02f)
+                    lineTo(cx - coreRadius * 0.10f, cy + coreRadius * 0.30f)
+                    lineTo(cx + coreRadius * 0.42f, cy - coreRadius * 0.28f)
+                }
+                canvas.drawPath(path, glyphStroke)
+            }
+            SessionState.Idle -> Unit
+        }
+        return bitmap
+    }
+
+    /**
+     * 发送一条复用单槽位新样式的测试通知，方便手机端在设置页一键验收权限与样式。
+     */
+    fun notifyTest() {
+        ensureChannel()
+        val title = "测试通知 · 轻芽"
+        val subText = "本机测试"
+        val body = "通知样式与提醒通道已就绪，点击可回到轻芽"
+        val openApp = openAppIntent(requestCode = LATEST_STATE_NOTIF_ID)
+
+        val bigStyle = NotificationCompat.BigTextStyle()
+            .setBigContentTitle(title)
+            .bigText(body)
+            .setSummaryText(subText)
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_qingya)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setSubText(subText)
+            .setStyle(bigStyle)
+            .setColor(ContextCompat.getColor(context, R.color.qingya_done))
+            .setColorized(false)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setSilent(false)
+            .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setVibrate(VIBRATE_PATTERN)
+            .setContentIntent(openApp)
+            .setTicker(title)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
+            .setNumber(1)
+
+        stateBadge(SessionState.Done)?.let { builder.setLargeIcon(it) }
+
+        val mgr = context.getSystemService(NotificationManager::class.java)
+        prepareSingleSlot(
+            mgr = mgr,
+            targetChannelId = CHANNEL_ID,
+            forceResetSlot = true,
+        )
+        runCatching {
+            NotificationManagerCompat.from(context).notify(LATEST_STATE_NOTIF_ID, builder.build())
+        }
+        vibrate()
     }
 
     fun buildOngoing(isConnected: Boolean, detail: String): Notification {
@@ -211,16 +381,18 @@ class Notifier(private val context: Context) {
     private fun openAppIntent(
         requestCode: Int,
         machineId: String = "",
+        agent: String = "",
         sessionId: String = "",
         state: String = "",
     ): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
-            action = "com.qingya.qingya.OPEN_FROM_NOTIFICATION"
+            action = ACTION_OPEN_FROM_NOTIFICATION
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra("from_notification", true)
             if (machineId.isNotBlank()) putExtra("machine_id", machineId)
+            if (agent.isNotBlank()) putExtra("agent", agent)
             if (sessionId.isNotBlank()) putExtra("session_id", sessionId)
             if (state.isNotBlank()) putExtra("state", state)
         }

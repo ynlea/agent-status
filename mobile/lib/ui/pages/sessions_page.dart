@@ -14,6 +14,7 @@ import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/liquid_nav_bar.dart';
+import '../widgets/common/model_icon.dart';
 import '../widgets/common/skeleton.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/session_card.dart';
@@ -208,6 +209,7 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                           FilterPill(
                             label: agentDisplayName(a),
                             selected: agent == a,
+                            agent: a,
                             dotColor: c.agentColor(a),
                             onTap: () => setModalState(() => agent = a),
                           ),
@@ -922,6 +924,7 @@ class _SessionHistoryListPageState
                         FilterPill(
                           label: agentDisplayName(a),
                           selected: agent == a,
+                          agent: a,
                           dotColor: c.agentColor(a),
                           onTap: () => setModalState(() => agent = a),
                         ),
@@ -1593,16 +1596,35 @@ class _HistoryTableRow extends StatelessWidget {
               const SizedBox(width: 10),
               SizedBox(
                 width: 136,
-                child: Text(
-                  modelText,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: qingyaMonoStyle(
-                    size: 11.5,
-                    color: c.textSecondary,
-                    tabular: false,
-                  ),
-                ),
+                child: item.models.isEmpty
+                    ? Text(
+                        modelText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: qingyaMonoStyle(
+                          size: 11.5,
+                          color: c.textSecondary,
+                          tabular: false,
+                        ),
+                      )
+                    : Row(
+                        children: [
+                          ModelIcon(model: item.models.first, size: 14),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              modelText,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: qingyaMonoStyle(
+                                size: 11.5,
+                                color: c.textSecondary,
+                                tabular: false,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
               ),
               const SizedBox(width: 10),
               SizedBox(

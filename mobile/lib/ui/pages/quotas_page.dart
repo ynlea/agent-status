@@ -10,6 +10,7 @@ import '../../domain/agent_meta.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
+import '../widgets/common/agent_icon.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/skeleton.dart';
@@ -284,6 +285,8 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                         padding: const EdgeInsets.only(bottom: 5),
                         child: Row(
                           children: [
+                            AgentIcon(agent: d.agent, size: 14),
+                            const SizedBox(width: 7),
                             Text(
                               agentDisplayName(d.agent),
                               style: TextStyle(

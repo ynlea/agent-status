@@ -131,8 +131,31 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
   final Ref _ref;
   WsClient? _ws;
   Timer? _poll;
+  bool _backgrounded = false;
 
   AppSettings get _settings => _ref.read(settingsProvider);
+
+  void _startPollingIfNeeded() {
+    _poll?.cancel();
+    _poll = null;
+    if (_backgrounded) return;
+    final s = _settings;
+    if (!s.isConfigured || s.demoMode) return;
+    // WS 为主；兜底轮询仅在前台活跃时运行，避免移动端退后台空转耗电。
+    _poll = Timer.periodic(const Duration(seconds: 5), (_) => softRefresh());
+  }
+
+  /// 移动端切到后台时暂停前台 5 秒兜底轮询，回前台时自动恢复（桌面端常驻灵动岛不受影响）。
+  void setAppBackgrounded(bool backgrounded) {
+    if (_backgrounded == backgrounded) return;
+    _backgrounded = backgrounded;
+    if (backgrounded) {
+      _poll?.cancel();
+      _poll = null;
+    } else {
+      _startPollingIfNeeded();
+    }
+  }
 
   Future<void> refresh() async {
     final s = _settings;
@@ -181,9 +204,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       );
       _bindWs(s);
       unawaited(_ref.read(upgradeRepositoryProvider.notifier).syncFromServer());
-      // WS 为主；轮询兜底再缩短一点
-      _poll =
-          Timer.periodic(const Duration(seconds: 5), (_) => softRefresh());
+      _startPollingIfNeeded();
     } catch (e) {
       final msg = e.toString();
       final friendly = msg.contains('SocketException') ||

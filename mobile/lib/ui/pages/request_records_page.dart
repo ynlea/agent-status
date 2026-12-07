@@ -15,6 +15,7 @@ import '../shell/responsive_layout.dart';
 import '../widgets/charts/token_composition_bar.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
+import '../widgets/common/model_icon.dart';
 import '../widgets/common/skeleton.dart';
 import '../widgets/empty_state.dart';
 import 'session_detail_page.dart';
@@ -242,6 +243,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                           FilterPill(
                             label: agentDisplayName(ag),
                             selected: selAgent == ag,
+                            agent: ag,
                             dotColor: c.agentColor(ag),
                             onTap: () => setModalState(() => selAgent = ag),
                           ),
@@ -272,6 +274,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                           FilterPill(
                             label: m,
                             selected: selModel == m,
+                            model: m,
                             onTap: () => setModalState(() => selModel = m),
                           ),
                       ],
@@ -465,35 +468,41 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          MetricStrip(
+          const SizedBox(height: 8),
+          CompactPerfStrip(
             items: [
-              MetricStripItem(
+              CompactPerfItem(
                 label: '平均首字',
                 value: formatTtftMs(sum.avgTtftMs),
                 accent: c.working,
-                subtext: ttftSub,
+                hint: sum.p50TtftMs != null
+                    ? 'P50 ${formatTtftMs(sum.p50TtftMs)}'
+                    : null,
+                tooltip: ttftSub,
               ),
-              MetricStripItem(
+              CompactPerfItem(
                 label: '平均速度',
                 value: formatTps(sum.avgTps),
                 accent: c.agentCodex,
-                badge: tpsModeLabel.isNotEmpty ? tpsModeLabel : null,
-                subtext: tpsSub,
+                tag: tpsModeLabel.isNotEmpty ? tpsModeLabel : null,
+                tooltip: tpsSub,
               ),
-              MetricStripItem(
+              CompactPerfItem(
                 label: '峰值速度',
                 value: formatTps(sum.peakTps),
                 accent: c.done,
-                subtext: sum.peakTps != null && sum.peakTps! > 0
+                tooltip: sum.peakTps != null && sum.peakTps! > 0
                     ? '持续流式峰值'
                     : null,
               ),
-              MetricStripItem(
+              CompactPerfItem(
                 label: '缓存节省',
                 value: formatCacheSavedUsd(sum.cacheSavedUsd),
                 accent: c.agentOpencode,
-                subtext: sum.cacheHitTokens > 0
+                hint: sum.cacheHitTokens > 0
+                    ? '命中 ${formatTokens(sum.cacheHitTokens, empty: '0')}'
+                    : null,
+                tooltip: sum.cacheHitTokens > 0
                     ? '命中 ${formatTokens(sum.cacheHitTokens, empty: '0')}'
                     : null,
               ),
@@ -1127,16 +1136,24 @@ class _RecordTableRow extends StatelessWidget {
               const SizedBox(width: 10),
               Expanded(
                 flex: 3,
-                child: Text(
-                  item.model,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: qingyaMonoStyle(
-                    size: 12,
-                    weight: FontWeight.w500,
-                    color: c.textPrimary,
-                    tabular: false,
-                  ),
+                child: Row(
+                  children: [
+                    ModelIcon(model: item.model, size: 15),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        item.model,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: qingyaMonoStyle(
+                          size: 12,
+                          weight: FontWeight.w500,
+                          color: c.textPrimary,
+                          tabular: false,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
               const SizedBox(width: 10),
@@ -1391,19 +1408,30 @@ class _CompactRecordCard extends StatelessWidget {
                 children: [
                   Row(
                     children: [
-                      AgentBadge(agent: item.agent, compact: true),
-                      const SizedBox(width: 10),
+                      Flexible(
+                        child: AgentBadge(agent: item.agent, compact: true),
+                      ),
+                      const SizedBox(width: 8),
                       Expanded(
-                        child: Text(
-                          item.model,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: qingyaMonoStyle(
-                            size: 12,
-                            weight: FontWeight.w500,
-                            color: c.textPrimary,
-                            tabular: false,
-                          ),
+                        flex: 2,
+                        child: Row(
+                          children: [
+                            ModelIcon(model: item.model, size: 14),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                item.model,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: qingyaMonoStyle(
+                                  size: 12,
+                                  weight: FontWeight.w500,
+                                  color: c.textPrimary,
+                                  tabular: false,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -1637,6 +1665,14 @@ class _RequestRecordDetailView extends StatelessWidget {
                   children: [
                     Row(
                       children: [
+                        ModelIcon(
+                          model: item.model,
+                          size: 18,
+                          framed: true,
+                          frameSize: 28,
+                          borderRadius: 8,
+                        ),
+                        const SizedBox(width: 9),
                         Expanded(
                           child: SelectableText(
                             item.model,
@@ -1741,32 +1777,33 @@ class _RequestRecordDetailView extends StatelessWidget {
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
-              MetricStrip(
+              const SizedBox(height: 8),
+              CompactPerfStrip(
                 items: [
-                  MetricStripItem(
+                  CompactPerfItem(
                     label: '首字延时',
                     value: formatTtftMs(item.ttftMs),
                     accent: c.working,
-                    badge: item.bufferedTail ? '尾包批冲' : null,
+                    tag: item.bufferedTail ? '尾包批冲' : null,
+                    tooltip: item.bufferedTail ? '尾包批冲估算首字延时' : null,
                   ),
-                  MetricStripItem(
+                  CompactPerfItem(
                     label: '生成速度',
                     value: formatTps(item.tps),
                     accent: c.agentCodex,
-                    badge: formatTpsModeLabel(item.tpsMode).isNotEmpty
+                    tag: formatTpsModeLabel(item.tpsMode).isNotEmpty
                         ? formatTpsModeLabel(item.tpsMode)
                         : null,
                   ),
-                  MetricStripItem(
+                  CompactPerfItem(
                     label: '上下文',
                     value: formatTokens(item.totalContextTokens, empty: '--'),
                     accent: c.agentPi,
-                    badge: formatPromptTierLabel(item.promptTier).isNotEmpty
+                    tag: formatPromptTierLabel(item.promptTier).isNotEmpty
                         ? formatPromptTierLabel(item.promptTier)
                         : null,
                   ),
-                  MetricStripItem(
+                  CompactPerfItem(
                     label: '缓存节省',
                     value: formatCacheSavedUsd(item.cacheSavedUsd),
                     accent: c.done,

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../data/prefs/settings_store.dart';
 import '../../data/repo/history_repository.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
@@ -12,14 +13,17 @@ import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
+import '../../domain/sprout_growth.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/charts/activity_timeline_card.dart';
 import '../widgets/charts/device_activity_strip.dart';
 import '../widgets/charts/usage_trend_chart.dart';
+import '../widgets/common/agent_icon.dart';
 import '../widgets/common/command_palette.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
+import '../widgets/common/home_sprout_badge.dart';
 import '../widgets/common/interactive_stat_tiles.dart';
 import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/empty_state.dart';
@@ -132,6 +136,9 @@ class _HomePageState extends ConsumerState<HomePage> {
     final history = ref.watch(historyRepositoryProvider);
     final todayAsync = ref.watch(todayOverviewUsageProvider);
     final latestRel = ref.watch(latestReleaseProvider).valueOrNull;
+    final sproutEnabled = ref.watch(
+      settingsProvider.select((s) => s.islandSproutEnabled),
+    );
 
     final machines = status.machines;
     final onlineMachines = machines.where((m) => m.online).length;
@@ -158,6 +165,17 @@ class _HomePageState extends ConsumerState<HomePage> {
     final todayData = todayAsync.valueOrNull;
     final todayMetrics = todayData?.summary.metrics;
     final yesterdayMetrics = todayData?.yesterdaySummary?.metrics;
+    // 与桌面灵动岛共用同一成长公式：优先采用今日汇总，未就绪时回退活跃会话用量总和。
+    final sproutTokens = todayMetrics?.realUsage ??
+        status.sessions.fold<int>(0, (sum, s) => sum + (s.realUsage ?? 0));
+    final sproutGrowth = SproutGrowthState.compute(
+      connected: status.connected,
+      confirmCount: confirmCount,
+      workingCount: workingCount,
+      doneCount: doneCount,
+      todayTokens: sproutTokens,
+      todayEvents: todayMetrics?.eventCount ?? 0,
+    );
     const todayQuery = UsageQueryState(preset: UsageRangePreset.today);
     final trendPoints = buildUsageTrendPoints(
       trend: todayData?.hourlyTrend,
@@ -356,14 +374,7 @@ class _HomePageState extends ConsumerState<HomePage> {
                               ),
                               child: Row(
                                 children: [
-                                  Container(
-                                    width: 7,
-                                    height: 7,
-                                    decoration: BoxDecoration(
-                                      color: color,
-                                      shape: BoxShape.circle,
-                                    ),
-                                  ),
+                                  AgentIcon(agent: g.key, size: 16),
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
@@ -702,6 +713,20 @@ class _HomePageState extends ConsumerState<HomePage> {
           QingyaGlassHeader(
             title: '总览',
             showMobileSettings: true,
+            titleTrailing: !wide && sproutEnabled
+                ? HomeSproutHeaderBadge(
+                    growth: sproutGrowth,
+                    onTap: () => unawaited(
+                      showSproutGrowthSheet(
+                        context,
+                        growth: sproutGrowth,
+                        doneCount: doneCount,
+                        confirmCount: confirmCount,
+                        onOpenSessions: () => context.go('/sessions'),
+                      ),
+                    ),
+                  )
+                : null,
             actions: [
               if (!wide) const QuotaHeaderIconButton(),
               if (!wide)

@@ -8,13 +8,12 @@ import 'package:go_router/go_router.dart';
 import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_notifier_controller.dart';
 import '../../data/desktop/desktop_platform.dart';
-import '../../data/desktop/tray_controller.dart';
 import '../../data/monitor/monitor_bridge.dart';
 import '../../data/prefs/package_info_provider.dart';
 import '../../data/prefs/settings_store.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_repository.dart';
-import '../../data/update/app_update_service.dart';
+import '../../data/update/app_update_controller.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
@@ -23,31 +22,38 @@ import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/prototype_widgets.dart';
 
-enum _UpdateDialogAction { cancel, proceed, redownload }
+enum _UpdateDialogAction { cancel, backgroundDownload, proceed, redownload }
 
-/// 设置页：统一半透明吸顶页头，桌面端居中限宽，技术诊断信息默认折叠收纳。
+/// 手机端设置二级子页分组（桌面端保持单页平铺展示）。
+enum SettingsSection {
+  connection,
+  notifications,
+  appearance,
+  about,
+}
+
+/// 设置页：
+/// - 桌面宽屏：居中限宽单页展示全部设置项，技术诊断信息默认折叠
+/// - 手机窄屏：主页呈现 4 组带实时摘要的入口，点击进入对应二级子页，减少长列表来回滚动
 class SettingsPage extends ConsumerStatefulWidget {
-  const SettingsPage({super.key});
+  const SettingsPage({super.key, this.section});
+
+  final SettingsSection? section;
 
   @override
   ConsumerState<SettingsPage> createState() => _SettingsPageState();
 }
 
-class _SettingsPageState extends ConsumerState<SettingsPage> {
+class _SettingsPageState extends ConsumerState<SettingsPage>
+    with WidgetsBindingObserver {
   String _monitorStatus = MonitorBridge.lastStatus;
+  bool? _notificationPermission = MonitorBridge.notificationPermissionGranted;
+  bool? _ignoringBatteryOptimizations =
+      MonitorBridge.ignoringBatteryOptimizations;
   DesktopMonitorState _desktopMonitor = DesktopMonitorController.instance.state;
   StreamSubscription<DesktopMonitorState>? _desktopMonitorSub;
-  final _updater = AppUpdateService();
-  bool _checkingUpdate = false;
-  bool _downloading = false;
-  bool _installing = false;
-  bool _cancelDownload = false;
+  late final AppUpdateController _updateCtrl;
   bool _sendingTestNotify = false;
-  double? _downloadProgress;
-  String? _updateHint;
-  String? _cachedInstallerPath;
-  String? _cachedUpdateTag;
-  AppUpdateCheckResult? _cachedUpdateResult;
 
   Future<void> _sendTestDesktopNotification() async {
     if (_sendingTestNotify) return;
@@ -68,378 +74,310 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
   }
 
+  Future<void> _sendTestMobileNotification() async {
+    if (_sendingTestNotify) return;
+    setState(() => _sendingTestNotify = true);
+    try {
+      final result = await MonitorBridge.sendTestNotification();
+      await _refreshMobileSystemStatus();
+      if (!mounted) return;
+      final text = result.ok
+          ? '已发送测试通知，若未弹出请检查系统通知权限或免打扰设置'
+          : '发送失败：${result.error ?? '未知错误'}';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(text)),
+      );
+    } finally {
+      if (mounted) setState(() => _sendingTestNotify = false);
+    }
+  }
+
+  Future<void> _openMobileNotificationSettings() async {
+    final ok = await MonitorBridge.openNotificationSettings();
+    if (!mounted || ok) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('无法打开系统通知设置，请在手机系统设置中手动查找轻芽')),
+    );
+  }
+
+  Future<void> _openMobileBatterySettings() async {
+    final ok = await MonitorBridge.openBatteryOptimizationSettings();
+    if (!mounted || ok) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('无法打开电池优化设置，请在手机系统设置中设为无限制')),
+    );
+  }
+
+  Future<void> _refreshMobileSystemStatus() async {
+    if (isQingyaDesktop || !MonitorBridge.isSupported) return;
+    await MonitorBridge.status();
+    if (!mounted) return;
+    setState(() {
+      _notificationPermission = MonitorBridge.notificationPermissionGranted;
+      _ignoringBatteryOptimizations =
+          MonitorBridge.ignoringBatteryOptimizations;
+    });
+  }
+
   Future<void> _refreshMonitorLabel() async {
     final s = ref.read(settingsProvider);
     await MonitorBridge.apply(s);
-    await DesktopMonitorController.instance.apply(s);
     if (!mounted) return;
     setState(() {
       _monitorStatus = MonitorBridge.lastStatus;
-      _desktopMonitor = DesktopMonitorController.instance.state;
+      _notificationPermission = MonitorBridge.notificationPermissionGranted;
+      _ignoringBatteryOptimizations =
+          MonitorBridge.ignoringBatteryOptimizations;
     });
+    if (isDesktopMonitorSupported) {
+      await DesktopMonitorController.instance.apply(s);
+      if (!mounted) return;
+      setState(() {
+        _desktopMonitor = DesktopMonitorController.instance.state;
+      });
+    }
   }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _updateCtrl = ref.read(appUpdateControllerProvider.notifier);
     _desktopMonitorSub =
         DesktopMonitorController.instance.stateStream.listen((next) {
       if (!mounted) return;
       setState(() => _desktopMonitor = next);
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (widget.section == SettingsSection.about) {
+        _updateCtrl.setSettingsPageVisible(true);
+      }
       _refreshMonitorLabel();
     });
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 从系统通知或电池设置页切回时，立即刷新权限与保活状态显示。
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_refreshMobileSystemStatus());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    if (widget.section == SettingsSection.about) {
+      _updateCtrl.setSettingsPageVisible(false);
+    }
     unawaited(_desktopMonitorSub?.cancel() ?? Future.value());
     super.dispose();
   }
 
   Future<void> _checkForUpdate() async {
-    if (_checkingUpdate || _downloading) return;
-    setState(() {
-      _checkingUpdate = true;
-      _updateHint = '正在检查…';
-    });
-    try {
-      final info = await ref.read(packageInfoProvider.future);
-      final settings = ref.read(settingsProvider);
-      final result = await _updater.checkLatest(
-        info.version,
-        serverBaseUrl: settings.demoMode ? null : settings.baseUrl,
-        apiKey: settings.demoMode ? null : settings.apiKey,
-      );
-      if (!mounted) return;
-      if (!result.ok) {
-        setState(() => _updateHint = result.message ?? '检查失败');
-        return;
-      }
-      if (!result.hasUpdate) {
-        setState(() {
-          _updateHint = '已是最新（${result.tag}）';
-          _cachedInstallerPath = null;
-          _cachedUpdateTag = null;
-          _cachedUpdateResult = null;
-        });
-        return;
-      }
-      if (result.apkUrl == null || result.apkUrl!.isEmpty) {
-        setState(() => _updateHint = '发现 ${result.tag}，但未找到安装包');
-        return;
-      }
-      final cachedPath = await _updater.findCachedInstaller(
-        tag: result.tag,
-        expectedSize: result.assetSize,
-      );
-      if (!mounted) return;
-      setState(() {
-        _updateHint = cachedPath != null
-            ? '已下载 ${result.tag}（可直接安装）'
-            : '发现 ${result.tag}';
-        _cachedUpdateResult = result;
-        if (cachedPath != null) {
-          _cachedInstallerPath = cachedPath;
-          _cachedUpdateTag = result.tag;
-        }
-      });
-      final action = await showQingyaAdaptiveSheet<_UpdateDialogAction>(
-        context: context,
-        desktopMaxWidth: 500,
-        builder: (ctx) {
-          final c = ctx.qingya;
-          final notes = result.releaseNotes.isEmpty
-              ? '当前版本 `${result.localVersion}`，是否下载并安装新版本？'
-              : result.releaseNotes;
-          final maxNotesH =
-              (MediaQuery.sizeOf(ctx).height * 0.45).clamp(180.0, 400.0);
-          return Padding(
-            padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
+    final cur = ref.read(appUpdateControllerProvider);
+    if (cur.isChecking || cur.isDownloading || cur.isInstalling) return;
+    final info = await ref.read(packageInfoProvider.future);
+    final settings = ref.read(settingsProvider);
+    final outcome = await _updateCtrl.checkForUpdate(
+      currentVersion: info.version,
+      serverBaseUrl: settings.demoMode ? null : settings.baseUrl,
+      apiKey: settings.demoMode ? null : settings.apiKey,
+    );
+    if (!mounted || outcome == null) return;
+    final result = outcome.result;
+    if (!result.ok || !result.hasUpdate || !result.hasDownloadSource) {
+      return;
+    }
+    final cachedPath = outcome.cachedInstallerPath;
+    final action = await showQingyaAdaptiveSheet<_UpdateDialogAction>(
+      context: context,
+      desktopMaxWidth: 500,
+      builder: (ctx) {
+        final c = ctx.qingya;
+        final notes = result.releaseNotes.isEmpty
+            ? '当前版本 `${result.localVersion}`，是否下载并安装新版本？'
+            : result.releaseNotes;
+        final maxNotesH =
+            (MediaQuery.sizeOf(ctx).height * 0.45).clamp(180.0, 400.0);
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '发现新版本 ${result.tag}',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                  if (cachedPath != null)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.doneSoft,
+                        borderRadius:
+                            BorderRadius.circular(QingyaRadius.pill),
+                      ),
                       child: Text(
-                        '发现新版本 ${result.tag}',
+                        '已下载',
                         style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: c.textPrimary,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: c.done,
                         ),
                       ),
                     ),
-                    if (cachedPath != null)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 2.5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: c.doneSoft,
-                          borderRadius:
-                              BorderRadius.circular(QingyaRadius.pill),
-                        ),
-                        child: Text(
-                          '已下载',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: c.done,
-                          ),
+                ],
+              ),
+              if (cachedPath == null && result.effectiveSources.length > 1) ...[
+                const SizedBox(height: 6),
+                Text(
+                  '下载时会自动并发测速 ${result.effectiveSources.length} 个候选源，优选最快节点；离开设置页也会在后台继续。',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: c.textTertiary,
+                    height: 1.4,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: maxNotesH),
+                child: SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  child: MarkdownBody(
+                    data: notes,
+                    selectable: true,
+                    softLineBreak: true,
+                    styleSheet: MarkdownStyleSheet(
+                      p: TextStyle(
+                        fontSize: 13,
+                        height: 1.55,
+                        color: c.textSecondary,
+                      ),
+                      h1: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                      h2: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                      h3: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                      strong: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                      code: qingyaMonoStyle(
+                        size: 12,
+                        color: c.primaryDark,
+                        tabular: false,
+                      ).copyWith(backgroundColor: c.primarySoft),
+                      codeblockDecoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius:
+                            BorderRadius.circular(QingyaRadius.sm),
+                      ),
+                      codeblockPadding: const EdgeInsets.all(10),
+                      blockquote: TextStyle(
+                        fontSize: 12.5,
+                        height: 1.5,
+                        color: c.textTertiary,
+                      ),
+                      blockquoteDecoration: BoxDecoration(
+                        border: Border(
+                          left: BorderSide(color: c.primary, width: 3),
                         ),
                       ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                ConstrainedBox(
-                  constraints: BoxConstraints(maxHeight: maxNotesH),
-                  child: SingleChildScrollView(
-                    physics: const BouncingScrollPhysics(),
-                    child: MarkdownBody(
-                      data: notes,
-                      selectable: true,
-                      softLineBreak: true,
-                      styleSheet: MarkdownStyleSheet(
-                        p: TextStyle(
-                          fontSize: 13,
-                          height: 1.55,
-                          color: c.textSecondary,
-                        ),
-                        h1: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
-                        ),
-                        h2: TextStyle(
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
-                        ),
-                        h3: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
-                        ),
-                        strong: TextStyle(
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
-                        ),
-                        code: qingyaMonoStyle(
-                          size: 12,
-                          color: c.primaryDark,
-                          tabular: false,
-                        ).copyWith(backgroundColor: c.primarySoft),
-                        codeblockDecoration: BoxDecoration(
-                          color: c.surfaceSubtle,
-                          borderRadius:
-                              BorderRadius.circular(QingyaRadius.sm),
-                        ),
-                        codeblockPadding: const EdgeInsets.all(10),
-                        blockquote: TextStyle(
-                          fontSize: 12.5,
-                          height: 1.5,
-                          color: c.textTertiary,
-                        ),
-                        blockquoteDecoration: BoxDecoration(
-                          border: Border(
-                            left: BorderSide(color: c.primary, width: 3),
-                          ),
-                        ),
-                        blockquotePadding:
-                            const EdgeInsets.fromLTRB(10, 4, 0, 4),
-                        listBullet: TextStyle(
-                          fontSize: 13,
-                          color: c.textSecondary,
-                        ),
-                        horizontalRuleDecoration: BoxDecoration(
-                          border: Border(
-                            top: BorderSide(color: c.divider, width: 1),
-                          ),
+                      blockquotePadding:
+                          const EdgeInsets.fromLTRB(10, 4, 0, 4),
+                      listBullet: TextStyle(
+                        fontSize: 13,
+                        color: c.textSecondary,
+                      ),
+                      horizontalRuleDecoration: BoxDecoration(
+                        border: Border(
+                          top: BorderSide(color: c.divider, width: 1),
                         ),
                       ),
                     ),
                   ),
                 ),
-                const SizedBox(height: 18),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
+              ),
+              const SizedBox(height: 18),
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  TextButton(
+                    onPressed: () =>
+                        Navigator.pop(ctx, _UpdateDialogAction.cancel),
+                    child: const Text('稍后'),
+                  ),
+                  if (cachedPath != null)
                     TextButton(
                       onPressed: () =>
-                          Navigator.pop(ctx, _UpdateDialogAction.cancel),
-                      child: const Text('稍后'),
-                    ),
-                    if (cachedPath != null) ...[
-                      const SizedBox(width: 6),
-                      TextButton(
-                        onPressed: () =>
-                            Navigator.pop(ctx, _UpdateDialogAction.redownload),
-                        child: const Text('重新下载'),
+                          Navigator.pop(ctx, _UpdateDialogAction.redownload),
+                      child: const Text('重新下载'),
+                    )
+                  else
+                    OutlinedButton(
+                      onPressed: () => Navigator.pop(
+                        ctx,
+                        _UpdateDialogAction.backgroundDownload,
                       ),
-                    ],
-                    const SizedBox(width: 8),
-                    FilledButton(
-                      onPressed: () =>
-                          Navigator.pop(ctx, _UpdateDialogAction.proceed),
-                      child: Text(cachedPath != null ? '直接安装' : '下载安装'),
+                      child: const Text('后台下载'),
                     ),
-                  ],
-                ),
-              ],
-            ),
-          );
-        },
-      );
-      if (!mounted) return;
-      if (action == _UpdateDialogAction.proceed) {
-        if (cachedPath != null) {
-          await _installFromPath(cachedPath, result.tag);
-        } else {
-          await _downloadAndInstall(result);
-        }
-      } else if (action == _UpdateDialogAction.redownload) {
-        await _downloadAndInstall(result, forceRedownload: true);
+                  FilledButton(
+                    onPressed: () =>
+                        Navigator.pop(ctx, _UpdateDialogAction.proceed),
+                    child: Text(cachedPath != null ? '直接安装' : '下载安装'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (!mounted) return;
+    if (action == _UpdateDialogAction.proceed) {
+      if (cachedPath != null) {
+        await _installReadyUpdate();
+      } else {
+        unawaited(_updateCtrl.startDownload(result));
       }
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _updateHint = '检查失败：$e');
-    } finally {
-      if (mounted) setState(() => _checkingUpdate = false);
+    } else if (action == _UpdateDialogAction.backgroundDownload) {
+      unawaited(_updateCtrl.startDownload(result, backgroundOnly: true));
+    } else if (action == _UpdateDialogAction.redownload) {
+      unawaited(_updateCtrl.startDownload(result, forceRedownload: true));
     }
   }
 
-  Future<void> _installFromPath(String path, String tag) async {
-    if (_installing) return;
-    setState(() {
-      _installing = true;
-      _updateHint = '正在打开安装…';
-      _cachedInstallerPath = path;
-      _cachedUpdateTag = tag;
-    });
-    try {
-      await _updater.installApk(path);
-      if (!mounted) return;
-      if (isQingyaDesktop) {
-        setState(() => _updateHint = '安装程序已启动，即将退出轻芽以完成安装…');
-        // 主动停止内置采集端并退出主程序，避免覆盖安装时文件被占用。
-        unawaited(
-          Future<void>.delayed(
-            const Duration(milliseconds: 450),
-            () => TrayController.instance.quit(),
-          ),
-        );
-        return;
-      }
-      setState(() {
-        _installing = false;
-        _updateHint = '已调起系统安装（安装包已保留）';
-      });
-    } catch (e) {
-      if (!mounted) return;
-      final msg = '$e';
-      final clearCached =
-          msg.contains('安装包已损坏') || msg.contains('安装包不存在');
-      setState(() {
-        _installing = false;
-        _updateHint = msg;
-        if (clearCached) {
-          _cachedInstallerPath = null;
-        }
-      });
-      if (msg != '已取消安装') {
-        ScaffoldMessenger.maybeOf(context)
-          ?..hideCurrentSnackBar()
-          ..showSnackBar(SnackBar(content: Text(msg)));
-      }
-    }
-  }
-
-  Future<void> _downloadAndInstall(
-    AppUpdateCheckResult result, {
-    bool forceRedownload = false,
-  }) async {
-    final url = result.apkUrl;
-    if (url == null || url.isEmpty || _installing) return;
-    var exitingDesktop = false;
-    setState(() {
-      _downloading = true;
-      _cancelDownload = false;
-      _downloadProgress = 0;
-      _updateHint = forceRedownload ? '正在重新下载…' : '下载中…';
-      _cachedUpdateResult = result;
-    });
-    try {
-      final file = await _updater.downloadApk(
-        url: url,
-        tag: result.tag,
-        expectedSize: result.assetSize,
-        authToken: result.authToken,
-        forceRedownload: forceRedownload,
-        isCancelled: () => _cancelDownload,
-        onProgress: (received, total) {
-          if (!mounted) return;
-          setState(() {
-            if (total != null && total > 0) {
-              _downloadProgress = (received / total).clamp(0.0, 1.0);
-              final mb = (received / 1024 / 1024).toStringAsFixed(1);
-              final tmb = (total / 1024 / 1024).toStringAsFixed(1);
-              _updateHint = '下载中 $mb / $tmb MB';
-            } else {
-              _downloadProgress = null;
-              final mb = (received / 1024 / 1024).toStringAsFixed(1);
-              _updateHint = '下载中 $mb MB';
-            }
-          });
-        },
-      );
-      if (!mounted) return;
-      // 落盘成功后立即记录缓存路径，若拉起系统安装器失败（如首次需授予未知来源权限）可直接复用安装。
-      setState(() {
-        _downloadProgress = 1;
-        _installing = true;
-        _cachedInstallerPath = file.path;
-        _cachedUpdateTag = result.tag;
-        _updateHint = '正在打开安装…';
-      });
-      await _updater.installApk(file.path);
-      if (!mounted) return;
-      if (isQingyaDesktop) {
-        exitingDesktop = true;
-        setState(() => _updateHint = '安装程序已启动，即将退出轻芽以完成安装…');
-        unawaited(
-          Future<void>.delayed(
-            const Duration(milliseconds: 450),
-            () => TrayController.instance.quit(),
-          ),
-        );
-        return;
-      }
-      setState(() => _updateHint = '已调起系统安装（安装包已保留）');
-    } catch (e) {
-      if (!mounted) return;
-      final msg = '$e';
-      setState(() => _updateHint = msg);
-      if (msg != '已取消下载' && msg != '已取消安装') {
-        ScaffoldMessenger.maybeOf(context)
-          ?..hideCurrentSnackBar()
-          ..showSnackBar(SnackBar(content: Text(msg)));
-      }
-    } finally {
-      if (mounted) {
-        setState(() {
-          _downloading = false;
-          _downloadProgress = null;
-          if (!exitingDesktop) {
-            _installing = false;
-          }
-        });
-      }
-    }
+  Future<void> _installReadyUpdate() async {
+    final err = await _updateCtrl.installReady();
+    if (!mounted || err == null) return;
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(err)));
   }
 
   String _formatMinute(int totalMinutes) {
@@ -709,6 +647,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         FilterPill(
                           label: agentDisplayName(ag),
                           selected: !muted.contains(ag),
+                          agent: ag,
                           dotColor: c.agentColor(ag),
                           onTap: () => setModalState(() {
                             if (muted.contains(ag)) {
@@ -831,183 +770,101 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         _desktopMonitor.binaryPath.isNotEmpty ||
         _desktopMonitor.configPath.isNotEmpty;
 
-    final list = ListView(
-      physics: const BouncingScrollPhysics(),
-      padding: EdgeInsets.fromLTRB(
-        wide ? 24 : 16,
-        wide ? 18 : 14,
-        wide ? 24 : 16,
-        MediaQuery.paddingOf(context).bottom + 32,
-      ),
+    final versionLabel = ref.watch(packageInfoProvider).when(
+          data: (info) => info.versionWithBuild,
+          loading: () => '…',
+          error: (_, __) => 'v0.5.0',
+        );
+
+    final themeLabel = switch (settings.themeMode) {
+      AppThemeMode.system => '跟随系统',
+      AppThemeMode.light => '浅色',
+      AppThemeMode.dark => '深色',
+    };
+    final colorPresetLabel = switch (settings.colorPreset) {
+      AppColorPreset.neutral => '石墨纸白',
+      AppColorPreset.slate => '冷岩薄雾',
+      AppColorPreset.warm => '森墨暖砂',
+    };
+
+    final connectionCard = QingyaGroupCard(
       children: [
-        QingyaDisconnectBanner(
-          connected: snapshot.connected,
-          error: snapshot.error,
-          onRetry: () => ref.read(statusRepositoryProvider.notifier).refresh(),
+        _SettingsValueRow(
+          icon: Icons.dns_outlined,
+          label: '服务地址',
+          value: settings.baseUrl.isEmpty ? '未配置' : settings.baseUrl,
+          onTap: () => context.push('/setup'),
         ),
-        const QingyaSectionCaption('连接'),
-        QingyaGroupCard(
-          children: [
-            _SettingsValueRow(
-              icon: Icons.dns_outlined,
-              label: '服务地址',
-              value: settings.baseUrl.isEmpty ? '未配置' : settings.baseUrl,
-              onTap: () => context.push('/setup'),
-            ),
-            Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
-            _SettingsValueRow(
-              icon: Icons.key_outlined,
-              label: '访问密钥',
-              value: settings.apiKey.isEmpty ? '未配置' : '••••••••••••',
-              onTap: () => context.push('/setup'),
-            ),
-            Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
-            _SettingsValueRow(
-              icon: isQingyaDesktop
-                  ? Icons.desktop_windows_outlined
-                  : Icons.notifications_active_outlined,
-              label: isQingyaDesktop ? '桌面驻留' : '后台监测',
-              value: isQingyaDesktop ? desktopResidenceLabel : _monitorStatus,
-              onTap: isQingyaDesktop ? null : _refreshMonitorLabel,
-            ),
-          ],
+        Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+        _SettingsValueRow(
+          icon: Icons.key_outlined,
+          label: '访问密钥',
+          value: settings.apiKey.isEmpty ? '未配置' : '••••••••••••',
+          onTap: () => context.push('/setup'),
         ),
-        if (isDesktopMonitorSupported) ...[
-          const SizedBox(height: 20),
-          const QingyaSectionCaption('本机监测'),
-          QingyaGroupCard(
-            children: [
-              _SettingsSwitchRow(
-                label: '自动监测本机',
-                subtitle: '连接服务后自动采集本机活跃会话与用量',
-                value: settings.desktopMonitorEnabled,
-                onChanged: (value) =>
-                    save(settings.copyWith(desktopMonitorEnabled: value)),
-              ),
-              Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
-              _SettingsValueRow(
-                icon: _desktopMonitor.running
-                    ? Icons.play_circle_outline_rounded
-                    : Icons.pause_circle_outline_rounded,
-                label: '运行状态',
-                value: _desktopMonitor.statusLabel,
-                accentValue: _desktopMonitor.running,
-                onTap: settings.desktopMonitorEnabled && !settings.demoMode
-                    ? () => unawaited(DesktopMonitorController.instance.restart())
-                    : null,
-              ),
-              if ((_desktopMonitor.lastError ?? '').isNotEmpty) ...[
-                Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-                  child: Text(
-                    _desktopMonitor.lastError!,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: c.confirm,
-                      height: 1.45,
-                    ),
+        Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+        _SettingsValueRow(
+          icon: isQingyaDesktop
+              ? Icons.desktop_windows_outlined
+              : Icons.notifications_active_outlined,
+          label: isQingyaDesktop ? '桌面驻留' : '后台监测',
+          value: isQingyaDesktop ? desktopResidenceLabel : _monitorStatus,
+          onTap: isQingyaDesktop ? null : _refreshMonitorLabel,
+        ),
+      ],
+    );
+
+    final notificationsCard = QingyaGroupCard(
+      children: [
+        _SettingsSwitchRow(
+          label: '接收通知',
+          subtitle: notifySummary,
+          value: settings.notifyEnabled,
+          onChanged: (value) =>
+              saveLocal(settings.copyWith(notifyEnabled: value)),
+        ),
+        IgnorePointer(
+          ignoring: !settings.notifyEnabled,
+          child: AnimatedOpacity(
+            duration: const Duration(milliseconds: 160),
+            opacity: settings.notifyEnabled ? 1.0 : 0.45,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (isQingyaDesktop) ...[
+                  Divider(
+                    height: 1,
+                    indent: 16,
+                    endIndent: 16,
+                    color: c.divider,
                   ),
-                ),
-              ],
-            ],
-          ),
-          if (hasDiagnostics) ...[
-            const SizedBox(height: 10),
-            QingyaCollapsibleSection(
-              title: '诊断信息',
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (_desktopMonitor.pid != null)
-                    _DiagRow(
-                      label: '进程编号',
-                      value: '${_desktopMonitor.pid}',
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
                     ),
-                  if (_desktopMonitor.binaryPath.isNotEmpty)
-                    _DiagRow(
-                      label: '监测程序',
-                      value: _desktopMonitor.binaryPath,
-                    ),
-                  if (_desktopMonitor.configPath.isNotEmpty)
-                    _DiagRow(
-                      label: '配置文件',
-                      value: _desktopMonitor.configPath,
-                    ),
-                ],
-              ),
-            ),
-          ],
-        ],
-        if (isQingyaDesktop) ...[
-          const SizedBox(height: 20),
-          const QingyaSectionCaption('桌面灵动岛'),
-          QingyaGroupCard(
-            children: [
-              _SettingsSwitchRow(
-                label: '启用顶栏灵动岛',
-                subtitle: '关闭主窗口后收起为屏幕顶部状态胶囊，可与系统通知并存',
-                value: settings.islandEnabled,
-                onChanged: (value) =>
-                    save(settings.copyWith(islandEnabled: value)),
-              ),
-            ],
-          ),
-        ],
-        const SizedBox(height: 20),
-        const QingyaSectionCaption('通知提醒'),
-        QingyaGroupCard(
-          children: [
-            _SettingsSwitchRow(
-              label: '接收通知',
-              subtitle: notifySummary,
-              value: settings.notifyEnabled,
-              onChanged: (value) =>
-                  saveLocal(settings.copyWith(notifyEnabled: value)),
-            ),
-            IgnorePointer(
-              ignoring: !settings.notifyEnabled,
-              child: AnimatedOpacity(
-                duration: const Duration(milliseconds: 160),
-                opacity: settings.notifyEnabled ? 1.0 : 0.45,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (isQingyaDesktop) ...[
-                      Divider(
-                        height: 1,
-                        indent: 16,
-                        endIndent: 16,
-                        color: c.divider,
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 12,
-                        ),
-                        child: wide
-                            ? Row(
-                                children: [
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          '桌面提醒方式',
-                                          style: TextStyle(
-                                            fontSize: 14,
-                                            fontWeight: FontWeight.w500,
-                                            color: c.textPrimary,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 2),
-                                        Text(
-                                          settings.desktopNotifyChannel ==
-                                                  DesktopNotifyChannel.native
-                                              ? '走系统原生通知，可与顶栏灵动岛并存'
-                                              : '在顶栏灵动岛弹出播报，不发系统弹窗',
-                                          style: TextStyle(
+                    child: wide
+                        ? Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '桌面提醒方式',
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w500,
+                                        color: c.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      settings.desktopNotifyChannel ==
+                                              DesktopNotifyChannel.native
+                                          ? '走系统原生通知，可与顶栏灵动岛并存'
+                                          : '在顶栏灵动岛弹出播报，不发系统弹窗',
+                                      style: TextStyle(
                                             fontSize: 12,
                                             color: c.textTertiary,
                                           ),
@@ -1324,272 +1181,583 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             ? null
                             : () => unawaited(_sendTestDesktopNotification()),
                       ),
+                    ] else if (!isQingyaDesktop && MonitorBridge.isSupported) ...[
+                      Divider(
+                        height: 1,
+                        indent: 16,
+                        endIndent: 16,
+                        color: c.divider,
+                      ),
+                      _SettingsValueRow(
+                        icon: Icons.notifications_active_outlined,
+                        label: '发送测试通知',
+                        value: _sendingTestNotify ? '发送中…' : '立即测试',
+                        accentValue: true,
+                        onTap: _sendingTestNotify
+                            ? null
+                            : () => unawaited(_sendTestMobileNotification()),
+                      ),
                     ],
                   ],
                 ),
               ),
             ),
+            if (!isQingyaDesktop && MonitorBridge.isSupported) ...[
+              Divider(
+                height: 1,
+                indent: 16,
+                endIndent: 16,
+                color: c.divider,
+              ),
+              _SettingsValueRow(
+                icon: Icons.tune_outlined,
+                label: '系统通知设置',
+                value: switch (_notificationPermission) {
+                  true => '已授权',
+                  false => '未授权，去开启',
+                  null => '前往设置',
+                },
+                accentValue: _notificationPermission == false,
+                onTap: () => unawaited(_openMobileNotificationSettings()),
+              ),
+              Divider(
+                height: 1,
+                indent: 16,
+                endIndent: 16,
+                color: c.divider,
+              ),
+              _SettingsValueRow(
+                icon: Icons.battery_saver_outlined,
+                label: '电池后台保活',
+                value: switch (_ignoringBatteryOptimizations) {
+                  true => '已放行',
+                  false => '建议设为无限制',
+                  null => '前往设置',
+                },
+                accentValue: _ignoringBatteryOptimizations != true,
+                onTap: () => unawaited(_openMobileBatterySettings()),
+              ),
+            ],
           ],
-        ),
-        const SizedBox(height: 20),
-        const QingyaSectionCaption('外观'),
-        QingyaGroupCard(
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              child: wide
-                  ? Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '主题模式',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w500,
-                              color: c.textPrimary,
-                            ),
-                          ),
+        );
+
+    final appearanceCard = QingyaGroupCard(
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: wide
+              ? Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '主题模式',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500,
+                          color: c.textPrimary,
                         ),
-                        SegmentedToggle<AppThemeMode>(
-                          value: settings.themeMode,
-                          options: const [
-                            (AppThemeMode.system, '跟随系统'),
-                            (AppThemeMode.light, '浅色'),
-                            (AppThemeMode.dark, '深色'),
-                          ],
-                          onChanged: (mode) =>
-                              save(settings.copyWith(themeMode: mode)),
-                        ),
-                      ],
-                    )
-                  : Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Text(
-                          '主题模式',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
-                            color: c.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: SegmentedToggle<AppThemeMode>(
-                            value: settings.themeMode,
-                            options: const [
-                              (AppThemeMode.system, '跟随系统'),
-                              (AppThemeMode.light, '浅色'),
-                              (AppThemeMode.dark, '深色'),
-                            ],
-                            onChanged: (mode) =>
-                                save(settings.copyWith(themeMode: mode)),
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
-            ),
-            Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              child: wide
-                  ? Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '色板风格',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w500,
-                              color: c.textPrimary,
-                            ),
-                          ),
-                        ),
-                        SegmentedToggle<AppColorPreset>(
-                          value: settings.colorPreset,
-                          options: const [
-                            (AppColorPreset.neutral, '石墨纸白'),
-                            (AppColorPreset.slate, '冷岩薄雾'),
-                            (AppColorPreset.warm, '森墨暖砂'),
-                          ],
-                          onChanged: (preset) =>
-                              save(settings.copyWith(colorPreset: preset)),
-                        ),
+                    SegmentedToggle<AppThemeMode>(
+                      value: settings.themeMode,
+                      options: const [
+                        (AppThemeMode.system, '跟随系统'),
+                        (AppThemeMode.light, '浅色'),
+                        (AppThemeMode.dark, '深色'),
                       ],
-                    )
-                  : Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Text(
-                          '色板风格',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
-                            color: c.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: SegmentedToggle<AppColorPreset>(
-                            value: settings.colorPreset,
-                            options: const [
-                              (AppColorPreset.neutral, '石墨纸白'),
-                              (AppColorPreset.slate, '冷岩薄雾'),
-                              (AppColorPreset.warm, '森墨暖砂'),
-                            ],
-                            onChanged: (preset) =>
-                                save(settings.copyWith(colorPreset: preset)),
-                          ),
-                        ),
-                      ],
+                      onChanged: (mode) =>
+                          save(settings.copyWith(themeMode: mode)),
                     ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 20),
-        const QingyaSectionCaption('关于与更新'),
-        QingyaGroupCard(
-          children: [
-            _SettingsValueRow(
-              icon: Icons.layers_outlined,
-              label: '灵动岛预览',
-              value: '查看 4 种形态',
-              onTap: () => context.push('/island-preview'),
-            ),
-            Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
-            _SettingsValueRow(
-              icon: Icons.info_outline_rounded,
-              label: '版本',
-              value: ref.watch(packageInfoProvider).when(
-                    data: (info) => info.versionWithBuild,
-                    loading: () => '…',
-                    error: (_, __) => 'v0.5.0',
-                  ),
-            ),
-            Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
-            _SettingsValueRow(
-              icon: Icons.system_update_alt_rounded,
-              label: '检查更新',
-              value: _downloading
-                  ? (_updateHint ?? '下载中…')
-                  : (_checkingUpdate
-                      ? '检查中…'
-                      : (_updateHint ?? '检查新版本')),
-              onTap: (_checkingUpdate || _downloading || _installing)
-                  ? null
-                  : _checkForUpdate,
-            ),
-            if (_downloading)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 2, 16, 12),
-                child: Column(
+                  ],
+                )
+              : Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(QingyaRadius.pill),
-                      child: LinearProgressIndicator(
-                        value: _downloadProgress,
-                        minHeight: 4,
-                        color: c.primary,
-                        backgroundColor: c.surfaceSubtle,
+                    Text(
+                      '主题模式',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                        color: c.textPrimary,
                       ),
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 10),
                     Align(
-                      alignment: Alignment.centerRight,
-                      child: TextButton(
-                        onPressed: () => setState(() => _cancelDownload = true),
-                        child: Text(
-                          '取消下载',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: c.textSecondary,
+                      alignment: Alignment.centerLeft,
+                      child: SegmentedToggle<AppThemeMode>(
+                        value: settings.themeMode,
+                        options: const [
+                          (AppThemeMode.system, '跟随系统'),
+                          (AppThemeMode.light, '浅色'),
+                          (AppThemeMode.dark, '深色'),
+                        ],
+                        onChanged: (mode) =>
+                            save(settings.copyWith(themeMode: mode)),
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+        Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: wide
+              ? Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '色板风格',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                    ),
+                    SegmentedToggle<AppColorPreset>(
+                      value: settings.colorPreset,
+                      options: const [
+                        (AppColorPreset.neutral, '石墨纸白'),
+                        (AppColorPreset.slate, '冷岩薄雾'),
+                        (AppColorPreset.warm, '森墨暖砂'),
+                      ],
+                      onChanged: (preset) =>
+                          save(settings.copyWith(colorPreset: preset)),
+                    ),
+                  ],
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      '色板风格',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: SegmentedToggle<AppColorPreset>(
+                        value: settings.colorPreset,
+                        options: const [
+                          (AppColorPreset.neutral, '石墨纸白'),
+                          (AppColorPreset.slate, '冷岩薄雾'),
+                          (AppColorPreset.warm, '森墨暖砂'),
+                        ],
+                        onChanged: (preset) =>
+                            save(settings.copyWith(colorPreset: preset)),
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+        if (!isQingyaDesktop) ...[
+          Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+          _SettingsSwitchRow(
+            label: '总览页每日嫩芽',
+            subtitle: '在总览顶栏展示随今日产出动态成长的嫩芽，次日自动重置',
+            value: settings.islandSproutEnabled,
+            onChanged: (value) =>
+                save(settings.copyWith(islandSproutEnabled: value)),
+          ),
+        ],
+      ],
+    );
+
+    final showIslandPreview = wide || isQingyaDesktop;
+    final update = ref.watch(appUpdateControllerProvider);
+
+    Widget buildReadyInstallerCard() {
+      final redownloadBtn = update.checkResult == null
+          ? null
+          : TextButton(
+              onPressed: (update.isChecking || update.isInstalling)
+                  ? null
+                  : () => unawaited(
+                        _updateCtrl.startDownload(
+                          update.checkResult!,
+                          forceRedownload: true,
+                        ),
+                      ),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                minimumSize: const Size(0, 34),
+              ),
+              child: const Text('重下', style: TextStyle(fontSize: 12.5)),
+            );
+      final installBtn = FilledButton(
+        onPressed: (update.isChecking || update.isInstalling)
+            ? null
+            : () => unawaited(_installReadyUpdate()),
+        style: FilledButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          minimumSize: const Size(0, 34),
+        ),
+        child: Text(
+          update.isInstalling ? '启动中…' : '直接安装',
+          style: const TextStyle(fontSize: 12.5),
+        ),
+      );
+      final titleRow = Row(
+        children: [
+          Icon(
+            Icons.install_mobile_rounded,
+            size: 17,
+            color: c.done,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '安装包已就绪（${update.tag}）',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+                color: c.textPrimary,
+              ),
+            ),
+          ),
+        ],
+      );
+
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 2, 16, 12),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: c.surfaceSubtle.withValues(alpha: 0.75),
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            border: Border.all(color: c.hairline),
+          ),
+          child: wide
+              ? Row(
+                  children: [
+                    Expanded(child: titleRow),
+                    if (redownloadBtn != null) ...[
+                      redownloadBtn,
+                      const SizedBox(width: 4),
+                    ],
+                    installBtn,
+                  ],
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    titleRow,
+                    const SizedBox(height: 8),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        if (redownloadBtn != null) ...[
+                          redownloadBtn,
+                          const SizedBox(width: 6),
+                        ],
+                        installBtn,
+                      ],
+                    ),
+                  ],
+                ),
+        ),
+      );
+    }
+
+    final aboutCard = QingyaGroupCard(
+      children: [
+        if (showIslandPreview) ...[
+          _SettingsValueRow(
+            icon: Icons.layers_outlined,
+            label: '灵动岛预览',
+            value: '查看 4 种形态',
+            onTap: () => context.push('/island-preview'),
+          ),
+          Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+        ],
+        _SettingsValueRow(
+          icon: Icons.info_outline_rounded,
+          label: '版本',
+          value: versionLabel,
+        ),
+        Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+        _SettingsValueRow(
+          icon: Icons.system_update_alt_rounded,
+          label: '检查更新',
+          value: update.settingsValueLabel,
+          onTap: (update.isChecking || update.isDownloading || update.isInstalling)
+              ? null
+              : _checkForUpdate,
+        ),
+        if (update.isDownloading)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 2, 16, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                  child: LinearProgressIndicator(
+                    value: update.progress,
+                    minHeight: 4,
+                    color: c.primary,
+                    backgroundColor: c.surfaceSubtle,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            update.downloadDetailLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: c.textSecondary,
+                              fontFeatures: kTabularFigures,
+                            ),
                           ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '离开此页仍会在后台继续下载',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: _updateCtrl.cancelDownload,
+                      child: Text(
+                        '取消下载',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: c.textSecondary,
                         ),
                       ),
                     ),
                   ],
                 ),
+              ],
+            ),
+          ),
+        if (update.isReady) buildReadyInstallerCard(),
+        if (settings.demoMode) ...[
+          Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+          _SettingsValueRow(
+            icon: Icons.logout_rounded,
+            label: '演示模式',
+            value: '退出并连接真实服务',
+            accentValue: true,
+            onTap: () async {
+              await save(settings.copyWith(demoMode: false));
+              if (context.mounted) context.go('/welcome');
+            },
+          ),
+        ],
+      ],
+    );
+
+    final activeSection = wide ? null : widget.section;
+    final pageTitle = switch (activeSection) {
+      SettingsSection.connection => '连接与服务',
+      SettingsSection.notifications => '通知提醒',
+      SettingsSection.appearance => '外观与显示',
+      SettingsSection.about => '关于与更新',
+      null => '设置',
+    };
+
+    void openSection(SettingsSection sec) {
+      unawaited(
+        Navigator.of(context).push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => SettingsPage(section: sec),
+          ),
+        ),
+      );
+    }
+
+    final connectionBrief = settings.demoMode
+        ? '演示模式'
+        : (settings.baseUrl.isEmpty
+            ? '未配置服务地址'
+            : '${settings.baseUrl} · $_monitorStatus');
+    final notifyBrief = !settings.notifyEnabled
+        ? '已暂停全部提醒'
+        : (settings.notifyDndEnabled
+            ? '已开启提醒 · 含免打扰时段'
+            : (anyStateEnabled
+                ? '需确认${settings.notifyConfirmLevel.labelZh} · 工作中${settings.notifyWorkingLevel.labelZh}'
+                : '总开关已开 · 未选提醒状态'));
+    final aboutBrief = update.isDownloading
+        ? (update.progressPercent != null
+            ? '后台下载中 ${update.progressPercent}%'
+            : '正在优选更新源…')
+        : (update.isReady
+            ? '安装包已就绪（${update.tag}）'
+            : versionLabel);
+
+    final listChildren = <Widget>[
+      if (wide) ...[
+        QingyaDisconnectBanner(
+          connected: snapshot.connected,
+          error: snapshot.error,
+          onRetry: () => ref.read(statusRepositoryProvider.notifier).refresh(),
+        ),
+        const QingyaSectionCaption('连接'),
+        connectionCard,
+        if (isDesktopMonitorSupported) ...[
+          const SizedBox(height: 20),
+          const QingyaSectionCaption('本机监测'),
+          QingyaGroupCard(
+            children: [
+              _SettingsSwitchRow(
+                label: '自动监测本机',
+                subtitle: '连接服务后自动采集本机活跃会话与用量',
+                value: settings.desktopMonitorEnabled,
+                onChanged: (value) =>
+                    save(settings.copyWith(desktopMonitorEnabled: value)),
               ),
-            if (!_downloading &&
-                _cachedInstallerPath != null &&
-                _cachedUpdateTag != null)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 2, 16, 12),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: c.surfaceSubtle.withValues(alpha: 0.75),
-                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                    border: Border.all(color: c.hairline),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.install_mobile_rounded,
-                        size: 17,
-                        color: c.done,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          '安装包已就绪（$_cachedUpdateTag）',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w500,
-                            color: c.textPrimary,
-                          ),
-                        ),
-                      ),
-                      if (_cachedUpdateResult != null) ...[
-                        TextButton(
-                          onPressed: (_checkingUpdate || _installing)
-                              ? null
-                              : () => unawaited(
-                                    _downloadAndInstall(
-                                      _cachedUpdateResult!,
-                                      forceRedownload: true,
-                                    ),
-                                  ),
-                          style: TextButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                            minimumSize: const Size(0, 32),
-                          ),
-                          child: const Text('重下', style: TextStyle(fontSize: 12)),
-                        ),
-                        const SizedBox(width: 4),
-                      ],
-                      FilledButton(
-                        onPressed: (_checkingUpdate || _installing)
-                            ? null
-                            : () => unawaited(
-                                  _installFromPath(
-                                    _cachedInstallerPath!,
-                                    _cachedUpdateTag!,
-                                  ),
-                                ),
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          minimumSize: const Size(0, 32),
-                        ),
-                        child: Text(
-                          _installing ? '启动中…' : '直接安装',
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                      ),
-                    ],
+              Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+              _SettingsValueRow(
+                icon: _desktopMonitor.running
+                    ? Icons.play_circle_outline_rounded
+                    : Icons.pause_circle_outline_rounded,
+                label: '运行状态',
+                value: _desktopMonitor.statusLabel,
+                accentValue: _desktopMonitor.running,
+                onTap: settings.desktopMonitorEnabled && !settings.demoMode
+                    ? () => unawaited(DesktopMonitorController.instance.restart())
+                    : null,
+              ),
+              if ((_desktopMonitor.lastError ?? '').isNotEmpty) ...[
+                Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                  child: Text(
+                    _desktopMonitor.lastError!,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: c.confirm,
+                      height: 1.45,
+                    ),
                   ),
                 ),
+              ],
+            ],
+          ),
+          if (hasDiagnostics) ...[
+            const SizedBox(height: 10),
+            QingyaCollapsibleSection(
+              title: '诊断信息',
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (_desktopMonitor.pid != null)
+                    _DiagRow(
+                      label: '进程编号',
+                      value: '${_desktopMonitor.pid}',
+                    ),
+                  if (_desktopMonitor.binaryPath.isNotEmpty)
+                    _DiagRow(
+                      label: '监测程序',
+                      value: _desktopMonitor.binaryPath,
+                    ),
+                  if (_desktopMonitor.configPath.isNotEmpty)
+                    _DiagRow(
+                      label: '配置文件',
+                      value: _desktopMonitor.configPath,
+                    ),
+                ],
               ),
-            if (settings.demoMode) ...[
-              Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+            ),
+          ],
+        ],
+        if (isQingyaDesktop) ...[
+          const SizedBox(height: 20),
+          const QingyaSectionCaption('桌面灵动岛'),
+          QingyaGroupCard(
+            children: [
+              _SettingsSwitchRow(
+                label: '启用顶栏灵动岛',
+                subtitle: '关闭主窗口后收起为屏幕顶部状态胶囊，可与系统通知并存',
+                value: settings.islandEnabled,
+                onChanged: (value) =>
+                    save(settings.copyWith(islandEnabled: value)),
+              ),
+              Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+              _SettingsSwitchRow(
+                label: '灵动岛嫩芽生长态',
+                subtitle: '嫩芽图标随实时会话状态与今日产出动态成长，次日自动重置',
+                value: settings.islandSproutEnabled,
+                onChanged: (value) =>
+                    save(settings.copyWith(islandSproutEnabled: value)),
+              ),
+            ],
+          ),
+        ],
+        const SizedBox(height: 20),
+        const QingyaSectionCaption('通知提醒'),
+        notificationsCard,
+        const SizedBox(height: 20),
+        const QingyaSectionCaption('外观'),
+        appearanceCard,
+        const SizedBox(height: 20),
+        const QingyaSectionCaption('关于与更新'),
+        aboutCard,
+      ] else if (activeSection == null) ...[
+        QingyaDisconnectBanner(
+          connected: snapshot.connected,
+          error: snapshot.error,
+          onRetry: () => ref.read(statusRepositoryProvider.notifier).refresh(),
+        ),
+        QingyaGroupCard(
+          children: [
+            _SettingsHubEntryRow(
+              icon: Icons.dns_outlined,
+              accent: c.primary,
+              title: '连接与服务',
+              subtitle: connectionBrief,
+              onTap: () => openSection(SettingsSection.connection),
+            ),
+            Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+            _SettingsHubEntryRow(
+              icon: Icons.notifications_none_rounded,
+              accent: c.working,
+              title: '通知提醒',
+              subtitle: notifyBrief,
+              onTap: () => openSection(SettingsSection.notifications),
+            ),
+            Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+            _SettingsHubEntryRow(
+              icon: Icons.palette_outlined,
+              accent: c.agentOpencode,
+              title: '外观与显示',
+              subtitle: '$themeLabel · $colorPresetLabel',
+              onTap: () => openSection(SettingsSection.appearance),
+            ),
+            Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+            _SettingsHubEntryRow(
+              icon: Icons.info_outline_rounded,
+              accent: c.done,
+              title: '关于与更新',
+              subtitle: aboutBrief,
+              accentSubtitle: update.isDownloading || update.isReady,
+              onTap: () => openSection(SettingsSection.about),
+            ),
+          ],
+        ),
+        if (settings.demoMode) ...[
+          const SizedBox(height: 16),
+          QingyaGroupCard(
+            children: [
               _SettingsValueRow(
                 icon: Icons.logout_rounded,
                 label: '演示模式',
@@ -1601,9 +1769,27 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 },
               ),
             ],
-          ],
-        ),
+          ),
+        ],
+      ] else ...[
+        switch (activeSection) {
+          SettingsSection.connection => connectionCard,
+          SettingsSection.notifications => notificationsCard,
+          SettingsSection.appearance => appearanceCard,
+          SettingsSection.about => aboutCard,
+        },
       ],
+    ];
+
+    final list = ListView(
+      physics: const BouncingScrollPhysics(),
+      padding: EdgeInsets.fromLTRB(
+        wide ? 24 : 16,
+        wide ? 18 : 14,
+        wide ? 24 : 16,
+        MediaQuery.paddingOf(context).bottom + 32,
+      ),
+      children: listChildren,
     );
 
     return Scaffold(
@@ -1611,15 +1797,23 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       body: Column(
         children: [
           QingyaGlassHeader(
-            title: '设置',
+            title: pageTitle,
             maxWidth: 760,
             leading: !wide
                 ? QingyaHeaderIconButton(
                     icon: Icons.arrow_back_ios_new_rounded,
                     tooltip: '返回',
-                    onTap: () => context.canPop()
-                        ? context.pop()
-                        : context.go('/home'),
+                    onTap: () {
+                      if (activeSection != null) {
+                        unawaited(Navigator.of(context).maybePop());
+                        return;
+                      }
+                      if (context.canPop()) {
+                        context.pop();
+                      } else {
+                        context.go('/home');
+                      }
+                    },
                   )
                 : null,
           ),
@@ -1635,6 +1829,90 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 : list,
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 手机端设置主页分组入口行：图标徽章 + 标题 + 实时配置摘要 + 右箭头。
+class _SettingsHubEntryRow extends StatelessWidget {
+  const _SettingsHubEntryRow({
+    required this.icon,
+    required this.accent,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+    this.accentSubtitle = false,
+  });
+
+  final IconData icon;
+  final Color accent;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+  final bool accentSubtitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return InkWell(
+      onTap: onTap,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 62),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: c.isDark ? 0.18 : 0.12),
+                  borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                ),
+                child: Icon(icon, size: 18, color: accent),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight:
+                            accentSubtitle ? FontWeight.w600 : FontWeight.w400,
+                        color: accentSubtitle ? c.primary : c.textTertiary,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 18,
+                color: c.textTertiary,
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

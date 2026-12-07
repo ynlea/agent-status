@@ -5,6 +5,7 @@ import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/dashboard_card.dart';
+import '../common/model_icon.dart';
 
 /// 抽屉顶部 4 格核心指标条（词元、费用/缓存省钱、缓存命中、调用次数）。
 class InsightKpiStrip extends StatelessWidget {
@@ -428,6 +429,10 @@ class ModelProfileCard extends StatelessWidget {
               if (info.provider.isNotEmpty)
                 _MetaBadge(
                   icon: Icons.apartment_rounded,
+                  leading: ModelIcon(
+                    model: '${info.provider}/${info.modelId}',
+                    size: 14,
+                  ),
                   label: _providerLabel(info.provider),
                 ),
               if (info.releasedAt.isNotEmpty)
@@ -1086,11 +1091,13 @@ class _MetaBadge extends StatelessWidget {
   const _MetaBadge({
     required this.icon,
     required this.label,
+    this.leading,
     this.highlight,
   });
 
   final IconData icon;
   final String label;
+  final Widget? leading;
   final Color? highlight;
 
   @override
@@ -1108,7 +1115,7 @@ class _MetaBadge extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 13, color: fg),
+          leading ?? Icon(icon, size: 13, color: fg),
           const SizedBox(width: 5),
           Text(
             label,

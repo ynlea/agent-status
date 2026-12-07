@@ -5,7 +5,9 @@ import 'package:flutter/material.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
+import '../common/agent_icon.dart';
 import '../common/dashboard_card.dart';
+import '../common/model_icon.dart';
 
 /// 周期异动对比卡（借鉴 oh-my-cpa Trends MoversPanel）：
 /// 左右等高双栏对比本期 vs 上期「增长最多 / 回落最多」实体，以正负号和分栏表达方向，克制耐看。
@@ -116,6 +118,8 @@ class MoversComparisonCard extends StatelessWidget {
               if (i > 0) const SizedBox(height: 4),
               _MoverRow(
                 name: _formatName(items[i].key),
+                agentSlug: groupBy == 'agent' ? items[i].key : null,
+                modelName: groupBy == 'model' ? items[i].key : null,
                 currText: formatTokens(items[i].curr, empty: '0'),
                 deltaText:
                     '${items[i].delta > 0 ? '+' : '-'}${formatTokens(items[i].delta.abs(), empty: '0')}',
@@ -216,6 +220,8 @@ class MoversComparisonCard extends StatelessWidget {
 class _MoverRow extends StatelessWidget {
   const _MoverRow({
     required this.name,
+    this.agentSlug,
+    this.modelName,
     required this.currText,
     required this.deltaText,
     required this.pctText,
@@ -227,6 +233,8 @@ class _MoverRow extends StatelessWidget {
   });
 
   final String name;
+  final String? agentSlug;
+  final String? modelName;
   final String currText;
   final String deltaText;
   final String pctText;
@@ -292,6 +300,19 @@ class _MoverRow extends StatelessWidget {
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        if (agentSlug != null) ...[
+                          Padding(
+                            padding: const EdgeInsets.only(top: 1),
+                            child: AgentIcon(agent: agentSlug!, size: 14),
+                          ),
+                          const SizedBox(width: 7),
+                        ] else if (modelName != null) ...[
+                          Padding(
+                            padding: const EdgeInsets.only(top: 1),
+                            child: ModelIcon(model: modelName!, size: 14),
+                          ),
+                          const SizedBox(width: 7),
+                        ],
                         Expanded(
                           child: Text(
                             name,
@@ -344,6 +365,13 @@ class _MoverRow extends StatelessWidget {
                   children: [
                     Row(
                       children: [
+                        if (agentSlug != null) ...[
+                          AgentIcon(agent: agentSlug!, size: 14),
+                          const SizedBox(width: 7),
+                        ] else if (modelName != null) ...[
+                          ModelIcon(model: modelName!, size: 14),
+                          const SizedBox(width: 7),
+                        ],
                         Expanded(
                           child: Text(
                             name,

@@ -4,6 +4,8 @@ import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
+import '../common/agent_icon.dart';
+import '../common/model_icon.dart';
 
 /// 方案 A（Vercel Analytics 风格）全宽水平占比条形排行表：
 /// 去掉卡片套卡片与重复环图，每行用 1px 细底线分隔 + 轻量背景进度底槽 + 右对齐等宽数据列。
@@ -210,10 +212,21 @@ class _RankedBreakdownListState extends State<RankedBreakdownList> {
               } else {
                 rowColor = palette[i % palette.length];
               }
+              final String? rowAgent = widget.groupBy == 'agent'
+                  ? item.key
+                  : (widget.groupBy == 'session' &&
+                          item.sessionMeta != null &&
+                          item.sessionMeta!.agent.isNotEmpty)
+                      ? item.sessionMeta!.agent
+                      : null;
+              final String? rowModel =
+                  widget.groupBy == 'model' ? item.key : null;
               return _VercelRankedRow(
                 rank: i + 1,
                 wide: wide,
                 color: rowColor,
+                agentSlug: rowAgent,
+                modelName: rowModel,
                 title: label.$1,
                 subtitle: label.$2,
                 metrics: item.metrics,
@@ -251,6 +264,8 @@ class _VercelRankedRow extends StatefulWidget {
     required this.rank,
     required this.wide,
     required this.color,
+    this.agentSlug,
+    this.modelName,
     required this.title,
     required this.subtitle,
     required this.metrics,
@@ -266,6 +281,8 @@ class _VercelRankedRow extends StatefulWidget {
   final int rank;
   final bool wide;
   final Color color;
+  final String? agentSlug;
+  final String? modelName;
   final String title;
   final String? subtitle;
   final UsageMetrics metrics;
@@ -465,6 +482,17 @@ class _VercelRankedRowState extends State<_VercelRankedRow> {
                     padding: const EdgeInsets.symmetric(horizontal: 10),
                     child: Row(
                       children: [
+                        if (widget.agentSlug != null) ...[
+                          AgentIcon(agent: widget.agentSlug!, size: 15),
+                          const SizedBox(width: 7),
+                        ] else if (widget.modelName != null) ...[
+                          ModelIcon(
+                            model: widget.modelName!,
+                            size: 15,
+                            fallbackColor: widget.color,
+                          ),
+                          const SizedBox(width: 7),
+                        ],
                         Flexible(
                           child: Text(
                             widget.title,
@@ -599,14 +627,23 @@ class _VercelRankedRowState extends State<_VercelRankedRow> {
       children: [
         Row(
           children: [
-            Container(
-              width: 7,
-              height: 7,
-              decoration: BoxDecoration(
-                color: widget.color,
-                shape: BoxShape.circle,
+            if (widget.agentSlug != null)
+              AgentIcon(agent: widget.agentSlug!, size: 15)
+            else if (widget.modelName != null)
+              ModelIcon(
+                model: widget.modelName!,
+                size: 15,
+                fallbackColor: widget.color,
+              )
+            else
+              Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  color: widget.color,
+                  shape: BoxShape.circle,
+                ),
               ),
-            ),
             const SizedBox(width: 8),
             Expanded(
               child: Column(

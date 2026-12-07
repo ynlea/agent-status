@@ -2846,6 +2846,7 @@ class _RemoteUsageConfigSheetState extends State<_RemoteUsageConfigSheet> {
                 FilterPill(
                   label: agentDisplayName(slug),
                   selected: !_disabled.contains(slug),
+                  agent: slug,
                   dotColor: c.agentColor(slug),
                   onTap: () {
                     setState(() {

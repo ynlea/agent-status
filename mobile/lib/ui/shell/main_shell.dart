@@ -15,8 +15,10 @@ import '../../data/repo/release_provider.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_events_repository.dart';
 import '../../data/repo/usage_repository.dart';
+import '../../data/update/app_update_controller.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
+import '../widgets/common/app_update_banner.dart';
 import '../widgets/common/brand_mark.dart';
 import '../widgets/common/command_palette.dart';
 import '../widgets/common/glass_surface.dart';
@@ -105,6 +107,8 @@ class _MainShellState extends ConsumerState<MainShell>
   TodayOverviewRepository? _overviewRepo;
   UsageRepository? _usageRepo;
   UsageEventsRepository? _recordsRepo;
+  AppUpdateController? _updateCtrl;
+  bool _wasSettingsTab = false;
 
   void _syncTabVisibility() {
     if (!mounted) return;
@@ -112,6 +116,7 @@ class _MainShellState extends ConsumerState<MainShell>
     final overviewVisible = idx == 0 || idx == 2;
     final usageVisible = idx == 3;
     final recordsVisible = idx == 5;
+    final settingsVisible = idx == 6;
     if (overviewVisible || _overviewRepo != null) {
       _overviewRepo ??= ref.read(todayOverviewUsageProvider.notifier);
       _overviewRepo!.setPageVisible(overviewVisible);
@@ -123,6 +128,11 @@ class _MainShellState extends ConsumerState<MainShell>
     if (recordsVisible || _recordsRepo != null) {
       _recordsRepo ??= ref.read(usageEventsRepositoryProvider.notifier);
       _recordsRepo!.setPageVisible(recordsVisible);
+    }
+    if (settingsVisible != _wasSettingsTab) {
+      _wasSettingsTab = settingsVisible;
+      _updateCtrl ??= ref.read(appUpdateControllerProvider.notifier);
+      _updateCtrl!.setSettingsPageVisible(settingsVisible);
     }
   }
 
@@ -169,12 +179,20 @@ class _MainShellState extends ConsumerState<MainShell>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      if (!isQingyaDesktop) {
+        ref.read(statusRepositoryProvider.notifier).setAppBackgrounded(false);
+      }
       unawaited(ref.read(statusRepositoryProvider.notifier).softRefresh());
       unawaited(ref.read(historyRepositoryProvider.notifier).refresh(silent: true));
       unawaited(ref.read(quotaRepositoryProvider.notifier).refresh(silent: true));
       _overviewRepo?.onAppResumed();
       _usageRepo?.onAppResumed();
       _recordsRepo?.onAppResumed();
+    } else if (!isQingyaDesktop &&
+        (state == AppLifecycleState.paused ||
+            state == AppLifecycleState.hidden ||
+            state == AppLifecycleState.detached)) {
+      ref.read(statusRepositoryProvider.notifier).setAppBackgrounded(true);
     }
   }
 
@@ -335,6 +353,7 @@ class _MainShellState extends ConsumerState<MainShell>
     final snapshot = ref.watch(statusRepositoryProvider);
     final latestRel = ref.watch(latestReleaseProvider).valueOrNull;
     final quotaAlertCount = ref.watch(quotaRepositoryProvider).lowOrExpired().length;
+    final appUpdate = ref.watch(appUpdateControllerProvider);
 
     final confirmCount = snapshot.activeSessions
         .where((s) => s.state == SessionState.confirm)
@@ -366,19 +385,54 @@ class _MainShellState extends ConsumerState<MainShell>
             outdatedDevicesCount: outdatedDevicesCount,
             quotaAlertCount: quotaAlertCount,
             desktopMonitor: _desktopMonitor,
+            appUpdate: appUpdate,
             onTap: _onTap,
             onOpenCommandPalette: _openCommandPalette,
             onRefreshServer: () => unawaited(
               ref.read(statusRepositoryProvider.notifier).refresh(),
             ),
             onTapDesktopMonitor: _showDesktopMonitorSheet,
+            onTapUpdateNotice: () {
+              if (appUpdate.isReady) {
+                final messenger = ScaffoldMessenger.maybeOf(context);
+                unawaited(
+                  ref
+                      .read(appUpdateControllerProvider.notifier)
+                      .installReady()
+                      .then((err) {
+                    if (err != null && mounted) {
+                      messenger
+                        ?..hideCurrentSnackBar()
+                        ..showSnackBar(SnackBar(content: Text(err)));
+                    }
+                  }),
+                );
+              } else {
+                _onTap(6);
+              }
+            },
           ),
           content: ColoredBox(
             color: c.scaffold,
             child: QingyaSidebarScope(
               collapsed: collapsed,
               onToggle: toggleSidebar,
-              child: widget.navigationShell,
+              child: Stack(
+                children: [
+                  Positioned.fill(child: widget.navigationShell),
+                  if (index != 6 && appUpdate.shouldShowFloatingBanner)
+                    Positioned(
+                      right: 18,
+                      bottom: 18,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 360),
+                        child: AppUpdateFloatingBanner(
+                          onOpenSettings: () => _onTap(6),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
         ),
@@ -417,6 +471,17 @@ class _MainShellState extends ConsumerState<MainShell>
         body: Stack(
           children: [
             Positioned.fill(child: widget.navigationShell),
+            if (appUpdate.shouldShowFloatingBanner)
+              Positioned(
+                left: 14,
+                right: 14,
+                bottom: (showDock ? 88.0 : 14.0) +
+                    MediaQuery.paddingOf(context).bottom,
+                child: AppUpdateFloatingBanner(
+                  onOpenSettings: () =>
+                      context.push('/mobile-settings?section=about'),
+                ),
+              ),
             Positioned(
               left: 0,
               right: 0,
@@ -734,10 +799,12 @@ class _CollapsibleSidebar extends StatelessWidget {
     required this.outdatedDevicesCount,
     required this.quotaAlertCount,
     required this.desktopMonitor,
+    required this.appUpdate,
     required this.onTap,
     required this.onOpenCommandPalette,
     required this.onRefreshServer,
     required this.onTapDesktopMonitor,
+    required this.onTapUpdateNotice,
   });
 
   final int index;
@@ -749,10 +816,12 @@ class _CollapsibleSidebar extends StatelessWidget {
   final int outdatedDevicesCount;
   final int quotaAlertCount;
   final DesktopMonitorState desktopMonitor;
+  final AppUpdateState appUpdate;
   final ValueChanged<int> onTap;
   final VoidCallback onOpenCommandPalette;
   final VoidCallback onRefreshServer;
   final VoidCallback onTapDesktopMonitor;
+  final VoidCallback onTapUpdateNotice;
 
   @override
   Widget build(BuildContext context) {
@@ -901,9 +970,28 @@ class _CollapsibleSidebar extends StatelessWidget {
                 selected: index == 6,
                 collapsed: collapsed,
                 labelOpacity: labelOpacity,
-                badgeCount: 0,
+                badgeCount: (appUpdate.isDownloading || appUpdate.isReady) ? 1 : 0,
+                badgeColor: appUpdate.isReady ? c.done : c.primary,
+                badgeSoft: appUpdate.isReady ? c.doneSoft : c.primarySoft,
                 onTap: () => onTap(6),
               ),
+              if (appUpdate.isDownloading || appUpdate.isReady) ...[
+                const SizedBox(height: 6),
+                _SidebarStatusNotice(
+                  collapsed: collapsed,
+                  labelOpacity: labelOpacity,
+                  dotColor: appUpdate.isReady ? c.done : c.primary,
+                  label: appUpdate.isReady
+                      ? '${appUpdate.tag} 已就绪，点击安装'
+                      : (appUpdate.progressPercent != null
+                          ? '后台下载 ${appUpdate.progressPercent}%'
+                          : '正在优选更新源…'),
+                  tooltip: appUpdate.isReady
+                      ? '轻芽 ${appUpdate.tag} 安装包已就绪，点击立即安装'
+                      : appUpdate.downloadDetailLabel,
+                  onTap: onTapUpdateNotice,
+                ),
+              ],
               if (!connected) ...[
                 const SizedBox(height: 6),
                 _SidebarStatusNotice(

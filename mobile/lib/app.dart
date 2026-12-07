@@ -7,7 +7,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import 'data/desktop/window_controller.dart';
+import 'data/monitor/monitor_bridge.dart';
 import 'data/prefs/settings_store.dart';
+import 'data/repo/status_repository.dart';
 import 'domain/models.dart';
 import 'theme/qingya_theme.dart';
 import 'ui/desktop/desktop_host.dart';
@@ -82,7 +84,11 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         path: '/mobile-settings',
-        builder: (_, __) => const SettingsPage(),
+        builder: (_, state) => SettingsPage(
+          section: state.uri.queryParameters['section'] == 'about'
+              ? SettingsSection.about
+              : null,
+        ),
       ),
       StatefulShellRoute(
         builder: (context, state, navigationShell) {
@@ -227,7 +233,9 @@ class QingyaApp extends ConsumerWidget {
     required String agent,
     required String sessionId,
   }) async {
+    if (!ref.read(settingsProvider).isConfigured) return;
     await QingyaWindowController.instance.showMain();
+    unawaited(ref.read(statusRepositoryProvider.notifier).softRefresh());
     final router = ref.read(routerProvider);
     final path =
         '/sessions/${Uri.encodeComponent(machineId)}/${Uri.encodeComponent(agent)}/${Uri.encodeComponent(sessionId)}';
@@ -274,8 +282,7 @@ class QingyaApp extends ConsumerWidget {
         );
         final content = AnnotatedRegion<SystemUiOverlayStyle>(
           value: overlayStyle,
-          child: DesktopHost(
-            onOpenSession: (session) => _openSession(ref, session),
+          child: _MobileNotificationHost(
             onOpenSessionByIds: (machineId, agent, sessionId) => unawaited(
               _openSessionByIds(
                 ref,
@@ -284,7 +291,18 @@ class QingyaApp extends ConsumerWidget {
                 sessionId: sessionId,
               ),
             ),
-            child: child ?? const SizedBox.shrink(),
+            child: DesktopHost(
+              onOpenSession: (session) => _openSession(ref, session),
+              onOpenSessionByIds: (machineId, agent, sessionId) => unawaited(
+                _openSessionByIds(
+                  ref,
+                  machineId: machineId,
+                  agent: agent,
+                  sessionId: sessionId,
+                ),
+              ),
+              child: child ?? const SizedBox.shrink(),
+            ),
           ),
         );
         if (clamped == scale) return content;
@@ -295,6 +313,56 @@ class QingyaApp extends ConsumerWidget {
       },
     );
   }
+}
+
+/// 手机端系统通知点击宿主：消费冷启动暂存目标并监听热启动点击事件，直达对应会话详情页。
+class _MobileNotificationHost extends StatefulWidget {
+  const _MobileNotificationHost({
+    required this.child,
+    required this.onOpenSessionByIds,
+  });
+
+  final Widget child;
+  final void Function(String machineId, String agent, String sessionId)
+      onOpenSessionByIds;
+
+  @override
+  State<_MobileNotificationHost> createState() =>
+      _MobileNotificationHostState();
+}
+
+class _MobileNotificationHostState extends State<_MobileNotificationHost> {
+  StreamSubscription<MobileNotificationTarget>? _tapSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _tapSub = MonitorBridge.notificationTaps.listen(_dispatch);
+    unawaited(_consumeColdStartTarget());
+  }
+
+  Future<void> _consumeColdStartTarget() async {
+    final pending = await MonitorBridge.initNotificationTapListener();
+    if (!mounted || pending == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _dispatch(pending);
+    });
+  }
+
+  void _dispatch(MobileNotificationTarget target) {
+    if (!mounted || !target.isValid) return;
+    widget.onOpenSessionByIds(target.machineId, target.agent, target.sessionId);
+  }
+
+  @override
+  void dispose() {
+    unawaited(_tapSub?.cancel() ?? Future.value());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 /// 主导航分支柔和切换容器：

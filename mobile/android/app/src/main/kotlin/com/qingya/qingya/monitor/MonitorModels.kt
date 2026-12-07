@@ -22,6 +22,7 @@ data class NotificationPayload(
     val sessionId: String = "",
     val displayName: String = "",
     val state: String = "idle",
+    val attentionReason: String = "",
     val color: String = "empty",
     val message: String = "",
     val at: String = "",

@@ -1,6 +1,7 @@
 package pricing
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,29 +24,95 @@ type LiteLLMConfig struct {
 	HTTPClient *http.Client
 }
 
+// flexInt64 兼容上游 JSON 中的整数、浮点、数字字符串及说明占位字符串，避免单条异常字段拖垮整份价表同步。
+type flexInt64 int64
+
+func (fi *flexInt64) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*fi = 0
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(trimmed, &n); err == nil {
+		*fi = flexInt64(n)
+		return nil
+	}
+	var f float64
+	if err := json.Unmarshal(trimmed, &f); err == nil {
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= math.MinInt64 && f <= float64(math.MaxInt64-1024) {
+			*fi = flexInt64(int64(f))
+		} else {
+			*fi = 0
+		}
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			*fi = flexInt64(n)
+			return nil
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= math.MinInt64 && f <= float64(math.MaxInt64-1024) {
+			*fi = flexInt64(int64(f))
+			return nil
+		}
+		*fi = 0
+		return nil
+	}
+	*fi = 0
+	return nil
+}
+
+// flexBool 兼容上游 JSON 中的布尔值与字符串布尔表达。
+type flexBool bool
+
+func (fb *flexBool) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*fb = false
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(trimmed, &b); err == nil {
+		*fb = flexBool(b)
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		if b, err := strconv.ParseBool(strings.TrimSpace(s)); err == nil {
+			*fb = flexBool(b)
+			return nil
+		}
+	}
+	*fb = false
+	return nil
+}
+
 type liteLLMModelEntry struct {
-	Mode                            string   `json:"mode"`
-	LiteLLMProvider                 string   `json:"litellm_provider"`
-	MaxInputTokens                  int64    `json:"max_input_tokens"`
-	MaxOutputTokens                 int64    `json:"max_output_tokens"`
-	MaxTokens                       int64    `json:"max_tokens"`
-	DeprecationDate                 string   `json:"deprecation_date"`
-	SupportsVision                  bool     `json:"supports_vision"`
-	SupportsFunctionCalling         bool     `json:"supports_function_calling"`
-	SupportsPromptCaching           bool     `json:"supports_prompt_caching"`
-	SupportsReasoning               bool     `json:"supports_reasoning"`
-	InputCostPerToken               *float64 `json:"input_cost_per_token"`
-	InputCostPerTokenAbove128k      *float64 `json:"input_cost_per_token_above_128k_tokens"`
-	InputCostPerTokenAbove200k      *float64 `json:"input_cost_per_token_above_200k_tokens"`
-	OutputCostPerToken              *float64 `json:"output_cost_per_token"`
-	OutputCostPerTokenAbove128k     *float64 `json:"output_cost_per_token_above_128k_tokens"`
-	OutputCostPerTokenAbove200k     *float64 `json:"output_cost_per_token_above_200k_tokens"`
-	CacheReadInputTokenCost         *float64 `json:"cache_read_input_token_cost"`
-	CacheReadInputTokenCostAbove128 *float64 `json:"cache_read_input_token_cost_above_128k_tokens"`
-	CacheReadInputTokenCostAbove200 *float64 `json:"cache_read_input_token_cost_above_200k_tokens"`
-	CacheCreationInputCost          *float64 `json:"cache_creation_input_token_cost"`
-	CacheCreationInputCostAbove1hr  *float64 `json:"cache_creation_input_token_cost_above_1hr"`
-	CacheCreationInputCostAbove200k *float64 `json:"cache_creation_input_token_cost_above_200k_tokens"`
+	Mode                            string    `json:"mode"`
+	LiteLLMProvider                 string    `json:"litellm_provider"`
+	MaxInputTokens                  flexInt64 `json:"max_input_tokens"`
+	MaxOutputTokens                 flexInt64 `json:"max_output_tokens"`
+	MaxTokens                       flexInt64 `json:"max_tokens"`
+	DeprecationDate                 string    `json:"deprecation_date"`
+	SupportsVision                  flexBool  `json:"supports_vision"`
+	SupportsFunctionCalling         flexBool  `json:"supports_function_calling"`
+	SupportsPromptCaching           flexBool  `json:"supports_prompt_caching"`
+	SupportsReasoning               flexBool  `json:"supports_reasoning"`
+	InputCostPerToken               *float64  `json:"input_cost_per_token"`
+	InputCostPerTokenAbove128k      *float64  `json:"input_cost_per_token_above_128k_tokens"`
+	InputCostPerTokenAbove200k      *float64  `json:"input_cost_per_token_above_200k_tokens"`
+	OutputCostPerToken              *float64  `json:"output_cost_per_token"`
+	OutputCostPerTokenAbove128k     *float64  `json:"output_cost_per_token_above_128k_tokens"`
+	OutputCostPerTokenAbove200k     *float64  `json:"output_cost_per_token_above_200k_tokens"`
+	CacheReadInputTokenCost         *float64  `json:"cache_read_input_token_cost"`
+	CacheReadInputTokenCostAbove128 *float64  `json:"cache_read_input_token_cost_above_128k_tokens"`
+	CacheReadInputTokenCostAbove200 *float64  `json:"cache_read_input_token_cost_above_200k_tokens"`
+	CacheCreationInputCost          *float64  `json:"cache_creation_input_token_cost"`
+	CacheCreationInputCostAbove1hr  *float64  `json:"cache_creation_input_token_cost_above_1hr"`
+	CacheCreationInputCostAbove200k *float64  `json:"cache_creation_input_token_cost_above_200k_tokens"`
 }
 
 type liteLLMCandidate struct {
@@ -85,15 +153,26 @@ func SyncLiteLLM(ctx context.Context, cfg LiteLLMConfig, w PriceWriter) (Result,
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return res, fmt.Errorf("litellm pricing: HTTP %d: %s", resp.StatusCode, truncate(string(body), 200))
 	}
-	var raw map[string]liteLLMModelEntry
+	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return res, fmt.Errorf("litellm pricing json: %w", err)
 	}
 	res.Fetched = len(raw)
 
 	// 同一规范模型名可能出现多个供应商前缀条目；先按优先级收敛出唯一最佳条目，保证写入确定性。
+	// 按条目独立解码，跳过 sample_spec 或单条脏结构，避免上游个别字段变更导致整表同步失败。
 	best := make(map[string]liteLLMCandidate, len(raw)/2)
-	for rawKey, entry := range raw {
+	for rawKey, rawEntry := range raw {
+		trimmedKey := strings.TrimSpace(rawKey)
+		if trimmedKey == "" || trimmedKey == "sample_spec" {
+			res.Skipped++
+			continue
+		}
+		var entry liteLLMModelEntry
+		if err := json.Unmarshal(rawEntry, &entry); err != nil {
+			res.Skipped++
+			continue
+		}
 		p, ok := MapLiteLLMModel(rawKey, entry)
 		if !ok {
 			res.Skipped++
@@ -166,16 +245,16 @@ func MapLiteLLMModel(rawKey string, entry liteLLMModelEntry) (store.ModelPrice, 
 		crAbove, _ = validPerTokenToPerM(entry.CacheReadInputTokenCostAbove128)
 	}
 
-	ctxWin := entry.MaxInputTokens
+	ctxWin := int64(entry.MaxInputTokens)
 	if ctxWin <= 0 {
-		ctxWin = entry.MaxTokens
+		ctxWin = int64(entry.MaxTokens)
 	}
 	if ctxWin < 0 {
 		ctxWin = 0
 	}
-	maxOut := entry.MaxOutputTokens
-	if maxOut <= 0 && entry.MaxInputTokens > 0 && entry.MaxTokens > 0 && entry.MaxTokens <= entry.MaxInputTokens {
-		maxOut = entry.MaxTokens
+	maxOut := int64(entry.MaxOutputTokens)
+	if maxOut <= 0 && int64(entry.MaxInputTokens) > 0 && int64(entry.MaxTokens) > 0 && int64(entry.MaxTokens) <= int64(entry.MaxInputTokens) {
+		maxOut = int64(entry.MaxTokens)
 	}
 	if maxOut < 0 {
 		maxOut = 0
@@ -185,16 +264,16 @@ func MapLiteLLMModel(rawKey string, entry liteLLMModelEntry) (store.ModelPrice, 
 		provider = store.NormalizeProvider(key)
 	}
 	var caps []string
-	if entry.SupportsReasoning {
+	if bool(entry.SupportsReasoning) {
 		caps = append(caps, "reasoning")
 	}
-	if entry.SupportsVision {
+	if bool(entry.SupportsVision) {
 		caps = append(caps, "vision")
 	}
-	if entry.SupportsFunctionCalling {
+	if bool(entry.SupportsFunctionCalling) {
 		caps = append(caps, "tools")
 	}
-	if entry.SupportsPromptCaching || cr > 0 || cw > 0 {
+	if bool(entry.SupportsPromptCaching) || cr > 0 || cw > 0 {
 		caps = append(caps, "caching")
 	}
 
