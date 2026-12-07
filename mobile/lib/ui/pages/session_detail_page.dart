@@ -515,47 +515,53 @@ class SessionDetailPage extends ConsumerWidget {
                   ],
                 ),
                 if (usageData != null && usageData.summary.eventCount > 0) ...[
-                  const SizedBox(height: 10),
-                  MetricStrip(
+                  const SizedBox(height: 8),
+                  CompactPerfStrip(
                     items: [
-                      MetricStripItem(
+                      CompactPerfItem(
                         label: '平均首字',
                         value: formatTtftMs(usageData.summary.avgTtftMs),
                         accent: c.working,
-                        subtext: (usageData.summary.p50TtftMs != null ||
+                        hint: usageData.summary.p50TtftMs != null
+                            ? 'P50 ${formatTtftMs(usageData.summary.p50TtftMs)}'
+                            : null,
+                        tooltip: (usageData.summary.p50TtftMs != null ||
                                 usageData.summary.p90TtftMs != null)
                             ? 'P50 ${formatTtftMs(usageData.summary.p50TtftMs)} · P90 ${formatTtftMs(usageData.summary.p90TtftMs)}'
                             : (usageData.summary.ttftCount > 0
                                 ? '${usageData.summary.ttftCount} 次样本'
                                 : null),
                       ),
-                      MetricStripItem(
+                      CompactPerfItem(
                         label: '平均速度',
                         value: formatTps(usageData.summary.avgTps),
                         accent: c.agentCodex,
-                        badge: formatTpsModeLabel(usageData.summary.tpsMode)
+                        tag: formatTpsModeLabel(usageData.summary.tpsMode)
                                 .isNotEmpty
                             ? formatTpsModeLabel(usageData.summary.tpsMode)
                             : null,
-                        subtext: usageData.summary.tpsCount > 0
+                        tooltip: usageData.summary.tpsCount > 0
                             ? '${usageData.summary.tpsCount} 次样本'
                             : null,
                       ),
-                      MetricStripItem(
+                      CompactPerfItem(
                         label: '峰值速度',
                         value: formatTps(usageData.summary.peakTps),
                         accent: c.done,
-                        subtext: usageData.summary.peakTps != null &&
+                        tooltip: usageData.summary.peakTps != null &&
                                 usageData.summary.peakTps! > 0
                             ? '持续流式峰值'
                             : null,
                       ),
-                      MetricStripItem(
+                      CompactPerfItem(
                         label: '缓存节省',
                         value:
                             formatCacheSavedUsd(usageData.summary.cacheSavedUsd),
                         accent: c.agentOpencode,
-                        subtext: cacheHitTokens > 0
+                        hint: cacheHitTokens > 0
+                            ? '命中 ${formatTokens(cacheHitTokens, empty: '0')}'
+                            : null,
+                        tooltip: cacheHitTokens > 0
                             ? '命中 ${formatTokens(cacheHitTokens, empty: '0')}'
                             : null,
                       ),

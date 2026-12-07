@@ -25,6 +25,7 @@ dependencies:
   screen_retriever: ^0.2.2
   syncfusion_flutter_charts: ^35.2.15
   syncfusion_flutter_gauges: ^35.2.15
+  flutter_svg: ^2.0.17
 
 dev_dependencies:
   flutter_test:
@@ -35,6 +36,8 @@ flutter:
   uses-material-design: true
   assets:
     - assets/icons/app_icon.ico
+    - assets/icons/agents/
+    - assets/icons/models/
   fonts:
     - family: Inter
       fonts:

@@ -16,6 +16,7 @@ import '../../../theme/qingya_theme.dart';
 import '../../pages/devices_page.dart';
 import '../../pages/session_detail_page.dart';
 import '../../shell/responsive_layout.dart';
+import 'agent_icon.dart';
 import 'brand_mark.dart';
 import 'glass_surface.dart';
 
@@ -468,17 +469,7 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
                             child: Row(
                               children: [
                                 if (item.agent != null)
-                                  Container(
-                                    width: 8,
-                                    height: 8,
-                                    margin: const EdgeInsets.symmetric(
-                                      horizontal: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: c.agentColor(item.agent!),
-                                      shape: BoxShape.circle,
-                                    ),
-                                  )
+                                  AgentIcon(agent: item.agent!, size: 16)
                                 else if (item.online != null)
                                   Container(
                                     width: 8,

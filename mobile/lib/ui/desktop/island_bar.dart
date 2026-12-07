@@ -9,8 +9,11 @@ import '../../data/desktop/island_controller.dart';
 import '../../data/desktop/island_models.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
+import '../../domain/sprout_growth.dart';
 import '../../theme/qingya_theme.dart';
+import '../widgets/common/agent_icon.dart';
 import '../widgets/common/brand_mark.dart';
+import '../widgets/common/qingya_sprout.dart';
 
 const _islandBg = Color(0xF50B0C0F);
 const _islandElevated = Color(0xFF15171D);
@@ -369,7 +372,30 @@ class _SlimIslandStrip extends StatelessWidget {
                       width: 28,
                       height: 2.5,
                       decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.30),
+                        gradient: viewModel.sproutEnabled &&
+                                viewModel.sproutGrowth.stage != SproutStage.seed
+                            ? LinearGradient(
+                                colors: viewModel.sproutGrowth.stage ==
+                                        SproutStage.bloom
+                                    ? const [
+                                        Color(0x8822D399),
+                                        Color(0xCCFDE68A),
+                                        Color(0x8822D399),
+                                      ]
+                                    : [
+                                        const Color(0xFF22D399)
+                                            .withValues(alpha: 0.35),
+                                        const Color(0xFF4AE4A2)
+                                            .withValues(alpha: 0.80),
+                                        const Color(0xFF22D399)
+                                            .withValues(alpha: 0.35),
+                                      ],
+                              )
+                            : null,
+                        color: viewModel.sproutEnabled &&
+                                viewModel.sproutGrowth.stage != SproutStage.seed
+                            ? null
+                            : Colors.white.withValues(alpha: 0.30),
                         borderRadius: BorderRadius.circular(999),
                       ),
                     )
@@ -452,10 +478,20 @@ class _HoverCapsule extends StatelessWidget {
         decoration: _obsidianFill(BorderRadius.circular(999)),
         child: Row(
           children: [
-            _BrandEmblem(
-              size: 24,
-              dotColor: viewModel.connected ? c.online : c.offline,
-            ),
+            if (viewModel.sproutEnabled)
+              Tooltip(
+                message: viewModel.sproutGrowth.hintText,
+                child: QingyaSproutBadge(
+                  growth: viewModel.sproutGrowth,
+                  size: 24,
+                  dotColor: viewModel.connected ? c.online : c.offline,
+                ),
+              )
+            else
+              _BrandEmblem(
+                size: 24,
+                dotColor: viewModel.connected ? c.online : c.offline,
+              ),
             const SizedBox(width: 9),
             if (!viewModel.connected)
               const Expanded(
@@ -663,22 +699,54 @@ class _AnnouncementCardState extends State<_AnnouncementCard>
                 padding: const EdgeInsets.fromLTRB(12, 0, 12, 2),
                 child: Row(
                   children: [
-                    Container(
-                      width: 30,
-                      height: 30,
-                      decoration: BoxDecoration(
-                        color: widget.accent.withValues(alpha: 0.16),
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: widget.accent.withValues(alpha: 0.35),
-                          width: 0.8,
+                    Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Container(
+                          width: 30,
+                          height: 30,
+                          decoration: BoxDecoration(
+                            color: widget.accent.withValues(alpha: 0.16),
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: widget.accent.withValues(alpha: 0.38),
+                              width: 0.9,
+                            ),
+                          ),
+                          alignment: Alignment.center,
+                          child: a.agentSlug.isNotEmpty
+                              ? AgentIcon(
+                                  agent: a.agentSlug,
+                                  size: 16,
+                                  monochromeColor: _islandFg,
+                                )
+                              : Icon(
+                                  _stateIcon(a.state),
+                                  size: 16,
+                                  color: widget.accent,
+                                ),
                         ),
-                      ),
-                      child: Icon(
-                        _stateIcon(a.state),
-                        size: 16,
-                        color: widget.accent,
-                      ),
+                        if (a.agentSlug.isNotEmpty)
+                          Positioned(
+                            right: -2,
+                            bottom: -2,
+                            child: Container(
+                              width: 12,
+                              height: 12,
+                              decoration: BoxDecoration(
+                                color: widget.accent,
+                                shape: BoxShape.circle,
+                                border:
+                                    Border.all(color: _islandBg, width: 1.4),
+                              ),
+                              child: Icon(
+                                _stateIcon(a.state),
+                                size: 7.5,
+                                color: _islandBg,
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
                     const SizedBox(width: 10),
                     Expanded(
@@ -841,6 +909,14 @@ class _CommandPanelState extends State<_CommandPanel> {
     final todayTokensText = IslandViewModel.formatLiveTokens(vm.todayTokens);
     final costText =
         vm.todayCostUsd == null ? null : formatUsd(vm.todayCostUsd);
+    final growth = vm.sproutGrowth;
+    final Color stageAccent = switch (growth.mood) {
+      SproutMood.confirm => c.confirm,
+      SproutMood.offline => _islandMuted,
+      _ => growth.stage == SproutStage.bloom
+          ? const Color(0xFFFDE68A)
+          : const Color(0xFF4AE4A2),
+    };
     final radius = BorderRadius.circular(18);
 
     return _ObsidianShell(
@@ -859,23 +935,73 @@ class _CommandPanelState extends State<_CommandPanel> {
               padding: const EdgeInsets.fromLTRB(13, 11, 10, 9),
               child: Row(
                 children: [
-                  _BrandEmblem(
-                    size: 24,
-                    dotColor: vm.connected ? c.online : c.offline,
-                  ),
+                  if (vm.sproutEnabled)
+                    Tooltip(
+                      message:
+                          '${growth.hintText}\n${growth.stage.descriptionZh}',
+                      child: QingyaSproutBadge(
+                        growth: growth,
+                        size: 26,
+                        dotColor: vm.connected ? c.online : c.offline,
+                      ),
+                    )
+                  else
+                    _BrandEmblem(
+                      size: 24,
+                      dotColor: vm.connected ? c.online : c.offline,
+                    ),
                   const SizedBox(width: 9),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text(
-                          '轻芽',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: _islandFg,
-                            height: 1.15,
-                          ),
+                        Row(
+                          children: [
+                            const Text(
+                              '轻芽',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: _islandFg,
+                                height: 1.15,
+                              ),
+                            ),
+                            if (vm.sproutEnabled) ...[
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Tooltip(
+                                  message:
+                                      '${growth.hintText}\n${growth.stage.descriptionZh}',
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 1.5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: stageAccent.withValues(alpha: 0.14),
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(
+                                        color:
+                                            stageAccent.withValues(alpha: 0.30),
+                                        width: 0.6,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      growth.stage.shortTag,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 9.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: stageAccent,
+                                        height: 1.15,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
                         const SizedBox(height: 1),
                         Text(
@@ -1003,7 +1129,32 @@ class _CommandPanelState extends State<_CommandPanel> {
                   ),
                 ),
               ),
-            Container(height: 1, color: _islandDivider),
+            if (vm.sproutEnabled && vm.connected)
+              SizedBox(
+                height: 1.5,
+                child: Stack(
+                  children: [
+                    const Positioned.fill(
+                      child: ColoredBox(color: _islandDivider),
+                    ),
+                    FractionallySizedBox(
+                      widthFactor: growth.stageProgress.clamp(0.03, 1.0),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            colors: [
+                              stageAccent.withValues(alpha: 0.30),
+                              stageAccent.withValues(alpha: 0.85),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            else
+              Container(height: 1, color: _islandDivider),
             // 会话列表区
             Expanded(
               child: visible.isEmpty
@@ -1011,13 +1162,19 @@ class _CommandPanelState extends State<_CommandPanel> {
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(
-                            all.isEmpty
-                                ? Icons.check_circle_outline_rounded
-                                : Icons.filter_list_off_rounded,
-                            size: 20,
-                            color: _islandMuted,
-                          ),
+                          if (all.isEmpty && vm.sproutEnabled)
+                            QingyaSproutBadge(
+                              growth: growth,
+                              size: 36,
+                            )
+                          else
+                            Icon(
+                              all.isEmpty
+                                  ? Icons.check_circle_outline_rounded
+                                  : Icons.filter_list_off_rounded,
+                              size: 20,
+                              color: _islandMuted,
+                            ),
                           const SizedBox(height: 6),
                           Text(
                             all.isEmpty ? '当前暂无活跃会话' : '该状态下暂无会话',
@@ -1029,9 +1186,13 @@ class _CommandPanelState extends State<_CommandPanel> {
                           ),
                           if (all.isEmpty) ...[
                             const SizedBox(height: 2),
-                            const Text(
-                              '有状态变化时会自动弹出提醒',
-                              style: TextStyle(
+                            Text(
+                              vm.sproutEnabled
+                                  ? growth.hintText
+                                  : '有状态变化时会自动弹出提醒',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
                                 fontSize: 10.5,
                                 color: _islandMuted,
                               ),
@@ -1108,7 +1269,13 @@ class _SessionTile extends StatelessWidget {
                   borderRadius: BorderRadius.circular(999),
                 ),
               ),
-              const SizedBox(width: 9),
+              const SizedBox(width: 8),
+              AgentIcon(
+                agent: session.agent,
+                size: 16,
+                monochromeColor: _islandFg,
+              ),
+              const SizedBox(width: 8),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,

@@ -374,56 +374,32 @@ class _UsageInsightDrawerContentState
           ),
         ),
 
-        // 底部轻动作条：保留「套用筛选」「查看关联会话」「调用明细」入口
-        Container(
-          padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-          decoration: BoxDecoration(
-            color: c.cardElevated,
-            border: Border(top: BorderSide(color: c.hairline)),
-          ),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            alignment: WrapAlignment.end,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              if (canToggleFilter)
-                FilledButton.tonalIcon(
-                  onPressed: () {
+        // 底部操作栏：统一按钮高度与主次层级，宽屏左右分区、窄屏规整排布并避让系统安全区
+        if (canToggleFilter ||
+            widget.actions.onOpenRecords != null ||
+            widget.actions.onOpenSessions != null)
+          _InsightActionFooter(
+            inDesktopDrawer: widget.inDesktopDrawer,
+            filterActive: widget.actions.filterActive,
+            onToggleFilter: canToggleFilter
+                ? () {
                     _closeDrawer();
                     widget.actions.onTogglePageFilter?.call(_req, data);
-                  },
-                  icon: Icon(
-                    widget.actions.filterActive
-                        ? Icons.filter_alt_off_rounded
-                        : Icons.filter_alt_rounded,
-                    size: 16,
-                  ),
-                  label: Text(
-                    widget.actions.filterActive ? '取消本页筛选' : '套用到用量筛选',
-                  ),
-                ),
-              if (widget.actions.onOpenRecords != null)
-                OutlinedButton.icon(
-                  onPressed: () {
+                  }
+                : null,
+            onOpenRecords: widget.actions.onOpenRecords != null
+                ? () {
                     _closeDrawer();
                     widget.actions.onOpenRecords?.call(_req, data);
-                  },
-                  icon: const Icon(Icons.receipt_long_rounded, size: 15),
-                  label: const Text('调用明细'),
-                ),
-              if (widget.actions.onOpenSessions != null)
-                FilledButton.icon(
-                  onPressed: () {
+                  }
+                : null,
+            onOpenSessions: widget.actions.onOpenSessions != null
+                ? () {
                     _closeDrawer();
                     widget.actions.onOpenSessions?.call(_req, data);
-                  },
-                  icon: const Icon(Icons.forum_outlined, size: 15),
-                  label: const Text('查看关联会话'),
-                ),
-            ],
+                  }
+                : null,
           ),
-        ),
       ],
     );
   }
@@ -1093,4 +1069,205 @@ void openRecordsForInsight(
     model: model,
     query: query,
   );
+}
+
+enum _FooterButtonStyle { filter, secondary, primary }
+
+/// 洞察抽屉底部操作栏：
+/// - 全部按钮统一 38px 高度与字号，明确单一主按钮视觉层级（避免主题导致双主色打架）
+/// - 宽屏：筛选操作居左、跳转操作居右单行齐平；窄屏：筛选独立占行 + 底部双按钮等宽并排
+class _InsightActionFooter extends StatelessWidget {
+  const _InsightActionFooter({
+    required this.inDesktopDrawer,
+    required this.filterActive,
+    this.onToggleFilter,
+    this.onOpenRecords,
+    this.onOpenSessions,
+  });
+
+  final bool inDesktopDrawer;
+  final bool filterActive;
+  final VoidCallback? onToggleFilter;
+  final VoidCallback? onOpenRecords;
+  final VoidCallback? onOpenSessions;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+
+    Widget buildFilterButton({required bool expand}) => _FooterActionButton(
+          icon: filterActive
+              ? Icons.filter_alt_off_rounded
+              : Icons.filter_alt_rounded,
+          label: filterActive ? '取消本页筛选' : '套用到用量筛选',
+          style: _FooterButtonStyle.filter,
+          active: filterActive,
+          expand: expand,
+          onTap: onToggleFilter!,
+        );
+
+    Widget buildRecordsButton({required bool expand}) => _FooterActionButton(
+          icon: Icons.receipt_long_rounded,
+          label: '调用明细',
+          style: _FooterButtonStyle.secondary,
+          expand: expand,
+          onTap: onOpenRecords!,
+        );
+
+    Widget buildSessionsButton({required bool expand}) => _FooterActionButton(
+          icon: Icons.forum_outlined,
+          label: '查看关联会话',
+          style: _FooterButtonStyle.primary,
+          expand: expand,
+          onTap: onOpenSessions!,
+        );
+
+    return Container(
+      decoration: BoxDecoration(
+        color: c.cardElevated,
+        border: Border(top: BorderSide(color: c.hairline)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            inDesktopDrawer ? 20 : 16,
+            10,
+            inDesktopDrawer ? 20 : 16,
+            inDesktopDrawer ? 12 : 10,
+          ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final hasFilter = onToggleFilter != null;
+              final hasRecords = onOpenRecords != null;
+              final hasSessions = onOpenSessions != null;
+              final hasNav = hasRecords || hasSessions;
+
+              if (constraints.maxWidth >= 460) {
+                return Row(
+                  children: [
+                    if (hasFilter) buildFilterButton(expand: false),
+                    const Spacer(),
+                    if (hasRecords) buildRecordsButton(expand: false),
+                    if (hasRecords && hasSessions) const SizedBox(width: 8),
+                    if (hasSessions) buildSessionsButton(expand: false),
+                  ],
+                );
+              }
+
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (hasFilter) ...[
+                    buildFilterButton(expand: true),
+                    if (hasNav) const SizedBox(height: 8),
+                  ],
+                  if (hasNav)
+                    Row(
+                      children: [
+                        if (hasRecords)
+                          Expanded(child: buildRecordsButton(expand: true)),
+                        if (hasRecords && hasSessions) const SizedBox(width: 8),
+                        if (hasSessions)
+                          Expanded(child: buildSessionsButton(expand: true)),
+                      ],
+                    ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FooterActionButton extends StatelessWidget {
+  const _FooterActionButton({
+    required this.icon,
+    required this.label,
+    required this.style,
+    required this.expand,
+    required this.onTap,
+    this.active = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final _FooterButtonStyle style;
+  final bool expand;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final (bg, fg, borderColor, weight) = switch (style) {
+      _FooterButtonStyle.primary => (
+          c.textPrimary,
+          c.card,
+          Colors.transparent,
+          FontWeight.w600,
+        ),
+      _FooterButtonStyle.secondary => (
+          c.card,
+          c.textPrimary,
+          c.border,
+          FontWeight.w500,
+        ),
+      _FooterButtonStyle.filter => active
+          ? (
+              c.primarySoft,
+              c.primary,
+              c.primary.withValues(alpha: 0.35),
+              FontWeight.w600,
+            )
+          : (
+              c.surfaceSubtle,
+              c.textPrimary,
+              c.hairline,
+              FontWeight.w500,
+            ),
+    };
+
+    return SizedBox(
+      height: 38,
+      child: Material(
+        color: bg,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          side: BorderSide(color: borderColor),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            child: Row(
+              mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(icon, size: 15, color: fg),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: weight,
+                      color: fg,
+                      height: 1.1,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

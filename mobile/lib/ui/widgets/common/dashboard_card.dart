@@ -4,7 +4,9 @@ import '../../../domain/agent_meta.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
+import 'agent_icon.dart';
 import 'glass_surface.dart';
+import 'model_icon.dart';
 
 /// 现代通透数据卡片：16px 柔和圆角 + 环境阴影 + 极淡发丝边。
 class DashboardCard extends StatelessWidget {
@@ -409,7 +411,7 @@ class StateBadge extends StatelessWidget {
   }
 }
 
-/// 极简去套框代理渠道标识：柔和色点 + 清晰名称，不再双层套框。
+/// 极简去套框代理渠道标识：官方工具图标 + 清晰名称，不再双层套框。
 class AgentBadge extends StatelessWidget {
   const AgentBadge({
     super.key,
@@ -425,19 +427,14 @@ class AgentBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final fg = c.agentColor(agent);
     final label = agentDisplayName(agent);
 
     final row = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Container(
-          width: compact ? 7 : 8,
-          height: compact ? 7 : 8,
-          decoration: BoxDecoration(
-            color: fg,
-            shape: BoxShape.circle,
-          ),
+        AgentIcon(
+          agent: agent,
+          size: compact ? 14 : 15,
         ),
         const SizedBox(width: 6),
         Flexible(
@@ -680,6 +677,8 @@ class FilterPill extends StatelessWidget {
     required this.onTap,
     this.count,
     this.dotColor,
+    this.agent,
+    this.model,
   });
 
   final String label;
@@ -687,6 +686,8 @@ class FilterPill extends StatelessWidget {
   final VoidCallback onTap;
   final int? count;
   final Color? dotColor;
+  final String? agent;
+  final String? model;
 
   @override
   Widget build(BuildContext context) {
@@ -724,7 +725,21 @@ class FilterPill extends StatelessWidget {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (dotColor != null) ...[
+                  if (agent != null && agent!.trim().isNotEmpty) ...[
+                    AgentIcon(
+                      agent: agent!,
+                      size: 14,
+                      monochromeColor: selected ? c.card : null,
+                    ),
+                    const SizedBox(width: 6),
+                  ] else if (model != null && model!.trim().isNotEmpty) ...[
+                    ModelIcon(
+                      model: model!,
+                      size: 14,
+                      monochromeColor: selected ? c.card : null,
+                    ),
+                    const SizedBox(width: 6),
+                  ] else if (dotColor != null) ...[
                     Container(
                       width: 6.5,
                       height: 6.5,
@@ -764,6 +779,254 @@ class FilterPill extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 精简紧凑的性能与次级指标项（用于用量、调用记录与会话详情页的次级条）。
+class CompactPerfItem {
+  const CompactPerfItem({
+    required this.label,
+    required this.value,
+    required this.accent,
+    this.active = false,
+    this.tag,
+    this.hint,
+    this.tooltip,
+    this.onTap,
+  });
+
+  final String label;
+  final String value;
+  final Color accent;
+  final bool active;
+  final String? tag;
+  final String? hint;
+  final String? tooltip;
+  final VoidCallback? onTap;
+}
+
+/// 精简紧凑的性能与缓存次级指标条：
+/// - 宽屏单行 4 格横排（~44px），不抢占主指标卡与图表的首屏空间
+/// - 窄屏紧凑 2×2 排布（~78px），完整保留点击切换与悬停明细提示
+class CompactPerfStrip extends StatelessWidget {
+  const CompactPerfStrip({
+    super.key,
+    required this.items,
+  });
+
+  final List<CompactPerfItem> items;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final availW = constraints.maxWidth;
+        final singleRow = availW >= 680;
+        final showDetailHint = availW >= 1080;
+
+        Widget buildCell(CompactPerfItem item) {
+          final bg = item.active
+              ? item.accent.withValues(alpha: c.isDark ? 0.14 : 0.08)
+              : Colors.transparent;
+
+          final hasTag = singleRow && item.tag != null && item.tag!.isNotEmpty;
+          final hasHint =
+              showDetailHint && item.hint != null && item.hint!.isNotEmpty;
+
+          Widget content = Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: singleRow ? 14 : 12,
+              vertical: singleRow ? 10 : 9,
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: item.accent,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  item.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: singleRow ? 12 : 11.5,
+                    fontWeight: item.active ? FontWeight.w600 : FontWeight.w500,
+                    color: item.active ? item.accent : c.textSecondary,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (singleRow) ...[
+                  Flexible(
+                    flex: 2,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        item.value,
+                        maxLines: 1,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                          color: c.textPrimary,
+                          height: 1.1,
+                          letterSpacing: -0.2,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (hasTag) ...[
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: item.active
+                                ? item.accent
+                                    .withValues(alpha: c.isDark ? 0.24 : 0.14)
+                                : c.surfaceSubtle,
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.pill),
+                          ),
+                          child: Text(
+                            item.tag!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color:
+                                  item.active ? item.accent : c.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ] else if (hasHint) ...[
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        item.hint!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.end,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: c.textTertiary,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
+                    ),
+                  ],
+                ] else
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerRight,
+                        child: Text(
+                          item.value,
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: c.textPrimary,
+                            height: 1.1,
+                            letterSpacing: -0.2,
+                            fontFeatures: kTabularFigures,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          );
+
+          if (item.onTap != null) {
+            content = Material(
+              color: bg,
+              child: InkWell(
+                hoverColor: c.surfaceSubtle.withValues(alpha: 0.6),
+                onTap: item.onTap,
+                child: content,
+              ),
+            );
+          } else if (item.active) {
+            content = ColoredBox(color: bg, child: content);
+          }
+
+          if (item.tooltip != null && item.tooltip!.isNotEmpty) {
+            content = Tooltip(message: item.tooltip!, child: content);
+          }
+          return content;
+        }
+
+        final decoration = BoxDecoration(
+          color: c.card,
+          borderRadius: BorderRadius.circular(QingyaRadius.md),
+          border: Border.all(color: c.hairline),
+          boxShadow: c.cardShadow,
+        );
+
+        if (singleRow) {
+          return Container(
+            decoration: decoration,
+            clipBehavior: Clip.antiAlias,
+            child: IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < items.length; i++) ...[
+                    if (i > 0) Container(width: 1, color: c.divider),
+                    Expanded(child: buildCell(items[i])),
+                  ],
+                ],
+              ),
+            ),
+          );
+        }
+
+        final rows = <Widget>[];
+        for (var i = 0; i < items.length; i += 2) {
+          if (i > 0) rows.add(Divider(height: 1, color: c.divider));
+          final first = items[i];
+          final second = i + 1 < items.length ? items[i + 1] : null;
+          rows.add(
+            IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(child: buildCell(first)),
+                  if (second != null) ...[
+                    Container(width: 1, color: c.divider),
+                    Expanded(child: buildCell(second)),
+                  ],
+                ],
+              ),
+            ),
+          );
+        }
+        return Container(
+          decoration: decoration,
+          clipBehavior: Clip.antiAlias,
+          child: Column(mainAxisSize: MainAxisSize.min, children: rows),
+        );
+      },
     );
   }
 }

@@ -13,6 +13,7 @@ import 'package:qingya/ui/pages/sessions_page.dart';
 import 'package:qingya/ui/pages/usage_page.dart';
 import 'package:qingya/ui/widgets/common/dashboard_card.dart';
 import 'package:qingya/ui/widgets/common/glass_surface.dart';
+import 'package:qingya/ui/widgets/common/home_sprout_badge.dart';
 import 'package:qingya/ui/widgets/common/interactive_stat_tiles.dart';
 import 'package:qingya/ui/widgets/common/skeleton.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -57,12 +58,12 @@ void main() {
           )
           .toList();
 
-      // 1. 总览：订阅额度、搜索、设置（3 个纯图标，无刷新、无胶囊）
+      // 1. 总览：标题旁附轻量嫩芽徽章 + 右侧订阅额度、搜索、设置（3 个纯图标，无刷新、无胶囊）
       final homeHeader = headerOf(HomePage);
       final homeWidget = tester.widget<QingyaGlassHeader>(homeHeader);
       final homeHeight = tester.getSize(homeHeader).height;
       expect(homeWidget.bottom, isNull);
-      expect(homeWidget.titleTrailing, isNull);
+      expect(homeWidget.titleTrailing, isA<HomeSproutHeaderBadge>());
       expect(
         find.descendant(
           of: homeHeader,

@@ -2,10 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:qingya/data/prefs/settings_store.dart';
 import 'package:qingya/data/repo/usage_insight_repository.dart';
 import 'package:qingya/domain/models.dart';
 import 'package:qingya/theme/qingya_theme.dart';
+import 'package:qingya/ui/pages/usage_page.dart';
 import 'package:qingya/ui/widgets/usage_insight/usage_insight_drawer.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 Widget _wrapDrawer({
   required UsageInsightRequest request,
@@ -422,4 +425,167 @@ void main() {
     expect(find.text('历史会话目标页'), findsOneWidget);
     expect(find.text('模型档案'), findsNothing);
   });
+
+  testWidgets(
+    'insight drawer footer aligns all 3 buttons cleanly on desktop and 360px phone',
+    (tester) async {
+      final actions = UsageInsightActions(
+        onTogglePageFilter: (_, __) {},
+        onOpenRecords: (_, __) {},
+        onOpenSessions: (_, __) {},
+      );
+
+      // 1. 桌面抽屉（720px）：三个按钮同一基线齐平、统一 38px 高度、筛选居左、跳转居右
+      await tester.pumpWidget(
+        _wrapDrawer(
+          request: const UsageInsightRequest(kind: 'agent', key: 'claude'),
+          title: 'Claude Code',
+          actions: actions,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      final filterBtn = find.ancestor(
+        of: find.text('套用到用量筛选'),
+        matching: find.byType(InkWell),
+      );
+      final recordsBtn = find.ancestor(
+        of: find.text('调用明细'),
+        matching: find.byType(InkWell),
+      );
+      final sessionsBtn = find.ancestor(
+        of: find.text('查看关联会话'),
+        matching: find.byType(InkWell),
+      );
+
+      final filterRect = tester.getRect(filterBtn);
+      final recordsRect = tester.getRect(recordsBtn);
+      final sessionsRect = tester.getRect(sessionsBtn);
+
+      expect(filterRect.height, closeTo(38.0, 0.5));
+      expect(recordsRect.height, closeTo(38.0, 0.5));
+      expect(sessionsRect.height, closeTo(38.0, 0.5));
+      expect(filterRect.top, closeTo(recordsRect.top, 0.5));
+      expect(recordsRect.top, closeTo(sessionsRect.top, 0.5));
+      expect(filterRect.right, lessThan(recordsRect.left));
+      expect(recordsRect.right, lessThan(sessionsRect.left));
+
+      // 2. 窄屏 360px + 1.25x 字号：筛选独占上行、双跳转按钮等宽并排且零溢出
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            usageInsightProvider.overrideWith(
+              (ref, req) async => buildDemoUsageInsight(req),
+            ),
+          ],
+          child: MaterialApp(
+            theme: QingyaTheme.light(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: const TextScaler.linear(1.25),
+              ),
+              child: child!,
+            ),
+            home: Scaffold(
+              body: SizedBox(
+                width: 360,
+                height: 760,
+                child: UsageInsightDrawerContent(
+                  initialRequest:
+                      const UsageInsightRequest(kind: 'agent', key: 'claude'),
+                  initialTitle: 'Claude Code',
+                  actions: actions,
+                  inDesktopDrawer: false,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      final mFilterRect = tester.getRect(filterBtn);
+      final mRecordsRect = tester.getRect(recordsBtn);
+      final mSessionsRect = tester.getRect(sessionsBtn);
+
+      expect(mFilterRect.bottom, lessThan(mRecordsRect.top));
+      expect(mRecordsRect.top, closeTo(mSessionsRect.top, 0.5));
+      expect(mRecordsRect.width, closeTo(mSessionsRect.width, 1.0));
+      expect(mRecordsRect.height, closeTo(38.0, 0.5));
+    },
+  );
+
+  testWidgets(
+    'UsagePage renders compact performance strip on desktop and 360px phone',
+    (tester) async {
+      SharedPreferences.setMockInitialValues(const {'demo_mode': true});
+      final prefs = await SharedPreferences.getInstance();
+
+      // 1. 桌面宽屏：4 项性能指标收敛在单行紧凑条内（高度 <= 56px），点击可切换趋势指标
+      tester.view.physicalSize = const Size(1280, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+          child: MaterialApp(
+            theme: QingyaTheme.light(),
+            home: const UsagePage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      final ttftRect = tester.getRect(find.text('平均首字'));
+      final avgSpeedRect = tester.getRect(find.text('平均速度'));
+      final peakSpeedRect = tester.getRect(find.text('峰值速度'));
+      final savedRect = tester.getRect(find.text('缓存节省'));
+
+      expect(ttftRect.top, closeTo(avgSpeedRect.top, 2.0));
+      expect(avgSpeedRect.top, closeTo(peakSpeedRect.top, 2.0));
+      expect(peakSpeedRect.top, closeTo(savedRect.top, 2.0));
+
+      final perfBarBox = tester.getSize(
+        find
+            .ancestor(
+              of: find.text('平均速度'),
+              matching: find.byType(IntrinsicHeight),
+            )
+            .first,
+      );
+      expect(perfBarBox.height, lessThanOrEqualTo(52.0));
+
+      await tester.tap(find.text('平均速度'));
+      await tester.pumpAndSettle();
+      expect(find.text('生成速度（tok/s）'), findsOneWidget);
+
+      // 2. 手机 360px + 1.25x 字号：紧凑 2×2 排布且零溢出
+      tester.view.physicalSize = const Size(360, 800);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+          child: MaterialApp(
+            theme: QingyaTheme.light(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: const TextScaler.linear(1.25),
+              ),
+              child: child!,
+            ),
+            home: const UsagePage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      final mTtftRect = tester.getRect(find.text('平均首字'));
+      final mPeakRect = tester.getRect(find.text('峰值速度'));
+      expect(mPeakRect.bottom - mTtftRect.top, lessThanOrEqualTo(92.0));
+    },
+  );
 }

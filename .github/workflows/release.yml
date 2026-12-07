@@ -596,7 +596,29 @@ jobs:
           ADDR="$(grep -E '^AGENT_STATUS_ADDR=' "$ENV_FILE" | cut -d= -f2- | tr -d '"' || true)"
           PORT="${ADDR##*:}"
           PORT="${PORT:-29125}"
-          curl -fsS --retry 5 --retry-delay 1 --retry-connrefused "http://127.0.0.1:${PORT}/healthz"
+
+          # 首次升级遇到大库迁移与汇总重建时监听可能延后数十秒，循环等待最多 90 秒；
+          # 若进程异常退出则立即快速失败并打印最近日志。
+          HEALTH_OK=0
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/healthz"; then
+              HEALTH_OK=1
+              break
+            fi
+            if ! systemctl --user is-active --quiet agent-status-server; then
+              echo "agent-status-server exited during startup" >&2
+              systemctl --user status agent-status-server --no-pager >&2 || true
+              tail -n 30 "${REMOTE_BASE}/logs/server.log" >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$HEALTH_OK" -ne 1 ]; then
+            echo "healthz timed out after 90s on port ${PORT}" >&2
+            systemctl --user status agent-status-server --no-pager >&2 || true
+            tail -n 30 "${REMOTE_BASE}/logs/server.log" >&2 || true
+            exit 1
+          fi
           echo ""
           echo "remote mirror & server synced to ${TAG}"
           REMOTE_EOF

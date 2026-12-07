@@ -360,6 +360,7 @@ class AppSettings {
     this.themeMode = AppThemeMode.system,
     this.colorPreset = AppColorPreset.neutral,
     this.islandEnabled = true,
+    this.islandSproutEnabled = true,
     this.desktopNotifyChannel = DesktopNotifyChannel.island,
     this.desktopMonitorEnabled = true,
   });
@@ -398,6 +399,9 @@ class AppSettings {
 
   /// Windows 灵动岛总开关（独立控制关主窗后是否常驻顶栏状态胶囊）。
   final bool islandEnabled;
+
+  /// 灵动岛轻芽动态生长态开关（按实时会话状态与今日产出变化嫩芽形态）。
+  final bool islandSproutEnabled;
 
   /// Windows 桌面端状态提醒通道：灵动岛播报 / 系统原生通知（二选一）。
   final DesktopNotifyChannel desktopNotifyChannel;
@@ -484,6 +488,7 @@ class AppSettings {
     AppThemeMode? themeMode,
     AppColorPreset? colorPreset,
     bool? islandEnabled,
+    bool? islandSproutEnabled,
     DesktopNotifyChannel? desktopNotifyChannel,
     bool? desktopMonitorEnabled,
   }) {
@@ -536,6 +541,7 @@ class AppSettings {
       themeMode: themeMode ?? this.themeMode,
       colorPreset: colorPreset ?? this.colorPreset,
       islandEnabled: islandEnabled ?? this.islandEnabled,
+      islandSproutEnabled: islandSproutEnabled ?? this.islandSproutEnabled,
       desktopNotifyChannel: desktopNotifyChannel ?? this.desktopNotifyChannel,
       desktopMonitorEnabled:
           desktopMonitorEnabled ?? this.desktopMonitorEnabled,

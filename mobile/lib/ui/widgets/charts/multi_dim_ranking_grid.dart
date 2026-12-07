@@ -5,7 +5,9 @@ import 'package:flutter/material.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
+import '../common/agent_icon.dart';
 import '../common/dashboard_card.dart';
+import '../common/model_icon.dart';
 import '../empty_state.dart';
 import 'usage_trend_chart.dart';
 
@@ -306,6 +308,8 @@ class RankingSlotCard extends StatelessWidget {
                   : (dimension == 'model'
                       ? c.chartSeries[i % c.chartSeries.length]
                       : null),
+              agentSlug: dimension == 'agent' ? top[i].key : null,
+              modelName: dimension == 'model' ? top[i].key : null,
               selected: hasSelection &&
                   top[i].key.toLowerCase() == selectedKey!.toLowerCase(),
               dimmed: hasSelection &&
@@ -351,6 +355,8 @@ class _RankingRowItem extends StatelessWidget {
     required this.barRatio,
     this.subtitle,
     this.dotColor,
+    this.agentSlug,
+    this.modelName,
     this.selected = false,
     this.dimmed = false,
     this.monoName = false,
@@ -364,6 +370,8 @@ class _RankingRowItem extends StatelessWidget {
   final String shareText;
   final double barRatio;
   final Color? dotColor;
+  final String? agentSlug;
+  final String? modelName;
   final bool selected;
   final bool dimmed;
   final bool monoName;
@@ -442,7 +450,23 @@ class _RankingRowItem extends StatelessWidget {
                         Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            if (dotColor != null) ...[
+                            if (agentSlug != null) ...[
+                              Padding(
+                                padding: const EdgeInsets.only(top: 1),
+                                child: AgentIcon(agent: agentSlug!, size: 15),
+                              ),
+                              const SizedBox(width: 7),
+                            ] else if (modelName != null) ...[
+                              Padding(
+                                padding: const EdgeInsets.only(top: 1),
+                                child: ModelIcon(
+                                  model: modelName!,
+                                  size: 15,
+                                  fallbackColor: dotColor,
+                                ),
+                              ),
+                              const SizedBox(width: 7),
+                            ] else if (dotColor != null) ...[
                               Padding(
                                 padding: const EdgeInsets.only(top: 5),
                                 child: Container(
@@ -519,7 +543,17 @@ class _RankingRowItem extends StatelessWidget {
                     children: [
                       Row(
                         children: [
-                          if (dotColor != null) ...[
+                          if (agentSlug != null) ...[
+                            AgentIcon(agent: agentSlug!, size: 15),
+                            const SizedBox(width: 7),
+                          ] else if (modelName != null) ...[
+                            ModelIcon(
+                              model: modelName!,
+                              size: 15,
+                              fallbackColor: dotColor,
+                            ),
+                            const SizedBox(width: 7),
+                          ] else if (dotColor != null) ...[
                             Container(
                               width: 7,
                               height: 7,

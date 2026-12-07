@@ -16,13 +16,14 @@ import java.util.concurrent.atomic.AtomicReference
 
 sealed class WsEvent {
     data class Notification(val payload: NotificationPayload) : WsEvent()
+    data object StatsDirty : WsEvent()
     data class Connected(val ok: Boolean) : WsEvent()
     data class Failure(val message: String) : WsEvent()
 }
 
 class WsClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .pingInterval(12, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -111,24 +112,35 @@ class WsClient(
                 runCatching {
                     val root = JSONObject(text)
                     val type = root.optString("type")
-                    val payload = root.optJSONObject("payload") ?: return@runCatching
-                    if (type == "notification") {
-                        // 子代理事件不单独弹窗通知，统一由折叠后的主会话通知。
-                        if (payload.optString("parent_session_id").isNotBlank()) {
-                            return@runCatching
+                    when (type) {
+                        "notification" -> {
+                            val payload = root.optJSONObject("payload") ?: return@runCatching
+                            // 子代理事件不单独弹窗通知，统一由折叠后的主会话通知。
+                            if (payload.optString("parent_session_id").isNotBlank()) {
+                                return@runCatching
+                            }
+                            val n = NotificationPayload(
+                                machineId = payload.optString("machine_id"),
+                                machineName = payload.optString("machine_name"),
+                                agent = payload.optString("agent"),
+                                sessionId = payload.optString("session_id"),
+                                displayName = payload.optString("display_name"),
+                                state = payload.optString("state", "idle"),
+                                attentionReason = payload.optString("attention_reason"),
+                                color = payload.optString("color", "empty"),
+                                message = payload.optString("message"),
+                                at = payload.optString("at"),
+                            )
+                            _events.tryEmit(WsEvent.Notification(n))
                         }
-                        val n = NotificationPayload(
-                            machineId = payload.optString("machine_id"),
-                            machineName = payload.optString("machine_name"),
-                            agent = payload.optString("agent"),
-                            sessionId = payload.optString("session_id"),
-                            displayName = payload.optString("display_name"),
-                            state = payload.optString("state", "idle"),
-                            color = payload.optString("color", "empty"),
-                            message = payload.optString("message"),
-                            at = payload.optString("at"),
-                        )
-                        _events.tryEmit(WsEvent.Notification(n))
+                        "session_upsert",
+                        "session_remove",
+                        "machine_online",
+                        "machine_offline",
+                        "machine_deleted",
+                        "usage_updated" -> {
+                            _events.tryEmit(WsEvent.StatsDirty)
+                        }
                     }
                 }
             }

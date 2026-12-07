@@ -1,10 +1,16 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:qingya/data/prefs/settings_store.dart';
 import 'package:qingya/domain/models.dart';
 import 'package:qingya/theme/qingya_theme.dart';
+import 'package:qingya/ui/pages/request_records_page.dart';
+import 'package:qingya/ui/pages/settings_page.dart';
 import 'package:qingya/ui/widgets/charts/rhythm_grid_card.dart';
 import 'package:qingya/ui/widgets/charts/usage_trend_chart.dart';
+import 'package:qingya/ui/widgets/common/dashboard_card.dart';
 import 'package:qingya/ui/widgets/upgrade_progress_card.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 List<UsageTrendPoint> _sampleTrendPoints() {
   return [
@@ -255,4 +261,95 @@ void main() {
     expect(find.text('下载中 45%'), findsOneWidget);
     expect(find.text('已回滚旧版'), findsWidgets);
   });
+
+  testWidgets(
+    'Mobile SettingsPage shows 4 hub entries, drills into secondary sub-pages, and hides desktop island preview',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues(const {'demo_mode': true});
+      final prefs = await SharedPreferences.getInstance();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+          child: MaterialApp(
+            theme: QingyaTheme.light(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: const TextScaler.linear(1.25),
+              ),
+              child: child!,
+            ),
+            home: const SettingsPage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      // 主页仅展示 4 组入口（不再平铺冗长的通知与外观控件）
+      expect(find.text('连接与服务'), findsOneWidget);
+      expect(find.text('通知提醒'), findsOneWidget);
+      expect(find.text('外观与显示'), findsOneWidget);
+      expect(find.text('关于与更新'), findsOneWidget);
+      expect(find.text('主题模式'), findsNothing);
+      expect(find.text('接收通知'), findsNothing);
+
+      // 进入「外观与显示」二级子页并验证返回
+      await tester.tap(find.text('外观与显示'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('主题模式'), findsOneWidget);
+      expect(find.text('色板风格'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('返回'));
+      await tester.pumpAndSettle();
+      expect(find.text('关于与更新'), findsOneWidget);
+
+      // 进入「关于与更新」二级子页：手机端隐藏桌面专属的「灵动岛预览」
+      await tester.tap(find.text('关于与更新'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('版本'), findsOneWidget);
+      expect(find.text('检查更新'), findsOneWidget);
+      expect(find.text('灵动岛预览'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'RequestRecordsPage renders compact performance strip cleanly on 360px phone',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues(const {'demo_mode': true});
+      final prefs = await SharedPreferences.getInstance();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+          child: MaterialApp(
+            theme: QingyaTheme.light(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: const TextScaler.linear(1.25),
+              ),
+              child: child!,
+            ),
+            home: const RequestRecordsPage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      final stripFinder = find.byType(CompactPerfStrip);
+      expect(stripFinder, findsOneWidget);
+      expect(tester.getSize(stripFinder).height, lessThanOrEqualTo(96.0));
+    },
+  );
 }

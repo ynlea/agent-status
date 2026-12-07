@@ -1,5 +1,6 @@
 import '../../domain/agent_meta.dart';
 import '../../domain/models.dart';
+import '../../domain/sprout_growth.dart';
 
 /// 灵动岛展示形态。
 enum IslandPhase {
@@ -23,6 +24,7 @@ class IslandAnnouncement {
     required this.state,
     required this.machineName,
     required this.agentLabel,
+    this.agentSlug = '',
     required this.projectLabel,
     required this.prompt,
     required this.line,
@@ -36,6 +38,9 @@ class IslandAnnouncement {
 
   /// 渠道/Agent，如 Claude / Codex
   final String agentLabel;
+
+  /// 原始渠道标识（如 claude / codex），用于渲染对应工具官方图标。
+  final String agentSlug;
 
   /// 项目短名（路径末段或 displayName）
   final String projectLabel;
@@ -51,6 +56,7 @@ class IslandAnnouncement {
         'state': state.name,
         'machineName': machineName,
         'agentLabel': agentLabel,
+        'agentSlug': agentSlug,
         'projectLabel': projectLabel,
         'prompt': prompt,
         'line': line,
@@ -62,6 +68,7 @@ class IslandAnnouncement {
       state: sessionStateFrom('${json['state']}'),
       machineName: '${json['machineName'] ?? ''}',
       agentLabel: '${json['agentLabel'] ?? json['agent'] ?? ''}',
+      agentSlug: '${json['agentSlug'] ?? json['agent'] ?? ''}',
       projectLabel: '${json['projectLabel'] ?? ''}',
       prompt: '${json['prompt'] ?? json['title'] ?? ''}',
       line: '${json['line'] ?? ''}',
@@ -86,6 +93,7 @@ class IslandAnnouncement {
       state: s.state,
       machineName: machine.isEmpty ? '未知机器' : machine,
       agentLabel: agent,
+      agentSlug: s.agent.trim().toLowerCase(),
       projectLabel: project.isEmpty ? '未知项目' : project,
       prompt: prompt.isEmpty ? '（无提示词）' : prompt,
       line: line,
@@ -134,6 +142,9 @@ class IslandViewModel {
     this.workingSessions = 0,
     this.todayTokens,
     this.todayCostUsd,
+    this.todayEvents = 0,
+    this.sproutEnabled = true,
+    this.sproutOverride,
   });
 
   final List<Session> sessions;
@@ -152,6 +163,22 @@ class IslandViewModel {
   final int workingSessions;
   final int? todayTokens;
   final double? todayCostUsd;
+  final int todayEvents;
+  final bool sproutEnabled;
+  final SproutGrowthState? sproutOverride;
+
+  /// 轻芽嫩芽实时成长快照（支持预览覆盖，默认由当日用量与活跃状态实时推导）。
+  SproutGrowthState get sproutGrowth =>
+      sproutOverride ??
+      SproutGrowthState.compute(
+        connected: connected,
+        confirmCount: confirmCount,
+        workingCount:
+            workingSessions > workingCount ? workingSessions : workingCount,
+        doneCount: doneCount,
+        todayTokens: todayTokens,
+        todayEvents: todayEvents,
+      );
 
   int get confirmCount =>
       sessions.where((s) => s.state == SessionState.confirm).length;
@@ -215,9 +242,13 @@ class IslandViewModel {
     int? workingSessions,
     int? todayTokens,
     double? todayCostUsd,
+    int? todayEvents,
+    bool? sproutEnabled,
+    SproutGrowthState? sproutOverride,
     bool clearPrimary = false,
     bool clearAnnouncement = false,
     bool clearTodayTokens = false,
+    bool clearSproutOverride = false,
   }) {
     return IslandViewModel(
       sessions: sessions ?? this.sessions,
@@ -237,6 +268,11 @@ class IslandViewModel {
           clearTodayTokens ? null : (todayTokens ?? this.todayTokens),
       todayCostUsd:
           clearTodayTokens ? null : (todayCostUsd ?? this.todayCostUsd),
+      todayEvents: clearTodayTokens ? 0 : (todayEvents ?? this.todayEvents),
+      sproutEnabled: sproutEnabled ?? this.sproutEnabled,
+      sproutOverride: clearSproutOverride
+          ? null
+          : (sproutOverride ?? this.sproutOverride),
     );
   }
 
@@ -272,6 +308,9 @@ class IslandViewModel {
     int workingSessions = 0,
     int? todayTokens,
     double? todayCostUsd,
+    int todayEvents = 0,
+    bool sproutEnabled = true,
+    SproutGrowthState? sproutOverride,
   }) {
     if (!enabled) {
       return const IslandViewModel(enabled: false, phase: IslandPhase.hidden);
@@ -289,6 +328,9 @@ class IslandViewModel {
         workingSessions: workingSessions,
         todayTokens: todayTokens,
         todayCostUsd: todayCostUsd,
+        todayEvents: todayEvents,
+        sproutEnabled: sproutEnabled,
+        sproutOverride: sproutOverride,
       );
     }
     final primary = filtered.first;
@@ -317,6 +359,9 @@ class IslandViewModel {
       workingSessions: workingSessions,
       todayTokens: todayTokens,
       todayCostUsd: todayCostUsd,
+      todayEvents: todayEvents,
+      sproutEnabled: sproutEnabled,
+      sproutOverride: sproutOverride,
     );
   }
 

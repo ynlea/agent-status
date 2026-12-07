@@ -59,9 +59,122 @@ const Map<String, String> _knownAgentShortCodes = {
   'workbuddy': 'WB',
 };
 
+/// 官方代理渠道图标资源描述。
+class AgentIconSpec {
+  const AgentIconSpec({
+    required this.assetPath,
+    this.isSvg = true,
+    this.isMonochrome = false,
+    this.usesCurrentColor = false,
+  });
+
+  final String assetPath;
+
+  /// true 为 SVG 矢量资源；false 为 PNG 位图（用于含 SVG 高斯模糊滤镜的官方图标）。
+  final bool isSvg;
+
+  /// 纯单色官方矢量图标（在深浅主题与选中态自动跟随前景色着色）。
+  final bool isMonochrome;
+
+  /// 混合色矢量图标中部分路径使用 currentColor，需随主题提供前景色但不覆盖品牌彩标。
+  final bool usesCurrentColor;
+}
+
+const Map<String, AgentIconSpec> _knownAgentIcons = {
+  'claude': AgentIconSpec(assetPath: 'assets/icons/agents/claude.svg'),
+  'codex': AgentIconSpec(assetPath: 'assets/icons/agents/codex.svg'),
+  'pi': AgentIconSpec(assetPath: 'assets/icons/agents/pi.svg'),
+  'omp': AgentIconSpec(
+    assetPath: 'assets/icons/agents/omp.svg',
+    usesCurrentColor: true,
+  ),
+  'omo': AgentIconSpec(assetPath: 'assets/icons/agents/omo.svg'),
+  'opencode': AgentIconSpec(
+    assetPath: 'assets/icons/agents/opencode.svg',
+    isMonochrome: true,
+    usesCurrentColor: true,
+  ),
+  'gemini': AgentIconSpec(assetPath: 'assets/icons/agents/gemini.svg'),
+  'dsh': AgentIconSpec(assetPath: 'assets/icons/agents/dsh.svg'),
+  'antigravity': AgentIconSpec(
+    assetPath: 'assets/icons/agents/antigravity.png',
+    isSvg: false,
+  ),
+  'copilot': AgentIconSpec(
+    assetPath: 'assets/icons/agents/copilot.svg',
+    isMonochrome: true,
+    usesCurrentColor: true,
+  ),
+  'kimi': AgentIconSpec(
+    assetPath: 'assets/icons/agents/kimi.svg',
+    usesCurrentColor: true,
+  ),
+  'qwen': AgentIconSpec(assetPath: 'assets/icons/agents/qwen.svg'),
+  'openclaw': AgentIconSpec(assetPath: 'assets/icons/agents/openclaw.svg'),
+  'hermes': AgentIconSpec(
+    assetPath: 'assets/icons/agents/hermes.svg',
+    isMonochrome: true,
+    usesCurrentColor: true,
+  ),
+  'cline': AgentIconSpec(
+    assetPath: 'assets/icons/agents/cline.svg',
+    isMonochrome: true,
+    usesCurrentColor: true,
+  ),
+  'roo': AgentIconSpec(
+    assetPath: 'assets/icons/agents/roo.svg',
+    isMonochrome: true,
+    usesCurrentColor: true,
+  ),
+  'kilo': AgentIconSpec(
+    assetPath: 'assets/icons/agents/kilo.svg',
+    isMonochrome: true,
+    usesCurrentColor: true,
+  ),
+  'amp': AgentIconSpec(assetPath: 'assets/icons/agents/amp.svg'),
+  'droid': AgentIconSpec(
+    assetPath: 'assets/icons/agents/droid.svg',
+    isMonochrome: true,
+    usesCurrentColor: true,
+  ),
+  'goose': AgentIconSpec(
+    assetPath: 'assets/icons/agents/goose.svg',
+    isMonochrome: true,
+    usesCurrentColor: true,
+  ),
+  'zed': AgentIconSpec(
+    assetPath: 'assets/icons/agents/zed.svg',
+    isMonochrome: true,
+    usesCurrentColor: true,
+  ),
+  'kiro': AgentIconSpec(assetPath: 'assets/icons/agents/kiro.svg'),
+  'grok': AgentIconSpec(
+    assetPath: 'assets/icons/agents/grok.svg',
+    isMonochrome: true,
+    usesCurrentColor: true,
+  ),
+  'zcode': AgentIconSpec(
+    assetPath: 'assets/icons/agents/zcode.svg',
+    isMonochrome: true,
+    usesCurrentColor: true,
+  ),
+  'codebuddy': AgentIconSpec(assetPath: 'assets/icons/agents/codebuddy.svg'),
+  'workbuddy': AgentIconSpec(
+    assetPath: 'assets/icons/agents/workbuddy.png',
+    isSvg: false,
+  ),
+};
+
 /// 全部支持的 26 个本地代理渠道标识（按固定顺序展示）。
 List<String> get knownUsageAgentSlugs =>
     _knownAgentLabels.keys.toList(growable: false);
+
+/// 返回代理渠道对应的官方图标资源；未知渠道返回 null（由组件自动回退双字母微标）。
+AgentIconSpec? agentIconSpec(String raw) {
+  final key = raw.trim().toLowerCase();
+  if (key.isEmpty || key == 'unknown') return null;
+  return _knownAgentIcons[key];
+}
 
 /// 返回 2 字符高辨识度渠道微标代码（取代通用兜底图标）。
 String agentShortCode(String raw) {

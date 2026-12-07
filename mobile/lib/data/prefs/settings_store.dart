@@ -34,6 +34,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
   static const _kThemeMode = 'theme_mode';
   static const _kColorPreset = 'color_preset';
   static const _kIsland = 'island_enabled';
+  static const _kIslandSprout = 'island_sprout_enabled';
   static const _kDesktopNotifyChannel = 'desktop_notify_channel';
   static const _kDesktopMonitor = 'desktop_monitor_enabled';
 
@@ -117,6 +118,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
       themeMode: AppThemeMode.fromStorage(_prefs.getString(_kThemeMode)),
       colorPreset: AppColorPreset.fromStorage(_prefs.getString(_kColorPreset)),
       islandEnabled: islandEnabled,
+      islandSproutEnabled: _prefs.getBool(_kIslandSprout) ?? true,
       desktopNotifyChannel: desktopNotifyChannel,
       desktopMonitorEnabled: _prefs.getBool(_kDesktopMonitor) ?? true,
     );
@@ -156,6 +158,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
     await _prefs.setString(_kThemeMode, next.themeMode.storageValue);
     await _prefs.setString(_kColorPreset, next.colorPreset.storageValue);
     await _prefs.setBool(_kIsland, next.islandEnabled);
+    await _prefs.setBool(_kIslandSprout, next.islandSproutEnabled);
     await _prefs.setString(
       _kDesktopNotifyChannel,
       next.desktopNotifyChannel.storageValue,
