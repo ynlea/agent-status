@@ -15,15 +15,25 @@ import 'window_controller.dart';
 class IslandController extends StateNotifier<IslandViewModel> {
   IslandController(this._ref) : super(const IslandViewModel()) {
     if (!isQingyaDesktop) return;
+    _lastNotifyChannel = _ref.read(settingsProvider).desktopNotifyChannel;
     _ref.listen<StatusSnapshot>(statusRepositoryProvider, (prev, next) {
       if (_disposed) return;
       _recompute(
         previousSessions: prev?.sessions ?? _lastAllSessions,
         nudge: true,
       );
+      if (prev?.usageUpdateSignal.seq != next.usageUpdateSignal.seq &&
+          next.usageUpdateSignal.seq > 0) {
+        unawaited(_refreshTodayTokens());
+      }
     });
-    _ref.listen<AppSettings>(settingsProvider, (_, __) {
+    _ref.listen<AppSettings>(settingsProvider, (_, next) {
       if (_disposed) return;
+      if (_lastNotifyChannel != next.desktopNotifyChannel) {
+        _lastNotifyChannel = next.desktopNotifyChannel;
+        // 切换桌面提醒方式时清空岛上播报并重记基线，避免切回灵动岛时补发旧状态。
+        _suppressAnnouncements(seedBaseline: true);
+      }
       _recompute(previousSessions: _lastAllSessions, nudge: false);
       unawaited(_refreshTodayTokens());
     });
@@ -64,6 +74,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
 
   /// 已建立会话基线后才做状态播报，避免首屏既有任务全量上岛。
   bool _hasSessionBaseline = false;
+  DesktopNotifyChannel _lastNotifyChannel = DesktopNotifyChannel.island;
   int? _todayTokens;
   double? _todayCostUsd;
   StreamSubscription<DesktopWindowMode>? _modeSub;
@@ -179,6 +190,9 @@ class IslandController extends StateNotifier<IslandViewModel> {
   }
 
   bool _allowIslandAnnouncement(AppSettings settings, Session s) {
+    if (settings.desktopNotifyChannel != DesktopNotifyChannel.island) {
+      return false;
+    }
     final level = settings.effectiveNotificationLevel(
       state: s.state,
       machineId: s.machineId,

@@ -99,6 +99,9 @@ class DesktopMonitorController {
   bool _stopping = false;
   bool _legacyCleaned = false;
   int _consecutiveFailures = 0;
+  DateTime? _lastStartedAt;
+  int _upgradeFastCrashes = 0;
+  String _activeBinPath = '';
 
   void _emit(DesktopMonitorState next) {
     _state = next;
@@ -199,6 +202,8 @@ class DesktopMonitorController {
         runInShell: false,
       );
       _proc = proc;
+      _activeBinPath = binPath;
+      _lastStartedAt = DateTime.now();
       _consecutiveFailures = 0;
 
       // 异步排空标准输出/错误流，防止管道写满阻塞子进程。
@@ -229,6 +234,28 @@ class DesktopMonitorController {
       unawaited(_watchExit(proc, signature));
     } catch (e) {
       _proc = null;
+      if (await _tryRollbackAfterUpgradeFailure(binPath, '启动新版本失败: $e')) {
+        _emit(
+          _state.copyWith(
+            running: false,
+            clearPid: true,
+            machineId: machineId,
+            binaryPath: binPath,
+            configPath: cfgPath,
+            statusLabel: '新版本启动失败，已自动回滚旧版',
+            lastError: '$e',
+          ),
+        );
+        _activeSignature = '';
+        _restartTimer?.cancel();
+        _restartTimer = Timer(const Duration(milliseconds: 600), () {
+          final s = _lastSettings;
+          if (!_stopping && s != null) {
+            unawaited(apply(s));
+          }
+        });
+        return;
+      }
       _emit(
         _state.copyWith(
           running: false,
@@ -256,6 +283,7 @@ class DesktopMonitorController {
     // 退出码 0 常见于远程 self_update 替换完二进制后主动优雅退出，立即拉起新版本。
     if (code == 0) {
       _consecutiveFailures = 0;
+      _upgradeFastCrashes = 0;
       _emit(
         _state.copyWith(
           running: false,
@@ -275,6 +303,63 @@ class DesktopMonitorController {
       return;
     }
 
+    // 退出码 43 表示新版本已在内部完成自动回滚，立即重启还原后的旧版本。
+    if (code == 43) {
+      _consecutiveFailures = 0;
+      _upgradeFastCrashes = 0;
+      _emit(
+        _state.copyWith(
+          running: false,
+          clearPid: true,
+          statusLabel: '升级异常已回滚，正在恢复旧版本…',
+          clearError: true,
+        ),
+      );
+      _restartTimer?.cancel();
+      _restartTimer = Timer(const Duration(milliseconds: 500), () {
+        final s = _lastSettings;
+        if (!_stopping && s != null) {
+          _activeSignature = '';
+          unawaited(apply(s));
+        }
+      });
+      return;
+    }
+
+    final uptime = _lastStartedAt == null
+        ? const Duration(minutes: 1)
+        : DateTime.now().difference(_lastStartedAt!);
+    if (uptime.inSeconds < 25 && _activeBinPath.isNotEmpty) {
+      _upgradeFastCrashes++;
+      if (_upgradeFastCrashes >= 2 &&
+          await _tryRollbackAfterUpgradeFailure(
+            _activeBinPath,
+            '新版本启动后连续闪退（退出码 $code），已自动回滚旧版',
+          )) {
+        _consecutiveFailures = 0;
+        _upgradeFastCrashes = 0;
+        _emit(
+          _state.copyWith(
+            running: false,
+            clearPid: true,
+            statusLabel: '新版本异常，已自动回滚旧版并重启',
+            lastError: '监测进程退出码 $code',
+          ),
+        );
+        _restartTimer?.cancel();
+        _restartTimer = Timer(const Duration(milliseconds: 600), () {
+          final s = _lastSettings;
+          if (!_stopping && s != null) {
+            _activeSignature = '';
+            unawaited(apply(s));
+          }
+        });
+        return;
+      }
+    } else {
+      _upgradeFastCrashes = 0;
+    }
+
     _consecutiveFailures++;
     _emit(
       _state.copyWith(
@@ -285,6 +370,55 @@ class DesktopMonitorController {
       ),
     );
     _scheduleRetry(signature);
+  }
+
+  /// 桌面端托管层兜底回滚：当新版本二进制在进入主循环前就闪退/无法拉起时，
+  /// 还原 `.bak` 并在 `.upgrade.json` 中标记已回滚，待旧版启动后回报服务端。
+  Future<bool> _tryRollbackAfterUpgradeFailure(
+    String binPath,
+    String reason,
+  ) async {
+    try {
+      final markerFile = File('$binPath.upgrade.json');
+      final bakFile = File('$binPath.bak');
+      if (!await markerFile.exists() || !await bakFile.exists()) {
+        return false;
+      }
+      final raw = await markerFile.readAsString();
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return false;
+      final marker = decoded.cast<String, dynamic>();
+      if (marker['rolled_back'] == true) {
+        return false;
+      }
+
+      final brokenFile = File('$binPath.broken');
+      if (await brokenFile.exists()) {
+        try {
+          await brokenFile.delete();
+        } catch (_) {}
+      }
+      final curFile = File(binPath);
+      if (await curFile.exists()) {
+        await curFile.rename(brokenFile.path);
+      }
+      await bakFile.rename(binPath);
+      try {
+        if (await brokenFile.exists()) {
+          await brokenFile.delete();
+        }
+      } catch (_) {}
+
+      marker['rolled_back'] = true;
+      marker['rollback_err'] = reason;
+      final tmpMarker = File('${markerFile.path}.tmp');
+      await tmpMarker.writeAsString('${jsonEncode(marker)}\n');
+      await tmpMarker.rename(markerFile.path);
+      return true;
+    } catch (e) {
+      debugPrint('[DesktopMonitor] rollback failed: $e');
+      return false;
+    }
   }
 
   void _scheduleRetry(String signature) {

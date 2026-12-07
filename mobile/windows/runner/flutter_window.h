@@ -11,6 +11,8 @@
 
 #include "win32_window.h"
 
+class ToastNotifier;
+
 // A window that hosts a Flutter view and provides Win32 physical-pixel window
 // geometry control for the Dynamic Island across multi-monitor / mixed-DPI
 // setups.
@@ -36,6 +38,11 @@ class FlutterWindow : public Win32Window {
   void HandleUpdaterMethodCall(
       const flutter::MethodCall<flutter::EncodableValue>& call,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void SetupNotificationChannel();
+  void HandleNotificationMethodCall(
+      const flutter::MethodCall<flutter::EncodableValue>& call,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void DrainToastActivations();
 
   HMONITOR ResolveTargetMonitor(const std::wstring& preferred_device,
                                 bool prefer_saved_main,
@@ -66,6 +73,11 @@ class FlutterWindow : public Win32Window {
   // Native updater channel using ShellExecuteW for reliable UAC/installer launch.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       updater_channel_;
+
+  // Native Windows WinRT Toast notification channel & notifier.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      notification_channel_;
+  std::unique_ptr<ToastNotifier> toast_notifier_;
 
   // Island geometry state (protected against WM_DPICHANGED / SM_CXMIN clamping).
   bool island_mode_ = false;
