@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -11,6 +13,7 @@ import '../../data/repo/history_repository.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
 import '../../data/repo/status_repository.dart';
+import '../../data/repo/usage_repository.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
 import '../widgets/common/brand_mark.dart';
@@ -98,6 +101,23 @@ class _MainShellState extends ConsumerState<MainShell>
   bool? _sidebarCollapsedOverride;
   DesktopMonitorState _desktopMonitor = DesktopMonitorController.instance.state;
   StreamSubscription<DesktopMonitorState>? _desktopMonSub;
+  TodayOverviewRepository? _overviewRepo;
+  UsageRepository? _usageRepo;
+
+  void _syncTabVisibility() {
+    if (!mounted) return;
+    final idx = widget.navigationShell.currentIndex;
+    final overviewVisible = idx == 0 || idx == 2;
+    final usageVisible = idx == 3;
+    if (overviewVisible || _overviewRepo != null) {
+      _overviewRepo ??= ref.read(todayOverviewUsageProvider.notifier);
+      _overviewRepo!.setPageVisible(overviewVisible);
+    }
+    if (usageVisible || _usageRepo != null) {
+      _usageRepo ??= ref.read(usageRepositoryProvider.notifier);
+      _usageRepo!.setPageVisible(usageVisible);
+    }
+  }
 
   void _onTap(int index) {
     widget.navigationShell.goBranch(
@@ -117,10 +137,22 @@ class _MainShellState extends ConsumerState<MainShell>
         DesktopMonitorController.instance.stateStream.listen((next) {
       if (mounted) setState(() => _desktopMonitor = next);
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncTabVisibility());
+  }
+
+  @override
+  void didUpdateWidget(covariant MainShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.navigationShell.currentIndex !=
+        widget.navigationShell.currentIndex) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncTabVisibility());
+    }
   }
 
   @override
   void dispose() {
+    _overviewRepo?.setPageVisible(false);
+    _usageRepo?.setPageVisible(false);
     unawaited(_desktopMonSub?.cancel() ?? Future.value());
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -132,6 +164,8 @@ class _MainShellState extends ConsumerState<MainShell>
       unawaited(ref.read(statusRepositoryProvider.notifier).softRefresh());
       unawaited(ref.read(historyRepositoryProvider.notifier).refresh(silent: true));
       unawaited(ref.read(quotaRepositoryProvider.notifier).refresh(silent: true));
+      _overviewRepo?.onAppResumed();
+      _usageRepo?.onAppResumed();
     }
   }
 
@@ -311,35 +345,33 @@ class _MainShellState extends ConsumerState<MainShell>
           setState(() => _sidebarCollapsedOverride = !collapsed);
       shellBody = Scaffold(
         backgroundColor: c.scaffold,
-        body: Row(
-          children: [
-            _CollapsibleSidebar(
-              index: index,
+        body: _DesktopSidebarShell(
+          collapsed: collapsed,
+          sidebarBuilder: (context, labelOpacity) => _CollapsibleSidebar(
+            index: index,
+            collapsed: collapsed,
+            labelOpacity: labelOpacity,
+            connected: snapshot.connected,
+            confirmCount: confirmCount,
+            activeCount: activeCount,
+            outdatedDevicesCount: outdatedDevicesCount,
+            quotaAlertCount: quotaAlertCount,
+            desktopMonitor: _desktopMonitor,
+            onTap: _onTap,
+            onOpenCommandPalette: _openCommandPalette,
+            onRefreshServer: () => unawaited(
+              ref.read(statusRepositoryProvider.notifier).refresh(),
+            ),
+            onTapDesktopMonitor: _showDesktopMonitorSheet,
+          ),
+          content: ColoredBox(
+            color: c.scaffold,
+            child: QingyaSidebarScope(
               collapsed: collapsed,
-              connected: snapshot.connected,
-              confirmCount: confirmCount,
-              activeCount: activeCount,
-              outdatedDevicesCount: outdatedDevicesCount,
-              quotaAlertCount: quotaAlertCount,
-              desktopMonitor: _desktopMonitor,
-              onTap: _onTap,
-              onOpenCommandPalette: _openCommandPalette,
-              onRefreshServer: () => unawaited(
-                ref.read(statusRepositoryProvider.notifier).refresh(),
-              ),
-              onTapDesktopMonitor: _showDesktopMonitorSheet,
+              onToggle: toggleSidebar,
+              child: widget.navigationShell,
             ),
-            Expanded(
-              child: ColoredBox(
-                color: c.scaffold,
-                child: QingyaSidebarScope(
-                  collapsed: collapsed,
-                  onToggle: toggleSidebar,
-                  child: widget.navigationShell,
-                ),
-              ),
-            ),
-          ],
+          ),
         ),
       );
     } else {
@@ -436,16 +468,208 @@ const double _kSidebarIconSlot = 44.0;
 const double _kSidebarInnerExpandedWidth =
     _kSidebarExpandedWidth - _kSidebarOuterPad * 2 - 1.0;
 
+class _MappedAnimation extends Animation<double>
+    with AnimationWithParentMixin<double> {
+  _MappedAnimation({
+    required this.parent,
+    required this.mapper,
+  });
+
+  @override
+  final Animation<double> parent;
+  final double Function(double value) mapper;
+
+  @override
+  double get value => mapper(parent.value);
+}
+
+/// 桌面端侧栏与主内容区的平移动画壳层：
+/// - 动画期间锁定右侧主内容区宽度，只做 GPU 图层平移，避免每帧触发全页与图表重排重绘
+/// - 收起时在动画开始适配一次较宽布局，展开时在动画结束后一次性收敛到目标宽度
+/// - 侧栏与主内容区分别独立绘制边界，并用单个动画控制器同步驱动宽度、位移与文字淡入淡出
+class _DesktopSidebarShell extends StatefulWidget {
+  const _DesktopSidebarShell({
+    required this.collapsed,
+    required this.sidebarBuilder,
+    required this.content,
+  });
+
+  final bool collapsed;
+  final Widget Function(BuildContext context, Animation<double> labelOpacity)
+      sidebarBuilder;
+  final Widget content;
+
+  @override
+  State<_DesktopSidebarShell> createState() => _DesktopSidebarShellState();
+}
+
+class _DesktopSidebarShellState extends State<_DesktopSidebarShell>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final CurvedAnimation _curved;
+  late final Animation<double> _labelOpacity;
+  late double _fromProgress;
+  late double _toProgress;
+  bool _isAnimating = false;
+
+  double get _currentProgress =>
+      lerpDouble(_fromProgress, _toProgress, _curved.value) ?? _toProgress;
+
+  double get _currentSidebarWidth =>
+      lerpDouble(
+        _kSidebarCollapsedWidth,
+        _kSidebarExpandedWidth,
+        _currentProgress,
+      ) ??
+      _kSidebarExpandedWidth;
+
+  double get _currentLabelOpacity =>
+      ((_currentProgress - 0.20) / 0.65).clamp(0.0, 1.0);
+
+  @override
+  void initState() {
+    super.initState();
+    _fromProgress = widget.collapsed ? 0.0 : 1.0;
+    _toProgress = _fromProgress;
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+      value: 1.0,
+    )..addStatusListener(_handleStatusChanged);
+    _curved = CurvedAnimation(
+      parent: _controller,
+      curve: Curves.easeOutCubic,
+    );
+    _labelOpacity = _MappedAnimation(
+      parent: _curved,
+      mapper: (_) => _currentLabelOpacity,
+    );
+  }
+
+  void _handleStatusChanged(AnimationStatus status) {
+    if (status == AnimationStatus.completed && _isAnimating) {
+      _fromProgress = _toProgress;
+      if (mounted) {
+        setState(() => _isAnimating = false);
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _DesktopSidebarShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.collapsed == widget.collapsed) return;
+
+    final target = widget.collapsed ? 0.0 : 1.0;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _controller.stop();
+      _fromProgress = target;
+      _toProgress = target;
+      _controller.value = 1.0;
+      _isAnimating = false;
+      return;
+    }
+
+    // 中途再次切换时从当前视觉位置平滑折返，不出现跳变
+    _fromProgress = _currentProgress;
+    _toProgress = target;
+    _isAnimating = true;
+    _controller.forward(from: 0.0);
+  }
+
+  @override
+  void dispose() {
+    _controller.removeStatusListener(_handleStatusChanged);
+    _curved.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final sidebarBody = widget.sidebarBuilder(context, _labelOpacity);
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final totalWidth = constraints.maxWidth;
+        final totalHeight = constraints.maxHeight;
+        final collapsedContentWidth = math.max(
+          0.0,
+          totalWidth - _kSidebarCollapsedWidth,
+        );
+        final expandedContentWidth = math.max(
+          0.0,
+          totalWidth - _kSidebarExpandedWidth,
+        );
+        final contentWidth = (_isAnimating || widget.collapsed)
+            ? collapsedContentWidth
+            : expandedContentWidth;
+
+        return ClipRect(
+          child: Stack(
+            clipBehavior: Clip.hardEdge,
+            children: [
+              Positioned.fill(
+                child: AnimatedBuilder(
+                  animation: _curved,
+                  child: Align(
+                    alignment: Alignment.topLeft,
+                    child: SizedBox(
+                      width: contentWidth,
+                      height: totalHeight,
+                      child: RepaintBoundary(child: widget.content),
+                    ),
+                  ),
+                  builder: (context, child) {
+                    return Transform.translate(
+                      offset: Offset(_currentSidebarWidth, 0),
+                      child: child,
+                    );
+                  },
+                ),
+              ),
+              Positioned(
+                left: 0,
+                top: 0,
+                bottom: 0,
+                child: RepaintBoundary(
+                  child: AnimatedBuilder(
+                    animation: _curved,
+                    child: sidebarBody,
+                    builder: (context, child) {
+                      return Container(
+                        width: _currentSidebarWidth,
+                        decoration: BoxDecoration(
+                          color: c.canvas,
+                          border: Border(right: BorderSide(color: c.hairline)),
+                        ),
+                        child: child,
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
 /// 固定左侧图标槽位行：收起/展开时图标严格原地不动，仅右侧文字平滑显隐展开。
 class _SidebarFixedSlotRow extends StatelessWidget {
   const _SidebarFixedSlotRow({
     required this.collapsed,
+    required this.labelOpacity,
     required this.height,
     required this.leading,
     required this.trailing,
   });
 
   final bool collapsed;
+  final Animation<double> labelOpacity;
   final double height;
   final Widget leading;
   final Widget trailing;
@@ -472,10 +696,8 @@ class _SidebarFixedSlotRow extends StatelessWidget {
                 Expanded(
                   child: IgnorePointer(
                     ignoring: collapsed,
-                    child: AnimatedOpacity(
-                      opacity: collapsed ? 0.0 : 1.0,
-                      duration: const Duration(milliseconds: 160),
-                      curve: Curves.easeOut,
+                    child: FadeTransition(
+                      opacity: labelOpacity,
                       child: Padding(
                         padding: const EdgeInsets.only(right: 10),
                         child: trailing,
@@ -496,6 +718,7 @@ class _CollapsibleSidebar extends StatelessWidget {
   const _CollapsibleSidebar({
     required this.index,
     required this.collapsed,
+    required this.labelOpacity,
     required this.connected,
     required this.confirmCount,
     required this.activeCount,
@@ -510,6 +733,7 @@ class _CollapsibleSidebar extends StatelessWidget {
 
   final int index;
   final bool collapsed;
+  final Animation<double> labelOpacity;
   final bool connected;
   final int confirmCount;
   final int activeCount;
@@ -524,186 +748,183 @@ class _CollapsibleSidebar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final width =
-        collapsed ? _kSidebarCollapsedWidth : _kSidebarExpandedWidth;
 
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOutCubic,
-      width: width,
-      decoration: BoxDecoration(
-        color: c.canvas,
-        border: Border(right: BorderSide(color: c.hairline)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // 品牌标识（图标原地锚定，展开仅显文字，与顶栏中心线严格齐平）
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              _kSidebarOuterPad,
-              10,
-              _kSidebarOuterPad,
-              12,
-            ),
-            child: _SidebarFixedSlotRow(
-              collapsed: collapsed,
-              height: 36,
-              leading: const QingyaBrandMark(size: 28),
-              trailing: Text(
-                '轻芽',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 15.5,
-                  fontWeight: FontWeight.w700,
-                  color: c.textPrimary,
-                  letterSpacing: -0.2,
-                ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 品牌标识（图标原地锚定，展开仅显文字，与顶栏中心线严格齐平）
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            _kSidebarOuterPad,
+            10,
+            _kSidebarOuterPad,
+            12,
+          ),
+          child: _SidebarFixedSlotRow(
+            collapsed: collapsed,
+            labelOpacity: labelOpacity,
+            height: 36,
+            leading: const QingyaBrandMark(size: 28),
+            trailing: Text(
+              '轻芽',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 15.5,
+                fontWeight: FontWeight.w700,
+                color: c.textPrimary,
+                letterSpacing: -0.2,
               ),
             ),
           ),
-          // 搜索触发条（图标原地锚定）
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              _kSidebarOuterPad,
-              0,
-              _kSidebarOuterPad,
-              14,
-            ),
-            child: Tooltip(
-              message: '快速搜索',
-              child: Material(
-                color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.78 : 0.9),
+        ),
+        // 搜索触发条（图标原地锚定）
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            _kSidebarOuterPad,
+            0,
+            _kSidebarOuterPad,
+            14,
+          ),
+          child: Tooltip(
+            message: '快速搜索',
+            child: Material(
+              color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.78 : 0.9),
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+              child: InkWell(
                 borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                  hoverColor: c.surfaceHover,
-                  onTap: onOpenCommandPalette,
-                  child: _SidebarFixedSlotRow(
-                    collapsed: collapsed,
-                    height: 36,
-                    leading: Icon(
-                      Icons.search_rounded,
-                      size: 17,
-                      color: c.textTertiary,
-                    ),
-                    trailing: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '搜索…',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              color: c.textTertiary,
-                            ),
+                hoverColor: c.surfaceHover,
+                onTap: onOpenCommandPalette,
+                child: _SidebarFixedSlotRow(
+                  collapsed: collapsed,
+                  labelOpacity: labelOpacity,
+                  height: 36,
+                  leading: Icon(
+                    Icons.search_rounded,
+                    size: 17,
+                    color: c.textTertiary,
+                  ),
+                  trailing: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '搜索…',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: c.textTertiary,
                           ),
                         ),
-                        const KbdChip(label: 'Ctrl K'),
-                      ],
-                    ),
+                      ),
+                      const KbdChip(label: 'Ctrl K'),
+                    ],
                   ),
                 ),
               ),
             ),
           ),
-          // 4 个核心主入口 + 次级调用记录
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: _kSidebarOuterPad),
-            child: Column(
-              children: [
-                for (var i = 0; i < _primaryDestinations.length; i++)
-                  _SidebarTile(
-                    destination: _primaryDestinations[i],
-                    selected: index == i,
-                    collapsed: collapsed,
-                    badgeCount: i == 1
-                        ? (confirmCount > 0 ? confirmCount : activeCount)
-                        : (i == 2 ? outdatedDevicesCount : 0),
-                    badgeColor: i == 1 && confirmCount > 0
-                        ? c.confirm
-                        : (i == 2 && outdatedDevicesCount > 0
-                            ? c.working
-                            : null),
-                    badgeSoft: i == 1 && confirmCount > 0
-                        ? c.confirmSoft
-                        : (i == 2 && outdatedDevicesCount > 0
-                            ? c.workingSoft
-                            : null),
-                    onTap: () => onTap(i),
-                  ),
-                const SizedBox(height: 8),
-                Divider(height: 1, indent: 6, endIndent: 6, color: c.divider),
-                const SizedBox(height: 8),
+        ),
+        // 4 个核心主入口 + 次级调用记录
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: _kSidebarOuterPad),
+          child: Column(
+            children: [
+              for (var i = 0; i < _primaryDestinations.length; i++)
                 _SidebarTile(
-                  destination: _secondaryDestinations[0],
-                  selected: index == 4,
+                  destination: _primaryDestinations[i],
+                  selected: index == i,
                   collapsed: collapsed,
-                  badgeCount: quotaAlertCount,
-                  badgeColor: quotaAlertCount > 0 ? c.confirm : null,
-                  badgeSoft: quotaAlertCount > 0 ? c.confirmSoft : null,
-                  onTap: () => onTap(4),
+                  labelOpacity: labelOpacity,
+                  badgeCount: i == 1
+                      ? (confirmCount > 0 ? confirmCount : activeCount)
+                      : (i == 2 ? outdatedDevicesCount : 0),
+                  badgeColor: i == 1 && confirmCount > 0
+                      ? c.confirm
+                      : (i == 2 && outdatedDevicesCount > 0
+                          ? c.working
+                          : null),
+                  badgeSoft: i == 1 && confirmCount > 0
+                      ? c.confirmSoft
+                      : (i == 2 && outdatedDevicesCount > 0
+                          ? c.workingSoft
+                          : null),
+                  onTap: () => onTap(i),
                 ),
-                _SidebarTile(
-                  destination: _secondaryDestinations[1],
-                  selected: index == 5,
+              const SizedBox(height: 8),
+              Divider(height: 1, indent: 6, endIndent: 6, color: c.divider),
+              const SizedBox(height: 8),
+              _SidebarTile(
+                destination: _secondaryDestinations[0],
+                selected: index == 4,
+                collapsed: collapsed,
+                labelOpacity: labelOpacity,
+                badgeCount: quotaAlertCount,
+                badgeColor: quotaAlertCount > 0 ? c.confirm : null,
+                badgeSoft: quotaAlertCount > 0 ? c.confirmSoft : null,
+                onTap: () => onTap(4),
+              ),
+              _SidebarTile(
+                destination: _secondaryDestinations[1],
+                selected: index == 5,
+                collapsed: collapsed,
+                labelOpacity: labelOpacity,
+                badgeCount: 0,
+                onTap: () => onTap(5),
+              ),
+            ],
+          ),
+        ),
+        const Spacer(),
+        // 底部：设置入口 + 异常态提示行
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            _kSidebarOuterPad,
+            6,
+            _kSidebarOuterPad,
+            12,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _SidebarTile(
+                destination: _secondaryDestinations[2],
+                selected: index == 6,
+                collapsed: collapsed,
+                labelOpacity: labelOpacity,
+                badgeCount: 0,
+                onTap: () => onTap(6),
+              ),
+              if (!connected) ...[
+                const SizedBox(height: 6),
+                _SidebarStatusNotice(
                   collapsed: collapsed,
-                  badgeCount: 0,
-                  onTap: () => onTap(5),
+                  labelOpacity: labelOpacity,
+                  dotColor: c.confirm,
+                  label: '服务未连接，点击重试',
+                  tooltip: '服务连接已断开，点击重试',
+                  onTap: onRefreshServer,
                 ),
               ],
-            ),
-          ),
-          const Spacer(),
-          // 底部：设置入口 + 异常态提示行
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              _kSidebarOuterPad,
-              6,
-              _kSidebarOuterPad,
-              12,
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _SidebarTile(
-                  destination: _secondaryDestinations[2],
-                  selected: index == 6,
+              if (isDesktopMonitorSupported &&
+                  (!desktopMonitor.running ||
+                      (desktopMonitor.lastError ?? '').isNotEmpty)) ...[
+                const SizedBox(height: 6),
+                _SidebarStatusNotice(
                   collapsed: collapsed,
-                  badgeCount: 0,
-                  onTap: () => onTap(6),
+                  labelOpacity: labelOpacity,
+                  dotColor: (desktopMonitor.lastError ?? '').isNotEmpty
+                      ? c.confirm
+                      : c.working,
+                  label: desktopMonitor.statusLabel,
+                  tooltip: '本机采集：${desktopMonitor.statusLabel}',
+                  onTap: onTapDesktopMonitor,
                 ),
-                if (!connected) ...[
-                  const SizedBox(height: 6),
-                  _SidebarStatusNotice(
-                    collapsed: collapsed,
-                    dotColor: c.confirm,
-                    label: '服务未连接，点击重试',
-                    tooltip: '服务连接已断开，点击重试',
-                    onTap: onRefreshServer,
-                  ),
-                ],
-                if (isDesktopMonitorSupported &&
-                    (!desktopMonitor.running ||
-                        (desktopMonitor.lastError ?? '').isNotEmpty)) ...[
-                  const SizedBox(height: 6),
-                  _SidebarStatusNotice(
-                    collapsed: collapsed,
-                    dotColor: (desktopMonitor.lastError ?? '').isNotEmpty
-                        ? c.confirm
-                        : c.working,
-                    label: desktopMonitor.statusLabel,
-                    tooltip: '本机采集：${desktopMonitor.statusLabel}',
-                    onTap: onTapDesktopMonitor,
-                  ),
-                ],
               ],
-            ),
+            ],
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }
@@ -711,6 +932,7 @@ class _CollapsibleSidebar extends StatelessWidget {
 class _SidebarStatusNotice extends StatelessWidget {
   const _SidebarStatusNotice({
     required this.collapsed,
+    required this.labelOpacity,
     required this.dotColor,
     required this.label,
     required this.tooltip,
@@ -718,6 +940,7 @@ class _SidebarStatusNotice extends StatelessWidget {
   });
 
   final bool collapsed;
+  final Animation<double> labelOpacity;
   final Color dotColor;
   final String label;
   final String tooltip;
@@ -736,6 +959,7 @@ class _SidebarStatusNotice extends StatelessWidget {
           onTap: onTap,
           child: _SidebarFixedSlotRow(
             collapsed: collapsed,
+            labelOpacity: labelOpacity,
             height: 34,
             leading: Container(
               width: 7,
@@ -767,6 +991,7 @@ class _SidebarTile extends StatelessWidget {
     required this.destination,
     required this.selected,
     required this.collapsed,
+    required this.labelOpacity,
     required this.badgeCount,
     this.badgeColor,
     this.badgeSoft,
@@ -776,6 +1001,7 @@ class _SidebarTile extends StatelessWidget {
   final _NavDestination destination;
   final bool selected;
   final bool collapsed;
+  final Animation<double> labelOpacity;
   final int badgeCount;
   final Color? badgeColor;
   final Color? badgeSoft;
@@ -801,6 +1027,7 @@ class _SidebarTile extends StatelessWidget {
           onTap: onTap,
           child: _SidebarFixedSlotRow(
             collapsed: collapsed,
+            labelOpacity: labelOpacity,
             height: 38,
             leading: Stack(
               clipBehavior: Clip.none,
