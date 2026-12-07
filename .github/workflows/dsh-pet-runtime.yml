@@ -1,0 +1,132 @@
+name: Build dsh-pet Runtime
+
+# 基于 MIT 协议构建带 standalone-runtime.json 落盘补丁的 dsh-pet 绿色运行时包。
+# 独立于主应用 Release，通过 workflow_dispatch 或推送 pet-runtime-v* 标签触发。
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "上游 PC2005-cloud/dsh-pet 版本标签（如 v0.4.12）"
+        required: true
+        default: "v0.4.12"
+      release_tag:
+        description: "发布标签（留空默认 pet-runtime-<upstream_tag>）"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "pet-runtime-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-meta:
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.meta.outputs.upstream_tag }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - id: meta
+        shell: bash
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            rel="${GITHUB_REF_NAME}"
+            up="${rel#pet-runtime-}"
+          else
+            up="${{ inputs.upstream_tag }}"
+            rel="${{ inputs.release_tag }}"
+            if [ -z "$rel" ]; then
+              rel="pet-runtime-${up}"
+            fi
+          fi
+          echo "upstream_tag=${up}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${rel}" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: resolve-meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - name: Build patched Linux runtime
+        run: |
+          bash scripts/dsh-pet/build-runtime.sh "${{ needs.resolve-meta.outputs.upstream_tag }}" linux "$GITHUB_WORKSPACE/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pet-runtime-linux
+          path: out/dsh-pet-runtime-linux-amd64.tar.gz*
+
+  build-windows:
+    needs: resolve-meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - name: Clone, patch, build, and pack Windows runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $up = "${{ needs.resolve-meta.outputs.upstream_tag }}"
+          $work = Join-Path $env:RUNNER_TEMP "dsh-pet-build"
+          $out = Join-Path $env:GITHUB_WORKSPACE "out"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          git clone --depth 1 --branch $up https://github.com/PC2005-cloud/dsh-pet.git $work
+          $pkg = Join-Path $work "dsh-pet"
+          node scripts/dsh-pet/apply-patch.mjs $pkg
+          Push-Location $pkg
+          try {
+            pnpm install --frozen-lockfile
+            pnpm run bundle
+            pnpm run build:desktop-core
+            pnpm run typecheck
+            $env:DSH_PET_ALLOW_ELECTRON_DOWNLOAD = "1"
+            npm run dist -- win32
+            $unpacked = Join-Path $pkg "dist-app\win-unpacked"
+            Copy-Item (Join-Path $work "LICENSE") (Join-Path $unpacked "LICENSE.dsh-pet")
+            $zipPath = Join-Path $out "dsh-pet-runtime-windows-amd64.zip"
+            Compress-Archive -Path "$unpacked\*" -DestinationPath $zipPath -Force
+          } finally {
+            Pop-Location
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pet-runtime-windows
+          path: out/dsh-pet-runtime-windows-amd64.zip
+
+  publish:
+    needs: [resolve-meta, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Assemble release assets and checksums
+        run: |
+          mkdir -p release
+          cp artifacts/pet-runtime-linux/dsh-pet-runtime-linux-amd64.tar.gz release/
+          cp artifacts/pet-runtime-windows/dsh-pet-runtime-windows-amd64.zip release/
+          (cd release && sha256sum dsh-pet-runtime-* > sha256sums.txt)
+          cat release/sha256sums.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-meta.outputs.release_tag }}
+          name: "dsh-pet Runtime (${{ needs.resolve-meta.outputs.upstream_tag }})"
+          prerelease: true
+          body: |
+            基于 MIT 协议的上游 `PC2005-cloud/dsh-pet` `${{ needs.resolve-meta.outputs.upstream_tag }}` 构建，仅增加独立应用模式落盘 `standalone-runtime.json` 与 `/shutdown` 优雅停机最小补丁，供轻芽桌面端一键托管使用。
+          files: |
+            release/dsh-pet-runtime-linux-amd64.tar.gz
+            release/dsh-pet-runtime-windows-amd64.zip
+            release/sha256sums.txt

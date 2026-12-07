@@ -34,6 +34,12 @@ class SettingsStore extends StateNotifier<AppSettings> {
   static const _kThemeMode = 'theme_mode';
   static const _kColorPreset = 'color_preset';
   static const _kIsland = 'island_enabled';
+  static const _kPresenterMode = 'desktop_presenter_mode';
+  static const _kPetTargetId = 'dsh_pet_target_id';
+  static const _kPetCustomEndpoint = 'dsh_pet_custom_endpoint';
+  static const _kWebhookEnabled = 'local_webhook_enabled';
+  static const _kWebhookUrl = 'local_webhook_url';
+  static const _kWebhookToken = 'local_webhook_token';
   static const _kDesktopMonitor = 'desktop_monitor_enabled';
 
   NotificationLevel _readLevel(
@@ -102,7 +108,18 @@ class SettingsStore extends StateNotifier<AppSettings> {
       demoMode: _prefs.getBool(_kDemo) ?? false,
       themeMode: AppThemeMode.fromStorage(_prefs.getString(_kThemeMode)),
       colorPreset: AppColorPreset.fromStorage(_prefs.getString(_kColorPreset)),
-      islandEnabled: _prefs.getBool(_kIsland) ?? true,
+      desktopPresenterMode: DesktopPresenterMode.fromStorage(
+        _prefs.getString(_kPresenterMode),
+        legacyIslandEnabled: _prefs.getBool(_kIsland) ?? true,
+      ),
+      dshPetTargetId: (_prefs.getString(_kPetTargetId) ?? 'main').trim().isEmpty
+          ? 'main'
+          : (_prefs.getString(_kPetTargetId) ?? 'main').trim(),
+      dshPetCustomEndpoint:
+          (_prefs.getString(_kPetCustomEndpoint) ?? '').trim(),
+      localWebhookEnabled: _prefs.getBool(_kWebhookEnabled) ?? false,
+      localWebhookUrl: (_prefs.getString(_kWebhookUrl) ?? '').trim(),
+      localWebhookToken: (_prefs.getString(_kWebhookToken) ?? '').trim(),
       desktopMonitorEnabled: _prefs.getBool(_kDesktopMonitor) ?? true,
     );
     unawaited(MonitorBridge.apply(state));
@@ -138,9 +155,25 @@ class SettingsStore extends StateNotifier<AppSettings> {
     await _prefs.setInt(_kDndEnd, next.notifyDndEndMinute.clamp(0, 1439));
     await _prefs.setBool(_kDndAllowConfirm, next.notifyDndAllowConfirm);
     await _prefs.setBool(_kDemo, next.demoMode);
+    final cleanedPetId = next.dshPetTargetId.trim().isEmpty
+        ? 'main'
+        : next.dshPetTargetId.trim();
+    final cleanedPetEndpoint = next.dshPetCustomEndpoint.trim();
+    final cleanedWebhookUrl = next.localWebhookUrl.trim();
+    final cleanedWebhookToken = next.localWebhookToken.trim();
+
     await _prefs.setString(_kThemeMode, next.themeMode.storageValue);
     await _prefs.setString(_kColorPreset, next.colorPreset.storageValue);
     await _prefs.setBool(_kIsland, next.islandEnabled);
+    await _prefs.setString(
+      _kPresenterMode,
+      next.desktopPresenterMode.storageValue,
+    );
+    await _prefs.setString(_kPetTargetId, cleanedPetId);
+    await _prefs.setString(_kPetCustomEndpoint, cleanedPetEndpoint);
+    await _prefs.setBool(_kWebhookEnabled, next.localWebhookEnabled);
+    await _prefs.setString(_kWebhookUrl, cleanedWebhookUrl);
+    await _prefs.setString(_kWebhookToken, cleanedWebhookToken);
     await _prefs.setBool(_kDesktopMonitor, next.desktopMonitorEnabled);
     state = next.copyWith(
       baseUrl: next.baseUrl.trim(),
@@ -149,6 +182,10 @@ class SettingsStore extends StateNotifier<AppSettings> {
       notifyMutedAgents: cleanedAgents,
       notifyDndStartMinute: next.notifyDndStartMinute.clamp(0, 1439),
       notifyDndEndMinute: next.notifyDndEndMinute.clamp(0, 1439),
+      dshPetTargetId: cleanedPetId,
+      dshPetCustomEndpoint: cleanedPetEndpoint,
+      localWebhookUrl: cleanedWebhookUrl,
+      localWebhookToken: cleanedWebhookToken,
     );
     await MonitorBridge.apply(state);
     await DesktopMonitorController.instance.apply(state);

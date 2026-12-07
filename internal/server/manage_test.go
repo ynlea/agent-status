@@ -221,7 +221,17 @@ func TestReleaseProxyLocalDirAndChecksum(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(srcDir, "qingya-android-release.apk"), apkPayload, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(srcDir, "sha256sums.txt"), []byte(sumHex+"  agent-status-monitor-linux-amd64\n"+apkSumHex+"  qingya-android-release.apk\n"), 0o644); err != nil {
+	petPayload := []byte("fake-dsh-pet-runtime-zip")
+	petSumArr := sha256.Sum256(petPayload)
+	petSumHex := hex.EncodeToString(petSumArr[:])
+	if err := os.WriteFile(filepath.Join(srcDir, "dsh-pet-runtime-windows-amd64.zip"), petPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sha256sums.txt"), []byte(
+		sumHex+"  agent-status-monitor-linux-amd64\n"+
+			apkSumHex+"  qingya-android-release.apk\n"+
+			petSumHex+"  dsh-pet-runtime-windows-amd64.zip\n",
+	), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -256,6 +266,9 @@ func TestReleaseProxyLocalDirAndChecksum(t *testing.T) {
 	if info.Notes == "" || len(info.AppAssets) != 1 || info.AppAssets[0].OS != "android" || info.AppAssets[0].SHA256 != apkSumHex {
 		t.Fatalf("unexpected app assets/notes: %+v", info)
 	}
+	if len(info.PetAssets) != 1 || info.PetAssets[0].OS != "windows" || info.PetAssets[0].SHA256 != petSumHex {
+		t.Fatalf("unexpected pet assets: %+v", info.PetAssets)
+	}
 
 	// 1.5 客户端 APK 本地镜像下载验证
 	apkReq, _ := http.NewRequest(http.MethodGet, ts.URL+info.AppAssets[0].ProxyPath, nil)
@@ -268,6 +281,19 @@ func TestReleaseProxyLocalDirAndChecksum(t *testing.T) {
 	apkRes.Body.Close()
 	if apkRes.StatusCode != http.StatusOK || !bytes.Equal(apkGot, apkPayload) || apkRes.Header.Get("X-Content-SHA256") != apkSumHex {
 		t.Fatalf("apk download failed: status=%d sha=%q", apkRes.StatusCode, apkRes.Header.Get("X-Content-SHA256"))
+	}
+
+	// 1.6 桌宠运行时绿色包代理下载与哈希校验
+	petReq, _ := http.NewRequest(http.MethodGet, ts.URL+info.PetAssets[0].ProxyPath, nil)
+	petReq.Header.Set("Authorization", "Bearer rel-key")
+	petRes, err := http.DefaultClient.Do(petReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	petGot, _ := io.ReadAll(petRes.Body)
+	petRes.Body.Close()
+	if petRes.StatusCode != http.StatusOK || !bytes.Equal(petGot, petPayload) || petRes.Header.Get("X-Content-SHA256") != petSumHex {
+		t.Fatalf("pet runtime download failed: status=%d sha=%q", petRes.StatusCode, petRes.Header.Get("X-Content-SHA256"))
 	}
 
 	// 2. /api/v1/releases/download 校验哈希与缓存落盘

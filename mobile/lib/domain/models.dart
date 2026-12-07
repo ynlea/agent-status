@@ -314,6 +314,51 @@ enum NotificationLevel {
       };
 }
 
+/// 桌面端关闭主窗口后的常驻展示形态（互斥三选一）。
+enum DesktopPresenterMode {
+  island,
+  dshPet,
+  tray;
+
+  String get storageValue => switch (this) {
+        DesktopPresenterMode.island => 'island',
+        DesktopPresenterMode.dshPet => 'dsh_pet',
+        DesktopPresenterMode.tray => 'tray',
+      };
+
+  String get labelZh => switch (this) {
+        DesktopPresenterMode.island => '灵动岛',
+        DesktopPresenterMode.dshPet => '桌宠',
+        DesktopPresenterMode.tray => '仅托盘',
+      };
+
+  String get descriptionZh => switch (this) {
+        DesktopPresenterMode.island => '关闭主窗口后收起为屏幕顶部状态胶囊',
+        DesktopPresenterMode.dshPet => '关闭主窗口后隐藏至托盘，由桌面宠物动画与气泡展示状态',
+        DesktopPresenterMode.tray => '关闭主窗口后仅隐藏至系统托盘，不展示浮窗或桌宠',
+      };
+
+  static DesktopPresenterMode fromStorage(
+    String? raw, {
+    bool legacyIslandEnabled = true,
+  }) {
+    switch ((raw ?? '').trim().toLowerCase()) {
+      case 'island':
+        return DesktopPresenterMode.island;
+      case 'dsh_pet':
+      case 'pet':
+        return DesktopPresenterMode.dshPet;
+      case 'tray':
+      case 'none':
+        return DesktopPresenterMode.tray;
+      default:
+        return legacyIslandEnabled
+            ? DesktopPresenterMode.island
+            : DesktopPresenterMode.tray;
+    }
+  }
+}
+
 class AppSettings {
   const AppSettings({
     this.baseUrl = '',
@@ -332,7 +377,12 @@ class AppSettings {
     this.demoMode = false,
     this.themeMode = AppThemeMode.system,
     this.colorPreset = AppColorPreset.neutral,
-    this.islandEnabled = true,
+    this.desktopPresenterMode = DesktopPresenterMode.island,
+    this.dshPetTargetId = 'main',
+    this.dshPetCustomEndpoint = '',
+    this.localWebhookEnabled = false,
+    this.localWebhookUrl = '',
+    this.localWebhookToken = '',
     this.desktopMonitorEnabled = true,
   });
 
@@ -368,11 +418,27 @@ class AppSettings {
   final AppThemeMode themeMode;
   final AppColorPreset colorPreset;
 
-  /// Windows 灵动岛总开关。
-  final bool islandEnabled;
+  /// 桌面端关闭主窗口后的常驻展示形态（灵动岛 / 桌宠 / 仅托盘）。
+  final DesktopPresenterMode desktopPresenterMode;
+
+  /// `dsh-pet` 目标宠物标识（默认 main）。
+  final String dshPetTargetId;
+
+  /// 可选外部 `dsh-pet` 服务地址（留空则走轻芽托管绿色包自动建连）。
+  final String dshPetCustomEndpoint;
+
+  /// 标准本地事件推送（Webhook）开关、目标地址与可选令牌。
+  final bool localWebhookEnabled;
+  final String localWebhookUrl;
+  final String localWebhookToken;
 
   /// 桌面端（Windows / Linux）内置监测端进程托管开关。
   final bool desktopMonitorEnabled;
+
+  /// 兼容旧判断：仅在灵动岛常驻模式下启用灵动岛。
+  bool get islandEnabled => desktopPresenterMode == DesktopPresenterMode.island;
+
+  bool get dshPetEnabled => desktopPresenterMode == DesktopPresenterMode.dshPet;
 
   bool get notifyConfirm => notifyConfirmLevel.isEnabled;
   bool get notifyWorking => notifyWorkingLevel.isEnabled;
@@ -452,7 +518,13 @@ class AppSettings {
     bool? demoMode,
     AppThemeMode? themeMode,
     AppColorPreset? colorPreset,
+    DesktopPresenterMode? desktopPresenterMode,
     bool? islandEnabled,
+    String? dshPetTargetId,
+    String? dshPetCustomEndpoint,
+    bool? localWebhookEnabled,
+    String? localWebhookUrl,
+    String? localWebhookToken,
     bool? desktopMonitorEnabled,
   }) {
     NotificationLevel resolveLevel(
@@ -503,7 +575,19 @@ class AppSettings {
       demoMode: demoMode ?? this.demoMode,
       themeMode: themeMode ?? this.themeMode,
       colorPreset: colorPreset ?? this.colorPreset,
-      islandEnabled: islandEnabled ?? this.islandEnabled,
+      desktopPresenterMode: desktopPresenterMode ??
+          (islandEnabled == null
+              ? this.desktopPresenterMode
+              : (islandEnabled
+                  ? DesktopPresenterMode.island
+                  : (this.desktopPresenterMode == DesktopPresenterMode.dshPet
+                      ? DesktopPresenterMode.dshPet
+                      : DesktopPresenterMode.tray))),
+      dshPetTargetId: dshPetTargetId ?? this.dshPetTargetId,
+      dshPetCustomEndpoint: dshPetCustomEndpoint ?? this.dshPetCustomEndpoint,
+      localWebhookEnabled: localWebhookEnabled ?? this.localWebhookEnabled,
+      localWebhookUrl: localWebhookUrl ?? this.localWebhookUrl,
+      localWebhookToken: localWebhookToken ?? this.localWebhookToken,
       desktopMonitorEnabled:
           desktopMonitorEnabled ?? this.desktopMonitorEnabled,
     );

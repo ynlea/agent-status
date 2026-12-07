@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/desktop/island_controller.dart';
 import '../../data/desktop/island_models.dart';
+import '../../data/desktop/presenter/presentation_coordinator.dart';
 import '../../data/desktop/tray_controller.dart';
 import '../../data/desktop/window_controller.dart';
 import '../../domain/models.dart';
@@ -37,6 +38,9 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
   @override
   void initState() {
     super.initState();
+    if (isDesktopPresenterSupported) {
+      ref.read(desktopPresentationCoordinatorProvider);
+    }
     if (!isQingyaDesktop) return;
     _mode = QingyaWindowController.instance.mode;
     _closeSub = QingyaWindowController.instance.closeRequested.listen((_) {
@@ -49,7 +53,9 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
   }
 
   Future<void> _onClose() async {
-    await ref.read(islandControllerProvider.notifier).onMainCloseRequested();
+    await ref
+        .read(desktopPresentationCoordinatorProvider.notifier)
+        .handleMainCloseRequested();
   }
 
   @override

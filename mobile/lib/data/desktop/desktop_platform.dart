@@ -13,6 +13,10 @@ bool get isDesktopMonitorSupported {
       defaultTargetPlatform == TargetPlatform.linux;
 }
 
+/// 支持桌面展示插件（桌宠 / 本地推送等）的平台。
+bool get isDesktopPresenterSupported =>
+    isQingyaDesktop || isDesktopMonitorSupported;
+
 /// 主从分栏断点：内容区宽度（逻辑像素）。
 const double kDesktopMasterDetailBreakpoint = 900;
 

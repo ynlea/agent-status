@@ -1,0 +1,174 @@
+name: Windows Preview Build
+
+# 特性分支云端试编：仅产出 Windows 安装包与补丁桌宠绿色包产物，不创建正式 Release。
+on:
+  push:
+    branches:
+      - "feat/**"
+  workflow_dispatch:
+    inputs:
+      pet_upstream_tag:
+        description: "上游 dsh-pet 版本标签"
+        required: false
+        default: "v0.4.12"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-app:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Windows monitor binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\dist\go-binaries" | Out-Null
+          $ver = "preview-$($env:GITHUB_SHA.Substring(0, 7))"
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -trimpath -ldflags="-s -w -X github.com/ynlea/agent-status/pkg/buildinfo.Version=$ver" `
+            -o "$env:GITHUB_WORKSPACE\dist\go-binaries\agent-status-monitor-windows-amd64.exe" ./cmd/monitor
+          Get-ChildItem "$env:GITHUB_WORKSPACE\dist\go-binaries"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Flutter pub get & tests
+        working-directory: mobile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          flutter pub get
+          flutter test
+
+      - name: Build Windows release
+        working-directory: mobile
+        env:
+          BUILD_NO: ${{ github.run_number }}
+          FLUTTER_ENGINE_SWITCHES: "1"
+          FLUTTER_ENGINE_SWITCH_1: "enable-impeller=false"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          flutter config --enable-windows-desktop
+          $pubspec = Get-Content pubspec.yaml -Raw
+          if ($pubspec -match '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)') {
+            $ver = $Matches[1]
+          } else {
+            $ver = "0.7.4"
+          }
+          echo "APP_VERSION=$ver" >> $env:GITHUB_ENV
+          flutter build windows --release --build-name="$ver" --build-number="$env:BUILD_NO"
+
+      - name: Bundle Windows monitor executable
+        working-directory: mobile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $src = "$env:GITHUB_WORKSPACE\dist\go-binaries\agent-status-monitor-windows-amd64.exe"
+          $dstDir = "build\windows\x64\runner\Release\bin"
+          New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+          Copy-Item -Force $src (Join-Path $dstDir "agent-status-monitor.exe")
+          Get-ChildItem $dstDir
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+
+      - name: Package setup.exe
+        working-directory: mobile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { throw "ISCC not found" }
+          & $iscc "/DMyAppVersion=$env:APP_VERSION" "scripts\qingya_windows.iss"
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\dist\flutter" | Out-Null
+          Copy-Item -Force "build\windows\qingya-windows-setup.exe" `
+            "$env:GITHUB_WORKSPACE\dist\flutter\qingya-windows-setup.exe"
+          Get-ChildItem "$env:GITHUB_WORKSPACE\dist\flutter"
+
+      - name: Upload Windows preview installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: qingya-windows-preview-setup
+          path: dist/flutter/qingya-windows-setup.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  build-windows-pet-runtime:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Build patched Windows dsh-pet runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $up = "${{ github.event.inputs.pet_upstream_tag }}"
+          if ([string]::IsNullOrWhiteSpace($up)) { $up = "v0.4.12" }
+          $work = Join-Path $env:RUNNER_TEMP "dsh-pet-preview"
+          $out = Join-Path $env:GITHUB_WORKSPACE "dist\pet-runtime"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          git clone --depth 1 --branch $up https://github.com/PC2005-cloud/dsh-pet.git $work
+          $pkg = Join-Path $work "dsh-pet"
+          node scripts/dsh-pet/apply-patch.mjs $pkg
+          Push-Location $pkg
+          try {
+            pnpm install --frozen-lockfile
+            pnpm run bundle
+            pnpm run build:desktop-core
+            pnpm run typecheck
+            $env:DSH_PET_ALLOW_ELECTRON_DOWNLOAD = "1"
+            npm run dist -- win32
+            $unpacked = Join-Path $pkg "dist-app\win-unpacked"
+            Copy-Item (Join-Path $work "LICENSE") (Join-Path $unpacked "LICENSE.dsh-pet")
+            $zipPath = Join-Path $out "dsh-pet-runtime-windows-amd64.zip"
+            Compress-Archive -Path "$unpacked\*" -DestinationPath $zipPath -Force
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLower()
+            "$hash  dsh-pet-runtime-windows-amd64.zip" | Set-Content -Encoding ascii (Join-Path $out "sha256sums.txt")
+          } finally {
+            Pop-Location
+          }
+          Get-ChildItem $out
+
+      - name: Upload patched Windows dsh-pet runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-pet-runtime-windows-preview
+          path: dist/pet-runtime/*
+          retention-days: 7
+          if-no-files-found: error

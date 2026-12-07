@@ -8,6 +8,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'desktop_monitor.dart';
 import 'desktop_platform.dart';
+import 'pet/dsh_pet_runtime.dart';
 import 'window_controller.dart';
 
 /// 系统托盘：显示主窗口 / 退出。Windows 必须使用 .ico。
@@ -106,7 +107,12 @@ class TrayController with TrayListener {
   }
 
   Future<void> quit() async {
-    await DesktopMonitorController.instance.stop();
+    await Future.wait([
+      DesktopMonitorController.instance.stop(),
+      DshPetRuntimeManager.instance
+          .stop()
+          .timeout(const Duration(seconds: 3), onTimeout: () {}),
+    ]);
     await dispose();
     await QingyaWindowController.instance.quitApp();
     exit(0);

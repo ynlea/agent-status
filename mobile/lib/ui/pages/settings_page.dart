@@ -7,6 +7,9 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_platform.dart';
+import '../../data/desktop/pet/dsh_pet_runtime.dart';
+import '../../data/desktop/presenter/local_webhook_sink.dart';
+import '../../data/desktop/presenter/presentation_coordinator.dart';
 import '../../data/desktop/tray_controller.dart';
 import '../../data/monitor/monitor_bridge.dart';
 import '../../data/prefs/package_info_provider.dart';
@@ -36,6 +39,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   String _monitorStatus = MonitorBridge.lastStatus;
   DesktopMonitorState _desktopMonitor = DesktopMonitorController.instance.state;
   StreamSubscription<DesktopMonitorState>? _desktopMonitorSub;
+  DshPetRuntimeState _petRuntime = DshPetRuntimeManager.instance.state;
+  StreamSubscription<DshPetRuntimeState>? _petRuntimeSub;
+  LocalWebhookStatus _webhookStatus = const LocalWebhookStatus();
+  StreamSubscription<LocalWebhookStatus>? _webhookStatusSub;
+  bool _testingPetBubble = false;
   final _updater = AppUpdateService();
   bool _checkingUpdate = false;
   bool _downloading = false;
@@ -66,15 +74,314 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       if (!mounted) return;
       setState(() => _desktopMonitor = next);
     });
+    _petRuntimeSub = DshPetRuntimeManager.instance.stateStream.listen((next) {
+      if (!mounted) return;
+      setState(() => _petRuntime = next);
+    });
+    final webhookSink =
+        ref.read(desktopPresentationCoordinatorProvider.notifier).webhookSink;
+    _webhookStatus = webhookSink.status;
+    _webhookStatusSub = webhookSink.statusStream.listen((next) {
+      if (!mounted) return;
+      setState(() => _webhookStatus = next);
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _refreshMonitorLabel();
+      unawaited(
+        DshPetRuntimeManager.instance.refreshStatus(ref.read(settingsProvider)),
+      );
     });
   }
 
   @override
   void dispose() {
     unawaited(_desktopMonitorSub?.cancel() ?? Future.value());
+    unawaited(_petRuntimeSub?.cancel() ?? Future.value());
+    unawaited(_webhookStatusSub?.cancel() ?? Future.value());
     super.dispose();
+  }
+
+  Future<void> _installAndStartPet() async {
+    final settings = ref.read(settingsProvider);
+    final ok = await DshPetRuntimeManager.instance.installRuntime(
+      settings: settings,
+    );
+    if (!mounted) return;
+    if (ok && ref.read(settingsProvider).dshPetEnabled) {
+      await ref
+          .read(desktopPresentationCoordinatorProvider.notifier)
+          .refreshPetConnection();
+    }
+  }
+
+  Future<void> _startOrRestartPet({bool restart = false}) async {
+    final settings = ref.read(settingsProvider);
+    if (restart) {
+      await DshPetRuntimeManager.instance.restart(settings);
+    } else {
+      await DshPetRuntimeManager.instance.ensureStarted(settings);
+    }
+    if (!mounted) return;
+    await ref
+        .read(desktopPresentationCoordinatorProvider.notifier)
+        .refreshPetConnection();
+  }
+
+  Future<void> _testPetBubble() async {
+    if (_testingPetBubble) return;
+    setState(() => _testingPetBubble = true);
+    try {
+      final ok = await ref
+          .read(desktopPresentationCoordinatorProvider.notifier)
+          .sendPetTestBubble();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(ok ? '已向桌宠发送测试气泡' : '发送失败，请先启动或连接桌宠'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _testingPetBubble = false);
+    }
+  }
+
+  Future<void> _showPetAdvancedSheet({
+    required AppSettings settings,
+    required Future<void> Function(AppSettings next) saveLocal,
+  }) async {
+    final petIdCtrl = TextEditingController(text: settings.dshPetTargetId);
+    final endpointCtrl =
+        TextEditingController(text: settings.dshPetCustomEndpoint);
+    try {
+      await showQingyaAdaptiveSheet<void>(
+        context: context,
+        desktopMaxWidth: 460,
+        builder: (ctx) {
+          final c = ctx.qingya;
+          return SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 10, 20, 22),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '桌宠高级配置',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    color: c.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '留空外部地址时由轻芽一键托管补丁绿色包；如本机已运行桌宠服务，也可填本地地址直连。',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: c.textTertiary,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: petIdCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '目标宠物 ID',
+                    hintText: 'main',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: endpointCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '外部桌宠地址（可选）',
+                    hintText: '留空使用内置托管，例如 http://127.0.0.1:3080',
+                  ),
+                ),
+                const SizedBox(height: 16),
+                FilledButton(
+                  onPressed: () {
+                    final nextPetId = petIdCtrl.text.trim().isEmpty
+                        ? 'main'
+                        : petIdCtrl.text.trim();
+                    final nextEndpoint = endpointCtrl.text.trim();
+                    Navigator.of(ctx).pop();
+                    unawaited(() async {
+                      await saveLocal(
+                        settings.copyWith(
+                          dshPetTargetId: nextPetId,
+                          dshPetCustomEndpoint: nextEndpoint,
+                        ),
+                      );
+                      await DshPetRuntimeManager.instance.refreshStatus(
+                        ref.read(settingsProvider),
+                      );
+                      await ref
+                          .read(desktopPresentationCoordinatorProvider.notifier)
+                          .refreshPetConnection();
+                    }());
+                  },
+                  child: const Text('保存配置'),
+                ),
+              ],
+            ),
+          );
+        },
+      );
+    } finally {
+      petIdCtrl.dispose();
+      endpointCtrl.dispose();
+    }
+  }
+
+  Future<void> _showLocalWebhookSheet({
+    required AppSettings settings,
+    required Future<void> Function(AppSettings next) saveLocal,
+  }) async {
+    final urlCtrl = TextEditingController(text: settings.localWebhookUrl);
+    final tokenCtrl = TextEditingController(text: settings.localWebhookToken);
+    String? testFeedback;
+    bool? testOk;
+    var sendingTest = false;
+    try {
+      await showQingyaAdaptiveSheet<void>(
+        context: context,
+        desktopMaxWidth: 480,
+        builder: (ctx) {
+          return StatefulBuilder(
+            builder: (ctx, setModalState) {
+              final c = ctx.qingya;
+              final rawUrl = urlCtrl.text.trim();
+              final parsed = LocalWebhookConfig.parseValidUri(rawUrl);
+              final nonLoopback =
+                  parsed != null && !LocalWebhookConfig.isLoopbackUrl(rawUrl);
+              return SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(20, 10, 20, 22),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      '标准本地事件推送',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '状态快照变更与强提醒播报将以 JSON 格式通过 HTTP POST 推送至目标地址（协议见 docs/local-plugin-protocol.md）。',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: c.textTertiary,
+                        height: 1.45,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: urlCtrl,
+                      onChanged: (_) => setModalState(() {}),
+                      decoration: const InputDecoration(
+                        labelText: '接收地址',
+                        hintText: 'http://127.0.0.1:18765/events',
+                      ),
+                    ),
+                    if (nonLoopback) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        '提示：当前地址不是本机回环地址，请确认接收端可信。',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: c.working,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: tokenCtrl,
+                      obscureText: true,
+                      decoration: const InputDecoration(
+                        labelText: '访问令牌（可选）',
+                        hintText: '填写后将以 Bearer Token 附带在请求头',
+                      ),
+                    ),
+                    if (testFeedback != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        testFeedback!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: (testOk ?? false) ? c.done : c.confirm,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 16),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: sendingTest
+                                ? null
+                                : () async {
+                                    setModalState(() {
+                                      sendingTest = true;
+                                      testFeedback = '正在发送测试事件…';
+                                      testOk = null;
+                                    });
+                                    final res = await ref
+                                        .read(
+                                          desktopPresentationCoordinatorProvider
+                                              .notifier,
+                                        )
+                                        .sendWebhookTest(
+                                          overrideConfig: LocalWebhookConfig(
+                                            enabled: true,
+                                            url: urlCtrl.text.trim(),
+                                            token: tokenCtrl.text.trim(),
+                                          ),
+                                        );
+                                    if (!ctx.mounted) return;
+                                    setModalState(() {
+                                      sendingTest = false;
+                                      testOk = res.ok;
+                                      testFeedback = res.message;
+                                    });
+                                  },
+                            child: const Text('发送测试事件'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: FilledButton(
+                            onPressed: () {
+                              final nextUrl = urlCtrl.text.trim();
+                              final nextToken = tokenCtrl.text.trim();
+                              Navigator.of(ctx).pop();
+                              unawaited(
+                                saveLocal(
+                                  settings.copyWith(
+                                    localWebhookUrl: nextUrl,
+                                    localWebhookToken: nextToken,
+                                  ),
+                                ),
+                              );
+                            },
+                            child: const Text('保存'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            },
+          );
+        },
+      );
+    } finally {
+      urlCtrl.dispose();
+      tokenCtrl.dispose();
+    }
   }
 
   Future<void> _checkForUpdate() async {
@@ -836,7 +1143,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ? Icons.desktop_windows_outlined
                   : Icons.notifications_active_outlined,
               label: isQingyaDesktop ? '桌面驻留' : '后台监测',
-              value: isQingyaDesktop ? '灵动岛与托盘' : _monitorStatus,
+              value: isQingyaDesktop
+                  ? (settings.desktopPresenterMode == DesktopPresenterMode.tray
+                      ? '仅系统托盘'
+                      : '${settings.desktopPresenterMode.labelZh}与托盘')
+                  : _monitorStatus,
               onTap: isQingyaDesktop ? null : _refreshMonitorLabel,
             ),
           ],
@@ -908,17 +1219,219 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
         ],
-        if (isQingyaDesktop) ...[
+        if (isDesktopPresenterSupported) ...[
           const SizedBox(height: 20),
-          const QingyaSectionCaption('桌面灵动岛'),
+          const QingyaSectionCaption('桌面展示与插件'),
           QingyaGroupCard(
             children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      '桌面常驻形态',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      settings.desktopPresenterMode.descriptionZh,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: c.textTertiary,
+                        height: 1.35,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: SegmentedToggle<DesktopPresenterMode>(
+                        value: !isQingyaDesktop &&
+                                settings.desktopPresenterMode ==
+                                    DesktopPresenterMode.island
+                            ? DesktopPresenterMode.tray
+                            : settings.desktopPresenterMode,
+                        options: [
+                          if (isQingyaDesktop)
+                            (DesktopPresenterMode.island, '灵动岛'),
+                          (DesktopPresenterMode.dshPet, '桌宠'),
+                          (DesktopPresenterMode.tray, '仅托盘'),
+                        ],
+                        onChanged: (mode) =>
+                            saveLocal(settings.copyWith(desktopPresenterMode: mode)),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (settings.desktopPresenterMode ==
+                  DesktopPresenterMode.dshPet) ...[
+                Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+                _SettingsValueRow(
+                  icon: _petRuntime.isRunning
+                      ? Icons.pets_rounded
+                      : (_petRuntime.phase == DshPetRuntimePhase.error
+                          ? Icons.error_outline_rounded
+                          : Icons.download_for_offline_outlined),
+                  label: '桌宠状态',
+                  value: _petRuntime.statusLabel,
+                  accentValue: _petRuntime.isRunning,
+                ),
+                if (_petRuntime.phase == DshPetRuntimePhase.downloading ||
+                    _petRuntime.phase == DshPetRuntimePhase.extracting)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        ClipRRect(
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.pill),
+                          child: LinearProgressIndicator(
+                            value: _petRuntime.downloadProgress,
+                            minHeight: 4,
+                            color: c.primary,
+                            backgroundColor: c.surfaceSubtle,
+                          ),
+                        ),
+                        if (_petRuntime.phase == DshPetRuntimePhase.downloading)
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton(
+                              onPressed:
+                                  DshPetRuntimeManager.instance.cancelDownload,
+                              child: Text(
+                                '取消下载',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: c.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                if ((_petRuntime.lastError ?? '').isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                    child: Text(
+                      _petRuntime.lastError!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: c.confirm,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 12),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      if (!_petRuntime.isInstalled &&
+                          !_petRuntime.externalMode &&
+                          !_petRuntime.isBusy)
+                        FilledButton.tonalIcon(
+                          onPressed: () => unawaited(_installAndStartPet()),
+                          icon: const Icon(Icons.download_rounded, size: 16),
+                          label: const Text('一键下载并启用'),
+                        ),
+                      if ((_petRuntime.isInstalled || _petRuntime.externalMode) &&
+                          !_petRuntime.isRunning &&
+                          !_petRuntime.isBusy)
+                        FilledButton.tonalIcon(
+                          onPressed: () =>
+                              unawaited(_startOrRestartPet(restart: false)),
+                          icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                          label: Text(
+                            _petRuntime.externalMode ? '连接外部桌宠' : '启动桌宠',
+                          ),
+                        ),
+                      if (_petRuntime.isRunning) ...[
+                        OutlinedButton.icon(
+                          onPressed: _testingPetBubble
+                              ? null
+                              : () => unawaited(_testPetBubble()),
+                          icon: const Icon(
+                            Icons.chat_bubble_outline_rounded,
+                            size: 15,
+                          ),
+                          label: const Text('测试气泡'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: () =>
+                              unawaited(_startOrRestartPet(restart: true)),
+                          icon: const Icon(Icons.refresh_rounded, size: 15),
+                          label: const Text('重启'),
+                        ),
+                      ],
+                      if (_petRuntime.isInstalled && !_petRuntime.isBusy)
+                        TextButton(
+                          onPressed: () => unawaited(
+                            DshPetRuntimeManager.instance.uninstallRuntime(),
+                          ),
+                          child: Text(
+                            '清理运行包',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+                _SettingsValueRow(
+                  icon: Icons.tune_rounded,
+                  label: '桌宠高级配置',
+                  value: settings.dshPetCustomEndpoint.isNotEmpty
+                      ? '外部直连 · ${settings.dshPetTargetId}'
+                      : '内置托管 · ${settings.dshPetTargetId}',
+                  onTap: () => unawaited(
+                    _showPetAdvancedSheet(
+                      settings: settings,
+                      saveLocal: saveLocal,
+                    ),
+                  ),
+                ),
+              ],
+              Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
               _SettingsSwitchRow(
-                label: '启用顶栏灵动岛',
-                subtitle: '关闭主窗口后收起为屏幕顶部状态胶囊',
-                value: settings.islandEnabled,
+                label: '标准本地事件推送',
+                subtitle: settings.localWebhookEnabled
+                    ? (_webhookStatus.lastError ??
+                        (_webhookStatus.sentCount > 0
+                            ? '已推送 ${_webhookStatus.sentCount} 次（最近：${_webhookStatus.lastEventType ?? '-'}）'
+                            : (settings.localWebhookUrl.isEmpty
+                                ? '已开启，请先配置接收地址'
+                                : '运行中，状态变化与提醒将自动推送')))
+                    : '将状态快照与强提醒以标准 JSON 推送至本机其他插件',
+                value: settings.localWebhookEnabled,
                 onChanged: (value) =>
-                    save(settings.copyWith(islandEnabled: value)),
+                    saveLocal(settings.copyWith(localWebhookEnabled: value)),
+              ),
+              Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+              _SettingsValueRow(
+                icon: Icons.webhook_rounded,
+                label: '推送地址与测试',
+                value: settings.localWebhookUrl.isEmpty
+                    ? '未配置'
+                    : settings.localWebhookUrl,
+                accentValue:
+                    settings.localWebhookEnabled && _webhookStatus.sentCount > 0,
+                onTap: () => unawaited(
+                  _showLocalWebhookSheet(
+                    settings: settings,
+                    saveLocal: saveLocal,
+                  ),
+                ),
               ),
             ],
           ),
@@ -988,7 +1501,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
                       child: Text(
                         isQingyaDesktop
-                            ? '强提醒：灵动岛弹出播报 · 静默：仅顶部微光与列表更新 · 关闭：不提醒'
+                            ? (settings.dshPetEnabled
+                                ? '强提醒：桌宠弹出播报气泡 · 静默：仅同步工作状态 · 关闭：不提醒'
+                                : '强提醒：灵动岛弹出播报 · 静默：仅顶部微光与列表更新 · 关闭：不提醒')
                             : '强提醒：横幅响铃震动 · 静默：仅安静入通知栏 · 关闭：不提醒',
                         style: TextStyle(
                           fontSize: 11.5,

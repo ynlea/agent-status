@@ -24,7 +24,7 @@ import (
 const (
 	defaultReleaseRepo   = "ynlea/agent-status"
 	releaseMetaCacheTTL  = 15 * time.Minute
-	maxReleaseAssetBytes = 256 << 20 // 256 MiB 上限，兼顾监测端与 Android/Windows 安装包
+	maxReleaseAssetBytes = 320 << 20 // 320 MiB 上限，兼顾监测端、客户端安装包与桌宠运行时绿色包
 )
 
 var releaseTagPattern = regexp.MustCompile(`^[vV]?[0-9A-Za-z][0-9A-Za-z._-]{0,63}$`)
@@ -88,7 +88,7 @@ func validTargetArch(goarch string) bool {
 }
 
 func validComponent(comp string) bool {
-	return comp == "monitor" || comp == "server" || comp == "app"
+	return comp == "monitor" || comp == "server" || comp == "app" || comp == "pet"
 }
 
 func validReleaseTarget(component, goos, goarch string) bool {
@@ -103,6 +103,8 @@ func validReleaseTarget(component, goos, goarch string) bool {
 			return goarch == "" || goarch == "amd64"
 		}
 		return false
+	case "pet":
+		return validTargetOS(goos) && (goarch == "" || goarch == "amd64")
 	default:
 		return false
 	}
@@ -117,11 +119,28 @@ func releaseAssetName(component, goos, goarch string) string {
 			return "qingya-windows-setup.exe"
 		}
 	}
+	if component == "pet" {
+		if goos == "windows" {
+			return "dsh-pet-runtime-windows-amd64.zip"
+		}
+		return "dsh-pet-runtime-linux-amd64.tar.gz"
+	}
 	ext := ""
 	if goos == "windows" {
 		ext = ".exe"
 	}
 	return fmt.Sprintf("agent-status-%s-%s-%s%s", component, goos, goarch, ext)
+}
+
+func parsePetAssetName(name string) (osName, arch string, ok bool) {
+	switch name {
+	case "dsh-pet-runtime-windows-amd64.zip":
+		return "windows", "amd64", true
+	case "dsh-pet-runtime-linux-amd64.tar.gz":
+		return "linux", "amd64", true
+	default:
+		return "", "", false
+	}
 }
 
 func parseAppAssetName(name string) (osName, arch string, ok bool) {
@@ -204,6 +223,7 @@ func (p *releaseProxy) Latest(ctx context.Context, forceRefresh bool) (apitypes.
 		cp := *p.cachedMeta
 		cp.Assets = append([]apitypes.ReleaseAsset(nil), p.cachedMeta.Assets...)
 		cp.AppAssets = append([]apitypes.ReleaseAsset(nil), p.cachedMeta.AppAssets...)
+		cp.PetAssets = append([]apitypes.ReleaseAsset(nil), p.cachedMeta.PetAssets...)
 		p.metaMu.Unlock()
 		return cp, nil
 	}
@@ -228,6 +248,7 @@ func (p *releaseProxy) Latest(ctx context.Context, forceRefresh bool) (apitypes.
 	cp := info
 	cp.Assets = append([]apitypes.ReleaseAsset(nil), info.Assets...)
 	cp.AppAssets = append([]apitypes.ReleaseAsset(nil), info.AppAssets...)
+	cp.PetAssets = append([]apitypes.ReleaseAsset(nil), info.PetAssets...)
 	p.metaMu.Unlock()
 	return cp, nil
 }
@@ -299,6 +320,7 @@ func (p *releaseProxy) fetchLatestLocal(dir string) (apitypes.ReleaseInfoRespons
 	}
 	assets := make([]apitypes.ReleaseAsset, 0)
 	appAssets := make([]apitypes.ReleaseAsset, 0)
+	petAssets := make([]apitypes.ReleaseAsset, 0)
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -328,10 +350,22 @@ func (p *releaseProxy) fetchLatestLocal(dir string) (apitypes.ReleaseInfoRespons
 				SHA256:    sums[e.Name()],
 				ProxyPath: fmt.Sprintf("/api/v1/releases/download?version=%s&component=app&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
 			})
+			continue
+		}
+		if osName, arch, ok := parsePetAssetName(e.Name()); ok {
+			petAssets = append(petAssets, apitypes.ReleaseAsset{
+				Name:      e.Name(),
+				OS:        osName,
+				Arch:      arch,
+				Size:      sz,
+				SHA256:    sums[e.Name()],
+				ProxyPath: fmt.Sprintf("/api/v1/releases/download?version=%s&component=pet&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
+			})
 		}
 	}
 	sort.Slice(assets, func(i, j int) bool { return assets[i].Name < assets[j].Name })
 	sort.Slice(appAssets, func(i, j int) bool { return appAssets[i].Name < appAssets[j].Name })
+	sort.Slice(petAssets, func(i, j int) bool { return petAssets[i].Name < petAssets[j].Name })
 	info := apitypes.ReleaseInfoResponse{
 		Version:     strings.TrimPrefix(tag, "v"),
 		Tag:         tag,
@@ -339,6 +373,7 @@ func (p *releaseProxy) fetchLatestLocal(dir string) (apitypes.ReleaseInfoRespons
 		Notes:       notes,
 		Assets:      assets,
 		AppAssets:   appAssets,
+		PetAssets:   petAssets,
 	}
 	return info, nil, sums, nil
 }
@@ -453,6 +488,7 @@ func (p *releaseProxy) fetchLatestGitHub(ctx context.Context) (apitypes.ReleaseI
 	}
 	assets := make([]apitypes.ReleaseAsset, 0)
 	appAssets := make([]apitypes.ReleaseAsset, 0)
+	petAssets := make([]apitypes.ReleaseAsset, 0)
 	for _, a := range gh.Assets {
 		if osName, arch, ok := parseMonitorAssetName(a.Name); ok {
 			assets = append(assets, apitypes.ReleaseAsset{
@@ -474,10 +510,22 @@ func (p *releaseProxy) fetchLatestGitHub(ctx context.Context) (apitypes.ReleaseI
 				SHA256:    sums[a.Name],
 				ProxyPath: fmt.Sprintf("/api/v1/releases/download?version=%s&component=app&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
 			})
+			continue
+		}
+		if osName, arch, ok := parsePetAssetName(a.Name); ok {
+			petAssets = append(petAssets, apitypes.ReleaseAsset{
+				Name:      a.Name,
+				OS:        osName,
+				Arch:      arch,
+				Size:      a.Size,
+				SHA256:    sums[a.Name],
+				ProxyPath: fmt.Sprintf("/api/v1/releases/download?version=%s&component=pet&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
+			})
 		}
 	}
 	sort.Slice(assets, func(i, j int) bool { return assets[i].Name < assets[j].Name })
 	sort.Slice(appAssets, func(i, j int) bool { return appAssets[i].Name < appAssets[j].Name })
+	sort.Slice(petAssets, func(i, j int) bool { return petAssets[i].Name < petAssets[j].Name })
 	info := apitypes.ReleaseInfoResponse{
 		Version:     strings.TrimPrefix(tag, "v"),
 		Tag:         tag,
@@ -485,6 +533,7 @@ func (p *releaseProxy) fetchLatestGitHub(ctx context.Context) (apitypes.ReleaseI
 		Notes:       strings.TrimSpace(gh.Body),
 		Assets:      assets,
 		AppAssets:   appAssets,
+		PetAssets:   petAssets,
 	}
 	return info, urls, sums, nil
 }

@@ -9,6 +9,7 @@ import '../prefs/settings_store.dart';
 import '../repo/status_repository.dart';
 import 'desktop_platform.dart';
 import 'island_models.dart';
+import 'presenter/presenter_models.dart';
 import 'window_controller.dart';
 
 /// 单窗灵动岛：主窗 Overlay；关主窗后主窗变形为屏顶岛。
@@ -165,26 +166,11 @@ class IslandController extends StateNotifier<IslandViewModel> {
   }
 
   bool _allowInIslandList(AppSettings settings, Session s) {
-    if (!settings.rawLevelFor(s.state).isEnabled) return false;
-    final mid = s.machineId.trim();
-    if (mid.isNotEmpty && settings.notifyMutedMachines.contains(mid)) {
-      return false;
-    }
-    final ag = s.agent.trim().toLowerCase();
-    if (ag.isNotEmpty &&
-        settings.notifyMutedAgents.any((e) => e.trim().toLowerCase() == ag)) {
-      return false;
-    }
-    return true;
+    return DesktopPresentationSnapshot.allowInDesktopList(settings, s);
   }
 
   bool _allowIslandAnnouncement(AppSettings settings, Session s) {
-    final level = settings.effectiveNotificationLevel(
-      state: s.state,
-      machineId: s.machineId,
-      agent: s.agent,
-    );
-    return level == NotificationLevel.alert;
+    return DesktopPresentationSnapshot.allowDesktopAnnouncement(settings, s);
   }
 
   List<Session> _filteredNow() {
