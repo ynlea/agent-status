@@ -133,9 +133,9 @@ class Notifier(private val context: Context) {
         val bigStyle = NotificationCompat.BigTextStyle()
             .setBigContentTitle(formatted.title)
             .bigText(bigText)
-            .apply {
-                formatted.subText?.let { setSummaryText(it) }
-            }
+        if (formatted.subText != null) {
+            bigStyle.setSummaryText(formatted.subText)
+        }
 
         val channelId = if (silent) SILENT_CHANNEL_ID else CHANNEL_ID
         val builder = NotificationCompat.Builder(context, channelId)
