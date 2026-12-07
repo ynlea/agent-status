@@ -314,6 +314,33 @@ enum NotificationLevel {
       };
 }
 
+/// Windows 桌面端状态提醒通道：灵动岛播报或系统原生通知（二选一，与顶栏灵动岛常驻独立）。
+enum DesktopNotifyChannel {
+  island,
+  native;
+
+  static DesktopNotifyChannel fromStorage(
+    String? raw, {
+    DesktopNotifyChannel fallback = DesktopNotifyChannel.island,
+  }) {
+    switch ((raw ?? '').trim().toLowerCase()) {
+      case 'island':
+        return DesktopNotifyChannel.island;
+      case 'native':
+        return DesktopNotifyChannel.native;
+      default:
+        return fallback;
+    }
+  }
+
+  String get storageValue => name;
+
+  String get labelZh => switch (this) {
+        DesktopNotifyChannel.island => '灵动岛',
+        DesktopNotifyChannel.native => '系统通知',
+      };
+}
+
 class AppSettings {
   const AppSettings({
     this.baseUrl = '',
@@ -333,6 +360,7 @@ class AppSettings {
     this.themeMode = AppThemeMode.system,
     this.colorPreset = AppColorPreset.neutral,
     this.islandEnabled = true,
+    this.desktopNotifyChannel = DesktopNotifyChannel.island,
     this.desktopMonitorEnabled = true,
   });
 
@@ -353,7 +381,7 @@ class AppSettings {
   /// 屏蔽通知的代理渠道列表（小写 slug，空表示全部渠道开启）。
   final List<String> notifyMutedAgents;
 
-  /// 手机端应用在前台时不弹出系统通知横幅。
+  /// 应用在前台时不弹出系统通知横幅（移动端与桌面原生通知共用）。
   final bool notifyMuteInForeground;
 
   /// 夜间/定时免打扰开关及起止时间（自 00:00 起的分钟数，0..1439）。
@@ -368,8 +396,11 @@ class AppSettings {
   final AppThemeMode themeMode;
   final AppColorPreset colorPreset;
 
-  /// Windows 灵动岛总开关。
+  /// Windows 灵动岛总开关（独立控制关主窗后是否常驻顶栏状态胶囊）。
   final bool islandEnabled;
+
+  /// Windows 桌面端状态提醒通道：灵动岛播报 / 系统原生通知（二选一）。
+  final DesktopNotifyChannel desktopNotifyChannel;
 
   /// 桌面端（Windows / Linux）内置监测端进程托管开关。
   final bool desktopMonitorEnabled;
@@ -453,6 +484,7 @@ class AppSettings {
     AppThemeMode? themeMode,
     AppColorPreset? colorPreset,
     bool? islandEnabled,
+    DesktopNotifyChannel? desktopNotifyChannel,
     bool? desktopMonitorEnabled,
   }) {
     NotificationLevel resolveLevel(
@@ -504,6 +536,7 @@ class AppSettings {
       themeMode: themeMode ?? this.themeMode,
       colorPreset: colorPreset ?? this.colorPreset,
       islandEnabled: islandEnabled ?? this.islandEnabled,
+      desktopNotifyChannel: desktopNotifyChannel ?? this.desktopNotifyChannel,
       desktopMonitorEnabled:
           desktopMonitorEnabled ?? this.desktopMonitorEnabled,
     );
@@ -525,8 +558,18 @@ class UsageMetrics {
     this.realUsage = 0,
     this.cacheHitRate,
     this.estimatedCostUsd,
+    this.cacheSavedUsd,
     this.eventCount = 0,
     this.priced = false,
+    this.avgTtftMs,
+    this.p50TtftMs,
+    this.p90TtftMs,
+    this.ttftCount = 0,
+    this.avgTps,
+    this.peakTps,
+    this.tpsMode = '',
+    this.tpsCount = 0,
+    this.totalDurationMs = 0,
   });
 
   final int inputTokens;
@@ -537,10 +580,27 @@ class UsageMetrics {
   final int realUsage;
   final double? cacheHitRate;
   final double? estimatedCostUsd;
+  final double? cacheSavedUsd;
   final int eventCount;
   final bool priced;
+  final int? avgTtftMs;
+  final int? p50TtftMs;
+  final int? p90TtftMs;
+  final int ttftCount;
+  final double? avgTps;
+  final double? peakTps;
+  final String tpsMode; // stream | whole | ''
+  final int tpsCount;
+  final int totalDurationMs;
 
   int get outputTotal => outputTokens + reasoningTokens;
+
+  /// 思考词元占总输出的比例（无思考词元时为 null）。
+  double? get reasoningRatio {
+    final total = outputTotal;
+    if (total <= 0 || reasoningTokens <= 0) return null;
+    return reasoningTokens / total;
+  }
 
   /// 缓存命中率：优先使用服务端下发值，缺省时按输入构成自动兜底计算。
   double? get effectiveCacheHitRate {
@@ -560,8 +620,18 @@ class UsageMetrics {
       realUsage: _asInt(json['real_usage']),
       cacheHitRate: _asDouble(json['cache_hit_rate']),
       estimatedCostUsd: _asDouble(json['estimated_cost_usd']),
+      cacheSavedUsd: _asDouble(json['cache_saved_usd']),
       eventCount: _asInt(json['event_count']),
       priced: json['priced'] == true,
+      avgTtftMs: json['avg_ttft_ms'] == null ? null : _asInt(json['avg_ttft_ms']),
+      p50TtftMs: json['p50_ttft_ms'] == null ? null : _asInt(json['p50_ttft_ms']),
+      p90TtftMs: json['p90_ttft_ms'] == null ? null : _asInt(json['p90_ttft_ms']),
+      ttftCount: _asInt(json['ttft_count']),
+      avgTps: _asDouble(json['avg_tps']),
+      peakTps: _asDouble(json['peak_tps']),
+      tpsMode: '${json['tps_mode'] ?? ''}',
+      tpsCount: _asInt(json['tps_count']),
+      totalDurationMs: _asInt(json['total_duration_ms']),
     );
   }
 }
@@ -731,6 +801,26 @@ List<Session> sortActiveSessions(Iterable<Session> input) {
   return list;
 }
 
+/// 远程升级 5 个核心阶段常量（与后端 apitypes.CommandStage* 保持一致）。
+class UpgradeStage {
+  static const queued = 'queued';
+  static const downloading = 'downloading';
+  static const verifying = 'verifying';
+  static const restarting = 'restarting';
+  static const awaitingOnline = 'awaiting_online';
+  static const completed = 'completed';
+  static const rolledBack = 'rolled_back';
+  static const failed = 'failed';
+
+  static const steps = <({String key, String label})>[
+    (key: queued, label: '排队'),
+    (key: downloading, label: '下载'),
+    (key: verifying, label: '预检'),
+    (key: restarting, label: '重启'),
+    (key: awaitingOnline, label: '上线'),
+  ];
+}
+
 class MachineCommand {
   const MachineCommand({
     required this.id,
@@ -738,8 +828,15 @@ class MachineCommand {
     required this.app,
     required this.type,
     required this.status,
+    this.stage = '',
+    this.stageMessage = '',
+    this.progress = 0,
+    this.targetVersion = '',
     this.errorMessage = '',
     this.resultJson = '',
+    this.createdAt,
+    this.updatedAt,
+    this.finishedAt,
   });
 
   final String id;
@@ -747,16 +844,76 @@ class MachineCommand {
   final String app;
   final String type;
   final String status;
+  final String stage;
+  final String stageMessage;
+  final int progress;
+  final String targetVersion;
   final String errorMessage;
   final String resultJson;
+  final DateTime? createdAt;
+  final DateTime? updatedAt;
+  final DateTime? finishedAt;
 
   bool get isTerminal =>
       status == 'succeeded' ||
       status == 'failed' ||
+      status == 'rolled_back' ||
       status == 'timed_out' ||
       status == 'cancelled';
 
+  bool get isActive => !isTerminal;
   bool get isSuccess => status == 'succeeded';
+  bool get isRolledBack => status == 'rolled_back';
+  bool get isTimedOut => status == 'timed_out';
+  bool get isSelfUpdate => type == 'self_update';
+
+  /// 当前处于 5 步升级流程中的索引（0..4；全部完成为 5）。
+  int get upgradeStepIndex {
+    if (isSuccess || stage == UpgradeStage.completed) return 5;
+    return switch (stage) {
+      UpgradeStage.downloading => 1,
+      UpgradeStage.verifying => 2,
+      UpgradeStage.restarting => 3,
+      UpgradeStage.awaitingOnline => 4,
+      UpgradeStage.rolledBack => 4,
+      _ => status == 'running' ? 1 : 0,
+    };
+  }
+
+  /// 紧凑状态标签（用于列表行与卡片徽章）。
+  String get shortStageLabel {
+    if (isSuccess) return '已升级';
+    if (isRolledBack) return '已回滚旧版';
+    if (isTimedOut) return '升级超时';
+    if (status == 'failed') return '升级失败';
+    if (status == 'cancelled') return '已取消';
+    return switch (stage) {
+      UpgradeStage.downloading =>
+        progress > 0 ? '下载中 $progress%' : '下载中',
+      UpgradeStage.verifying => '校验预检中',
+      UpgradeStage.restarting => '替换重启中',
+      UpgradeStage.awaitingOnline => '等待上线',
+      _ => status == 'running' ? '准备中' : '排队中',
+    };
+  }
+
+  /// 面向用户的当前步骤说明。
+  String get displayMessage {
+    if (stageMessage.trim().isNotEmpty) return stageMessage.trim();
+    if (errorMessage.trim().isNotEmpty) return errorMessage.trim();
+    if (isSuccess) return '新版本已上线，升级完成';
+    if (isRolledBack) return '新版本启动异常，已自动回滚至旧版本';
+    if (isTimedOut) return '等待设备响应或上线超时';
+    if (status == 'failed') return '升级执行失败';
+    return switch (stage) {
+      UpgradeStage.downloading =>
+        progress > 0 ? '正在下载安装包（$progress%）' : '正在下载新版本安装包',
+      UpgradeStage.verifying => '正在校验完整性并试跑自检',
+      UpgradeStage.restarting => '预检通过，正在备份旧版并替换重启',
+      UpgradeStage.awaitingOnline => '替换完成，等待新版本重新上线确认',
+      _ => '排队等待设备接收升级指令',
+    };
+  }
 
   /// 解析结构化回执数据（例如 get_usage_config / rescan_usage / self_update）。
   Map<String, dynamic>? get resultMap {
@@ -771,16 +928,64 @@ class MachineCommand {
     return null;
   }
 
+  String get resolvedTargetVersion {
+    if (targetVersion.trim().isNotEmpty) return targetVersion.trim();
+    final map = resultMap;
+    final toVer = '${map?['to_version'] ?? ''}'.trim();
+    return toVer;
+  }
+
   factory MachineCommand.fromJson(Map<String, dynamic> json) {
+    var targetVer = '';
+    final payload = json['payload'];
+    if (payload is Map) {
+      targetVer = '${payload['target_version'] ?? ''}'.trim();
+    }
     return MachineCommand(
       id: '${json['id'] ?? json['command_id'] ?? ''}',
       machineId: '${json['machine_id'] ?? ''}',
       app: '${json['app'] ?? ''}',
       type: '${json['type'] ?? ''}',
       status: '${json['status'] ?? ''}',
+      stage: '${json['stage'] ?? ''}',
+      stageMessage: '${json['stage_message'] ?? ''}',
+      progress: _asInt(json['progress']),
+      targetVersion: targetVer,
       errorMessage: '${json['error_message'] ?? ''}',
       resultJson: '${json['result_json'] ?? ''}',
+      createdAt: _parseTime(json['created_at']),
+      updatedAt: _parseTime(json['updated_at']),
+      finishedAt: _parseTime(json['finished_at']),
     );
+  }
+}
+
+/// 后端托管批量升级接口返回结果（POST /api/v1/upgrades/batch）。
+class BatchUpgradeResult {
+  const BatchUpgradeResult({
+    this.commands = const [],
+    this.skipped = const [],
+  });
+
+  final List<MachineCommand> commands;
+  final List<String> skipped;
+
+  factory BatchUpgradeResult.fromJson(Map<String, dynamic> json) {
+    final rawCmds = json['commands'];
+    final cmds = rawCmds is List
+        ? [
+            for (final item in rawCmds)
+              if (item is Map)
+                MachineCommand.fromJson(item.cast<String, dynamic>()),
+          ]
+        : const <MachineCommand>[];
+    final rawSkipped = json['skipped'];
+    final skipped = rawSkipped is List
+        ? [for (final item in rawSkipped) '$item'.trim()]
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : const <String>[];
+    return BatchUpgradeResult(commands: cmds, skipped: skipped);
   }
 }
 
@@ -1149,6 +1354,165 @@ class SessionSubagentUsage {
   }
 }
 
+/// 单会话逐次上下文轨迹点与疑似缓存失效异常标注。
+class SessionContextPoint {
+  const SessionContextPoint({
+    this.at,
+    this.model = '',
+    this.contextTokens = 0,
+    this.inputTokens = 0,
+    this.cacheHitTokens = 0,
+    this.cacheHitRate,
+    this.promptTier = 0,
+    this.cacheAnomaly = false,
+    this.anomalyReason = '',
+    this.prevCacheRate,
+    this.ttftMs = 0,
+    this.tps,
+    this.tpsMode = '',
+  });
+
+  final DateTime? at;
+  final String model;
+  final int contextTokens;
+  final int inputTokens;
+  final int cacheHitTokens;
+  final double? cacheHitRate;
+  final int promptTier;
+  final bool cacheAnomaly;
+  final String anomalyReason;
+  final double? prevCacheRate;
+  final int ttftMs;
+  final double? tps;
+  final String tpsMode;
+
+  factory SessionContextPoint.fromJson(Map<String, dynamic> json) {
+    return SessionContextPoint(
+      at: _parseTime(json['at']),
+      model: '${json['model'] ?? ''}',
+      contextTokens: _asInt(json['context_tokens']),
+      inputTokens: _asInt(json['input_tokens']),
+      cacheHitTokens: _asInt(json['cache_hit_tokens']),
+      cacheHitRate: _asDouble(json['cache_hit_rate']),
+      promptTier: _asInt(json['prompt_tier']),
+      cacheAnomaly: json['cache_anomaly'] == true,
+      anomalyReason: '${json['anomaly_reason'] ?? ''}',
+      prevCacheRate: _asDouble(json['prev_cache_rate']),
+      ttftMs: _asInt(json['ttft_ms']),
+      tps: _asDouble(json['tps']),
+      tpsMode: '${json['tps_mode'] ?? ''}',
+    );
+  }
+}
+
+/// 单会话最新有效上下文窗口的语义词元构成快照（由监测端本机计算，服务端不存储原文）。
+class SessionContextBreakdown {
+  const SessionContextBreakdown({
+    required this.agent,
+    required this.sessionId,
+    this.model = '',
+    this.contextUsed = 0,
+    this.contextLimit = 0,
+    this.requestBudget = 0,
+    this.source = 'estimated',
+    this.updatedAt,
+    this.toolResults = 0,
+    this.assistantReplies = 0,
+    this.subagentNotices = 0,
+    this.systemTools = 0,
+    this.userRules = 0,
+    this.systemPrompt = 0,
+    this.compactionSummary = 0,
+    this.skills = 0,
+    this.mcpTools = 0,
+    this.userMessages = 0,
+    this.systemOverhead = 0,
+  });
+
+  final String agent;
+  final String sessionId;
+  final String model;
+  final int contextUsed;
+  final int contextLimit;
+  final int requestBudget;
+  final String source; // exact | hybrid | estimated
+  final DateTime? updatedAt;
+  final int toolResults;
+  final int assistantReplies;
+  final int subagentNotices;
+  final int systemTools;
+  final int userRules;
+  final int systemPrompt;
+  final int compactionSummary;
+  final int skills;
+  final int mcpTools;
+  final int userMessages;
+  final int systemOverhead;
+
+  int get totalBuckets =>
+      toolResults +
+      assistantReplies +
+      subagentNotices +
+      systemTools +
+      userRules +
+      systemPrompt +
+      compactionSummary +
+      skills +
+      mcpTools +
+      userMessages +
+      systemOverhead;
+
+  bool get hasAnyBucket => totalBuckets > 0;
+
+  /// 优先采用模型上下文窗口上限；若未提供则退回单次请求预算。
+  int get effectiveLimit => contextLimit > 0 ? contextLimit : requestBudget;
+
+  /// 若存在独立请求压缩预算且小于窗口上限，则用于展示当前压缩水位。
+  int get displayLimit =>
+      requestBudget > 0 && requestBudget < effectiveLimit ? requestBudget : effectiveLimit;
+
+  double? get usedRatio {
+    final cap = displayLimit;
+    if (cap <= 0) return null;
+    return (contextUsed / cap).clamp(0.0, 1.0);
+  }
+
+  String get sourceLabel {
+    switch (source) {
+      case 'exact':
+        return '原生实报';
+      case 'hybrid':
+        return '原生+估算';
+      default:
+        return '估算校准';
+    }
+  }
+
+  factory SessionContextBreakdown.fromJson(Map<String, dynamic> json) {
+    return SessionContextBreakdown(
+      agent: '${json['agent'] ?? ''}',
+      sessionId: '${json['session_id'] ?? ''}',
+      model: '${json['model'] ?? ''}',
+      contextUsed: _asInt(json['context_used']),
+      contextLimit: _asInt(json['context_limit']),
+      requestBudget: _asInt(json['request_budget']),
+      source: '${json['source'] ?? 'estimated'}',
+      updatedAt: _parseTime(json['updated_at']),
+      toolResults: _asInt(json['tool_results']),
+      assistantReplies: _asInt(json['assistant_replies']),
+      subagentNotices: _asInt(json['subagent_notices']),
+      systemTools: _asInt(json['system_tools']),
+      userRules: _asInt(json['user_rules']),
+      systemPrompt: _asInt(json['system_prompt']),
+      compactionSummary: _asInt(json['compaction_summary']),
+      skills: _asInt(json['skills']),
+      mcpTools: _asInt(json['mcp_tools']),
+      userMessages: _asInt(json['user_messages']),
+      systemOverhead: _asInt(json['system_overhead']),
+    );
+  }
+}
+
 /// 单会话用量汇总、元信息、模型与子代理拆解及趋势曲线（GET /api/v1/usage/session）。
 class SessionUsageData {
   const SessionUsageData({
@@ -1161,6 +1525,9 @@ class SessionUsageData {
     this.models = const [],
     this.subagents = const [],
     this.series = const [],
+    this.contextTrace = const [],
+    this.contextBreakdown,
+    this.cacheAnomalyCount = 0,
   });
 
   final String machineId;
@@ -1172,6 +1539,9 @@ class SessionUsageData {
   final List<UsageBreakdownGroup> models;
   final List<SessionSubagentUsage> subagents;
   final List<SessionUsagePoint> series;
+  final List<SessionContextPoint> contextTrace;
+  final SessionContextBreakdown? contextBreakdown;
+  final int cacheAnomalyCount;
 
   factory SessionUsageData.fromJson(Map<String, dynamic> json) {
     final modelsRaw =
@@ -1180,8 +1550,11 @@ class SessionUsageData {
         (json['subagents'] as List? ?? const []).cast<Map<String, dynamic>>();
     final seriesRaw =
         (json['series'] as List? ?? const []).cast<Map<String, dynamic>>();
+    final traceRaw =
+        (json['context_trace'] as List? ?? const []).cast<Map<String, dynamic>>();
     final sumRaw = json['summary'];
     final metaRaw = json['meta'];
+    final ctxBreakdownRaw = json['context_breakdown'];
     return SessionUsageData(
       machineId: '${json['machine_id'] ?? ''}',
       agent: '${json['agent'] ?? ''}',
@@ -1196,6 +1569,13 @@ class SessionUsageData {
       models: modelsRaw.map(UsageBreakdownGroup.fromJson).toList(),
       subagents: subRaw.map(SessionSubagentUsage.fromJson).toList(),
       series: seriesRaw.map(SessionUsagePoint.fromJson).toList(),
+      contextTrace: traceRaw.map(SessionContextPoint.fromJson).toList(),
+      contextBreakdown: ctxBreakdownRaw is Map
+          ? SessionContextBreakdown.fromJson(
+              ctxBreakdownRaw.cast<String, dynamic>(),
+            )
+          : null,
+      cacheAnomalyCount: _asInt(json['cache_anomaly_count']),
     );
   }
 }
@@ -1220,12 +1600,20 @@ class UsageEventItem {
     this.cacheWrite1hTokens = 0,
     this.cacheHitTokens = 0,
     this.realUsage = 0,
+    this.contextTokens = 0,
+    this.effectiveOutput = 0,
     this.cacheHitRate,
     this.estimatedCostUsd,
+    this.cacheSavedUsd,
     this.costSource = 'unpriced',
     this.priced = false,
     this.promptTier = 0,
     this.durationMs = 0,
+    this.ttftMs = 0,
+    this.streamingMs = 0,
+    this.tps,
+    this.tpsMode = '',
+    this.bufferedTail = false,
     this.isTurnStart = false,
   });
 
@@ -1246,15 +1634,26 @@ class UsageEventItem {
   final int cacheWrite1hTokens;
   final int cacheHitTokens;
   final int realUsage;
+  final int contextTokens;
+  final int effectiveOutput;
   final double? cacheHitRate;
   final double? estimatedCostUsd;
+  final double? cacheSavedUsd;
   final String costSource; // reported | estimated | unpriced
   final bool priced;
   final int promptTier; // 0 | 1 (>128k) | 2 (>200k)
   final int durationMs;
+  final int ttftMs;
+  final int streamingMs;
+  final double? tps;
+  final String tpsMode; // stream | whole | ''
+  final bool bufferedTail;
   final bool isTurnStart;
 
-  int get outputTotal => outputTokens + reasoningTokens;
+  int get outputTotal => effectiveOutput > 0 ? effectiveOutput : (outputTokens + reasoningTokens);
+
+  int get totalContextTokens =>
+      contextTokens > 0 ? contextTokens : (inputTokens + cacheHitTokens + cacheWriteTokens);
 
   int get cacheWrite5mTokens =>
       cacheWriteTokens > cacheWrite1hTokens ? cacheWriteTokens - cacheWrite1hTokens : 0;
@@ -1283,11 +1682,23 @@ class UsageEventItem {
         realUsage: realUsage,
         cacheHitRate: cacheHitRate,
         estimatedCostUsd: estimatedCostUsd,
+        cacheSavedUsd: cacheSavedUsd,
         eventCount: 1,
         priced: priced,
+        avgTtftMs: ttftMs > 0 ? ttftMs : null,
+        avgTps: tps,
+        tpsMode: tpsMode,
+        totalDurationMs: durationMs,
       );
 
   factory UsageEventItem.fromJson(Map<String, dynamic> json) {
+    final inTok = _asInt(json['input_tokens']);
+    final outTok = _asInt(json['output_tokens']);
+    final reasonTok = _asInt(json['reasoning_tokens']);
+    final cwTok = _asInt(json['cache_write_tokens']);
+    final chTok = _asInt(json['cache_hit_tokens']);
+    final ctxTok = _asInt(json['context_tokens']);
+    final effOut = _asInt(json['effective_output']);
     return UsageEventItem(
       dedupeKey: '${json['dedupe_key'] ?? ''}',
       machineId: '${json['machine_id'] ?? ''}',
@@ -1299,19 +1710,27 @@ class UsageEventItem {
       sessionTitle: '${json['session_title'] ?? ''}',
       cwd: '${json['cwd'] ?? ''}',
       occurredAt: _parseTime(json['occurred_at']),
-      inputTokens: _asInt(json['input_tokens']),
-      outputTokens: _asInt(json['output_tokens']),
-      reasoningTokens: _asInt(json['reasoning_tokens']),
-      cacheWriteTokens: _asInt(json['cache_write_tokens']),
+      inputTokens: inTok,
+      outputTokens: outTok,
+      reasoningTokens: reasonTok,
+      cacheWriteTokens: cwTok,
       cacheWrite1hTokens: _asInt(json['cache_write_1h_tokens']),
-      cacheHitTokens: _asInt(json['cache_hit_tokens']),
+      cacheHitTokens: chTok,
       realUsage: _asInt(json['real_usage']),
+      contextTokens: ctxTok > 0 ? ctxTok : (inTok + chTok + cwTok),
+      effectiveOutput: effOut > 0 ? effOut : (outTok + reasonTok),
       cacheHitRate: _asDouble(json['cache_hit_rate']),
       estimatedCostUsd: _asDouble(json['estimated_cost_usd']),
+      cacheSavedUsd: _asDouble(json['cache_saved_usd']),
       costSource: '${json['cost_source'] ?? 'unpriced'}',
       priced: json['priced'] == true,
       promptTier: _asInt(json['prompt_tier']),
       durationMs: _asInt(json['duration_ms']),
+      ttftMs: _asInt(json['ttft_ms']),
+      streamingMs: _asInt(json['streaming_ms']),
+      tps: _asDouble(json['tps']),
+      tpsMode: '${json['tps_mode'] ?? ''}',
+      bufferedTail: json['buffered_tail'] == true,
       isTurnStart: json['is_turn_start'] == true,
     );
   }
@@ -1787,4 +2206,434 @@ List<MergedAgentQuota> mergeQuotasForDisplay(List<AgentQuotaSnapshot> raw) {
     return a.primary.accountKey.compareTo(b.primary.accountKey);
   });
   return out;
+}
+
+/// 单条模型定价与目录元数据（来自 GET /api/v1/usage/pricing 或洞察响应）。
+class ModelPriceInfo {
+  const ModelPriceInfo({
+    required this.modelId,
+    this.displayName = '',
+    this.provider = '',
+    this.inputPerM = 0,
+    this.outputPerM = 0,
+    this.cacheReadPerM = 0,
+    this.cacheWritePerM = 0,
+    this.cacheWrite1hPerM = 0,
+    this.longContextThreshold = 0,
+    this.inputAbovePerM = 0,
+    this.outputAbovePerM = 0,
+    this.cacheReadAbovePerM = 0,
+    this.cacheWriteAbovePerM = 0,
+    this.contextWindow = 0,
+    this.maxOutputTokens = 0,
+    this.releasedAt = '',
+    this.deprecationDate = '',
+    this.capabilities = const [],
+    this.source = '',
+    this.updatedAt = '',
+  });
+
+  final String modelId;
+  final String displayName;
+  final String provider;
+  final double inputPerM;
+  final double outputPerM;
+  final double cacheReadPerM;
+  final double cacheWritePerM;
+  final double cacheWrite1hPerM;
+  final int longContextThreshold;
+  final double inputAbovePerM;
+  final double outputAbovePerM;
+  final double cacheReadAbovePerM;
+  final double cacheWriteAbovePerM;
+  final int contextWindow;
+  final int maxOutputTokens;
+  final String releasedAt;
+  final String deprecationDate;
+  final List<String> capabilities;
+  final String source;
+  final String updatedAt;
+
+  String get title => displayName.isNotEmpty ? displayName : modelId;
+
+  bool get hasLongContextTier => longContextThreshold > 0 && inputAbovePerM > 0;
+
+  /// 按当前模型定价重算一组真实词元消耗的假想账单（美元），用于「替代模型账单试算」。
+  double estimateCostUsd(
+    UsageMetrics metrics, {
+    List<UsagePromptTierStat> tiers = const [],
+    int cacheWrite1hTokens = 0,
+  }) {
+    if (tiers.isNotEmpty) {
+      var sum = 0.0;
+      for (final t in tiers) {
+        sum += _estimateSingleTier(
+          promptTier: t.tier,
+          input: t.inputTokens,
+          output: t.outputTokens + t.reasoningTokens,
+          cacheRead: t.cacheHitTokens,
+          cacheWrite: t.cacheWriteTokens,
+          cacheWrite1h: t.cacheWrite1hTokens,
+        );
+      }
+      return sum;
+    }
+    return _estimateSingleTier(
+      promptTier: 0,
+      input: metrics.inputTokens,
+      output: metrics.outputTokens + metrics.reasoningTokens,
+      cacheRead: metrics.cacheHitTokens,
+      cacheWrite: metrics.cacheWriteTokens,
+      cacheWrite1h: cacheWrite1hTokens,
+    );
+  }
+
+  double _estimateSingleTier({
+    required int promptTier,
+    required int input,
+    required int output,
+    required int cacheRead,
+    required int cacheWrite,
+    required int cacheWrite1h,
+  }) {
+    final useAbove = longContextThreshold > 0 &&
+        ((longContextThreshold <= 128000 && promptTier >= 1) ||
+            (longContextThreshold <= 200000 && promptTier >= 2));
+    final inRate = useAbove && inputAbovePerM > 0 ? inputAbovePerM : inputPerM;
+    final outRate =
+        useAbove && outputAbovePerM > 0 ? outputAbovePerM : outputPerM;
+    final crRate = useAbove && cacheReadAbovePerM > 0
+        ? cacheReadAbovePerM
+        : cacheReadPerM;
+    final cw5mRate = useAbove && cacheWriteAbovePerM > 0
+        ? cacheWriteAbovePerM
+        : (cacheWritePerM > 0 ? cacheWritePerM : inRate);
+    var cw1hRate = cacheWrite1hPerM > 0 ? cacheWrite1hPerM : cw5mRate;
+    if (useAbove &&
+        cacheWrite1hPerM > 0 &&
+        inputPerM > 0 &&
+        inRate > inputPerM) {
+      cw1hRate = cacheWrite1hPerM * (inRate / inputPerM);
+    }
+    final cw1h = cacheWrite1h.clamp(0, cacheWrite);
+    final cw5m = cacheWrite - cw1h;
+    return (input / 1e6) * inRate +
+        (output / 1e6) * outRate +
+        (cacheRead / 1e6) * crRate +
+        (cw5m / 1e6) * cw5mRate +
+        (cw1h / 1e6) * cw1hRate;
+  }
+
+  factory ModelPriceInfo.fromJson(Map<String, dynamic> json) {
+    final rawCaps = (json['capabilities'] as List? ?? const [])
+        .map((e) => '$e'.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    return ModelPriceInfo(
+      modelId: '${json['model_id'] ?? ''}'.trim(),
+      displayName: '${json['display_name'] ?? ''}'.trim(),
+      provider: '${json['provider'] ?? ''}'.trim(),
+      inputPerM: _asDouble(json['input_per_mtok']) ?? 0,
+      outputPerM: _asDouble(json['output_per_mtok']) ?? 0,
+      cacheReadPerM: _asDouble(json['cache_read_per_mtok']) ?? 0,
+      cacheWritePerM: _asDouble(json['cache_write_per_mtok']) ?? 0,
+      cacheWrite1hPerM: _asDouble(json['cache_write_1h_per_mtok']) ?? 0,
+      longContextThreshold: _asInt(json['long_ctx_threshold']),
+      inputAbovePerM: _asDouble(json['input_above_per_mtok']) ?? 0,
+      outputAbovePerM: _asDouble(json['output_above_per_mtok']) ?? 0,
+      cacheReadAbovePerM: _asDouble(json['cache_read_above_per_mtok']) ?? 0,
+      cacheWriteAbovePerM: _asDouble(json['cache_write_above_per_mtok']) ?? 0,
+      contextWindow: _asInt(json['context_window']),
+      maxOutputTokens: _asInt(json['max_output_tokens']),
+      releasedAt: '${json['released_at'] ?? ''}'.trim(),
+      deprecationDate: '${json['deprecation_date'] ?? ''}'.trim(),
+      capabilities: rawCaps,
+      source: '${json['source'] ?? ''}'.trim(),
+      updatedAt: '${json['updated_at'] ?? ''}'.trim(),
+    );
+  }
+}
+
+/// 长上下文档位统计（常规 / >128k / >200k）。
+class UsagePromptTierStat {
+  const UsagePromptTierStat({
+    required this.tier,
+    required this.label,
+    this.eventCount = 0,
+    this.realUsage = 0,
+    this.inputTokens = 0,
+    this.outputTokens = 0,
+    this.reasoningTokens = 0,
+    this.cacheWriteTokens = 0,
+    this.cacheWrite1hTokens = 0,
+    this.cacheHitTokens = 0,
+    this.estimatedCostUsd,
+  });
+
+  final int tier;
+  final String label;
+  final int eventCount;
+  final int realUsage;
+  final int inputTokens;
+  final int outputTokens;
+  final int reasoningTokens;
+  final int cacheWriteTokens;
+  final int cacheWrite1hTokens;
+  final int cacheHitTokens;
+  final double? estimatedCostUsd;
+
+  factory UsagePromptTierStat.fromJson(Map<String, dynamic> json) {
+    return UsagePromptTierStat(
+      tier: _asInt(json['tier']),
+      label: '${json['label'] ?? ''}'.trim(),
+      eventCount: _asInt(json['event_count']),
+      realUsage: _asInt(json['real_usage']),
+      inputTokens: _asInt(json['input_tokens']),
+      outputTokens: _asInt(json['output_tokens']),
+      reasoningTokens: _asInt(json['reasoning_tokens']),
+      cacheWriteTokens: _asInt(json['cache_write_tokens']),
+      cacheWrite1hTokens: _asInt(json['cache_write_1h_tokens']),
+      cacheHitTokens: _asInt(json['cache_hit_tokens']),
+      estimatedCostUsd: _asDouble(json['estimated_cost_usd']),
+    );
+  }
+}
+
+/// 周期异动三因子归因（调用频次 / 单次平均词元 / 缓存命中率）。
+class UsageMoverFactors {
+  const UsageMoverFactors({
+    this.eventsCurr = 0,
+    this.eventsPrev = 0,
+    this.eventsDeltaPct,
+    this.tokensPerEventCurr = 0,
+    this.tokensPerEventPrev = 0,
+    this.tokensPerEventDeltaPct,
+    this.cacheRateCurr,
+    this.cacheRatePrev,
+    this.cacheRateDeltaPP,
+    this.costCurr,
+    this.costPrev,
+    this.costDeltaUsd,
+    this.costDeltaPct,
+    this.primaryDriver = '',
+  });
+
+  final int eventsCurr;
+  final int eventsPrev;
+  final double? eventsDeltaPct;
+  final double tokensPerEventCurr;
+  final double tokensPerEventPrev;
+  final double? tokensPerEventDeltaPct;
+  final double? cacheRateCurr;
+  final double? cacheRatePrev;
+  final double? cacheRateDeltaPP;
+  final double? costCurr;
+  final double? costPrev;
+  final double? costDeltaUsd;
+  final double? costDeltaPct;
+  final String primaryDriver;
+
+  factory UsageMoverFactors.fromJson(Map<String, dynamic> json) {
+    return UsageMoverFactors(
+      eventsCurr: _asInt(json['events_curr']),
+      eventsPrev: _asInt(json['events_prev']),
+      eventsDeltaPct: _asDouble(json['events_delta_pct']),
+      tokensPerEventCurr: _asDouble(json['tokens_per_event_curr']) ?? 0,
+      tokensPerEventPrev: _asDouble(json['tokens_per_event_prev']) ?? 0,
+      tokensPerEventDeltaPct: _asDouble(json['tokens_per_event_delta_pct']),
+      cacheRateCurr: _asDouble(json['cache_rate_curr']),
+      cacheRatePrev: _asDouble(json['cache_rate_prev']),
+      cacheRateDeltaPP: _asDouble(json['cache_rate_delta_pp']),
+      costCurr: _asDouble(json['cost_curr']),
+      costPrev: _asDouble(json['cost_prev']),
+      costDeltaUsd: _asDouble(json['cost_delta_usd']),
+      costDeltaPct: _asDouble(json['cost_delta_pct']),
+      primaryDriver: '${json['primary_driver'] ?? ''}'.trim(),
+    );
+  }
+}
+
+/// 洞察抽屉附加字段（设备信息、子代理占比、缓存异常次数、异动归因等）。
+class UsageInsightExtra {
+  const UsageInsightExtra({
+    this.machineId = '',
+    this.machineName = '',
+    this.platform = '',
+    this.arch = '',
+    this.version = '',
+    this.online,
+    this.lastSeen,
+    this.projectPath = '',
+    this.sessionCount = 0,
+    this.activeDays = 0,
+    this.avgSessionTurns = 0,
+    this.avgSessionDurationSec = 0,
+    this.subagentTokens = 0,
+    this.subagentShare,
+    this.cacheAnomalyCount = 0,
+    this.maxContextTokens = 0,
+    this.cacheWrite1hTokens = 0,
+    this.weekday,
+    this.hour,
+    this.moverDim = '',
+    this.moverFactors,
+  });
+
+  final String machineId;
+  final String machineName;
+  final String platform;
+  final String arch;
+  final String version;
+  final bool? online;
+  final DateTime? lastSeen;
+  final String projectPath;
+  final int sessionCount;
+  final int activeDays;
+  final double avgSessionTurns;
+  final int avgSessionDurationSec;
+  final int subagentTokens;
+  final double? subagentShare;
+  final int cacheAnomalyCount;
+  final int maxContextTokens;
+  final int cacheWrite1hTokens;
+  final int? weekday;
+  final int? hour;
+  final String moverDim;
+  final UsageMoverFactors? moverFactors;
+
+  factory UsageInsightExtra.fromJson(Map<String, dynamic> json) {
+    final rawFactors = json['mover_factors'];
+    return UsageInsightExtra(
+      machineId: '${json['machine_id'] ?? ''}'.trim(),
+      machineName: '${json['machine_name'] ?? ''}'.trim(),
+      platform: '${json['platform'] ?? ''}'.trim(),
+      arch: '${json['arch'] ?? ''}'.trim(),
+      version: '${json['version'] ?? ''}'.trim(),
+      online: json['online'] is bool ? json['online'] as bool : null,
+      lastSeen: _parseTime(json['last_seen']),
+      projectPath: '${json['project_path'] ?? ''}'.trim(),
+      sessionCount: _asInt(json['session_count']),
+      activeDays: _asInt(json['active_days']),
+      avgSessionTurns: _asDouble(json['avg_session_turns']) ?? 0,
+      avgSessionDurationSec: _asInt(json['avg_session_duration_sec']),
+      subagentTokens: _asInt(json['subagent_tokens']),
+      subagentShare: _asDouble(json['subagent_share']),
+      cacheAnomalyCount: _asInt(json['cache_anomaly_count']),
+      maxContextTokens: _asInt(json['max_context_tokens']),
+      cacheWrite1hTokens: _asInt(json['cache_write_1h_tokens']),
+      weekday: json['weekday'] == null ? null : _asInt(json['weekday']),
+      hour: json['hour'] == null ? null : _asInt(json['hour']),
+      moverDim: '${json['mover_dim'] ?? ''}'.trim(),
+      moverFactors: rawFactors is Map
+          ? UsageMoverFactors.fromJson(rawFactors.cast<String, dynamic>())
+          : null,
+    );
+  }
+}
+
+/// GET /api/v1/usage/insight 统一响应模型。
+class UsageInsightData {
+  const UsageInsightData({
+    required this.kind,
+    required this.key,
+    required this.title,
+    this.subtitle = '',
+    this.from,
+    this.to,
+    this.summary = const UsageMetrics(),
+    this.baselineSummary,
+    this.trendGroupBy = 'day',
+    this.trend = const [],
+    this.previousTrend = const [],
+    this.hourProfile = const [],
+    this.weekdayProfile = const [],
+    this.byModel = const [],
+    this.byAgent = const [],
+    this.byProject = const [],
+    this.byMachine = const [],
+    this.topSessions = const [],
+    this.modelInfo,
+    this.compareModels = const [],
+    this.promptTiers = const [],
+    this.extra,
+  });
+
+  final String kind;
+  final String key;
+  final String title;
+  final String subtitle;
+  final DateTime? from;
+  final DateTime? to;
+  final UsageMetrics summary;
+  final UsageMetrics? baselineSummary;
+  final String trendGroupBy;
+  final List<UsageBreakdownGroup> trend;
+  final List<UsageBreakdownGroup> previousTrend;
+  final List<UsageBreakdownGroup> hourProfile;
+  final List<UsageBreakdownGroup> weekdayProfile;
+  final List<UsageBreakdownGroup> byModel;
+  final List<UsageBreakdownGroup> byAgent;
+  final List<UsageBreakdownGroup> byProject;
+  final List<UsageBreakdownGroup> byMachine;
+  final List<SessionHistoryItem> topSessions;
+  final ModelPriceInfo? modelInfo;
+  final List<ModelPriceInfo> compareModels;
+  final List<UsagePromptTierStat> promptTiers;
+  final UsageInsightExtra? extra;
+
+  static List<UsageBreakdownGroup> _parseGroups(dynamic raw) {
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map((e) => UsageBreakdownGroup.fromJson(e.cast<String, dynamic>()))
+        .toList();
+  }
+
+  factory UsageInsightData.fromJson(Map<String, dynamic> json) {
+    final rawSummary = json['summary'];
+    final rawBase = json['baseline_summary'];
+    final rawModelInfo = json['model_info'];
+    final rawExtra = json['extra'];
+    return UsageInsightData(
+      kind: '${json['kind'] ?? ''}'.trim(),
+      key: '${json['key'] ?? ''}'.trim(),
+      title: '${json['title'] ?? ''}'.trim(),
+      subtitle: '${json['subtitle'] ?? ''}'.trim(),
+      from: _parseTime(json['from']),
+      to: _parseTime(json['to']),
+      summary: rawSummary is Map
+          ? UsageMetrics.fromJson(rawSummary.cast<String, dynamic>())
+          : const UsageMetrics(),
+      baselineSummary: rawBase is Map
+          ? UsageMetrics.fromJson(rawBase.cast<String, dynamic>())
+          : null,
+      trendGroupBy: '${json['trend_group_by'] ?? 'day'}'.trim(),
+      trend: _parseGroups(json['trend']),
+      previousTrend: _parseGroups(json['previous_trend']),
+      hourProfile: _parseGroups(json['hour_profile']),
+      weekdayProfile: _parseGroups(json['weekday_profile']),
+      byModel: _parseGroups(json['by_model']),
+      byAgent: _parseGroups(json['by_agent']),
+      byProject: _parseGroups(json['by_project']),
+      byMachine: _parseGroups(json['by_machine']),
+      topSessions: (json['top_sessions'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => SessionHistoryItem.fromJson(e.cast<String, dynamic>()))
+          .toList(),
+      modelInfo: rawModelInfo is Map
+          ? ModelPriceInfo.fromJson(rawModelInfo.cast<String, dynamic>())
+          : null,
+      compareModels: (json['compare_models'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => ModelPriceInfo.fromJson(e.cast<String, dynamic>()))
+          .toList(),
+      promptTiers: (json['prompt_tiers'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => UsagePromptTierStat.fromJson(e.cast<String, dynamic>()))
+          .toList(),
+      extra: rawExtra is Map
+          ? UsageInsightExtra.fromJson(rawExtra.cast<String, dynamic>())
+          : null,
+    );
+  }
 }

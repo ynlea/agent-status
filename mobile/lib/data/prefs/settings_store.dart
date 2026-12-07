@@ -34,6 +34,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
   static const _kThemeMode = 'theme_mode';
   static const _kColorPreset = 'color_preset';
   static const _kIsland = 'island_enabled';
+  static const _kDesktopNotifyChannel = 'desktop_notify_channel';
   static const _kDesktopMonitor = 'desktop_monitor_enabled';
 
   NotificationLevel _readLevel(
@@ -84,6 +85,19 @@ class SettingsStore extends StateNotifier<AppSettings> {
         .toSet()
         .toList();
 
+    final islandEnabled = _prefs.getBool(_kIsland) ?? true;
+    final storedChannel = _prefs.getString(_kDesktopNotifyChannel);
+    // 兼容旧配置：曾显式关闭灵动岛且未选过桌面通知方式的用户，迁移为系统原生通知。
+    final desktopNotifyChannel =
+        (storedChannel != null && storedChannel.trim().isNotEmpty)
+            ? DesktopNotifyChannel.fromStorage(
+                storedChannel,
+                fallback: DesktopNotifyChannel.island,
+              )
+            : (islandEnabled
+                ? DesktopNotifyChannel.island
+                : DesktopNotifyChannel.native);
+
     state = AppSettings(
       baseUrl: _prefs.getString(_kUrl) ?? '',
       apiKey: _prefs.getString(_kKey) ?? '',
@@ -102,7 +116,8 @@ class SettingsStore extends StateNotifier<AppSettings> {
       demoMode: _prefs.getBool(_kDemo) ?? false,
       themeMode: AppThemeMode.fromStorage(_prefs.getString(_kThemeMode)),
       colorPreset: AppColorPreset.fromStorage(_prefs.getString(_kColorPreset)),
-      islandEnabled: _prefs.getBool(_kIsland) ?? true,
+      islandEnabled: islandEnabled,
+      desktopNotifyChannel: desktopNotifyChannel,
       desktopMonitorEnabled: _prefs.getBool(_kDesktopMonitor) ?? true,
     );
     unawaited(MonitorBridge.apply(state));
@@ -141,6 +156,10 @@ class SettingsStore extends StateNotifier<AppSettings> {
     await _prefs.setString(_kThemeMode, next.themeMode.storageValue);
     await _prefs.setString(_kColorPreset, next.colorPreset.storageValue);
     await _prefs.setBool(_kIsland, next.islandEnabled);
+    await _prefs.setString(
+      _kDesktopNotifyChannel,
+      next.desktopNotifyChannel.storageValue,
+    );
     await _prefs.setBool(_kDesktopMonitor, next.desktopMonitorEnabled);
     state = next.copyWith(
       baseUrl: next.baseUrl.trim(),

@@ -527,11 +527,16 @@ UsageEventsPage demoUsageEventsPage(UsageEventsQueryState q) {
       cacheWrite1hTokens: 1200,
       cacheHitTokens: 64200,
       realUsage: 71500,
+      contextTokens: 70240,
+      effectiveOutput: 1260,
       cacheHitRate: 64200 / (1840 + 4200 + 64200),
       estimatedCostUsd: 0.1045,
+      cacheSavedUsd: 0.2889,
       costSource: 'estimated',
       priced: true,
       durationMs: 4280,
+      tps: 1260 / 4.28,
+      tpsMode: 'whole',
       isTurnStart: true,
     ),
     UsageEventItem(
@@ -592,12 +597,19 @@ UsageEventsPage demoUsageEventsPage(UsageEventsQueryState q) {
       reasoningTokens: 3100,
       cacheHitTokens: 198000,
       realUsage: 214680,
+      contextTokens: 212500,
+      effectiveOutput: 5280,
       cacheHitRate: 198000 / (14500 + 198000),
       estimatedCostUsd: 0.1651,
+      cacheSavedUsd: 0.4455,
       costSource: 'estimated',
       priced: true,
       promptTier: 2,
       durationMs: 6840,
+      ttftMs: 1120,
+      streamingMs: 5720,
+      tps: 5280 / 5.72,
+      tpsMode: 'stream',
     ),
     UsageEventItem(
       dedupeKey: 'm-linux:pi:pi_05DemoCallE',
@@ -655,7 +667,17 @@ UsageEventsPage demoUsageEventsPage(UsageEventsQueryState q) {
   var cwSum = 0;
   var chSum = 0;
   var costSum = 0.0;
+  var savedSum = 0.0;
   var allPriced = true;
+  var ttftSum = 0;
+  var ttftCnt = 0;
+  var streamOut = 0;
+  var streamMs = 0;
+  var streamCnt = 0;
+  var wholeOut = 0;
+  var wholeMs = 0;
+  var wholeCnt = 0;
+  double? peakTps;
   for (final e in filtered) {
     inSum += e.inputTokens;
     outSum += e.outputTokens;
@@ -667,9 +689,32 @@ UsageEventsPage demoUsageEventsPage(UsageEventsQueryState q) {
     } else {
       allPriced = false;
     }
+    if (e.cacheSavedUsd != null && e.cacheSavedUsd! > 0) {
+      savedSum += e.cacheSavedUsd!;
+    }
+    if (e.ttftMs > 0) {
+      ttftSum += e.ttftMs;
+      ttftCnt++;
+    }
+    if (e.tps != null && e.tps! > 0) {
+      if (e.tpsMode == 'stream' && e.streamingMs > 0) {
+        streamOut += e.outputTotal;
+        streamMs += e.streamingMs;
+        streamCnt++;
+        if (peakTps == null || e.tps! > peakTps) peakTps = e.tps;
+      } else if (e.durationMs > 0) {
+        wholeOut += e.outputTotal;
+        wholeMs += e.durationMs;
+        wholeCnt++;
+      }
+    }
   }
   final realSum = inSum + outSum + cwSum + chSum;
   final den = inSum + cwSum + chSum;
+  final avgTps = streamMs > 0
+      ? streamOut * 1000.0 / streamMs
+      : (wholeMs > 0 ? wholeOut * 1000.0 / wholeMs : null);
+  final tpsMode = streamMs > 0 ? 'stream' : (wholeMs > 0 ? 'whole' : '');
   return UsageEventsPage(
     items: filtered,
     limit: 50,
@@ -684,8 +729,17 @@ UsageEventsPage demoUsageEventsPage(UsageEventsQueryState q) {
       realUsage: realSum,
       cacheHitRate: den > 0 ? chSum / den : null,
       estimatedCostUsd: costSum,
+      cacheSavedUsd: savedSum > 0 ? savedSum : null,
       eventCount: filtered.length,
       priced: allPriced,
+      avgTtftMs: ttftCnt > 0 ? (ttftSum / ttftCnt).round() : null,
+      p50TtftMs: ttftCnt > 0 ? (ttftSum / ttftCnt).round() : null,
+      p90TtftMs: ttftCnt > 0 ? (ttftSum / ttftCnt).round() : null,
+      ttftCount: ttftCnt,
+      avgTps: avgTps,
+      peakTps: peakTps,
+      tpsMode: tpsMode,
+      tpsCount: streamCnt > 0 ? streamCnt : wholeCnt,
     ),
   );
 }

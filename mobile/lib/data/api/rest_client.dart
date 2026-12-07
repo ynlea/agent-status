@@ -143,6 +143,69 @@ class RestClient {
     );
   }
 
+  /// 拉取服务端模型定价与目录元数据（可选按单模型过滤）。
+  Future<List<ModelPriceInfo>> fetchUsagePricing({String? model}) async {
+    final q = <String, String>{};
+    if (model != null && model.trim().isNotEmpty) {
+      q['model'] = model.trim();
+    }
+    final uri = q.isEmpty
+        ? _u('/api/v1/usage/pricing')
+        : _u('/api/v1/usage/pricing').replace(queryParameters: q);
+    final res = await http
+        .get(uri, headers: _headers)
+        .timeout(const Duration(seconds: 20));
+    _ensureOk(res);
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final list = (body['models'] as List? ?? const [])
+        .whereType<Map>()
+        .map((e) => ModelPriceInfo.fromJson(e.cast<String, dynamic>()))
+        .toList();
+    return list;
+  }
+
+  /// 获取单维度用量洞察详单（模型/渠道/项目/设备/单日/节律/异动）。
+  Future<UsageInsightData> fetchUsageInsight({
+    required String kind,
+    String key = '',
+    String? moverDim,
+    int? weekday,
+    int? hour,
+    DateTime? from,
+    DateTime? to,
+    DateTime? prevFrom,
+    DateTime? prevTo,
+    String? machineId,
+    String? agent,
+  }) async {
+    final tzOffsetMin = DateTime.now().timeZoneOffset.inMinutes;
+    final q = <String, String>{
+      'kind': kind,
+      'tz_offset_min': '$tzOffsetMin',
+    };
+    if (key.isNotEmpty) q['key'] = key;
+    if (moverDim != null && moverDim.isNotEmpty) q['mover_dim'] = moverDim;
+    if (weekday != null) q['weekday'] = '$weekday';
+    if (hour != null) q['hour'] = '$hour';
+    if (from != null) q['from'] = from.toUtc().toIso8601String();
+    if (to != null) q['to'] = to.toUtc().toIso8601String();
+    if (prevFrom != null) q['prev_from'] = prevFrom.toUtc().toIso8601String();
+    if (prevTo != null) q['prev_to'] = prevTo.toUtc().toIso8601String();
+    if (machineId != null && machineId.isNotEmpty) q['machine_id'] = machineId;
+    if (agent != null && agent.isNotEmpty) q['agent'] = agent;
+
+    final res = await http
+        .get(
+          _u('/api/v1/usage/insight').replace(queryParameters: q),
+          headers: _headers,
+        )
+        .timeout(const Duration(seconds: 25));
+    _ensureOk(res);
+    return UsageInsightData.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
+  }
+
   Uri _usageUri(
     String path,
     DateTime from,
@@ -295,6 +358,22 @@ class RestClient {
     required String type,
     required Map<String, dynamic> payload,
   }) async {
+    final cmd = await enqueueCommandFull(
+      machineId: machineId,
+      app: app,
+      type: type,
+      payload: payload,
+    );
+    return cmd.id;
+  }
+
+  /// 下发单条远程命令并返回服务端持久化的命令快照（用于后端托管升级立即展示）。
+  Future<MachineCommand> enqueueCommandFull({
+    required String machineId,
+    required String app,
+    required String type,
+    required Map<String, dynamic> payload,
+  }) async {
     final res = await http
         .post(
           _u('/api/v1/machines/${Uri.encodeComponent(machineId)}/commands'),
@@ -311,7 +390,76 @@ class RestClient {
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
     final body = jsonDecode(res.body) as Map<String, dynamic>;
-    return '${body['command_id'] ?? ''}';
+    final rawCmd = body['command'];
+    if (rawCmd is Map) {
+      return MachineCommand.fromJson(rawCmd.cast<String, dynamic>());
+    }
+    return MachineCommand(
+      id: '${body['command_id'] ?? ''}',
+      machineId: machineId,
+      app: app,
+      type: type,
+      status: '${body['status'] ?? 'queued'}',
+      stage: type == 'self_update' ? UpgradeStage.queued : '',
+      targetVersion: '${payload['target_version'] ?? ''}',
+    );
+  }
+
+  /// 查询服务端持久化的活跃/近期远程命令（前端切走再回可完整恢复升级进度）。
+  Future<List<MachineCommand>> fetchCommands({
+    String? machineId,
+    String? type,
+    bool activeOnly = false,
+    int recentSec = 900,
+    int limit = 50,
+  }) async {
+    final q = <String, String>{
+      if (machineId != null && machineId.trim().isNotEmpty)
+        'machine_id': machineId.trim(),
+      if (type != null && type.trim().isNotEmpty) 'type': type.trim(),
+      if (activeOnly) 'active_only': '1',
+      if (!activeOnly && recentSec > 0) 'recent_sec': '$recentSec',
+      'limit': '$limit',
+    };
+    final res = await http
+        .get(
+          _u('/api/v1/commands').replace(queryParameters: q),
+          headers: _headers,
+        )
+        .timeout(const Duration(seconds: 20));
+    _ensureOk(res);
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final raw = body['commands'];
+    if (raw is! List) return const [];
+    return [
+      for (final item in raw)
+        if (item is Map) MachineCommand.fromJson(item.cast<String, dynamic>()),
+    ];
+  }
+
+  /// 一次提交多台设备的远程升级目标，由后端统一创建并托管推进。
+  Future<BatchUpgradeResult> startBatchUpgrade({
+    required List<Map<String, dynamic>> targets,
+    String targetVersion = '',
+  }) async {
+    final res = await http
+        .post(
+          _u('/api/v1/upgrades/batch'),
+          headers: {
+            ..._headers,
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode({
+            'targets': targets,
+            if (targetVersion.trim().isNotEmpty)
+              'target_version': targetVersion.trim(),
+          }),
+        )
+        .timeout(const Duration(seconds: 25));
+    _ensureOk(res);
+    return BatchUpgradeResult.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
   }
 
   Future<MachineCommand> fetchCommand(String commandId) async {

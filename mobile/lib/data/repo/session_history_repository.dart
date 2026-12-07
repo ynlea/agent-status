@@ -33,7 +33,7 @@ class SessionHistoryQueryState {
   final DateTime? customFrom;
   final DateTime? customTo;
   final String? customDateLabel;
-  final String sort; // last_at | real_usage | cost | duration
+  final String sort; // last_at | real_usage | cost | duration | tps
   final bool rollupSubagents;
 
   bool get hasCustomDate => customFrom != null || customTo != null;
@@ -489,6 +489,14 @@ SessionHistoryPage demoSessionHistoryPage(SessionHistoryQueryState q) {
         'cost' => (b.metrics.estimatedCostUsd ?? 0)
             .compareTo(a.metrics.estimatedCostUsd ?? 0),
         'duration' => b.durationSec.compareTo(a.durationSec),
+        'tps' => () {
+            final ta = a.metrics.avgTps;
+            final tb = b.metrics.avgTps;
+            if (ta == null && tb == null) return 0;
+            if (ta == null) return 1;
+            if (tb == null) return -1;
+            return tb.compareTo(ta);
+          }(),
         _ => (b.lastAt ?? DateTime(0)).compareTo(a.lastAt ?? DateTime(0)),
       });
 
