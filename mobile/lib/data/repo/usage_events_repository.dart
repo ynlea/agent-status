@@ -167,9 +167,28 @@ class UsageEventsState {
 }
 
 class UsageEventsRepository extends StateNotifier<UsageEventsState> {
-  UsageEventsRepository(this._ref) : super(const UsageEventsState());
+  UsageEventsRepository(
+    this._ref, {
+    RestClient Function(String baseUrl, String apiKey)? clientFactory,
+    Duration liveDebounce = const Duration(milliseconds: 1200),
+  })  : _clientFactory = clientFactory ?? _defaultRestClient,
+        _liveDebounce = liveDebounce,
+        super(const UsageEventsState()) {
+    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
+      if (prev?.baseUrl != next.baseUrl ||
+          prev?.apiKey != next.apiKey ||
+          prev?.demoMode != next.demoMode) {
+        _handleSettingsChanged();
+      }
+    });
+  }
+
+  static RestClient _defaultRestClient(String baseUrl, String apiKey) =>
+      RestClient(baseUrl: baseUrl, apiKey: apiKey);
 
   final Ref _ref;
+  final RestClient Function(String baseUrl, String apiKey) _clientFactory;
+  final Duration _liveDebounce;
   static const int _pageSize = 50;
   int _seq = 0;
   String? _lastFacetScope;
@@ -179,21 +198,59 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
   bool _dirtyWhileHidden = false;
   Timer? _liveRefreshTimer;
 
+  bool get isPageVisible => _pageVisible;
+
   AppSettings get _settings => _ref.read(settingsProvider);
 
   @override
   void dispose() {
+    _seq++;
     _liveRefreshTimer?.cancel();
     super.dispose();
   }
 
-  /// 记录调用记录页是否处于可见状态；从其他页切回且期间有新上报时自动静默刷新。
+  void _handleSettingsChanged() {
+    _seq++;
+    _liveRefreshTimer?.cancel();
+    _liveRefreshTimer = null;
+    _lastFacetScope = null;
+    _facetLoadedAt = null;
+    _dirtyWhileHidden = false;
+    final wasInitialized = state.initialized;
+    // 切换服务端地址/密钥或演示模式时立即清空旧环境缓存，避免跨环境串数据。
+    state = const UsageEventsState();
+    if (_pageVisible) {
+      unawaited(refresh(forceFacets: true));
+    } else if (wasInitialized) {
+      _dirtyWhileHidden = true;
+    }
+  }
+
+  /// 记录调用记录页是否处于可见状态；隐藏时取消待执行防抖，回到页面且有新上报或未初始化时自动加载。
   void setPageVisible(bool visible) {
     _pageVisible = visible;
-    if (visible && _dirtyWhileHidden && state.initialized) {
+    if (!visible) {
+      _liveRefreshTimer?.cancel();
+      _liveRefreshTimer = null;
+      return;
+    }
+    if (!state.initialized) {
+      unawaited(ensureLoaded());
+    } else if (_dirtyWhileHidden) {
       _dirtyWhileHidden = false;
       unawaited(refresh(silent: true));
     }
+  }
+
+  /// 应用从后台回到前台时，若调用记录页正可见且处于顶部附近则静默同步一次。
+  void onAppResumed() {
+    if (!mounted || !_pageVisible || !state.initialized) return;
+    if (state.query.range == UsageEventsRange.custom) return;
+    if (!_nearTop) {
+      _dirtyWhileHidden = true;
+      return;
+    }
+    unawaited(refresh(silent: true));
   }
 
   /// 记录列表是否位于顶部附近；用户向下浏览历史时只累计待刷新计数，不打断滚动位置。
@@ -233,7 +290,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     }
     // 1.2s 防抖，合并高频连续上报，静默更新首屏与顶部汇总指标。
     _liveRefreshTimer?.cancel();
-    _liveRefreshTimer = Timer(const Duration(milliseconds: 1200), () {
+    _liveRefreshTimer = Timer(_liveDebounce, () {
       if (!mounted || !_pageVisible || !_nearTop) return;
       unawaited(refresh(silent: true));
     });
@@ -293,7 +350,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
 
     if (s.demoMode) {
       await Future<void>.delayed(const Duration(milliseconds: 40));
-      if (seq != _seq) return;
+      if (!mounted || seq != _seq) return;
       final demo = demoUsageEventsPage(state.query);
       state = state.copyWith(
         items: demo.items,
@@ -324,7 +381,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     }
 
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final client = _clientFactory(s.baseUrl, s.apiKey);
       final q = state.query;
       final (from, to) = q.window();
       final facetScope =
@@ -389,7 +446,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
       final agents =
           agentsFuture != null ? await agentsFuture : state.availableAgents;
 
-      if (seq != _seq) return;
+      if (!mounted || seq != _seq) return;
       if (needFacets) {
         _lastFacetScope = facetScope;
         _facetLoadedAt = DateTime.now();
@@ -409,7 +466,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
         clearError: true,
       );
     } catch (e) {
-      if (seq != _seq) return;
+      if (!mounted || seq != _seq) return;
       if (silent) {
         return;
       }
@@ -435,7 +492,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     final seq = _seq;
     state = state.copyWith(loadingMore: true, clearError: true);
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final client = _clientFactory(s.baseUrl, s.apiKey);
       final q = state.query;
       final (from, to) = q.window();
       final page = await client.fetchUsageEvents(
@@ -449,7 +506,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
         limit: _pageSize,
         cursor: state.nextCursor,
       );
-      if (seq != _seq) return;
+      if (!mounted || seq != _seq) return;
       state = state.copyWith(
         items: [...state.items, ...page.items],
         total: page.total ?? state.total,
@@ -459,7 +516,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
         loadingMore: false,
       );
     } catch (e) {
-      if (seq != _seq) return;
+      if (!mounted || seq != _seq) return;
       state = state.copyWith(loadingMore: false, error: e.toString());
     }
   }
@@ -527,11 +584,16 @@ UsageEventsPage demoUsageEventsPage(UsageEventsQueryState q) {
       cacheWrite1hTokens: 1200,
       cacheHitTokens: 64200,
       realUsage: 71500,
+      contextTokens: 70240,
+      effectiveOutput: 1260,
       cacheHitRate: 64200 / (1840 + 4200 + 64200),
       estimatedCostUsd: 0.1045,
+      cacheSavedUsd: 0.2889,
       costSource: 'estimated',
       priced: true,
       durationMs: 4280,
+      tps: 1260 / 4.28,
+      tpsMode: 'whole',
       isTurnStart: true,
     ),
     UsageEventItem(
@@ -592,12 +654,19 @@ UsageEventsPage demoUsageEventsPage(UsageEventsQueryState q) {
       reasoningTokens: 3100,
       cacheHitTokens: 198000,
       realUsage: 214680,
+      contextTokens: 212500,
+      effectiveOutput: 5280,
       cacheHitRate: 198000 / (14500 + 198000),
       estimatedCostUsd: 0.1651,
+      cacheSavedUsd: 0.4455,
       costSource: 'estimated',
       priced: true,
       promptTier: 2,
       durationMs: 6840,
+      ttftMs: 1120,
+      streamingMs: 5720,
+      tps: 5280 / 5.72,
+      tpsMode: 'stream',
     ),
     UsageEventItem(
       dedupeKey: 'm-linux:pi:pi_05DemoCallE',
@@ -655,7 +724,17 @@ UsageEventsPage demoUsageEventsPage(UsageEventsQueryState q) {
   var cwSum = 0;
   var chSum = 0;
   var costSum = 0.0;
+  var savedSum = 0.0;
   var allPriced = true;
+  var ttftSum = 0;
+  var ttftCnt = 0;
+  var streamOut = 0;
+  var streamMs = 0;
+  var streamCnt = 0;
+  var wholeOut = 0;
+  var wholeMs = 0;
+  var wholeCnt = 0;
+  double? peakTps;
   for (final e in filtered) {
     inSum += e.inputTokens;
     outSum += e.outputTokens;
@@ -667,9 +746,32 @@ UsageEventsPage demoUsageEventsPage(UsageEventsQueryState q) {
     } else {
       allPriced = false;
     }
+    if (e.cacheSavedUsd != null && e.cacheSavedUsd! > 0) {
+      savedSum += e.cacheSavedUsd!;
+    }
+    if (e.ttftMs > 0) {
+      ttftSum += e.ttftMs;
+      ttftCnt++;
+    }
+    if (e.tps != null && e.tps! > 0) {
+      if (e.tpsMode == 'stream' && e.streamingMs > 0) {
+        streamOut += e.outputTotal;
+        streamMs += e.streamingMs;
+        streamCnt++;
+        if (peakTps == null || e.tps! > peakTps) peakTps = e.tps;
+      } else if (e.durationMs > 0) {
+        wholeOut += e.outputTotal;
+        wholeMs += e.durationMs;
+        wholeCnt++;
+      }
+    }
   }
   final realSum = inSum + outSum + cwSum + chSum;
   final den = inSum + cwSum + chSum;
+  final avgTps = streamMs > 0
+      ? streamOut * 1000.0 / streamMs
+      : (wholeMs > 0 ? wholeOut * 1000.0 / wholeMs : null);
+  final tpsMode = streamMs > 0 ? 'stream' : (wholeMs > 0 ? 'whole' : '');
   return UsageEventsPage(
     items: filtered,
     limit: 50,
@@ -684,8 +786,17 @@ UsageEventsPage demoUsageEventsPage(UsageEventsQueryState q) {
       realUsage: realSum,
       cacheHitRate: den > 0 ? chSum / den : null,
       estimatedCostUsd: costSum,
+      cacheSavedUsd: savedSum > 0 ? savedSum : null,
       eventCount: filtered.length,
       priced: allPriced,
+      avgTtftMs: ttftCnt > 0 ? (ttftSum / ttftCnt).round() : null,
+      p50TtftMs: ttftCnt > 0 ? (ttftSum / ttftCnt).round() : null,
+      p90TtftMs: ttftCnt > 0 ? (ttftSum / ttftCnt).round() : null,
+      ttftCount: ttftCnt,
+      avgTps: avgTps,
+      peakTps: peakTps,
+      tpsMode: tpsMode,
+      tpsCount: streamCnt > 0 ? streamCnt : wholeCnt,
     ),
   );
 }

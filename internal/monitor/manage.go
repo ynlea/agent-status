@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -191,7 +193,8 @@ func (p *CommandController) runMonitorCommand(cmd apitypes.MachineCommand) (stri
 		return string(raw), err
 
 	case apitypes.CommandTypeSelfUpdate:
-		return p.executeSelfUpdate(cmd.Payload)
+		res, _, _, err := p.executeSelfUpdate(cmd)
+		return res, err
 
 	default:
 		return "", fmt.Errorf("unsupported monitor command: %s", cmd.Type)
@@ -296,39 +299,218 @@ func persistQuotaConfigToFile(cfgPath string, snap apitypes.MonitorQuotaConfigSn
 	return os.Rename(tmp, cfgPath)
 }
 
-func (p *CommandController) resolveSelfUpdateURL(payload apitypes.CommandPayload) (string, error) {
-	base, err := p.Rep.baseURL()
-	if err != nil {
-		return "", err
+func normalizedURLOrigin(u *url.URL) (scheme, host, port string, ok bool) {
+	if u == nil {
+		return "", "", "", false
 	}
-	dl := strings.TrimSpace(payload.DownloadURL)
-	if dl != "" {
-		if strings.HasPrefix(dl, "/") {
-			return base + dl, nil
+	scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", "", "", false
+	}
+	if u.User != nil {
+		return "", "", "", false
+	}
+	host = strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", "", "", false
+	}
+	port = u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
 		}
-		if strings.HasPrefix(dl, "http://") || strings.HasPrefix(dl, "https://") {
-			return dl, nil
-		}
-		return "", fmt.Errorf("invalid download_url scheme")
 	}
-	ver := strings.TrimSpace(payload.TargetVersion)
-	if ver == "" {
-		ver = "latest"
-	}
-	q := url.Values{}
-	q.Set("version", ver)
-	q.Set("os", runtime.GOOS)
-	q.Set("arch", runtime.GOARCH)
-	q.Set("component", "monitor")
-	return base + "/api/v1/releases/download?" + q.Encode(), nil
+	return scheme, host, port, true
 }
 
-func (p *CommandController) executeSelfUpdate(payload apitypes.CommandPayload) (string, error) {
+func isTrustedServerReleaseURL(baseU, targetU *url.URL) bool {
+	bs, bh, bp, bok := normalizedURLOrigin(baseU)
+	ts, th, tp, tok := normalizedURLOrigin(targetU)
+	if !bok || !tok || bs != ts || bh != th || bp != tp {
+		return false
+	}
+	if strings.Contains(targetU.Path, "..") || strings.Contains(strings.ToLower(targetU.RawPath), "%2e") {
+		return false
+	}
+	basePrefix := strings.TrimSuffix(path.Clean("/"+strings.TrimPrefix(baseU.Path, "/")), "/")
+	if basePrefix == "/" {
+		basePrefix = ""
+	}
+	wantPath := basePrefix + "/api/v1/releases/download"
+	cleanPath := path.Clean(targetU.Path)
+	return cleanPath == wantPath || strings.HasPrefix(cleanPath, wantPath+"/")
+}
+
+// resolveSelfUpdateURL 解析升级下载地址，并返回是否严格属于同源服务端的 /api/v1/releases/download 接口。
+// 非同源地址强制要求 https://，绝不携带 API Key，且不信任响应头中的 X-Content-SHA256。
+func (p *CommandController) resolveSelfUpdateURL(payload apitypes.CommandPayload) (string, bool, error) {
+	base, err := p.Rep.baseURL()
+	if err != nil {
+		return "", false, err
+	}
+	baseU, err := url.Parse(base)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid server_url: %w", err)
+	}
+	dl := strings.TrimSpace(payload.DownloadURL)
+	var rawURL string
+	if dl != "" {
+		if strings.HasPrefix(dl, "//") {
+			return "", false, fmt.Errorf("invalid download_url: protocol-relative url not allowed")
+		}
+		if strings.HasPrefix(dl, "/") {
+			rawURL = base + dl
+		} else if strings.HasPrefix(strings.ToLower(dl), "http://") || strings.HasPrefix(strings.ToLower(dl), "https://") {
+			rawURL = dl
+		} else {
+			return "", false, fmt.Errorf("invalid download_url scheme")
+		}
+	} else {
+		ver := strings.TrimSpace(payload.TargetVersion)
+		if ver == "" {
+			ver = "latest"
+		}
+		q := url.Values{}
+		q.Set("version", ver)
+		q.Set("os", runtime.GOOS)
+		q.Set("arch", runtime.GOARCH)
+		q.Set("component", "monitor")
+		rawURL = base + "/api/v1/releases/download?" + q.Encode()
+	}
+	targetU, err := url.Parse(rawURL)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid download_url: %w", err)
+	}
+	scheme, _, _, ok := normalizedURLOrigin(targetU)
+	if !ok {
+		return "", false, fmt.Errorf("invalid download_url origin")
+	}
+	trusted := isTrustedServerReleaseURL(baseU, targetU)
+	if !trusted && scheme != "https" {
+		return "", false, fmt.Errorf("external download_url must use https scheme")
+	}
+	return targetU.String(), trusted, nil
+}
+
+// RunSelfCheck verifies monitor configuration and basic server reachability during upgrade preflight.
+func RunSelfCheck(cfg *Config) error {
+	if cfg == nil {
+		return fmt.Errorf("empty monitor config")
+	}
+	if strings.TrimSpace(cfg.MachineID) == "" {
+		return fmt.Errorf("machine_id is empty")
+	}
+	base := normalizeServerURL(cfg.ServerURL)
+	if base == "" {
+		return fmt.Errorf("server_url is empty")
+	}
+	if strings.TrimSpace(cfg.Key) == "" {
+		return fmt.Errorf("api key is empty")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/healthz", nil)
+	if err != nil {
+		return fmt.Errorf("build health check request: %w", err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("server health check failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("server health check status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+type downloadProgressWriter struct {
+	total    int64
+	written  int64
+	lastPct  int
+	lastSent time.Time
+	onReport func(pct int, written, total int64)
+}
+
+func (w *downloadProgressWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	w.written += int64(n)
+	if w.onReport == nil {
+		return n, nil
+	}
+	pct := 0
+	if w.total > 0 {
+		pct = int(w.written * 100 / w.total)
+		if pct > 100 {
+			pct = 100
+		}
+	}
+	now := time.Now()
+	if pct >= w.lastPct+10 || now.Sub(w.lastSent) >= 800*time.Millisecond {
+		w.lastPct = pct
+		w.lastSent = now
+		w.onReport(pct, w.written, w.total)
+	}
+	return n, nil
+}
+
+func formatDownloadSize(n int64) string {
+	const mb = 1024 * 1024
+	if n >= mb {
+		return fmt.Sprintf("%.1f MB", float64(n)/float64(mb))
+	}
+	return fmt.Sprintf("%.0f KB", float64(n)/1024.0)
+}
+
+func (p *CommandController) runSelfUpdatePrecheck(stagedPath string) error {
+	if p.SelfUpdatePrecheckForTest != nil {
+		return p.SelfUpdatePrecheckForTest(stagedPath)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(stagedPath, 0o755); err != nil {
+			return fmt.Errorf("设置新程序执行权限失败: %w", err)
+		}
+	}
+	args := []string{"-self-check"}
+	if cfgPath := strings.TrimSpace(p.Cfg.ConfigPath); cfgPath != "" {
+		args = append(args, "-config", cfgPath)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, stagedPath, args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if len(detail) > 220 {
+			detail = detail[:220]
+		}
+		if detail != "" {
+			return fmt.Errorf("新版本试跑自检失败: %s (%v)", detail, err)
+		}
+		return fmt.Errorf("新版本试跑自检失败: %w", err)
+	}
+	return nil
+}
+
+func (p *CommandController) reportProgressBestEffort(cmdID, stage, msg string, pct, extendSec int, resJSON string) {
+	if p.Rep == nil || strings.TrimSpace(cmdID) == "" {
+		return
+	}
+	if err := p.Rep.ReportCommandProgress(cmdID, stage, msg, pct, extendSec, resJSON); err != nil {
+		p.log().Warn("上报升级进度失败", "命令标识", cmdID, "阶段", stage, "错误", err)
+	}
+}
+
+func (p *CommandController) executeSelfUpdate(cmd apitypes.MachineCommand) (string, string, bool, error) {
+	payload := cmd.Payload
 	exePath := strings.TrimSpace(p.SelfUpdateExecPath)
 	if exePath == "" {
 		resolved, err := os.Executable()
 		if err != nil {
-			return "", fmt.Errorf("resolve executable: %w", err)
+			return "", apitypes.CommandStageDownloading, false, fmt.Errorf("resolve executable: %w", err)
 		}
 		if realPath, err := filepath.EvalSymlinks(resolved); err == nil {
 			resolved = realPath
@@ -336,94 +518,200 @@ func (p *CommandController) executeSelfUpdate(payload apitypes.CommandPayload) (
 		exePath = resolved
 	}
 
-	dlURL, err := p.resolveSelfUpdateURL(payload)
+	dlURL, trustedServer, err := p.resolveSelfUpdateURL(payload)
 	if err != nil {
-		return "", err
+		return "", apitypes.CommandStageDownloading, false, err
 	}
+
+	payloadSHA := strings.ToLower(strings.TrimSpace(payload.SHA256))
+	if !trustedServer {
+		if len(payloadSHA) != 64 {
+			return "", apitypes.CommandStageVerifying, false, fmt.Errorf("external download_url requires explicit sha256 checksum")
+		}
+		if _, err := hex.DecodeString(payloadSHA); err != nil {
+			return "", apitypes.CommandStageVerifying, false, fmt.Errorf("invalid sha256 checksum format")
+		}
+	}
+
+	// 步骤 2：下载新版本安装包（节流上报进度并续期租约）
+	p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageDownloading, "正在连接服务端下载新版本", 0, 120, "")
+
 	req, err := http.NewRequest(http.MethodGet, dlURL, nil)
 	if err != nil {
-		return "", err
+		return "", apitypes.CommandStageDownloading, false, err
 	}
-	req.Header.Set("Authorization", "Bearer "+p.Cfg.Key)
+	if trustedServer {
+		req.Header.Set("Authorization", "Bearer "+p.Cfg.Key)
+	}
 	req.Header.Set("User-Agent", "agent-status-monitor/"+buildinfo.Version)
 
-	client := &http.Client{Timeout: 120 * time.Second}
+	baseStr, _ := p.Rep.baseURL()
+	baseU, _ := url.Parse(baseStr)
+	stayedTrusted := trustedServer
+	client := &http.Client{
+		Timeout: 180 * time.Second,
+		CheckRedirect: func(redirReq *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			scheme, _, _, ok := normalizedURLOrigin(redirReq.URL)
+			if !ok {
+				return fmt.Errorf("invalid redirect target")
+			}
+			if stayedTrusted && isTrustedServerReleaseURL(baseU, redirReq.URL) {
+				return nil
+			}
+			stayedTrusted = false
+			redirReq.Header.Del("Authorization")
+			if scheme != "https" {
+				return fmt.Errorf("refusing redirect to non-https external url")
+			}
+			return nil
+		},
+	}
 	if p.Rep != nil && p.Rep.Client != nil && p.Rep.Client.Transport != nil {
 		client.Transport = p.Rep.Client.Transport
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("download update: %w", err)
+		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("download update: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return "", fmt.Errorf("download update status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("download update status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	hdrSHA := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Content-SHA256")))
-	payloadSHA := strings.ToLower(strings.TrimSpace(payload.SHA256))
-	if payloadSHA != "" && hdrSHA != "" && payloadSHA != hdrSHA {
-		return "", fmt.Errorf("checksum mismatch between command payload and server header")
-	}
 	expectedSHA := payloadSHA
-	if expectedSHA == "" {
-		expectedSHA = hdrSHA
+	if stayedTrusted {
+		hdrSHA := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Content-SHA256")))
+		if payloadSHA != "" && hdrSHA != "" && payloadSHA != hdrSHA {
+			return "", apitypes.CommandStageVerifying, false, fmt.Errorf("checksum mismatch between command payload and server header")
+		}
+		if expectedSHA == "" {
+			expectedSHA = hdrSHA
+		}
 	}
 	if len(expectedSHA) != 64 {
-		return "", fmt.Errorf("missing valid sha256 checksum for self_update")
+		return "", apitypes.CommandStageVerifying, false, fmt.Errorf("missing valid sha256 checksum for self_update")
 	}
 	if _, err := hex.DecodeString(expectedSHA); err != nil {
-		return "", fmt.Errorf("invalid sha256 checksum format")
+		return "", apitypes.CommandStageVerifying, false, fmt.Errorf("invalid sha256 checksum format")
 	}
 
 	newPath := exePath + ".new"
 	_ = os.Remove(newPath)
 	outFile, err := os.OpenFile(newPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
-		return "", fmt.Errorf("create staged binary: %w", err)
+		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("create staged binary: %w", err)
 	}
 	hasher := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(outFile, hasher), io.LimitReader(resp.Body, maxSelfUpdateBytes+1))
+	progWriter := &downloadProgressWriter{
+		total:    resp.ContentLength,
+		lastSent: time.Now(),
+		onReport: func(pct int, written, total int64) {
+			var msg string
+			if total > 0 {
+				msg = fmt.Sprintf("正在下载安装包（%s / %s）", formatDownloadSize(written), formatDownloadSize(total))
+			} else {
+				msg = fmt.Sprintf("正在下载安装包（已下载 %s）", formatDownloadSize(written))
+			}
+			p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageDownloading, msg, pct, 120, "")
+		},
+	}
+	written, copyErr := io.Copy(io.MultiWriter(outFile, hasher, progWriter), io.LimitReader(resp.Body, maxSelfUpdateBytes+1))
 	syncErr := outFile.Sync()
 	closeErr := outFile.Close()
 	if copyErr != nil {
 		_ = os.Remove(newPath)
-		return "", fmt.Errorf("write staged binary: %w", copyErr)
+		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("write staged binary: %w", copyErr)
 	}
 	if syncErr != nil || closeErr != nil {
 		_ = os.Remove(newPath)
-		return "", fmt.Errorf("flush staged binary: %v / %v", syncErr, closeErr)
+		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("flush staged binary: %v / %v", syncErr, closeErr)
 	}
 	if written == 0 || written > maxSelfUpdateBytes {
 		_ = os.Remove(newPath)
-		return "", fmt.Errorf("invalid binary size: %d bytes", written)
+		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("invalid binary size: %d bytes", written)
 	}
 
+	// 步骤 3：校验 SHA256 完整性并试跑新程序自检（失败绝不替换正在运行的旧版）
+	p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageVerifying, "正在校验文件完整性", 100, 90, "")
 	gotSHA := hex.EncodeToString(hasher.Sum(nil))
 	if gotSHA != expectedSHA {
 		_ = os.Remove(newPath)
-		return "", fmt.Errorf("sha256 mismatch: expected %s got %s", expectedSHA, gotSHA)
+		return "", apitypes.CommandStageVerifying, false, fmt.Errorf("sha256 mismatch: expected %s got %s", expectedSHA, gotSHA)
+	}
+
+	p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageVerifying, "正在试跑新版本自检", 100, 90, "")
+	if err := p.runSelfUpdatePrecheck(newPath); err != nil {
+		_ = os.Remove(newPath)
+		return "", apitypes.CommandStageVerifying, false, err
+	}
+
+	// 步骤 4：写入升级事务标记，保留旧版备份并原子替换
+	p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageRestarting, "预检通过，正在备份旧版并替换程序", 100, 90, "")
+
+	toVer := ""
+	if stayedTrusted {
+		toVer = strings.TrimSpace(resp.Header.Get("X-Release-Version"))
+	}
+	if toVer == "" {
+		toVer = strings.TrimSpace(payload.TargetVersion)
+	}
+	fromSHA := currentBinarySHA256()
+	restartScheduled := p.OnSelfUpdateRestart != nil || p.OnRequestRestart != nil
+
+	if restartScheduled {
+		marker := &UpgradeMarker{
+			CommandID:   cmd.ID,
+			MachineID:   p.Cfg.MachineID,
+			FromVersion: buildinfo.Version,
+			ToVersion:   toVer,
+			FromSHA256:  fromSHA,
+			ToSHA256:    gotSHA,
+			BackupPath:  exePath + ".bak",
+			StartedAt:   time.Now().UTC(),
+		}
+		if err := SaveUpgradeMarker(exePath, marker); err != nil {
+			p.log().Warn("写入升级事务标记失败", "错误", err)
+		}
 	}
 
 	if err := replaceBinaryWithRollback(exePath, newPath); err != nil {
 		_ = os.Remove(newPath)
-		return "", err
+		RemoveUpgradeMarker(exePath)
+		return "", apitypes.CommandStageRestarting, false, err
 	}
 
-	toVer := strings.TrimSpace(resp.Header.Get("X-Release-Version"))
-	if toVer == "" {
-		toVer = strings.TrimSpace(payload.TargetVersion)
-	}
 	resRaw, err := json.Marshal(map[string]interface{}{
 		"updated":           true,
 		"from_version":      buildinfo.Version,
 		"to_version":        toVer,
+		"from_sha256":       fromSHA,
 		"sha256":            gotSHA,
 		"bytes":             written,
-		"restart_scheduled": p.OnRequestRestart != nil,
+		"restart_scheduled": restartScheduled,
 	})
-	return string(resRaw), err
+	if err != nil {
+		return "", apitypes.CommandStageRestarting, false, err
+	}
+
+	// 步骤 5：进入等待新版本上线阶段（不提前标记 succeeded，待新版本心跳上线由服务端确认）
+	if restartScheduled {
+		if err := p.Rep.ReportCommandProgress(
+			cmd.ID,
+			apitypes.CommandStageAwaitingOnline,
+			"替换完成，正在重启并等待新版本上线",
+			100,
+			90,
+			string(resRaw),
+		); err != nil {
+			p.log().Warn("上报等待上线阶段失败", "命令标识", cmd.ID, "错误", err)
+		}
+		return string(resRaw), "", true, nil
+	}
+	return string(resRaw), "", false, nil
 }
 
 // replaceBinaryWithRollback swaps exePath with newPath atomically, restoring backup on failure.

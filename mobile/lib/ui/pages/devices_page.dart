@@ -12,6 +12,7 @@ import '../../data/prefs/settings_store.dart';
 import '../../data/repo/history_repository.dart';
 import '../../data/repo/release_provider.dart';
 import '../../data/repo/status_repository.dart';
+import '../../data/repo/upgrade_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
@@ -28,6 +29,7 @@ import '../widgets/empty_state.dart';
 import '../widgets/quota_section.dart';
 import '../widgets/session_card.dart';
 import '../widgets/status_dot.dart';
+import '../widgets/upgrade_progress_card.dart';
 import 'session_detail_page.dart';
 
 /// 设备管理页：
@@ -41,13 +43,16 @@ class DevicesPage extends ConsumerStatefulWidget {
 }
 
 class _DevicesPageState extends ConsumerState<DevicesPage> {
-  bool _batchUpgrading = false;
-  String? _batchHint;
+  bool _opBusy = false;
+  String? _opHint;
 
   Future<void> _refresh() async {
-    await ref.read(statusRepositoryProvider.notifier).refresh();
+    await Future.wait([
+      ref.read(statusRepositoryProvider.notifier).refresh(),
+      ref.read(todayOverviewUsageProvider.notifier).refresh(),
+      ref.read(upgradeRepositoryProvider.notifier).syncFromServer(),
+    ]);
     ref.invalidate(machinesTodayUsageProvider);
-    ref.invalidate(todayOverviewUsageProvider);
     ref.invalidate(latestReleaseProvider);
   }
 
@@ -87,7 +92,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       builder: (ctx) => AlertDialog(
         title: Text('升级 ${targets.length} 台设备至 $targetTag'),
         content: Text(
-          '将为以下在线设备自动下载更新并重启：\n\n'
+          '将由后端托管分步升级（下载 → 预检 → 替换重启 → 上线确认），离开页面不会中断：\n\n'
           '${targets.map((m) => '· ${m.machineName}').join('\n')}',
         ),
         actions: [
@@ -104,57 +109,76 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     );
     if (confirmed != true || !mounted) return;
 
-    final client = RestClient(
-      baseUrl: settings.baseUrl,
-      apiKey: settings.apiKey,
-    );
-    setState(() {
-      _batchUpgrading = true;
-      _batchHint = '正在准备升级…';
-    });
-    var okCount = 0;
-    var failCount = 0;
-    for (var i = 0; i < targets.length; i++) {
-      final m = targets[i];
-      if (!mounted) break;
-      setState(
-        () => _batchHint = '正在升级 (${i + 1}/${targets.length}) · ${m.machineName}',
+    try {
+      final res = await ref
+          .read(upgradeRepositoryProvider.notifier)
+          .startBatchUpgrade(targets: targets, latest: latest);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(res.buildFeedbackMessage())),
       );
-      try {
-        final cmd = await client.runMonitorCommand(
-          machineId: m.machineId,
-          type: 'self_update',
-          payload: {'target_version': targetTag},
-          timeout: const Duration(seconds: 90),
-        );
-        if (cmd.isSuccess) {
-          okCount++;
-        } else {
-          failCount++;
-        }
-      } catch (_) {
-        failCount++;
-      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('提交批量升级失败：$e')),
+      );
     }
-    if (!mounted) return;
-    setState(() {
-      _batchUpgrading = false;
-      _batchHint = null;
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          failCount == 0
-              ? '已完成 $okCount 台设备升级'
-              : '升级完成：成功 $okCount 台，失败 $failCount 台',
-        ),
+  }
+
+  Future<void> _startHostedSingleUpgrade({
+    required Machine machine,
+    required String targetVersion,
+    required String sha256,
+    required String confirmTitle,
+    required String confirmDesc,
+    required String okLabel,
+  }) async {
+    final settings = ref.read(settingsProvider);
+    if (settings.demoMode ||
+        settings.baseUrl.trim().isEmpty ||
+        settings.apiKey.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('当前无法执行远程升级')),
+      );
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(confirmTitle),
+        content: Text(confirmDesc),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(okLabel),
+          ),
+        ],
       ),
     );
-    unawaited(
-      Future<void>.delayed(const Duration(seconds: 3), () {
-        if (mounted) unawaited(_refresh());
-      }),
-    );
+    if (ok != true || !mounted) return;
+
+    try {
+      await ref.read(upgradeRepositoryProvider.notifier).startSingleUpgrade(
+            machine: machine,
+            targetVersion: targetVersion,
+            sha256: sha256,
+          );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('${machine.machineName} 升级已交由后端执行，可实时查看各步进度'),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('启动升级失败：$e')),
+      );
+    }
   }
 
   Future<void> _handleRowAction(
@@ -186,18 +210,16 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
           }
           final desc = switch (eval.status) {
             MonitorUpgradeStatus.digestMismatch =>
-              '版本号同为 ${eval.targetTag}，但程序校验和不一致（本机 ${eval.shortLocalSha} / 官方 ${eval.shortRemoteSha}），是否覆盖同步并自动重启？',
+              '版本号同为 ${eval.targetTag}，但程序校验和不一致（本机 ${eval.shortLocalSha} / 官方 ${eval.shortRemoteSha}）。升级由后端托管并带自检与失败回滚，是否覆盖同步？',
             MonitorUpgradeStatus.devOrUnknown =>
-              '当前版本为 ${eval.currentVersion.isEmpty ? '未知' : eval.currentVersion}，将更新至正式版 ${eval.targetTag} 并在完成后自动重启。',
-            _ => '将从 ${eval.currentVersion} 更新至 ${eval.targetTag} 并在完成后自动重启。',
+              '当前版本为 ${eval.currentVersion.isEmpty ? '未知' : eval.currentVersion}，将更新至正式版 ${eval.targetTag}（带替换前自检与失败自动回滚）。',
+            _ =>
+              '将从 ${eval.currentVersion} 更新至 ${eval.targetTag}（后端托管进度，带替换前自检与失败自动回滚）。',
           };
-          await _runSingleMonitorOp(
+          await _startHostedSingleUpgrade(
             machine: machine,
-            type: 'self_update',
-            payload: {
-              if (eval.targetTag.isNotEmpty) 'target_version': eval.targetTag,
-              if (eval.remoteSha256.isNotEmpty) 'sha256': eval.remoteSha256,
-            },
+            targetVersion: eval.targetTag,
+            sha256: eval.remoteSha256,
             confirmTitle: eval.status == MonitorUpgradeStatus.digestMismatch
                 ? '同步官方构建 · ${machine.machineName}'
                 : '升级 ${machine.machineName}',
@@ -205,18 +227,16 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
             okLabel: eval.status == MonitorUpgradeStatus.digestMismatch
                 ? '覆盖同步'
                 : '立即升级',
-            successMsg: '升级指令已发送，设备正在重启',
           );
           return;
         }
-        await _runSingleMonitorOp(
+        await _startHostedSingleUpgrade(
           machine: machine,
-          type: 'self_update',
-          payload: const {},
+          targetVersion: '',
+          sha256: '',
           confirmTitle: '升级 ${machine.machineName}',
-          confirmDesc: '将更新至最新版本并在完成后自动重启。',
+          confirmDesc: '将更新至最新版本（后端托管进度，带替换前自检与失败自动回滚）。',
           okLabel: '立即升级',
-          successMsg: '升级指令已发送，设备正在重启',
         );
       case 'rescan':
         await _runSingleMonitorOp(
@@ -268,8 +288,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     );
     if (ok != true || !mounted) return;
     setState(() {
-      _batchUpgrading = true;
-      _batchHint = '正在处理 ${machine.machineName}…';
+      _opBusy = true;
+      _opHint = '正在处理 ${machine.machineName}…';
     });
     try {
       final client = RestClient(
@@ -286,13 +306,6 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(successMsg)),
         );
-        if (type == 'self_update') {
-          unawaited(
-            Future<void>.delayed(const Duration(seconds: 3), () {
-              if (mounted) unawaited(_refresh());
-            }),
-          );
-        }
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -311,8 +324,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     } finally {
       if (mounted) {
         setState(() {
-          _batchUpgrading = false;
-          _batchHint = null;
+          _opBusy = false;
+          _opHint = null;
         });
       }
     }
@@ -326,11 +339,16 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     final useTable = width >= 1040;
 
     final status = ref.watch(statusRepositoryProvider);
+    final upgradeState = ref.watch(upgradeRepositoryProvider);
     final latestRel = ref.watch(latestReleaseProvider).valueOrNull;
     final machines = [...status.machines]..sort((a, b) {
         if (a.online != b.online) return a.online ? -1 : 1;
         return a.machineName.compareTo(b.machineName);
       });
+    final machineNames = <String, String>{
+      for (final m in machines) m.machineId: m.machineName,
+    };
+    final visibleUpgrades = upgradeState.visibleCommands;
     final todayMap =
         ref.watch(machinesTodayUsageProvider).valueOrNull ?? const {};
     final hourly12Map =
@@ -345,7 +363,11 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     final outdatedOnline = latestRel == null
         ? const <Machine>[]
         : machines
-            .where((m) => isMachineUpgradeAvailable(m, latestRel))
+            .where(
+              (m) =>
+                  isMachineUpgradeAvailable(m, latestRel) &&
+                  upgradeState.forMachine(m.machineId)?.isActive != true,
+            )
             .toList();
 
     final listContent = ListView(
@@ -364,7 +386,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
           error: status.error,
           onRetry: _refresh,
         ),
-        if (_batchHint != null) ...[
+        if (_opHint != null) ...[
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
             decoration: BoxDecoration(
@@ -384,7 +406,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    _batchHint!,
+                    _opHint!,
                     style: TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w500,
@@ -396,7 +418,27 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
             ),
           ),
           const SizedBox(height: 14),
-        ] else if (outdatedOnline.isNotEmpty && latestRel != null) ...[
+        ],
+        if (visibleUpgrades.isNotEmpty) ...[
+          UpgradeFleetBanner(
+            commands: visibleUpgrades,
+            machineNames: machineNames,
+            onDismissOne: (id) =>
+                ref.read(upgradeRepositoryProvider.notifier).dismissCommand(id),
+            onDismissFinished: () =>
+                ref.read(upgradeRepositoryProvider.notifier).dismissFinished(),
+            onTapMachine: (mid) {
+              for (final m in machines) {
+                if (m.machineId == mid) {
+                  _openDevice(context, m);
+                  break;
+                }
+              }
+            },
+          ),
+          const SizedBox(height: 14),
+        ],
+        if (outdatedOnline.isNotEmpty && latestRel != null) ...[
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             decoration: BoxDecoration(
@@ -425,9 +467,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                 ),
                 const SizedBox(width: 8),
                 TextButton(
-                  onPressed: _batchUpgrading
-                      ? null
-                      : () => _runBatchUpgrade(outdatedOnline, latestRel),
+                  onPressed: () => _runBatchUpgrade(outdatedOnline, latestRel),
                   style: TextButton.styleFrom(
                     foregroundColor: c.working,
                     padding: const EdgeInsets.symmetric(
@@ -572,6 +612,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                         latestTag: latestRel?.tag,
                         isOutdated:
                             isMachineUpgradeAvailable(machines[i], latestRel),
+                        upgradeCommand:
+                            upgradeState.visibleForMachine(machines[i].machineId),
                         onTap: () => _openDevice(context, machines[i]),
                         onAction: (act) =>
                             _handleRowAction(act, machines[i], latestRel),
@@ -617,6 +659,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                   latestTag: latestRel?.tag,
                   isOutdated:
                       isMachineUpgradeAvailable(machines[i], latestRel),
+                  upgradeCommand:
+                      upgradeState.visibleForMachine(machines[i].machineId),
                   onTap: () => _openDevice(context, machines[i]),
                   onAction: (act) =>
                       _handleRowAction(act, machines[i], latestRel),
@@ -686,7 +730,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                 QingyaHeaderIconButton(
                   icon: Icons.refresh_rounded,
                   tooltip: '刷新',
-                  loading: status.loading || _batchUpgrading,
+                  loading: status.loading || _opBusy || upgradeState.hasActive,
                   onTap: _refresh,
                 ),
             ],
@@ -708,6 +752,7 @@ class _DeviceFleetRow extends StatelessWidget {
     required this.maxTodayUsage,
     required this.latestTag,
     required this.isOutdated,
+    this.upgradeCommand,
     required this.onTap,
     required this.onAction,
   });
@@ -720,6 +765,7 @@ class _DeviceFleetRow extends StatelessWidget {
   final int maxTodayUsage;
   final String? latestTag;
   final bool isOutdated;
+  final MachineCommand? upgradeCommand;
   final VoidCallback onTap;
   final ValueChanged<String> onAction;
 
@@ -822,7 +868,17 @@ class _DeviceFleetRow extends StatelessWidget {
                         ),
                       ),
                     ),
-                    if (isOutdated && latestTag != null) ...[
+                    if (upgradeCommand != null &&
+                        (upgradeCommand!.isActive ||
+                            upgradeCommand!.isRolledBack ||
+                            upgradeCommand!.status == 'failed' ||
+                            upgradeCommand!.isTimedOut)) ...[
+                      const SizedBox(width: 6),
+                      UpgradeInlinePill(
+                        command: upgradeCommand!,
+                        onTap: onTap,
+                      ),
+                    ] else if (isOutdated && latestTag != null) ...[
                       const SizedBox(width: 6),
                       InkWell(
                         borderRadius: BorderRadius.circular(QingyaRadius.pill),
@@ -938,6 +994,7 @@ class _DeviceFleetRow extends StatelessWidget {
               _DeviceActionMenu(
                 machine: machine,
                 latestTag: latestTag,
+                upgrading: upgradeCommand?.isActive == true,
                 onAction: onAction,
               ),
             ],
@@ -957,6 +1014,7 @@ class _DeviceCard extends StatelessWidget {
     required this.maxTodayUsage,
     required this.latestTag,
     required this.isOutdated,
+    this.upgradeCommand,
     required this.onTap,
     required this.onAction,
   });
@@ -968,6 +1026,7 @@ class _DeviceCard extends StatelessWidget {
   final int maxTodayUsage;
   final String? latestTag;
   final bool isOutdated;
+  final MachineCommand? upgradeCommand;
   final VoidCallback onTap;
   final ValueChanged<String> onAction;
 
@@ -1054,7 +1113,14 @@ class _DeviceCard extends StatelessWidget {
                                     ),
                                   ),
                                 ),
-                                if (isOutdated && latestTag != null) ...[
+                                if (upgradeCommand != null &&
+                                    (upgradeCommand!.isActive ||
+                                        upgradeCommand!.isRolledBack ||
+                                        upgradeCommand!.status == 'failed' ||
+                                        upgradeCommand!.isTimedOut)) ...[
+                                  const SizedBox(width: 8),
+                                  UpgradeInlinePill(command: upgradeCommand!),
+                                ] else if (isOutdated && latestTag != null) ...[
                                   const SizedBox(width: 8),
                                   Container(
                                     padding: const EdgeInsets.symmetric(
@@ -1114,6 +1180,7 @@ class _DeviceCard extends StatelessWidget {
                       _DeviceActionMenu(
                         machine: machine,
                         latestTag: latestTag,
+                        upgrading: upgradeCommand?.isActive == true,
                         onAction: onAction,
                       ),
                     ],
@@ -1206,11 +1273,13 @@ class _DeviceActionMenu extends StatelessWidget {
   const _DeviceActionMenu({
     required this.machine,
     required this.latestTag,
+    this.upgrading = false,
     required this.onAction,
   });
 
   final Machine machine;
   final String? latestTag;
+  final bool upgrading;
   final ValueChanged<String> onAction;
 
   @override
@@ -1228,10 +1297,12 @@ class _DeviceActionMenu extends StatelessWidget {
         ),
         PopupMenuItem(
           value: 'upgrade',
-          enabled: machine.online,
+          enabled: machine.online && !upgrading,
           height: 40,
           child: Text(
-            latestTag != null ? '远程升级 ($latestTag)' : '远程升级',
+            upgrading
+                ? '正在远程升级…'
+                : (latestTag != null ? '远程升级 ($latestTag)' : '远程升级'),
             style: const TextStyle(fontSize: 13),
           ),
         ),
@@ -1412,7 +1483,9 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
         context: context,
         builder: (ctx) => AlertDialog(
           title: Text(dialogTitle),
-          content: Text(dialogContent),
+          content: Text(
+            '$dialogContent\n\n升级任务将托管至后端分步执行（下载 → 预检 → 重启 → 上线确认），失败会自动回滚，关闭页面不会丢失进度。',
+          ),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(ctx).pop(false),
@@ -1427,32 +1500,13 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
       );
       if (confirm != true || !mounted) return;
 
-      setState(() => _remoteHint = '正在升级至 ${eval.targetTag}…');
-      final cmd = await client.runMonitorCommand(
-        machineId: widget.machineId,
-        type: 'self_update',
-        payload: {
-          if (eval.targetTag.isNotEmpty) 'target_version': eval.targetTag,
-          if (eval.remoteSha256.isNotEmpty) 'sha256': eval.remoteSha256,
-        },
-        timeout: const Duration(seconds: 120),
-      );
+      await ref.read(upgradeRepositoryProvider.notifier).startSingleUpgrade(
+            machine: freshMachine,
+            targetVersion: eval.targetTag,
+            sha256: eval.remoteSha256,
+          );
       if (!mounted) return;
-      if (cmd.isSuccess) {
-        _showSnack('升级成功（${eval.targetTag}），设备正在重启');
-        unawaited(
-          Future<void>.delayed(const Duration(seconds: 3), () {
-            if (mounted) {
-              unawaited(ref.read(statusRepositoryProvider.notifier).refresh());
-              ref.invalidate(latestReleaseProvider);
-            }
-          }),
-        );
-      } else {
-        _showSnack(
-          '升级失败：${cmd.errorMessage.isEmpty ? cmd.status : cmd.errorMessage}',
-        );
-      }
+      _showSnack('已提交至后端升级（${eval.targetTag}），进度将实时更新');
     } catch (e) {
       _showSnack('远程升级失败：$e');
     } finally {
@@ -1714,6 +1768,9 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final status = ref.watch(statusRepositoryProvider);
+    final upgradeState = ref.watch(upgradeRepositoryProvider);
+    final machineUpgrade = upgradeState.visibleForMachine(widget.machineId);
+    final isUpgrading = machineUpgrade?.isActive == true;
     final latestRel = ref.watch(latestReleaseProvider).valueOrNull;
     final deviceUsageAsync = ref.watch(deviceUsageProvider(widget.machineId));
 
@@ -1839,15 +1896,17 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                       Expanded(
                         child: _DeviceQuickActionTile(
                           icon: Icons.system_update_alt_rounded,
-                          label: isOutdated
-                              ? (upgradeEval?.status ==
-                                      MonitorUpgradeStatus.digestMismatch
-                                  ? '同步构建'
-                                  : '立即升级')
-                              : '检查升级',
-                          highlighted: isOutdated,
-                          badgeDot: isOutdated,
-                          enabled: online && !_remoteBusy,
+                          label: isUpgrading
+                              ? machineUpgrade!.shortStageLabel
+                              : (isOutdated
+                                  ? (upgradeEval?.status ==
+                                          MonitorUpgradeStatus.digestMismatch
+                                      ? '同步构建'
+                                      : '立即升级')
+                                  : '检查升级'),
+                          highlighted: isOutdated || isUpgrading,
+                          badgeDot: isOutdated && !isUpgrading,
+                          enabled: online && !_remoteBusy && !isUpgrading,
                           onTap: () => _handleRemoteUpgrade(machine),
                         ),
                       ),
@@ -1881,6 +1940,17 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                     ],
                   ),
                 ),
+                if (machineUpgrade != null) ...[
+                  const SizedBox(height: 12),
+                  UpgradeDeviceProgressCard(
+                    command: machineUpgrade,
+                    onDismiss: machineUpgrade.isTerminal
+                        ? () => ref
+                            .read(upgradeRepositoryProvider.notifier)
+                            .dismissCommand(machineUpgrade.id)
+                        : null,
+                  ),
+                ],
                 const SizedBox(height: 14),
                 DeviceQuotaCard(
                   machineId: widget.machineId,

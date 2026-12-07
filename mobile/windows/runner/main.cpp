@@ -1,10 +1,12 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <shobjidl.h>
 #include <windows.h>
 
 #include <cstdlib>
 
 #include "flutter_window.h"
+#include "toast_notifier.h"
 #include "utils.h"
 
 #ifndef DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
@@ -30,6 +32,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // Initialize COM, so that it is available for use in the library and/or
   // plugins.
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  // Pin explicit AppUserModelID early so taskbar & Windows Toast notifications
+  // always associate with Qingya.
+  ::SetCurrentProcessExplicitAppUserModelID(kQingyaAppUserModelId);
 
   flutter::DartProject project(L"data");
 

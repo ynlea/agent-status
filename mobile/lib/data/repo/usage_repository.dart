@@ -89,7 +89,19 @@ class UsageQueryState {
 
   List<DateTime> trendSlots([DateTime? now]) {
     final n = now ?? DateTime.now();
-    if (trendByHour) {
+    if (trendByHourAt(n)) {
+      if (preset == UsageRangePreset.custom) {
+        final (from, to) = window(n);
+        final start = DateTime(from.year, from.month, from.day, from.hour);
+        final end = DateTime(to.year, to.month, to.day, to.hour);
+        final out = <DateTime>[];
+        var t = start;
+        while (!t.isAfter(end) && out.length < 48) {
+          out.add(t);
+          t = t.add(const Duration(hours: 1));
+        }
+        return out.isEmpty ? [start] : out;
+      }
       final end = DateTime(n.year, n.month, n.day, n.hour);
       if (preset == UsageRangePreset.today) {
         final start = DateTime(n.year, n.month, n.day);
@@ -142,17 +154,26 @@ class UsageQueryState {
 
   bool get trendBucketed => preset == UsageRangePreset.all && !trendByHour;
 
-  bool get trendByHour {
-    final (from, to) = window();
+  bool trendByHourAt([DateTime? now]) {
+    final (from, to) = window(now);
     return !to.difference(from).isNegative &&
         to.difference(from) <= const Duration(hours: 24);
   }
 
+  bool get trendByHour => trendByHourAt();
+
   String get trendGroupBy => trendByHour ? 'hour' : 'day';
   String get agentTrendGroupBy => trendByHour ? 'hour_agent' : 'day_agent';
 
-  /// 稳定的缓存维度键：避免用带毫秒的 DateTime.now() 导致缓存永远无法命中。
-  String get cacheRangeKey {
+  /// 稳定的缓存维度键：按本地日期隔离「今日」缓存，避免跨天串用旧数据。
+  String get cacheRangeKey => cacheRangeKeyAt(DateTime.now());
+
+  String cacheRangeKeyAt(DateTime now) {
+    if (preset == UsageRangePreset.today) {
+      final day =
+          '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+      return 'today:$day';
+    }
     if (preset == UsageRangePreset.custom) {
       return 'custom:${customFrom?.toIso8601String() ?? ''}_${customTo?.toIso8601String() ?? ''}';
     }
@@ -260,7 +281,28 @@ class UsageSnapshot {
 }
 
 class UsageRepository extends StateNotifier<UsageSnapshot> {
-  UsageRepository(this._ref) : super(const UsageSnapshot()) {
+  UsageRepository(
+    this._ref, {
+    RestClient Function(String baseUrl, String apiKey)? clientFactory,
+    Duration liveDebounce = const Duration(milliseconds: 1500),
+    Duration fallbackPollInterval = const Duration(seconds: 30),
+  })  : _clientFactory = clientFactory ?? _defaultRestClient,
+        _liveDebounce = liveDebounce,
+        _fallbackPollInterval = fallbackPollInterval,
+        super(const UsageSnapshot()) {
+    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
+      if (prev?.baseUrl != next.baseUrl ||
+          prev?.apiKey != next.apiKey ||
+          prev?.demoMode != next.demoMode) {
+        _resetScopes();
+        _liveRefreshTimer?.cancel();
+        if (_pageVisible || state.summary != null) {
+          unawaited(refresh(forceNetwork: true));
+        } else {
+          _dirtyWhileHidden = true;
+        }
+      }
+    });
     _ref.listen<int>(
       statusRepositoryProvider.select((s) => s.machineDeletedSeq),
       (prev, next) {
@@ -270,15 +312,42 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         }
       },
     );
+    _ref.listen<UsageUpdateSignal>(
+      statusRepositoryProvider.select((s) => s.usageUpdateSignal),
+      (prev, next) {
+        if (next.seq != prev?.seq && next.seq > 0) {
+          onUsageUpdated(
+            machineId: next.machineId,
+            agents: next.agents,
+            accepted: next.accepted,
+          );
+        }
+      },
+    );
   }
 
+  static RestClient _defaultRestClient(String baseUrl, String apiKey) =>
+      RestClient(baseUrl: baseUrl, apiKey: apiKey);
+
   final Ref _ref;
+  final RestClient Function(String baseUrl, String apiKey) _clientFactory;
+  final Duration _liveDebounce;
+  final Duration _fallbackPollInterval;
+
   int _reqSeq = 0;
+  bool _inFlightNonSilent = false;
+  bool _pageVisible = false;
+  bool _dirtyWhileHidden = false;
+  Timer? _liveRefreshTimer;
+  Timer? _pollTimer;
 
   static const _freshCacheWindow = Duration(seconds: 45);
   static const _auxReuseWindow = Duration(minutes: 5);
+  static const _liveAuxReuseWindow = Duration(seconds: 60);
 
   String? _lastRangeScope;
+  DateTime? _rangeLoadedAt;
+  DateTime? _lastLiveUpdateAt;
   String? _lastHeatmapScope;
   DateTime? _heatmapLoadedAt;
   String? _lastRhythmScope;
@@ -291,6 +360,102 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
   UsageDiskCache get _cache =>
       UsageDiskCache(_ref.read(sharedPrefsProvider));
 
+  void _resetScopes() {
+    _lastRangeScope = null;
+    _rangeLoadedAt = null;
+    _lastHeatmapScope = null;
+    _heatmapLoadedAt = null;
+    _lastRhythmScope = null;
+    _rhythmLoadedAt = null;
+    _lastAgentsScope = null;
+    _agentsLoadedAt = null;
+  }
+
+  void _startFallbackPoll() {
+    _pollTimer?.cancel();
+    _pollTimer = Timer.periodic(_fallbackPollInterval, (_) {
+      if (!mounted || !_pageVisible) return;
+      final s = _settings;
+      if (!s.isConfigured || s.demoMode) return;
+      if (state.query.preset == UsageRangePreset.custom) return;
+      unawaited(refresh(silent: true));
+    });
+  }
+
+  @override
+  void dispose() {
+    _liveRefreshTimer?.cancel();
+    _pollTimer?.cancel();
+    super.dispose();
+  }
+
+  /// 同步用量页可见状态：隐藏时暂停轮询，回到页面且有新上报或数据过期时立即静默刷新。
+  void setPageVisible(bool visible) {
+    if (_pageVisible == visible) return;
+    _pageVisible = visible;
+    if (!visible) {
+      _liveRefreshTimer?.cancel();
+      _pollTimer?.cancel();
+      return;
+    }
+    _startFallbackPoll();
+    final s = _settings;
+    if (!s.isConfigured || s.demoMode) return;
+    final stale = _rangeLoadedAt == null ||
+        DateTime.now().difference(_rangeLoadedAt!) > _fallbackPollInterval;
+    if (!_inFlightNonSilent &&
+        (_dirtyWhileHidden ||
+            (state.query.preset != UsageRangePreset.custom && stale))) {
+      _dirtyWhileHidden = false;
+      unawaited(refresh(silent: state.summary != null));
+    }
+  }
+
+  /// 应用从后台回到前台时刷新当前可见的用量页，或标记待刷新。
+  void onAppResumed() {
+    final s = _settings;
+    if (!s.isConfigured || s.demoMode) return;
+    if (state.query.preset == UsageRangePreset.custom) return;
+    if (!_pageVisible) {
+      _dirtyWhileHidden = true;
+      return;
+    }
+    unawaited(refresh(silent: state.summary != null));
+  }
+
+  /// 接收 WebSocket 推送的 usage_updated 事件，防抖静默刷新统计，避免高频重复查询。
+  void onUsageUpdated({
+    required String machineId,
+    List<String> agents = const [],
+    int accepted = 1,
+  }) {
+    final s = _settings;
+    if (!s.isConfigured || s.demoMode) return;
+    final q = state.query;
+    // 自定义历史区间属于静态时间窗，不触发实时刷新。
+    if (q.preset == UsageRangePreset.custom) return;
+    if ((q.machineId ?? '').isNotEmpty &&
+        machineId.isNotEmpty &&
+        q.machineId != machineId) {
+      return;
+    }
+    if ((q.agent ?? '').isNotEmpty &&
+        agents.isNotEmpty &&
+        !agents.contains(q.agent!.trim().toLowerCase())) {
+      return;
+    }
+    _lastLiveUpdateAt = DateTime.now();
+    if (!_pageVisible) {
+      _dirtyWhileHidden = true;
+      return;
+    }
+    _liveRefreshTimer?.cancel();
+    _liveRefreshTimer = Timer(_liveDebounce, () {
+      if (!mounted || !_pageVisible) return;
+      unawaited(refresh(silent: true));
+    });
+  }
+
   Future<void> setQuery(UsageQueryState query) async {
     state = state.copyWith(query: query);
     await refresh();
@@ -299,13 +464,8 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
   /// 设备被删除后清除本地磁盘缓存、重置失效筛选并强制拉取最新统计。
   Future<void> onMachineDeleted(String machineId) async {
     await _cache.clearAll();
-    _lastRangeScope = null;
-    _lastHeatmapScope = null;
-    _heatmapLoadedAt = null;
-    _lastRhythmScope = null;
-    _rhythmLoadedAt = null;
-    _lastAgentsScope = null;
-    _agentsLoadedAt = null;
+    _resetScopes();
+    _liveRefreshTimer?.cancel();
     final nextQuery = state.query.machineId == machineId
         ? state.query.copyWith(clearMachine: true)
         : state.query;
@@ -316,130 +476,167 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     }
   }
 
-  Future<void> refresh({bool forceNetwork = false}) async {
+  Future<void> refresh({
+    bool forceNetwork = false,
+    bool silent = false,
+  }) async {
     final s = _settings;
     if (!s.isConfigured) {
       state = UsageSnapshot(query: state.query);
       return;
     }
+    // 主动切换筛选或手动刷新进行中时，暂缓静默自动刷新并记脏，避免打断当前请求。
+    if (silent && _inFlightNonSilent) {
+      _dirtyWhileHidden = true;
+      return;
+    }
+    if (!silent) {
+      _liveRefreshTimer?.cancel();
+      _inFlightNonSilent = true;
+    }
 
     final seq = ++_reqSeq;
+    _dirtyWhileHidden = false;
+    final nowStart = DateTime.now();
     final q = state.query;
-    final (from, to) = q.window();
-    final (trendFrom, trendTo) = q.trendWindow();
+    final (from, to) = q.window(nowStart);
+    final (trendFrom, trendTo) = q.trendWindow(nowStart);
     final baseUrl = s.baseUrl.trim();
+    final rangeKey = q.cacheRangeKeyAt(nowStart);
     final rangeScope =
-        '$baseUrl|${q.cacheRangeKey}|${q.machineId ?? ''}|${q.agent ?? ''}|${q.trendGroupBy}';
+        '$baseUrl|$rangeKey|${q.machineId ?? ''}|${q.agent ?? ''}|${q.trendGroupBy}';
     final heatmapScope = '$baseUrl|${q.machineId ?? ''}|${q.agent ?? ''}';
     final agentsScope = '$baseUrl|${q.machineId ?? ''}';
 
     final cacheKey = _cache.key(
       baseUrl: baseUrl,
-      from: q.cacheRangeKey,
+      from: rangeKey,
       to: '',
       machineId: q.machineId,
       agent: q.agent,
       groupBy: '${q.groupBy}|${q.trendGroupBy}',
     );
 
-    CachedUsage? cached;
-    if (!forceNetwork && !s.demoMode) {
-      cached = _cache.read(cacheKey);
-      if (cached != null) {
-        final age = DateTime.now().difference(cached.savedAt);
-        state = state.copyWith(
-          loading: !cached.isComplete,
-          fromCache: true,
-          summary: cached.summary,
-          previousSummary: cached.previousSummary,
-          clearPreviousSummary: cached.previousSummary == null,
-          breakdown: cached.breakdown,
-          previousBreakdown: cached.previousBreakdown,
-          clearPreviousBreakdown: cached.previousBreakdown == null,
-          modelBreakdown: cached.modelBreakdown ?? state.modelBreakdown,
-          agentBreakdown: cached.agentBreakdown ?? state.agentBreakdown,
-          projectBreakdown: cached.projectBreakdown ?? state.projectBreakdown,
-          machineBreakdown: cached.machineBreakdown ?? state.machineBreakdown,
-          trend: cached.trend,
-          agentTrend: cached.agentTrend,
-          heatmap: cached.heatmap ?? state.heatmap,
-          rhythmHourly: cached.rhythmHourly ?? state.rhythmHourly,
-          availableAgents: cached.availableAgents.isNotEmpty
-              ? cached.availableAgents
-              : state.availableAgents,
-          clearError: true,
-        );
-        if (cached.heatmap != null) {
-          _lastHeatmapScope = heatmapScope;
-          _heatmapLoadedAt = cached.savedAt;
-        }
-        if (cached.rhythmHourly != null) {
-          _lastRhythmScope = heatmapScope;
-          _rhythmLoadedAt = cached.savedAt;
-        }
-        if (cached.availableAgents.isNotEmpty) {
-          _lastAgentsScope = agentsScope;
-          _agentsLoadedAt = cached.savedAt;
-        }
-        // 仅当缓存包含完整四维排行与工作节律时，才标记 rangeScope 并允许 45 秒内秒开复用。
-        if (cached.isComplete) {
-          _lastRangeScope = rangeScope;
-          if (age <= _freshCacheWindow) {
-            return;
-          }
-        }
-      } else {
-        state = state.copyWith(loading: true, clearError: true);
-      }
-    } else {
-      state = state.copyWith(loading: true, clearError: true);
-    }
-
-    if (s.demoMode) {
-      await Future<void>.delayed(const Duration(milliseconds: 40));
-      if (seq != _reqSeq) return;
-      final prevWin = q.previousWindow();
-      state = state.copyWith(
-        loading: false,
-        fromCache: false,
-        summary: _demoSummary(from, to),
-        previousSummary: prevWin == null
-            ? null
-            : _demoPreviousSummary(prevWin.$1, prevWin.$2),
-        clearPreviousSummary: prevWin == null,
-        breakdown: _demoBreakdown(from, to, q.groupBy),
-        previousBreakdown: prevWin == null
-            ? null
-            : _demoPreviousBreakdown(prevWin.$1, prevWin.$2, q.groupBy),
-        clearPreviousBreakdown: prevWin == null,
-        modelBreakdown: _demoBreakdown(from, to, 'model'),
-        agentBreakdown: _demoBreakdown(from, to, 'agent'),
-        projectBreakdown: _demoBreakdown(from, to, 'project'),
-        machineBreakdown: _demoBreakdown(from, to, 'machine'),
-        trend: _demoTrend(trendFrom, trendTo, byHour: q.trendByHour),
-        agentTrend: _demoAgentTrend(trendFrom, trendTo, byHour: q.trendByHour),
-        heatmap: _demoHeatmap(),
-        rhythmHourly: _demoRhythmHourly(),
-        availableAgents: const ['claude', 'codex', 'opencode', 'gemini', 'dsh', 'pi'],
-        clearError: true,
-      );
-      return;
-    }
+    final sameLiveScope =
+        _lastRangeScope == rangeScope && state.summary != null;
+    final bypassCache = forceNetwork || silent;
 
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      // 仅在切换查询范围或内存尚无数据时才读取磁盘缓存；
+      // 同范围下（例如仅切换周期异动维度）绝不用旧缓存回退覆盖内存中更新的总用量。
+      if (!bypassCache && !s.demoMode && !sameLiveScope) {
+        final cached = _cache.read(cacheKey);
+        if (cached != null) {
+          final age = nowStart.difference(cached.savedAt);
+          final invalidatedByLive = _lastLiveUpdateAt != null &&
+              !cached.savedAt.isAfter(_lastLiveUpdateAt!);
+          state = state.copyWith(
+            loading: !cached.isComplete,
+            fromCache: true,
+            summary: cached.summary,
+            previousSummary: cached.previousSummary,
+            clearPreviousSummary: cached.previousSummary == null,
+            breakdown: cached.breakdown,
+            previousBreakdown: cached.previousBreakdown,
+            clearPreviousBreakdown: cached.previousBreakdown == null,
+            modelBreakdown: cached.modelBreakdown ?? state.modelBreakdown,
+            agentBreakdown: cached.agentBreakdown ?? state.agentBreakdown,
+            projectBreakdown: cached.projectBreakdown ?? state.projectBreakdown,
+            machineBreakdown: cached.machineBreakdown ?? state.machineBreakdown,
+            trend: cached.trend,
+            agentTrend: cached.agentTrend,
+            heatmap: cached.heatmap ?? state.heatmap,
+            rhythmHourly: cached.rhythmHourly ?? state.rhythmHourly,
+            availableAgents: cached.availableAgents.isNotEmpty
+                ? cached.availableAgents
+                : state.availableAgents,
+            clearError: true,
+          );
+          if (cached.heatmap != null) {
+            _lastHeatmapScope = heatmapScope;
+            _heatmapLoadedAt = cached.savedAt;
+          }
+          if (cached.rhythmHourly != null) {
+            _lastRhythmScope = heatmapScope;
+            _rhythmLoadedAt = cached.savedAt;
+          }
+          if (cached.availableAgents.isNotEmpty) {
+            _lastAgentsScope = agentsScope;
+            _agentsLoadedAt = cached.savedAt;
+          }
+          // 仅当缓存完整、未受新实时上报失效且在 45 秒内时直接复用。
+          if (cached.isComplete &&
+              !invalidatedByLive &&
+              age <= _freshCacheWindow) {
+            _lastRangeScope = rangeScope;
+            _rangeLoadedAt = cached.savedAt;
+            return;
+          }
+        } else {
+          state = state.copyWith(loading: true, clearError: true);
+        }
+      } else if (!silent) {
+        state = state.copyWith(loading: true, clearError: true);
+      }
+
+      if (s.demoMode) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+        if (seq != _reqSeq || !mounted) return;
+        final prevWin = q.previousWindow(nowStart);
+        _lastRangeScope = rangeScope;
+        _rangeLoadedAt = DateTime.now();
+        state = state.copyWith(
+          loading: false,
+          fromCache: false,
+          summary: _demoSummary(from, to),
+          previousSummary: prevWin == null
+              ? null
+              : _demoPreviousSummary(prevWin.$1, prevWin.$2),
+          clearPreviousSummary: prevWin == null,
+          breakdown: _demoBreakdown(from, to, q.groupBy),
+          previousBreakdown: prevWin == null
+              ? null
+              : _demoPreviousBreakdown(prevWin.$1, prevWin.$2, q.groupBy),
+          clearPreviousBreakdown: prevWin == null,
+          modelBreakdown: _demoBreakdown(from, to, 'model'),
+          agentBreakdown: _demoBreakdown(from, to, 'agent'),
+          projectBreakdown: _demoBreakdown(from, to, 'project'),
+          machineBreakdown: _demoBreakdown(from, to, 'machine'),
+          trend: _demoTrend(trendFrom, trendTo, byHour: q.trendByHour),
+          agentTrend:
+              _demoAgentTrend(trendFrom, trendTo, byHour: q.trendByHour),
+          heatmap: _demoHeatmap(),
+          rhythmHourly: _demoRhythmHourly(),
+          availableAgents: const [
+            'claude',
+            'codex',
+            'opencode',
+            'gemini',
+            'dsh',
+            'pi',
+          ],
+          clearError: true,
+        );
+        return;
+      }
+
+      final client = _clientFactory(s.baseUrl, s.apiKey);
       final n = DateTime.now();
       final prevWin = q.previousWindow(n);
 
-      // 情况 1：仅切换了异动/排行维度，且完整四维排行与节律均已就绪时，其余数据直接复用。
+      // 情况 1：仅切换了异动对比维度，且当前内存中的同范围数据在 45 秒新鲜窗口内且未收到新上报时，复用总览与四维排行。
       final hasAllRichDims = state.modelBreakdown != null &&
           state.agentBreakdown != null &&
           state.projectBreakdown != null &&
           state.machineBreakdown != null &&
           state.rhythmHourly != null;
-      final onlyBreakdownChanged = !forceNetwork &&
-          _lastRangeScope == rangeScope &&
-          state.summary != null &&
+      final rangeIsFresh = _rangeLoadedAt != null &&
+          n.difference(_rangeLoadedAt!) <= _freshCacheWindow &&
+          (_lastLiveUpdateAt == null ||
+              _rangeLoadedAt!.isAfter(_lastLiveUpdateAt!));
+      final onlyBreakdownChanged = !bypassCache &&
+          sameLiveScope &&
+          rangeIsFresh &&
           state.trend != null &&
           hasAllRichDims;
       if (onlyBreakdownChanged) {
@@ -468,7 +665,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
                         groups: const [],
                       )),
         ]);
-        if (seq != _reqSeq) return;
+        if (seq != _reqSeq || !mounted) return;
         final breakdown = pair[0]!;
         final prevBreakdown = pair[1];
         state = state.copyWith(
@@ -486,7 +683,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         await _cache.write(
           cacheKey,
           CachedUsage(
-            savedAt: DateTime.now(),
+            savedAt: _rangeLoadedAt ?? n,
             summary: state.summary!,
             previousSummary: state.previousSummary,
             breakdown: breakdown,
@@ -505,22 +702,23 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         return;
       }
 
-      // 情况 2：按需并发请求，24 周热力图、14 天节律小时矩阵与渠道列表在同范围 5 分钟内直接复用。
+      // 情况 2：按需并发请求，重型辅助视图在复用窗口内减少重复拉取。
+      final auxWindow = silent ? _liveAuxReuseWindow : _auxReuseWindow;
       final reuseHeatmap = !forceNetwork &&
           _lastHeatmapScope == heatmapScope &&
           state.heatmap != null &&
           _heatmapLoadedAt != null &&
-          n.difference(_heatmapLoadedAt!) <= _auxReuseWindow;
+          n.difference(_heatmapLoadedAt!) <= auxWindow;
       final reuseRhythm = !forceNetwork &&
           _lastRhythmScope == heatmapScope &&
           state.rhythmHourly != null &&
           _rhythmLoadedAt != null &&
-          n.difference(_rhythmLoadedAt!) <= _auxReuseWindow;
+          n.difference(_rhythmLoadedAt!) <= auxWindow;
       final reuseAgents = !forceNetwork &&
           _lastAgentsScope == agentsScope &&
           state.availableAgents.isNotEmpty &&
           _agentsLoadedAt != null &&
-          n.difference(_agentsLoadedAt!) <= _auxReuseWindow;
+          n.difference(_agentsLoadedAt!) <= auxWindow;
 
       final heatTo = n;
       final today = DateTime(n.year, n.month, n.day);
@@ -577,16 +775,19 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
           machineId: q.machineId,
           agent: q.agent,
         ),
-        // 3: heatmap
+        // 3: heatmap（非核心统计，异常时保留上次结果，避免拖垮主指标更新）
         reuseHeatmap
             ? Future<Object?>.value(state.heatmap)
-            : client.fetchUsageBreakdown(
-                from: heatFrom,
-                to: heatTo,
-                groupBy: 'day',
-                machineId: q.machineId,
-                agent: q.agent,
-              ),
+            : client
+                .fetchUsageBreakdown(
+                  from: heatFrom,
+                  to: heatTo,
+                  groupBy: 'day',
+                  machineId: q.machineId,
+                  agent: q.agent,
+                )
+                .then<Object?>((v) => v)
+                .catchError((_) => state.heatmap),
         // 4: agentTrend
         safeBreakdown(
           q.agentTrendGroupBy,
@@ -645,7 +846,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
                 agentOverride: q.agent,
               ),
       ]);
-      if (seq != _reqSeq) return;
+      if (seq != _reqSeq || !mounted) return;
       final summary = results[0]! as UsageSummary;
       final breakdown = results[1]! as UsageBreakdown;
       final trend = results[2]! as UsageBreakdown;
@@ -673,6 +874,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
           : state.availableAgents;
       final nowDone = DateTime.now();
       _lastRangeScope = rangeScope;
+      _rangeLoadedAt = nowDone;
       if (!reuseHeatmap && heatmap != null) {
         _lastHeatmapScope = heatmapScope;
         _heatmapLoadedAt = nowDone;
@@ -725,11 +927,24 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         ),
       );
     } catch (e) {
-      if (seq != _reqSeq) return;
+      if (seq != _reqSeq || !mounted) return;
+      if (silent) return;
       state = state.copyWith(
         loading: false,
         error: state.summary == null ? e.toString() : null,
       );
+    } finally {
+      if (!silent && seq == _reqSeq) {
+        _inFlightNonSilent = false;
+        if (_dirtyWhileHidden && _pageVisible && mounted) {
+          _dirtyWhileHidden = false;
+          _liveRefreshTimer?.cancel();
+          _liveRefreshTimer = Timer(_liveDebounce, () {
+            if (!mounted || !_pageVisible) return;
+            unawaited(refresh(silent: true));
+          });
+        }
+      }
     }
   }
 }
@@ -759,120 +974,286 @@ class TodayOverviewUsage {
   final List<SessionHistoryItem> topSessions;
 }
 
-final todayOverviewUsageProvider =
-    FutureProvider<TodayOverviewUsage?>((ref) async {
-  final s = ref.watch(settingsProvider);
-  if (!s.isConfigured) return null;
-  final machines = ref.watch(
-    statusRepositoryProvider.select((st) => st.machines),
-  );
-  final now = DateTime.now();
-  final from = DateTime(now.year, now.month, now.day);
-  final prevFrom = from.subtract(const Duration(days: 1));
-  final prevTo = prevFrom.add(now.difference(from));
-  final weekFrom = now.subtract(const Duration(days: 7));
-  final last12End = DateTime(now.year, now.month, now.day, now.hour);
-  final last12Start = last12End.subtract(const Duration(hours: 11));
-
-  if (s.demoMode) {
-    final demoTop = demoSessionHistoryPage(
-      const SessionHistoryQueryState(sort: 'real_usage'),
-    ).items.take(6).toList();
-    return TodayOverviewUsage(
-      summary: _demoSummary(from, now),
-      yesterdaySummary: _demoPreviousSummary(prevFrom, prevTo),
-      hourlyTrend: _demoTrend(from, now, byHour: true),
-      hourlyByAgent: _demoAgentTrend(from, now, byHour: true),
-      byAgent: _demoBreakdown(from, now, 'agent'),
-      byMachine: _demoBreakdown(from, now, 'machine'),
-      machineHourly12: _demoMachineHourly12(machines),
-      topSessions: demoTop,
+class TodayOverviewRepository
+    extends StateNotifier<AsyncValue<TodayOverviewUsage?>> {
+  TodayOverviewRepository(
+    this._ref, {
+    RestClient Function(String baseUrl, String apiKey)? clientFactory,
+    Duration liveDebounce = const Duration(milliseconds: 1200),
+    Duration fallbackPollInterval = const Duration(seconds: 30),
+  })  : _clientFactory = clientFactory ?? _defaultRestClient,
+        _liveDebounce = liveDebounce,
+        _fallbackPollInterval = fallbackPollInterval,
+        super(const AsyncValue.loading()) {
+    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
+      if (prev?.baseUrl != next.baseUrl ||
+          prev?.apiKey != next.apiKey ||
+          prev?.demoMode != next.demoMode) {
+        _liveRefreshTimer?.cancel();
+        unawaited(refresh());
+      }
+    });
+    // 仅在设备集合真实变化或设备删除时重载，避免 5 秒轮询创建新列表引用触发高频请求风暴。
+    _ref.listen<String>(
+      statusRepositoryProvider.select((s) => s.machineIdsSignature),
+      (prev, next) {
+        if (prev != next) {
+          if (_pageVisible || state.valueOrNull == null) {
+            unawaited(refresh(silent: state.valueOrNull != null));
+          } else {
+            _dirtyWhileHidden = true;
+          }
+        }
+      },
+    );
+    _ref.listen<int>(
+      statusRepositoryProvider.select((s) => s.machineDeletedSeq),
+      (prev, next) {
+        if (next != prev && next > 0) {
+          unawaited(refresh(silent: state.valueOrNull != null));
+        }
+      },
+    );
+    _ref.listen<UsageUpdateSignal>(
+      statusRepositoryProvider.select((s) => s.usageUpdateSignal),
+      (prev, next) {
+        if (next.seq != prev?.seq && next.seq > 0) {
+          onUsageUpdated();
+        }
+      },
     );
   }
-  final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
-  try {
-    final topMachines = machines.take(6).toList();
-    final results = await Future.wait<Object?>([
-      client.fetchUsageSummary(from: from, to: now),
-      client.fetchUsageBreakdown(from: from, to: now, groupBy: 'hour'),
-      client
-          .fetchUsageBreakdown(from: from, to: now, groupBy: 'hour_agent')
-          .catchError((_) => UsageBreakdown(
-                from: from,
-                to: now,
-                groupBy: 'hour_agent',
-                groups: const [],
-              )),
-      client
-          .fetchUsageBreakdown(from: from, to: now, groupBy: 'agent')
-          .catchError((_) => UsageBreakdown(
-                from: from,
-                to: now,
-                groupBy: 'agent',
-                groups: const [],
-              )),
-      client
-          .fetchSessionHistory(
-            from: weekFrom,
-            to: now,
-            sort: 'real_usage',
-            rollupSubagents: true,
-            limit: 6,
-            offset: 0,
-          )
-          .catchError((_) => const SessionHistoryPage()),
-      client
-          .fetchUsageSummary(from: prevFrom, to: prevTo)
-          .then<Object?>((v) => v)
-          .catchError((_) => null),
-      client
-          .fetchUsageBreakdown(from: from, to: now, groupBy: 'machine')
-          .catchError((_) => UsageBreakdown(
-                from: from,
-                to: now,
-                groupBy: 'machine',
-                groups: const [],
-              )),
-      for (final m in topMachines)
-        client
-            .fetchUsageBreakdown(
-              from: last12Start,
-              to: now,
-              groupBy: 'hour',
-              machineId: m.machineId,
-            )
-            .catchError((_) => UsageBreakdown(
-                  from: last12Start,
-                  to: now,
-                  groupBy: 'hour',
-                  groups: const [],
-                )),
-    ]);
-    final topPage = results[4] as SessionHistoryPage?;
-    final hourlyMap = <String, List<int>>{};
-    for (var i = 0; i < topMachines.length; i++) {
-      final bd = results[7 + i] as UsageBreakdown?;
-      if (bd != null) {
-        hourlyMap[topMachines[i].machineId] = _alignHourlyBuckets(
-          bd,
-          last12Start,
-          12,
-        );
+
+  static RestClient _defaultRestClient(String baseUrl, String apiKey) =>
+      RestClient(baseUrl: baseUrl, apiKey: apiKey);
+
+  final Ref _ref;
+  final RestClient Function(String baseUrl, String apiKey) _clientFactory;
+  final Duration _liveDebounce;
+  final Duration _fallbackPollInterval;
+
+  int _reqSeq = 0;
+  bool _inFlight = false;
+  bool _pageVisible = false;
+  bool _dirtyWhileHidden = false;
+  DateTime? _lastLoadedAt;
+  Timer? _liveRefreshTimer;
+  Timer? _pollTimer;
+
+  AppSettings get _settings => _ref.read(settingsProvider);
+
+  void _startFallbackPoll() {
+    _pollTimer?.cancel();
+    _pollTimer = Timer.periodic(_fallbackPollInterval, (_) {
+      if (!mounted || !_pageVisible) return;
+      final s = _settings;
+      if (!s.isConfigured || s.demoMode) return;
+      unawaited(refresh(silent: true));
+    });
+  }
+
+  @override
+  void dispose() {
+    _liveRefreshTimer?.cancel();
+    _pollTimer?.cancel();
+    super.dispose();
+  }
+
+  /// 同步总览/设备页可见状态：可见时开启轻量兜底轮询，切回且有新上报或数据过期时立即静默刷新。
+  void setPageVisible(bool visible) {
+    if (_pageVisible == visible) return;
+    _pageVisible = visible;
+    if (!visible) {
+      _liveRefreshTimer?.cancel();
+      _pollTimer?.cancel();
+      return;
+    }
+    _startFallbackPoll();
+    final s = _settings;
+    if (!s.isConfigured || s.demoMode) return;
+    final stale = _lastLoadedAt == null ||
+        DateTime.now().difference(_lastLoadedAt!) > _fallbackPollInterval;
+    if (!_inFlight && (_dirtyWhileHidden || stale)) {
+      _dirtyWhileHidden = false;
+      unawaited(refresh(silent: state.valueOrNull != null));
+    }
+  }
+
+  /// 应用回前台时立即静默刷新当前可见的总览页，或标记待刷新。
+  void onAppResumed() {
+    final s = _settings;
+    if (!s.isConfigured || s.demoMode) return;
+    if (!_pageVisible) {
+      _dirtyWhileHidden = true;
+      return;
+    }
+    unawaited(refresh(silent: true));
+  }
+
+  /// 收到 WebSocket usage_updated 广播后防抖静默刷新今日总览。
+  void onUsageUpdated() {
+    final s = _settings;
+    if (!s.isConfigured || s.demoMode) return;
+    if (!_pageVisible) {
+      _dirtyWhileHidden = true;
+      return;
+    }
+    _liveRefreshTimer?.cancel();
+    _liveRefreshTimer = Timer(_liveDebounce, () {
+      if (!mounted || !_pageVisible) return;
+      unawaited(refresh(silent: true));
+    });
+  }
+
+  Future<void> refresh({bool silent = false}) async {
+    final s = _settings;
+    if (!s.isConfigured) {
+      state = const AsyncValue.data(null);
+      return;
+    }
+    if (!silent) {
+      _liveRefreshTimer?.cancel();
+      if (state.valueOrNull == null) {
+        state = const AsyncValue.loading();
       }
     }
-    return TodayOverviewUsage(
-      summary: results[0]! as UsageSummary,
-      yesterdaySummary: results[5] as UsageSummary?,
-      hourlyTrend: results[1]! as UsageBreakdown,
-      hourlyByAgent: results[2]! as UsageBreakdown,
-      byAgent: results[3] as UsageBreakdown?,
-      byMachine: results[6] as UsageBreakdown?,
-      machineHourly12: hourlyMap,
-      topSessions: topPage?.items ?? const [],
-    );
-  } catch (_) {
-    return null;
+    final seq = ++_reqSeq;
+    _inFlight = true;
+    _dirtyWhileHidden = false;
+    final machines = _ref.read(statusRepositoryProvider).machines;
+    final now = DateTime.now();
+    final from = DateTime(now.year, now.month, now.day);
+    final prevFrom = from.subtract(const Duration(days: 1));
+    final prevTo = prevFrom.add(now.difference(from));
+    final weekFrom = now.subtract(const Duration(days: 7));
+    final last12End = DateTime(now.year, now.month, now.day, now.hour);
+    final last12Start = last12End.subtract(const Duration(hours: 11));
+
+    try {
+      if (s.demoMode) {
+        final demoTop = demoSessionHistoryPage(
+          const SessionHistoryQueryState(sort: 'real_usage'),
+        ).items.take(6).toList();
+        if (seq != _reqSeq || !mounted) return;
+        _lastLoadedAt = DateTime.now();
+        state = AsyncValue.data(
+          TodayOverviewUsage(
+            summary: _demoSummary(from, now),
+            yesterdaySummary: _demoPreviousSummary(prevFrom, prevTo),
+            hourlyTrend: _demoTrend(from, now, byHour: true),
+            hourlyByAgent: _demoAgentTrend(from, now, byHour: true),
+            byAgent: _demoBreakdown(from, now, 'agent'),
+            byMachine: _demoBreakdown(from, now, 'machine'),
+            machineHourly12: _demoMachineHourly12(machines),
+            topSessions: demoTop,
+          ),
+        );
+        return;
+      }
+
+      final client = _clientFactory(s.baseUrl, s.apiKey);
+      final topMachines = machines.take(6).toList();
+      final results = await Future.wait<Object?>([
+        client.fetchUsageSummary(from: from, to: now),
+        client.fetchUsageBreakdown(from: from, to: now, groupBy: 'hour'),
+        client
+            .fetchUsageBreakdown(from: from, to: now, groupBy: 'hour_agent')
+            .catchError((_) => UsageBreakdown(
+                  from: from,
+                  to: now,
+                  groupBy: 'hour_agent',
+                  groups: const [],
+                )),
+        client
+            .fetchUsageBreakdown(from: from, to: now, groupBy: 'agent')
+            .catchError((_) => UsageBreakdown(
+                  from: from,
+                  to: now,
+                  groupBy: 'agent',
+                  groups: const [],
+                )),
+        client
+            .fetchSessionHistory(
+              from: weekFrom,
+              to: now,
+              sort: 'real_usage',
+              rollupSubagents: true,
+              limit: 6,
+              offset: 0,
+            )
+            .catchError((_) => const SessionHistoryPage()),
+        client
+            .fetchUsageSummary(from: prevFrom, to: prevTo)
+            .then<Object?>((v) => v)
+            .catchError((_) => null),
+        client
+            .fetchUsageBreakdown(from: from, to: now, groupBy: 'machine')
+            .catchError((_) => UsageBreakdown(
+                  from: from,
+                  to: now,
+                  groupBy: 'machine',
+                  groups: const [],
+                )),
+        for (final m in topMachines)
+          client
+              .fetchUsageBreakdown(
+                from: last12Start,
+                to: now,
+                groupBy: 'hour',
+                machineId: m.machineId,
+              )
+              .catchError((_) => UsageBreakdown(
+                    from: last12Start,
+                    to: now,
+                    groupBy: 'hour',
+                    groups: const [],
+                  )),
+      ]);
+      if (seq != _reqSeq || !mounted) return;
+      final topPage = results[4] as SessionHistoryPage?;
+      final hourlyMap = <String, List<int>>{};
+      for (var i = 0; i < topMachines.length; i++) {
+        final bd = results[7 + i] as UsageBreakdown?;
+        if (bd != null) {
+          hourlyMap[topMachines[i].machineId] = _alignHourlyBuckets(
+            bd,
+            last12Start,
+            12,
+          );
+        }
+      }
+      _lastLoadedAt = DateTime.now();
+      state = AsyncValue.data(
+        TodayOverviewUsage(
+          summary: results[0]! as UsageSummary,
+          yesterdaySummary: results[5] as UsageSummary?,
+          hourlyTrend: results[1]! as UsageBreakdown,
+          hourlyByAgent: results[2]! as UsageBreakdown,
+          byAgent: results[3] as UsageBreakdown?,
+          byMachine: results[6] as UsageBreakdown?,
+          machineHourly12: hourlyMap,
+          topSessions: topPage?.items ?? const [],
+        ),
+      );
+    } catch (_) {
+      if (seq != _reqSeq || !mounted) return;
+      // 静默或已有数据时保留上次有效快照，避免网络抖动把总览卡片冲成横杠。
+      if (state.valueOrNull == null) {
+        state = const AsyncValue.data(null);
+      }
+    } finally {
+      if (seq == _reqSeq) {
+        _inFlight = false;
+      }
+    }
   }
+}
+
+final todayOverviewUsageProvider = StateNotifierProvider<
+    TodayOverviewRepository, AsyncValue<TodayOverviewUsage?>>((ref) {
+  final repo = TodayOverviewRepository(ref);
+  Future.microtask(repo.refresh);
+  return repo;
 });
 
 List<int> _alignHourlyBuckets(
@@ -1512,9 +1893,5 @@ final usageRepositoryProvider =
     StateNotifierProvider<UsageRepository, UsageSnapshot>((ref) {
   final repo = UsageRepository(ref);
   Future.microtask(repo.refresh);
-  ref.listen<List<Machine>>(
-    statusRepositoryProvider.select((s) => s.machines),
-    (_, __) {},
-  );
   return repo;
 });

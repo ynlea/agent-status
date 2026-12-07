@@ -9,6 +9,7 @@ import '../desktop/desktop_monitor.dart';
 import '../prefs/settings_store.dart';
 import 'quota_repository.dart';
 import 'session_history_repository.dart';
+import 'upgrade_repository.dart';
 import 'usage_cache.dart';
 import 'usage_events_repository.dart';
 
@@ -22,6 +23,21 @@ String sessionStateSignature(List<Session> sessions) {
   return entries.join('\n');
 }
 
+/// 服务端推送的轻量用量变更信号，供总览、用量与灵动岛按需防抖刷新。
+class UsageUpdateSignal {
+  const UsageUpdateSignal({
+    this.seq = 0,
+    this.machineId = '',
+    this.agents = const [],
+    this.accepted = 0,
+  });
+
+  final int seq;
+  final String machineId;
+  final List<String> agents;
+  final int accepted;
+}
+
 class StatusSnapshot {
   const StatusSnapshot({
     this.machines = const [],
@@ -32,6 +48,7 @@ class StatusSnapshot {
     this.historyTriggerSeq = 0,
     this.machineDeletedSeq = 0,
     this.lastDeletedMachineId = '',
+    this.usageUpdateSignal = const UsageUpdateSignal(),
   });
 
   final List<Machine> machines;
@@ -44,6 +61,15 @@ class StatusSnapshot {
   /// 每次有设备被永久删除时递增，通知下游统计与历史缓存同步刷新。
   final int machineDeletedSeq;
   final String lastDeletedMachineId;
+  /// 每次收到服务端 usage_updated 广播时递增，驱动总览、用量与灵动岛实时同步。
+  final UsageUpdateSignal usageUpdateSignal;
+
+  /// 稳定的设备标识签名，避免轮询生成新列表实例时误触发下游重载。
+  String get machineIdsSignature {
+    if (machines.isEmpty) return '';
+    final ids = [for (final m in machines) m.machineId]..sort();
+    return ids.join('|');
+  }
 
   List<Session> get activeSessions => sortActiveSessions(
         sessions.where((s) => s.isRoot).map((s) {
@@ -74,6 +100,7 @@ class StatusSnapshot {
     int? historyTriggerSeq,
     int? machineDeletedSeq,
     String? lastDeletedMachineId,
+    UsageUpdateSignal? usageUpdateSignal,
   }) {
     return StatusSnapshot(
       machines: machines ?? this.machines,
@@ -84,6 +111,7 @@ class StatusSnapshot {
       historyTriggerSeq: historyTriggerSeq ?? this.historyTriggerSeq,
       machineDeletedSeq: machineDeletedSeq ?? this.machineDeletedSeq,
       lastDeletedMachineId: lastDeletedMachineId ?? this.lastDeletedMachineId,
+      usageUpdateSignal: usageUpdateSignal ?? this.usageUpdateSignal,
     );
   }
 }
@@ -147,8 +175,12 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
         sessions: sessions,
         connected: true,
         historyTriggerSeq: state.historyTriggerSeq + 1,
+        machineDeletedSeq: state.machineDeletedSeq,
+        lastDeletedMachineId: state.lastDeletedMachineId,
+        usageUpdateSignal: state.usageUpdateSignal,
       );
       _bindWs(s);
+      unawaited(_ref.read(upgradeRepositoryProvider.notifier).syncFromServer());
       // WS 为主；轮询兜底再缩短一点
       _poll =
           Timer.periodic(const Duration(seconds: 5), (_) => softRefresh());
@@ -282,6 +314,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     _ref.read(usageEventsRepositoryProvider.notifier).onMachineDeleted(mid);
     _ref.read(sessionHistoryRepositoryProvider.notifier).onMachineDeleted(mid);
     _ref.read(quotaRepositoryProvider.notifier).onMachineDeleted(mid);
+    _ref.read(upgradeRepositoryProvider.notifier).onMachineDeleted(mid);
   }
 
   /// 轻量全量刷新（不打断 WS）。供轮询与回前台调用。
@@ -390,9 +423,23 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
               agents: agents,
               accepted: accepted,
             );
-        state = state.copyWith(connected: true);
+        state = state.copyWith(
+          connected: true,
+          usageUpdateSignal: UsageUpdateSignal(
+            seq: state.usageUpdateSignal.seq + 1,
+            machineId: machineId,
+            agents: agents,
+            accepted: accepted,
+          ),
+        );
       } else if (type == 'quota_updated') {
         _ref.read(quotaRepositoryProvider.notifier).onQuotaUpdated();
+        state = state.copyWith(connected: true);
+      } else if (type == 'command_updated') {
+        final cmd = MachineCommand.fromJson(payload);
+        if (cmd.isSelfUpdate) {
+          _ref.read(upgradeRepositoryProvider.notifier).onCommandUpdated(cmd);
+        }
         state = state.copyWith(connected: true);
       } else if (type == 'notification') {
         // 状态推送也写进列表，避免只靠 20s 轮询才看到变化。

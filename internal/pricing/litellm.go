@@ -24,6 +24,15 @@ type LiteLLMConfig struct {
 
 type liteLLMModelEntry struct {
 	Mode                            string   `json:"mode"`
+	LiteLLMProvider                 string   `json:"litellm_provider"`
+	MaxInputTokens                  int64    `json:"max_input_tokens"`
+	MaxOutputTokens                 int64    `json:"max_output_tokens"`
+	MaxTokens                       int64    `json:"max_tokens"`
+	DeprecationDate                 string   `json:"deprecation_date"`
+	SupportsVision                  bool     `json:"supports_vision"`
+	SupportsFunctionCalling         bool     `json:"supports_function_calling"`
+	SupportsPromptCaching           bool     `json:"supports_prompt_caching"`
+	SupportsReasoning               bool     `json:"supports_reasoning"`
 	InputCostPerToken               *float64 `json:"input_cost_per_token"`
 	InputCostPerTokenAbove128k      *float64 `json:"input_cost_per_token_above_128k_tokens"`
 	InputCostPerTokenAbove200k      *float64 `json:"input_cost_per_token_above_200k_tokens"`
@@ -157,8 +166,41 @@ func MapLiteLLMModel(rawKey string, entry liteLLMModelEntry) (store.ModelPrice, 
 		crAbove, _ = validPerTokenToPerM(entry.CacheReadInputTokenCostAbove128)
 	}
 
+	ctxWin := entry.MaxInputTokens
+	if ctxWin <= 0 {
+		ctxWin = entry.MaxTokens
+	}
+	if ctxWin < 0 {
+		ctxWin = 0
+	}
+	maxOut := entry.MaxOutputTokens
+	if maxOut <= 0 && entry.MaxInputTokens > 0 && entry.MaxTokens > 0 && entry.MaxTokens <= entry.MaxInputTokens {
+		maxOut = entry.MaxTokens
+	}
+	if maxOut < 0 {
+		maxOut = 0
+	}
+	provider := store.NormalizeProvider(entry.LiteLLMProvider)
+	if provider == "" {
+		provider = store.NormalizeProvider(key)
+	}
+	var caps []string
+	if entry.SupportsReasoning {
+		caps = append(caps, "reasoning")
+	}
+	if entry.SupportsVision {
+		caps = append(caps, "vision")
+	}
+	if entry.SupportsFunctionCalling {
+		caps = append(caps, "tools")
+	}
+	if entry.SupportsPromptCaching || cr > 0 || cw > 0 {
+		caps = append(caps, "caching")
+	}
+
 	return store.ModelPrice{
 		ModelID:              norm,
+		Provider:             provider,
 		InputPerM:            in,
 		OutputPerM:           out,
 		CacheReadPerM:        cr,
@@ -169,6 +211,10 @@ func MapLiteLLMModel(rawKey string, entry liteLLMModelEntry) (store.ModelPrice, 
 		OutputAbovePerM:      outAbove,
 		CacheReadAbovePerM:   crAbove,
 		CacheWriteAbovePerM:  cwAbove,
+		ContextWindow:        ctxWin,
+		MaxOutputTokens:      maxOut,
+		DeprecationDate:      strings.TrimSpace(entry.DeprecationDate),
+		Capabilities:         store.NormalizeCapabilities(caps),
 		Source:               store.SourceLiteLLM,
 	}, true
 }
@@ -177,7 +223,11 @@ func validPerTokenToPerM(v *float64) (float64, bool) {
 	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 {
 		return 0, false
 	}
-	return *v * 1e6, true
+	perM := *v * 1e6
+	if math.IsNaN(perM) || math.IsInf(perM, 0) || perM < 0 {
+		return 0, false
+	}
+	return perM, true
 }
 
 func scoreLiteLLMCandidate(rawKey string, p store.ModelPrice) int {
@@ -242,7 +292,7 @@ func RunCombinedLoop(ctx context.Context, cfg CombinedConfig, w PriceWriter, int
 				log("openrouter price sync ok", "fetched", res.Fetched, "upserted", res.Upserted, "skipped", res.Skipped)
 			}
 		}
-		if upserted > 0 {
+		if upserted > 0 && ctx.Err() == nil {
 			if rb, ok := w.(interface{ RebuildSessionRollups() error }); ok {
 				if err := rb.RebuildSessionRollups(); err != nil {
 					log("rebuild session rollups failed", "error", err)

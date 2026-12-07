@@ -1,0 +1,258 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:qingya/domain/models.dart';
+import 'package:qingya/theme/qingya_theme.dart';
+import 'package:qingya/ui/widgets/charts/rhythm_grid_card.dart';
+import 'package:qingya/ui/widgets/charts/usage_trend_chart.dart';
+import 'package:qingya/ui/widgets/upgrade_progress_card.dart';
+
+List<UsageTrendPoint> _sampleTrendPoints() {
+  return [
+    for (var h = 8; h <= 16; h++)
+      UsageTrendPoint(
+        label: '${h.toString().padLeft(2, '0')}:00',
+        title: '12-07 ${h.toString().padLeft(2, '0')}:00',
+        metrics: UsageMetrics(
+          realUsage: (h - 7) * 18500000,
+          estimatedCostUsd: (h - 7) * 2.45,
+          eventCount: (h - 7) * 12,
+          cacheHitRate: 0.86,
+          avgTps: 65.4 + (h - 8) * 9.5,
+          peakTps: 142.8,
+          tpsMode: 'stream',
+          tpsCount: 18,
+          avgTtftMs: 740 + (h - 8) * 110,
+          ttftCount: 18,
+        ),
+      ),
+  ];
+}
+
+UsageBreakdown _sampleRhythmData() {
+  // 2026-12-02 是周三（weekday index = 2），填充多个时刻以便测试节律热力图。
+  return const UsageBreakdown(
+    from: null,
+    to: null,
+    groupBy: 'hour',
+    groups: [
+      UsageBreakdownGroup(
+        key: '2026-12-02T08',
+        metrics: UsageMetrics(realUsage: 1200000, eventCount: 14),
+      ),
+      UsageBreakdownGroup(
+        key: '2026-12-02T10',
+        metrics: UsageMetrics(realUsage: 2600000, eventCount: 21),
+      ),
+      UsageBreakdownGroup(
+        key: '2026-12-04T14',
+        metrics: UsageMetrics(realUsage: 1900000, eventCount: 16),
+      ),
+    ],
+  );
+}
+
+void main() {
+  testWidgets(
+      'UsageTrendChartCard adapts header cleanly on 360px phone with 1.25x text scale',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    for (final (metric, subtitle) in const [
+      (UsageTrendMetric.tps, '生成速度（tok/s）'),
+      (UsageTrendMetric.ttft, '首字延时（TTFT）'),
+      (UsageTrendMetric.tokens, null),
+    ]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: QingyaTheme.light(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: const TextScaler.linear(1.25),
+            ),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: UsageTrendChartCard(
+                title: '按小时趋势',
+                subtitle: subtitle,
+                points: _sampleTrendPoints(),
+                height: 220,
+                metric: metric,
+                showMetricTabs: false,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull, reason: 'overflow on $metric');
+      expect(find.text('按小时趋势'), findsOneWidget);
+      expect(find.textContaining('峰值'), findsOneWidget);
+
+      // 标题不应被右侧控件挤压成极窄条。
+      final titleBox = tester.getSize(find.text('按小时趋势'));
+      expect(titleBox.width, greaterThan(60), reason: 'title crushed on $metric');
+    }
+  });
+
+  testWidgets(
+      'RhythmGridCard on 360px phone uses preview-then-drill touch interaction and scrolls cleanly',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    (int, int)? drilledCell;
+    int? drilledWeekday;
+    int? drilledHour;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: QingyaTheme.light(),
+        home: Scaffold(
+          body: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: RhythmGridCard(
+              hourlyData: _sampleRhythmData(),
+              isDesktop: false,
+              onSelectCell: (d, h) => drilledCell = (d, h),
+              onSelectWeekday: (d) => drilledWeekday = d,
+              onSelectHour: (h) => drilledHour = h,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('左右滑动查看全天 · 点选格子预览'), findsOneWidget);
+
+    // 1. 首次轻点星期「三」只展示预览条，不误触直接弹抽屉。
+    await tester.tap(find.text('三'));
+    await tester.pumpAndSettle();
+    expect(drilledWeekday, isNull);
+    expect(find.textContaining('每周三'), findsOneWidget);
+    expect(find.text('查看详情 ›'), findsOneWidget);
+
+    // 点击「查看详情 ›」后才进入抽屉。
+    await tester.tap(find.text('查看详情 ›'));
+    await tester.pumpAndSettle();
+    expect(drilledWeekday, 2);
+
+    // 2. 首次轻点小时「08」仅预览，再次轻点才进入抽屉。
+    await tester.tap(find.text('08'));
+    await tester.pumpAndSettle();
+    expect(drilledHour, isNull);
+    expect(find.textContaining('每日 08:00'), findsOneWidget);
+
+    await tester.tap(find.text('08'));
+    await tester.pumpAndSettle();
+    expect(drilledHour, 8);
+
+    // 3. 首次轻点具体格子只预览，再次轻点才进入该时段抽屉。
+    final cellTarget = find.byKey(const ValueKey('rhythm_cell_2_8'));
+    await tester.tap(cellTarget);
+    await tester.pumpAndSettle();
+    expect(drilledCell, isNull);
+    expect(find.textContaining('周三 08:00'), findsOneWidget);
+
+    await tester.tap(cellTarget);
+    await tester.pumpAndSettle();
+    expect(drilledCell, (2, 8));
+
+    // 4. 横向滑动可以顺畅滑到后半天且无溢出。
+    final hScroll = find.byWidgetPredicate(
+      (w) => w is SingleChildScrollView && w.scrollDirection == Axis.horizontal,
+    );
+    expect(hScroll, findsOneWidget);
+    await tester.drag(hScroll, const Offset(-320, 0));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Upgrade progress cards fit cleanly on 360px phone with 1.25x text scale',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    const cmds = [
+      MachineCommand(
+        id: 'c1',
+        machineId: 'm1',
+        app: 'monitor',
+        type: 'self_update',
+        status: 'running',
+        stage: UpgradeStage.downloading,
+        stageMessage: '正在下载安装包（4.5 / 10.0 MB）',
+        progress: 45,
+        targetVersion: 'v0.8.0',
+      ),
+      MachineCommand(
+        id: 'c2',
+        machineId: 'm2',
+        app: 'monitor',
+        type: 'self_update',
+        status: 'rolled_back',
+        stage: UpgradeStage.rolledBack,
+        stageMessage: '新版本启动崩溃，已自动切回旧版',
+        targetVersion: 'v0.8.0',
+      ),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: QingyaTheme.light(),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: const TextScaler.linear(1.25),
+          ),
+          child: child!,
+        ),
+        home: Scaffold(
+          body: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              children: [
+                UpgradeDeviceProgressCard(
+                  command: cmds[1],
+                  machineName: 'Production-Workstation-Alpha',
+                  onDismiss: () {},
+                ),
+                const SizedBox(height: 12),
+                UpgradeFleetBanner(
+                  commands: cmds,
+                  machineNames: const {
+                    'm1': 'ThinkPad-X1-Carbon',
+                    'm2': 'Production-Workstation-Alpha',
+                  },
+                  onDismissOne: (_) {},
+                  onDismissFinished: () {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    // UpgradeFleetBanner 内含进行中任务的持续旋转指示器，使用 pump 验证首帧布局。
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(find.text('下载中 45%'), findsOneWidget);
+    expect(find.text('已回滚旧版'), findsWidgets);
+  });
+}

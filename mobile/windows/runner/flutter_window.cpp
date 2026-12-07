@@ -11,11 +11,13 @@
 #include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "toast_notifier.h"
 
 namespace {
 
 constexpr const char kGeometryChannelName[] = "qingya/window_geometry";
 constexpr const char kUpdaterChannelName[] = "qingya/updater";
+constexpr const char kNotificationChannelName[] = "qingya/notifications";
 
 struct MonitorSearchContext {
   const std::wstring* target_device = nullptr;
@@ -177,6 +179,7 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetupWindowGeometryChannel();
   SetupUpdaterChannel();
+  SetupNotificationChannel();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -192,6 +195,11 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (toast_notifier_) {
+    toast_notifier_->Shutdown();
+    toast_notifier_.reset();
+  }
+  notification_channel_.reset();
   updater_channel_.reset();
   geometry_channel_.reset();
   if (flutter_controller_) {
@@ -223,6 +231,64 @@ void FlutterWindow::SetupUpdaterChannel() {
       [this](const auto& call, auto result) {
         HandleUpdaterMethodCall(call, std::move(result));
       });
+}
+
+void FlutterWindow::SetupNotificationChannel() {
+  toast_notifier_ = std::make_unique<ToastNotifier>(GetHandle());
+  notification_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), kNotificationChannelName,
+          &flutter::StandardMethodCodec::GetInstance());
+
+  notification_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        HandleNotificationMethodCall(call, std::move(result));
+      });
+}
+
+void FlutterWindow::HandleNotificationMethodCall(
+    const flutter::MethodCall<flutter::EncodableValue>& call,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  if (call.method_name() != "showNotification") {
+    result->NotImplemented();
+    return;
+  }
+  const auto* args = TryAs<flutter::EncodableMap>(call.arguments());
+  ToastRequest req;
+  if (!args || !TryGetString(*args, "title", &req.title) || req.title.empty()) {
+    result->Error("invalid_args", "title is required");
+    return;
+  }
+  TryGetString(*args, "body", &req.body);
+  TryGetString(*args, "attribution", &req.attribution);
+  TryGetString(*args, "tag", &req.tag);
+  TryGetString(*args, "group", &req.group);
+  TryGetString(*args, "payload", &req.payload);
+  TryGetBool(*args, "silent", &req.silent);
+
+  if (!toast_notifier_) {
+    toast_notifier_ = std::make_unique<ToastNotifier>(GetHandle());
+  }
+  std::string err;
+  if (!toast_notifier_->Show(req, &err)) {
+    result->Error("toast_failed", err.empty() ? "Show toast failed" : err);
+    return;
+  }
+  result->Success(flutter::EncodableValue(true));
+}
+
+void FlutterWindow::DrainToastActivations() {
+  if (!toast_notifier_ || !notification_channel_) {
+    return;
+  }
+  const auto payloads = toast_notifier_->DrainActivations();
+  for (const auto& payload : payloads) {
+    flutter::EncodableMap args;
+    args[flutter::EncodableValue("payload")] = flutter::EncodableValue(payload);
+    notification_channel_->InvokeMethod(
+        "onNotificationActivated",
+        std::make_unique<flutter::EncodableValue>(args));
+  }
 }
 
 void FlutterWindow::HandleUpdaterMethodCall(
@@ -713,6 +779,11 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == kWmQingyaToastActivated) {
+    DrainToastActivations();
+    return 0;
+  }
+
   // In island mode, override WM_GETMINMAXINFO and WM_NCCALCSIZE before plugins
   // and OS defaults so the WS_POPUP island never gets non-client insets or
   // minimum-width clamping.

@@ -27,6 +27,7 @@ class QingyaWindowController with WindowListener {
 
   DesktopWindowMode _mode = DesktopWindowMode.normal;
   bool _ready = false;
+  bool _focused = false;
   bool _exitRequested = false;
   bool _transitioning = false;
   final _modeController = StreamController<DesktopWindowMode>.broadcast();
@@ -63,6 +64,9 @@ class QingyaWindowController with WindowListener {
   bool get isReady => _ready;
   bool get isBackground =>
       _mode == DesktopWindowMode.hidden || _mode == DesktopWindowMode.island;
+
+  /// 主窗口是否正处于可见且获得焦点的前台状态（用于原生通知前台免打扰）。
+  bool get isMainWindowForeground => _mode == DesktopWindowMode.normal && _focused;
 
   // ---------------------------------------------------------------------------
   // Win32 原生几何通道封装（缺失或调用失败时返回 null/false，自动无缝降级）
@@ -178,6 +182,7 @@ class QingyaWindowController with WindowListener {
       );
       await windowManager.show();
       await windowManager.focus();
+      _focused = true;
       await _rememberMainBounds();
     });
     windowManager.addListener(this);
@@ -227,36 +232,64 @@ class QingyaWindowController with WindowListener {
     if (_transitioning) return;
     _transitioning = true;
     try {
+      final wasMinimized = await windowManager.isMinimized();
+
+      // 已处于主窗模式（例如最小化到任务栏或被其他窗口遮挡）：避免重设边界触发最大化闪烁。
+      if (_mode == DesktopWindowMode.normal) {
+        if (wasMinimized) {
+          await windowManager.restore();
+        }
+        await windowManager.setSkipTaskbar(false);
+        await windowManager.show();
+        await windowManager.focus();
+        _focused = true;
+        return;
+      }
+
       _islandAnchor = null;
       await _nativeSetIslandMode(false);
+      if (wasMinimized) {
+        await windowManager.restore();
+      }
       await windowManager.setBackgroundColor(_windowBg);
       await _restoreNormalChromeProps();
 
-      final nativeResult = await _nativeRestoreMainBounds();
-      final shouldMaximize =
-          nativeResult != null ? nativeResult.maximized : _savedMaximized;
-      if (nativeResult == null || !nativeResult.restored) {
-        final target = await _targetMainRect();
-        try {
-          await windowManager.setBounds(target);
-        } catch (_) {}
-      }
+      // 托盘隐藏期间若窗口原本仍保持最大化，直接展示聚焦，避免先还原再最大化的抖动。
+      final alreadyMaximized = await windowManager.isMaximized();
+      if (!alreadyMaximized) {
+        final nativeResult = await _nativeRestoreMainBounds();
+        final shouldMaximize =
+            nativeResult != null ? nativeResult.maximized : _savedMaximized;
+        if (nativeResult == null || !nativeResult.restored) {
+          final target = await _targetMainRect();
+          try {
+            await windowManager.setBounds(target);
+          } catch (_) {}
+        }
 
-      if (shouldMaximize) {
-        try {
-          await windowManager.maximize();
-        } catch (_) {}
+        if (shouldMaximize && !(await windowManager.isMaximized())) {
+          try {
+            await windowManager.maximize();
+          } catch (_) {}
+        }
       }
       _setMode(DesktopWindowMode.normal);
       await windowManager.setSkipTaskbar(false);
       await windowManager.setBackgroundColor(_windowBg);
+      if (await windowManager.isMinimized()) {
+        await windowManager.restore();
+      }
       await windowManager.show();
       await windowManager.focus();
+      _focused = true;
     } catch (e, st) {
       debugPrint('[QingyaWindow] showMain failed: $e\n$st');
       _setMode(DesktopWindowMode.normal);
       await _nativeSetIslandMode(false);
       try {
+        if (await windowManager.isMinimized()) {
+          await windowManager.restore();
+        }
         await _restoreNormalChromeProps();
         await windowManager.setBackgroundColor(_windowBg);
         await windowManager.setMinimumSize(
@@ -299,6 +332,7 @@ class QingyaWindowController with WindowListener {
       await enterIslandMode();
     } else {
       _islandAnchor = null;
+      _focused = false;
       await _nativeSetIslandMode(false);
       await windowManager.hide();
       _setMode(DesktopWindowMode.hidden);
@@ -348,6 +382,7 @@ class QingyaWindowController with WindowListener {
       await windowManager.setResizable(false);
       // 先落到目标 HWND 并锁定当前显示器锚点，再切 island UI，避免视觉压缩。
       await _applyIslandBounds(width: w, height: h, lockMonitor: true);
+      _focused = false;
       _setMode(DesktopWindowMode.island);
       await windowManager.show();
       // Windows 偶发丢掉首帧尺寸，show 后用同一锁定锚点再校准一次（零漂移）。
@@ -447,6 +482,7 @@ class QingyaWindowController with WindowListener {
     try {
       if (_mode == DesktopWindowMode.normal) return;
       _islandAnchor = null;
+      _focused = false;
       await _nativeSetIslandMode(false);
       await windowManager.hide();
       _setMode(DesktopWindowMode.hidden);
@@ -643,9 +679,24 @@ class QingyaWindowController with WindowListener {
   void _setMode(DesktopWindowMode next) {
     if (_mode == next) return;
     _mode = next;
+    if (next != DesktopWindowMode.normal) {
+      _focused = false;
+    }
     if (!_modeController.isClosed) {
       _modeController.add(next);
     }
+  }
+
+  @override
+  void onWindowFocus() {
+    if (_mode == DesktopWindowMode.normal) {
+      _focused = true;
+    }
+  }
+
+  @override
+  void onWindowBlur() {
+    _focused = false;
   }
 
   @override

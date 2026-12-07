@@ -60,9 +60,17 @@ func statWithWAL(path string) (size, modNs, walSize, walModNs int64, ok bool) {
 }
 
 func sqliteTableExists(db *sql.DB, table string) bool {
+	ok, err := sqliteTableExistsErr(db, table)
+	return err == nil && ok
+}
+
+func sqliteTableExistsErr(db *sql.DB, table string) (bool, error) {
 	var n int
 	err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&n)
-	return err == nil && n > 0
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 func sqliteColumnExists(db *sql.DB, table, col string) bool {
@@ -102,6 +110,11 @@ func (z *zstdFileReader) Close() error {
 	return z.file.Close()
 }
 
+const (
+	maxZstdStreamMemory = 32 << 20 // 32 MiB
+	maxZstdBlockBytes   = 16 << 20 // 16 MiB
+)
+
 // openMaybeZstd 按文件头魔数自动选择明文或流式 zstd 解压读取。
 func openMaybeZstd(path string) (io.ReadCloser, bool, error) {
 	f, err := os.Open(path)
@@ -119,7 +132,7 @@ func openMaybeZstd(path string) (io.ReadCloser, bool, error) {
 		return nil, false, err
 	}
 	if n == 4 && isZstdMagic(hdr[:]) {
-		dec, err := zstd.NewReader(f)
+		dec, err := zstd.NewReader(f, zstd.WithDecoderMaxMemory(maxZstdStreamMemory))
 		if err != nil {
 			_ = f.Close()
 			return nil, true, err
@@ -134,12 +147,12 @@ var (
 	zstdBytesDec *zstd.Decoder
 )
 
-// decompressZstdBytes 解压单个 zstd 压缩块（用于 OpenClaw 的 event_zstd 列）。
+// decompressZstdBytes 解压单个 zstd 压缩块（用于 OpenClaw 的 event_zstd 列），限制单块最大解压体积。
 func decompressZstdBytes(data []byte) ([]byte, error) {
 	zstdBytesMu.Lock()
 	defer zstdBytesMu.Unlock()
 	if zstdBytesDec == nil {
-		dec, err := zstd.NewReader(nil)
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(maxZstdBlockBytes))
 		if err != nil {
 			return nil, err
 		}

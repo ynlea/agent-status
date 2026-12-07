@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -390,6 +391,20 @@ func TestSessionUsageAndFilteredHistoryHTTP(t *testing.T) {
 				SessionID: "s1", OccurredAt: now, InputTokens: 200, OutputTokens: 50,
 			},
 		},
+		ContextSnapshots: []apitypes.SessionContextBreakdown{
+			{
+				Agent:            "claude",
+				SessionID:        "s1",
+				Model:            "claude-sonnet-4-5",
+				ContextUsed:      200,
+				Source:           apitypes.ContextBreakdownEstimated,
+				UpdatedAt:        now,
+				ToolResults:      100,
+				AssistantReplies: 40,
+				UserMessages:     20,
+				SystemOverhead:   40,
+			},
+		},
 	})
 
 	// GET /api/v1/usage/session
@@ -404,6 +419,9 @@ func TestSessionUsageAndFilteredHistoryHTTP(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusOK || su.Summary.RealUsage != 250 || len(su.Series) != 1 || su.Series[0].Bucket != "00:30" {
 		t.Fatalf("status=%d su=%+v", res.StatusCode, su)
+	}
+	if su.ContextBreakdown == nil || su.ContextBreakdown.ToolResults != 100 || su.ContextBreakdown.ContextLimit != 1_000_000 {
+		t.Fatalf("expected context_breakdown with enriched limit, got %+v", su.ContextBreakdown)
 	}
 
 	// GET /api/v1/history filtered by session_id
@@ -886,5 +904,323 @@ func TestDeleteMachineEndpointBroadcastAndDisconnectMonitor(t *testing.T) {
 	machines := srv.Store.ListMachines()
 	if len(machines) != 1 || machines[0].MachineID != "m-keep" {
 		t.Fatalf("remaining machines=%+v, want only m-keep", machines)
+	}
+}
+
+func TestBatchUpgradeProgressAndOnlineWS(t *testing.T) {
+	srv := &Server{
+		Key:   "dev-secret",
+		Store: store.NewMemory(50),
+		Hub:   NewHub(),
+	}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// 连接应用端 WS 接收 command_updated 实时广播
+	appWSURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws?key=dev-secret"
+	appWS, _, err := websocket.DefaultDialer.Dial(appWSURL, nil)
+	if err != nil {
+		t.Fatalf("dial app ws: %v", err)
+	}
+	defer appWS.Close()
+
+	auth := func(req *http.Request) {
+		req.Header.Set("Authorization", "Bearer dev-secret")
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	// 1. 批量下发两台设备升级
+	batchBody, _ := json.Marshal(apitypes.BatchUpgradeRequest{
+		TargetVersion: "v1.5.0",
+		Targets: []apitypes.BatchUpgradeTarget{
+			{MachineID: "m1"},
+			{MachineID: "m2"},
+		},
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/upgrades/batch", bytes.NewReader(batchBody))
+	auth(req)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batchResp apitypes.BatchUpgradeResponse
+	_ = json.NewDecoder(res.Body).Decode(&batchResp)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || len(batchResp.Commands) != 2 {
+		t.Fatalf("batch status=%d resp=%+v", res.StatusCode, batchResp)
+	}
+	cmdM1 := batchResp.Commands[0]
+
+	// 2. 再次批量提交 m1 应被识别为 skipped（避免并发升级冲突）
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/upgrades/batch", bytes.NewReader(batchBody))
+	auth(req2)
+	res2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batchResp2 apitypes.BatchUpgradeResponse
+	_ = json.NewDecoder(res2.Body).Decode(&batchResp2)
+	res2.Body.Close()
+	if len(batchResp2.Skipped) != 2 {
+		t.Fatalf("expected 2 skipped on duplicate batch, got %+v", batchResp2)
+	}
+
+	// 3. 模拟 m1 拉取并回报下载进度与 awaiting_online
+	pullBody, _ := json.Marshal(apitypes.CommandsPullRequest{MachineID: "m1", Limit: 1})
+	pReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/commands/pull", bytes.NewReader(pullBody))
+	auth(pReq)
+	pRes, err := http.DefaultClient.Do(pReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pRes.Body.Close()
+
+	progBody, _ := json.Marshal(apitypes.CommandProgressRequest{
+		MachineID:    "m1",
+		Stage:        apitypes.CommandStageAwaitingOnline,
+		StageMessage: "等待新版本上线",
+		Progress:     100,
+		ResultJSON:   `{"from_version":"v1.4.0","to_version":"v1.5.0","restart_scheduled":true}`,
+	})
+	prReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/commands/"+cmdM1.ID+"/progress", bytes.NewReader(progBody))
+	auth(prReq)
+	prRes, err := http.DefaultClient.Do(prReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prRes.Body.Close()
+	if prRes.StatusCode != http.StatusOK {
+		t.Fatalf("progress status=%d", prRes.StatusCode)
+	}
+
+	// 4. 模拟 m1 新版本 v1.5.0 上报心跳，服务端自动确认升级完成
+	repBody, _ := json.Marshal(apitypes.ReportRequest{
+		MachineID:   "m1",
+		MachineName: "node-1",
+		Platform:    "linux",
+		Version:     "v1.5.0",
+		ReportedAt:  time.Now().UTC(),
+	})
+	repReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/report", bytes.NewReader(repBody))
+	auth(repReq)
+	repRes, err := http.DefaultClient.Do(repReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repRes.Body.Close()
+	if repRes.StatusCode != http.StatusOK {
+		t.Fatalf("report status=%d", repRes.StatusCode)
+	}
+
+	// 5. GET /api/v1/commands?type=self_update 能查到 m1 已完成、m2 仍在排队
+	listReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/commands?type=self_update&recent_sec=600", nil)
+	auth(listReq)
+	listRes, err := http.DefaultClient.Do(listReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listBody apitypes.CommandListResponse
+	_ = json.NewDecoder(listRes.Body).Decode(&listBody)
+	listRes.Body.Close()
+	if len(listBody.Commands) != 2 {
+		t.Fatalf("expected 2 upgrade commands, got %+v", listBody.Commands)
+	}
+	gotM1, _ := srv.Store.GetCommand(cmdM1.ID)
+	if gotM1.Status != apitypes.CommandStatusSucceeded || gotM1.Stage != apitypes.CommandStageCompleted {
+		t.Fatalf("expected m1 upgrade completed, got %+v", gotM1)
+	}
+
+	// 6. 验证应用端 WS 收到了 m1 的 command_updated 完成事件
+	_ = appWS.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	sawCompleted := false
+	for {
+		_, data, err := appWS.ReadMessage()
+		if err != nil {
+			break
+		}
+		var env struct {
+			Type    string                  `json:"type"`
+			Payload apitypes.MachineCommand `json:"payload"`
+		}
+		if json.Unmarshal(data, &env) == nil && env.Type == apitypes.WSCommandUpdated {
+			if env.Payload.ID == cmdM1.ID && env.Payload.Status == apitypes.CommandStatusSucceeded {
+				sawCompleted = true
+				break
+			}
+		}
+	}
+	if !sawCompleted {
+		t.Fatalf("expected WS command_updated succeeded event for %s", cmdM1.ID)
+	}
+}
+
+func TestUpgradeDownloadURLAllowlistAndTimeoutWSBroadcast(t *testing.T) {
+	st := store.NewMemory(50)
+	srv := &Server{Key: "sec", Store: st, Hub: NewHub()}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	auth := func(req *http.Request) {
+		req.Header.Set("Authorization", "Bearer sec")
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	// 1. 单设备下发与批量升级均应拒绝非法 download_url（400），且批量接口不得部分入队。
+	badBatch, _ := json.Marshal(apitypes.BatchUpgradeRequest{
+		Targets: []apitypes.BatchUpgradeTarget{
+			{MachineID: "m-ok", TargetVersion: "v2.0.0", DownloadURL: "/api/v1/releases/download?version=v2.0.0&os=linux&arch=amd64"},
+			{MachineID: "m-bad", TargetVersion: "v2.0.0", DownloadURL: "https://evil.example/payload"},
+		},
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/upgrades/batch", bytes.NewReader(badBatch))
+	auth(req)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid batch download_url, got %d", res.StatusCode)
+	}
+	if cmds := st.ListCommands(apitypes.CommandListQuery{}); len(cmds) != 0 {
+		t.Fatalf("invalid batch must not partially enqueue valid targets, got %+v", cmds)
+	}
+
+	badSingle, _ := json.Marshal(apitypes.EnqueueCommandRequest{
+		App:  apitypes.CommandAppMonitor,
+		Type: apitypes.CommandTypeSelfUpdate,
+		Payload: apitypes.CommandPayload{
+			DownloadURL: "//evil.example/api/v1/releases/download",
+		},
+	})
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/machines/m1/commands", bytes.NewReader(badSingle))
+	auth(req2)
+	res2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid single command download_url, got %d", res2.StatusCode)
+	}
+
+	// 2. handleReport 必须使用本次请求原始 Version/BinarySHA256，不被库里陈旧 SHA 毒化确认流程。
+	st.ApplyReport(apitypes.ReportRequest{
+		MachineID:    "m-sha",
+		MachineName:  "node-sha",
+		Platform:     "linux",
+		Version:      "v1.0.0",
+		BinarySHA256: "1111111111111111111111111111111111111111111111111111111111111111",
+		ReportedAt:   time.Now().UTC(),
+	})
+	cmdSha, err := st.EnqueueCommand("m-sha", apitypes.EnqueueCommandRequest{
+		App:  apitypes.CommandAppMonitor,
+		Type: apitypes.CommandTypeSelfUpdate,
+		Payload: apitypes.CommandPayload{
+			TargetVersion: "v2.0.0",
+			SHA256:        "2222222222222222222222222222222222222222222222222222222222222222",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.PullCommands("m-sha", 1)
+	_, _ = st.UpdateCommandProgress(cmdSha.ID, apitypes.CommandProgressRequest{
+		MachineID: "m-sha",
+		Stage:     apitypes.CommandStageAwaitingOnline,
+		Progress:  100,
+	})
+	// 新版本上报仅带 Version="v2.0.0" 未带 BinarySHA256：不应被库里旧 SHA "1111..." 回填导致校验失败！
+	repBody, _ := json.Marshal(apitypes.ReportRequest{
+		MachineID:   "m-sha",
+		MachineName: "node-sha",
+		Platform:    "linux",
+		Version:     "v2.0.0",
+		ReportedAt:  time.Now().UTC(),
+	})
+	repReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/report", bytes.NewReader(repBody))
+	auth(repReq)
+	repRes, err := http.DefaultClient.Do(repReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repRes.Body.Close()
+	gotSha, _ := st.GetCommand(cmdSha.ID)
+	if gotSha.Status != apitypes.CommandStatusSucceeded {
+		t.Fatalf("expected report with Version=v2.0.0 to confirm without stale DB SHA poisoning, got %+v", gotSha)
+	}
+
+	// 3. 只读 GET /api/v1/commands 与 GET /api/v1/commands/{id} 不得吞掉超时事件，清理循环仍需广播 WS command_updated(timed_out)。
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws?key=sec"
+	appWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appWS.Close()
+
+	cmdExp, err := st.EnqueueCommand("m-timeout", apitypes.EnqueueCommandRequest{
+		App:  apitypes.CommandAppMonitor,
+		Type: apitypes.CommandTypeSelfUpdate,
+		Payload: apitypes.CommandPayload{
+			TargetVersion: "v2.0.0",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 先模拟读接口轮询，再推进时间触发清理广播。
+	gReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/commands/"+cmdExp.ID, nil)
+	auth(gReq)
+	gRes, err := http.DefaultClient.Do(gReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gRes.Body.Close()
+
+	lReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/commands?active_only=true", nil)
+	auth(lReq)
+	lRes, err := http.DefaultClient.Do(lReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lRes.Body.Close()
+
+	future := time.Now().UTC().Add(time.Duration(store.CommandQueuedTimeoutSec+30) * time.Second)
+	if n := srv.expireAndBroadcastCommands(future); n != 1 {
+		t.Fatalf("expected 1 expired command broadcast, got %d", n)
+	}
+
+	_ = appWS.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	sawTimedOut := false
+	for {
+		_, data, err := appWS.ReadMessage()
+		if err != nil {
+			break
+		}
+		var env struct {
+			Type    string                  `json:"type"`
+			Payload apitypes.MachineCommand `json:"payload"`
+		}
+		if json.Unmarshal(data, &env) == nil && env.Type == apitypes.WSCommandUpdated {
+			if env.Payload.ID == cmdExp.ID && env.Payload.Status == apitypes.CommandStatusTimedOut {
+				sawTimedOut = true
+				break
+			}
+		}
+	}
+	if !sawTimedOut {
+		t.Fatalf("expected WS command_updated timed_out event for %s", cmdExp.ID)
+	}
+}
+
+func TestWriteJSONEncodingFailureReturns500(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeJSON(rec, http.StatusOK, map[string]float64{"bad": math.NaN()})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 when JSON marshal fails, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	var errBody apitypes.ErrorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil || errBody.Error.Code != "internal_error" {
+		t.Fatalf("expected valid JSON error body, got %q err=%v", rec.Body.String(), err)
 	}
 }

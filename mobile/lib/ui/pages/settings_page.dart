@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/desktop/desktop_monitor.dart';
+import '../../data/desktop/desktop_notifier_controller.dart';
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/desktop/tray_controller.dart';
 import '../../data/monitor/monitor_bridge.dart';
@@ -41,11 +42,31 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   bool _downloading = false;
   bool _installing = false;
   bool _cancelDownload = false;
+  bool _sendingTestNotify = false;
   double? _downloadProgress;
   String? _updateHint;
   String? _cachedInstallerPath;
   String? _cachedUpdateTag;
   AppUpdateCheckResult? _cachedUpdateResult;
+
+  Future<void> _sendTestDesktopNotification() async {
+    if (_sendingTestNotify) return;
+    setState(() => _sendingTestNotify = true);
+    try {
+      final result = await ref
+          .read(desktopNotifierControllerProvider)
+          .sendTestNotification();
+      if (!mounted) return;
+      final text = result.ok
+          ? '已发送测试通知，若未弹出请检查系统通知权限或专注助手'
+          : '发送失败：${result.error ?? '未知错误'}';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(text)),
+      );
+    } finally {
+      if (mounted) setState(() => _sendingTestNotify = false);
+    }
+  }
 
   Future<void> _refreshMonitorLabel() async {
     final s = ref.read(settingsProvider);
@@ -796,6 +817,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final agentScopeLabel =
         mutedAgentCount == 0 ? '全部渠道' : '已静音 $mutedAgentCount 个';
 
+    final desktopResidenceLabel = switch ((
+      settings.islandEnabled,
+      settings.desktopNotifyChannel,
+    )) {
+      (true, DesktopNotifyChannel.native) => '灵动岛与系统通知',
+      (true, DesktopNotifyChannel.island) => '灵动岛与托盘',
+      (false, DesktopNotifyChannel.native) => '托盘与系统通知',
+      (false, DesktopNotifyChannel.island) => '仅系统托盘',
+    };
+
     final hasDiagnostics = _desktopMonitor.pid != null ||
         _desktopMonitor.binaryPath.isNotEmpty ||
         _desktopMonitor.configPath.isNotEmpty;
@@ -836,7 +867,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ? Icons.desktop_windows_outlined
                   : Icons.notifications_active_outlined,
               label: isQingyaDesktop ? '桌面驻留' : '后台监测',
-              value: isQingyaDesktop ? '灵动岛与托盘' : _monitorStatus,
+              value: isQingyaDesktop ? desktopResidenceLabel : _monitorStatus,
               onTap: isQingyaDesktop ? null : _refreshMonitorLabel,
             ),
           ],
@@ -915,7 +946,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             children: [
               _SettingsSwitchRow(
                 label: '启用顶栏灵动岛',
-                subtitle: '关闭主窗口后收起为屏幕顶部状态胶囊',
+                subtitle: '关闭主窗口后收起为屏幕顶部状态胶囊，可与系统通知并存',
                 value: settings.islandEnabled,
                 onChanged: (value) =>
                     save(settings.copyWith(islandEnabled: value)),
@@ -942,6 +973,145 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
+                    if (isQingyaDesktop) ...[
+                      Divider(
+                        height: 1,
+                        indent: 16,
+                        endIndent: 16,
+                        color: c.divider,
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 12,
+                        ),
+                        child: wide
+                            ? Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '桌面提醒方式',
+                                          style: TextStyle(
+                                            fontSize: 14,
+                                            fontWeight: FontWeight.w500,
+                                            color: c.textPrimary,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          settings.desktopNotifyChannel ==
+                                                  DesktopNotifyChannel.native
+                                              ? '走系统原生通知，可与顶栏灵动岛并存'
+                                              : '在顶栏灵动岛弹出播报，不发系统弹窗',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: c.textTertiary,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  SegmentedToggle<DesktopNotifyChannel>(
+                                    value: settings.desktopNotifyChannel,
+                                    options: const [
+                                      (DesktopNotifyChannel.island, '灵动岛'),
+                                      (DesktopNotifyChannel.native, '系统通知'),
+                                    ],
+                                    onChanged: (channel) => saveLocal(
+                                      settings.copyWith(
+                                        desktopNotifyChannel: channel,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Text(
+                                    '桌面提醒方式',
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    settings.desktopNotifyChannel ==
+                                            DesktopNotifyChannel.native
+                                        ? '走系统原生通知，可与顶栏灵动岛并存'
+                                        : '在顶栏灵动岛弹出播报，不发系统弹窗',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 10),
+                                  Align(
+                                    alignment: Alignment.centerLeft,
+                                    child:
+                                        SegmentedToggle<DesktopNotifyChannel>(
+                                      value: settings.desktopNotifyChannel,
+                                      options: const [
+                                        (DesktopNotifyChannel.island, '灵动岛'),
+                                        (DesktopNotifyChannel.native, '系统通知'),
+                                      ],
+                                      onChanged: (channel) => saveLocal(
+                                        settings.copyWith(
+                                          desktopNotifyChannel: channel,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                      ),
+                      if (settings.desktopNotifyChannel ==
+                              DesktopNotifyChannel.island &&
+                          !settings.islandEnabled)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  '顶栏灵动岛已关闭，当前不会弹出岛上播报',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: c.confirm,
+                                    height: 1.35,
+                                  ),
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: () => saveLocal(
+                                  settings.copyWith(
+                                    desktopNotifyChannel:
+                                        DesktopNotifyChannel.native,
+                                  ),
+                                ),
+                                style: TextButton.styleFrom(
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 8),
+                                  minimumSize: const Size(0, 28),
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                child: const Text(
+                                  '切换为系统通知',
+                                  style: TextStyle(fontSize: 12),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
                     Divider(
                       height: 1,
                       indent: 16,
@@ -988,7 +1158,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
                       child: Text(
                         isQingyaDesktop
-                            ? '强提醒：灵动岛弹出播报 · 静默：仅顶部微光与列表更新 · 关闭：不提醒'
+                            ? (settings.desktopNotifyChannel ==
+                                    DesktopNotifyChannel.native
+                                ? '强提醒：系统横幅与提示音 · 静默：仅安静入通知中心 · 关闭：不提醒'
+                                : '强提醒：灵动岛弹出播报 · 静默：仅顶部微光与列表更新 · 关闭：不提醒')
                             : '强提醒：横幅响铃震动 · 静默：仅安静入通知栏 · 关闭：不提醒',
                         style: TextStyle(
                           fontSize: 11.5,
@@ -1035,7 +1208,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         ),
                       ),
                     ),
-                    if (!isQingyaDesktop) ...[
+                    if (!isQingyaDesktop ||
+                        settings.desktopNotifyChannel ==
+                            DesktopNotifyChannel.native) ...[
                       Divider(
                         height: 1,
                         indent: 16,
@@ -1129,6 +1304,25 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         onChanged: (value) => saveLocal(
                           settings.copyWith(notifyDndAllowConfirm: value),
                         ),
+                      ),
+                    ],
+                    if (isQingyaDesktop &&
+                        settings.desktopNotifyChannel ==
+                            DesktopNotifyChannel.native) ...[
+                      Divider(
+                        height: 1,
+                        indent: 16,
+                        endIndent: 16,
+                        color: c.divider,
+                      ),
+                      _SettingsValueRow(
+                        icon: Icons.notifications_active_outlined,
+                        label: '发送测试通知',
+                        value: _sendingTestNotify ? '发送中…' : '立即测试',
+                        accentValue: true,
+                        onTap: _sendingTestNotify
+                            ? null
+                            : () => unawaited(_sendTestDesktopNotification()),
                       ),
                     ],
                   ],

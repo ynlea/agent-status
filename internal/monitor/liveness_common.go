@@ -1,7 +1,6 @@
 package monitor
 
 import (
-	"path/filepath"
 	"strings"
 )
 
@@ -25,19 +24,29 @@ var shellWrapperNames = map[string]struct{}{
 	"powershell": {},
 }
 
+func baseExeName(comm string) string {
+	s := strings.TrimSpace(comm)
+	if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+		s = s[idx+1:]
+	}
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
 func isShellWrapperComm(comm string) bool {
-	base := strings.ToLower(strings.TrimSpace(filepath.Base(comm)))
-	base = strings.TrimSuffix(base, ".exe")
+	base := strings.TrimSuffix(baseExeName(comm), ".exe")
 	_, ok := shellWrapperNames[base]
 	return ok
 }
 
 // walkOwnerPID walks process ancestry upward using lookup(pid) -> (ppid, comm, ok).
-// It skips intermediate shell wrappers (e.g. Claude running hook via `sh -c`) and
-// stops on an agent-name match or the first non-shell ancestor.
+// It skips intermediate shell wrappers (e.g. Claude running hook via `sh -c` or Windows `cmd /c`)
+// and stops on an agent-name match or the first non-shell ancestor.
+// If startPID is missing from the process snapshot (already exited) or only shell wrappers
+// are observed with no non-shell ancestor, returns 0 so callers fall back to staleness windows
+// instead of binding to a dead or short-lived PID.
 func walkOwnerPID(startPID int, agent string, lookup func(int) (int, string, bool)) int {
 	if startPID <= 1 {
-		return startPID
+		return 0
 	}
 	want := strings.ToLower(strings.TrimSpace(agent))
 	cur := startPID
@@ -47,7 +56,7 @@ func walkOwnerPID(startPID int, agent string, lookup func(int) (int, string, boo
 		if !ok {
 			break
 		}
-		normComm := strings.ToLower(strings.TrimSpace(filepath.Base(comm)))
+		normComm := baseExeName(comm)
 		if want != "" && strings.Contains(normComm, want) {
 			return cur
 		}
@@ -59,10 +68,7 @@ func walkOwnerPID(startPID int, agent string, lookup func(int) (int, string, boo
 		}
 		cur = ppid
 	}
-	if firstNonShell > 0 {
-		return firstNonShell
-	}
-	return startPID
+	return firstNonShell
 }
 
 // MatchProcessAgent identifies an agent slug from a process comm / cmdline string.

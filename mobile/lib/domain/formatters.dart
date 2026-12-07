@@ -79,15 +79,53 @@ String formatDurationSeconds(int seconds) {
   return remHours == 0 ? '${days}d' : '${days}d ${remHours}h';
 }
 
-/// 按毫秒格式化单次调用耗时：`420ms` / `1.8s` / `1m 12s`。
-String formatDurationMs(int ms) {
-  if (ms <= 0) return '—';
+/// 按毫秒格式化单次调用耗时：`420ms` / `1.85s` / `1m 12s`。
+String formatDurationMs(int ms, {String empty = '—'}) {
+  if (ms <= 0) return empty;
   if (ms < 1000) return '${ms}ms';
   if (ms < 60000) {
     final sec = ms / 1000.0;
     return sec >= 10 ? '${sec.toStringAsFixed(1)}s' : '${sec.toStringAsFixed(2)}s';
   }
   return formatDurationSeconds((ms + 500) ~/ 1000);
+}
+
+/// 格式化首字延时（毫秒），无数据时固定展示 `--`。
+String formatTtftMs(int? ms, {String empty = '--'}) {
+  if (ms == null || ms <= 0) return empty;
+  return formatDurationMs(ms, empty: empty);
+}
+
+/// 格式化生成速度（每秒词元数），无数据时固定展示 `--`。
+String formatTps(double? tps, {String empty = '--', bool withUnit = true}) {
+  if (tps == null || tps <= 0) return empty;
+  final numStr = tps >= 100 ? tps.toStringAsFixed(0) : tps.toStringAsFixed(1);
+  return withUnit ? '$numStr tok/s' : numStr;
+}
+
+/// 速度计算口径短标签。
+String formatTpsModeLabel(String mode) {
+  switch (mode) {
+    case 'stream':
+      return '纯解码';
+    case 'whole':
+      return '含等待';
+    default:
+      return '';
+  }
+}
+
+/// 格式化缓存节省金额，无节省或未定价时展示 `--`。
+String formatCacheSavedUsd(double? saved, {String empty = '--'}) {
+  if (saved == null || saved <= 0) return empty;
+  return formatUsd(saved);
+}
+
+/// 长上下文档位短标签。
+String formatPromptTierLabel(int tier) {
+  if (tier >= 2) return '>200k';
+  if (tier == 1) return '>128k';
+  return '';
 }
 
 /// 持续时长：`<1m` / `Nm` / `Nh Nm` / `Nd`；无开始时间返回 `—`。

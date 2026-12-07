@@ -3,9 +3,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../data/repo/session_history_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_events_repository.dart';
+import '../../data/repo/usage_insight_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
@@ -24,6 +24,7 @@ import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/common/skeleton.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/quota_section.dart';
+import '../widgets/usage_insight/usage_insight_drawer.dart';
 
 /// 用量分析中心：
 /// - 吸顶激活筛选条 + 4 格可联动核心指标卡（点选直驱主趋势图与多维排行）
@@ -80,77 +81,6 @@ class _UsagePageState extends ConsumerState<UsagePage> {
     );
   }
 
-  void _drillDownByKey(
-    String dimension,
-    String key,
-    UsageQueryState q,
-    List<Machine> machines,
-  ) {
-    final baseMachine = q.machineId ?? '';
-    final baseAgent = q.agent ?? '';
-    switch (dimension) {
-      case 'agent':
-        navigateToFilteredHistory(
-          context,
-          ref,
-          agent: key,
-          machineId: baseMachine,
-          sort: 'real_usage',
-        );
-      case 'machine':
-        var targetId = key;
-        for (final m in machines) {
-          if (m.machineId == key || m.machineName == key) {
-            targetId = m.machineId;
-            break;
-          }
-        }
-        navigateToFilteredHistory(
-          context,
-          ref,
-          machineId: targetId,
-          agent: baseAgent,
-          sort: 'real_usage',
-        );
-      case 'model':
-        navigateToFilteredHistory(
-          context,
-          ref,
-          query: key,
-          machineId: baseMachine,
-          agent: baseAgent,
-          sort: 'real_usage',
-        );
-      case 'project':
-        var projTerm = key;
-        if (projTerm.contains('\x1f')) {
-          final parts = projTerm.split('\x1f');
-          projTerm = parts.length > 1 ? parts[1] : parts.first;
-        }
-        final segs = projTerm
-            .replaceAll('\\', '/')
-            .split('/')
-            .where((e) => e.isNotEmpty)
-            .toList();
-        navigateToFilteredHistory(
-          context,
-          ref,
-          query: segs.isEmpty ? projTerm : segs.last,
-          machineId: baseMachine,
-          agent: baseAgent,
-          sort: 'real_usage',
-        );
-      default:
-        navigateToFilteredHistory(
-          context,
-          ref,
-          query: key,
-          machineId: baseMachine,
-          agent: baseAgent,
-        );
-    }
-  }
-
   String _resolveMachineId(String key, List<Machine> machines) {
     for (final m in machines) {
       if (m.machineId == key || m.machineName == key) return m.machineId;
@@ -158,20 +88,184 @@ class _UsagePageState extends ConsumerState<UsagePage> {
     return key;
   }
 
-  void _drillDownDay(DateTime day, UsageQueryState q) {
-    final start = DateTime(day.year, day.month, day.day);
-    final end = DateTime(day.year, day.month, day.day, 23, 59, 59);
+  String _formatInsightTitle(String kind, String key, {String? moverDim}) {
+    final dim = kind == 'mover' ? (moverDim ?? 'model') : kind;
+    if (dim == 'agent') return agentDisplayName(key);
+    if (dim == 'project') {
+      final parts = key.split('\x1f');
+      final rawPath = parts.length > 1 ? parts[1] : key;
+      final segs = rawPath
+          .replaceAll('\\', '/')
+          .split('/')
+          .where((e) => e.isNotEmpty)
+          .toList();
+      return segs.isEmpty ? rawPath : segs.last;
+    }
+    return key;
+  }
+
+  void _openInsight({
+    required UsageInsightRequest request,
+    required String title,
+    required UsageQueryState q,
+    required List<Machine> machines,
+    bool filterActive = false,
+    void Function(UsageInsightRequest req, UsageInsightData? data)?
+        onTogglePageFilter,
+  }) {
+    unawaited(
+      showUsageInsightDrawer(
+        context,
+        request: request,
+        initialTitle: title,
+        actions: UsageInsightActions(
+          filterActive: filterActive,
+          onTogglePageFilter: onTogglePageFilter,
+          onOpenSessions: (req, data) => openSessionsForInsight(
+            context,
+            ref,
+            req: req,
+            pageQuery: q,
+            machines: machines,
+            data: data,
+          ),
+          onOpenRecords: (req, data) => openRecordsForInsight(
+            context,
+            ref,
+            req: req,
+            pageQuery: q,
+            machines: machines,
+            data: data,
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openEntityInsight(
+    String kind,
+    String key,
+    UsageQueryState q,
+    List<Machine> machines, {
+    String? moverDim,
+  }) {
+    final (from, to) = q.window();
+    final prevWin = kind == 'mover' ? q.previousWindow() : null;
+    final dim = kind == 'mover' ? (moverDim ?? 'model') : kind;
+    final currentAgent = (q.agent ?? '').trim().toLowerCase();
+    final currentMachine = (q.machineId ?? '').trim();
+
+    bool filterActive = false;
+    void Function(UsageInsightRequest, UsageInsightData?)? onToggleFilter;
+
+    if (dim == 'agent') {
+      final target = key.trim().toLowerCase();
+      filterActive = target == currentAgent && target.isNotEmpty;
+      onToggleFilter = (_, __) {
+        if (filterActive) {
+          unawaited(_apply(q.copyWith(clearAgent: true)));
+        } else {
+          unawaited(_apply(q.copyWith(agent: target)));
+        }
+      };
+    } else if (dim == 'machine') {
+      final targetId = _resolveMachineId(key, machines);
+      filterActive = targetId == currentMachine && targetId.isNotEmpty;
+      onToggleFilter = (_, data) {
+        final resolved = (data?.extra?.machineId.isNotEmpty == true)
+            ? data!.extra!.machineId
+            : targetId;
+        if (resolved == currentMachine) {
+          unawaited(_apply(q.copyWith(clearMachine: true)));
+        } else {
+          unawaited(_apply(q.copyWith(machineId: resolved)));
+        }
+      };
+    }
+
+    _openInsight(
+      request: UsageInsightRequest(
+        kind: kind,
+        key: key,
+        moverDim: moverDim,
+        from: from,
+        to: to,
+        prevFrom: prevWin?.$1,
+        prevTo: prevWin?.$2,
+        machineId: dim == 'machine' ? null : q.machineId,
+        agent: dim == 'agent' ? null : q.agent,
+      ),
+      title: _formatInsightTitle(kind, key, moverDim: moverDim),
+      q: q,
+      machines: machines,
+      filterActive: filterActive,
+      onTogglePageFilter: onToggleFilter,
+    );
+  }
+
+  void _openDayInsight(DateTime day, UsageQueryState q, List<Machine> machines) {
     final label =
         '${day.year.toString().padLeft(4, '0')}-${day.month.toString().padLeft(2, '0')}-${day.day.toString().padLeft(2, '0')}';
-    navigateToFilteredHistory(
-      context,
-      ref,
-      machineId: q.machineId ?? '',
-      agent: q.agent ?? '',
-      customFrom: start,
-      customTo: end,
-      customDateLabel: label,
-      sort: 'real_usage',
+    _openInsight(
+      request: UsageInsightRequest(
+        kind: 'day',
+        key: label,
+        machineId: q.machineId,
+        agent: q.agent,
+      ),
+      title: label,
+      q: q,
+      machines: machines,
+      onTogglePageFilter: (req, _) {
+        final parts = req.key.split('-');
+        final d = (parts.length == 3)
+            ? DateTime(
+                int.tryParse(parts[0]) ?? day.year,
+                int.tryParse(parts[1]) ?? day.month,
+                int.tryParse(parts[2]) ?? day.day,
+              )
+            : day;
+        unawaited(
+          _apply(
+            q.copyWith(
+              preset: UsageRangePreset.custom,
+              customFrom: DateTime(d.year, d.month, d.day),
+              customTo: DateTime(d.year, d.month, d.day, 23, 59, 59),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _openRhythmInsight({
+    required UsageQueryState q,
+    required List<Machine> machines,
+    int? weekday,
+    int? hour,
+  }) {
+    const wdNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+    final now = DateTime.now();
+    final title = switch ((weekday, hour)) {
+      (final w?, final h?) =>
+        '${wdNames[w.clamp(0, 6)]} ${h.toString().padLeft(2, '0')}:00',
+      (final w?, null) => '每${wdNames[w.clamp(0, 6)]} 汇总',
+      (null, final h?) => '每日 ${h.toString().padLeft(2, '0')}:00 汇总',
+      _ => '工作节律汇总',
+    };
+    _openInsight(
+      request: UsageInsightRequest(
+        kind: 'rhythm',
+        weekday: weekday,
+        hour: hour,
+        from: now.subtract(const Duration(days: 14)),
+        to: now,
+        machineId: q.machineId,
+        agent: q.agent,
+      ),
+      title: title,
+      q: q,
+      machines: machines,
     );
   }
 
@@ -512,7 +606,9 @@ class _UsagePageState extends ConsumerState<UsagePage> {
             deltaText: hitDelta?.text,
             deltaTrend: hitDelta?.trend ?? 0,
             accent: c.cacheRateColor(m.cacheHitRate),
-            subtext: '命中 ${formatTokens(m.cacheHitTokens, empty: '0')}',
+            subtext: m.cacheSavedUsd != null && m.cacheSavedUsd! > 0
+                ? '命中 ${formatTokens(m.cacheHitTokens, empty: '0')} · 省 ${formatCacheSavedUsd(m.cacheSavedUsd)}'
+                : '命中 ${formatTokens(m.cacheHitTokens, empty: '0')}',
           ),
           InteractiveStatTileData<UsageTrendMetric>(
             id: UsageTrendMetric.events,
@@ -528,8 +624,66 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         ],
       );
 
+      final tpsModeLabel = formatTpsModeLabel(m.tpsMode);
+      final performanceStrip = MetricStrip(
+        items: [
+          MetricStripItem(
+            label: '平均首字',
+            value: formatTtftMs(m.avgTtftMs),
+            accent: c.working,
+            badge: _selectedMetric == UsageTrendMetric.ttft ? '趋势中' : null,
+            badgeColor:
+                _selectedMetric == UsageTrendMetric.ttft ? c.working : null,
+            badgeBg:
+                _selectedMetric == UsageTrendMetric.ttft ? c.workingSoft : null,
+            subtext: (m.p50TtftMs != null || m.p90TtftMs != null)
+                ? 'P50 ${formatTtftMs(m.p50TtftMs)} · P90 ${formatTtftMs(m.p90TtftMs)}'
+                : (m.ttftCount > 0 ? '${m.ttftCount} 次样本' : null),
+            onTap: () => setState(() => _selectedMetric = UsageTrendMetric.ttft),
+          ),
+          MetricStripItem(
+            label: '平均速度',
+            value: formatTps(m.avgTps),
+            accent: c.agentCodex,
+            badge: _selectedMetric == UsageTrendMetric.tps
+                ? '趋势中'
+                : (tpsModeLabel.isNotEmpty ? tpsModeLabel : null),
+            badgeColor:
+                _selectedMetric == UsageTrendMetric.tps ? c.agentCodex : null,
+            badgeBg: _selectedMetric == UsageTrendMetric.tps
+                ? c.agentCodexSoft
+                : null,
+            subtext: m.tpsCount > 0
+                ? '${m.tpsCount} 次样本${tpsModeLabel.isNotEmpty ? ' · $tpsModeLabel' : ''}'
+                : null,
+            onTap: () => setState(() => _selectedMetric = UsageTrendMetric.tps),
+          ),
+          MetricStripItem(
+            label: '峰值速度',
+            value: formatTps(m.peakTps),
+            accent: c.done,
+            subtext: m.peakTps != null && m.peakTps! > 0 ? '持续流式峰值' : null,
+            onTap: () => setState(() => _selectedMetric = UsageTrendMetric.tps),
+          ),
+          MetricStripItem(
+            label: '缓存节省',
+            value: formatCacheSavedUsd(m.cacheSavedUsd),
+            accent: c.agentOpencode,
+            subtext: m.cacheHitTokens > 0
+                ? '命中 ${formatTokens(m.cacheHitTokens, empty: '0')}'
+                : null,
+          ),
+        ],
+      );
+
+      final trendSubtitle = switch (_selectedMetric) {
+        UsageTrendMetric.tps => '生成速度（tok/s）',
+        UsageTrendMetric.ttft => '首字延时（TTFT）',
+        _ => null,
+      };
       final trendCard = UsageTrendChartCard(
         title: q.trendByHour ? '按小时趋势' : '消耗趋势',
+        subtitle: trendSubtitle,
         points: trendPoints,
         height: expanded ? 292 : 220,
         metric: _selectedMetric,
@@ -547,36 +701,39 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         machineGroups: snap.machineBreakdown?.groups ?? const [],
         selectedAgent: agentValue.isEmpty ? null : agentValue,
         selectedMachineLabel: selectedMachineName,
-        onTapModel: (g) => _drillDownByKey('model', g.key, q, machines),
-        onTapProject: (g) => _drillDownByKey('project', g.key, q, machines),
-        onTapAgent: (g) {
-          final target = g.key.trim().toLowerCase();
-          if (target == agentValue) {
-            unawaited(_apply(q.copyWith(clearAgent: true)));
-          } else {
-            unawaited(_apply(q.copyWith(agent: target)));
-          }
-        },
-        onTapMachine: (g) {
-          final targetId = _resolveMachineId(g.key, machines);
-          if (targetId == machineValue) {
-            unawaited(_apply(q.copyWith(clearMachine: true)));
-          } else {
-            unawaited(_apply(q.copyWith(machineId: targetId)));
-          }
-        },
+        onTapModel: (g) => _openEntityInsight('model', g.key, q, machines),
+        onTapProject: (g) => _openEntityInsight('project', g.key, q, machines),
+        onTapAgent: (g) => _openEntityInsight('agent', g.key, q, machines),
+        onTapMachine: (g) => _openEntityInsight('machine', g.key, q, machines),
       );
 
       final heatmapCard = ActivityHeatmapCard(
         data: snap.heatmap,
         isDesktop: wide,
         expandHeight: expanded,
-        onSelectDay: (day, _) => _drillDownDay(day, q),
+        onSelectDay: (day, _) => _openDayInsight(day, q, machines),
       );
 
       final rhythmCard = RhythmGridCard(
         hourlyData: snap.rhythmHourly,
+        isDesktop: wide,
         expandHeight: expanded,
+        onSelectCell: (wd, hr) => _openRhythmInsight(
+          q: q,
+          machines: machines,
+          weekday: wd,
+          hour: hr,
+        ),
+        onSelectWeekday: (wd) => _openRhythmInsight(
+          q: q,
+          machines: machines,
+          weekday: wd,
+        ),
+        onSelectHour: (hr) => _openRhythmInsight(
+          q: q,
+          machines: machines,
+          hour: hr,
+        ),
       );
 
       final moverGroup = const {'model', 'agent', 'project', 'machine'}
@@ -600,7 +757,13 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         previous: snap.previousBreakdown,
         groupBy: moverGroup,
         groupControl: moverToggle,
-        onTapKey: (key) => _drillDownByKey(moverGroup, key, q, machines),
+        onTapKey: (key) => _openEntityInsight(
+          'mover',
+          key,
+          q,
+          machines,
+          moverDim: moverGroup,
+        ),
       );
 
       return Column(
@@ -634,6 +797,8 @@ class _UsagePageState extends ConsumerState<UsagePage> {
             ),
           ),
           statTiles,
+          SizedBox(height: wide ? 14 : 10),
+          performanceStrip,
           SizedBox(height: wide ? 18 : 14),
           trendCard,
           SizedBox(height: wide ? 18 : 14),

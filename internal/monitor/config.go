@@ -53,6 +53,9 @@ type Config struct {
 	// (e.g. "opencode", "gemini", "dsh", "antigravity", "copilot", "kimi", "qwen", "openclaw", "hermes", "omp", "omo",
 	// "cline", "roo", "kilo", "amp", "droid", "goose", "zed", "kiro", "grok", "zcode", "codebuddy", "workbuddy").
 	UsageDirs map[string]string `json:"usage_dirs,omitempty"`
+	// OtelFiles overrides or declares optional local OTel JSONL export file/dir per agent slug
+	// (e.g. "qwen", "gemini", "codex", "copilot", "claude") for timing-only TTFT/TPS enrichment.
+	OtelFiles map[string]string `json:"otel_files,omitempty"`
 	// UsageDisabledAgents disables token usage collection for listed agent slugs.
 	UsageDisabledAgents []string `json:"usage_disabled_agents,omitempty"`
 	// UsageWSLMode controls Windows WSL home discovery: both (default) | native-only | wsl-only | wsl-first | native-first.

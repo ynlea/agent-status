@@ -480,26 +480,21 @@ class QingyaGlassHeader extends StatelessWidget {
       ),
     );
 
-    return ClipRect(
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-        child: Container(
-          decoration: BoxDecoration(
-            color: c.glassSubtle,
-            border: Border(bottom: BorderSide(color: c.hairline)),
-          ),
-          padding: EdgeInsets.only(top: topPad),
-          child: showSidebarToggle
-              ? headerBody
-              : Align(
-                  alignment: Alignment.topCenter,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: maxWidth),
-                    child: headerBody,
-                  ),
-                ),
-        ),
+    return Container(
+      decoration: BoxDecoration(
+        color: c.glassSubtle,
+        border: Border(bottom: BorderSide(color: c.hairline)),
       ),
+      padding: EdgeInsets.only(top: topPad),
+      child: showSidebarToggle
+          ? headerBody
+          : Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxWidth),
+                child: headerBody,
+              ),
+            ),
     );
   }
 }

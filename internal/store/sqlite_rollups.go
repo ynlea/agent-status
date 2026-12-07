@@ -1,14 +1,21 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/ynlea/agent-status/pkg/apitypes"
+)
+
+const (
+	metaKeySessionRollups = "session_rollups_version"
+	metaValSessionRollups = "2"
 )
 
 type rollupTargetKey struct {
@@ -44,8 +51,17 @@ CREATE TABLE IF NOT EXISTS session_rollups (
   real_usage         INTEGER NOT NULL DEFAULT 0,
   cache_hit_rate     REAL,
   estimated_cost_usd REAL,
+  cache_saved_usd    REAL,
   priced             INTEGER NOT NULL DEFAULT 0,
   event_count        INTEGER NOT NULL DEFAULT 0,
+  avg_ttft_ms        INTEGER,
+  p50_ttft_ms        INTEGER,
+  p90_ttft_ms        INTEGER,
+  ttft_count         INTEGER NOT NULL DEFAULT 0,
+  avg_tps            REAL,
+  peak_tps           REAL,
+  tps_mode           TEXT NOT NULL DEFAULT '',
+  tps_count          INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (rollup_kind, machine_id, agent, session_id)
 );
 CREATE INDEX IF NOT EXISTS idx_rollups_last_at ON session_rollups(rollup_kind, last_at DESC);
@@ -57,7 +73,31 @@ CREATE INDEX IF NOT EXISTS idx_rollups_filter  ON session_rollups(rollup_kind, m
 	if err != nil {
 		return err
 	}
-	// FTS5 trigram 支持英文与中文字串子串检索；若当前 SQLite 构建不支持则优雅退化到 LIKE。
+	// 老库平滑升级：补齐会话性能与缓存节省列（仅忽略 duplicate column name，其余错误上抛）。
+	cols := []string{
+		"cache_saved_usd REAL",
+		"avg_ttft_ms INTEGER",
+		"p50_ttft_ms INTEGER",
+		"p90_ttft_ms INTEGER",
+		"ttft_count INTEGER NOT NULL DEFAULT 0",
+		"avg_tps REAL",
+		"peak_tps REAL",
+		"tps_mode TEXT NOT NULL DEFAULT ''",
+		"tps_count INTEGER NOT NULL DEFAULT 0",
+	}
+	for _, colDef := range cols {
+		added, aerr := s.execAddColumn("session_rollups", colDef)
+		if aerr != nil {
+			return aerr
+		}
+		if added {
+			s.sessionRollupsNeedRebuild = true
+		}
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_rollups_tps ON session_rollups(rollup_kind, avg_tps DESC)`); err != nil {
+		return err
+	}
+	// FTS5 trigram 支持英文与中文字串子串检索；仅在当前 SQLite 构建缺少模块/分词器时优雅退化到 LIKE。
 	if _, ftsErr := s.db.Exec(`
 CREATE VIRTUAL TABLE IF NOT EXISTS session_rollups_fts USING fts5(
   title, cwd, models_text, machine_name, session_id,
@@ -65,20 +105,50 @@ CREATE VIRTUAL TABLE IF NOT EXISTS session_rollups_fts USING fts5(
   tokenize='trigram'
 )`); ftsErr == nil {
 		s.ftsEnabled = true
+	} else {
+		low := strings.ToLower(ftsErr.Error())
+		if !strings.Contains(low, "no such module") && !strings.Contains(low, "no such tokenizer") {
+			return fmt.Errorf("init session_rollups_fts: %w", ftsErr)
+		}
 	}
 	return nil
 }
 
-// ensureRollupsPopulated 在升级已有数据库时（有 usage_events 但汇总表为空）自动执行一次全量物化。
-func (s *SQLiteStore) ensureRollupsPopulated() {
-	var evCnt, rCnt int64
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM usage_events LIMIT 1`).Scan(&evCnt); err != nil || evCnt == 0 {
-		return
+// ensureRollupsPopulated 在升级已有数据库、上次重建中断或汇总表为空时执行全量物化，并持久化完成版本标记。
+func (s *SQLiteStore) ensureRollupsPopulated() error {
+	var hasEvents int
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM usage_events)`).Scan(&hasEvents); err != nil {
+		return fmt.Errorf("check usage_events existence: %w", err)
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM session_rollups LIMIT 1`).Scan(&rCnt); err == nil && rCnt > 0 {
-		return
+	ver, err := s.getSchemaMeta(metaKeySessionRollups)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", metaKeySessionRollups, err)
 	}
-	_ = s.RebuildSessionRollups()
+	if hasEvents == 0 {
+		if ver != metaValSessionRollups {
+			if err := s.setSchemaMeta(metaKeySessionRollups, metaValSessionRollups); err != nil {
+				return fmt.Errorf("write %s: %w", metaKeySessionRollups, err)
+			}
+		}
+		s.sessionRollupsNeedRebuild = false
+		return nil
+	}
+	needRebuild := s.sessionRollupsNeedRebuild || ver != metaValSessionRollups
+	if !needRebuild {
+		var hasRollups int
+		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM session_rollups)`).Scan(&hasRollups); err != nil {
+			return fmt.Errorf("check session_rollups existence: %w", err)
+		}
+		needRebuild = hasRollups == 0
+	}
+	if !needRebuild {
+		return nil
+	}
+	if err := s.RebuildSessionRollups(); err != nil {
+		return fmt.Errorf("rebuild session rollups: %w", err)
+	}
+	s.sessionRollupsNeedRebuild = false
+	return nil
 }
 
 type rollupAccumulator struct {
@@ -91,6 +161,7 @@ type rollupAccumulator struct {
 	durMsSum  int64
 	turnSum   int64
 	eventSum  int64
+	timing    *TimingAggregator
 }
 
 func newRollupAccumulator() *rollupAccumulator {
@@ -98,6 +169,7 @@ func newRollupAccumulator() *rollupAccumulator {
 		buckets: map[usageCostKey]usageCostBucket{},
 		models:  map[string]struct{}{},
 		subIDs:  map[string]struct{}{},
+		timing:  &TimingAggregator{},
 	}
 }
 
@@ -127,11 +199,16 @@ type sessionMetaRow struct {
 	cwd         string
 }
 
-// RebuildSessionRollups 单遍扫描 usage_events 全量重算 session_rollups 与 FTS5 索引（百万级行秒级完成）。
+// RebuildSessionRollups 在单个 BEGIN IMMEDIATE 事务内原子扫描 usage_events 并全量重算 session_rollups 与 FTS5 索引，
+// 防止重建期间并发用量上报导致的撕裂快照或增量刷新被陈旧快照覆盖。
 func (s *SQLiteStore) RebuildSessionRollups() error {
-	// 1) 预加载设备与会话元数据，避免逐会话 N+1 查询。
-	machineNames := map[string]string{}
-	if mRows, err := s.db.Query(`SELECT machine_id, COALESCE(machine_name,'') FROM machines`); err == nil {
+	return s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		// 1) 在同一事务快照内预加载设备与会话元数据，避免逐会话 N+1 查询。
+		machineNames := map[string]string{}
+		mRows, err := conn.QueryContext(ctx, `SELECT machine_id, COALESCE(machine_name,'') FROM machines`)
+		if err != nil {
+			return err
+		}
 		for mRows.Next() {
 			var mid, mname string
 			if mRows.Scan(&mid, &mname) == nil && mid != "" && mname != "" {
@@ -139,9 +216,12 @@ func (s *SQLiteStore) RebuildSessionRollups() error {
 			}
 		}
 		_ = mRows.Close()
-	}
-	projMeta := map[rollupTargetKey]sessionMetaRow{}
-	if pRows, err := s.db.Query(`SELECT machine_id, agent, session_id, COALESCE(machine_name,''), COALESCE(display_name,''), COALESCE(cwd,'') FROM session_projects`); err == nil {
+
+		projMeta := map[rollupTargetKey]sessionMetaRow{}
+		pRows, err := conn.QueryContext(ctx, `SELECT machine_id, agent, session_id, COALESCE(machine_name,''), COALESCE(display_name,''), COALESCE(cwd,'') FROM session_projects`)
+		if err != nil {
+			return err
+		}
 		for pRows.Next() {
 			var mid, ag, sid, mname, title, cwd string
 			if pRows.Scan(&mid, &ag, &sid, &mname, &title, &cwd) == nil {
@@ -149,9 +229,12 @@ func (s *SQLiteStore) RebuildSessionRollups() error {
 			}
 		}
 		_ = pRows.Close()
-	}
-	sessMeta := map[rollupTargetKey]sessionMetaRow{}
-	if sRows, err := s.db.Query(`SELECT machine_id, agent, session_id, COALESCE(machine_name,''), COALESCE(display_name,''), COALESCE(cwd,'') FROM sessions`); err == nil {
+
+		sessMeta := map[rollupTargetKey]sessionMetaRow{}
+		sRows, err := conn.QueryContext(ctx, `SELECT machine_id, agent, session_id, COALESCE(machine_name,''), COALESCE(display_name,''), COALESCE(cwd,'') FROM sessions`)
+		if err != nil {
+			return err
+		}
 		for sRows.Next() {
 			var mid, ag, sid, mname, title, cwd string
 			if sRows.Scan(&mid, &ag, &sid, &mname, &title, &cwd) == nil {
@@ -159,185 +242,234 @@ func (s *SQLiteStore) RebuildSessionRollups() error {
 			}
 		}
 		_ = sRows.Close()
-	}
 
-	// 2) 单遍 GROUP BY 聚合所有 usage_events，同时构造 rollup_kind=0（独立会话）与 rollup_kind=1（主会话归并）。
-	rows, err := s.db.Query(`
+		// 2) 单遍 GROUP BY 聚合所有 usage_events，同时构造 rollup_kind=0（独立会话）与 rollup_kind=1（主会话归并）。
+		rows, err := conn.QueryContext(ctx, `
 SELECT e.machine_id, e.agent, e.session_id, COALESCE(e.parent_session_id,''),
        e.model, e.prompt_tier,
        CASE WHEN e.reported_cost_usd > 0 THEN 1 ELSE 0 END AS has_rep,
        COALESCE(SUM(e.reported_cost_usd),0), COALESCE(SUM(e.cache_write_1h_tokens),0),
        COALESCE(SUM(e.input_tokens),0), COALESCE(SUM(e.output_tokens),0), COALESCE(SUM(e.reasoning_tokens),0),
        COALESCE(SUM(e.cache_write_tokens),0), COALESCE(SUM(e.cache_hit_tokens),0), COALESCE(COUNT(*),0),
-       COALESCE(MIN(e.occurred_at),''), COALESCE(MAX(e.occurred_at),''),
+       COALESCE(MIN(`+sqliteNormTSExpr("e.occurred_at")+`),''), COALESCE(MAX(`+sqliteNormTSExpr("e.occurred_at")+`),''),
        COALESCE(SUM(e.duration_ms),0), COALESCE(SUM(e.is_turn_start),0)
 FROM usage_events e
 WHERE e.session_id IS NOT NULL AND e.session_id != ''
 GROUP BY e.machine_id, e.agent, e.session_id, COALESCE(e.parent_session_id,''), e.model, e.prompt_tier, has_rep`)
-	if err != nil {
-		return err
-	}
-	rawAcc := map[rollupTargetKey]*rollupAccumulator{}
-	rootAcc := map[rollupTargetKey]*rollupAccumulator{}
-	for rows.Next() {
-		var mid, ag, sid, pid, model, minS, maxS string
-		var tier, hasRep int
-		var repCost float64
-		var cw1h, in, outn, reason, cw, ch, n, durMs, turns int64
-		if rows.Scan(&mid, &ag, &sid, &pid, &model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n, &minS, &maxS, &durMs, &turns) != nil {
-			continue
+		if err != nil {
+			return err
 		}
-		if pid == sid {
-			pid = ""
-		}
-		rk := rollupTargetKey{mid, ag, sid}
-		ra := rawAcc[rk]
-		if ra == nil {
-			ra = newRollupAccumulator()
-			rawAcc[rk] = ra
-		}
-		if pid != "" && ra.parentSID == "" {
-			ra.parentSID = pid
-		}
-		ra.add(model, tier, hasRep == 1, repCost, cw1h, in, outn, reason, cw, ch, n, minS, maxS, durMs, turns)
+		rawAcc := map[rollupTargetKey]*rollupAccumulator{}
+		rootAcc := map[rollupTargetKey]*rollupAccumulator{}
+		for rows.Next() {
+			var mid, ag, sid, pid, model, minS, maxS string
+			var tier, hasRep int
+			var repCost float64
+			var cw1h, in, outn, reason, cw, ch, n, durMs, turns int64
+			if rows.Scan(&mid, &ag, &sid, &pid, &model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n, &minS, &maxS, &durMs, &turns) != nil {
+				continue
+			}
+			if pid == sid {
+				pid = ""
+			}
+			rk := rollupTargetKey{mid, ag, sid}
+			ra := rawAcc[rk]
+			if ra == nil {
+				ra = newRollupAccumulator()
+				rawAcc[rk] = ra
+			}
+			if pid != "" && ra.parentSID == "" {
+				ra.parentSID = pid
+			}
+			ra.add(model, tier, hasRep == 1, repCost, cw1h, in, outn, reason, cw, ch, n, minS, maxS, durMs, turns)
 
-		rootSID := sid
-		if pid != "" {
-			rootSID = pid
+			rootSID := sid
+			if pid != "" {
+				rootSID = pid
+			}
+			rootKey := rollupTargetKey{mid, ag, rootSID}
+			rta := rootAcc[rootKey]
+			if rta == nil {
+				rta = newRollupAccumulator()
+				rootAcc[rootKey] = rta
+			}
+			if pid != "" && sid != rootSID {
+				rta.subIDs[sid] = struct{}{}
+			}
+			rta.add(model, tier, hasRep == 1, repCost, cw1h, in, outn, reason, cw, ch, n, minS, maxS, durMs, turns)
 		}
-		rootKey := rollupTargetKey{mid, ag, rootSID}
-		rta := rootAcc[rootKey]
-		if rta == nil {
-			rta = newRollupAccumulator()
-			rootAcc[rootKey] = rta
-		}
-		if pid != "" && sid != rootSID {
-			rta.subIDs[sid] = struct{}{}
-		}
-		rta.add(model, tier, hasRep == 1, repCost, cw1h, in, outn, reason, cw, ch, n, minS, maxS, durMs, turns)
-	}
-	_ = rows.Close()
+		_ = rows.Close()
 
-	resolveMeta := func(k rollupTargetKey) (machineName, title, cwd string) {
-		machineName = machineNames[k.machineID]
-		sp := projMeta[k]
-		ss := sessMeta[k]
-		if machineName == "" {
-			if sp.machineName != "" {
-				machineName = sp.machineName
-			} else if ss.machineName != "" {
-				machineName = ss.machineName
-			} else {
-				machineName = k.machineID
+		// 2.5) 仅扫描稀疏局部索引命中的有计时行，计算每个会话精确的首字分位数与稳健峰值速度。
+		tRows, tErr := conn.QueryContext(ctx, `
+SELECT machine_id, agent, session_id, COALESCE(parent_session_id,''),
+       output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
+FROM usage_events
+WHERE session_id IS NOT NULL AND session_id != '' AND `+timedRowsFilter)
+		if tErr != nil {
+			return tErr
+		}
+		for tRows.Next() {
+			var mid, ag, sid, pid string
+			var outn, reason, dur, ttft, stream int64
+			if tRows.Scan(&mid, &ag, &sid, &pid, &outn, &reason, &dur, &ttft, &stream) != nil {
+				continue
+			}
+			if pid == sid {
+				pid = ""
+			}
+			if ra := rawAcc[rollupTargetKey{mid, ag, sid}]; ra != nil {
+				ra.timing.Add(outn, reason, dur, ttft, stream)
+			}
+			rootSID := sid
+			if pid != "" {
+				rootSID = pid
+			}
+			if rta := rootAcc[rollupTargetKey{mid, ag, rootSID}]; rta != nil {
+				rta.timing.Add(outn, reason, dur, ttft, stream)
 			}
 		}
-		title = sp.title
-		if title == "" {
-			title = ss.title
-		}
-		cwd = sp.cwd
-		if cwd == "" {
-			cwd = ss.cwd
-		}
-		title = fallbackSessionTitle(title, cwd, k.sessionID)
-		return machineName, title, cwd
-	}
+		_ = tRows.Close()
 
-	// 3) 单事务批量写入 session_rollups，并在末尾一次性重建 FTS5 索引。
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM session_rollups`); err != nil {
-		return err
-	}
-	if s.ftsEnabled {
-		_, _ = tx.Exec(`INSERT INTO session_rollups_fts(session_rollups_fts) VALUES('delete-all')`)
-	}
-	stmt, err := tx.Prepare(`
+		resolveMeta := func(k rollupTargetKey) (machineName, title, cwd string) {
+			machineName = machineNames[k.machineID]
+			sp := projMeta[k]
+			ss := sessMeta[k]
+			if machineName == "" {
+				if sp.machineName != "" {
+					machineName = sp.machineName
+				} else if ss.machineName != "" {
+					machineName = ss.machineName
+				} else {
+					machineName = k.machineID
+				}
+			}
+			title = sp.title
+			if title == "" {
+				title = ss.title
+			}
+			cwd = sp.cwd
+			if cwd == "" {
+				cwd = ss.cwd
+			}
+			title = fallbackSessionTitle(title, cwd, k.sessionID)
+			return machineName, title, cwd
+		}
+
+		// 3) 在同一写事务内清空并批量写入 session_rollups、重建 FTS5 与落盘版本标记。
+		if _, err := conn.ExecContext(ctx, `DELETE FROM session_rollups`); err != nil {
+			return err
+		}
+		if s.ftsEnabled {
+			if _, err := conn.ExecContext(ctx, `INSERT INTO session_rollups_fts(session_rollups_fts) VALUES('delete-all')`); err != nil {
+				return err
+			}
+		}
+		stmt, err := conn.PrepareContext(ctx, `
 INSERT INTO session_rollups(
   rollup_kind, machine_id, machine_name, agent, session_id, parent_session_id,
   title, cwd, models_json, models_text, first_at, last_at,
   duration_sec, turn_count, subagent_count,
   input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_hit_tokens,
-  real_usage, cache_hit_rate, estimated_cost_usd, priced, event_count
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
+  real_usage, cache_hit_rate, estimated_cost_usd, cache_saved_usd, priced, event_count,
+  avg_ttft_ms, p50_ttft_ms, p90_ttft_ms, ttft_count, avg_tps, peak_tps, tps_mode, tps_count
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
 
-	insertMap := func(kind int, m map[rollupTargetKey]*rollupAccumulator) error {
-		for k, acc := range m {
-			if acc.eventSum == 0 {
-				continue
-			}
-			metrics, _ := finalizeMetricsFromCostMap(s.LookupModelPrice, acc.buckets)
-			var durSec int64
-			if acc.durMsSum > 0 {
-				durSec = (acc.durMsSum + 500) / 1000
-			} else if !acc.minAt.IsZero() && !acc.maxAt.IsZero() && acc.maxAt.After(acc.minAt) {
-				durSec = int64(acc.maxAt.Sub(acc.minAt).Seconds())
-			}
-			turns := acc.turnSum
-			if turns == 0 {
-				turns = acc.eventSum
-			}
-			var subCount int64
-			var parentSID string
-			if kind == 1 {
-				subCount = int64(len(acc.subIDs))
-			} else {
-				parentSID = acc.parentSID
-			}
-			machineName, title, cwd := resolveMeta(k)
-			models := make([]string, 0, len(acc.models))
-			for mn := range acc.models {
-				models = append(models, mn)
-			}
-			sort.Strings(models)
-			modelsJSONBytes, _ := json.Marshal(models)
-			modelsText := strings.Join(models, " ")
+		insertMap := func(kind int, m map[rollupTargetKey]*rollupAccumulator) error {
+			for k, acc := range m {
+				if acc.eventSum == 0 {
+					continue
+				}
+				metrics, _ := finalizeMetricsFromCostMap(s.LookupModelPrice, acc.buckets)
+				acc.timing.ApplyTo(&metrics)
+				var durSec int64
+				if acc.durMsSum > 0 {
+					durSec = (acc.durMsSum + 500) / 1000
+				} else if !acc.minAt.IsZero() && !acc.maxAt.IsZero() && acc.maxAt.After(acc.minAt) {
+					durSec = int64(acc.maxAt.Sub(acc.minAt).Seconds())
+				}
+				turns := acc.turnSum
+				if turns == 0 {
+					turns = acc.eventSum
+				}
+				var subCount int64
+				var parentSID string
+				if kind == 1 {
+					subCount = int64(len(acc.subIDs))
+				} else {
+					parentSID = acc.parentSID
+				}
+				machineName, title, cwd := resolveMeta(k)
+				models := make([]string, 0, len(acc.models))
+				for mn := range acc.models {
+					models = append(models, mn)
+				}
+				sort.Strings(models)
+				modelsJSONBytes, _ := json.Marshal(models)
+				modelsText := strings.Join(models, " ")
 
-			var cacheRate interface{}
-			if metrics.CacheHitRate != nil {
-				cacheRate = *metrics.CacheHitRate
+				var cacheRate, costVal, savedVal, avgTPS, peakTPS interface{}
+				var avgTTFT, p50TTFT, p90TTFT interface{}
+				if metrics.CacheHitRate != nil {
+					cacheRate = *metrics.CacheHitRate
+				}
+				if metrics.EstimatedCostUSD != nil {
+					costVal = *metrics.EstimatedCostUSD
+				}
+				if metrics.CacheSavedUSD != nil {
+					savedVal = *metrics.CacheSavedUSD
+				}
+				if metrics.AvgTTFTMs != nil {
+					avgTTFT = *metrics.AvgTTFTMs
+				}
+				if metrics.P50TTFTMs != nil {
+					p50TTFT = *metrics.P50TTFTMs
+				}
+				if metrics.P90TTFTMs != nil {
+					p90TTFT = *metrics.P90TTFTMs
+				}
+				if metrics.AvgTPS != nil {
+					avgTPS = *metrics.AvgTPS
+				}
+				if metrics.PeakTPS != nil {
+					peakTPS = *metrics.PeakTPS
+				}
+				pricedInt := 0
+				if metrics.Priced {
+					pricedInt = 1
+				}
+				if _, err := stmt.ExecContext(ctx,
+					kind, k.machineID, machineName, k.agent, k.sessionID, parentSID,
+					title, cwd, string(modelsJSONBytes), modelsText,
+					formatSQLiteTime(acc.minAt), formatSQLiteTime(acc.maxAt),
+					durSec, turns, subCount,
+					metrics.InputTokens, metrics.OutputTokens, metrics.ReasoningTokens,
+					metrics.CacheWriteTokens, metrics.CacheHitTokens,
+					metrics.RealUsage, cacheRate, costVal, savedVal, pricedInt, metrics.EventCount,
+					avgTTFT, p50TTFT, p90TTFT, metrics.TTFTCount, avgTPS, peakTPS, metrics.TPSMode, metrics.TPSCount,
+				); err != nil {
+					return err
+				}
 			}
-			var costVal interface{}
-			if metrics.EstimatedCostUSD != nil {
-				costVal = *metrics.EstimatedCostUSD
-			}
-			pricedInt := 0
-			if metrics.Priced {
-				pricedInt = 1
-			}
-			if _, err := stmt.Exec(
-				kind, k.machineID, machineName, k.agent, k.sessionID, parentSID,
-				title, cwd, string(modelsJSONBytes), modelsText,
-				acc.minAt.Format(time.RFC3339Nano), acc.maxAt.Format(time.RFC3339Nano),
-				durSec, turns, subCount,
-				metrics.InputTokens, metrics.OutputTokens, metrics.ReasoningTokens,
-				metrics.CacheWriteTokens, metrics.CacheHitTokens,
-				metrics.RealUsage, cacheRate, costVal, pricedInt, metrics.EventCount,
-			); err != nil {
+			return nil
+		}
+		if err := insertMap(0, rawAcc); err != nil {
+			return err
+		}
+		if err := insertMap(1, rootAcc); err != nil {
+			return err
+		}
+		if s.ftsEnabled {
+			if _, err := conn.ExecContext(ctx, `INSERT INTO session_rollups_fts(session_rollups_fts) VALUES('rebuild')`); err != nil {
 				return err
 			}
 		}
-		return nil
-	}
-	if err := insertMap(0, rawAcc); err != nil {
-		return err
-	}
-	if err := insertMap(1, rootAcc); err != nil {
-		return err
-	}
-	if s.ftsEnabled {
-		if _, err := tx.Exec(`INSERT INTO session_rollups_fts(session_rollups_fts) VALUES('rebuild')`); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+		return setSchemaMetaConn(ctx, conn, metaKeySessionRollups, metaValSessionRollups)
+	})
 }
 
 // refreshSessionRollups 增量刷新受影响的独立会话（rollup_kind=0）与主会话归并行（rollup_kind=1）。
@@ -388,7 +520,7 @@ FROM (
          input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_hit_tokens,
          occurred_at, duration_ms, is_turn_start
   FROM usage_events
-  WHERE machine_id = ? AND session_id = ? AND agent = ?
+  WHERE machine_id = ? AND session_id = ? AND +agent = ?
   UNION ALL
   SELECT model, prompt_tier, reported_cost_usd, cache_write_1h_tokens,
          input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_hit_tokens,
@@ -408,7 +540,7 @@ SELECT e.model, e.prompt_tier,
        COALESCE(MIN(e.occurred_at),''), COALESCE(MAX(e.occurred_at),''),
        COALESCE(SUM(e.duration_ms),0), COALESCE(SUM(e.is_turn_start),0)
 FROM usage_events e
-WHERE e.machine_id = ? AND e.session_id = ? AND e.agent = ?
+WHERE e.machine_id = ? AND e.session_id = ? AND +e.agent = ?
 GROUP BY e.model, e.prompt_tier, has_rep`
 		args = []interface{}{k.machineID, k.sessionID, k.agent}
 	}
@@ -460,6 +592,38 @@ GROUP BY e.model, e.prompt_tier, has_rep`
 	}
 
 	metrics, _ := finalizeMetricsFromCostMap(s.LookupModelPrice, buckets)
+	// 按索引点查当前会话（含归并子代理）的有计时行，计算精确首字分位数与稳健峰值。
+	timingAgg := &TimingAggregator{}
+	var tSQL string
+	var tArgs []interface{}
+	if kind == 1 {
+		tSQL = `
+SELECT output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
+FROM usage_events
+WHERE machine_id = ? AND session_id = ? AND +agent = ? AND ` + timedRowsFilter + `
+UNION ALL
+SELECT output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
+FROM usage_events
+WHERE machine_id = ? AND agent = ? AND parent_session_id = ? AND session_id != ? AND ` + timedRowsFilter
+		tArgs = []interface{}{k.machineID, k.sessionID, k.agent, k.machineID, k.agent, k.sessionID, k.sessionID}
+	} else {
+		tSQL = `
+SELECT output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
+FROM usage_events
+WHERE machine_id = ? AND session_id = ? AND +agent = ? AND ` + timedRowsFilter
+		tArgs = []interface{}{k.machineID, k.sessionID, k.agent}
+	}
+	if tRows, tErr := tx.Query(tSQL, tArgs...); tErr == nil {
+		for tRows.Next() {
+			var outn, reason, dur, ttft, stream int64
+			if tRows.Scan(&outn, &reason, &dur, &ttft, &stream) == nil {
+				timingAgg.Add(outn, reason, dur, ttft, stream)
+			}
+		}
+		_ = tRows.Close()
+	}
+	timingAgg.ApplyTo(&metrics)
+
 	var durSec int64
 	if durMsSum > 0 {
 		durSec = (durMsSum + 500) / 1000
@@ -500,13 +664,31 @@ WHERE machine_id=? AND agent=? AND session_id=?`,
 	modelsJSONBytes, _ := json.Marshal(models)
 	modelsText := strings.Join(models, " ")
 
-	var cacheRate interface{}
+	var cacheRate, costVal, savedVal, avgTPS, peakTPS interface{}
+	var avgTTFT, p50TTFT, p90TTFT interface{}
 	if metrics.CacheHitRate != nil {
 		cacheRate = *metrics.CacheHitRate
 	}
-	var costVal interface{}
 	if metrics.EstimatedCostUSD != nil {
 		costVal = *metrics.EstimatedCostUSD
+	}
+	if metrics.CacheSavedUSD != nil {
+		savedVal = *metrics.CacheSavedUSD
+	}
+	if metrics.AvgTTFTMs != nil {
+		avgTTFT = *metrics.AvgTTFTMs
+	}
+	if metrics.P50TTFTMs != nil {
+		p50TTFT = *metrics.P50TTFTMs
+	}
+	if metrics.P90TTFTMs != nil {
+		p90TTFT = *metrics.P90TTFTMs
+	}
+	if metrics.AvgTPS != nil {
+		avgTPS = *metrics.AvgTPS
+	}
+	if metrics.PeakTPS != nil {
+		peakTPS = *metrics.PeakTPS
 	}
 	pricedInt := 0
 	if metrics.Priced {
@@ -519,15 +701,17 @@ INSERT INTO session_rollups(
   title, cwd, models_json, models_text, first_at, last_at,
   duration_sec, turn_count, subagent_count,
   input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_hit_tokens,
-  real_usage, cache_hit_rate, estimated_cost_usd, priced, event_count
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  real_usage, cache_hit_rate, estimated_cost_usd, cache_saved_usd, priced, event_count,
+  avg_ttft_ms, p50_ttft_ms, p90_ttft_ms, ttft_count, avg_tps, peak_tps, tps_mode, tps_count
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		kind, k.machineID, machineName, k.agent, k.sessionID, parentSID,
 		title, cwd, string(modelsJSONBytes), modelsText,
-		minAt.Format(time.RFC3339Nano), maxAt.Format(time.RFC3339Nano),
+		formatSQLiteTime(minAt), formatSQLiteTime(maxAt),
 		durSec, turnSum, subCount,
 		metrics.InputTokens, metrics.OutputTokens, metrics.ReasoningTokens,
 		metrics.CacheWriteTokens, metrics.CacheHitTokens,
-		metrics.RealUsage, cacheRate, costVal, pricedInt, metrics.EventCount,
+		metrics.RealUsage, cacheRate, costVal, savedVal, pricedInt, metrics.EventCount,
+		avgTTFT, p50TTFT, p90TTFT, metrics.TTFTCount, avgTPS, peakTPS, metrics.TPSMode, metrics.TPSCount,
 	)
 	if err != nil {
 		return err
@@ -650,12 +834,10 @@ func (s *SQLiteStore) ListSessionHistory(q apitypes.SessionHistoryQuery) apitype
 		args = append(args, ag)
 	}
 	if !q.From.IsZero() {
-		where = append(where, "r.last_at >= ?")
-		args = append(args, q.From.UTC().Format(time.RFC3339Nano))
+		where, args = appendTimeBoundLower(where, args, "r.last_at", q.From)
 	}
 	if !q.To.IsZero() {
-		where = append(where, "r.first_at <= ?")
-		args = append(args, q.To.UTC().Format(time.RFC3339Nano))
+		where, args = appendTimeBoundUpper(where, args, "r.first_at", q.To)
 	}
 
 	kw := strings.TrimSpace(q.Query)
@@ -685,6 +867,9 @@ func (s *SQLiteStore) ListSessionHistory(q apitypes.SessionHistoryQuery) apitype
 		orderBy = "COALESCE(r.estimated_cost_usd, -1) DESC, r.real_usage DESC"
 	case "duration":
 		orderBy = "r.duration_sec DESC, r.last_at DESC"
+	case "tps":
+		// 无速度数据（NULL）永远排在末尾，确保排序直观。
+		orderBy = "CASE WHEN r.avg_tps IS NULL THEN 1 ELSE 0 END ASC, r.avg_tps DESC, r.last_at DESC"
 	}
 
 	queryArgs := append(append([]interface{}{}, args...), limit, offset)
@@ -693,7 +878,8 @@ SELECT r.machine_id, COALESCE(NULLIF(mac.machine_name,''), r.machine_name, r.mac
        r.agent, r.session_id, r.parent_session_id, r.title, r.cwd, r.models_json,
        r.first_at, r.last_at, r.duration_sec, r.turn_count, r.subagent_count,
        r.input_tokens, r.output_tokens, r.reasoning_tokens, r.cache_write_tokens, r.cache_hit_tokens,
-       r.real_usage, r.cache_hit_rate, r.estimated_cost_usd, r.priced, r.event_count
+       r.real_usage, r.cache_hit_rate, r.estimated_cost_usd, r.cache_saved_usd, r.priced, r.event_count,
+       r.avg_ttft_ms, r.p50_ttft_ms, r.p90_ttft_ms, r.ttft_count, r.avg_tps, r.peak_tps, r.tps_mode, r.tps_count
 FROM session_rollups r
 LEFT JOIN machines mac ON mac.machine_id = r.machine_id`+clause+`
 ORDER BY `+orderBy+`
@@ -712,7 +898,8 @@ LIMIT ? OFFSET ?`, queryArgs...)
 	for rows.Next() {
 		var it apitypes.SessionHistoryItem
 		var modelsJSON, firstS, lastS string
-		var cacheRate, cost sql.NullFloat64
+		var cacheRate, cost, saved, avgTPS, peakTPS sql.NullFloat64
+		var avgTTFT, p50TTFT, p90TTFT sql.NullInt64
 		var priced int
 		if err := rows.Scan(
 			&it.MachineID, &it.MachineName, &it.Agent, &it.SessionID, &it.ParentSessionID,
@@ -720,7 +907,8 @@ LIMIT ? OFFSET ?`, queryArgs...)
 			&it.DurationSec, &it.TurnCount, &it.SubagentCount,
 			&it.InputTokens, &it.OutputTokens, &it.ReasoningTokens,
 			&it.CacheWriteTokens, &it.CacheHitTokens, &it.RealUsage,
-			&cacheRate, &cost, &priced, &it.EventCount,
+			&cacheRate, &cost, &saved, &priced, &it.EventCount,
+			&avgTTFT, &p50TTFT, &p90TTFT, &it.TTFTCount, &avgTPS, &peakTPS, &it.TPSMode, &it.TPSCount,
 		); err != nil {
 			continue
 		}
@@ -739,6 +927,30 @@ LIMIT ? OFFSET ?`, queryArgs...)
 		if cost.Valid {
 			v := cost.Float64
 			it.EstimatedCostUSD = &v
+		}
+		if saved.Valid && saved.Float64 > 0 {
+			v := saved.Float64
+			it.CacheSavedUSD = &v
+		}
+		if avgTTFT.Valid {
+			v := avgTTFT.Int64
+			it.AvgTTFTMs = &v
+		}
+		if p50TTFT.Valid {
+			v := p50TTFT.Int64
+			it.P50TTFTMs = &v
+		}
+		if p90TTFT.Valid {
+			v := p90TTFT.Int64
+			it.P90TTFTMs = &v
+		}
+		if avgTPS.Valid {
+			v := avgTPS.Float64
+			it.AvgTPS = &v
+		}
+		if peakTPS.Valid {
+			v := peakTPS.Float64
+			it.PeakTPS = &v
 		}
 		it.Priced = priced == 1
 		items = append(items, it)

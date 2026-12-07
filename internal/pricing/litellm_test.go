@@ -2,6 +2,7 @@ package pricing
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -81,5 +82,117 @@ func TestSyncLiteLLMAndOpenRouterCacheMerge(t *testing.T) {
 	}
 	if gp.LongContextThreshold != 200000 || gp.InputAbovePerM < 2.4 {
 		t.Fatalf("expected preserved 200k tier prices for gemini-2.5-pro after OpenRouter merge, got %+v", gp)
+	}
+}
+
+func TestSyncModelMetadataPersistence(t *testing.T) {
+	liteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"acme/nova-pro": {
+				"mode": "chat",
+				"litellm_provider": "openai",
+				"max_input_tokens": 512000,
+				"max_output_tokens": 64000,
+				"supports_vision": true,
+				"supports_function_calling": true,
+				"supports_reasoning": true,
+				"supports_prompt_caching": true,
+				"input_cost_per_token": 0.000002,
+				"output_cost_per_token": 0.000008,
+				"cache_read_input_token_cost": 0.0000002
+			}
+		}`))
+	}))
+	defer liteSrv.Close()
+
+	orSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[
+			{
+				"id": "openai/nova-pro",
+				"name": "OpenAI: Nova Pro",
+				"created": 1767225600,
+				"context_length": 512000,
+				"architecture": {"input_modalities": ["text", "image"]},
+				"top_provider": {"max_completion_tokens": 64000},
+				"supported_parameters": ["tools", "reasoning"],
+				"pricing": {"prompt": "0.000002", "completion": "0.000008"}
+			}
+		]}`))
+	}))
+	defer orSrv.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "meta.db")
+	st, err := store.NewSQLite(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncLiteLLM(context.Background(), LiteLLMConfig{URL: liteSrv.URL, HTTPClient: liteSrv.Client()}, st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncOpenRouter(context.Background(), Config{BaseURL: orSrv.URL, HTTPClient: orSrv.Client()}, st); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// 重新打开 SQLite，确认元数据与价格全部持久化加载。
+	st2, err := store.NewSQLite(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	p, ok := st2.LookupModelPrice("nova-pro")
+	if !ok {
+		t.Fatal("nova-pro missing after reload")
+	}
+	if p.DisplayName != "Nova Pro" || p.Provider != "openai" || p.ReleasedAt != "2026-01-01" {
+		t.Fatalf("unexpected metadata: %+v", p)
+	}
+	if p.ContextWindow != 512000 || p.MaxOutputTokens != 64000 || len(p.Capabilities) != 4 {
+		t.Fatalf("unexpected window/caps: %+v", p)
+	}
+	if p.CacheReadPerM < 0.19 || p.CacheReadPerM > 0.21 {
+		t.Fatalf("expected preserved cache read price after openrouter merge: %+v", p)
+	}
+}
+
+func TestLiteLLMFloatOverflowAndNaNGuards(t *testing.T) {
+	fPtr := func(v float64) *float64 { return &v }
+	cases := []struct {
+		name string
+		val  *float64
+	}{
+		{"nil", nil},
+		{"nan", fPtr(math.NaN())},
+		{"pos_inf", fPtr(math.Inf(1))},
+		{"neg_inf", fPtr(math.Inf(-1))},
+		{"negative", fPtr(-1e-6)},
+		{"overflow_1e305", fPtr(1e305)},
+		{"overflow_maxfloat", fPtr(math.MaxFloat64)},
+	}
+	for _, tc := range cases {
+		if v, ok := validPerTokenToPerM(tc.val); ok {
+			t.Fatalf("case %s should be rejected, got v=%v", tc.name, v)
+		}
+		if _, ok := MapLiteLLMModel("openai/test-bad", liteLLMModelEntry{
+			Mode:               "chat",
+			InputCostPerToken:  tc.val,
+			OutputCostPerToken: fPtr(0.000001),
+		}); ok {
+			t.Fatalf("case %s should reject model mapping", tc.name)
+		}
+	}
+	// 负窗口/负输出上限应被规整为 0。
+	p, ok := MapLiteLLMModel("openai/test-ok", liteLLMModelEntry{
+		Mode:               "chat",
+		MaxInputTokens:     -10,
+		MaxOutputTokens:    -20,
+		InputCostPerToken:  fPtr(0.000002),
+		OutputCostPerToken: fPtr(0.000006),
+	})
+	if !ok || p.ContextWindow != 0 || p.MaxOutputTokens != 0 {
+		t.Fatalf("expected sanitized valid model, got ok=%v p=%+v", ok, p)
 	}
 }

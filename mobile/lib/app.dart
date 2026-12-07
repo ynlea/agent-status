@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -172,7 +173,8 @@ final routerProvider = Provider<GoRouter>((ref) {
             routes: [
               GoRoute(
                 path: '/records',
-                builder: (_, __) => const RequestRecordsPage(),
+                builder: (_, __) =>
+                    const RequestRecordsPage(managedByShell: true),
               ),
             ],
           ),
@@ -209,16 +211,29 @@ class QingyaApp extends ConsumerWidget {
   final ThemeData? darkTheme;
 
   void _openSession(WidgetRef ref, Session session) {
-    unawaited(QingyaWindowController.instance.showMain());
+    unawaited(
+      _openSessionByIds(
+        ref,
+        machineId: session.machineId,
+        agent: session.agent,
+        sessionId: session.sessionId,
+      ),
+    );
+  }
+
+  Future<void> _openSessionByIds(
+    WidgetRef ref, {
+    required String machineId,
+    required String agent,
+    required String sessionId,
+  }) async {
+    await QingyaWindowController.instance.showMain();
     final router = ref.read(routerProvider);
     final path =
-        '/sessions/${Uri.encodeComponent(session.machineId)}/${Uri.encodeComponent(session.agent)}/${Uri.encodeComponent(session.sessionId)}';
-    Future<void>.delayed(const Duration(milliseconds: 100), () {
-      router.go('/sessions');
-      Future<void>.delayed(const Duration(milliseconds: 16), () {
-        router.push(path);
-      });
-    });
+        '/sessions/${Uri.encodeComponent(machineId)}/${Uri.encodeComponent(agent)}/${Uri.encodeComponent(sessionId)}';
+    router.go('/sessions');
+    await Future<void>.delayed(const Duration(milliseconds: 16));
+    router.push(path);
   }
 
   @override
@@ -261,6 +276,14 @@ class QingyaApp extends ConsumerWidget {
           value: overlayStyle,
           child: DesktopHost(
             onOpenSession: (session) => _openSession(ref, session),
+            onOpenSessionByIds: (machineId, agent, sessionId) => unawaited(
+              _openSessionByIds(
+                ref,
+                machineId: machineId,
+                agent: agent,
+                sessionId: sessionId,
+              ),
+            ),
             child: child ?? const SizedBox.shrink(),
           ),
         );
@@ -376,7 +399,80 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
 
     return Offstage(
       offstage: !visible,
-      child: child,
+      child: ExcludeFocus(
+        excluding: !visible,
+        child: ExcludeSemantics(
+          excluding: !visible,
+          child: _FrozenConstraints(
+            frozen: !visible,
+            child: child,
+          ),
+        ),
+      ),
     );
+  }
+}
+
+/// 隐藏期间冻结布局约束：配合 [Offstage] 使用，父级宽度变化时不触发后台页签重排。
+class _FrozenConstraints extends SingleChildRenderObjectWidget {
+  const _FrozenConstraints({
+    required this.frozen,
+    super.child,
+  });
+
+  final bool frozen;
+
+  @override
+  _RenderFrozenConstraints createRenderObject(BuildContext context) {
+    return _RenderFrozenConstraints(frozen: frozen);
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderFrozenConstraints renderObject,
+  ) {
+    renderObject.frozen = frozen;
+  }
+}
+
+class _RenderFrozenConstraints extends RenderProxyBox {
+  _RenderFrozenConstraints({required bool frozen}) : _frozen = frozen;
+
+  bool _frozen;
+  BoxConstraints? _frozenConstraints;
+
+  bool get frozen => _frozen;
+  set frozen(bool value) {
+    if (value == _frozen) return;
+    _frozen = value;
+    if (!_frozen) {
+      markNeedsLayout();
+    }
+  }
+
+  @override
+  set child(RenderBox? value) {
+    if (value != child) {
+      _frozenConstraints = null;
+    }
+    super.child = value;
+  }
+
+  @override
+  void performLayout() {
+    final c = child;
+    if (c == null) {
+      size = constraints.smallest;
+      return;
+    }
+    if (_frozen && _frozenConstraints != null) {
+      c.layout(_frozenConstraints!, parentUsesSize: true);
+      size = constraints.constrain(c.size);
+    } else {
+      _frozenConstraints = constraints;
+      c.layout(constraints, parentUsesSize: true);
+      size = c.size;
+    }
   }
 }

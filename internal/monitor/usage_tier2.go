@@ -981,9 +981,25 @@ func ParseKiroCLISessionJSON(path string) ([]apitypes.UsageEvent, error) {
 		if in == 0 && out == 0 && cr == 0 && cw == 0 && credits <= 0 {
 			continue
 		}
+		startAt := parseTimeField(turn, "prompt_timestamp")
+		if startAt.IsZero() {
+			startAt = parseTimeField(turn, "prompt_timestamp_ms")
+		}
+		if startAt.IsZero() {
+			startAt = parseTimeField(turn, "start_timestamp")
+		}
 		at := parseTimeField(turn, "end_timestamp")
 		if at.IsZero() {
+			at = parseTimeField(turn, "end_timestamp_ms")
+		}
+		if at.IsZero() {
 			at = fallbackAt
+		}
+		var durMs int64
+		if !startAt.IsZero() && !at.IsZero() && at.After(startAt) {
+			if d := at.Sub(startAt).Milliseconds(); d > 0 && d <= 3600*1000 {
+				durMs = d
+			}
 		}
 		events = append(events, apitypes.UsageEvent{
 			DedupeKey:        "kiro:cli:" + sid + ":" + itoa(int64(idx)),
@@ -997,6 +1013,7 @@ func ParseKiroCLISessionJSON(path string) ([]apitypes.UsageEvent, error) {
 			CacheWriteTokens: cw,
 			CacheHitTokens:   cr,
 			ReportedCostUSD:  float64PtrIfPositive(credits * kiroCreditToUSD),
+			DurationMs:       durMs,
 			IsTurnStart:      true,
 		})
 	}
@@ -1069,9 +1086,24 @@ func ParseKiroSQLite(dbPath string) ([]apitypes.UsageEvent, error) {
 			if at.IsZero() {
 				at = time.Now().UTC()
 			}
-			var durMs int64
+			var durMs, ttftMs, streamMs int64
 			if !startAt.IsZero() && !endAt.IsZero() && endAt.After(startAt) {
-				durMs = endAt.Sub(startAt).Milliseconds()
+				if d := endAt.Sub(startAt).Milliseconds(); d > 0 && d <= 3600*1000 {
+					durMs = d
+				}
+			}
+			// Kiro request_metadata.time_to_first_chunk 支持 Rust Duration 对象 {secs, nanos} 或毫秒数值。
+			if ttfc := mapField(rm, "time_to_first_chunk"); ttfc != nil {
+				secs := maxZero(int64Field(ttfc, "secs"))
+				nanos := maxZero(int64Field(ttfc, "nanos"))
+				if v := secs*1000 + nanos/1_000_000; v > 0 && v <= 3600*1000 {
+					ttftMs = v
+				}
+			} else if v := maxZero(firstInt64Field(rm, "time_to_first_chunk", "time_to_first_chunk_ms", "ttft_ms")); v > 0 && v <= 3600*1000 {
+				ttftMs = v
+			}
+			if durMs > 0 && ttftMs > 0 && durMs > ttftMs {
+				streamMs = durMs - ttftMs
 			}
 			events = append(events, apitypes.UsageEvent{
 				DedupeKey:        "kiro:db:" + sid + ":" + itoa(int64(idx)),
@@ -1086,6 +1118,8 @@ func ParseKiroSQLite(dbPath string) ([]apitypes.UsageEvent, error) {
 				CacheHitTokens:   cr,
 				ReportedCostUSD:  float64PtrIfPositive(credits * kiroCreditToUSD),
 				DurationMs:       durMs,
+				TTFTMs:           ttftMs,
+				StreamingMs:      streamMs,
 				IsTurnStart:      true,
 			})
 		}

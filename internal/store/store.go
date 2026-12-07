@@ -10,6 +10,9 @@ import (
 // ErrMachineNotFound indicates the target machine_id does not exist in the store.
 var ErrMachineNotFound = errors.New("machine not found")
 
+// ErrUpgradeInProgress indicates a self_update command is already active for the machine.
+var ErrUpgradeInProgress = errors.New("self_update already in progress")
+
 // Store is the persistence boundary for server and mock.
 type Store interface {
 	ApplyReport(req apitypes.ReportRequest) (changed []apitypes.Session, wasOnline bool)
@@ -31,6 +34,8 @@ type Store interface {
 	UsageSummary(q apitypes.UsageQuery) apitypes.UsageSummaryResponse
 	// UsageBreakdown aggregates metrics grouped by agent|model|machine|day|hour|project|day_agent|hour_agent.
 	UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakdownResponse
+	// UsageInsight returns rich single-entity/slice analytics (charts, metadata, top sessions, attribution) for drill-down drawers.
+	UsageInsight(q apitypes.UsageInsightQuery) apitypes.UsageInsightResponse
 	// SessionUsage returns aggregated metrics, model breakdown, subagents, and bucketed timeline for a single session.
 	SessionUsage(q apitypes.SessionUsageQuery) apitypes.SessionUsageResponse
 	// ListSessionHistory returns paginated, searchable historical sessions across all agents.
@@ -56,12 +61,20 @@ type Store interface {
 	EnqueueCommand(machineID string, req apitypes.EnqueueCommandRequest) (apitypes.MachineCommand, error)
 	// PullCommands leases up to limit queued commands (serial: at most one running per machine).
 	PullCommands(machineID string, limit int) ([]apitypes.MachineCommand, error)
+	// UpdateCommandProgress records intermediate stage/progress and renews the lease.
+	UpdateCommandProgress(id string, req apitypes.CommandProgressRequest) (apitypes.MachineCommand, error)
 	// CompleteCommand records monitor command result.
 	CompleteCommand(id string, req apitypes.CommandResultRequest) (apitypes.MachineCommand, error)
+	// ConfirmSelfUpdateOnline marks an awaiting_online self_update succeeded once the new binary reports.
+	ConfirmSelfUpdateOnline(machineID, version, binarySHA string, now time.Time) (*apitypes.MachineCommand, bool)
 	// GetCommand returns a command by id.
 	GetCommand(id string) (apitypes.MachineCommand, error)
+	// ListCommands returns active/recent commands matching the query, newest-first.
+	ListCommands(q apitypes.CommandListQuery) []apitypes.MachineCommand
 	// ExpireCommands marks timed-out queued/running commands; returns how many flipped.
 	ExpireCommands(now time.Time) int
+	// ExpireCommandsReturning marks timed-out queued/running commands and returns each updated command.
+	ExpireCommandsReturning(now time.Time) []apitypes.MachineCommand
 
 	// CreatePairingToken generates a short-lived single-use pairing token (only hash stored).
 	CreatePairingToken(ttl time.Duration, label string) (rawToken string, expiresAt time.Time, err error)

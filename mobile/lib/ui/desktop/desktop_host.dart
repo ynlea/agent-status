@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../data/desktop/desktop_notification_models.dart';
+import '../../data/desktop/desktop_notifier.dart';
+import '../../data/desktop/desktop_notifier_controller.dart';
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/desktop/island_controller.dart';
 import '../../data/desktop/island_models.dart';
@@ -20,10 +23,13 @@ class DesktopHost extends ConsumerStatefulWidget {
     super.key,
     required this.child,
     required this.onOpenSession,
+    this.onOpenSessionByIds,
   });
 
   final Widget child;
   final void Function(Session session) onOpenSession;
+  final void Function(String machineId, String agent, String sessionId)?
+      onOpenSessionByIds;
 
   @override
   ConsumerState<DesktopHost> createState() => _DesktopHostState();
@@ -32,6 +38,7 @@ class DesktopHost extends ConsumerStatefulWidget {
 class _DesktopHostState extends ConsumerState<DesktopHost> {
   StreamSubscription<void>? _closeSub;
   StreamSubscription<DesktopWindowMode>? _modeSub;
+  StreamSubscription<DesktopNotificationActivation>? _notifyActivationSub;
   DesktopWindowMode _mode = DesktopWindowMode.normal;
 
   @override
@@ -45,7 +52,24 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
     _modeSub = QingyaWindowController.instance.modeStream.listen((m) {
       if (mounted) setState(() => _mode = m);
     });
+    DesktopNativeNotifier.instance.init();
+    _notifyActivationSub = DesktopNativeNotifier.instance.activations.listen(
+      _onNotificationActivated,
+    );
     ref.read(islandControllerProvider);
+    ref.read(desktopNotifierControllerProvider);
+  }
+
+  void _onNotificationActivated(DesktopNotificationActivation activation) {
+    if (activation.hasSession && widget.onOpenSessionByIds != null) {
+      widget.onOpenSessionByIds!(
+        activation.machineId!,
+        activation.agent!,
+        activation.sessionId!,
+      );
+      return;
+    }
+    unawaited(QingyaWindowController.instance.showMain());
   }
 
   Future<void> _onClose() async {
@@ -56,6 +80,7 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
   void dispose() {
     unawaited(_closeSub?.cancel() ?? Future.value());
     unawaited(_modeSub?.cancel() ?? Future.value());
+    unawaited(_notifyActivationSub?.cancel() ?? Future.value());
     super.dispose();
   }
 
@@ -119,6 +144,7 @@ Future<void> initDesktopShell({
 }) async {
   if (!isQingyaDesktop) return;
   await QingyaWindowController.instance.init();
+  DesktopNativeNotifier.instance.init();
   await TrayController.instance.init(
     onShowMain: onShowMain,
     onQuit: onQuit,

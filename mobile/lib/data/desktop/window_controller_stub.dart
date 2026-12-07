@@ -17,6 +17,7 @@ class QingyaWindowController {
   Stream<void> get closeRequested => const Stream.empty();
   bool get isReady => false;
   bool get isBackground => false;
+  bool get isMainWindowForeground => false;
 
   Future<void> syncThemeBrightness(Brightness brightness) async {}
   Future<void> init() async {}

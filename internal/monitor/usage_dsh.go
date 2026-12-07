@@ -171,14 +171,25 @@ func ParseDSHUsageFile(path string) ([]apitypes.UsageEvent, error) {
 					}
 					seen[key] = struct{}{}
 
-					var durMs int64
+					var durMs, ttftMs, streamMs int64
 					var isTurnStart bool
 					_, hasTurn := data["turn"]
 					_, hasStep := data["step"]
+					var startMs int64
 					if hasTurn && hasStep {
 						sk := stepKey{turn: int64Field(data, "turn"), step: int64Field(data, "step")}
-						if startMs := stepStartMs[sk]; startMs > 0 && tsMs > startMs && tsMs-startMs <= 3600*1000 {
+						startMs = stepStartMs[sk]
+						if startMs > 0 && tsMs > startMs && tsMs-startMs <= 3600*1000 {
 							durMs = tsMs - startMs
+						}
+					}
+					// 解析 DSH assistant/message 的 stream 分片首片时间，精准拆分首字延时与纯流式耗时。
+					if firstChunkMs := dshFirstStreamTimeMs(data); firstChunkMs > 0 {
+						if startMs > 0 && firstChunkMs >= startMs && firstChunkMs-startMs <= 3600*1000 {
+							ttftMs = firstChunkMs - startMs
+						}
+						if tsMs > firstChunkMs && tsMs-firstChunkMs <= 3600*1000 {
+							streamMs = tsMs - firstChunkMs
 						}
 					}
 					if !isSummary && !isAttempt {
@@ -206,6 +217,8 @@ func ParseDSHUsageFile(path string) ([]apitypes.UsageEvent, error) {
 						CacheWriteTokens: cw,
 						CacheHitTokens:   ch,
 						DurationMs:       durMs,
+						TTFTMs:           ttftMs,
+						StreamingMs:      streamMs,
 						IsTurnStart:      isTurnStart,
 					}
 					if isSummary {
@@ -238,6 +251,32 @@ func ParseDSHUsageFile(path string) ([]apitypes.UsageEvent, error) {
 		}
 	}
 	return events, nil
+}
+
+// dshFirstStreamTimeMs 从 DSH assistant/message.stream 分片记录中提取最早的首片时间戳（Unix 毫秒）。
+func dshFirstStreamTimeMs(data map[string]interface{}) int64 {
+	if data == nil {
+		return 0
+	}
+	rawStream, ok := data["stream"].([]interface{})
+	if !ok || len(rawStream) == 0 {
+		return 0
+	}
+	var earliest int64
+	for _, item := range rawStream {
+		m, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		ts := firstInt64Field(m, "time0", "time")
+		if ts <= 0 {
+			continue
+		}
+		if earliest == 0 || ts < earliest {
+			earliest = ts
+		}
+	}
+	return earliest
 }
 
 func dshUsageForEvent(data map[string]interface{}, evType string) map[string]interface{} {

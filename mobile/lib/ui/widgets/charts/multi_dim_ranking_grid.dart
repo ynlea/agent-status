@@ -187,6 +187,14 @@ class RankingSlotCard extends StatelessWidget {
         UsageTrendMetric.cost => m.estimatedCostUsd ?? 0.0,
         UsageTrendMetric.events => m.eventCount.toDouble(),
         UsageTrendMetric.hitRate => (m.cacheHitRate ?? 0.0) * 100.0,
+        UsageTrendMetric.tps => m.avgTps ?? 0.0,
+        UsageTrendMetric.ttft => (m.avgTtftMs ?? 0).toDouble(),
+      };
+
+  bool _hasMetricValue(UsageMetrics m) => switch (metric) {
+        UsageTrendMetric.tps => m.avgTps != null && m.avgTps! > 0,
+        UsageTrendMetric.ttft => m.avgTtftMs != null && m.avgTtftMs! > 0,
+        _ => true,
       };
 
   String _formatMetric(UsageMetrics m) => switch (metric) {
@@ -195,6 +203,8 @@ class RankingSlotCard extends StatelessWidget {
           formatUsd(m.estimatedCostUsd, priced: m.priced),
         UsageTrendMetric.events => '${m.eventCount}',
         UsageTrendMetric.hitRate => formatPercent(m.cacheHitRate),
+        UsageTrendMetric.tps => formatTps(m.avgTps),
+        UsageTrendMetric.ttft => formatTtftMs(m.avgTtftMs),
       };
 
   String _displayName(UsageBreakdownGroup g) {
@@ -224,8 +234,15 @@ class RankingSlotCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final sorted = [...groups]
-      ..sort((a, b) => _valueOf(b.metrics).compareTo(_valueOf(a.metrics)));
+    final sorted = [...groups]..sort((a, b) {
+        final aHas = _hasMetricValue(a.metrics);
+        final bHas = _hasMetricValue(b.metrics);
+        if (aHas != bHas) return aHas ? -1 : 1;
+        if (metric == UsageTrendMetric.ttft) {
+          return _valueOf(a.metrics).compareTo(_valueOf(b.metrics));
+        }
+        return _valueOf(b.metrics).compareTo(_valueOf(a.metrics));
+      });
     final top = sorted.take(expandChild ? 10 : 6).toList();
     final total = sorted.fold<double>(
       0.0,
@@ -261,13 +278,29 @@ class RankingSlotCard extends StatelessWidget {
               valueText: _formatMetric(top[i].metrics),
               valueColor: metric == UsageTrendMetric.hitRate
                   ? c.cacheRateColor(top[i].metrics.cacheHitRate)
-                  : c.textPrimary,
-              shareText: metric == UsageTrendMetric.hitRate
-                  ? formatTokens(top[i].metrics.realUsage, empty: '0')
-                  : (total > 0
-                      ? '${(_valueOf(top[i].metrics) / total * 100).toStringAsFixed(0)}%'
-                      : '0%'),
-              barRatio: (_valueOf(top[i].metrics) / peak).clamp(0.04, 1.0),
+                  : ((metric == UsageTrendMetric.tps ||
+                          metric == UsageTrendMetric.ttft) &&
+                      !_hasMetricValue(top[i].metrics))
+                      ? c.textTertiary
+                      : c.textPrimary,
+              shareText: switch (metric) {
+                UsageTrendMetric.hitRate =>
+                  formatTokens(top[i].metrics.realUsage, empty: '0'),
+                UsageTrendMetric.tps => top[i].metrics.tpsMode.isNotEmpty
+                    ? formatTpsModeLabel(top[i].metrics.tpsMode)
+                    : (top[i].metrics.tpsCount > 0
+                        ? '${top[i].metrics.tpsCount} 次'
+                        : ''),
+                UsageTrendMetric.ttft => top[i].metrics.ttftCount > 0
+                    ? '${top[i].metrics.ttftCount} 次'
+                    : '',
+                _ => total > 0
+                    ? '${(_valueOf(top[i].metrics) / total * 100).toStringAsFixed(0)}%'
+                    : '0%',
+              },
+              barRatio: !_hasMetricValue(top[i].metrics)
+                  ? 0.0
+                  : (_valueOf(top[i].metrics) / peak).clamp(0.04, 1.0),
               dotColor: dimension == 'agent'
                   ? c.agentColor(top[i].key)
                   : (dimension == 'model'

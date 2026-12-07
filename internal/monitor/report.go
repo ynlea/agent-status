@@ -132,15 +132,27 @@ func (r *Reporter) Report(sessions []apitypes.Session) error {
 
 // ReportUsage posts a batch of usage events.
 func (r *Reporter) ReportUsage(events []apitypes.UsageEvent) error {
-	if len(events) == 0 {
+	return r.ReportUsageWithPatches(events, nil)
+}
+
+// ReportUsageWithPatches posts usage events and/or OTel timing-only enrichment patches.
+func (r *Reporter) ReportUsageWithPatches(events []apitypes.UsageEvent, patches []apitypes.UsageTimingPatch) error {
+	return r.ReportUsageFull(events, patches, nil)
+}
+
+// ReportUsageFull 上报用量事件、本地遥测计时补丁以及单会话上下文窗口构成快照。
+func (r *Reporter) ReportUsageFull(events []apitypes.UsageEvent, patches []apitypes.UsageTimingPatch, snapshots []apitypes.SessionContextBreakdown) error {
+	if len(events) == 0 && len(patches) == 0 && len(snapshots) == 0 {
 		return nil
 	}
 	reqBody := apitypes.UsageReportRequest{
-		MachineID:   r.Cfg.MachineID,
-		MachineName: r.Cfg.MachineName,
-		Platform:    r.platform(),
-		ReportedAt:  time.Now().UTC(),
-		Events:      events,
+		MachineID:        r.Cfg.MachineID,
+		MachineName:      r.Cfg.MachineName,
+		Platform:         r.platform(),
+		ReportedAt:       time.Now().UTC(),
+		Events:           events,
+		TimingPatches:    patches,
+		ContextSnapshots: snapshots,
 	}
 	return r.postJSON("/api/v1/usage/report", reqBody)
 }

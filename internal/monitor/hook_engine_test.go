@@ -215,6 +215,53 @@ func TestWalkOwnerPIDSkipsShellWrappersAndMatchProcessAgentOrdering(t *testing.T
 		t.Fatalf("ownerPID=%d want 200 (claude)", got)
 	}
 
+	// Simulated Windows Antigravity tree: hook -> cmd.exe(12504) -> language_server.exe(24040) -> Antigravity.exe(14004)
+	winTree := map[int]struct {
+		ppid int
+		comm string
+	}{
+		12504: {ppid: 24040, comm: `C:\Windows\System32\cmd.exe`},
+		24040: {ppid: 14004, comm: "language_server.exe"},
+		14004: {ppid: 14232, comm: "Antigravity.exe"},
+	}
+	if gotWin := walkOwnerPID(12504, "antigravity", func(pid int) (int, string, bool) {
+		n, ok := winTree[pid]
+		return n.ppid, n.comm, ok
+	}); gotWin != 14004 {
+		t.Fatalf("windows antigravity ownerPID=%d want 14004", gotWin)
+	}
+
+	// If parent lookup stops after a shell wrapper with no non-shell ancestor, return 0 rather than dead cmd.exe PID.
+	orphanShell := map[int]struct {
+		ppid int
+		comm string
+	}{
+		12504: {ppid: 99999, comm: "cmd.exe"},
+	}
+	if gotOrphan := walkOwnerPID(12504, "antigravity", func(pid int) (int, string, bool) {
+		n, ok := orphanShell[pid]
+		return n.ppid, n.comm, ok
+	}); gotOrphan != 0 {
+		t.Fatalf("orphan cmd.exe ownerPID=%d want 0", gotOrphan)
+	}
+
+	// If startPID is already dead/missing from the Windows/Unix process snapshot, return 0 rather than falling back to dead startPID.
+	emptySnap := map[int]struct {
+		ppid int
+		comm string
+	}{
+		14004: {ppid: 1, comm: "Antigravity.exe"},
+	}
+	if gotMissing := walkOwnerPID(54321, "antigravity", func(pid int) (int, string, bool) {
+		n, ok := emptySnap[pid]
+		return n.ppid, n.comm, ok
+	}); gotMissing != 0 {
+		t.Fatalf("missing/dead startPID ownerPID=%d want 0", gotMissing)
+	}
+	if gotInit := walkOwnerPID(1, "claude", func(int) (int, string, bool) { return 0, "systemd", true }); gotInit != 0 {
+		t.Fatalf("startPID=1 ownerPID=%d want 0", gotInit)
+	}
+
 	// Strict process matcher ordering: omp BEFORE pi, omo BEFORE opencode.
 	if slug := MatchProcessAgent("node", "/usr/local/bin/omp --session abc"); slug != "omp" {
 		t.Fatalf("omp matched %q want omp", slug)

@@ -224,6 +224,26 @@ func baselineFromTotalMap(m map[string]interface{}) codexTotalBaseline {
 	}
 }
 
+// codexTurnState 持久化 Codex 当前未结束轮次的计时归属状态，确保跨 5 秒扫描周期的
+// 单步/多步轮次在后续 task_complete 到达时能准确回填首次调用计时，不丢弃也不错位归属。
+type codexTurnState struct {
+	ExpectTurnStart bool   `json:"expect_turn_start,omitempty"`
+	EventCount      int    `json:"event_count,omitempty"`
+	DedupeKey       string `json:"dedupe_key,omitempty"`
+	Model           string `json:"model,omitempty"`
+	SessionID       string `json:"session_id,omitempty"`
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	Cwd             string `json:"cwd,omitempty"`
+	OccurredAtNs    int64  `json:"occurred_at_ns,omitempty"`
+	InputTokens     int64  `json:"input_tokens,omitempty"`
+	OutputTokens    int64  `json:"output_tokens,omitempty"`
+	ReasoningTokens int64  `json:"reasoning_tokens,omitempty"`
+	CacheHitTokens  int64  `json:"cache_hit_tokens,omitempty"`
+	IsTurnStart     bool   `json:"is_turn_start,omitempty"`
+	FirstTTFTMs     int64  `json:"first_ttft_ms,omitempty"`
+	FirstDurationMs int64  `json:"first_duration_ms,omitempty"`
+}
+
 // ParseCodexUsageFile reads token_count events from a Codex rollout JSONL.
 // Aligned with cc-switch: prefer total_token_usage session deltas; fall back to
 // last_token_usage only when total is absent. Unchanged totals emit nothing.
@@ -232,20 +252,27 @@ func baselineFromTotalMap(m map[string]interface{}) codexTotalBaseline {
 // skipTokenEvents skips the first N token_count rows for emission only (still
 // advances total baseline) — used to drop subagent parent-replay prefixes.
 func ParseCodexUsageFile(path string, fromOffset int64, startModel string, startTotal codexTotalBaseline, skipTokenEvents int) (events []apitypes.UsageEvent, newOffset int64, lastModel string, lastTotal codexTotalBaseline, err error) {
+	events, newOffset, lastModel, lastTotal, _, err = ParseCodexUsageFileWithState(path, fromOffset, startModel, startTotal, codexTurnState{}, skipTokenEvents)
+	return
+}
+
+// ParseCodexUsageFileWithState 在增量解析 Codex rollout JSONL 时保留跨周期的轮次计时上下文。
+func ParseCodexUsageFileWithState(path string, fromOffset int64, startModel string, startTotal codexTotalBaseline, startTurn codexTurnState, skipTokenEvents int) (events []apitypes.UsageEvent, newOffset int64, lastModel string, lastTotal codexTotalBaseline, nextTurn codexTurnState, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fromOffset, startModel, startTotal, err
+		return nil, fromOffset, startModel, startTotal, startTurn, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, fromOffset, startModel, startTotal, err
+		return nil, fromOffset, startModel, startTotal, startTurn, err
 	}
 	size := info.Size()
 	if fromOffset > size {
 		// Truncated/replaced file: restart from 0 and drop stale total baseline.
 		fromOffset = 0
 		startTotal = codexTotalBaseline{}
+		startTurn = codexTurnState{}
 	}
 
 	model := strings.TrimSpace(startModel)
@@ -256,7 +283,11 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 	lastTotal = startTotal
 	cwd := ""
 	parentSID := ""
-	expectTurnStart := fromOffset == 0
+	turnState := startTurn
+	expectTurnStart := startTurn.ExpectTurnStart
+	if fromOffset == 0 && startTurn.EventCount == 0 {
+		expectTurnStart = true
+	}
 
 	needModel := fromOffset > 0 && isUnknownModel(model)
 	needTotal := fromOffset > 0 && prevTotal == nil
@@ -273,17 +304,18 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 			}
 		}
 		if _, err := f.Seek(fromOffset, io.SeekStart); err != nil {
-			return nil, fromOffset, model, lastTotal, err
+			return nil, fromOffset, model, lastTotal, turnState, err
 		}
 	} else if fromOffset > 0 {
 		if _, err := f.Seek(fromOffset, io.SeekStart); err != nil {
-			return nil, fromOffset, model, lastTotal, err
+			return nil, fromOffset, model, lastTotal, turnState, err
 		}
 	}
 
 	r := bufio.NewReader(f)
 	var pos = fromOffset
 	tokenOrdinal := 0
+	firstInBatchIdx := -1
 	// skip only applies to full-file reads; mid-file cursors are already past replay.
 	if fromOffset > 0 {
 		skipTokenEvents = 0
@@ -312,6 +344,8 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 				}
 			case "turn_context":
 				expectTurnStart = true
+				turnState = codexTurnState{}
+				firstInBatchIdx = -1
 				if m := codexModelFromPayload(payload); m != "" {
 					model = m
 				}
@@ -319,11 +353,70 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 					cwd = c
 				}
 			case "event_msg":
-				if strField(payload, "type") == "user_message" {
+				evSubtype := strField(payload, "type")
+				if evSubtype == "user_message" {
 					expectTurnStart = true
+					turnState = codexTurnState{}
+					firstInBatchIdx = -1
 					break
 				}
-				if strField(payload, "type") != "token_count" {
+				if evSubtype == "task_complete" {
+					// Codex task_complete 提供轮次级首字与耗时：首字精确归属本轮首次调用，耗时仅在单次调用轮次安全回填。
+					if turnState.EventCount > 0 {
+						ttftMs := maxZero(firstInt64Field(payload, "time_to_first_token_ms", "ttft_ms"))
+						durMs := maxZero(firstInt64Field(payload, "duration_ms", "durationMs"))
+						if firstInBatchIdx >= 0 && firstInBatchIdx < len(events) {
+							if ttftMs > 0 && events[firstInBatchIdx].TTFTMs == 0 {
+								events[firstInBatchIdx].TTFTMs = ttftMs
+							}
+							if turnState.EventCount == 1 && durMs > 0 && events[firstInBatchIdx].DurationMs == 0 {
+								events[firstInBatchIdx].DurationMs = durMs
+								if events[firstInBatchIdx].TTFTMs > 0 && durMs > events[firstInBatchIdx].TTFTMs {
+									events[firstInBatchIdx].StreamingMs = durMs - events[firstInBatchIdx].TTFTMs
+								}
+							}
+						} else if turnState.DedupeKey != "" {
+							// 首条调用已在上一扫描周期上报：按原 DedupeKey 补发计时更新，由服务端 ON CONFLICT 合并回填。
+							var updTTFT, updDur, updStream int64
+							if ttftMs > 0 && turnState.FirstTTFTMs == 0 {
+								updTTFT = ttftMs
+							}
+							if turnState.EventCount == 1 && durMs > 0 && turnState.FirstDurationMs == 0 {
+								updDur = durMs
+								effTTFT := updTTFT
+								if effTTFT == 0 {
+									effTTFT = turnState.FirstTTFTMs
+								}
+								if effTTFT > 0 && updDur > effTTFT {
+									updStream = updDur - effTTFT
+								}
+							}
+							if updTTFT > 0 || updDur > 0 {
+								events = append(events, apitypes.UsageEvent{
+									DedupeKey:       turnState.DedupeKey,
+									Agent:           "codex",
+									Model:           turnState.Model,
+									SessionID:       turnState.SessionID,
+									ParentSessionID: turnState.ParentSessionID,
+									Cwd:             turnState.Cwd,
+									OccurredAt:      time.Unix(0, turnState.OccurredAtNs).UTC(),
+									InputTokens:     turnState.InputTokens,
+									OutputTokens:    turnState.OutputTokens,
+									ReasoningTokens: turnState.ReasoningTokens,
+									CacheHitTokens:  turnState.CacheHitTokens,
+									DurationMs:      updDur,
+									TTFTMs:          updTTFT,
+									StreamingMs:     updStream,
+									IsTurnStart:     turnState.IsTurnStart,
+								})
+							}
+						}
+					}
+					turnState = codexTurnState{}
+					firstInBatchIdx = -1
+					break
+				}
+				if evSubtype != "token_count" {
 					break
 				}
 				infoM := mapField(payload, "info")
@@ -395,7 +488,11 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 				}
 				isTurn := expectTurnStart
 				expectTurnStart = false
-				events = append(events, apitypes.UsageEvent{
+				if isTurn {
+					turnState = codexTurnState{}
+					firstInBatchIdx = -1
+				}
+				ev := apitypes.UsageEvent{
 					DedupeKey:       key,
 					Agent:           "codex",
 					Model:           model,
@@ -408,7 +505,27 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 					ReasoningTokens: reason,
 					CacheHitTokens:  cached,
 					IsTurnStart:     isTurn,
-				})
+				}
+				events = append(events, ev)
+				if turnState.EventCount == 0 {
+					firstInBatchIdx = len(events) - 1
+					turnState = codexTurnState{
+						EventCount:      1,
+						DedupeKey:       ev.DedupeKey,
+						Model:           ev.Model,
+						SessionID:       ev.SessionID,
+						ParentSessionID: ev.ParentSessionID,
+						Cwd:             ev.Cwd,
+						OccurredAtNs:    ev.OccurredAt.UTC().UnixNano(),
+						InputTokens:     ev.InputTokens,
+						OutputTokens:    ev.OutputTokens,
+						ReasoningTokens: ev.ReasoningTokens,
+						CacheHitTokens:  ev.CacheHitTokens,
+						IsTurnStart:     ev.IsTurnStart,
+					}
+				} else {
+					turnState.EventCount++
+				}
 			}
 		}
 	next:
@@ -419,10 +536,12 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 			break
 		}
 		if err != nil {
-			return events, pos, model, lastTotal, err
+			turnState.ExpectTurnStart = expectTurnStart
+			return events, pos, model, lastTotal, turnState, err
 		}
 	}
-	return events, pos, model, lastTotal, nil
+	turnState.ExpectTurnStart = expectTurnStart
+	return events, pos, model, lastTotal, turnState, nil
 }
 
 func isUnknownModel(m string) bool {

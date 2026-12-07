@@ -30,6 +30,7 @@ class UsageDiskCache {
       final map = jsonDecode(raw) as Map<String, dynamic>;
       final savedAt = DateTime.tryParse('${map['saved_at']}');
       if (savedAt == null) return null;
+      if (DateTime.now().difference(savedAt) > ttl) return null;
       final heatRaw = map['heatmap'];
       final rhythmRaw = map['rhythm_hourly'];
       final agentTrendRaw = map['agent_trend'];
@@ -143,8 +144,18 @@ class UsageDiskCache {
         'real_usage': m.realUsage,
         'cache_hit_rate': m.cacheHitRate,
         'estimated_cost_usd': m.estimatedCostUsd,
+        'cache_saved_usd': m.cacheSavedUsd,
         'event_count': m.eventCount,
         'priced': m.priced,
+        'avg_ttft_ms': m.avgTtftMs,
+        'p50_ttft_ms': m.p50TtftMs,
+        'p90_ttft_ms': m.p90TtftMs,
+        'ttft_count': m.ttftCount,
+        'avg_tps': m.avgTps,
+        'peak_tps': m.peakTps,
+        'tps_mode': m.tpsMode,
+        'tps_count': m.tpsCount,
+        'total_duration_ms': m.totalDurationMs,
       };
 }
 

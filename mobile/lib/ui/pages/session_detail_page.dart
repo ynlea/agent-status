@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:syncfusion_flutter_charts/charts.dart';
 
 import '../../data/repo/history_repository.dart';
 import '../../data/repo/status_repository.dart';
@@ -14,6 +15,7 @@ import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/charts/activity_timeline_card.dart';
+import '../widgets/charts/context_window_breakdown_card.dart';
 import '../widgets/charts/token_composition_bar.dart';
 import '../widgets/charts/usage_trend_chart.dart';
 import '../widgets/common/dashboard_card.dart';
@@ -122,12 +124,16 @@ class SessionDetailPage extends ConsumerWidget {
     final eventCount = usageData?.summary.eventCount ?? 0;
     final cacheHitRate = usageData?.summary.effectiveCacheHitRate;
     final cacheHitTokens = usageData?.summary.cacheHitTokens ?? 0;
+    final cacheSavedUsd = usageData?.summary.cacheSavedUsd;
+    final summary = usageData?.summary;
     final durationLabel = session?.startedAt != null
         ? formatDurationShort(session!.startedAt)
         : formatDurationSeconds(meta?.durationSec ?? 0);
     final turnCount = meta?.turnCount ?? 0;
     final subagents = usageData?.subagents ?? const <SessionSubagentUsage>[];
     final models = usageData?.models ?? const <UsageBreakdownGroup>[];
+    final contextTrace = usageData?.contextTrace ?? const <SessionContextPoint>[];
+    final cacheAnomalyCount = usageData?.cacheAnomalyCount ?? 0;
 
     void copyText(String label, String value) {
       unawaited(Clipboard.setData(ClipboardData(text: value)));
@@ -365,6 +371,33 @@ class SessionDetailPage extends ConsumerWidget {
                               icon: Icons.chat_bubble_outline_rounded,
                               label: '$turnCount 轮',
                             ),
+                          if (turnCount > 0 &&
+                              totalCost != null &&
+                              totalCost > 0)
+                            _HeroMetaChip(
+                              icon: Icons.payments_outlined,
+                              label:
+                                  '均轮 ${formatUsd(totalCost / turnCount, priced: priced)}',
+                            ),
+                          if (turnCount > 0 && eventCount > 0)
+                            _HeroMetaChip(
+                              icon: Icons.repeat_rounded,
+                              label:
+                                  '${(eventCount / turnCount).toStringAsFixed(1)} 次/轮',
+                            ),
+                          if (summary?.reasoningRatio != null &&
+                              summary!.reasoningRatio! > 0)
+                            _HeroMetaChip(
+                              icon: Icons.psychology_outlined,
+                              label:
+                                  '思考 ${(summary.reasoningRatio! * 100).toStringAsFixed(0)}%',
+                            ),
+                          if (cacheAnomalyCount > 0)
+                            _HeroMetaChip(
+                              icon: Icons.warning_amber_rounded,
+                              label: '$cacheAnomalyCount 次缓存回落',
+                              color: c.confirm,
+                            ),
                         ],
                       ),
                       if (meta != null && meta.parentSessionId.isNotEmpty) ...[
@@ -431,7 +464,9 @@ class SessionDetailPage extends ConsumerWidget {
                           : null,
                       progress: cacheHitRate,
                       subtext: usageData != null && eventCount > 0
-                          ? '命中 ${formatTokens(cacheHitTokens, empty: '0')}'
+                          ? (cacheSavedUsd != null && cacheSavedUsd > 0
+                              ? '命中 ${formatTokens(cacheHitTokens, empty: '0')} · 省 ${formatCacheSavedUsd(cacheSavedUsd)}'
+                              : '命中 ${formatTokens(cacheHitTokens, empty: '0')}')
                           : null,
                     ),
                     MetricStripItem(
@@ -480,35 +515,72 @@ class SessionDetailPage extends ConsumerWidget {
                   ],
                 ),
                 if (usageData != null && usageData.summary.eventCount > 0) ...[
+                  const SizedBox(height: 10),
+                  MetricStrip(
+                    items: [
+                      MetricStripItem(
+                        label: '平均首字',
+                        value: formatTtftMs(usageData.summary.avgTtftMs),
+                        accent: c.working,
+                        subtext: (usageData.summary.p50TtftMs != null ||
+                                usageData.summary.p90TtftMs != null)
+                            ? 'P50 ${formatTtftMs(usageData.summary.p50TtftMs)} · P90 ${formatTtftMs(usageData.summary.p90TtftMs)}'
+                            : (usageData.summary.ttftCount > 0
+                                ? '${usageData.summary.ttftCount} 次样本'
+                                : null),
+                      ),
+                      MetricStripItem(
+                        label: '平均速度',
+                        value: formatTps(usageData.summary.avgTps),
+                        accent: c.agentCodex,
+                        badge: formatTpsModeLabel(usageData.summary.tpsMode)
+                                .isNotEmpty
+                            ? formatTpsModeLabel(usageData.summary.tpsMode)
+                            : null,
+                        subtext: usageData.summary.tpsCount > 0
+                            ? '${usageData.summary.tpsCount} 次样本'
+                            : null,
+                      ),
+                      MetricStripItem(
+                        label: '峰值速度',
+                        value: formatTps(usageData.summary.peakTps),
+                        accent: c.done,
+                        subtext: usageData.summary.peakTps != null &&
+                                usageData.summary.peakTps! > 0
+                            ? '持续流式峰值'
+                            : null,
+                      ),
+                      MetricStripItem(
+                        label: '缓存节省',
+                        value:
+                            formatCacheSavedUsd(usageData.summary.cacheSavedUsd),
+                        accent: c.agentOpencode,
+                        subtext: cacheHitTokens > 0
+                            ? '命中 ${formatTokens(cacheHitTokens, empty: '0')}'
+                            : null,
+                      ),
+                    ],
+                  ),
                   const SizedBox(height: 14),
                   TokenCompositionCard(metrics: usageData.summary),
-                ],
-                if (usageData != null && usageData.series.isNotEmpty) ...[
-                  const SizedBox(height: 14),
-                  DashboardCard(
-                    title: '消耗趋势',
-                    trailing: cacheHitRate != null
-                        ? Text(
-                            '命中率 ${formatPercent(cacheHitRate)}',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: c.cacheRateColor(cacheHitRate),
-                              fontWeight: FontWeight.w600,
-                              fontFeatures: kTabularFigures,
-                            ),
-                          )
-                        : null,
-                    child: MiniTrendChart(
-                      labels: [for (final pt in usageData.series) pt.bucket],
-                      values: [
-                        for (final pt in usageData.series)
-                          pt.metrics.realUsage.toDouble(),
-                      ],
-                      valueFormatter: (v) =>
-                          formatTokens(v.round(), empty: '0'),
-                      color: c.agentColor(agent),
-                      height: 120,
+                  if (usageData.contextBreakdown != null &&
+                      usageData.contextBreakdown!.hasAnyBucket) ...[
+                    const SizedBox(height: 14),
+                    ContextWindowBreakdownCard(
+                      breakdown: usageData.contextBreakdown!,
                     ),
+                  ],
+                ],
+                if (usageData != null &&
+                    (usageData.series.isNotEmpty ||
+                        contextTrace.isNotEmpty)) ...[
+                  const SizedBox(height: 14),
+                  _SessionTrendCard(
+                    agent: agent,
+                    series: usageData.series,
+                    contextTrace: contextTrace,
+                    cacheAnomalyCount: cacheAnomalyCount,
+                    cacheHitRate: cacheHitRate,
                   ),
                 ],
                 if (models.isNotEmpty) ...[
@@ -759,27 +831,400 @@ String _formatSessionStamp(DateTime t) {
 }
 
 class _HeroMetaChip extends StatelessWidget {
-  const _HeroMetaChip({required this.icon, required this.label});
+  const _HeroMetaChip({
+    required this.icon,
+    required this.label,
+    this.color,
+  });
 
   final IconData icon;
   final String label;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final fg = color ?? c.textSecondary;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(icon, size: 13.5, color: c.textTertiary),
+        Icon(icon, size: 13.5, color: color ?? c.textTertiary),
         const SizedBox(width: 5),
         Text(
           label,
           style: TextStyle(
             fontSize: 12,
-            color: c.textSecondary,
+            fontWeight: color != null ? FontWeight.w600 : FontWeight.w400,
+            color: fg,
             fontFeatures: kTabularFigures,
           ),
         ),
+      ],
+    );
+  }
+}
+
+enum _SessionTrendTab { tokens, speed, context }
+
+class _SessionTrendCard extends StatefulWidget {
+  const _SessionTrendCard({
+    required this.agent,
+    required this.series,
+    required this.contextTrace,
+    required this.cacheAnomalyCount,
+    required this.cacheHitRate,
+  });
+
+  final String agent;
+  final List<SessionUsagePoint> series;
+  final List<SessionContextPoint> contextTrace;
+  final int cacheAnomalyCount;
+  final double? cacheHitRate;
+
+  @override
+  State<_SessionTrendCard> createState() => _SessionTrendCardState();
+}
+
+class _SessionTrendCardState extends State<_SessionTrendCard> {
+  _SessionTrendTab _tab = _SessionTrendTab.tokens;
+  bool _speedShowTtft = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final hasTps = widget.series
+        .any((p) => p.metrics.avgTps != null && p.metrics.avgTps! > 0);
+    final hasTtft = widget.series
+        .any((p) => p.metrics.avgTtftMs != null && p.metrics.avgTtftMs! > 0);
+    final showTtft = (_speedShowTtft && hasTtft) || (!hasTps && hasTtft);
+
+    final options = <(_SessionTrendTab, String)>[
+      if (widget.series.isNotEmpty) (_SessionTrendTab.tokens, '消耗'),
+      if (widget.series.isNotEmpty) (_SessionTrendTab.speed, '速度'),
+      if (widget.contextTrace.isNotEmpty) (_SessionTrendTab.context, '上下文'),
+    ];
+    final effectiveTab = options.any((o) => o.$1 == _tab)
+        ? _tab
+        : (options.isNotEmpty ? options.first.$1 : _SessionTrendTab.tokens);
+
+    Widget body;
+    switch (effectiveTab) {
+      case _SessionTrendTab.tokens:
+        body = MiniTrendChart(
+          labels: [for (final pt in widget.series) pt.bucket],
+          values: [
+            for (final pt in widget.series) pt.metrics.realUsage.toDouble(),
+          ],
+          valueFormatter: (v) => formatTokens(v.round(), empty: '0'),
+          color: c.agentColor(widget.agent),
+          height: 128,
+        );
+      case _SessionTrendTab.speed:
+        if (!hasTps && !hasTtft) {
+          body = SizedBox(
+            height: 128,
+            child: Center(
+              child: Text(
+                '本会话暂无速度与首字数据（--）',
+                style: TextStyle(fontSize: 12, color: c.textTertiary),
+              ),
+            ),
+          );
+        } else {
+          body = Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (hasTps && hasTtft) ...[
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Wrap(
+                    spacing: 6,
+                    children: [
+                      FilterPill(
+                        label: '生成速度',
+                        selected: !showTtft,
+                        onTap: () => setState(() => _speedShowTtft = false),
+                      ),
+                      FilterPill(
+                        label: '首字延时',
+                        selected: showTtft,
+                        onTap: () => setState(() => _speedShowTtft = true),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 6),
+              ],
+              MiniTrendChart(
+                labels: [for (final pt in widget.series) pt.bucket],
+                values: [
+                  for (final pt in widget.series)
+                    showTtft
+                        ? (pt.metrics.avgTtftMs ?? 0).toDouble()
+                        : (pt.metrics.avgTps ?? 0.0),
+                ],
+                valueFormatter: (v) =>
+                    showTtft ? formatTtftMs(v.round()) : formatTps(v),
+                color: showTtft ? c.working : c.agentCodex,
+                height: 124,
+              ),
+            ],
+          );
+        }
+      case _SessionTrendTab.context:
+        body = _SessionContextGrowthChart(
+          points: widget.contextTrace,
+          anomalyCount: widget.cacheAnomalyCount,
+        );
+    }
+
+    final title = switch (effectiveTab) {
+      _SessionTrendTab.tokens => '消耗趋势',
+      _SessionTrendTab.speed => showTtft ? '首字延时趋势' : '生成速度趋势',
+      _SessionTrendTab.context => '上下文增长轨迹',
+    };
+
+    return DashboardCard(
+      title: title,
+      subtitle: effectiveTab == _SessionTrendTab.context &&
+              widget.cacheAnomalyCount > 0
+          ? '检测到 ${widget.cacheAnomalyCount} 次缓存命中异常回落'
+          : null,
+      trailing: options.length > 1
+          ? SegmentedToggle<_SessionTrendTab>(
+              compact: true,
+              value: effectiveTab,
+              options: options,
+              onChanged: (next) => setState(() => _tab = next),
+            )
+          : (widget.cacheHitRate != null
+              ? Text(
+                  '命中率 ${formatPercent(widget.cacheHitRate)}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: c.cacheRateColor(widget.cacheHitRate),
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: kTabularFigures,
+                  ),
+                )
+              : null),
+      child: body,
+    );
+  }
+}
+
+class _SessionContextGrowthChart extends StatelessWidget {
+  const _SessionContextGrowthChart({
+    required this.points,
+    required this.anomalyCount,
+  });
+
+  final List<SessionContextPoint> points;
+  final int anomalyCount;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    if (points.isEmpty) {
+      return SizedBox(
+        height: 128,
+        child: Center(
+          child: Text(
+            '暂无上下文轨迹数据',
+            style: TextStyle(fontSize: 12, color: c.textTertiary),
+          ),
+        ),
+      );
+    }
+
+    final indexed = <({int seq, SessionContextPoint pt})>[
+      for (var i = 0; i < points.length; i++) (seq: i + 1, pt: points[i]),
+    ];
+    final anomalies = indexed.where((e) => e.pt.cacheAnomaly).toList();
+    final trackball = TrackballBehavior(
+      enable: true,
+      activationMode: ActivationMode.singleTap,
+      lineType: TrackballLineType.vertical,
+      lineDashArray: const [3, 3],
+      lineWidth: 1.1,
+      lineColor: c.primary.withValues(alpha: 0.5),
+      builder: (BuildContext context, TrackballDetails details) {
+        final idx = details.pointIndex;
+        // 序列 1 为缓存异常散点，需从 anomalies 列表按索引取值，避免错位读取主序列。
+        final source = details.seriesIndex == 1 ? anomalies : indexed;
+        if (idx == null || idx < 0 || idx >= source.length) {
+          return const SizedBox.shrink();
+        }
+        final entry = source[idx];
+        final pt = entry.pt;
+        return Container(
+          constraints: const BoxConstraints(maxWidth: 210),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: c.isDark ? const Color(0xF022222A) : const Color(0xF51C1917),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '#${entry.seq} · ${formatClockTime(pt.at)}',
+                style: const TextStyle(
+                  fontSize: 10,
+                  color: Color(0xB8F6F5F2),
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                '上下文 ${formatTokens(pt.contextTokens, empty: '0')}${pt.cacheHitRate != null ? ' · 命中 ${formatPercent(pt.cacheHitRate)}' : ''}',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFFF6F5F2),
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+              if (pt.cacheAnomaly && pt.anomalyReason.isNotEmpty) ...[
+                const SizedBox(height: 2),
+                Text(
+                  '异常：${pt.anomalyReason}',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    color: c.confirm,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          height: 136,
+          child: SfCartesianChart(
+            margin: const EdgeInsets.fromLTRB(0, 6, 4, 0),
+            plotAreaBorderWidth: 0,
+            trackballBehavior: trackball,
+            primaryXAxis: CategoryAxis(
+              majorGridLines: const MajorGridLines(width: 0),
+              majorTickLines: const MajorTickLines(size: 0),
+              axisLine: AxisLine(color: c.divider, width: 1),
+              labelIntersectAction: AxisLabelIntersectAction.hide,
+              labelStyle: TextStyle(
+                fontSize: 9.5,
+                color: c.textTertiary,
+                fontFeatures: kTabularFigures,
+              ),
+            ),
+            primaryYAxis: NumericAxis(
+              minimum: 0,
+              desiredIntervals: 3,
+              axisLine: const AxisLine(width: 0),
+              majorTickLines: const MajorTickLines(size: 0),
+              majorGridLines: MajorGridLines(
+                color: c.divider,
+                width: 1,
+                dashArray: const [3, 3],
+              ),
+              axisLabelFormatter: (AxisLabelRenderDetails details) =>
+                  ChartAxisLabel(
+                formatAxisNumber(details.value.toDouble()),
+                TextStyle(
+                  fontSize: 9.5,
+                  color: c.textTertiary,
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+            ),
+            series: <CartesianSeries<({int seq, SessionContextPoint pt}),
+                String>>[
+              SplineAreaSeries<({int seq, SessionContextPoint pt}), String>(
+                name: '上下文',
+                dataSource: indexed,
+                xValueMapper: (p, _) => '#${p.seq}',
+                yValueMapper: (p, _) => p.pt.contextTokens.toDouble(),
+                splineType: SplineType.monotonic,
+                borderColor: c.primary,
+                borderWidth: 2,
+                borderDrawMode: BorderDrawMode.top,
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    c.primary.withValues(alpha: c.isDark ? 0.28 : 0.20),
+                    c.primary.withValues(alpha: 0.0),
+                  ],
+                ),
+                animationDuration: 360,
+              ),
+              if (anomalies.isNotEmpty)
+                ScatterSeries<({int seq, SessionContextPoint pt}), String>(
+                  name: '缓存回落',
+                  dataSource: anomalies,
+                  xValueMapper: (p, _) => '#${p.seq}',
+                  yValueMapper: (p, _) => p.pt.contextTokens.toDouble(),
+                  color: c.confirm,
+                  markerSettings: MarkerSettings(
+                    isVisible: true,
+                    width: 8,
+                    height: 8,
+                    borderWidth: 1.5,
+                    borderColor: c.card,
+                  ),
+                  animationDuration: 360,
+                ),
+            ],
+          ),
+        ),
+        if (anomalies.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final a in anomalies.take(4))
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: c.confirmSoft,
+                    borderRadius: BorderRadius.circular(QingyaRadius.xs),
+                  ),
+                  child: Text(
+                    '#${a.seq} ${formatTokens(a.pt.contextTokens, empty: '0')} · ${a.pt.anomalyReason.isNotEmpty ? a.pt.anomalyReason : '缓存回落'}',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: c.confirm,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                ),
+              if (anomalyCount > 4)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Text(
+                    '+${anomalyCount - 4} 处',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: c.textTertiary,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
       ],
     );
   }
@@ -906,7 +1351,15 @@ class _ModelBreakdownTile extends StatelessWidget {
             const SizedBox(width: 16),
             Expanded(
               child: Text(
-                '入 ${formatTokens(m.inputTokens, empty: '0')} · 出 ${formatTokens(m.outputTotal, empty: '0')} · 命中率 ${formatPercent(m.effectiveCacheHitRate)}',
+                [
+                  '入 ${formatTokens(m.inputTokens, empty: '0')}',
+                  '出 ${formatTokens(m.outputTotal, empty: '0')}',
+                  '命中率 ${formatPercent(m.effectiveCacheHitRate)}',
+                  if (m.avgTtftMs != null && m.avgTtftMs! > 0)
+                    '首字 ${formatTtftMs(m.avgTtftMs)}',
+                  if (m.avgTps != null && m.avgTps! > 0)
+                    formatTps(m.avgTps),
+                ].join(' · '),
                 softWrap: true,
                 style: TextStyle(
                   fontSize: 11.5,
@@ -989,6 +1442,10 @@ class _SubagentUsageTile extends StatelessWidget {
                         if (sub.models.isNotEmpty) sub.models.first,
                         if (sub.durationSec > 0)
                           formatDurationSeconds(sub.durationSec),
+                        if (m.avgTps != null && m.avgTps! > 0)
+                          formatTps(m.avgTps),
+                        if (m.avgTtftMs != null && m.avgTtftMs! > 0)
+                          '首字 ${formatTtftMs(m.avgTtftMs)}',
                         '${(share * 100).toStringAsFixed(1)}%',
                       ].join(' · '),
                       softWrap: true,
