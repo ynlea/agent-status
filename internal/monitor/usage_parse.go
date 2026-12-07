@@ -284,6 +284,7 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 	r := bufio.NewReader(f)
 	var pos = fromOffset
 	tokenOrdinal := 0
+	var turnEventIndices []int
 	// skip only applies to full-file reads; mid-file cursors are already past replay.
 	if fromOffset > 0 {
 		skipTokenEvents = 0
@@ -312,6 +313,7 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 				}
 			case "turn_context":
 				expectTurnStart = true
+				turnEventIndices = turnEventIndices[:0]
 				if m := codexModelFromPayload(payload); m != "" {
 					model = m
 				}
@@ -319,11 +321,32 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 					cwd = c
 				}
 			case "event_msg":
-				if strField(payload, "type") == "user_message" {
+				evSubtype := strField(payload, "type")
+				if evSubtype == "user_message" {
 					expectTurnStart = true
+					turnEventIndices = turnEventIndices[:0]
 					break
 				}
-				if strField(payload, "type") != "token_count" {
+				if evSubtype == "task_complete" {
+					// Codex task_complete 提供轮次级首字与耗时：首字精确归属本轮首次调用，耗时仅在单次调用轮次安全回填。
+					if len(turnEventIndices) > 0 {
+						ttftMs := maxZero(firstInt64Field(payload, "time_to_first_token_ms", "ttft_ms"))
+						durMs := maxZero(firstInt64Field(payload, "duration_ms", "durationMs"))
+						firstIdx := turnEventIndices[0]
+						if ttftMs > 0 && events[firstIdx].TTFTMs == 0 {
+							events[firstIdx].TTFTMs = ttftMs
+						}
+						if len(turnEventIndices) == 1 && durMs > 0 && events[firstIdx].DurationMs == 0 {
+							events[firstIdx].DurationMs = durMs
+							if events[firstIdx].TTFTMs > 0 && durMs > events[firstIdx].TTFTMs {
+								events[firstIdx].StreamingMs = durMs - events[firstIdx].TTFTMs
+							}
+						}
+					}
+					turnEventIndices = turnEventIndices[:0]
+					break
+				}
+				if evSubtype != "token_count" {
 					break
 				}
 				infoM := mapField(payload, "info")
@@ -395,6 +418,9 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 				}
 				isTurn := expectTurnStart
 				expectTurnStart = false
+				if isTurn {
+					turnEventIndices = turnEventIndices[:0]
+				}
 				events = append(events, apitypes.UsageEvent{
 					DedupeKey:       key,
 					Agent:           "codex",
@@ -409,6 +435,7 @@ func ParseCodexUsageFile(path string, fromOffset int64, startModel string, start
 					CacheHitTokens:  cached,
 					IsTurnStart:     isTurn,
 				})
+				turnEventIndices = append(turnEventIndices, len(events)-1)
 			}
 		}
 	next:

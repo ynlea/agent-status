@@ -256,6 +256,7 @@ func ParseAntigravityUsageFileWithMeta(path string, fromOffset int64, meta antig
 	}
 
 	convID := antigravityConvIDFromPath(path)
+	convTiming := loadAntigravityConvTiming(path)
 	seen := map[string]struct{}{}
 	r := bufio.NewReader(f)
 	pos := fromOffset
@@ -269,7 +270,7 @@ func ParseAntigravityUsageFileWithMeta(path string, fromOffset int64, meta antig
 			if trim != "" {
 				hasUsage := strings.Contains(trim, "input_tokens") || strings.Contains(trim, "output_tokens")
 				if hasUsage {
-					if ev, ok := parseAntigravityLine(trim, convID, meta, lineStart); ok {
+					if ev, ok := parseAntigravityLine(trim, convID, meta, lineStart, convTiming); ok {
 						if _, dup := seen[ev.DedupeKey]; !dup {
 							seen[ev.DedupeKey] = struct{}{}
 							if expectTurnStart {
@@ -304,7 +305,7 @@ func ParseAntigravityUsageFileWithMeta(path string, fromOffset int64, meta antig
 	return events, pos, nil
 }
 
-func parseAntigravityLine(line, convID string, meta antigravitySessionMeta, lineStart int64) (apitypes.UsageEvent, bool) {
+func parseAntigravityLine(line, convID string, meta antigravitySessionMeta, lineStart int64, convTiming map[int64]agStepTiming) (apitypes.UsageEvent, bool) {
 	var rec map[string]interface{}
 	if err := json.Unmarshal([]byte(line), &rec); err != nil {
 		return apitypes.UsageEvent{}, false
@@ -326,14 +327,36 @@ func parseAntigravityLine(line, convID string, meta antigravitySessionMeta, line
 		at = time.Now().UTC()
 	}
 	stepKey := "off:" + itoa(lineStart)
-	if _, hasStep := rec["step_index"]; hasStep {
-		stepKey = "step:" + itoa(int64Field(rec, "step_index"))
+	var stepIdx int64
+	hasStep := false
+	if _, ok := rec["step_index"]; ok {
+		stepIdx = int64Field(rec, "step_index")
+		stepKey = "step:" + itoa(stepIdx)
+		hasStep = true
 	}
 	parentSID := strings.TrimSpace(meta.ParentSessionID)
 	if parentSID == convID {
 		parentSID = ""
 	}
 	durMs := maxZero(firstInt64Field(rec, "duration_ms", "latency_ms"))
+	ttftMs := maxZero(firstInt64Field(rec, "ttft_ms", "time_to_first_token_ms"))
+	streamMs := maxZero(firstInt64Field(rec, "streaming_ms", "generation_ms"))
+	if hasStep && len(convTiming) > 0 {
+		if ct, ok := convTiming[stepIdx]; ok {
+			if ttftMs == 0 && ct.TTFTMs > 0 {
+				ttftMs = ct.TTFTMs
+			}
+			if streamMs == 0 && ct.StreamingMs > 0 {
+				streamMs = ct.StreamingMs
+			}
+			if durMs == 0 && ct.DurationMs > 0 {
+				durMs = ct.DurationMs
+			}
+		}
+	}
+	if durMs == 0 && ttftMs > 0 && streamMs > 0 {
+		durMs = ttftMs + streamMs
+	}
 	return apitypes.UsageEvent{
 		DedupeKey:        "antigravity:" + convID + ":" + stepKey,
 		Agent:            "antigravity",
@@ -349,5 +372,7 @@ func parseAntigravityLine(line, convID string, meta antigravitySessionMeta, line
 		CacheWriteTokens: cw,
 		CacheHitTokens:   ch,
 		DurationMs:       durMs,
+		TTFTMs:           ttftMs,
+		StreamingMs:      streamMs,
 	}, true
 }

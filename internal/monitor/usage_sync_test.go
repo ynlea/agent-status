@@ -368,8 +368,15 @@ func TestUsageSyncerNotifyActivityTriggersDebouncedLiveUpload(t *testing.T) {
 	us.FastCheckInterval = 10 * time.Second
 
 	stop := make(chan struct{})
-	defer close(stop)
-	go us.RunLoop(stop)
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		us.RunLoop(stop)
+	}()
+	defer func() {
+		close(stop)
+		<-loopDone
+	}()
 
 	// 等待首次启动同步完成（此时目录为空）。
 	time.Sleep(60 * time.Millisecond)

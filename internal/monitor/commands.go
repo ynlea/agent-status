@@ -35,11 +35,31 @@ func (r *Reporter) PullCommands(limit int) ([]apitypes.MachineCommand, error) {
 	return resp.Commands, nil
 }
 
+// ReportCommandProgress reports intermediate stage/progress and renews command lease.
+func (r *Reporter) ReportCommandProgress(id, stage, stageMsg string, progress, extendSec int, resultJSON string) error {
+	req := apitypes.CommandProgressRequest{
+		MachineID:    r.Cfg.MachineID,
+		Stage:        stage,
+		StageMessage: stageMsg,
+		Progress:     progress,
+		ExtendSec:    extendSec,
+		ResultJSON:   resultJSON,
+	}
+	return r.postJSON("/api/v1/commands/"+id+"/progress", req)
+}
+
 // CompleteCommandWithResult reports command outcome with optional result_json payload.
 func (r *Reporter) CompleteCommandWithResult(id string, status, errMsg, resultJSON string) error {
+	return r.CompleteCommandWithDetails(id, status, "", "", errMsg, resultJSON)
+}
+
+// CompleteCommandWithDetails reports command outcome along with optional stage metadata.
+func (r *Reporter) CompleteCommandWithDetails(id, status, stage, stageMsg, errMsg, resultJSON string) error {
 	req := apitypes.CommandResultRequest{
 		MachineID:    r.Cfg.MachineID,
 		Status:       status,
+		Stage:        stage,
+		StageMessage: stageMsg,
 		ErrorMessage: errMsg,
 		ResultJSON:   resultJSON,
 	}
@@ -85,10 +105,14 @@ type CommandController struct {
 	State  *StateEngine
 	Logger *slog.Logger
 
-	// OnRequestRestart 在 self_update 成功后触发，用于通知主进程优雅退出并由托管器拉起新版本。
+	// OnRequestRestart 在 self_update 替换完成后触发，用于通知主进程优雅退出并拉起新版本。
 	OnRequestRestart func()
+	// OnSelfUpdateRestart 在 self_update 替换完成后触发并透传 commandID，用于独立模式回滚时回报服务端。
+	OnSelfUpdateRestart func(commandID string)
 	// SelfUpdateExecPath 仅测试用：覆盖 os.Executable() 目标路径。
 	SelfUpdateExecPath string
+	// SelfUpdatePrecheckForTest 仅测试用：覆盖新二进制试跑预检逻辑。
+	SelfUpdatePrecheckForTest func(stagedPath string) error
 	// SetupOptsForTest 仅测试用：覆盖 setup/detect 的主目录与二进制路径。
 	SetupOptsForTest *SetupOptions
 	// SyncRescanForTest 仅测试用：让 rescan_usage / update_usage_config 同步完成扫描再返回结果。
@@ -273,6 +297,11 @@ func (p *CommandController) runOne(cmd apitypes.MachineCommand) {
 		"类型", cmd.Type,
 	)
 
+	if cmd.Type == apitypes.CommandTypeSelfUpdate {
+		p.runSelfUpdateCommand(cmd)
+		return
+	}
+
 	resJSON, execErr := p.runMonitorCommand(cmd)
 	status := apitypes.CommandStatusSucceeded
 	errMsg := ""
@@ -289,11 +318,41 @@ func (p *CommandController) runOne(cmd apitypes.MachineCommand) {
 	if err := p.Rep.CompleteCommandWithResult(cmd.ID, status, errMsg, resJSON); err != nil {
 		p.log().Warn("回报命令结果失败", "命令标识", cmd.ID, "错误", err)
 	}
-	if cmd.Type == apitypes.CommandTypeSelfUpdate && status == apitypes.CommandStatusSucceeded && p.OnRequestRestart != nil {
-		restartFn := p.OnRequestRestart
-		go func() {
-			time.Sleep(400 * time.Millisecond)
-			restartFn()
-		}()
+}
+
+func (p *CommandController) runSelfUpdateCommand(cmd apitypes.MachineCommand) {
+	resJSON, failedStage, awaitingOnline, execErr := p.executeSelfUpdate(cmd)
+	if execErr != nil {
+		errMsg := execErr.Error()
+		if len(errMsg) > 400 {
+			errMsg = errMsg[:400]
+		}
+		p.log().Warn("远程升级执行失败", "命令标识", cmd.ID, "阶段", failedStage, "错误", errMsg)
+		if err := p.Rep.CompleteCommandWithDetails(cmd.ID, apitypes.CommandStatusFailed, failedStage, errMsg, errMsg, resJSON); err != nil {
+			p.log().Warn("回报升级失败结果失败", "命令标识", cmd.ID, "错误", err)
+		}
+		return
+	}
+
+	if awaitingOnline {
+		p.log().Info("新版本文件已替换并等待重启上线", "命令标识", cmd.ID)
+		restartWithID := p.OnSelfUpdateRestart
+		restartSimple := p.OnRequestRestart
+		if restartWithID != nil || restartSimple != nil {
+			go func() {
+				time.Sleep(300 * time.Millisecond)
+				if restartWithID != nil {
+					restartWithID(cmd.ID)
+				} else if restartSimple != nil {
+					restartSimple()
+				}
+			}()
+		}
+		return
+	}
+
+	p.log().Info("监测端自更新执行完成（未配置自动重启）", "命令标识", cmd.ID)
+	if err := p.Rep.CompleteCommandWithDetails(cmd.ID, apitypes.CommandStatusSucceeded, apitypes.CommandStageCompleted, "升级完成", "", resJSON); err != nil {
+		p.log().Warn("回报升级成功结果失败", "命令标识", cmd.ID, "错误", err)
 	}
 }

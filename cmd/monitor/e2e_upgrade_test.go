@@ -122,20 +122,45 @@ func enqueueSelfUpdate(t *testing.T, serverURL, apiKey, machineID, targetVersion
 	return resp.CommandID
 }
 
-func waitCommandSucceeded(t *testing.T, st store.Store, cmdID string, timeout time.Duration) {
+func waitCommandStage(t *testing.T, st store.Store, cmdID, wantStage string, timeout time.Duration) apitypes.MachineCommand {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		cmd, err := st.GetCommand(cmdID)
+		if err == nil && cmd.Stage == wantStage {
+			return cmd
+		}
+		if err == nil && apitypes.CommandTerminal(cmd.Status) && cmd.Stage != wantStage {
+			t.Fatalf("command %s ended early with status=%s stage=%s err=%s", cmdID, cmd.Status, cmd.Stage, cmd.ErrorMessage)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	cmd, _ := st.GetCommand(cmdID)
+	t.Fatalf("timeout waiting for command %s stage=%s; last=%+v", cmdID, wantStage, cmd)
+	return apitypes.MachineCommand{}
+}
+
+func waitCommandTerminalStatus(t *testing.T, st store.Store, cmdID, wantStatus string, timeout time.Duration) apitypes.MachineCommand {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		cmd, err := st.GetCommand(cmdID)
 		if err == nil && apitypes.CommandTerminal(cmd.Status) {
-			if cmd.Status != apitypes.CommandStatusSucceeded {
-				t.Fatalf("command %s finished with status=%s err=%s", cmdID, cmd.Status, cmd.ErrorMessage)
+			if cmd.Status != wantStatus {
+				t.Fatalf("command %s finished with status=%s want=%s stage=%s err=%s", cmdID, cmd.Status, wantStatus, cmd.Stage, cmd.ErrorMessage)
 			}
-			return
+			return cmd
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatalf("timeout waiting for command %s", cmdID)
+	cmd, _ := st.GetCommand(cmdID)
+	t.Fatalf("timeout waiting for command %s status=%s; last=%+v", cmdID, wantStatus, cmd)
+	return apitypes.MachineCommand{}
+}
+
+func waitCommandSucceeded(t *testing.T, st store.Store, cmdID string, timeout time.Duration) {
+	t.Helper()
+	waitCommandTerminalStatus(t, st, cmdID, apitypes.CommandStatusSucceeded, timeout)
 }
 
 func patchIsolatedMonitorConfig(t *testing.T, cfgPath string) {
@@ -319,9 +344,12 @@ func TestE2EPairingAndSelfUpdateRealProcesses(t *testing.T) {
 		t.Cleanup(func() { killPIDBestEffort(proc1.Process.Pid) })
 		waitForMachineVersion(t, st, "e2e-supervised", "v0.0.1-e2e", 10*time.Second)
 
-		// 2. 下发 self_update：受托管进程必须正常退出 0（不自行拉起双进程）。
+		// 2. 下发 self_update：受托管进程完成预检和替换后进入 awaiting_online，并正常退出 0（不自行拉起双进程）。
 		cmdID := enqueueSelfUpdate(t, ts.URL, apiKey, "e2e-supervised", "v0.0.2-e2e")
-		waitCommandSucceeded(t, st, cmdID, 15*time.Second)
+		awaitCmd := waitCommandStage(t, st, cmdID, apitypes.CommandStageAwaitingOnline, 15*time.Second)
+		if awaitCmd.Status != apitypes.CommandStatusRunning {
+			t.Fatalf("expected running while awaiting_online, got %+v", awaitCmd)
+		}
 
 		exited := make(chan error, 1)
 		go func() { exited <- proc1.Wait() }()
@@ -334,7 +362,12 @@ func TestE2EPairingAndSelfUpdateRealProcesses(t *testing.T) {
 			t.Fatalf("timeout waiting for supervised monitor exit")
 		}
 
-		// 3. 模拟托管器（systemd / 桌面客户端）重新拉起同一路径，应立即上报 v0.0.2-e2e。
+		// 新版本尚未拉起前，备份与升级标记必须保留（延迟清理防失联）。
+		if _, err := os.Stat(runExe + ".bak"); err != nil {
+			t.Fatalf("expected .bak to remain before new monitor reports healthy: %v", err)
+		}
+
+		// 3. 模拟托管器（systemd / 桌面客户端）重新拉起同一路径，应立即上报 v0.0.2-e2e 并触发服务端确认完成。
 		proc2 := exec.Command(runExe, "-config", cfgPath)
 		proc2.Env = filteredEnv(map[string]string{
 			monitor.EnvSupervised: "1",
@@ -344,6 +377,151 @@ func TestE2EPairingAndSelfUpdateRealProcesses(t *testing.T) {
 		}
 		t.Cleanup(func() { killPIDBestEffort(proc2.Process.Pid) })
 
+		waitCommandSucceeded(t, st, cmdID, 15*time.Second)
 		waitForMachineVersion(t, st, "e2e-supervised", "v0.0.2-e2e", 10*time.Second)
+		// 新版健康上报后应清理 .bak 与 .upgrade.json
+		cleanDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(cleanDeadline) {
+			_, bakErr := os.Stat(runExe + ".bak")
+			_, markErr := os.Stat(monitor.UpgradeMarkerPath(runExe))
+			if os.IsNotExist(bakErr) && os.IsNotExist(markErr) {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if _, err := os.Stat(runExe + ".bak"); !os.IsNotExist(err) {
+			t.Fatalf("expected .bak cleaned after healthy startup")
+		}
 	})
+
+	t.Run("preflight_rejects_broken_binary_without_disconnect", func(t *testing.T) {
+		badRelDir := t.TempDir()
+		badCacheDir := t.TempDir()
+		badBytes := []byte("NOT-A-VALID-BINARY-PAYLOAD\n")
+		badSum := sha256.Sum256(badBytes)
+		badHex := hex.EncodeToString(badSum[:])
+		_ = os.WriteFile(filepath.Join(badRelDir, "latest.json"), []byte(`{"tag":"v0.0.3-broken"}`), 0o644)
+		_ = os.WriteFile(filepath.Join(badRelDir, assetName), badBytes, 0o755)
+		_ = os.WriteFile(filepath.Join(badRelDir, "sha256sums.txt"), []byte(badHex+"  "+assetName+"\n"), 0o644)
+
+		badStore := store.NewMemory(50)
+		badSrv := &server.Server{
+			Key:             apiKey,
+			Store:           badStore,
+			Hub:             server.NewHub(),
+			ReleaseBaseURL:  badRelDir,
+			ReleaseCacheDir: badCacheDir,
+		}
+		badTS := httptest.NewServer(badSrv.Routes())
+		defer badTS.Close()
+
+		workDir := t.TempDir()
+		runExe := filepath.Join(workDir, "agent-status-monitor"+ext)
+		cfgPath := filepath.Join(workDir, "monitor.json")
+		copyFileExec(t, binV1, runExe)
+		rawCfg, _ := json.Marshal(map[string]interface{}{
+			"server_url":   badTS.URL,
+			"key":          apiKey,
+			"machine_id":   "e2e-preflight",
+			"machine_name": "E2E-Preflight",
+			"platform":     runtime.GOOS,
+		})
+		_ = os.WriteFile(cfgPath, rawCfg, 0o600)
+		patchIsolatedMonitorConfig(t, cfgPath)
+
+		proc := exec.Command(runExe, "-config", cfgPath)
+		proc.Env = filteredEnv(nil)
+		if err := proc.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { killPIDBestEffort(proc.Process.Pid) })
+
+		waitForMachineVersion(t, badStore, "e2e-preflight", "v0.0.1-e2e", 10*time.Second)
+
+		cmdID := enqueueSelfUpdate(t, badTS.URL, apiKey, "e2e-preflight", "v0.0.3-broken")
+		failed := waitCommandTerminalStatus(t, badStore, cmdID, apitypes.CommandStatusFailed, 15*time.Second)
+		if failed.Stage != apitypes.CommandStageVerifying {
+			t.Fatalf("expected failed at verifying stage, got %+v", failed)
+		}
+		// 原程序未被替换，设备保持在线
+		gotBytes, _ := os.ReadFile(runExe)
+		v1Bytes, _ := os.ReadFile(binV1)
+		if !bytes.Equal(gotBytes, v1Bytes) {
+			t.Fatalf("original binary was modified despite preflight failure")
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("standalone_auto_rollback_on_new_binary_startup_crash", func(t *testing.T) {
+			// 构造一个“能通过 -self-check，但真正启动立刻崩溃”的故障新版，验证独立模式自动回滚且不失联。
+			crashRelDir := t.TempDir()
+			crashCacheDir := t.TempDir()
+			crashScript := []byte("#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-self-check\" ]; then\n    echo '{\"ok\":true}'\n    exit 0\n  fi\ndone\nexit 17\n")
+			crashSum := sha256.Sum256(crashScript)
+			crashHex := hex.EncodeToString(crashSum[:])
+			_ = os.WriteFile(filepath.Join(crashRelDir, "latest.json"), []byte(`{"tag":"v0.0.4-crash"}`), 0o644)
+			_ = os.WriteFile(filepath.Join(crashRelDir, assetName), crashScript, 0o755)
+			_ = os.WriteFile(filepath.Join(crashRelDir, "sha256sums.txt"), []byte(crashHex+"  "+assetName+"\n"), 0o644)
+
+			rbStore := store.NewMemory(50)
+			rbSrv := &server.Server{
+				Key:             apiKey,
+				Store:           rbStore,
+				Hub:             server.NewHub(),
+				ReleaseBaseURL:  crashRelDir,
+				ReleaseCacheDir: crashCacheDir,
+			}
+			rbTS := httptest.NewServer(rbSrv.Routes())
+			defer rbTS.Close()
+
+			workDir := t.TempDir()
+			runExe := filepath.Join(workDir, "agent-status-monitor"+ext)
+			cfgPath := filepath.Join(workDir, "monitor.json")
+			pidFile := filepath.Join(workDir, "monitor.pid")
+			copyFileExec(t, binV1, runExe)
+			rawCfg, _ := json.Marshal(map[string]interface{}{
+				"server_url":   rbTS.URL,
+				"key":          apiKey,
+				"machine_id":   "e2e-rollback",
+				"machine_name": "E2E-Rollback",
+				"platform":     runtime.GOOS,
+			})
+			_ = os.WriteFile(cfgPath, rawCfg, 0o600)
+			patchIsolatedMonitorConfig(t, cfgPath)
+
+			proc := exec.Command(runExe, "-config", cfgPath)
+			proc.Env = filteredEnv(map[string]string{
+				monitor.EnvPIDFile:                 pidFile,
+				monitor.EnvUpgradeVerifyTimeoutSec: "5",
+			})
+			if err := proc.Start(); err != nil {
+				t.Fatal(err)
+			}
+			pid1 := proc.Process.Pid
+			t.Cleanup(func() {
+				killPIDBestEffort(pid1)
+				if raw, err := os.ReadFile(pidFile); err == nil {
+					if pid2, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
+						killPIDBestEffort(pid2)
+					}
+				}
+			})
+
+			waitForMachineVersion(t, rbStore, "e2e-rollback", "v0.0.1-e2e", 10*time.Second)
+
+			cmdID := enqueueSelfUpdate(t, rbTS.URL, apiKey, "e2e-rollback", "v0.0.4-crash")
+			rbCmd := waitCommandTerminalStatus(t, rbStore, cmdID, apitypes.CommandStatusRolledBack, 20*time.Second)
+			if rbCmd.Stage != apitypes.CommandStageRolledBack {
+				t.Fatalf("expected rolled_back stage, got %+v", rbCmd)
+			}
+
+			// 旧进程应已还原旧版并重新拉起旧版进程，文件回到 binV1，且新拉起的旧版继续保持在线
+			v1Bytes, _ := os.ReadFile(binV1)
+			gotBytes, _ := os.ReadFile(runExe)
+			if !bytes.Equal(gotBytes, v1Bytes) {
+				t.Fatalf("expected binary restored to v1 after rollback")
+			}
+			waitForMachineVersion(t, rbStore, "e2e-rollback", "v0.0.1-e2e", 10*time.Second)
+		})
+	}
 }

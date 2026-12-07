@@ -14,27 +14,36 @@ import (
 )
 
 type fileCursor struct {
-	Offset     int64              `json:"offset"`
-	Size       int64              `json:"size"`
-	ModUnixNs  int64              `json:"mod_unix_ns,omitempty"`
-	WalSize    int64              `json:"wal_size,omitempty"`
-	WalModNs   int64              `json:"wal_mod_ns,omitempty"`
-	Watermark  int64              `json:"watermark,omitempty"`
-	Kind       string             `json:"kind,omitempty"`
-	LastModel  string             `json:"last_model,omitempty"`
-	LastCwd    string             `json:"last_cwd,omitempty"`
-	LastParent string             `json:"last_parent,omitempty"`
-	LastTotal  codexTotalBaseline `json:"last_total,omitempty"`
+	Offset       int64              `json:"offset"`
+	Size         int64              `json:"size"`
+	ModUnixNs    int64              `json:"mod_unix_ns,omitempty"`
+	WalSize      int64              `json:"wal_size,omitempty"`
+	WalModNs     int64              `json:"wal_mod_ns,omitempty"`
+	Watermark    int64              `json:"watermark,omitempty"`
+	Kind         string             `json:"kind,omitempty"`
+	LastModel    string             `json:"last_model,omitempty"`
+	LastCwd      string             `json:"last_cwd,omitempty"`
+	LastParent   string             `json:"last_parent,omitempty"`
+	LastTotal    codexTotalBaseline `json:"last_total,omitempty"`
+	ContextModNs int64              `json:"context_mod_ns,omitempty"`
+	ContextSize  int64              `json:"context_size,omitempty"`
 }
 
+const (
+	currentTimingBackfillVersion  = 1
+	currentContextBackfillVersion = 1
+)
+
 type usageState struct {
-	ServerURL          string                    `json:"server_url,omitempty"`
-	BackfillDone       bool                      `json:"backfill_done"`
-	LastDiscoverUnix   int64                     `json:"last_discover_unix,omitempty"`
-	CodexModelHealDone bool                      `json:"codex_model_heal_done,omitempty"`
-	Files              map[string]fileCursor     `json:"files"`
-	HermesTotals       map[string]hermesBaseline `json:"hermes_totals,omitempty"`
-	CumulativeTotals   map[string]hermesBaseline `json:"cumulative_totals,omitempty"`
+	ServerURL              string                    `json:"server_url,omitempty"`
+	BackfillDone           bool                      `json:"backfill_done"`
+	LastDiscoverUnix       int64                     `json:"last_discover_unix,omitempty"`
+	CodexModelHealDone     bool                      `json:"codex_model_heal_done,omitempty"`
+	TimingBackfillVersion  int                       `json:"timing_backfill_version,omitempty"`
+	ContextBackfillVersion int                       `json:"context_backfill_version,omitempty"`
+	Files                  map[string]fileCursor     `json:"files"`
+	HermesTotals           map[string]hermesBaseline `json:"hermes_totals,omitempty"`
+	CumulativeTotals       map[string]hermesBaseline `json:"cumulative_totals,omitempty"`
 }
 
 // UsageSyncer scans local Claude/Codex logs and reports usage events.
@@ -122,11 +131,12 @@ func (u *UsageSyncer) rebindServerIfNeeded() {
 		"原文件数", len(u.state.Files),
 	)
 	u.state = usageState{
-		ServerURL:        target,
-		BackfillDone:     false,
-		Files:            map[string]fileCursor{},
-		HermesTotals:     map[string]hermesBaseline{},
-		CumulativeTotals: map[string]hermesBaseline{},
+		ServerURL:             target,
+		BackfillDone:          false,
+		TimingBackfillVersion: currentTimingBackfillVersion,
+		Files:                 map[string]fileCursor{},
+		HermesTotals:          map[string]hermesBaseline{},
+		CumulativeTotals:      map[string]hermesBaseline{},
 	}
 }
 
@@ -212,6 +222,12 @@ func (u *UsageSyncer) SyncOnce() error {
 	if u.healCodexUnknownModels() {
 		dirty = true
 	}
+	if u.healTimingBackfill() {
+		dirty = true
+	}
+	if u.healContextBackfill() {
+		dirty = true
+	}
 	doDiscover := u.shouldDiscover(now)
 
 	if doDiscover {
@@ -223,6 +239,9 @@ func (u *UsageSyncer) SyncOnce() error {
 	}
 
 	var batch []apitypes.UsageEvent
+	var patchBatch []apitypes.UsageTimingPatch
+	var ctxBatch []apitypes.SessionContextBreakdown
+	ctxCutoff := now.Add(-contextSnapshotActiveWindow)
 	// pending holds file advances that must not stick if their events fail to upload.
 	type pendingAdvance struct {
 		path   string
@@ -253,11 +272,17 @@ func (u *UsageSyncer) SyncOnce() error {
 	}
 
 	flush := func(force bool) error {
-		if len(batch) == 0 {
+		if len(batch) == 0 && len(patchBatch) == 0 && len(ctxBatch) == 0 {
 			return nil
 		}
-		if !force && len(batch) < 400 {
+		if !force && len(batch) < 400 && len(patchBatch) < 400 && len(ctxBatch) < 200 {
 			return nil
+		}
+		if len(batch) > 0 && len(patchBatch) > 0 {
+			patchBatch = bindTimingPatchesToEvents(batch, patchBatch)
+		}
+		if len(ctxBatch) > 1 {
+			ctxBatch = dedupeContextSnapshots(ctxBatch)
 		}
 		for len(batch) > 0 {
 			n := 500
@@ -268,6 +293,30 @@ func (u *UsageSyncer) SyncOnce() error {
 			batch = batch[n:]
 			if err := u.Rep.ReportUsage(chunk); err != nil {
 				batch = append(chunk, batch...)
+				return err
+			}
+		}
+		for len(patchBatch) > 0 {
+			n := 500
+			if n > len(patchBatch) {
+				n = len(patchBatch)
+			}
+			pchunk := patchBatch[:n]
+			patchBatch = patchBatch[n:]
+			if err := u.Rep.ReportUsageWithPatches(nil, pchunk); err != nil {
+				patchBatch = append(pchunk, patchBatch...)
+				return err
+			}
+		}
+		for len(ctxBatch) > 0 {
+			n := 500
+			if n > len(ctxBatch) {
+				n = len(ctxBatch)
+			}
+			cchunk := ctxBatch[:n]
+			ctxBatch = ctxBatch[n:]
+			if err := u.Rep.ReportUsageFull(nil, nil, cchunk); err != nil {
+				ctxBatch = append(cchunk, ctxBatch...)
 				return err
 			}
 		}
@@ -314,7 +363,11 @@ func (u *UsageSyncer) SyncOnce() error {
 				dirty = true
 				continue
 			}
-			if cur.Size == size && cur.ModUnixNs == modNs && cur.WalSize == walSize && cur.WalModNs == walModNs && cur.ModUnixNs != 0 {
+			dbSigMod := maxInt64(modNs, walModNs)
+			dbSigSize := size + walSize
+			usageUnchanged := cur.Size == size && cur.ModUnixNs == modNs && cur.WalSize == walSize && cur.WalModNs == walModNs && cur.ModUnixNs != 0
+			needCtx := supportsContextBreakdownKind(kind) && (cur.ContextModNs != dbSigMod || cur.ContextSize != dbSigSize)
+			if usageUnchanged && !needCtx {
 				continue
 			}
 			var events []apitypes.UsageEvent
@@ -322,43 +375,52 @@ func (u *UsageSyncer) SyncOnce() error {
 			var hermesDelta map[string]hermesBaseline
 			var cumDelta map[string]hermesBaseline
 			var parseErr error
-			switch kind {
-			case "opencode-db":
-				events, newWM, parseErr = ParseOpenCodeSQLite(path, cur.Watermark)
-			case "kilo-db":
-				events, newWM, parseErr = ParseOpenCodeSchemaSQLite(path, "kilo", cur.Watermark)
-			case "zcode-db":
-				events, newWM, parseErr = ParseOpenCodeSchemaSQLite(path, "zcode", cur.Watermark)
-			case "copilot-db":
-				if copilotTurns == nil {
-					copilotTurns = u.buildCopilotTurnIndexFromState()
+			if !usageUnchanged {
+				switch kind {
+				case "opencode-db":
+					events, newWM, parseErr = ParseOpenCodeSQLite(path, cur.Watermark)
+				case "kilo-db":
+					events, newWM, parseErr = ParseOpenCodeSchemaSQLite(path, "kilo", cur.Watermark)
+				case "zcode-db":
+					events, newWM, parseErr = ParseOpenCodeSchemaSQLite(path, "zcode", cur.Watermark)
+				case "copilot-db":
+					if copilotTurns == nil {
+						copilotTurns = u.buildCopilotTurnIndexFromState()
+					}
+					events, newWM, parseErr = ParseCopilotSessionStoreDB(path, cur.Watermark, copilotTurns)
+				case "openclaw-db":
+					events, newWM, parseErr = ParseOpenClawSQLite(path, cur.Watermark)
+				case "hermes-db":
+					events, hermesDelta, parseErr = ParseHermesSQLite(path, u.state.HermesTotals)
+				case "goose-db":
+					events, newWM, cumDelta, parseErr = ParseGooseSQLite(path, cur.Watermark, u.state.CumulativeTotals)
+				case "zed-db":
+					events, cumDelta, parseErr = ParseZedSQLite(path, u.state.CumulativeTotals)
+				case "kiro-db":
+					events, parseErr = ParseKiroSQLite(path)
 				}
-				events, newWM, parseErr = ParseCopilotSessionStoreDB(path, cur.Watermark, copilotTurns)
-			case "openclaw-db":
-				events, newWM, parseErr = ParseOpenClawSQLite(path, cur.Watermark)
-			case "hermes-db":
-				events, hermesDelta, parseErr = ParseHermesSQLite(path, u.state.HermesTotals)
-			case "goose-db":
-				events, newWM, cumDelta, parseErr = ParseGooseSQLite(path, cur.Watermark, u.state.CumulativeTotals)
-			case "zed-db":
-				events, cumDelta, parseErr = ParseZedSQLite(path, u.state.CumulativeTotals)
-			case "kiro-db":
-				events, parseErr = ParseKiroSQLite(path)
+				if parseErr != nil {
+					u.Logger.Warn("解析数据库用量日志失败", "类型", kind, "路径", path, "错误", parseErr)
+					continue
+				}
 			}
-			if parseErr != nil {
-				u.Logger.Warn("解析数据库用量日志失败", "类型", kind, "路径", path, "错误", parseErr)
-				continue
+			var ctxSnaps []apitypes.SessionContextBreakdown
+			if needCtx {
+				ctxSnaps = extractContextSnapshotsForPath(kind, path, ctxCutoff)
 			}
 			next := fileCursor{
-				Size:      size,
-				ModUnixNs: modNs,
-				WalSize:   walSize,
-				WalModNs:  walModNs,
-				Watermark: newWM,
-				Kind:      kind,
+				Size:         size,
+				ModUnixNs:    modNs,
+				WalSize:      walSize,
+				WalModNs:     walModNs,
+				Watermark:    newWM,
+				Kind:         kind,
+				ContextModNs: dbSigMod,
+				ContextSize:  dbSigSize,
 			}
-			if len(events) > 0 {
+			if len(events) > 0 || len(ctxSnaps) > 0 {
 				batch = append(batch, events...)
+				ctxBatch = append(ctxBatch, ctxSnaps...)
 				pending = append(pending, pendingAdvance{path: path, cur: next, hermes: hermesDelta, cum: cumDelta})
 				if err := flush(false); err != nil {
 					u.state.BackfillDone = false
@@ -387,57 +449,71 @@ func (u *UsageSyncer) SyncOnce() error {
 
 		if isFullRescanUsageKind(kind) {
 			modNs := info.ModTime().UnixNano()
-			if cur.Size == info.Size() && cur.ModUnixNs == modNs && cur.ModUnixNs != 0 {
+			usageUnchanged := cur.Size == info.Size() && cur.ModUnixNs == modNs && cur.ModUnixNs != 0
+			isRecent := info.ModTime().UTC().After(ctxCutoff)
+			needCtx := supportsContextBreakdownKind(kind) && isRecent && (cur.ContextModNs != modNs || cur.ContextSize != info.Size())
+			if usageUnchanged && !needCtx {
 				continue
 			}
 			var events []apitypes.UsageEvent
 			var cumDelta map[string]hermesBaseline
 			var parseErr error
-			switch kind {
-			case "opencode-json":
-				events, parseErr = ParseOpenCodeLegacyJSON(path)
-			case "gemini-json":
-				events, parseErr = ParseGeminiSessionJSON(path)
-			case "dsh":
-				events, parseErr = ParseDSHUsageFile(path)
-			case "copilot-state":
-				events, parseErr = ParseCopilotSessionStateFile(path)
-				if parseErr == nil && len(events) > 0 {
-					if copilotTurns == nil {
-						copilotTurns = newCopilotTurnIndex()
+			if !usageUnchanged {
+				switch kind {
+				case "opencode-json":
+					events, parseErr = ParseOpenCodeLegacyJSON(path)
+				case "gemini-json":
+					events, parseErr = ParseGeminiSessionJSON(path)
+				case "dsh":
+					events, parseErr = ParseDSHUsageFile(path)
+				case "copilot-state":
+					events, parseErr = ParseCopilotSessionStateFile(path)
+					if parseErr == nil && len(events) > 0 {
+						if copilotTurns == nil {
+							copilotTurns = newCopilotTurnIndex()
+						}
+						for _, ev := range events {
+							copilotTurns.add(ev.SessionID, ev.OccurredAt.UnixMilli())
+						}
 					}
-					for _, ev := range events {
-						copilotTurns.add(ev.SessionID, ev.OccurredAt.UnixMilli())
-					}
+				case "cline-ui":
+					events, parseErr = ParseClineVSCodeUIMessages(path, "cline")
+				case "roo-ui":
+					events, parseErr = ParseClineVSCodeUIMessages(path, "roo")
+				case "kilo-ui":
+					events, parseErr = ParseClineVSCodeUIMessages(path, "kilo")
+				case "cline-cli":
+					events, parseErr = ParseClineCLIMessages(path)
+				case "amp":
+					events, parseErr = ParseAmpThreadFile(path)
+				case "droid":
+					events, cumDelta, parseErr = ParseDroidSettingsFile(path, u.state.CumulativeTotals)
+				case "kiro-cli":
+					events, parseErr = ParseKiroCLISessionJSON(path)
+				case "grok-updates":
+					events, parseErr = ParseGrokUpdatesFile(path)
 				}
-			case "cline-ui":
-				events, parseErr = ParseClineVSCodeUIMessages(path, "cline")
-			case "roo-ui":
-				events, parseErr = ParseClineVSCodeUIMessages(path, "roo")
-			case "kilo-ui":
-				events, parseErr = ParseClineVSCodeUIMessages(path, "kilo")
-			case "cline-cli":
-				events, parseErr = ParseClineCLIMessages(path)
-			case "amp":
-				events, parseErr = ParseAmpThreadFile(path)
-			case "droid":
-				events, cumDelta, parseErr = ParseDroidSettingsFile(path, u.state.CumulativeTotals)
-			case "kiro-cli":
-				events, parseErr = ParseKiroCLISessionJSON(path)
-			case "grok-updates":
-				events, parseErr = ParseGrokUpdatesFile(path)
+				if parseErr != nil {
+					u.Logger.Warn("解析用量日志失败", "类型", kind, "路径", path, "错误", parseErr)
+					continue
+				}
 			}
-			if parseErr != nil {
-				u.Logger.Warn("解析用量日志失败", "类型", kind, "路径", path, "错误", parseErr)
-				continue
+			var ctxSnaps []apitypes.SessionContextBreakdown
+			ctxModNext, ctxSizeNext := cur.ContextModNs, cur.ContextSize
+			if supportsContextBreakdownKind(kind) && (needCtx || len(events) > 0) && (isRecent || len(events) > 0) {
+				ctxSnaps = extractContextSnapshotsForPath(kind, path, ctxCutoff)
+				ctxModNext, ctxSizeNext = modNs, info.Size()
 			}
 			next := fileCursor{
-				Size:      info.Size(),
-				ModUnixNs: modNs,
-				Kind:      kind,
+				Size:         info.Size(),
+				ModUnixNs:    modNs,
+				Kind:         kind,
+				ContextModNs: ctxModNext,
+				ContextSize:  ctxSizeNext,
 			}
-			if len(events) > 0 {
+			if len(events) > 0 || len(ctxSnaps) > 0 {
 				batch = append(batch, events...)
+				ctxBatch = append(ctxBatch, ctxSnaps...)
 				pending = append(pending, pendingAdvance{path: path, cur: next, cum: cumDelta})
 				if err := flush(false); err != nil {
 					u.state.BackfillDone = false
@@ -461,12 +537,71 @@ func (u *UsageSyncer) SyncOnce() error {
 			dirty = true
 		}
 
-		// Fully caught up and size stable: no open, no parse.
+		ctxSigMod, ctxSigSize := contextSignatureForFile(kind, path, info)
+		isRecentFile := time.Unix(0, ctxSigMod).UTC().After(ctxCutoff)
+		needCtxOnly := supportsContextBreakdownKind(kind) && isRecentFile && (cur.ContextModNs != ctxSigMod || cur.ContextSize != ctxSigSize)
+
+		// Fully caught up and size stable: no open, no parse (unless context snapshot needs refresh).
 		if info.Size() == cur.Offset {
-			if cur.Size != info.Size() || cur.Kind == "" {
+			if needCtxOnly {
+				if snaps := extractContextSnapshotsForPath(kind, path, ctxCutoff); len(snaps) > 0 {
+					cur.Size = info.Size()
+					cur.Kind = kind
+					cur.ContextModNs = ctxSigMod
+					cur.ContextSize = ctxSigSize
+					ctxBatch = append(ctxBatch, snaps...)
+					pending = append(pending, pendingAdvance{path: path, cur: cur})
+					if err := flush(false); err != nil {
+						u.state.BackfillDone = false
+						if dirty {
+							if saveErr := u.save(); saveErr != nil {
+								u.Logger.Warn("保存用量游标失败", "错误", saveErr)
+							}
+						}
+						return err
+					}
+					continue
+				}
+				cur.ContextModNs = ctxSigMod
+				cur.ContextSize = ctxSigSize
+				dirty = true
+			}
+			if cur.Size != info.Size() || cur.Kind == "" || cur.ContextModNs != ctxSigMod {
 				cur.Size = info.Size()
 				cur.Kind = kind
 				u.state.Files[path] = cur
+				dirty = true
+			}
+			continue
+		}
+
+		// 可选本地 OTel 遥测导出文件：只抽取计时补丁，绑定到既有调用事件，严防双计。
+		if strings.HasPrefix(kind, "otel-") {
+			otelAgent := usageKindAgent(kind)
+			patches, newOff, pErr := ParseOtelTimingFile(path, otelAgent, cur.Offset)
+			if pErr != nil {
+				u.Logger.Warn("解析本地遥测日志失败", "类型", kind, "路径", path, "错误", pErr)
+				continue
+			}
+			next := fileCursor{
+				Offset: newOff,
+				Size:   info.Size(),
+				Kind:   kind,
+			}
+			if len(patches) > 0 {
+				patchBatch = append(patchBatch, patches...)
+				pending = append(pending, pendingAdvance{path: path, cur: next})
+				if err := flush(false); err != nil {
+					u.state.BackfillDone = false
+					if dirty {
+						if saveErr := u.save(); saveErr != nil {
+							u.Logger.Warn("保存用量游标失败", "错误", saveErr)
+						}
+					}
+					return err
+				}
+			} else {
+				u.state.Files[path] = next
 				dirty = true
 			}
 			continue
@@ -548,17 +683,26 @@ func (u *UsageSyncer) SyncOnce() error {
 			u.Logger.Warn("解析用量日志失败", "类型", kind, "路径", path, "错误", err)
 			continue
 		}
-		next := fileCursor{
-			Offset:     newOff,
-			Size:       info.Size(),
-			Kind:       kind,
-			LastModel:  lastModel,
-			LastCwd:    lastCwd,
-			LastParent: lastParent,
-			LastTotal:  lastTotal,
+		var ctxSnaps []apitypes.SessionContextBreakdown
+		ctxModNext, ctxSizeNext := cur.ContextModNs, cur.ContextSize
+		if supportsContextBreakdownKind(kind) && (isRecentFile || len(events) > 0) {
+			ctxSnaps = extractContextSnapshotsForPath(kind, path, ctxCutoff)
+			ctxModNext, ctxSizeNext = ctxSigMod, ctxSigSize
 		}
-		if len(events) > 0 {
+		next := fileCursor{
+			Offset:       newOff,
+			Size:         info.Size(),
+			Kind:         kind,
+			LastModel:    lastModel,
+			LastCwd:      lastCwd,
+			LastParent:   lastParent,
+			LastTotal:    lastTotal,
+			ContextModNs: ctxModNext,
+			ContextSize:  ctxSizeNext,
+		}
+		if len(events) > 0 || len(ctxSnaps) > 0 {
 			batch = append(batch, events...)
+			ctxBatch = append(ctxBatch, ctxSnaps...)
 			pending = append(pending, pendingAdvance{path: path, cur: next})
 			if err := flush(false); err != nil {
 				// Keep successful progress; never mark backfill complete on failure.
@@ -628,6 +772,81 @@ func (u *UsageSyncer) healCodexUnknownModels() bool {
 	return true
 }
 
+// healTimingBackfill 在版本升级后自动一次性重扫支持首字延时与流式耗时的渠道文件，回填老记录。
+func (u *UsageSyncer) healTimingBackfill() bool {
+	if u.state.TimingBackfillVersion >= currentTimingBackfillVersion {
+		return false
+	}
+	resetCount := 0
+	for path, cur := range u.state.Files {
+		kind := usageKindOrInfer(cur.Kind, path)
+		switch kind {
+		case "antigravity", "dsh", "kiro-db", "kiro-cli", "omp", "omo", "codex", "copilot-otel":
+			u.state.Files[path] = fileCursor{Kind: kind}
+			resetCount++
+		}
+	}
+	u.state.TimingBackfillVersion = currentTimingBackfillVersion
+	if resetCount > 0 && u.Logger != nil {
+		u.Logger.Info("用量回填：升级计时解析能力，自动一次性重扫相关渠道日志", "文件数", resetCount)
+	}
+	return true
+}
+
+// healContextBackfill 在版本升级后为近期活跃会话一次性生成上下文窗口构成快照，不重扫历史用量事件。
+func (u *UsageSyncer) healContextBackfill() bool {
+	if u.state.ContextBackfillVersion >= currentContextBackfillVersion {
+		return false
+	}
+	for path, cur := range u.state.Files {
+		cur.ContextModNs = 0
+		cur.ContextSize = 0
+		u.state.Files[path] = cur
+	}
+	u.state.ContextBackfillVersion = currentContextBackfillVersion
+	return true
+}
+
+func maxInt64(a, b int64) int64 {
+	if b > a {
+		return b
+	}
+	return a
+}
+
+// contextSignatureForFile 计算单文件上下文快照变更签名；Antigravity 同时纳入同级 conversations/<id>.db 及其 WAL。
+func contextSignatureForFile(kind, path string, info os.FileInfo) (modNs, size int64) {
+	modNs = info.ModTime().UnixNano()
+	size = info.Size()
+	if kind == "antigravity" {
+		if dbPath := antigravityConvDBPath(path); dbPath != "" {
+			if ds, dm, ws, wm, ok := statWithWAL(dbPath); ok {
+				modNs = maxInt64(modNs, maxInt64(dm, wm))
+				size += ds + ws
+			}
+		}
+	}
+	return modNs, size
+}
+
+// dedupeContextSnapshots 按 (agent, session_id) 合并同批次快照，保留时间最新一条。
+func dedupeContextSnapshots(in []apitypes.SessionContextBreakdown) []apitypes.SessionContextBreakdown {
+	idxByKey := make(map[string]int, len(in))
+	out := make([]apitypes.SessionContextBreakdown, 0, len(in))
+	for _, snap := range in {
+		k := snap.Agent + "\x00" + snap.SessionID
+		if idx, exists := idxByKey[k]; exists {
+			if !snap.UpdatedAt.Before(out[idx].UpdatedAt) {
+				out[idx] = snap
+			}
+			continue
+		}
+		idxByKey[k] = len(out)
+		out = append(out, snap)
+	}
+	return out
+}
+
 // discoverFiles walks roots and registers new jsonl paths. Returns true if the map changed.
 func (u *UsageSyncer) discoverFiles() bool {
 	changed := false
@@ -636,7 +855,7 @@ func (u *UsageSyncer) discoverFiles() bool {
 	add := func(path, kind string) {
 		found[path] = struct{}{}
 		if cur, ok := u.state.Files[path]; ok {
-			if cur.Kind == "" {
+			if cur.Kind == "" || (cur.Kind == "copilot-otel" && kind == "otel-copilot") {
 				cur.Kind = kind
 				u.state.Files[path] = cur
 				changed = true
@@ -695,8 +914,14 @@ func (u *UsageSyncer) discoverFiles() bool {
 	for _, p := range cpDBs {
 		add(p, "copilot-db")
 	}
+	copilotHasPrimary := len(cpStates) > 0 || len(cpDBs) > 0
 	for _, p := range cpOTELs {
-		add(p, "copilot-otel")
+		if copilotHasPrimary {
+			// 已存在默认会话记录源时，Copilot OTel 仅做计时补丁，严防 Token 双计。
+			add(p, "otel-copilot")
+		} else {
+			add(p, "copilot-otel")
+		}
 	}
 	for _, p := range CollectKimiUsageFiles(u.Cfg.UsageRoots("kimi")) {
 		add(p, "kimi")
@@ -776,6 +1001,16 @@ func (u *UsageSyncer) discoverFiles() bool {
 		files, _ := CollectClaudeUsageFiles(root)
 		for _, p := range files {
 			add(p, "workbuddy")
+		}
+	}
+	// 可选本地 OTel 导出文件（自动探测各工具配置 + monitor.json 手动覆盖），仅做计时绑定
+	for otelAgent, otelPaths := range DiscoverLocalOtelFiles(u.Cfg) {
+		kind := "otel-" + otelAgent
+		for _, p := range otelPaths {
+			if _, exists := found[p]; exists {
+				continue
+			}
+			add(p, kind)
 		}
 	}
 
@@ -931,6 +1166,9 @@ func usageKindPriority(kind string) int {
 	if kind == "copilot-db" {
 		return 2
 	}
+	if strings.HasPrefix(kind, "otel-") {
+		return 3
+	}
 	return 1
 }
 
@@ -1034,6 +1272,9 @@ func usageKindAgent(kind string) string {
 	if kind == "" {
 		return ""
 	}
+	if strings.HasPrefix(kind, "otel-") {
+		return strings.TrimPrefix(kind, "otel-")
+	}
 	if i := strings.IndexByte(kind, '-'); i > 0 {
 		return kind[:i]
 	}
@@ -1047,6 +1288,7 @@ func usageKindOrInfer(kind, path string) string {
 		"gemini-json", "gemini-jsonl",
 		"dsh", "antigravity",
 		"copilot-state", "copilot-db", "copilot-otel",
+		"otel-qwen", "otel-gemini", "otel-codex", "otel-copilot", "otel-claude",
 		"kimi", "qwen",
 		"openclaw-db", "openclaw-jsonl",
 		"hermes-db",

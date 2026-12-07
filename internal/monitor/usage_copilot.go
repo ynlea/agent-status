@@ -517,7 +517,11 @@ func parseCopilotOTELLine(line, path string, lineStart int64, fallbackAt time.Ti
 		strField(attrs, "model"),
 		"unknown",
 	)
-	at := parseTimeField(rec, "timestamp")
+	durMs, ttftMs, streamMs, otelAt := extractOtelTimingFromMap(rec, attrs)
+	at := otelAt
+	if at.IsZero() {
+		at = parseTimeField(rec, "timestamp")
+	}
 	if at.IsZero() {
 		at = fallbackAt
 	}
@@ -534,6 +538,9 @@ func parseCopilotOTELLine(line, path string, lineStart int64, fallbackAt time.Ti
 		ReasoningTokens:  re,
 		CacheWriteTokens: cw,
 		CacheHitTokens:   cr,
+		DurationMs:       durMs,
+		TTFTMs:           ttftMs,
+		StreamingMs:      streamMs,
 	}, true
 }
 

@@ -199,6 +199,20 @@ func parsePiFamilyLineWithTurn(line, path, agent string, sessionID, lastModel, l
 	} else {
 		dedupeKey = agent + ":" + filepath.Base(path) + ":" + id
 	}
+	var durMs, ttftMs, streamMs int64
+	if msg != nil {
+		durMs = maxZero(firstInt64Field(msg, "duration", "durationMs", "duration_ms"))
+		ttftMs = maxZero(firstInt64Field(msg, "ttft", "ttftMs", "ttft_ms"))
+	}
+	if durMs == 0 {
+		durMs = maxZero(firstInt64Field(rec, "duration", "durationMs", "duration_ms"))
+	}
+	if ttftMs == 0 {
+		ttftMs = maxZero(firstInt64Field(rec, "ttft", "ttftMs", "ttft_ms"))
+	}
+	if durMs > 0 && ttftMs > 0 && durMs > ttftMs {
+		streamMs = durMs - ttftMs
+	}
 	return apitypes.UsageEvent{
 		DedupeKey:        dedupeKey,
 		Agent:            agent,
@@ -211,6 +225,9 @@ func parsePiFamilyLineWithTurn(line, path, agent string, sessionID, lastModel, l
 		ReasoningTokens:  re,
 		CacheWriteTokens: cw,
 		CacheHitTokens:   ch,
+		DurationMs:       durMs,
+		TTFTMs:           ttftMs,
+		StreamingMs:      streamMs,
 	}, false, true
 }
 
