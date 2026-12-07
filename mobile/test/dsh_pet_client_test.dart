@@ -139,6 +139,7 @@ void main() {
           dshPetTargetId: 'main',
         ),
         onOpenMainWindow: () async => openedMain++,
+        onFetchTodayUsage: () async => (tokens: 18500000, costUsd: 1.45),
         ensureConnection: (_) async => conn,
         stopRuntime: () async => log.add('STOP_RUNTIME'),
         clientFactory: (c) => DshPetClient(connection: c, client: mock),
@@ -146,12 +147,23 @@ void main() {
         enableMenuPolling: false,
       );
 
+      expect(sink.menuPollWaitMs, 5000);
       await sink.onActivate();
-      expect(log.any((e) => e.startsWith('POST /dsh-pet-7340/menu/item')), isTrue);
+      expect(
+        log.any((e) =>
+            e.startsWith('POST /dsh-pet-7340/menu/item') &&
+            e.contains('查看活跃会话') &&
+            e.contains('查询今日用量')),
+        isTrue,
+      );
 
       final workingSnap = DesktopPresentationSnapshot(
         connected: true,
-        primarySession: _petSession(id: 'w1', state: SessionState.working),
+        filteredSessions: [
+          _petSession(id: 'w1', state: SessionState.working, message: '重构插件层'),
+        ],
+        primarySession:
+            _petSession(id: 'w1', state: SessionState.working, message: '重构插件层'),
         onlineMachines: 2,
         workingSessions: 1,
         todayTokens: 50000,
@@ -164,7 +176,11 @@ void main() {
       // done 映射为 success，并在 doneAutoClearDuration 后自动 DELETE 清回空闲。
       final doneSnap = DesktopPresentationSnapshot(
         connected: true,
-        primarySession: _petSession(id: 'd1', state: SessionState.done),
+        filteredSessions: [
+          _petSession(id: 'd1', state: SessionState.done, message: '测试完成'),
+        ],
+        primarySession:
+            _petSession(id: 'd1', state: SessionState.done, message: '测试完成'),
         onlineMachines: 2,
         workingSessions: 0,
         doneSessions: 1,
@@ -195,10 +211,20 @@ void main() {
         isTrue,
       );
 
-      // 右键菜单：查看实时摘要 & 打开轻芽主窗口。
+      // 右键菜单：实时摘要 / 活跃会话 / 今日用量 / 打开主窗。
       await sink.handleMenuClick(DshPetSink.menuSummaryLabel, petId: 'main');
       expect(
         log.any((e) => e.contains('2 台在线 · 0 个进行中任务 · 50k')),
+        isTrue,
+      );
+      await sink.handleMenuClick(DshPetSink.menuSessionsLabel, petId: 'main');
+      expect(
+        log.any((e) => e.contains('当前活跃会话（1）') && e.contains('测试完成')),
+        isTrue,
+      );
+      await sink.handleMenuClick(DshPetSink.menuUsageLabel, petId: 'main');
+      expect(
+        log.any((e) => e.contains('今日真实用量：18.5M') && e.contains('1.45')),
         isTrue,
       );
       await sink.handleMenuClick(DshPetSink.menuOpenMainLabel);
@@ -210,6 +236,58 @@ void main() {
         isTrue,
       );
       expect(log.contains('STOP_RUNTIME'), isTrue);
+      await sink.dispose();
+    });
+
+    test('restarts menu poll loop cleanly after connection endpoint changes', () async {
+      var firedOnce = false;
+      var openedMain = 0;
+      var activePort = 41001;
+
+      final mock = MockClient((req) async {
+        if (req.url.path == '/dsh-pet-7340/menu/events') {
+          await Future<void>.delayed(const Duration(milliseconds: 15));
+          if (req.url.port == 41002 && !firedOnce) {
+            firedOnce = true;
+            return http.Response(
+              jsonEncode({
+                'ok': true,
+                'events': {DshPetSink.menuOpenMainLabel: 'main'},
+              }),
+              200,
+              headers: const {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(
+            jsonEncode({'ok': true, 'events': {}}),
+            200,
+            headers: const {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        return http.Response('{"ok":true}', 200);
+      });
+
+      final sink = DshPetSink(
+        getSettings: () => const AppSettings(
+          desktopPresenterMode: DesktopPresenterMode.dshPet,
+          dshPetTargetId: 'main',
+        ),
+        onOpenMainWindow: () async => openedMain++,
+        ensureConnection: (_) async => DshPetConnection(
+          baseUrl: 'http://127.0.0.1:$activePort',
+          token: 'tok',
+        ),
+        stopRuntime: () async {},
+        clientFactory: (c) => DshPetClient(connection: c, client: mock),
+        menuPollWaitMs: 50,
+        enableMenuPolling: true,
+      );
+
+      await sink.onActivate();
+      activePort = 41002;
+      await sink.onSnapshot(const DesktopPresentationSnapshot(connected: true));
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(openedMain, greaterThanOrEqualTo(1));
       await sink.dispose();
     });
   });

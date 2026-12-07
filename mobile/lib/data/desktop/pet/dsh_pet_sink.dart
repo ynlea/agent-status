@@ -11,30 +11,43 @@ import 'dsh_pet_runtime.dart';
 /// 通过本机鉴权 HTTP 契约，以三件套能力替代灵动岛：
 /// 1. 持续工作状态联动（`POST / DELETE /dsh-pet-7340/work-status`，40 码点截断，`done` 10 秒后自动回空闲）
 /// 2. 强提醒完整播报气泡（`POST /dsh-pet-7340/broadcast`，不加锁以免打断用户拖拽交互）
-/// 3. 右键快捷菜单（`POST /menu/item` + 长轮询 `GET /menu/events`：查看实时摘要 / 打开轻芽主窗口）
+/// 3. 右键快捷菜单（`POST /menu/item` + 长轮询 `GET /menu/events`：打开主窗 / 实时摘要 / 活跃会话 / 今日用量）
 class DshPetSink implements DesktopPresenterSink {
   DshPetSink({
     required AppSettings Function() getSettings,
     required Future<void> Function() onOpenMainWindow,
+    Future<({int? tokens, double? costUsd})?> Function()? onFetchTodayUsage,
     Future<DshPetConnection?> Function(AppSettings settings)? ensureConnection,
     Future<void> Function()? stopRuntime,
     DshPetClient Function(DshPetConnection connection)? clientFactory,
     this.doneAutoClearDuration = const Duration(seconds: 10),
-    this.menuPollWaitMs = 10000,
+    this.menuPollWaitMs = 5000,
     this.enableMenuPolling = true,
   })  : _getSettings = getSettings,
         _onOpenMainWindow = onOpenMainWindow,
+        _onFetchTodayUsage = onFetchTodayUsage,
         _ensureConnection = ensureConnection ??
             ((s) => DshPetRuntimeManager.instance.ensureStarted(s)),
         _stopRuntime = stopRuntime ?? (() => DshPetRuntimeManager.instance.stop()),
         _clientFactory = clientFactory ?? ((c) => DshPetClient(connection: c));
 
   static const String menuOwner = '轻芽';
-  static const String menuSummaryLabel = '查看实时摘要';
   static const String menuOpenMainLabel = '打开轻芽主窗口';
+  static const String menuSummaryLabel = '查看实时摘要';
+  static const String menuSessionsLabel = '查看活跃会话';
+  static const String menuUsageLabel = '查询今日用量';
+
+  static const List<String> menuLabels = <String>[
+    menuOpenMainLabel,
+    menuSummaryLabel,
+    menuSessionsLabel,
+    menuUsageLabel,
+  ];
 
   final AppSettings Function() _getSettings;
   final Future<void> Function() _onOpenMainWindow;
+  final Future<({int? tokens, double? costUsd})?> Function()?
+      _onFetchTodayUsage;
   final Future<DshPetConnection?> Function(AppSettings settings)
       _ensureConnection;
   final Future<void> Function() _stopRuntime;
@@ -48,7 +61,6 @@ class DshPetSink implements DesktopPresenterSink {
   DesktopPresentationSnapshot? _latestSnapshot;
   bool _active = false;
   bool _disposed = false;
-  bool _menuLoopRunning = false;
   int _menuLoopGen = 0;
 
   // 工作状态去重缓存：避免无变化重复发 HTTP 请求。
@@ -141,14 +153,59 @@ class DshPetSink implements DesktopPresenterSink {
     return _client;
   }
 
+  /// 格式化当前活跃会话列表为桌宠气泡文本（最多 4 条，超出显示余数）。
+  static String formatActiveSessionsBubble(
+    DesktopPresentationSnapshot? snapshot,
+  ) {
+    if (snapshot == null || snapshot.filteredSessions.isEmpty) {
+      return '当前暂无活跃会话';
+    }
+    final list = snapshot.filteredSessions;
+    const limit = 4;
+    final lines = <String>['当前活跃会话（${list.length}）'];
+    for (final s in list.take(limit)) {
+      final ann = IslandAnnouncement.fromSession(s);
+      final proj =
+          ann.projectLabel.isNotEmpty ? ann.projectLabel : ann.agentLabel;
+      final hint = ann.prompt == '（无提示词）' ? '' : ' · ${ann.prompt}';
+      final rawLine = '[${s.state.labelZh}] $proj$hint';
+      lines.add(DshPetClient.truncateTask(rawLine, maxCodePoints: 34));
+    }
+    if (list.length > limit) {
+      lines.add('…另有 ${list.length - limit} 个会话');
+    }
+    return lines.join('\n');
+  }
+
+  /// 格式化今日用量气泡文本。
+  static String formatTodayUsageBubble({
+    required int? tokens,
+    required double? costUsd,
+    required int onlineMachines,
+    required int workingSessions,
+  }) {
+    final tokenText = IslandViewModel.formatLiveTokens(tokens);
+    final costLine = costUsd != null && costUsd > 0
+        ? '预估费用：\$${costUsd.toStringAsFixed(2)}'
+        : null;
+    final lines = <String>[
+      '今日真实用量：$tokenText',
+      if (costLine != null) costLine,
+      '$onlineMachines 台在线 · $workingSessions 个进行中任务',
+    ];
+    return lines.join('\n');
+  }
+
   Future<void> _registerMenus(DshPetClient client) async {
     await client.registerMenuItems(
       owner: menuOwner,
-      labels: const [menuSummaryLabel, menuOpenMainLabel],
+      labels: menuLabels,
     );
   }
 
   void _disposeClient() {
+    // 递增代次，确保旧连接上的长轮询立即终止，新连接总能启动新的轮询循环。
+    _menuLoopGen++;
     _client?.close();
     _client = null;
     _activeConn = null;
@@ -304,55 +361,96 @@ class DshPetSink implements DesktopPresenterSink {
       await _onOpenMainWindow();
       return;
     }
+    final client = _client;
+    if (client == null) return;
+    final targetPet = (petId != null && petId.trim().isNotEmpty)
+        ? petId.trim()
+        : _targetPetId();
+
+    // 若当前停在 success/error 终态工作气泡，先清掉终态槽，避免上游气泡优先级挡住用户主动查询。
+    if (_lastWorkState == DshPetWorkState.success ||
+        _lastWorkState == DshPetWorkState.error) {
+      _doneClearTimer?.cancel();
+      if (await client.clearWorkStatus()) {
+        _workCleared = true;
+        _lastWorkState = null;
+        _lastWorkTask = null;
+      }
+    }
+
     if (label == menuSummaryLabel) {
-      final client = _client;
-      if (client == null) return;
-      final summary = _latestSnapshot?.liveSummaryLine ?? '暂无在线会话数据';
+      final snap = _latestSnapshot;
+      final base = snap?.liveSummaryLine ?? '暂无在线会话数据';
+      final cost = snap?.todayCostUsd;
+      final text = (cost != null && cost > 0)
+          ? '$base\n今日预估：\$${cost.toStringAsFixed(2)}'
+          : base;
       await client.broadcast(
-        petId: (petId != null && petId.trim().isNotEmpty)
-            ? petId.trim()
-            : _targetPetId(),
-        text: summary,
+        petId: targetPet,
+        text: text,
         durationMs: 8000,
+        anim: false,
+      );
+      return;
+    }
+
+    if (label == menuSessionsLabel) {
+      await client.broadcast(
+        petId: targetPet,
+        text: formatActiveSessionsBubble(_latestSnapshot),
+        durationMs: 10000,
+        anim: false,
+      );
+      return;
+    }
+
+    if (label == menuUsageLabel) {
+      final fetch = _onFetchTodayUsage;
+      final fresh = fetch == null
+          ? null
+          : await fetch().catchError((_) => null);
+      final snap = _latestSnapshot;
+      final text = formatTodayUsageBubble(
+        tokens: fresh?.tokens ?? snap?.todayTokens,
+        costUsd: fresh?.costUsd ?? snap?.todayCostUsd,
+        onlineMachines: snap?.onlineMachines ?? 0,
+        workingSessions: snap?.workingSessions ?? 0,
+      );
+      await client.broadcast(
+        petId: targetPet,
+        text: text,
+        durationMs: 9000,
         anim: false,
       );
     }
   }
 
   void _startMenuPollLoop() {
-    if (_menuLoopRunning) return;
     final gen = ++_menuLoopGen;
-    _menuLoopRunning = true;
     unawaited(() async {
       var failStreak = 0;
-      try {
-        while (!_disposed && _active && gen == _menuLoopGen) {
-          final client = _client;
-          if (client == null) break;
-          final res = await client.pollMenuEvents(
-            owner: menuOwner,
-            waitMs: menuPollWaitMs,
-          );
-          if (_disposed || !_active || gen != _menuLoopGen) break;
-          if (res.needsReregister) {
-            await _registerMenus(client);
-            failStreak = 0;
-            continue;
-          }
-          if (!res.ok) {
-            failStreak++;
-            final backoffSec = failStreak.clamp(1, 5);
-            await Future<void>.delayed(Duration(seconds: backoffSec));
-            continue;
-          }
+      while (!_disposed && _active && gen == _menuLoopGen) {
+        final client = _client;
+        if (client == null) break;
+        final res = await client.pollMenuEvents(
+          owner: menuOwner,
+          waitMs: menuPollWaitMs,
+        );
+        if (_disposed || !_active || gen != _menuLoopGen) break;
+        if (res.needsReregister) {
+          await _registerMenus(client);
           failStreak = 0;
-          for (final item in res.clicked) {
-            await handleMenuClick(item.label, petId: item.petId);
-          }
+          continue;
         }
-      } finally {
-        if (gen == _menuLoopGen) {
-          _menuLoopRunning = false;
+        if (!res.ok) {
+          failStreak++;
+          final backoffSec = failStreak.clamp(1, 5);
+          await Future<void>.delayed(Duration(seconds: backoffSec));
+          continue;
+        }
+        failStreak = 0;
+        for (final item in res.clicked) {
+          await handleMenuClick(item.label, petId: item.petId);
         }
       }
     }());

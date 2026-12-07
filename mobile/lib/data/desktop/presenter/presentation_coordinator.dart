@@ -32,6 +32,7 @@ class DesktopPresentationCoordinator
     _petSink ??= DshPetSink(
       getSettings: () => _ref.read(settingsProvider),
       onOpenMainWindow: () => QingyaWindowController.instance.showMain(),
+      onFetchTodayUsage: _fetchFreshTodayUsage,
     );
     if (!isDesktopPresenterSupported) return;
 
@@ -126,6 +127,11 @@ class DesktopPresentationCoordinator
         await petSink.onDeactivate();
       }
     }
+  }
+
+  Future<({int? tokens, double? costUsd})?> _fetchFreshTodayUsage() async {
+    await _refreshTodayTokens();
+    return (tokens: state.todayTokens, costUsd: state.todayCostUsd);
   }
 
   Future<void> _refreshTodayTokens() async {
