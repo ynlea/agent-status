@@ -43,8 +43,9 @@ type Memory struct {
 	prices          *priceCache
 	commands        map[string]apitypes.MachineCommand
 	pairingTokens   map[string]memoryPairingToken
-	quotas          map[quotaStoreKey]apitypes.AgentQuotaSnapshot
-	quotaDiags      map[string][]apitypes.QuotaDiagnostic
+	quotas           map[quotaStoreKey]apitypes.AgentQuotaSnapshot
+	quotaDiags       map[string][]apitypes.QuotaDiagnostic
+	contextSnapshots map[sessionKey]apitypes.SessionContextBreakdown
 }
 
 func NewMemory(maxHistory int) *Memory {
@@ -52,18 +53,19 @@ func NewMemory(maxHistory int) *Memory {
 		maxHistory = 50
 	}
 	m := &Memory{
-		machines:        make(map[string]apitypes.Machine),
-		nameLocked:      make(map[string]bool),
-		sessions:        make(map[sessionKey]apitypes.Session),
-		sessionProjects: make(map[sessionKey]sessionProject),
-		history:         make([]apitypes.HistoryEntry, 0, maxHistory),
-		usage:           make(map[string]apitypes.UsageEvent),
-		maxHist:         maxHistory,
-		prices:          newPriceCache(),
-		commands:        make(map[string]apitypes.MachineCommand),
-		pairingTokens:   make(map[string]memoryPairingToken),
-		quotas:          make(map[quotaStoreKey]apitypes.AgentQuotaSnapshot),
-		quotaDiags:      make(map[string][]apitypes.QuotaDiagnostic),
+		machines:         make(map[string]apitypes.Machine),
+		nameLocked:       make(map[string]bool),
+		sessions:         make(map[sessionKey]apitypes.Session),
+		sessionProjects:  make(map[sessionKey]sessionProject),
+		history:          make([]apitypes.HistoryEntry, 0, maxHistory),
+		usage:            make(map[string]apitypes.UsageEvent),
+		maxHist:          maxHistory,
+		prices:           newPriceCache(),
+		commands:         make(map[string]apitypes.MachineCommand),
+		pairingTokens:    make(map[string]memoryPairingToken),
+		quotas:           make(map[quotaStoreKey]apitypes.AgentQuotaSnapshot),
+		quotaDiags:       make(map[string][]apitypes.QuotaDiagnostic),
+		contextSnapshots: make(map[sessionKey]apitypes.SessionContextBreakdown),
 	}
 	for _, p := range bundledPublicPrices {
 		m.prices.upsert(p, SourceBundled)
@@ -327,6 +329,11 @@ func (m *Memory) DeleteMachine(machineID string) error {
 			delete(m.quotas, k)
 		}
 	}
+	for k := range m.contextSnapshots {
+		if k.MachineID == machineID {
+			delete(m.contextSnapshots, k)
+		}
+	}
 	delete(m.quotaDiags, machineID)
 	return nil
 }
@@ -447,6 +454,18 @@ func (m *Memory) ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, du
 				old.ReportedCostUSD = e.ReportedCostUSD
 				updated = true
 			}
+			if old.DurationMs == 0 && e.DurationMs > 0 {
+				old.DurationMs = e.DurationMs
+				updated = true
+			}
+			if old.TTFTMs == 0 && e.TTFTMs > 0 {
+				old.TTFTMs = e.TTFTMs
+				updated = true
+			}
+			if old.StreamingMs == 0 && e.StreamingMs > 0 {
+				old.StreamingMs = e.StreamingMs
+				updated = true
+			}
 			if updated {
 				m.usage[e.DedupeKey] = old
 				accepted++
@@ -458,6 +477,79 @@ func (m *Memory) ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, du
 		m.usage[e.DedupeKey] = e
 		accepted++
 	}
+	for _, rawPatch := range req.TimingPatches {
+		patch, ok := sanitizeTimingPatch(rawPatch)
+		if !ok {
+			continue
+		}
+		bestKey := ""
+		bestScore := -1
+		bestDiff := int64(1<<62 - 1)
+		for k, ev := range m.usage {
+			if ev.MachineID != req.MachineID || ev.Agent != patch.Agent {
+				continue
+			}
+			sc, diffMs := scoreTimingPatchCandidate(
+				patch, ev.Model, ev.SessionID, ev.OccurredAt,
+				ev.OutputTokens, ev.ReasoningTokens, ev.DurationMs, ev.TTFTMs, ev.StreamingMs,
+			)
+			if sc < 0 {
+				continue
+			}
+			if sc > bestScore || (sc == bestScore && diffMs < bestDiff) {
+				bestScore = sc
+				bestDiff = diffMs
+				bestKey = k
+			}
+		}
+		if bestKey == "" {
+			continue
+		}
+		ev := m.usage[bestKey]
+		updated := false
+		if ev.DurationMs == 0 && patch.DurationMs > 0 {
+			ev.DurationMs = patch.DurationMs
+			updated = true
+		}
+		if ev.TTFTMs == 0 && patch.TTFTMs > 0 {
+			ev.TTFTMs = patch.TTFTMs
+			updated = true
+		}
+		if ev.StreamingMs == 0 && patch.StreamingMs > 0 {
+			ev.StreamingMs = patch.StreamingMs
+			updated = true
+		}
+		if updated {
+			m.usage[bestKey] = ev
+			accepted++
+		}
+	}
+	for _, rawSnap := range req.ContextSnapshots {
+		snap, ok := sanitizeContextBreakdown(rawSnap, now)
+		if !ok {
+			continue
+		}
+		sk := sessionKey{req.MachineID, snap.Agent, snap.SessionID}
+		if prev, exists := m.contextSnapshots[sk]; exists {
+			if snap.UpdatedAt.Before(prev.UpdatedAt) {
+				continue
+			}
+			if snap.Model == "" {
+				snap.Model = prev.Model
+			}
+			if snap.ContextLimit == 0 {
+				snap.ContextLimit = prev.ContextLimit
+			}
+			if snap.RequestBudget == 0 {
+				snap.RequestBudget = prev.RequestBudget
+			}
+			if contextBreakdownEqual(prev, snap) {
+				continue
+			}
+		}
+		m.contextSnapshots[sk] = snap
+		accepted++
+	}
 	return accepted, duplicates
 }
 
@@ -465,13 +557,19 @@ func (m *Memory) UsageSummary(q apitypes.UsageQuery) apitypes.UsageSummaryRespon
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	byCost := map[usageCostKey]usageCostBucket{}
+	timingAgg := &TimingAggregator{}
 	for _, e := range m.usage {
 		if !eventMatches(e, q) {
 			continue
 		}
 		addEventToCostMap(byCost, e)
+		timingAgg.AddEvent(e)
 	}
-	return finalizeSummaryFromCostMap(m.LookupModelPrice, q, byCost)
+	resp := finalizeSummaryFromCostMap(m.LookupModelPrice, q, byCost)
+	if resp.EventCount > 0 {
+		timingAgg.ApplyTo(&resp.UsageMetrics)
+	}
+	return resp
 }
 
 func (m *Memory) UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakdownResponse {
@@ -482,6 +580,7 @@ func (m *Memory) UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakdownRe
 		return m.usageBreakdownBySessionLocked(q)
 	}
 	groups := map[string]map[usageCostKey]usageCostBucket{}
+	timings := map[string]*TimingAggregator{}
 	for _, e := range m.usage {
 		if !eventMatches(e, q) {
 			continue
@@ -519,10 +618,18 @@ func (m *Memory) UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakdownRe
 		}
 		if groups[gk] == nil {
 			groups[gk] = map[usageCostKey]usageCostBucket{}
+			timings[gk] = &TimingAggregator{}
 		}
 		addEventToCostMap(groups[gk], e)
+		timings[gk].AddEvent(e)
 	}
-	return finalizeBreakdownFromCostMap(m.LookupModelPrice, q, groupBy, groups, nil)
+	resp := finalizeBreakdownFromCostMap(m.LookupModelPrice, q, groupBy, groups, nil)
+	for i := range resp.Groups {
+		if ta := timings[resp.Groups[i].Key]; ta != nil {
+			ta.ApplyTo(&resp.Groups[i].UsageMetrics)
+		}
+	}
+	return resp
 }
 
 func (m *Memory) usageBreakdownBySessionLocked(q apitypes.UsageQuery) apitypes.UsageBreakdownResponse {
@@ -533,6 +640,7 @@ func (m *Memory) usageBreakdownBySessionLocked(q apitypes.UsageQuery) apitypes.U
 		eventSum int64
 		subIDs   map[string]struct{}
 		buckets  map[usageCostKey]usageCostBucket
+		timing   *TimingAggregator
 	}
 	byID := map[string]*sessAgg{}
 	for _, e := range m.usage {
@@ -583,6 +691,7 @@ func (m *Memory) usageBreakdownBySessionLocked(q apitypes.UsageQuery) apitypes.U
 				},
 				subIDs:  map[string]struct{}{},
 				buckets: map[usageCostKey]usageCostBucket{},
+				timing:  &TimingAggregator{},
 			}
 			byID[idKey] = agg
 		}
@@ -607,9 +716,11 @@ func (m *Memory) usageBreakdownBySessionLocked(q apitypes.UsageQuery) apitypes.U
 			agg.subIDs[e.SessionID] = struct{}{}
 		}
 		addEventToCostMap(agg.buckets, e)
+		agg.timing.AddEvent(e)
 	}
 	groups := map[string]map[usageCostKey]usageCostBucket{}
 	metaByKey := map[string]*apitypes.UsageSessionMeta{}
+	timingByKey := map[string]*TimingAggregator{}
 	for _, agg := range byID {
 		meta := agg.meta
 		if meta.Title == "" && meta.Cwd != "" {
@@ -632,10 +743,17 @@ func (m *Memory) usageBreakdownBySessionLocked(q apitypes.UsageQuery) apitypes.U
 		meta.SubagentCount = int64(len(agg.subIDs))
 		gkey := sessionBreakdownKey(meta.MachineName, meta.Agent, meta.SessionID, meta.Title)
 		groups[gkey] = agg.buckets
+		timingByKey[gkey] = agg.timing
 		mc := meta
 		metaByKey[gkey] = &mc
 	}
-	return finalizeBreakdownFromCostMap(m.LookupModelPrice, q, "session", groups, metaByKey)
+	resp := finalizeBreakdownFromCostMap(m.LookupModelPrice, q, "session", groups, metaByKey)
+	for i := range resp.Groups {
+		if ta := timingByKey[resp.Groups[i].Key]; ta != nil {
+			ta.ApplyTo(&resp.Groups[i].UsageMetrics)
+		}
+	}
+	return resp
 }
 
 func (m *Memory) SessionUsage(q apitypes.SessionUsageQuery) apitypes.SessionUsageResponse {
@@ -694,6 +812,25 @@ func (m *Memory) SessionUsage(q apitypes.SessionUsageQuery) apitypes.SessionUsag
 			}
 			resp.Subagents[i].Title = fallbackSessionTitle(st, sc, resp.Subagents[i].SessionID)
 		}
+		if snap, ok := m.contextSnapshots[sk]; ok {
+			copySnap := snap
+			enrichContextBreakdownLimit(m.LookupModelPrice, &copySnap, &resp)
+			resp.ContextBreakdown = &copySnap
+		}
+	} else {
+		var best *apitypes.SessionContextBreakdown
+		for k, snap := range m.contextSnapshots {
+			if k.MachineID == machineID && k.SessionID == sessionID && (agent == "" || k.Agent == agent) {
+				if best == nil || snap.UpdatedAt.After(best.UpdatedAt) {
+					c := snap
+					best = &c
+				}
+			}
+		}
+		if best != nil {
+			enrichContextBreakdownLimit(m.LookupModelPrice, best, &resp)
+			resp.ContextBreakdown = best
+		}
 	}
 	return resp
 }
@@ -717,13 +854,14 @@ func (m *Memory) ListSessionHistory(q apitypes.SessionHistoryQuery) apitypes.Ses
 	}
 
 	type agg struct {
-		item     apitypes.SessionHistoryItem
-		durMs    int64
-		turns    int64
-		events   int64
-		models   map[string]struct{}
-		subIDs   map[string]struct{}
-		buckets  map[usageCostKey]usageCostBucket
+		item    apitypes.SessionHistoryItem
+		durMs   int64
+		turns   int64
+		events  int64
+		models  map[string]struct{}
+		subIDs  map[string]struct{}
+		buckets map[usageCostKey]usageCostBucket
+		timing  *TimingAggregator
 	}
 	byKey := map[string]*agg{}
 	for _, e := range m.usage {
@@ -782,6 +920,7 @@ func (m *Memory) ListSessionHistory(q apitypes.SessionHistoryQuery) apitypes.Ses
 				models:  map[string]struct{}{},
 				subIDs:  map[string]struct{}{},
 				buckets: map[usageCostKey]usageCostBucket{},
+				timing:  &TimingAggregator{},
 			}
 			byKey[gk] = a
 		}
@@ -809,6 +948,7 @@ func (m *Memory) ListSessionHistory(q apitypes.SessionHistoryQuery) apitypes.Ses
 			a.subIDs[e.SessionID] = struct{}{}
 		}
 		addEventToCostMap(a.buckets, e)
+		a.timing.AddEvent(e)
 	}
 
 	kw := strings.ToLower(strings.TrimSpace(q.Query))
@@ -835,6 +975,7 @@ func (m *Memory) ListSessionHistory(q apitypes.SessionHistoryQuery) apitypes.Ses
 			}
 		}
 		metrics, _ := finalizeMetricsFromCostMap(m.LookupModelPrice, a.buckets)
+		a.timing.ApplyTo(&metrics)
 		it.UsageMetrics = metrics
 		if a.durMs > 0 {
 			it.DurationSec = (a.durMs + 500) / 1000
@@ -871,6 +1012,17 @@ func (m *Memory) ListSessionHistory(q apitypes.SessionHistoryQuery) apitypes.Ses
 		case "duration":
 			if all[i].DurationSec != all[j].DurationSec {
 				return all[i].DurationSec > all[j].DurationSec
+			}
+		case "tps":
+			ti, tj := -1.0, -1.0
+			if all[i].AvgTPS != nil {
+				ti = *all[i].AvgTPS
+			}
+			if all[j].AvgTPS != nil {
+				tj = *all[j].AvgTPS
+			}
+			if ti != tj {
+				return ti > tj
 			}
 		}
 		if !all[i].LastAt.Equal(all[j].LastAt) {

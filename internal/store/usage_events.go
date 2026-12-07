@@ -59,7 +59,7 @@ func normalizeUsageEventsLimit(limit int) int {
 	return limit
 }
 
-// buildUsageEventItem 计算单次调用的真实用量、缓存命中率与阶梯费用，保证口径与聚合统计完全一致。
+// buildUsageEventItem 计算单次调用的真实用量、缓存命中率、缓存节省、阶梯费用与速度指标，保证口径与聚合统计完全一致。
 func buildUsageEventItem(
 	lookup PriceLookup,
 	dedupeKey, machineID, machineName, agent, model, sessionID, parentSessionID, sessionTitle, cwd string,
@@ -67,7 +67,7 @@ func buildUsageEventItem(
 	in, out, reason, cw, cw1h, ch int64,
 	reportedCost float64,
 	promptTier int,
-	durationMs int64,
+	durationMs, ttftMs, streamingMs int64,
 	isTurnStart bool,
 ) apitypes.UsageEventItem {
 	m := metricsFromParts(in, out, reason, cw, ch, 1)
@@ -87,6 +87,12 @@ func buildUsageEventItem(
 			costSource = "estimated"
 		}
 	}
+	var savedPtr *float64
+	if sv, sok := EstimateBucketCacheSavedUSD(lookup, model, promptTier, ch); sok && sv > 0 {
+		v := sv
+		savedPtr = &v
+	}
+	sp := ResolveCallSpeed(out, reason, durationMs, ttftMs, streamingMs)
 	if machineName == "" {
 		machineName = machineID
 	}
@@ -108,12 +114,20 @@ func buildUsageEventItem(
 		CacheWrite1hTokens: cw1h,
 		CacheHitTokens:     ch,
 		RealUsage:          m.RealUsage,
+		ContextTokens:      in + ch + cw,
+		EffectiveOutput:    sp.EffectiveOutput,
 		CacheHitRate:       m.CacheHitRate,
 		EstimatedCostUSD:   costPtr,
+		CacheSavedUSD:      savedPtr,
 		CostSource:         costSource,
 		Priced:             priced,
 		PromptTier:         promptTier,
-		DurationMs:         durationMs,
+		DurationMs:         sp.DurationMs,
+		TTFTMs:             sp.TTFTMs,
+		StreamingMs:        sp.StreamingMs,
+		TPS:                sp.TPS,
+		TPSMode:            sp.TPSMode,
+		BufferedTail:       sp.BufferedTail,
 		IsTurnStart:        isTurnStart,
 	}
 }
@@ -243,6 +257,8 @@ GROUP BY e.model, e.prompt_tier, has_rep`
 			zero := 0.0
 			metrics.EstimatedCostUSD = &zero
 			metrics.Priced = true
+		} else {
+			s.enrichEventsSummaryTiming(baseWhere, baseArgs, joinClause, hasSearch, &metrics)
 		}
 		total := int(metrics.EventCount)
 		totalPtr = &total
@@ -271,7 +287,7 @@ SELECT e.dedupe_key, e.machine_id,
        COALESCE(NULLIF(sp.cwd,''), NULLIF(ss.cwd,''), ''),
        e.occurred_at, e.input_tokens, e.output_tokens, e.reasoning_tokens,
        e.cache_write_tokens, e.cache_write_1h_tokens, e.cache_hit_tokens,
-       e.reported_cost_usd, e.prompt_tier, e.duration_ms, e.is_turn_start
+       e.reported_cost_usd, e.prompt_tier, e.duration_ms, e.ttft_ms, e.streaming_ms, e.is_turn_start
 FROM usage_events e` + joinClause + pageWhereClause + `
 ORDER BY e.occurred_at DESC, e.dedupe_key DESC
 LIMIT ?`
@@ -285,12 +301,12 @@ SELECT e.dedupe_key, e.machine_id,
        COALESCE(NULLIF(sp.cwd,''), NULLIF(ss.cwd,''), ''),
        e.occurred_at, e.input_tokens, e.output_tokens, e.reasoning_tokens,
        e.cache_write_tokens, e.cache_write_1h_tokens, e.cache_hit_tokens,
-       e.reported_cost_usd, e.prompt_tier, e.duration_ms, e.is_turn_start
+       e.reported_cost_usd, e.prompt_tier, e.duration_ms, e.ttft_ms, e.streaming_ms, e.is_turn_start
 FROM (
   SELECT dedupe_key, machine_id, agent, model, session_id, parent_session_id,
          occurred_at, input_tokens, output_tokens, reasoning_tokens,
          cache_write_tokens, cache_write_1h_tokens, cache_hit_tokens,
-         reported_cost_usd, prompt_tier, duration_ms, is_turn_start
+         reported_cost_usd, prompt_tier, duration_ms, ttft_ms, streaming_ms, is_turn_start
   FROM usage_events e` + pageWhereClause + `
   ORDER BY e.occurred_at DESC, e.dedupe_key DESC
   LIMIT ?
@@ -316,14 +332,14 @@ ORDER BY e.occurred_at DESC, e.dedupe_key DESC`
 	collected := make([]scannedEvent, 0, limit+1)
 	for rows.Next() {
 		var dedupeKey, machineID, machineName, agent, model, sessionID, parentSID, title, cwd, atRaw string
-		var in, outn, reason, cw, cw1h, ch, durMs int64
+		var in, outn, reason, cw, cw1h, ch, durMs, ttftMs, streamMs int64
 		var repCost float64
 		var promptTier, isTurn int
 		if err := rows.Scan(
 			&dedupeKey, &machineID, &machineName, &agent, &model,
 			&sessionID, &parentSID, &title, &cwd, &atRaw,
 			&in, &outn, &reason, &cw, &cw1h, &ch,
-			&repCost, &promptTier, &durMs, &isTurn,
+			&repCost, &promptTier, &durMs, &ttftMs, &streamMs, &isTurn,
 		); err != nil {
 			continue
 		}
@@ -334,7 +350,7 @@ ORDER BY e.occurred_at DESC, e.dedupe_key DESC`
 		it := buildUsageEventItem(
 			s.LookupModelPrice,
 			dedupeKey, machineID, machineName, agent, model, sessionID, parentSID, title, cwd,
-			at.UTC(), in, outn, reason, cw, cw1h, ch, repCost, promptTier, durMs, isTurn == 1,
+			at.UTC(), in, outn, reason, cw, cw1h, ch, repCost, promptTier, durMs, ttftMs, streamMs, isTurn == 1,
 		)
 		collected = append(collected, scannedEvent{item: it, occurredAtRaw: atRaw})
 	}
@@ -389,6 +405,7 @@ func (m *Memory) ListUsageEvents(q apitypes.UsageEventsQuery) (apitypes.UsageEve
 
 	matched := make([]candidate, 0, len(m.usage))
 	buckets := map[usageCostKey]usageCostBucket{}
+	timingAgg := &TimingAggregator{}
 
 	for _, e := range m.usage {
 		if !q.From.IsZero() && e.OccurredAt.Before(q.From) {
@@ -454,6 +471,7 @@ func (m *Memory) ListUsageEvents(q apitypes.UsageEventsQuery) (apitypes.UsageEve
 
 		if cur == nil {
 			addEventToCostMap(buckets, e)
+			timingAgg.AddEvent(e)
 		}
 		matched = append(matched, candidate{
 			ev:            e,
@@ -480,6 +498,8 @@ func (m *Memory) ListUsageEvents(q apitypes.UsageEventsQuery) (apitypes.UsageEve
 			zero := 0.0
 			metrics.EstimatedCostUSD = &zero
 			metrics.Priced = true
+		} else {
+			timingAgg.ApplyTo(&metrics)
 		}
 		total := int(metrics.EventCount)
 		totalPtr = &total
@@ -515,7 +535,7 @@ func (m *Memory) ListUsageEvents(q apitypes.UsageEventsQuery) (apitypes.UsageEve
 			c.ev.OccurredAt.UTC(),
 			c.ev.InputTokens, c.ev.OutputTokens, c.ev.ReasoningTokens,
 			c.ev.CacheWriteTokens, c.ev.CacheWrite1hTokens, c.ev.CacheHitTokens,
-			repCost, tier, c.ev.DurationMs, c.ev.IsTurnStart,
+			repCost, tier, c.ev.DurationMs, c.ev.TTFTMs, c.ev.StreamingMs, c.ev.IsTurnStart,
 		)
 	}
 

@@ -390,6 +390,20 @@ func TestSessionUsageAndFilteredHistoryHTTP(t *testing.T) {
 				SessionID: "s1", OccurredAt: now, InputTokens: 200, OutputTokens: 50,
 			},
 		},
+		ContextSnapshots: []apitypes.SessionContextBreakdown{
+			{
+				Agent:            "claude",
+				SessionID:        "s1",
+				Model:            "claude-sonnet-4-5",
+				ContextUsed:      200,
+				Source:           apitypes.ContextBreakdownEstimated,
+				UpdatedAt:        now,
+				ToolResults:      100,
+				AssistantReplies: 40,
+				UserMessages:     20,
+				SystemOverhead:   40,
+			},
+		},
 	})
 
 	// GET /api/v1/usage/session
@@ -404,6 +418,9 @@ func TestSessionUsageAndFilteredHistoryHTTP(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusOK || su.Summary.RealUsage != 250 || len(su.Series) != 1 || su.Series[0].Bucket != "00:30" {
 		t.Fatalf("status=%d su=%+v", res.StatusCode, su)
+	}
+	if su.ContextBreakdown == nil || su.ContextBreakdown.ToolResults != 100 || su.ContextBreakdown.ContextLimit != 1_000_000 {
+		t.Fatalf("expected context_breakdown with enriched limit, got %+v", su.ContextBreakdown)
 	}
 
 	// GET /api/v1/history filtered by session_id
@@ -886,5 +903,152 @@ func TestDeleteMachineEndpointBroadcastAndDisconnectMonitor(t *testing.T) {
 	machines := srv.Store.ListMachines()
 	if len(machines) != 1 || machines[0].MachineID != "m-keep" {
 		t.Fatalf("remaining machines=%+v, want only m-keep", machines)
+	}
+}
+
+func TestBatchUpgradeProgressAndOnlineWS(t *testing.T) {
+	srv := &Server{
+		Key:   "dev-secret",
+		Store: store.NewMemory(50),
+		Hub:   NewHub(),
+	}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// 连接应用端 WS 接收 command_updated 实时广播
+	appWSURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws?key=dev-secret"
+	appWS, _, err := websocket.DefaultDialer.Dial(appWSURL, nil)
+	if err != nil {
+		t.Fatalf("dial app ws: %v", err)
+	}
+	defer appWS.Close()
+
+	auth := func(req *http.Request) {
+		req.Header.Set("Authorization", "Bearer dev-secret")
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	// 1. 批量下发两台设备升级
+	batchBody, _ := json.Marshal(apitypes.BatchUpgradeRequest{
+		TargetVersion: "v1.5.0",
+		Targets: []apitypes.BatchUpgradeTarget{
+			{MachineID: "m1"},
+			{MachineID: "m2"},
+		},
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/upgrades/batch", bytes.NewReader(batchBody))
+	auth(req)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batchResp apitypes.BatchUpgradeResponse
+	_ = json.NewDecoder(res.Body).Decode(&batchResp)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || len(batchResp.Commands) != 2 {
+		t.Fatalf("batch status=%d resp=%+v", res.StatusCode, batchResp)
+	}
+	cmdM1 := batchResp.Commands[0]
+
+	// 2. 再次批量提交 m1 应被识别为 skipped（避免并发升级冲突）
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/upgrades/batch", bytes.NewReader(batchBody))
+	auth(req2)
+	res2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batchResp2 apitypes.BatchUpgradeResponse
+	_ = json.NewDecoder(res2.Body).Decode(&batchResp2)
+	res2.Body.Close()
+	if len(batchResp2.Skipped) != 2 {
+		t.Fatalf("expected 2 skipped on duplicate batch, got %+v", batchResp2)
+	}
+
+	// 3. 模拟 m1 拉取并回报下载进度与 awaiting_online
+	pullBody, _ := json.Marshal(apitypes.CommandsPullRequest{MachineID: "m1", Limit: 1})
+	pReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/commands/pull", bytes.NewReader(pullBody))
+	auth(pReq)
+	pRes, err := http.DefaultClient.Do(pReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pRes.Body.Close()
+
+	progBody, _ := json.Marshal(apitypes.CommandProgressRequest{
+		MachineID:    "m1",
+		Stage:        apitypes.CommandStageAwaitingOnline,
+		StageMessage: "等待新版本上线",
+		Progress:     100,
+		ResultJSON:   `{"from_version":"v1.4.0","to_version":"v1.5.0","restart_scheduled":true}`,
+	})
+	prReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/commands/"+cmdM1.ID+"/progress", bytes.NewReader(progBody))
+	auth(prReq)
+	prRes, err := http.DefaultClient.Do(prReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prRes.Body.Close()
+	if prRes.StatusCode != http.StatusOK {
+		t.Fatalf("progress status=%d", prRes.StatusCode)
+	}
+
+	// 4. 模拟 m1 新版本 v1.5.0 上报心跳，服务端自动确认升级完成
+	repBody, _ := json.Marshal(apitypes.ReportRequest{
+		MachineID:   "m1",
+		MachineName: "node-1",
+		Platform:    "linux",
+		Version:     "v1.5.0",
+		ReportedAt:  time.Now().UTC(),
+	})
+	repReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/report", bytes.NewReader(repBody))
+	auth(repReq)
+	repRes, err := http.DefaultClient.Do(repReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repRes.Body.Close()
+	if repRes.StatusCode != http.StatusOK {
+		t.Fatalf("report status=%d", repRes.StatusCode)
+	}
+
+	// 5. GET /api/v1/commands?type=self_update 能查到 m1 已完成、m2 仍在排队
+	listReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/commands?type=self_update&recent_sec=600", nil)
+	auth(listReq)
+	listRes, err := http.DefaultClient.Do(listReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listBody apitypes.CommandListResponse
+	_ = json.NewDecoder(listRes.Body).Decode(&listBody)
+	listRes.Body.Close()
+	if len(listBody.Commands) != 2 {
+		t.Fatalf("expected 2 upgrade commands, got %+v", listBody.Commands)
+	}
+	gotM1, _ := srv.Store.GetCommand(cmdM1.ID)
+	if gotM1.Status != apitypes.CommandStatusSucceeded || gotM1.Stage != apitypes.CommandStageCompleted {
+		t.Fatalf("expected m1 upgrade completed, got %+v", gotM1)
+	}
+
+	// 6. 验证应用端 WS 收到了 m1 的 command_updated 完成事件
+	_ = appWS.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	sawCompleted := false
+	for {
+		_, data, err := appWS.ReadMessage()
+		if err != nil {
+			break
+		}
+		var env struct {
+			Type    string                  `json:"type"`
+			Payload apitypes.MachineCommand `json:"payload"`
+		}
+		if json.Unmarshal(data, &env) == nil && env.Type == apitypes.WSCommandUpdated {
+			if env.Payload.ID == cmdM1.ID && env.Payload.Status == apitypes.CommandStatusSucceeded {
+				sawCompleted = true
+				break
+			}
+		}
+	}
+	if !sawCompleted {
+		t.Fatalf("expected WS command_updated succeeded event for %s", cmdM1.ID)
 	}
 }

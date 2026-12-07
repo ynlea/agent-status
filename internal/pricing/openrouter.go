@@ -33,10 +33,24 @@ type openRouterResponse struct {
 	Data []openRouterModel `json:"data"`
 }
 
+type openRouterArchitecture struct {
+	InputModalities []string `json:"input_modalities"`
+}
+
+type openRouterTopProvider struct {
+	ContextLength       int64 `json:"context_length"`
+	MaxCompletionTokens int64 `json:"max_completion_tokens"`
+}
+
 type openRouterModel struct {
-	ID      string            `json:"id"`
-	Name    string            `json:"name"`
-	Pricing openRouterPricing `json:"pricing"`
+	ID                  string                 `json:"id"`
+	Name                string                 `json:"name"`
+	Created             int64                  `json:"created"`
+	ContextLength       int64                  `json:"context_length"`
+	Architecture        openRouterArchitecture `json:"architecture"`
+	TopProvider         openRouterTopProvider  `json:"top_provider"`
+	SupportedParameters []string               `json:"supported_parameters"`
+	Pricing             openRouterPricing      `json:"pricing"`
 }
 
 type openRouterPricing struct {
@@ -92,7 +106,7 @@ func SyncOpenRouter(ctx context.Context, cfg Config, w PriceWriter) (Result, err
 	}
 	res.Fetched = len(parsed.Data)
 	for _, m := range parsed.Data {
-		p, ok := MapOpenRouterPricing(m.ID, m.Pricing)
+		p, ok := MapOpenRouterModelFull(m)
 		if !ok {
 			res.Skipped++
 			continue
@@ -108,6 +122,52 @@ func SyncOpenRouter(ctx context.Context, cfg Config, w PriceWriter) (Result, err
 // MapOpenRouterModel converts per-token USD strings to ModelPrice (USD / 1M).
 func MapOpenRouterModel(id, prompt, completion string) (store.ModelPrice, bool) {
 	return MapOpenRouterPricing(id, openRouterPricing{Prompt: prompt, Completion: completion})
+}
+
+// MapOpenRouterModelFull 解析 OpenRouter 单条模型的定价与元数据（发布时间、上下文窗口、能力标签）。
+func MapOpenRouterModelFull(m openRouterModel) (store.ModelPrice, bool) {
+	p, ok := MapOpenRouterPricing(m.ID, m.Pricing)
+	if !ok {
+		return store.ModelPrice{}, false
+	}
+	if name := strings.TrimSpace(m.Name); name != "" {
+		// OpenRouter 名称常带 "Anthropic: Claude ..." 前缀，截短后更适合卡片标题。
+		if idx := strings.Index(name, ": "); idx > 0 && idx < len(name)-2 {
+			name = strings.TrimSpace(name[idx+2:])
+		}
+		p.DisplayName = name
+	}
+	p.Provider = store.NormalizeProvider(m.ID)
+	ctxWin := m.ContextLength
+	if ctxWin <= 0 {
+		ctxWin = m.TopProvider.ContextLength
+	}
+	p.ContextWindow = ctxWin
+	p.MaxOutputTokens = m.TopProvider.MaxCompletionTokens
+	if m.Created > 0 {
+		p.ReleasedAt = time.Unix(m.Created, 0).UTC().Format("2006-01-02")
+	}
+	var caps []string
+	for _, mod := range m.Architecture.InputModalities {
+		if strings.EqualFold(strings.TrimSpace(mod), "image") {
+			caps = append(caps, "vision")
+			break
+		}
+	}
+	for _, param := range m.SupportedParameters {
+		low := strings.ToLower(strings.TrimSpace(param))
+		switch low {
+		case "tools", "tool_choice":
+			caps = append(caps, "tools")
+		case "reasoning", "include_reasoning":
+			caps = append(caps, "reasoning")
+		}
+	}
+	if p.CacheReadPerM > 0 || p.CacheWritePerM > 0 {
+		caps = append(caps, "caching")
+	}
+	p.Capabilities = store.NormalizeCapabilities(caps)
+	return p, true
 }
 
 // MapOpenRouterPricing converts OpenRouter pricing including cache read/write rates.

@@ -44,8 +44,17 @@ CREATE TABLE IF NOT EXISTS session_rollups (
   real_usage         INTEGER NOT NULL DEFAULT 0,
   cache_hit_rate     REAL,
   estimated_cost_usd REAL,
+  cache_saved_usd    REAL,
   priced             INTEGER NOT NULL DEFAULT 0,
   event_count        INTEGER NOT NULL DEFAULT 0,
+  avg_ttft_ms        INTEGER,
+  p50_ttft_ms        INTEGER,
+  p90_ttft_ms        INTEGER,
+  ttft_count         INTEGER NOT NULL DEFAULT 0,
+  avg_tps            REAL,
+  peak_tps           REAL,
+  tps_mode           TEXT NOT NULL DEFAULT '',
+  tps_count          INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (rollup_kind, machine_id, agent, session_id)
 );
 CREATE INDEX IF NOT EXISTS idx_rollups_last_at ON session_rollups(rollup_kind, last_at DESC);
@@ -57,6 +66,21 @@ CREATE INDEX IF NOT EXISTS idx_rollups_filter  ON session_rollups(rollup_kind, m
 	if err != nil {
 		return err
 	}
+	// 老库平滑升级：补齐会话性能与缓存节省列并触发一次性重建。
+	if _, aerr := s.db.Exec(`ALTER TABLE session_rollups ADD COLUMN cache_saved_usd REAL`); aerr == nil {
+		s.sessionRollupsNeedRebuild = true
+	}
+	if _, aerr := s.db.Exec(`ALTER TABLE session_rollups ADD COLUMN avg_ttft_ms INTEGER`); aerr == nil {
+		s.sessionRollupsNeedRebuild = true
+	}
+	_, _ = s.db.Exec(`ALTER TABLE session_rollups ADD COLUMN p50_ttft_ms INTEGER`)
+	_, _ = s.db.Exec(`ALTER TABLE session_rollups ADD COLUMN p90_ttft_ms INTEGER`)
+	_, _ = s.db.Exec(`ALTER TABLE session_rollups ADD COLUMN ttft_count INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE session_rollups ADD COLUMN avg_tps REAL`)
+	_, _ = s.db.Exec(`ALTER TABLE session_rollups ADD COLUMN peak_tps REAL`)
+	_, _ = s.db.Exec(`ALTER TABLE session_rollups ADD COLUMN tps_mode TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE session_rollups ADD COLUMN tps_count INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_rollups_tps ON session_rollups(rollup_kind, avg_tps DESC)`)
 	// FTS5 trigram 支持英文与中文字串子串检索；若当前 SQLite 构建不支持则优雅退化到 LIKE。
 	if _, ftsErr := s.db.Exec(`
 CREATE VIRTUAL TABLE IF NOT EXISTS session_rollups_fts USING fts5(
@@ -75,10 +99,14 @@ func (s *SQLiteStore) ensureRollupsPopulated() {
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM usage_events LIMIT 1`).Scan(&evCnt); err != nil || evCnt == 0 {
 		return
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM session_rollups LIMIT 1`).Scan(&rCnt); err == nil && rCnt > 0 {
-		return
+	if !s.sessionRollupsNeedRebuild {
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM session_rollups LIMIT 1`).Scan(&rCnt); err == nil && rCnt > 0 {
+			return
+		}
 	}
-	_ = s.RebuildSessionRollups()
+	if err := s.RebuildSessionRollups(); err == nil {
+		s.sessionRollupsNeedRebuild = false
+	}
 }
 
 type rollupAccumulator struct {
@@ -91,6 +119,7 @@ type rollupAccumulator struct {
 	durMsSum  int64
 	turnSum   int64
 	eventSum  int64
+	timing    *TimingAggregator
 }
 
 func newRollupAccumulator() *rollupAccumulator {
@@ -98,6 +127,7 @@ func newRollupAccumulator() *rollupAccumulator {
 		buckets: map[usageCostKey]usageCostBucket{},
 		models:  map[string]struct{}{},
 		subIDs:  map[string]struct{}{},
+		timing:  &TimingAggregator{},
 	}
 }
 
@@ -218,6 +248,35 @@ GROUP BY e.machine_id, e.agent, e.session_id, COALESCE(e.parent_session_id,''), 
 	}
 	_ = rows.Close()
 
+	// 2.5) 仅扫描稀疏局部索引命中的有计时行，计算每个会话精确的首字分位数与稳健峰值速度。
+	if tRows, tErr := s.db.Query(`
+SELECT machine_id, agent, session_id, COALESCE(parent_session_id,''),
+       output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
+FROM usage_events
+WHERE session_id IS NOT NULL AND session_id != '' AND ` + timedRowsFilter); tErr == nil {
+		for tRows.Next() {
+			var mid, ag, sid, pid string
+			var outn, reason, dur, ttft, stream int64
+			if tRows.Scan(&mid, &ag, &sid, &pid, &outn, &reason, &dur, &ttft, &stream) != nil {
+				continue
+			}
+			if pid == sid {
+				pid = ""
+			}
+			if ra := rawAcc[rollupTargetKey{mid, ag, sid}]; ra != nil {
+				ra.timing.Add(outn, reason, dur, ttft, stream)
+			}
+			rootSID := sid
+			if pid != "" {
+				rootSID = pid
+			}
+			if rta := rootAcc[rollupTargetKey{mid, ag, rootSID}]; rta != nil {
+				rta.timing.Add(outn, reason, dur, ttft, stream)
+			}
+		}
+		_ = tRows.Close()
+	}
+
 	resolveMeta := func(k rollupTargetKey) (machineName, title, cwd string) {
 		machineName = machineNames[k.machineID]
 		sp := projMeta[k]
@@ -261,8 +320,9 @@ INSERT INTO session_rollups(
   title, cwd, models_json, models_text, first_at, last_at,
   duration_sec, turn_count, subagent_count,
   input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_hit_tokens,
-  real_usage, cache_hit_rate, estimated_cost_usd, priced, event_count
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+  real_usage, cache_hit_rate, estimated_cost_usd, cache_saved_usd, priced, event_count,
+  avg_ttft_ms, p50_ttft_ms, p90_ttft_ms, ttft_count, avg_tps, peak_tps, tps_mode, tps_count
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -274,6 +334,7 @@ INSERT INTO session_rollups(
 				continue
 			}
 			metrics, _ := finalizeMetricsFromCostMap(s.LookupModelPrice, acc.buckets)
+			acc.timing.ApplyTo(&metrics)
 			var durSec int64
 			if acc.durMsSum > 0 {
 				durSec = (acc.durMsSum + 500) / 1000
@@ -300,13 +361,31 @@ INSERT INTO session_rollups(
 			modelsJSONBytes, _ := json.Marshal(models)
 			modelsText := strings.Join(models, " ")
 
-			var cacheRate interface{}
+			var cacheRate, costVal, savedVal, avgTPS, peakTPS interface{}
+			var avgTTFT, p50TTFT, p90TTFT interface{}
 			if metrics.CacheHitRate != nil {
 				cacheRate = *metrics.CacheHitRate
 			}
-			var costVal interface{}
 			if metrics.EstimatedCostUSD != nil {
 				costVal = *metrics.EstimatedCostUSD
+			}
+			if metrics.CacheSavedUSD != nil {
+				savedVal = *metrics.CacheSavedUSD
+			}
+			if metrics.AvgTTFTMs != nil {
+				avgTTFT = *metrics.AvgTTFTMs
+			}
+			if metrics.P50TTFTMs != nil {
+				p50TTFT = *metrics.P50TTFTMs
+			}
+			if metrics.P90TTFTMs != nil {
+				p90TTFT = *metrics.P90TTFTMs
+			}
+			if metrics.AvgTPS != nil {
+				avgTPS = *metrics.AvgTPS
+			}
+			if metrics.PeakTPS != nil {
+				peakTPS = *metrics.PeakTPS
 			}
 			pricedInt := 0
 			if metrics.Priced {
@@ -319,7 +398,8 @@ INSERT INTO session_rollups(
 				durSec, turns, subCount,
 				metrics.InputTokens, metrics.OutputTokens, metrics.ReasoningTokens,
 				metrics.CacheWriteTokens, metrics.CacheHitTokens,
-				metrics.RealUsage, cacheRate, costVal, pricedInt, metrics.EventCount,
+				metrics.RealUsage, cacheRate, costVal, savedVal, pricedInt, metrics.EventCount,
+				avgTTFT, p50TTFT, p90TTFT, metrics.TTFTCount, avgTPS, peakTPS, metrics.TPSMode, metrics.TPSCount,
 			); err != nil {
 				return err
 			}
@@ -460,6 +540,38 @@ GROUP BY e.model, e.prompt_tier, has_rep`
 	}
 
 	metrics, _ := finalizeMetricsFromCostMap(s.LookupModelPrice, buckets)
+	// 按索引点查当前会话（含归并子代理）的有计时行，计算精确首字分位数与稳健峰值。
+	timingAgg := &TimingAggregator{}
+	var tSQL string
+	var tArgs []interface{}
+	if kind == 1 {
+		tSQL = `
+SELECT output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
+FROM usage_events
+WHERE machine_id = ? AND session_id = ? AND agent = ? AND ` + timedRowsFilter + `
+UNION ALL
+SELECT output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
+FROM usage_events
+WHERE machine_id = ? AND agent = ? AND parent_session_id = ? AND session_id != ? AND ` + timedRowsFilter
+		tArgs = []interface{}{k.machineID, k.sessionID, k.agent, k.machineID, k.agent, k.sessionID, k.sessionID}
+	} else {
+		tSQL = `
+SELECT output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
+FROM usage_events
+WHERE machine_id = ? AND session_id = ? AND agent = ? AND ` + timedRowsFilter
+		tArgs = []interface{}{k.machineID, k.sessionID, k.agent}
+	}
+	if tRows, tErr := tx.Query(tSQL, tArgs...); tErr == nil {
+		for tRows.Next() {
+			var outn, reason, dur, ttft, stream int64
+			if tRows.Scan(&outn, &reason, &dur, &ttft, &stream) == nil {
+				timingAgg.Add(outn, reason, dur, ttft, stream)
+			}
+		}
+		_ = tRows.Close()
+	}
+	timingAgg.ApplyTo(&metrics)
+
 	var durSec int64
 	if durMsSum > 0 {
 		durSec = (durMsSum + 500) / 1000
@@ -500,13 +612,31 @@ WHERE machine_id=? AND agent=? AND session_id=?`,
 	modelsJSONBytes, _ := json.Marshal(models)
 	modelsText := strings.Join(models, " ")
 
-	var cacheRate interface{}
+	var cacheRate, costVal, savedVal, avgTPS, peakTPS interface{}
+	var avgTTFT, p50TTFT, p90TTFT interface{}
 	if metrics.CacheHitRate != nil {
 		cacheRate = *metrics.CacheHitRate
 	}
-	var costVal interface{}
 	if metrics.EstimatedCostUSD != nil {
 		costVal = *metrics.EstimatedCostUSD
+	}
+	if metrics.CacheSavedUSD != nil {
+		savedVal = *metrics.CacheSavedUSD
+	}
+	if metrics.AvgTTFTMs != nil {
+		avgTTFT = *metrics.AvgTTFTMs
+	}
+	if metrics.P50TTFTMs != nil {
+		p50TTFT = *metrics.P50TTFTMs
+	}
+	if metrics.P90TTFTMs != nil {
+		p90TTFT = *metrics.P90TTFTMs
+	}
+	if metrics.AvgTPS != nil {
+		avgTPS = *metrics.AvgTPS
+	}
+	if metrics.PeakTPS != nil {
+		peakTPS = *metrics.PeakTPS
 	}
 	pricedInt := 0
 	if metrics.Priced {
@@ -519,15 +649,17 @@ INSERT INTO session_rollups(
   title, cwd, models_json, models_text, first_at, last_at,
   duration_sec, turn_count, subagent_count,
   input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_hit_tokens,
-  real_usage, cache_hit_rate, estimated_cost_usd, priced, event_count
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  real_usage, cache_hit_rate, estimated_cost_usd, cache_saved_usd, priced, event_count,
+  avg_ttft_ms, p50_ttft_ms, p90_ttft_ms, ttft_count, avg_tps, peak_tps, tps_mode, tps_count
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		kind, k.machineID, machineName, k.agent, k.sessionID, parentSID,
 		title, cwd, string(modelsJSONBytes), modelsText,
 		minAt.Format(time.RFC3339Nano), maxAt.Format(time.RFC3339Nano),
 		durSec, turnSum, subCount,
 		metrics.InputTokens, metrics.OutputTokens, metrics.ReasoningTokens,
 		metrics.CacheWriteTokens, metrics.CacheHitTokens,
-		metrics.RealUsage, cacheRate, costVal, pricedInt, metrics.EventCount,
+		metrics.RealUsage, cacheRate, costVal, savedVal, pricedInt, metrics.EventCount,
+		avgTTFT, p50TTFT, p90TTFT, metrics.TTFTCount, avgTPS, peakTPS, metrics.TPSMode, metrics.TPSCount,
 	)
 	if err != nil {
 		return err
@@ -685,6 +817,9 @@ func (s *SQLiteStore) ListSessionHistory(q apitypes.SessionHistoryQuery) apitype
 		orderBy = "COALESCE(r.estimated_cost_usd, -1) DESC, r.real_usage DESC"
 	case "duration":
 		orderBy = "r.duration_sec DESC, r.last_at DESC"
+	case "tps":
+		// 无速度数据（NULL）永远排在末尾，确保排序直观。
+		orderBy = "CASE WHEN r.avg_tps IS NULL THEN 1 ELSE 0 END ASC, r.avg_tps DESC, r.last_at DESC"
 	}
 
 	queryArgs := append(append([]interface{}{}, args...), limit, offset)
@@ -693,7 +828,8 @@ SELECT r.machine_id, COALESCE(NULLIF(mac.machine_name,''), r.machine_name, r.mac
        r.agent, r.session_id, r.parent_session_id, r.title, r.cwd, r.models_json,
        r.first_at, r.last_at, r.duration_sec, r.turn_count, r.subagent_count,
        r.input_tokens, r.output_tokens, r.reasoning_tokens, r.cache_write_tokens, r.cache_hit_tokens,
-       r.real_usage, r.cache_hit_rate, r.estimated_cost_usd, r.priced, r.event_count
+       r.real_usage, r.cache_hit_rate, r.estimated_cost_usd, r.cache_saved_usd, r.priced, r.event_count,
+       r.avg_ttft_ms, r.p50_ttft_ms, r.p90_ttft_ms, r.ttft_count, r.avg_tps, r.peak_tps, r.tps_mode, r.tps_count
 FROM session_rollups r
 LEFT JOIN machines mac ON mac.machine_id = r.machine_id`+clause+`
 ORDER BY `+orderBy+`
@@ -712,7 +848,8 @@ LIMIT ? OFFSET ?`, queryArgs...)
 	for rows.Next() {
 		var it apitypes.SessionHistoryItem
 		var modelsJSON, firstS, lastS string
-		var cacheRate, cost sql.NullFloat64
+		var cacheRate, cost, saved, avgTPS, peakTPS sql.NullFloat64
+		var avgTTFT, p50TTFT, p90TTFT sql.NullInt64
 		var priced int
 		if err := rows.Scan(
 			&it.MachineID, &it.MachineName, &it.Agent, &it.SessionID, &it.ParentSessionID,
@@ -720,7 +857,8 @@ LIMIT ? OFFSET ?`, queryArgs...)
 			&it.DurationSec, &it.TurnCount, &it.SubagentCount,
 			&it.InputTokens, &it.OutputTokens, &it.ReasoningTokens,
 			&it.CacheWriteTokens, &it.CacheHitTokens, &it.RealUsage,
-			&cacheRate, &cost, &priced, &it.EventCount,
+			&cacheRate, &cost, &saved, &priced, &it.EventCount,
+			&avgTTFT, &p50TTFT, &p90TTFT, &it.TTFTCount, &avgTPS, &peakTPS, &it.TPSMode, &it.TPSCount,
 		); err != nil {
 			continue
 		}
@@ -739,6 +877,30 @@ LIMIT ? OFFSET ?`, queryArgs...)
 		if cost.Valid {
 			v := cost.Float64
 			it.EstimatedCostUSD = &v
+		}
+		if saved.Valid && saved.Float64 > 0 {
+			v := saved.Float64
+			it.CacheSavedUSD = &v
+		}
+		if avgTTFT.Valid {
+			v := avgTTFT.Int64
+			it.AvgTTFTMs = &v
+		}
+		if p50TTFT.Valid {
+			v := p50TTFT.Int64
+			it.P50TTFTMs = &v
+		}
+		if p90TTFT.Valid {
+			v := p90TTFT.Int64
+			it.P90TTFTMs = &v
+		}
+		if avgTPS.Valid {
+			v := avgTPS.Float64
+			it.AvgTPS = &v
+		}
+		if peakTPS.Valid {
+			v := peakTPS.Float64
+			it.PeakTPS = &v
 		}
 		it.Priced = priced == 1
 		items = append(items, it)

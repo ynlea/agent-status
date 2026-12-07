@@ -161,6 +161,7 @@ const (
 	WSCommandAvailable = "command_available" // optional notify
 	WSUsageUpdated     = "usage_updated"     // server → app: new usage events persisted
 	WSQuotaUpdated     = "quota_updated"     // server → app: subscription quota snapshots updated
+	WSCommandUpdated   = "command_updated"   // server → app: remote command / upgrade stage updated
 )
 
 // MachineDeletedPayload is pushed over /api/v1/ws when a machine and its associated data are deleted.

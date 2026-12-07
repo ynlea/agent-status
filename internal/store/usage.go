@@ -87,8 +87,18 @@ func sanitizeUsageEvent(machineID string, e apitypes.UsageEvent) (apitypes.Usage
 	if e.CacheWrite1hTokens > e.CacheWriteTokens {
 		e.CacheWrite1hTokens = e.CacheWriteTokens
 	}
-	if e.DurationMs < 0 {
-		e.DurationMs = 0
+	e.DurationMs = clampTimingMs(e.DurationMs)
+	e.TTFTMs = clampTimingMs(e.TTFTMs)
+	e.StreamingMs = clampTimingMs(e.StreamingMs)
+	if e.DurationMs == 0 && e.TTFTMs > 0 && e.StreamingMs > 0 {
+		e.DurationMs = clampTimingMs(e.TTFTMs + e.StreamingMs)
+	}
+	if e.StreamingMs == 0 && e.DurationMs > 0 && e.TTFTMs > 0 && e.DurationMs > e.TTFTMs {
+		e.StreamingMs = e.DurationMs - e.TTFTMs
+	}
+	if e.TTFTMs > 0 && e.DurationMs > 0 && e.TTFTMs > e.DurationMs {
+		e.DurationMs = e.TTFTMs
+		e.StreamingMs = 0
 	}
 	if e.ReportedCostUSD != nil {
 		v := *e.ReportedCostUSD
@@ -181,8 +191,9 @@ func addRowToCostMap(dst map[usageCostKey]usageCostBucket, model string, promptT
 
 func finalizeMetricsFromCostMap(lookup PriceLookup, buckets map[usageCostKey]usageCostBucket) (apitypes.UsageMetrics, bool) {
 	var total apitypes.UsageMetrics
-	var costSum float64
+	var costSum, savedSum float64
 	allPriced := true
+	anySaved := false
 	any := false
 	for _, b := range buckets {
 		any = true
@@ -192,6 +203,10 @@ func finalizeMetricsFromCostMap(lookup PriceLookup, buckets map[usageCostKey]usa
 			costSum += c
 		} else {
 			allPriced = false
+		}
+		if sv, sok := EstimateBucketCacheSavedUSD(lookup, b.Model, b.PromptTier, b.Metrics.CacheHitTokens); sok && sv > 0 {
+			savedSum += sv
+			anySaved = true
 		}
 	}
 	if !any {
@@ -207,6 +222,10 @@ func finalizeMetricsFromCostMap(lookup PriceLookup, buckets map[usageCostKey]usa
 	} else {
 		total.EstimatedCostUSD = nil
 		total.Priced = false
+	}
+	if anySaved && savedSum > 0 {
+		sv := savedSum
+		total.CacheSavedUSD = &sv
 	}
 	return total, true
 }
@@ -495,24 +514,28 @@ func buildSessionUsageResponse(lookup PriceLookup, q apitypes.SessionUsageQuery,
 	bucketDur := time.Duration(bucketMin) * time.Minute
 
 	byCost := map[usageCostKey]usageCostBucket{}
+	summaryTiming := &TimingAggregator{}
 	modelGroups := map[string]map[usageCostKey]usageCostBucket{}
+	modelTiming := map[string]*TimingAggregator{}
 	type bucketAgg struct {
 		at     time.Time
 		label  string
 		byCost map[usageCostKey]usageCostBucket
+		timing *TimingAggregator
 	}
 	buckets := map[int64]*bucketAgg{}
 
 	type subAgg struct {
-		sid      string
-		title    string
-		firstAt  time.Time
-		lastAt   time.Time
-		durMs    int64
-		turns    int64
-		events   int64
-		models   map[string]struct{}
-		byCost   map[usageCostKey]usageCostBucket
+		sid     string
+		title   string
+		firstAt time.Time
+		lastAt  time.Time
+		durMs   int64
+		turns   int64
+		events  int64
+		models  map[string]struct{}
+		byCost  map[usageCostKey]usageCostBucket
+		timing  *TimingAggregator
 	}
 	subs := map[string]*subAgg{}
 	var totalDurMs, totalTurns int64
@@ -526,15 +549,19 @@ func buildSessionUsageResponse(lookup PriceLookup, q apitypes.SessionUsageQuery,
 		if e.SessionID == q.SessionID && rootParentSID == "" && e.ParentSessionID != "" && e.ParentSessionID != q.SessionID {
 			rootParentSID = e.ParentSessionID
 		}
-		totalDurMs += e.DurationMs
+		sp := ResolveCallSpeed(e.OutputTokens, e.ReasoningTokens, e.DurationMs, e.TTFTMs, e.StreamingMs)
+		totalDurMs += sp.DurationMs
 		if e.IsTurnStart {
 			totalTurns++
 		}
 		addEventToCostMap(byCost, e)
+		summaryTiming.AddEvent(e)
 		if modelGroups[e.Model] == nil {
 			modelGroups[e.Model] = map[usageCostKey]usageCostBucket{}
+			modelTiming[e.Model] = &TimingAggregator{}
 		}
 		addEventToCostMap(modelGroups[e.Model], e)
+		modelTiming[e.Model].AddEvent(e)
 
 		// 若该事件来自归并进来的子代理，单独统计到 Subagents 拆解列表中。
 		if e.SessionID != "" && e.SessionID != q.SessionID {
@@ -545,6 +572,7 @@ func buildSessionUsageResponse(lookup PriceLookup, q apitypes.SessionUsageQuery,
 					title:  strings.TrimSpace(e.SessionTitle),
 					models: map[string]struct{}{},
 					byCost: map[usageCostKey]usageCostBucket{},
+					timing: &TimingAggregator{},
 				}
 				subs[e.SessionID] = sa
 			}
@@ -557,7 +585,7 @@ func buildSessionUsageResponse(lookup PriceLookup, q apitypes.SessionUsageQuery,
 			if sa.lastAt.IsZero() || e.OccurredAt.After(sa.lastAt) {
 				sa.lastAt = e.OccurredAt.UTC()
 			}
-			sa.durMs += e.DurationMs
+			sa.durMs += sp.DurationMs
 			if e.IsTurnStart {
 				sa.turns++
 			}
@@ -566,6 +594,7 @@ func buildSessionUsageResponse(lookup PriceLookup, q apitypes.SessionUsageQuery,
 				sa.models[e.Model] = struct{}{}
 			}
 			addEventToCostMap(sa.byCost, e)
+			sa.timing.AddEvent(e)
 		}
 
 		local := e.OccurredAt.UTC().Add(offset)
@@ -592,16 +621,24 @@ func buildSessionUsageResponse(lookup PriceLookup, q apitypes.SessionUsageQuery,
 				at:     slotUTC,
 				label:  label,
 				byCost: map[usageCostKey]usageCostBucket{},
+				timing: &TimingAggregator{},
 			}
 			buckets[key] = b
 		}
 		addEventToCostMap(b.byCost, e)
+		b.timing.AddEvent(e)
 	}
 
 	sumResp := finalizeSummaryFromCostMap(lookup, apitypes.UsageQuery{}, byCost)
+	summaryTiming.ApplyTo(&sumResp.UsageMetrics)
 	resp.Summary = sumResp.UsageMetrics
 
 	bd := finalizeBreakdownFromCostMap(lookup, apitypes.UsageQuery{}, "model", modelGroups, nil)
+	for i := range bd.Groups {
+		if ta := modelTiming[bd.Groups[i].Key]; ta != nil {
+			ta.ApplyTo(&bd.Groups[i].UsageMetrics)
+		}
+	}
 	resp.Models = bd.Groups
 
 	var modelNames []string
@@ -614,6 +651,7 @@ func buildSessionUsageResponse(lookup PriceLookup, q apitypes.SessionUsageQuery,
 	subList := make([]apitypes.SessionSubagentUsage, 0, len(subs))
 	for _, sa := range subs {
 		sm := finalizeSummaryFromCostMap(lookup, apitypes.UsageQuery{}, sa.byCost).UsageMetrics
+		sa.timing.ApplyTo(&sm)
 		var durSec int64
 		if sa.durMs > 0 {
 			durSec = (sa.durMs + 500) / 1000
@@ -680,6 +718,7 @@ func buildSessionUsageResponse(lookup PriceLookup, q apitypes.SessionUsageQuery,
 	for _, k := range keys {
 		b := buckets[k]
 		bm := finalizeSummaryFromCostMap(lookup, apitypes.UsageQuery{}, b.byCost).UsageMetrics
+		b.timing.ApplyTo(&bm)
 		series = append(series, apitypes.SessionUsagePoint{
 			Bucket:       b.label,
 			At:           b.at,
@@ -687,6 +726,7 @@ func buildSessionUsageResponse(lookup PriceLookup, q apitypes.SessionUsageQuery,
 		})
 	}
 	resp.Series = series
+	resp.ContextTrace, resp.CacheAnomalyCount = BuildSessionContextTrace(events)
 	return resp
 }
 
@@ -698,6 +738,8 @@ func normalizeHistorySort(raw string) string {
 		return "cost"
 	case "duration", "duration_sec":
 		return "duration"
+	case "tps", "speed", "avg_tps":
+		return "tps"
 	default:
 		return "last_at"
 	}

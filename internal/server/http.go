@@ -49,13 +49,17 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/usage/report", s.requireAuth(s.handleUsageReport))
 	mux.HandleFunc("/api/v1/usage/summary", s.requireAuth(s.handleUsageSummary))
 	mux.HandleFunc("/api/v1/usage/breakdown", s.requireAuth(s.handleUsageBreakdown))
+	mux.HandleFunc("/api/v1/usage/insight", s.requireAuth(s.handleUsageInsight))
+	mux.HandleFunc("/api/v1/usage/pricing", s.requireAuth(s.handleUsagePricing))
 	mux.HandleFunc("/api/v1/usage/session", s.requireAuth(s.handleUsageSession))
 	mux.HandleFunc("/api/v1/usage/events", s.requireAuth(s.handleUsageEvents))
 	mux.HandleFunc("/api/v1/quotas/report", s.requireAuth(s.handleQuotaReport))
 	mux.HandleFunc("/api/v1/quotas", s.requireAuth(s.handleQuotas))
 	mux.HandleFunc("/api/v1/sessions/history", s.requireAuth(s.handleSessionHistory))
+	mux.HandleFunc("/api/v1/commands", s.requireAuth(s.handleCommandsList))
 	mux.HandleFunc("/api/v1/commands/pull", s.requireAuth(s.handleCommandsPull))
 	mux.HandleFunc("/api/v1/commands/", s.requireAuth(s.handleCommandSub))
+	mux.HandleFunc("/api/v1/upgrades/batch", s.requireAuth(s.handleBatchUpgrade))
 	mux.HandleFunc("/api/v1/pairing-tokens", s.requireAuth(s.handleCreatePairingToken))
 	mux.HandleFunc("/api/v1/pairing/exchange", s.handleExchangePairingToken)
 	mux.HandleFunc("/api/v1/install.sh", s.handleInstallSH)
@@ -187,6 +191,15 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var prevVersion, prevBinarySHA string
+	for _, mac := range s.Store.ListMachines() {
+		if mac.MachineID == req.MachineID {
+			prevVersion = mac.Version
+			prevBinarySHA = mac.BinarySHA256
+			break
+		}
+	}
+
 	changed, wasOnline := s.Store.ApplyReport(req)
 	// Prefer locked/custom machine name after store merge (not raw monitor hostname).
 	machineName := req.MachineName
@@ -214,13 +227,30 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	if !wasOnline {
-		s.log().Info("设备上线",
+
+	// 新版本重启后首次心跳上报时，核对并自动推进处于 awaiting_online 的升级任务为完成。
+	upgradeConfirmed := false
+	if confirmedCmd, ok := s.Store.ConfirmSelfUpdateOnline(req.MachineID, version, binarySHA, time.Now().UTC()); ok && confirmedCmd != nil {
+		upgradeConfirmed = true
+		s.log().Info("远程升级新版本已上线确认",
 			"设备标识", req.MachineID,
-			"设备名称", machineName,
-			"平台", platform,
-			"会话数", len(req.Sessions),
+			"命令标识", confirmedCmd.ID,
+			"版本", version,
 		)
+		s.broadcastCommand(*confirmedCmd)
+		s.notifyMonitorCommands(req.MachineID)
+	}
+
+	versionChanged := (version != "" && version != prevVersion) || (binarySHA != "" && binarySHA != prevBinarySHA)
+	if !wasOnline || versionChanged || upgradeConfirmed {
+		if !wasOnline {
+			s.log().Info("设备上线",
+				"设备标识", req.MachineID,
+				"设备名称", machineName,
+				"平台", platform,
+				"会话数", len(req.Sessions),
+			)
+		}
 		s.Hub.Broadcast(apitypes.WSEvent{
 			Type: apitypes.WSMachineOnline,
 			Payload: apitypes.Machine{
@@ -361,6 +391,15 @@ func (s *Server) handleMachineSub(w http.ResponseWriter, r *http.Request) {
 		}
 		cmd, err := s.Store.EnqueueCommand(machineID, req)
 		if err != nil {
+			if errors.Is(err, store.ErrUpgradeInProgress) && cmd.ID != "" {
+				s.broadcastCommand(cmd)
+				writeJSON(w, http.StatusOK, apitypes.EnqueueCommandResponse{
+					CommandID: cmd.ID,
+					Status:    cmd.Status,
+					Command:   &cmd,
+				})
+				return
+			}
 			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
@@ -370,11 +409,13 @@ func (s *Server) handleMachineSub(w http.ResponseWriter, r *http.Request) {
 			"应用", cmd.App,
 			"类型", cmd.Type,
 		)
+		s.broadcastCommand(cmd)
 		// Try immediate push to connected monitor (lease via PullCommands).
 		s.notifyMonitorCommands(machineID)
 		writeJSON(w, http.StatusOK, apitypes.EnqueueCommandResponse{
 			CommandID: cmd.ID,
 			Status:    cmd.Status,
+			Command:   &cmd,
 		})
 		return
 	}
@@ -391,6 +432,117 @@ func (s *Server) handleMachineSub(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"machine_id": machineID,
 		"sessions":   s.Store.ListSessions(machineID),
+	})
+}
+
+func (s *Server) broadcastCommand(cmd apitypes.MachineCommand) {
+	if s.Hub == nil || cmd.ID == "" {
+		return
+	}
+	s.Hub.Broadcast(apitypes.WSEvent{
+		Type:    apitypes.WSCommandUpdated,
+		Payload: cmd,
+	})
+}
+
+func (s *Server) handleCommandsList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
+		return
+	}
+	q := apitypes.CommandListQuery{
+		MachineID: strings.TrimSpace(r.URL.Query().Get("machine_id")),
+		Type:      strings.TrimSpace(r.URL.Query().Get("type")),
+	}
+	if raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("active_only"))); raw == "1" || raw == "true" {
+		q.ActiveOnly = true
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("recent_sec")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			q.RecentSec = n
+		}
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			q.Limit = n
+		}
+	}
+	cmds := s.Store.ListCommands(q)
+	if cmds == nil {
+		cmds = []apitypes.MachineCommand{}
+	}
+	writeJSON(w, http.StatusOK, apitypes.CommandListResponse{Commands: cmds})
+}
+
+func (s *Server) handleBatchUpgrade(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+		return
+	}
+	var req apitypes.BatchUpgradeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
+		return
+	}
+	if len(req.Targets) == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "targets required")
+		return
+	}
+	if len(req.Targets) > 100 {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "too many targets (max 100)")
+		return
+	}
+
+	seen := make(map[string]struct{}, len(req.Targets))
+	commands := make([]apitypes.MachineCommand, 0, len(req.Targets))
+	var skipped []string
+
+	for _, t := range req.Targets {
+		mid := strings.TrimSpace(t.MachineID)
+		if mid == "" {
+			continue
+		}
+		if _, dup := seen[mid]; dup {
+			continue
+		}
+		seen[mid] = struct{}{}
+
+		ver := strings.TrimSpace(t.TargetVersion)
+		if ver == "" {
+			ver = strings.TrimSpace(req.TargetVersion)
+		}
+		enqReq := apitypes.EnqueueCommandRequest{
+			App:  apitypes.CommandAppMonitor,
+			Type: apitypes.CommandTypeSelfUpdate,
+			Payload: apitypes.CommandPayload{
+				TargetVersion: ver,
+				DownloadURL:   strings.TrimSpace(t.DownloadURL),
+				SHA256:        strings.TrimSpace(t.SHA256),
+			},
+		}
+		cmd, err := s.Store.EnqueueCommand(mid, enqReq)
+		if err != nil {
+			if errors.Is(err, store.ErrUpgradeInProgress) && cmd.ID != "" {
+				skipped = append(skipped, mid)
+				commands = append(commands, cmd)
+				s.broadcastCommand(cmd)
+				continue
+			}
+			skipped = append(skipped, mid)
+			continue
+		}
+		s.log().Info("批量升级命令已入队",
+			"设备标识", mid,
+			"命令标识", cmd.ID,
+			"目标版本", ver,
+		)
+		commands = append(commands, cmd)
+		s.broadcastCommand(cmd)
+		s.notifyMonitorCommands(mid)
+	}
+	writeJSON(w, http.StatusOK, apitypes.BatchUpgradeResponse{
+		Commands: commands,
+		Skipped:  skipped,
 	})
 }
 
@@ -412,6 +564,9 @@ func (s *Server) handleCommandsPull(w http.ResponseWriter, r *http.Request) {
 	if cmds == nil {
 		cmds = []apitypes.MachineCommand{}
 	}
+	for _, cmd := range cmds {
+		s.broadcastCommand(cmd)
+	}
 	writeJSON(w, http.StatusOK, apitypes.CommandsPullResponse{Commands: cmds})
 }
 
@@ -423,6 +578,31 @@ func (s *Server) handleCommandSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := parts[0]
+
+	// POST /api/v1/commands/{id}/progress
+	if len(parts) == 2 && parts[1] == "progress" {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+			return
+		}
+		var req apitypes.CommandProgressRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
+			return
+		}
+		cmd, err := s.Store.UpdateCommandProgress(id, req)
+		if err != nil {
+			if strings.Contains(err.Error(), "not found") {
+				writeErr(w, http.StatusNotFound, "not_found", err.Error())
+				return
+			}
+			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		s.broadcastCommand(cmd)
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "command": cmd})
+		return
+	}
 
 	// POST /api/v1/commands/{id}/result
 	if len(parts) == 2 && parts[1] == "result" {
@@ -444,14 +624,18 @@ func (s *Server) handleCommandSub(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
-		s.log().Info("命令已完成",
+		s.log().Info("命令状态更新",
 			"命令标识", cmd.ID,
 			"设备标识", cmd.MachineID,
 			"状态", cmd.Status,
+			"阶段", cmd.Stage,
 			"错误摘要", cmd.ErrorMessage,
 		)
-		// If more commands are queued, wake monitor immediately.
-		s.notifyMonitorCommands(cmd.MachineID)
+		s.broadcastCommand(cmd)
+		// If more commands are queued and this command is terminal, wake monitor immediately.
+		if apitypes.CommandTerminal(cmd.Status) {
+			s.notifyMonitorCommands(cmd.MachineID)
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "command": cmd})
 		return
 	}
@@ -471,7 +655,7 @@ func (s *Server) handleCommandSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeErr(w, http.StatusNotFound, "not_found", "use GET /api/v1/commands/{id} or POST .../result")
+	writeErr(w, http.StatusNotFound, "not_found", "use GET /api/v1/commands/{id} or POST .../progress|result")
 }
 
 func (s *Server) handleUsageReport(w http.ResponseWriter, r *http.Request) {
@@ -488,7 +672,7 @@ func (s *Server) handleUsageReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "machine_id required")
 		return
 	}
-	if len(req.Events) > 2000 {
+	if len(req.Events) > 2000 || len(req.TimingPatches) > 2000 || len(req.ContextSnapshots) > 2000 {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "events batch too large (max 2000)")
 		return
 	}
@@ -498,12 +682,34 @@ func (s *Server) handleUsageReport(w http.ResponseWriter, r *http.Request) {
 		"接收", accepted,
 		"重复", duplicates,
 		"批次", len(req.Events),
+		"计时补丁", len(req.TimingPatches),
+		"上下文快照", len(req.ContextSnapshots),
 	)
 	if accepted > 0 && s.Hub != nil {
 		seen := make(map[string]struct{}, 4)
 		agents := make([]string, 0, 4)
 		for _, ev := range req.Events {
 			ag := strings.ToLower(strings.TrimSpace(ev.Agent))
+			if ag == "" {
+				continue
+			}
+			if _, ok := seen[ag]; !ok {
+				seen[ag] = struct{}{}
+				agents = append(agents, ag)
+			}
+		}
+		for _, p := range req.TimingPatches {
+			ag := strings.ToLower(strings.TrimSpace(p.Agent))
+			if ag == "" {
+				continue
+			}
+			if _, ok := seen[ag]; !ok {
+				seen[ag] = struct{}{}
+				agents = append(agents, ag)
+			}
+		}
+		for _, cs := range req.ContextSnapshots {
+			ag := strings.ToLower(strings.TrimSpace(cs.Agent))
 			if ag == "" {
 				continue
 			}
@@ -596,6 +802,121 @@ func (s *Server) handleUsageBreakdown(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.Store.UsageBreakdown(q))
+}
+
+func (s *Server) handleUsagePricing(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
+		return
+	}
+	target := strings.TrimSpace(r.URL.Query().Get("model"))
+	if target != "" {
+		if p, ok := s.Store.LookupModelPrice(target); ok {
+			writeJSON(w, http.StatusOK, apitypes.ModelPricingResponse{
+				Models: []apitypes.ModelPriceInfo{p.ToAPI()},
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, apitypes.ModelPricingResponse{Models: []apitypes.ModelPriceInfo{}})
+		return
+	}
+	all := s.Store.ListModelPrices()
+	out := make([]apitypes.ModelPriceInfo, 0, len(all))
+	for _, p := range all {
+		out = append(out, p.ToAPI())
+	}
+	writeJSON(w, http.StatusOK, apitypes.ModelPricingResponse{Models: out})
+}
+
+func parseRFC3339Flexible(raw string) (time.Time, error) {
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339Nano, raw)
+	}
+	return t.UTC(), err
+}
+
+func (s *Server) handleUsageInsight(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
+		return
+	}
+	qv := r.URL.Query()
+	kind := strings.ToLower(strings.TrimSpace(qv.Get("kind")))
+	if kind == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_query", "kind required")
+		return
+	}
+	q := apitypes.UsageInsightQuery{
+		Kind:      kind,
+		Key:       strings.TrimSpace(qv.Get("key")),
+		MoverDim:  strings.TrimSpace(qv.Get("mover_dim")),
+		Weekday:   -1,
+		Hour:      -1,
+		MachineID: strings.TrimSpace(qv.Get("machine_id")),
+		Agent:     strings.TrimSpace(qv.Get("agent")),
+	}
+	if kind != "rhythm" && q.Key == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_query", "key required")
+		return
+	}
+	if raw := strings.TrimSpace(qv.Get("weekday")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < -1 || n > 6 {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid weekday (0..6)")
+			return
+		}
+		q.Weekday = n
+	}
+	if raw := strings.TrimSpace(qv.Get("hour")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < -1 || n > 23 {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid hour (0..23)")
+			return
+		}
+		q.Hour = n
+	}
+	if raw := strings.TrimSpace(qv.Get("from")); raw != "" {
+		t, err := parseRFC3339Flexible(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid from (use RFC3339)")
+			return
+		}
+		q.From = t
+	}
+	if raw := strings.TrimSpace(qv.Get("to")); raw != "" {
+		t, err := parseRFC3339Flexible(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid to (use RFC3339)")
+			return
+		}
+		q.To = t
+	}
+	if raw := strings.TrimSpace(qv.Get("prev_from")); raw != "" {
+		t, err := parseRFC3339Flexible(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid prev_from (use RFC3339)")
+			return
+		}
+		q.PrevFrom = t
+	}
+	if raw := strings.TrimSpace(qv.Get("prev_to")); raw != "" {
+		t, err := parseRFC3339Flexible(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid prev_to (use RFC3339)")
+			return
+		}
+		q.PrevTo = t
+	}
+	if raw := strings.TrimSpace(qv.Get("tz_offset_min")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid tz_offset_min")
+			return
+		}
+		q.TZOffsetMin = n
+	}
+	writeJSON(w, http.StatusOK, s.Store.UsageInsight(q))
 }
 
 func (s *Server) handleUsageSession(w http.ResponseWriter, r *http.Request) {
@@ -906,17 +1227,23 @@ func (s *Server) handleMonitorWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// RunCleanupLoop periodically cleans history and marks stale machines offline.
+// RunCleanupLoop periodically cleans history, marks stale machines offline, and expires stale commands.
 func (s *Server) RunCleanupLoop(stop <-chan struct{}, every time.Duration, historyTTLSec int64, historyMax int, machineOfflineSec int64) {
 	if every <= 0 {
 		every = time.Minute
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
+	cmdTick := time.NewTicker(5 * time.Second)
+	defer cmdTick.Stop()
 	for {
 		select {
 		case <-stop:
 			return
+		case <-cmdTick.C:
+			for _, expired := range s.Store.ExpireCommandsReturning(time.Now().UTC()) {
+				s.broadcastCommand(expired)
+			}
 		case <-t.C:
 			del, off := s.Store.Cleanup(historyTTLSec, historyMax, machineOfflineSec)
 			if del > 0 || off > 0 {

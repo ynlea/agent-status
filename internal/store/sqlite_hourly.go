@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -27,13 +28,37 @@ CREATE TABLE IF NOT EXISTS usage_hourly_rollups (
   cache_write_tokens    INTEGER NOT NULL DEFAULT 0,
   cache_hit_tokens      INTEGER NOT NULL DEFAULT 0,
   event_count           INTEGER NOT NULL DEFAULT 0,
+  ttft_sum_ms           INTEGER NOT NULL DEFAULT 0,
+  ttft_count            INTEGER NOT NULL DEFAULT 0,
+  stream_out_tokens     INTEGER NOT NULL DEFAULT 0,
+  stream_ms             INTEGER NOT NULL DEFAULT 0,
+  stream_count          INTEGER NOT NULL DEFAULT 0,
+  whole_out_tokens      INTEGER NOT NULL DEFAULT 0,
+  whole_ms              INTEGER NOT NULL DEFAULT 0,
+  whole_count           INTEGER NOT NULL DEFAULT 0,
+  duration_ms_sum       INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (hour_utc, machine_id, agent, model, prompt_tier, has_rep)
 );
 CREATE INDEX IF NOT EXISTS idx_hourly_hour         ON usage_hourly_rollups(hour_utc);
 CREATE INDEX IF NOT EXISTS idx_hourly_machine_hour ON usage_hourly_rollups(machine_id, hour_utc);
 CREATE INDEX IF NOT EXISTS idx_hourly_agent_hour   ON usage_hourly_rollups(agent, hour_utc);
 `)
-	return err
+	if err != nil {
+		return err
+	}
+	// 老库平滑升级：补齐小时物化表的计时累加列并标记触发一次性重建。
+	if _, aerr := s.db.Exec(`ALTER TABLE usage_hourly_rollups ADD COLUMN ttft_sum_ms INTEGER NOT NULL DEFAULT 0`); aerr == nil {
+		s.hourlyRollupsNeedRebuild = true
+	}
+	_, _ = s.db.Exec(`ALTER TABLE usage_hourly_rollups ADD COLUMN ttft_count INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE usage_hourly_rollups ADD COLUMN stream_out_tokens INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE usage_hourly_rollups ADD COLUMN stream_ms INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE usage_hourly_rollups ADD COLUMN stream_count INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE usage_hourly_rollups ADD COLUMN whole_out_tokens INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE usage_hourly_rollups ADD COLUMN whole_ms INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE usage_hourly_rollups ADD COLUMN whole_count INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE usage_hourly_rollups ADD COLUMN duration_ms_sum INTEGER NOT NULL DEFAULT 0`)
+	return nil
 }
 
 // ensureHourlyRollupsPopulated 在老库升级或空汇总表时执行一次单遍 SQL 全量物化。
@@ -42,11 +67,24 @@ func (s *SQLiteStore) ensureHourlyRollupsPopulated() {
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM usage_events LIMIT 1`).Scan(&evCnt); err != nil || evCnt == 0 {
 		return
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM usage_hourly_rollups LIMIT 1`).Scan(&hCnt); err == nil && hCnt > 0 {
-		return
+	if !s.hourlyRollupsNeedRebuild {
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM usage_hourly_rollups LIMIT 1`).Scan(&hCnt); err == nil && hCnt > 0 {
+			return
+		}
 	}
-	_ = s.RebuildHourlyRollups()
+	if err := s.RebuildHourlyRollups(); err == nil {
+		s.hourlyRollupsNeedRebuild = false
+	}
 }
+
+const hourlyInsertPrefix = `
+INSERT INTO usage_hourly_rollups(
+  hour_utc, machine_id, agent, model, prompt_tier, has_rep,
+  reported_cost_usd, cache_write_1h_tokens, input_tokens, output_tokens,
+  reasoning_tokens, cache_write_tokens, cache_hit_tokens, event_count,
+  ttft_sum_ms, ttft_count, stream_out_tokens, stream_ms, stream_count,
+  whole_out_tokens, whole_ms, whole_count, duration_ms_sum
+)`
 
 // RebuildHourlyRollups 单条 SQL 扫描 usage_events 重建全量按小时物化汇总表。
 func (s *SQLiteStore) RebuildHourlyRollups() error {
@@ -58,68 +96,117 @@ func (s *SQLiteStore) RebuildHourlyRollups() error {
 	if _, err := tx.Exec(`DELETE FROM usage_hourly_rollups`); err != nil {
 		return err
 	}
-	_, err = tx.Exec(`
-INSERT INTO usage_hourly_rollups(
-  hour_utc, machine_id, agent, model, prompt_tier, has_rep,
-  reported_cost_usd, cache_write_1h_tokens, input_tokens, output_tokens,
-  reasoning_tokens, cache_write_tokens, cache_hit_tokens, event_count
+	_, err = tx.Exec(hourlyInsertPrefix + `
+WITH norm AS (
+  SELECT
+    substr(occurred_at, 1, 13) AS hour_utc,
+    machine_id, agent, model, prompt_tier,
+    CASE WHEN reported_cost_usd > 0 THEN 1 ELSE 0 END AS has_rep,
+    reported_cost_usd, cache_write_1h_tokens,
+    input_tokens, output_tokens, reasoning_tokens,
+    cache_write_tokens, cache_hit_tokens,
+    (CASE WHEN output_tokens > 0 THEN output_tokens ELSE 0 END +
+     CASE WHEN reasoning_tokens > 0 THEN reasoning_tokens ELSE 0 END) AS eff_out,
+    CASE WHEN ttft_ms > 0 AND ttft_ms <= 3600000 THEN ttft_ms ELSE 0 END AS ttft,
+    CASE
+      WHEN duration_ms > 0 AND duration_ms <= 3600000 THEN duration_ms
+      WHEN ttft_ms > 0 AND streaming_ms > 0 AND (ttft_ms + streaming_ms) <= 3600000 THEN ttft_ms + streaming_ms
+      ELSE 0
+    END AS dur,
+    CASE
+      WHEN streaming_ms > 0 AND streaming_ms <= 3600000 THEN streaming_ms
+      WHEN duration_ms > ttft_ms AND ttft_ms > 0 AND duration_ms <= 3600000 THEN duration_ms - ttft_ms
+      ELSE 0
+    END AS strm
+  FROM usage_events
+  WHERE length(occurred_at) >= 13
+),
+cls AS (
+  SELECT *,
+    CASE WHEN dur > 0 AND strm > 0 AND strm < 1500 AND strm * 100 < dur * 6 AND eff_out >= 500 THEN 1 ELSE 0 END AS is_buf
+  FROM norm
 )
-SELECT substr(occurred_at, 1, 13), machine_id, agent, model, prompt_tier,
-       CASE WHEN reported_cost_usd > 0 THEN 1 ELSE 0 END,
+SELECT hour_utc, machine_id, agent, model, prompt_tier, has_rep,
        COALESCE(SUM(reported_cost_usd),0), COALESCE(SUM(cache_write_1h_tokens),0),
-       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-       COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cache_write_tokens),0),
-       COALESCE(SUM(cache_hit_tokens),0), COALESCE(COUNT(*),0)
-FROM usage_events
-WHERE length(occurred_at) >= 13
-GROUP BY substr(occurred_at, 1, 13), machine_id, agent, model, prompt_tier,
-         CASE WHEN reported_cost_usd > 0 THEN 1 ELSE 0 END`)
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
+       COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cache_hit_tokens),0), COALESCE(COUNT(*),0),
+       COALESCE(SUM(CASE WHEN ttft > 0 AND is_buf = 0 THEN ttft ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN ttft > 0 AND is_buf = 0 THEN 1 ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN strm >= 500 AND eff_out >= 20 AND is_buf = 0 THEN eff_out ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN strm >= 500 AND eff_out >= 20 AND is_buf = 0 THEN strm ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN strm >= 500 AND eff_out >= 20 AND is_buf = 0 THEN 1 ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN NOT (strm >= 500 AND eff_out >= 20 AND is_buf = 0) AND dur > 0 AND eff_out > 0 THEN eff_out ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN NOT (strm >= 500 AND eff_out >= 20 AND is_buf = 0) AND dur > 0 AND eff_out > 0 THEN dur ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN NOT (strm >= 500 AND eff_out >= 20 AND is_buf = 0) AND dur > 0 AND eff_out > 0 THEN 1 ELSE 0 END),0),
+       COALESCE(SUM(dur),0)
+FROM cls
+GROUP BY hour_utc, machine_id, agent, model, prompt_tier, has_rep`)
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// refreshHourlyRollups 增量刷新受影响的 UTC 小时桶（利用 occurred_at 索引前缀范围扫描，毫秒级完成）。
-func (s *SQLiteStore) refreshHourlyRollups(hours map[string]struct{}) {
-	if len(hours) == 0 {
-		return
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
+// refreshHourlyRollupsTx 在同一写事务内增量刷新受影响的 UTC 小时桶，确保明细与预聚合表原子一致。
+func (s *SQLiteStore) refreshHourlyRollupsTx(tx *sql.Tx, hours map[string]struct{}) error {
 	for h := range hours {
 		if len(h) != 13 {
 			continue
 		}
 		if _, err := tx.Exec(`DELETE FROM usage_hourly_rollups WHERE hour_utc = ?`, h); err != nil {
-			return
+			return err
 		}
 		// ASCII ':' (58) 与 ';' (59) 精确框住同一小时内的所有 RFC3339 / RFC3339Nano 时间戳，避免 '.' < 'Z' 边界漏算。
 		startPrefix := h + ":"
 		endPrefix := h + ";"
-		if _, err := tx.Exec(`
-INSERT INTO usage_hourly_rollups(
-  hour_utc, machine_id, agent, model, prompt_tier, has_rep,
-  reported_cost_usd, cache_write_1h_tokens, input_tokens, output_tokens,
-  reasoning_tokens, cache_write_tokens, cache_hit_tokens, event_count
+		if _, err := tx.Exec(hourlyInsertPrefix+`
+WITH norm AS (
+  SELECT
+    machine_id, agent, model, prompt_tier,
+    CASE WHEN reported_cost_usd > 0 THEN 1 ELSE 0 END AS has_rep,
+    reported_cost_usd, cache_write_1h_tokens,
+    input_tokens, output_tokens, reasoning_tokens,
+    cache_write_tokens, cache_hit_tokens,
+    (CASE WHEN output_tokens > 0 THEN output_tokens ELSE 0 END +
+     CASE WHEN reasoning_tokens > 0 THEN reasoning_tokens ELSE 0 END) AS eff_out,
+    CASE WHEN ttft_ms > 0 AND ttft_ms <= 3600000 THEN ttft_ms ELSE 0 END AS ttft,
+    CASE
+      WHEN duration_ms > 0 AND duration_ms <= 3600000 THEN duration_ms
+      WHEN ttft_ms > 0 AND streaming_ms > 0 AND (ttft_ms + streaming_ms) <= 3600000 THEN ttft_ms + streaming_ms
+      ELSE 0
+    END AS dur,
+    CASE
+      WHEN streaming_ms > 0 AND streaming_ms <= 3600000 THEN streaming_ms
+      WHEN duration_ms > ttft_ms AND ttft_ms > 0 AND duration_ms <= 3600000 THEN duration_ms - ttft_ms
+      ELSE 0
+    END AS strm
+  FROM usage_events
+  WHERE occurred_at >= ? AND occurred_at < ?
+),
+cls AS (
+  SELECT *,
+    CASE WHEN dur > 0 AND strm > 0 AND strm < 1500 AND strm * 100 < dur * 6 AND eff_out >= 500 THEN 1 ELSE 0 END AS is_buf
+  FROM norm
 )
-SELECT ?, machine_id, agent, model, prompt_tier,
-       CASE WHEN reported_cost_usd > 0 THEN 1 ELSE 0 END,
+SELECT ?, machine_id, agent, model, prompt_tier, has_rep,
        COALESCE(SUM(reported_cost_usd),0), COALESCE(SUM(cache_write_1h_tokens),0),
-       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-       COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cache_write_tokens),0),
-       COALESCE(SUM(cache_hit_tokens),0), COALESCE(COUNT(*),0)
-FROM usage_events
-WHERE occurred_at >= ? AND occurred_at < ?
-GROUP BY machine_id, agent, model, prompt_tier,
-         CASE WHEN reported_cost_usd > 0 THEN 1 ELSE 0 END`, h, startPrefix, endPrefix); err != nil {
-			return
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
+       COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cache_hit_tokens),0), COALESCE(COUNT(*),0),
+       COALESCE(SUM(CASE WHEN ttft > 0 AND is_buf = 0 THEN ttft ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN ttft > 0 AND is_buf = 0 THEN 1 ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN strm >= 500 AND eff_out >= 20 AND is_buf = 0 THEN eff_out ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN strm >= 500 AND eff_out >= 20 AND is_buf = 0 THEN strm ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN strm >= 500 AND eff_out >= 20 AND is_buf = 0 THEN 1 ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN NOT (strm >= 500 AND eff_out >= 20 AND is_buf = 0) AND dur > 0 AND eff_out > 0 THEN eff_out ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN NOT (strm >= 500 AND eff_out >= 20 AND is_buf = 0) AND dur > 0 AND eff_out > 0 THEN dur ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN NOT (strm >= 500 AND eff_out >= 20 AND is_buf = 0) AND dur > 0 AND eff_out > 0 THEN 1 ELSE 0 END),0),
+       COALESCE(SUM(dur),0)
+FROM cls
+GROUP BY machine_id, agent, model, prompt_tier, has_rep`, startPrefix, endPrefix, h); err != nil {
+			return err
 		}
 	}
-	_ = tx.Commit()
+	return nil
 }
 
 type hourlyWindowPlan struct {
@@ -217,55 +304,64 @@ func (s *SQLiteStore) aggregateCostBucketsFast(q apitypes.UsageQuery) map[usageC
 	if len(where) > 0 {
 		clause = " WHERE " + strings.Join(where, " AND ")
 	}
-	if rows, err := s.rdb().Query(`
+	rows, err := s.rdb().Query(`
 SELECT model, prompt_tier, has_rep,
        COALESCE(SUM(reported_cost_usd),0), COALESCE(SUM(cache_write_1h_tokens),0),
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
        COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cache_hit_tokens),0), COALESCE(SUM(event_count),0)
 FROM usage_hourly_rollups`+clause+`
-GROUP BY model, prompt_tier, has_rep`, args...); err == nil {
-		for rows.Next() {
-			var model string
-			var tier, hasRep int
-			var repCost float64
-			var cw1h, in, outn, reason, cw, ch, n int64
-			if rows.Scan(&model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n) == nil {
-				addRowToCostMap(out, model, tier, hasRep == 1, repCost, cw1h, in, outn, reason, cw, ch, n)
-			}
-		}
-		_ = rows.Close()
+GROUP BY model, prompt_tier, has_rep`, args...)
+	if err != nil {
+		return s.aggregateCostBucketsRaw(q)
 	}
+	for rows.Next() {
+		var model string
+		var tier, hasRep int
+		var repCost float64
+		var cw1h, in, outn, reason, cw, ch, n int64
+		if rows.Scan(&model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n) == nil {
+			addRowToCostMap(out, model, tier, hasRep == 1, repCost, cw1h, in, outn, reason, cw, ch, n)
+		}
+	}
+	_ = rows.Close()
 
-	// 2) 首尾不足整点的边缘小时按 idx_usage_occurred_at 精确补齐。
-	scanEdge := func(lowerOp, lowerVal, upperOp, upperVal string) {
+	// 2) 首尾不足整点的边缘小时按 idx_usage_occurred_at 精确补齐；若边缘查询失败则回退明细表避免返回少算的半成品汇总。
+	scanEdge := func(lowerOp, lowerVal, upperOp, upperVal string) error {
 		ew := []string{"occurred_at " + lowerOp + " ?", "occurred_at " + upperOp + " ?"}
 		ea := []interface{}{lowerVal, upperVal}
 		ew, ea = appendCommonUsageFilters(ew, ea, q)
-		if rows, err := s.rdb().Query(`
+		edgeRows, edgeErr := s.rdb().Query(`
 SELECT model, prompt_tier, CASE WHEN reported_cost_usd > 0 THEN 1 ELSE 0 END AS has_rep,
        COALESCE(SUM(reported_cost_usd),0), COALESCE(SUM(cache_write_1h_tokens),0),
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
        COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cache_hit_tokens),0), COALESCE(COUNT(*),0)
 FROM usage_events
 WHERE `+strings.Join(ew, " AND ")+`
-GROUP BY model, prompt_tier, has_rep`, ea...); err == nil {
-			for rows.Next() {
-				var model string
-				var tier, hasRep int
-				var repCost float64
-				var cw1h, in, outn, reason, cw, ch, n int64
-				if rows.Scan(&model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n) == nil {
-					addRowToCostMap(out, model, tier, hasRep == 1, repCost, cw1h, in, outn, reason, cw, ch, n)
-				}
-			}
-			_ = rows.Close()
+GROUP BY model, prompt_tier, has_rep`, ea...)
+		if edgeErr != nil {
+			return edgeErr
 		}
+		for edgeRows.Next() {
+			var model string
+			var tier, hasRep int
+			var repCost float64
+			var cw1h, in, outn, reason, cw, ch, n int64
+			if edgeRows.Scan(&model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n) == nil {
+				addRowToCostMap(out, model, tier, hasRep == 1, repCost, cw1h, in, outn, reason, cw, ch, n)
+			}
+		}
+		_ = edgeRows.Close()
+		return nil
 	}
 	if plan.hasStartEdge {
-		scanEdge(">=", plan.startEdgeFrom, "<", plan.startEdgeLt)
+		if err := scanEdge(">=", plan.startEdgeFrom, "<", plan.startEdgeLt); err != nil {
+			return s.aggregateCostBucketsRaw(q)
+		}
 	}
 	if plan.hasEndEdge {
-		scanEdge(">=", plan.endEdgeGte, "<=", plan.endEdgeTo)
+		if err := scanEdge(">=", plan.endEdgeGte, "<=", plan.endEdgeTo); err != nil {
+			return s.aggregateCostBucketsRaw(q)
+		}
 	}
 	return out
 }
@@ -361,7 +457,8 @@ func (s *SQLiteStore) usageBreakdownFast(q apitypes.UsageQuery, groupBy string) 
 	}
 
 	groups := map[string]map[usageCostKey]usageCostBucket{}
-	addBucket := func(gkey, model string, tier, hasRep int, repCost float64, cw1h, in, outn, reason, cw, ch, n int64) {
+	timingByGroup := map[string]hourlyTimingSums{}
+	addBucket := func(gkey, model string, tier, hasRep int, repCost float64, cw1h, in, outn, reason, cw, ch, n int64, ts hourlyTimingSums) {
 		if gkey == "" {
 			gkey = "unknown"
 		}
@@ -369,6 +466,9 @@ func (s *SQLiteStore) usageBreakdownFast(q apitypes.UsageQuery, groupBy string) 
 			groups[gkey] = map[usageCostKey]usageCostBucket{}
 		}
 		addRowToCostMap(groups[gkey], model, tier, hasRep == 1, repCost, cw1h, in, outn, reason, cw, ch, n)
+		cur := timingByGroup[gkey]
+		cur.add(ts)
+		timingByGroup[gkey] = cur
 	}
 
 	// 1) 查整点物化表 usage_hourly_rollups。
@@ -387,26 +487,37 @@ func (s *SQLiteStore) usageBreakdownFast(q apitypes.UsageQuery, groupBy string) 
 	if len(where) > 0 {
 		clause = " WHERE " + strings.Join(where, " AND ")
 	}
-	if rows, err := s.rdb().Query(`
+	rows, err := s.rdb().Query(`
 SELECT `+selectKey+` AS gkey, model, prompt_tier, has_rep,
        COALESCE(SUM(reported_cost_usd),0), COALESCE(SUM(cache_write_1h_tokens),0),
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
-       COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cache_hit_tokens),0), COALESCE(SUM(event_count),0)
+       COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cache_hit_tokens),0), COALESCE(SUM(event_count),0),
+       COALESCE(SUM(ttft_sum_ms),0), COALESCE(SUM(ttft_count),0),
+       COALESCE(SUM(stream_out_tokens),0), COALESCE(SUM(stream_ms),0), COALESCE(SUM(stream_count),0),
+       COALESCE(SUM(whole_out_tokens),0), COALESCE(SUM(whole_ms),0), COALESCE(SUM(whole_count),0),
+       COALESCE(SUM(duration_ms_sum),0)
 FROM usage_hourly_rollups`+clause+`
-GROUP BY `+groupCols, args...); err == nil {
-		for rows.Next() {
-			var rawKey, model string
-			var tier, hasRep int
-			var repCost float64
-			var cw1h, in, outn, reason, cw, ch, n int64
-			if rows.Scan(&rawKey, &model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n) == nil {
-				addBucket(resolveGroupKey(rawKey), model, tier, hasRep, repCost, cw1h, in, outn, reason, cw, ch, n)
-			}
-		}
-		_ = rows.Close()
+GROUP BY `+groupCols, args...)
+	if err != nil {
+		return apitypes.UsageBreakdownResponse{}, false
 	}
+	for rows.Next() {
+		var rawKey, model string
+		var tier, hasRep int
+		var repCost float64
+		var cw1h, in, outn, reason, cw, ch, n int64
+		var ts hourlyTimingSums
+		if rows.Scan(
+			&rawKey, &model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n,
+			&ts.TTFTSumMs, &ts.TTFTCount, &ts.StreamOut, &ts.StreamMs, &ts.StreamCnt,
+			&ts.WholeOut, &ts.WholeMs, &ts.WholeCnt, &ts.DurationMs,
+		) == nil {
+			addBucket(resolveGroupKey(rawKey), model, tier, hasRep, repCost, cw1h, in, outn, reason, cw, ch, n, ts)
+		}
+	}
+	_ = rows.Close()
 
-	// 2) 补齐首尾不足整点的边缘小时明细。
+	// 2) 补齐首尾不足整点的边缘小时明细；若任一分段查询失败则返回 false 交由明细查询兜底。
 	var edgeExpr string
 	switch groupBy {
 	case "agent":
@@ -420,39 +531,91 @@ GROUP BY `+groupCols, args...); err == nil {
 	default:
 		edgeExpr = "model"
 	}
-	scanEdge := func(lowerOp, lowerVal, upperOp, upperVal string) {
+	scanEdge := func(lowerOp, lowerVal, upperOp, upperVal string) error {
 		ew := []string{"occurred_at " + lowerOp + " ?", "occurred_at " + upperOp + " ?"}
 		ea := []interface{}{lowerVal, upperVal}
 		ew, ea = appendCommonUsageFilters(ew, ea, q)
-		if rows, err := s.rdb().Query(`
-SELECT `+edgeExpr+` AS gkey, model, prompt_tier,
-       CASE WHEN reported_cost_usd > 0 THEN 1 ELSE 0 END AS has_rep,
+		edgeRows, edgeErr := s.rdb().Query(`
+WITH norm AS (
+  SELECT `+edgeExpr+` AS gkey, model, prompt_tier,
+         CASE WHEN reported_cost_usd > 0 THEN 1 ELSE 0 END AS has_rep,
+         reported_cost_usd, cache_write_1h_tokens,
+         input_tokens, output_tokens, reasoning_tokens,
+         cache_write_tokens, cache_hit_tokens,
+         (CASE WHEN output_tokens > 0 THEN output_tokens ELSE 0 END +
+          CASE WHEN reasoning_tokens > 0 THEN reasoning_tokens ELSE 0 END) AS eff_out,
+         CASE WHEN ttft_ms > 0 AND ttft_ms <= 3600000 THEN ttft_ms ELSE 0 END AS ttft,
+         CASE
+           WHEN duration_ms > 0 AND duration_ms <= 3600000 THEN duration_ms
+           WHEN ttft_ms > 0 AND streaming_ms > 0 AND (ttft_ms + streaming_ms) <= 3600000 THEN ttft_ms + streaming_ms
+           ELSE 0
+         END AS dur,
+         CASE
+           WHEN streaming_ms > 0 AND streaming_ms <= 3600000 THEN streaming_ms
+           WHEN duration_ms > ttft_ms AND ttft_ms > 0 AND duration_ms <= 3600000 THEN duration_ms - ttft_ms
+           ELSE 0
+         END AS strm
+  FROM usage_events
+  WHERE `+strings.Join(ew, " AND ")+`
+),
+cls AS (
+  SELECT *,
+    CASE WHEN dur > 0 AND strm > 0 AND strm < 1500 AND strm * 100 < dur * 6 AND eff_out >= 500 THEN 1 ELSE 0 END AS is_buf
+  FROM norm
+)
+SELECT gkey, model, prompt_tier, has_rep,
        COALESCE(SUM(reported_cost_usd),0), COALESCE(SUM(cache_write_1h_tokens),0),
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
-       COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cache_hit_tokens),0), COALESCE(COUNT(*),0)
-FROM usage_events
-WHERE `+strings.Join(ew, " AND ")+`
-GROUP BY gkey, model, prompt_tier, has_rep`, ea...); err == nil {
-			for rows.Next() {
-				var rawKey, model string
-				var tier, hasRep int
-				var repCost float64
-				var cw1h, in, outn, reason, cw, ch, n int64
-				if rows.Scan(&rawKey, &model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n) == nil {
-					addBucket(resolveGroupKey(rawKey), model, tier, hasRep, repCost, cw1h, in, outn, reason, cw, ch, n)
-				}
-			}
-			_ = rows.Close()
+       COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cache_hit_tokens),0), COALESCE(COUNT(*),0),
+       COALESCE(SUM(CASE WHEN ttft > 0 AND is_buf = 0 THEN ttft ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN ttft > 0 AND is_buf = 0 THEN 1 ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN strm >= 500 AND eff_out >= 20 AND is_buf = 0 THEN eff_out ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN strm >= 500 AND eff_out >= 20 AND is_buf = 0 THEN strm ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN strm >= 500 AND eff_out >= 20 AND is_buf = 0 THEN 1 ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN NOT (strm >= 500 AND eff_out >= 20 AND is_buf = 0) AND dur > 0 AND eff_out > 0 THEN eff_out ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN NOT (strm >= 500 AND eff_out >= 20 AND is_buf = 0) AND dur > 0 AND eff_out > 0 THEN dur ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN NOT (strm >= 500 AND eff_out >= 20 AND is_buf = 0) AND dur > 0 AND eff_out > 0 THEN 1 ELSE 0 END),0),
+       COALESCE(SUM(dur),0)
+FROM cls
+GROUP BY gkey, model, prompt_tier, has_rep`, ea...)
+		if edgeErr != nil {
+			return edgeErr
 		}
+		for edgeRows.Next() {
+			var rawKey, model string
+			var tier, hasRep int
+			var repCost float64
+			var cw1h, in, outn, reason, cw, ch, n int64
+			var ts hourlyTimingSums
+			if edgeRows.Scan(
+				&rawKey, &model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n,
+				&ts.TTFTSumMs, &ts.TTFTCount, &ts.StreamOut, &ts.StreamMs, &ts.StreamCnt,
+				&ts.WholeOut, &ts.WholeMs, &ts.WholeCnt, &ts.DurationMs,
+			) == nil {
+				addBucket(resolveGroupKey(rawKey), model, tier, hasRep, repCost, cw1h, in, outn, reason, cw, ch, n, ts)
+			}
+		}
+		_ = edgeRows.Close()
+		return nil
 	}
 	if plan.hasStartEdge {
-		scanEdge(">=", plan.startEdgeFrom, "<", plan.startEdgeLt)
+		if err := scanEdge(">=", plan.startEdgeFrom, "<", plan.startEdgeLt); err != nil {
+			return apitypes.UsageBreakdownResponse{}, false
+		}
 	}
 	if plan.hasEndEdge {
-		scanEdge(">=", plan.endEdgeGte, "<=", plan.endEdgeTo)
+		if err := scanEdge(">=", plan.endEdgeGte, "<=", plan.endEdgeTo); err != nil {
+			return apitypes.UsageBreakdownResponse{}, false
+		}
 	}
 
-	return finalizeBreakdownFromCostMap(s.LookupModelPrice, q, groupBy, groups, nil), true
+	resp := finalizeBreakdownFromCostMap(s.LookupModelPrice, q, groupBy, groups, nil)
+	for i := range resp.Groups {
+		if ts, ok := timingByGroup[resp.Groups[i].Key]; ok {
+			ts.applyAveragesTo(&resp.Groups[i].UsageMetrics)
+		}
+	}
+	return resp, true
 }
 
 func (s *SQLiteStore) loadMachineNameMap() map[string]string {
