@@ -88,7 +88,7 @@ class DesktopMonitorController {
     if (current.isNotEmpty) {
       return current == target;
     }
-    final host = Platform.localHostname.trim();
+    final host = _defaultDesktopHostName();
     return host.isNotEmpty && host == target;
   }
 
@@ -490,16 +490,19 @@ class DesktopMonitorController {
       } catch (_) {}
     }
 
-    final host = Platform.localHostname.trim().isNotEmpty
-        ? Platform.localHostname.trim()
-        : (Platform.isWindows ? 'windows-desktop' : 'linux-desktop');
+    final legacyIdentity = await _readLegacyStandaloneIdentity();
+    final host = _defaultDesktopHostName();
     doc['server_url'] = baseUrl.replaceAll(RegExp(r'/+$'), '');
     doc['key'] = apiKey;
     if ((doc['machine_name'] ?? '').toString().trim().isEmpty) {
-      doc['machine_name'] = host;
+      doc['machine_name'] = legacyIdentity.machineName.isNotEmpty
+          ? legacyIdentity.machineName
+          : host;
     }
     if ((doc['machine_id'] ?? '').toString().trim().isEmpty) {
-      doc['machine_id'] = doc['machine_name'];
+      doc['machine_id'] = legacyIdentity.machineId.isNotEmpty
+          ? legacyIdentity.machineId
+          : doc['machine_name'];
     }
     doc['platform'] = Platform.isWindows ? 'windows' : 'linux';
 
@@ -522,11 +525,57 @@ class DesktopMonitorController {
     );
   }
 
+  String _defaultDesktopHostName() {
+    if (Platform.isWindows) {
+      // 与 install.ps1 保持一致，优先使用 COMPUTERNAME，避免与同名 Linux 主机按大小写撞车。
+      final computerName = (Platform.environment['COMPUTERNAME'] ?? '').trim();
+      if (computerName.isNotEmpty) return computerName;
+    }
+    final localHost = Platform.localHostname.trim();
+    if (localHost.isNotEmpty) return localHost;
+    return Platform.isWindows ? 'windows-desktop' : 'linux-desktop';
+  }
+
+  /// 读取同机旧版独立监测端配置中的设备标识与名称，确保桌面端无缝沿用原设备而非新造冲突标识。
+  Future<({String machineId, String machineName})>
+      _readLegacyStandaloneIdentity() async {
+    final sep = Platform.pathSeparator;
+    final String legacyCfgPath;
+    if (Platform.isWindows) {
+      final localApp = Platform.environment['LOCALAPPDATA'] ??
+          '${Platform.environment['USERPROFILE'] ?? ''}${sep}AppData${sep}Local';
+      legacyCfgPath =
+          '$localApp${sep}agent-status${sep}config${sep}monitor.json';
+    } else {
+      final dataHome = Platform.environment['XDG_DATA_HOME'] ??
+          '${Platform.environment['HOME'] ?? ''}$sep.local${sep}share';
+      legacyCfgPath =
+          '$dataHome${sep}agent-status${sep}config${sep}monitor.json';
+    }
+    try {
+      final file = File(legacyCfgPath);
+      if (!await file.exists()) {
+        return (machineId: '', machineName: '');
+      }
+      var raw = await file.readAsString();
+      if (raw.startsWith('\uFEFF')) raw = raw.substring(1);
+      final parsed = jsonDecode(raw);
+      if (parsed is Map) {
+        final mid = (parsed['machine_id'] ?? '').toString().trim();
+        final mname = (parsed['machine_name'] ?? '').toString().trim();
+        return (machineId: mid, machineName: mname);
+      }
+    } catch (_) {}
+    return (machineId: '', machineName: '');
+  }
+
   /// 自动停用并清理旧版独立采集器服务（计划任务 / systemd 用户服务 / 旧 PID），避免双采重复上报。
   Future<void> _cleanupLegacyStandaloneMonitor() async {
     try {
       if (Platform.isWindows) {
         await _runQuiet('schtasks', ['/Delete', '/TN', 'AgentStatusMonitor', '/F']);
+        // 若无权删除计划任务则降级为禁用，防止旧进程重启后继续双采。
+        await _runQuiet('schtasks', ['/Change', '/TN', 'AgentStatusMonitor', '/DISABLE']);
         final localApp = Platform.environment['LOCALAPPDATA'] ?? '';
         if (localApp.isNotEmpty) {
           final sep = Platform.pathSeparator;
@@ -542,18 +591,22 @@ class DesktopMonitorController {
               await pidFile.delete();
             } catch (_) {}
           }
-          // 清理旧目录残留进程（绝不误杀当前桌面内置目录的进程）。
+          // 清理旧目录残留进程（绝不误杀当前桌面内置目录的进程）；给 PowerShell 留足冷启动时间。
           final legacyExe =
               '$localApp${sep}agent-status${sep}bin${sep}agent-status-monitor.exe'
                   .replaceAll("'", "''");
-          await _runQuiet('powershell', [
-            '-NoProfile',
-            '-NonInteractive',
-            '-Command',
-            "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
-                "Where-Object { \$_.ExecutablePath -and \$_.ExecutablePath -ieq '$legacyExe' } | "
-                "ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }",
-          ]);
+          await _runQuiet(
+            'powershell',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
+                  "Where-Object { \$_.ExecutablePath -and \$_.ExecutablePath -ieq '$legacyExe' } | "
+                  "ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }",
+            ],
+            timeout: const Duration(seconds: 15),
+          );
         }
       } else if (Platform.isLinux) {
         await _runQuiet(
@@ -578,9 +631,13 @@ class DesktopMonitorController {
     }
   }
 
-  Future<void> _runQuiet(String exe, List<String> args) async {
+  Future<void> _runQuiet(
+    String exe,
+    List<String> args, {
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
     try {
-      await Process.run(exe, args).timeout(const Duration(seconds: 5));
+      await Process.run(exe, args).timeout(timeout);
     } catch (_) {}
   }
 }

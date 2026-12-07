@@ -41,10 +41,49 @@ func IsPIDAlive(pid int) bool {
 	return exitCode == winStillActive
 }
 
-// ResolveHookOwnerPID returns the parent PID on Windows.
-func ResolveHookOwnerPID(startPID int, _ string) int {
-	if startPID <= 0 {
-		return os.Getppid()
+type winProcInfo struct {
+	ppid int
+	comm string
+}
+
+// snapshotWindowsProcessTree 通过 Toolhelp32 抓取当前进程树，用于跳过 cmd.exe / pwsh.exe 等中间外壳。
+func snapshotWindowsProcessTree() map[int]winProcInfo {
+	snap, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
 	}
-	return startPID
+	defer syscall.CloseHandle(snap)
+
+	var entry syscall.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := syscall.Process32First(snap, &entry); err != nil {
+		return nil
+	}
+	procs := make(map[int]winProcInfo, 128)
+	for {
+		procs[int(entry.ProcessID)] = winProcInfo{
+			ppid: int(entry.ParentProcessID),
+			comm: syscall.UTF16ToString(entry.ExeFile[:]),
+		}
+		if err := syscall.Process32Next(snap, &entry); err != nil {
+			break
+		}
+	}
+	return procs
+}
+
+// ResolveHookOwnerPID walks past intermediate `cmd.exe` / `pwsh.exe` wrappers on Windows
+// to bind hook markers to the long-lived host agent process instead of the short-lived shell.
+func ResolveHookOwnerPID(startPID int, agent string) int {
+	if startPID <= 0 {
+		startPID = os.Getppid()
+	}
+	procs := snapshotWindowsProcessTree()
+	if len(procs) == 0 {
+		return 0
+	}
+	return walkOwnerPID(startPID, agent, func(pid int) (int, string, bool) {
+		info, ok := procs[pid]
+		return info.ppid, info.comm, ok
+	})
 }
