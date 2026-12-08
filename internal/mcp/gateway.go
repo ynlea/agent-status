@@ -33,8 +33,10 @@ type GatewayOptions struct {
 	Platform            string
 	DataDir             string
 	CallStorePath       string
+	CatalogCachePath    string
 	FallbackTokenPath   string
 	CallStoreCapacity   int
+	DisableAutoProbe    bool
 	ReconcileDebounce   time.Duration
 	MaintenanceInterval time.Duration
 	InitialEnvelope     *apitypes.MCPConfigSyncEnvelope
@@ -82,12 +84,15 @@ type Gateway struct {
 	stopMaintCh   chan struct{}
 	maintWG       sync.WaitGroup
 
-	logs     *ServiceLogStore
-	memCache *ProcessMemoryCache
-	managed  *ManagedRuntime
-	pool     *UpstreamPool
-	sessions *SessionStore
-	calls    *LocalCallStore
+	logs             *ServiceLogStore
+	memCache         *ProcessMemoryCache
+	managed          *ManagedRuntime
+	pool             *UpstreamPool
+	sessions         *SessionStore
+	calls            *LocalCallStore
+	prober           *probeScheduler
+	catalogCachePath string
+	catalogSaveMu    sync.Mutex
 }
 
 // NewGateway 初始化嵌入式 MCP 网关（不立即绑定端口，需调用 Start）。
@@ -106,12 +111,17 @@ func NewGateway(opts GatewayOptions) *Gateway {
 	if fallbackPath == "" && strings.TrimSpace(opts.DataDir) != "" {
 		fallbackPath = filepath.Join(opts.DataDir, "mcp-local-fallback.json")
 	}
+	catalogPath := strings.TrimSpace(opts.CatalogCachePath)
+	if catalogPath == "" && strings.TrimSpace(opts.DataDir) != "" {
+		catalogPath = filepath.Join(opts.DataDir, "catalog-cache.json")
+	}
 
 	g := &Gateway{
-		opts:        opts,
-		state:       apitypes.MCPGatewayStateDisabled,
-		stopMaintCh: make(chan struct{}),
-		memCache:    NewProcessMemoryCache(),
+		opts:             opts,
+		state:            apitypes.MCPGatewayStateDisabled,
+		stopMaintCh:      make(chan struct{}),
+		memCache:         NewProcessMemoryCache(),
+		catalogCachePath: catalogPath,
 	}
 
 	if tok, err := LoadOrCreateFallbackToken(fallbackPath); err == nil {
@@ -140,6 +150,10 @@ func NewGateway(opts GatewayOptions) *Gateway {
 		g.emitStateChange,
 	)
 	g.pool.SetRedactorGetter(g.redactor)
+	if cachedCats, err := loadCatalogCache(catalogPath); err == nil && len(cachedCats) > 0 {
+		g.pool.LoadCatalogs(cachedCats, initialCfg)
+	}
+	g.prober = newProbeScheduler(g)
 	g.sessions = NewSessionStore(
 		opts.ReconcileDebounce,
 		g.EffectiveConfig,
@@ -250,6 +264,7 @@ func (g *Gateway) Start(ctx context.Context) error {
 	err := g.bindAndServe(cfg.ListenAddr)
 	if err == nil {
 		g.managed.StartAlwaysOn(cfg)
+		g.prober.Schedule(cfg)
 	}
 	return err
 }
@@ -381,7 +396,8 @@ func (g *Gateway) DrainAndStop(ctx context.Context) error {
 		drainErr = ctx.Err()
 	}
 
-	// 停止维护循环、关闭 HTTP、清理全部会话与子进程树
+	// 停止后台自动探测与维护循环、关闭 HTTP、清理全部会话与子进程树
+	g.prober.Close()
 	g.stopMaintOnce.Do(func() { close(g.stopMaintCh) })
 	g.maintWG.Wait()
 
@@ -438,8 +454,10 @@ func (g *Gateway) ApplySyncEnvelope(env *apitypes.MCPConfigSyncEnvelope) error {
 	// 协调连接池与托管进程配置漂移
 	g.pool.ReconcileConfig(nextCfg)
 	g.managed.ReconcileConfig(nextCfg)
+	g.persistCatalogCache()
 	if started && nextCfg.Enabled && !g.draining.Load() {
 		g.managed.StartAlwaysOn(nextCfg)
+		g.prober.Schedule(nextCfg)
 	}
 
 	// 前缀缓存状态机：freeze_session_tools 从 true -> false 时立即取消防抖并刷新，否则走尾部防抖
@@ -454,7 +472,28 @@ func (g *Gateway) ApplySyncEnvelope(env *apitypes.MCPConfigSyncEnvelope) error {
 }
 
 func (g *Gateway) onUpstreamCatalogChanged(_ string) {
+	g.persistCatalogCache()
 	g.sessions.ScheduleReconcile()
+	g.emitStateChange()
+}
+
+func (g *Gateway) persistCatalogCache() {
+	if strings.TrimSpace(g.catalogCachePath) == "" || g.pool == nil {
+		return
+	}
+	g.catalogSaveMu.Lock()
+	defer g.catalogSaveMu.Unlock()
+	if err := saveCatalogCache(g.catalogCachePath, g.pool.CatalogSnapshot()); err != nil {
+		g.logf("persist mcp catalog cache failed: %v", err)
+	}
+}
+
+// WaitProbes 等待指定服务（为空则等待全部）的后台自动目录探测完成或 ctx 超时。
+func (g *Gateway) WaitProbes(ctx context.Context, serviceIDs []string) {
+	if g == nil || g.prober == nil {
+		return
+	}
+	g.prober.Wait(ctx, serviceIDs)
 }
 
 func (g *Gateway) maintenanceLoop() {

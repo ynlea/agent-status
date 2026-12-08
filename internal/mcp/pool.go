@@ -521,6 +521,98 @@ func (p *UpstreamPool) SetCatalog(cat *UpstreamCatalog) {
 	p.mu.Unlock()
 }
 
+// LoadCatalogs 批量加载本地持久化目录缓存；对已缓存目录的按需 stdio 服务默认标为休眠态，重启即用且零常驻。
+func (p *UpstreamPool) LoadCatalogs(cats map[string]*UpstreamCatalog, cfg *EffectiveConfig) {
+	if len(cats) == 0 {
+		return
+	}
+	p.mu.Lock()
+	for sid, cat := range cats {
+		if cat == nil || strings.TrimSpace(sid) == "" {
+			continue
+		}
+		if cfg != nil {
+			ru, ok := cfg.Upstreams[sid]
+			if !ok {
+				continue
+			}
+			proj := ""
+			if ru.Scope != apitypes.MCPScopeGlobal {
+				proj = ru.Scope
+			}
+			expectedFP := CatalogFingerprint(ru.Def, cfg.ProjectRootFor(proj))
+			if cat.Fingerprint != "" && cat.Fingerprint != expectedFP {
+				continue
+			}
+			if ru.Def.Enabled &&
+				apitypes.NormalizeMCPTransport(ru.Def.Transport) == apitypes.MCPTransportStdio &&
+				effectiveSleepPolicy(ru.Def.SleepPolicy) == apitypes.MCPSleepPolicyOnDemand {
+				p.sleepingStdio[sid] = true
+			}
+		}
+		cp := *cat
+		cp.LastError = ""
+		p.catalogs[sid] = &cp
+	}
+	p.mu.Unlock()
+}
+
+// HasFreshCatalog 判断指定服务是否已存在与当前配置指纹一致且无报错的目录缓存。
+func (p *UpstreamPool) HasFreshCatalog(serviceID, expectedFP string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	cat := p.catalogs[serviceID]
+	if cat == nil || cat.LastError != "" {
+		return false
+	}
+	if expectedFP != "" && cat.Fingerprint != expectedFP {
+		return false
+	}
+	return true
+}
+
+// HasInFlightForService 判断指定上游服务当前是否有正在执行的工具调用。
+func (p *UpstreamPool) HasInFlightForService(serviceID string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, inst := range p.instances {
+		if inst.serviceID == serviceID && inst.inFlight.Load() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// SleepServiceIfIdle 仅在指定服务没有任何在途调用时关闭其池实例（自动探测后释放临时子进程，避免误杀真实请求）。
+func (p *UpstreamPool) SleepServiceIfIdle(serviceID string, markSleeping bool) int {
+	p.mu.Lock()
+	var victims []*pooledInstance
+	for _, inst := range p.instances {
+		if inst.serviceID == serviceID && inst.inFlight.Load() > 0 {
+			p.mu.Unlock()
+			return 0
+		}
+	}
+	for k, inst := range p.instances {
+		if inst.serviceID == serviceID {
+			victims = append(victims, inst)
+			delete(p.instances, k)
+		}
+	}
+	if markSleeping {
+		p.sleepingStdio[serviceID] = true
+	}
+	p.mu.Unlock()
+
+	for _, inst := range victims {
+		_ = inst.client.Close()
+	}
+	if len(victims) > 0 {
+		p.notifyState()
+	}
+	return len(victims)
+}
+
 // StopSessionInstances 关闭指定会话独享（ShareScope::Session）的全部上游实例。
 func (p *UpstreamPool) StopSessionInstances(sessionID string) int {
 	if strings.TrimSpace(sessionID) == "" {

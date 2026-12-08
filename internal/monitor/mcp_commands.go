@@ -232,14 +232,31 @@ func (c *MCPController) HandleCommand(ctx context.Context, cmd apitypes.MachineC
 		if len(buildWarnings) > 0 {
 			res.Warnings = append(res.Warnings, buildWarnings...)
 		}
-		// 导入入库成功后立即向服务端拉取新配置并刷新本机客户端缓存状态。
+		// 导入入库成功后立即向服务端拉取新配置，并短时等待新导入服务的后台自动目录探测完成（超时后继续在后台完成并异步上报）。
 		syncCtx, syncCancel := context.WithTimeout(ctx, 20*time.Second)
 		if _, _, syncErr := c.SyncNow(syncCtx); syncErr != nil {
 			res.Warnings = append(res.Warnings, "post-import sync warning: "+c.redactError(syncErr.Error()))
 		}
 		syncCancel()
+
+		importedServiceIDs := make([]string, 0, len(commitReq.GlobalUpstreams)+len(commitReq.ProjectUpstreams)+len(commitReq.DeviceLocalUpstreams))
+		for _, u := range commitReq.GlobalUpstreams {
+			importedServiceIDs = append(importedServiceIDs, apitypes.MCPServiceID(apitypes.MCPScopeGlobal, u.ID))
+		}
+		for _, u := range commitReq.ProjectUpstreams {
+			importedServiceIDs = append(importedServiceIDs, apitypes.MCPServiceID(u.Scope, u.ID))
+		}
+		for _, u := range commitReq.DeviceLocalUpstreams {
+			importedServiceIDs = append(importedServiceIDs, apitypes.MCPServiceID(u.Scope, u.ID))
+		}
+		if len(importedServiceIDs) > 0 && c.gw != nil {
+			probeWaitCtx, probeWaitCancel := context.WithTimeout(ctx, 6*time.Second)
+			c.gw.WaitProbes(probeWaitCtx, importedServiceIDs)
+			probeWaitCancel()
+		}
+
 		c.RefreshClientStatuses()
-		c.signalReport()
+		c.signalImmediateReport()
 		return marshalCompactJSON(res)
 
 	case apitypes.CommandTypeMCPTestUpstream:
