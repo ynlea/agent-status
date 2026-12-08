@@ -79,7 +79,7 @@ class DeviceMcpGatewayBadge extends ConsumerWidget {
         context,
         ref,
         machineId: machine.machineId,
-        tabIndex: 2,
+        tabIndex: 0,
       ),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -141,7 +141,7 @@ class DeviceMcpGatewayCard extends ConsumerWidget {
             context,
             ref,
             machineId: machine.machineId,
-            tabIndex: 2,
+            tabIndex: 0,
           );
         },
         style: TextButton.styleFrom(
@@ -235,7 +235,7 @@ class SessionMcpCallsCard extends ConsumerWidget {
               context,
               ref,
               machineId: machineId,
-              tabIndex: 4,
+              tabIndex: 3,
             );
           },
           style: TextButton.styleFrom(
@@ -354,7 +354,7 @@ class UsageMcpSummaryCard extends ConsumerWidget {
           context,
           ref,
           machineId: query.machineId,
-          tabIndex: 4,
+          tabIndex: 3,
         ),
         style: TextButton.styleFrom(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),

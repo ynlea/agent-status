@@ -209,7 +209,7 @@ void main() {
     }
 
     testWidgets(
-      'Desktop sidebar opens /gateway and renders all 5 tabs with full edit controls',
+      'Desktop sidebar opens /gateway and renders redesigned 4 tabs, one-click import, detail sheet, and settings drawer',
       (tester) async {
         await pumpApp(tester, size: const Size(1280, 820));
 
@@ -221,42 +221,34 @@ void main() {
         expect(tester.takeException(), isNull);
         expect(find.byType(McpGatewayPage), findsOneWidget);
 
-        // Tab 0: 总览与设备（桌面端可编辑策略 + 展示前缀缓存同步条）
-        expect(find.text('多设备网关舰队'), findsOneWidget);
-        expect(find.text('编辑策略'), findsOneWidget);
-        expect(find.text('手动同步生效'), findsOneWidget);
-        expect(find.text('请在轻芽桌面端进行编辑配置'), findsNothing);
+        // Tab 0（默认首页）：统一的「服务」列表 + 顶部设备切换器 + 一键导入 + 待更新提示条
+        expect(find.text('一键导入'), findsOneWidget);
+        expect(find.text('添加服务'), findsOneWidget);
+        expect(find.text('全部休眠'), findsOneWidget);
+        expect(find.text('立即更新对话'), findsOneWidget);
+        expect(find.text('手机端为快捷控台'), findsNothing);
 
-        // 点击前缀缓存手动同步生效
-        await tester.tap(find.text('手动同步生效'));
+        // 点击待更新对话提示立即生效
+        await tester.tap(find.text('立即更新对话'));
         await tester.pumpAndSettle();
-        expect(find.text('手动同步生效'), findsNothing);
+        expect(find.text('立即更新对话'), findsNothing);
 
-        // Tab 1: 全局服务与项目（新建服务/项目/密钥/令牌按钮完整可用，密钥脱敏不显示明文）
-        await tester.tap(find.text('全局服务与项目'));
+        // 点击「一键导入」弹出多渠道聚合导入向导，导入后服务原地立刻出现在服务列表里
+        await tester.tap(find.text('一键导入'));
         await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
-        expect(find.text('新建服务'), findsOneWidget);
-        expect(find.text('新建项目'), findsOneWidget);
-        expect(find.text('新建密钥'), findsOneWidget);
-        expect(find.text('新建令牌'), findsOneWidget);
-        expect(find.text('sk-···9f2a'), findsOneWidget);
-        expect(find.text('请在轻芽桌面端进行编辑配置'), findsNothing);
+        expect(find.text('一键导入本机配置'), findsOneWidget);
+        expect(find.text('Linear 议题'), findsOneWidget);
+        expect(find.text('本地 SQLite 查询'), findsOneWidget);
+        await tester.tap(find.text('确认导入 (3)'));
+        await tester.pumpAndSettle();
+        expect(find.text('Linear 议题'), findsOneWidget);
+        expect(find.text('本地 SQLite 查询'), findsOneWidget);
 
-        // Tab 2: 单机覆写与休眠（远程编辑单机覆写、模板字段覆写、托管进程休眠/唤醒与工具覆写）
-        await tester.tap(find.text('单机覆写与休眠'));
+        // 点开「Context7 文档库」打开服务详情抽屉，进入工具覆写与试跑弹层
+        await tester.tap(find.text('Context7 文档库'));
         await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
-        expect(find.text('编辑单机覆写'), findsOneWidget);
-        expect(find.text('模板字段覆写'), findsOneWidget);
-        expect(find.text('全部休眠释放内存'), findsOneWidget);
-        expect(find.text('请在轻芽桌面端进行编辑配置'), findsNothing);
-
-        // 展开工具目录并打开 Phase 2 工具覆写与试跑弹层
-        final expandTools = find.textContaining('工具覆写与试跑').first;
-        await tester.ensureVisible(expandTools);
-        await tester.tap(expandTools);
-        await tester.pumpAndSettle();
+        expect(find.text('测试连接'), findsOneWidget);
+        expect(find.text('本机覆写'), findsOneWidget);
         expect(find.text('context7__find_lib'), findsOneWidget);
         await tester.tap(find.text('context7__find_lib'));
         await tester.pumpAndSettle();
@@ -264,22 +256,43 @@ void main() {
         expect(find.text('单工具试跑 (mcp_test_tool)'), findsOneWidget);
         await tester.tap(find.byIcon(Icons.close_rounded).last);
         await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.close_rounded).last);
+        await tester.pumpAndSettle();
 
-        // Tab 3: 客户端接入与回滚（16 类客户端 + 扫描导入目标切换 + 快照回滚）
-        await tester.tap(find.text('客户端接入与回滚'));
+        // 打开右上角「网关设置」抽屉：查看常规/密钥/令牌/设备（且包含导入抽离的脱敏密钥）
+        await tester.tap(find.byTooltip('网关设置（端口、密钥与令牌）'));
+        await tester.pumpAndSettle();
+        expect(find.text('网关设置'), findsOneWidget);
+        await tester.tap(find.textContaining('密钥 ('));
+        await tester.pumpAndSettle();
+        expect(find.text('新增密钥'), findsOneWidget);
+        expect(find.textContaining('sk-···9f2a'), findsOneWidget);
+        await tester.tap(find.textContaining('令牌 ('));
+        await tester.pumpAndSettle();
+        expect(find.text('新建令牌'), findsOneWidget);
+        await tester.tap(find.byIcon(Icons.close_rounded).last);
+        await tester.pumpAndSettle();
+
+        // Tab 1: 客户端（已安装置顶、未安装默认折叠、支持快照回滚）
+        await tester.tap(find.text('客户端'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(find.text('扫描 16 类客户端'), findsOneWidget);
+        expect(find.text('重新检测'), findsOneWidget);
         expect(find.text('快照回滚'), findsOneWidget);
-        expect(find.text('导入选中项'), findsOneWidget);
         expect(find.text('Claude Code'), findsWidgets);
-        expect(find.text('Codex'), findsWidgets);
+        expect(find.textContaining('未检测到的其他客户端'), findsOneWidget);
 
-        // Tab 4: 调用记录与试跑（脱敏详情与重放）
-        await tester.tap(find.text('调用记录与试跑'));
+        // Tab 2: 项目（含行内本机目录映射按钮）
+        await tester.tap(find.textContaining('项目'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(find.text('单工具试跑'), findsOneWidget);
+        expect(find.text('新建项目'), findsOneWidget);
+        expect(find.text('改目录'), findsWidgets);
+
+        // Tab 3: 调用（脱敏详情与重放）
+        await tester.tap(find.text('调用'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
         final callRow = find.text('context7__find_lib').last;
         await tester.ensureVisible(callRow);
         await tester.tap(callRow);
@@ -310,46 +323,28 @@ void main() {
         expect(tester.takeException(), isNull);
         expect(find.byType(McpGatewayPage), findsOneWidget);
 
-        // Tab 0：手机端可看多设备状态、有立即同步与一键休眠，无桌面端「编辑策略」按钮，显示桌面编辑提示
-        expect(find.text('多设备网关舰队'), findsOneWidget);
-        expect(find.text('立即同步'), findsWidgets);
-        expect(find.text('一键休眠'), findsWidgets);
-        expect(find.text('编辑策略'), findsNothing);
-        expect(find.text('请在轻芽桌面端进行编辑配置'), findsOneWidget);
-
-        // Tab 1：全局服务与项目显示桌面端编辑提示，隐藏复杂新建按钮，但保留启停开关
-        await tester.tap(find.text('全局服务与项目'));
-        await tester.pumpAndSettle();
-        expect(find.text('请在轻芽桌面端进行编辑配置'), findsOneWidget);
-        expect(find.text('新建服务'), findsNothing);
-        expect(find.text('新建密钥'), findsNothing);
+        // Tab 0（服务）：手机端保留全部休眠与服务开关，隐藏一键导入/添加服务，展示轻量手机端说明
+        expect(find.text('手机端为快捷控台'), findsOneWidget);
+        expect(find.text('全部休眠'), findsOneWidget);
+        expect(find.text('一键导入'), findsNothing);
+        expect(find.text('添加服务'), findsNothing);
         expect(find.byType(Switch), findsWidgets);
 
-        // Tab 2：单机覆写与休眠支持全部休眠/唤醒/休眠，覆写编辑区显示桌面提示
-        await tester.tap(find.text('单机覆写与休眠'));
+        // Tab 1（客户端）：手机端隐藏重新检测与导入，保留快照回滚查看
+        await tester.tap(find.text('客户端'));
         await tester.pumpAndSettle();
-        expect(find.text('全部休眠释放内存'), findsOneWidget);
-        expect(find.text('编辑单机覆写'), findsNothing);
-        final hintFinder = find.text('请在轻芽桌面端进行编辑配置');
-        await tester.scrollUntilVisible(
-          hintFinder,
-          240,
-          scrollable: find.byType(Scrollable).last,
-        );
-        expect(hintFinder, findsOneWidget);
+        expect(find.text('客户端写入请在桌面端操作'), findsOneWidget);
+        expect(find.text('重新检测'), findsNothing);
+        expect(find.text('快照回滚'), findsOneWidget);
 
-        // Tab 3：客户端接入与回滚显示桌面端提示，隐藏扫描/预览写入按钮
-        final clientsTab = find.text('客户端接入与回滚');
-        await tester.ensureVisible(clientsTab);
-        await tester.tap(clientsTab);
+        // Tab 2（项目）：手机端隐藏新建项目
+        await tester.tap(find.textContaining('项目'));
         await tester.pumpAndSettle();
-        expect(find.text('请在轻芽桌面端进行编辑配置'), findsOneWidget);
-        expect(find.text('扫描 16 类客户端'), findsNothing);
+        expect(find.text('项目编辑请在桌面端操作'), findsOneWidget);
+        expect(find.text('新建项目'), findsNothing);
 
-        // Tab 4：调用记录支持查看脱敏明细并触发重放
-        final callsTab = find.text('调用记录与试跑');
-        await tester.ensureVisible(callsTab);
-        await tester.tap(callsTab);
+        // Tab 3（调用）：支持查看脱敏明细并触发重放
+        await tester.tap(find.text('调用'));
         await tester.pumpAndSettle();
         final callItem = find.text('context7__find_lib').last;
         await tester.scrollUntilVisible(
@@ -460,7 +455,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(find.text('暂无已接入设备'), findsOneWidget);
+        expect(find.text('还没有配置工具服务'), findsOneWidget);
       },
     );
 
@@ -533,19 +528,22 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
-        // 活跃会话行（含 pendingSync + 推送更新）在 360px 下不溢出
+        // 活跃对话折叠条展开后在 360px 下不溢出
+        final sessionsToggle = find.textContaining('活跃对话正连接此网关');
         await tester.scrollUntilVisible(
-          find.text('推送更新'),
+          sessionsToggle,
           240,
           scrollable: find.byType(Scrollable).last,
         );
+        await tester.tap(sessionsToggle);
+        await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
         // 打开快照历史弹层在 360px 下不溢出
         final ctx = tester.element(find.byType(McpGatewayPage));
         final container = ProviderScope.containerOf(ctx);
-        // 切至客户端接入页并点开快照回滚弹层
-        final clientsTab = find.text('客户端接入与回滚');
+        // 切至客户端页并点开快照回滚弹层
+        final clientsTab = find.text('客户端');
         await tester.ensureVisible(clientsTab);
         await tester.tap(clientsTab);
         await tester.pumpAndSettle();

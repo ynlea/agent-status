@@ -10,7 +10,7 @@ import '../api/mcp_api.dart';
 import '../api/rest_client.dart';
 import '../prefs/settings_store.dart';
 
-/// 当前网关页选中的标签页索引（0 总览与设备 / 1 全局服务与项目 / 2 单机覆写与休眠 / 3 客户端接入与回滚 / 4 调用记录与试跑）。
+/// 当前网关页选中的标签页索引（0 服务 / 1 客户端 / 2 项目 / 3 调用）。
 final mcpGatewayTabProvider = StateProvider<int>((ref) => 0);
 
 /// 当前网关页聚焦的设备 ID（支持通过 `/gateway?machine=<id>` 深链切换）。
@@ -1415,13 +1415,297 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     List<MCPImportSelection> selections,
   ) async {
     if (_settings.demoMode) {
+      final demoInit = _buildDemoMcpState();
+      final cfg = state.config ?? demoInit.config!;
+      final scan = state.scanResults[machineId] ?? _demoScanResult(machineId);
+      final candById = <String, MCPImportCandidate>{
+        for (final c in scan.candidates) c.id: c,
+      };
+
+      final nextGlobal = List<MCPUpstreamTemplate>.from(cfg.upstreams);
+      final nextSecrets = List<MCPSecretMeta>.from(cfg.secrets);
+      final currentDetail = state.machineDetails[machineId] ??
+          demoInit.machineDetails[machineId] ??
+          MCPMachineDetailResponse(
+            machineId: machineId,
+            machineName: machineId,
+            online: true,
+            override: MCPDeviceOverride(machineId: machineId),
+          );
+      final nextLocal =
+          List<MCPUpstreamTemplate>.from(currentDetail.override.localUpstreams);
+      final nextRuntimes =
+          List<MCPUpstreamRuntime>.from(currentDetail.upstreams);
+
+      var created = 0;
+      var updated = 0;
+      var secretsCreated = 0;
+      final importedIds = <String>[];
+      final importedCandIds = <String>{};
+
+      for (final sel in selections) {
+        final cand = candById[sel.candidateId];
+        final id = (sel.upstreamId.trim().isNotEmpty
+                ? sel.upstreamId.trim()
+                : sel.rawName.trim())
+            .toLowerCase();
+        if (id.isEmpty) continue;
+        importedCandIds.add(sel.candidateId);
+
+        final baseDef = cand?.redactedDefinition ??
+            MCPUpstreamTemplate(
+              id: id,
+              transport: kMCPTransportStdio,
+              command: 'npx',
+            );
+        final isGlobal = sel.target == kMCPImportTargetGlobal;
+        final tpl = MCPUpstreamTemplate(
+          id: id,
+          scope: isGlobal ? kMCPScopeGlobal : '',
+          title: baseDef.title.isEmpty ? id : baseDef.title,
+          description: baseDef.description,
+          icon: baseDef.icon,
+          transport: baseDef.transport,
+          command: baseDef.command,
+          args: baseDef.args,
+          env: baseDef.env,
+          cwd: baseDef.cwd,
+          url: baseDef.url,
+          headers: baseDef.headers,
+          shareScope: baseDef.shareScope,
+          tools: baseDef.tools,
+          agents: baseDef.agents,
+          startupTimeoutSec: baseDef.startupTimeoutSec,
+          enabled: true,
+          sleepPolicy: baseDef.sleepPolicy,
+          idleSleepSec: baseDef.idleSleepSec,
+          managed: baseDef.managed,
+          updatedAt: DateTime.now(),
+        );
+
+        if (isGlobal) {
+          final idx = nextGlobal.indexWhere((u) => u.id == id);
+          if (idx >= 0) {
+            if (sel.overwrite) {
+              nextGlobal[idx] = tpl;
+              updated++;
+            } else {
+              continue;
+            }
+          } else {
+            nextGlobal.add(tpl);
+            created++;
+          }
+        } else {
+          final idx = nextLocal.indexWhere((u) => u.id == id);
+          if (idx >= 0) {
+            if (sel.overwrite) {
+              nextLocal[idx] = tpl;
+              updated++;
+            } else {
+              continue;
+            }
+          } else {
+            nextLocal.add(tpl);
+            created++;
+          }
+        }
+        importedIds.add(id);
+
+        if (sel.extractSecrets && (cand?.detectedSecrets.isNotEmpty ?? false)) {
+          for (final rawKey in cand!.detectedSecrets) {
+            final secName = '${id}_$rawKey'
+                .toUpperCase()
+                .replaceAll(RegExp(r'[^A-Z0-9_]'), '_');
+            final secScope = isGlobal ? kMCPScopeGlobal : machineId;
+            final exists = nextSecrets.any(
+              (s) => s.scope == secScope && s.name == secName,
+            );
+            if (!exists) {
+              nextSecrets.add(
+                MCPSecretMeta(
+                  scope: secScope,
+                  name: secName,
+                  description:
+                      '从 ${mcpClientDisplayName(cand.sourceClient)} 导入抽离',
+                  maskedHint: 'sk-···demo',
+                  hasValue: true,
+                  updatedAt: DateTime.now(),
+                ),
+              );
+              secretsCreated++;
+            }
+          }
+        }
+
+        final serviceId = isGlobal ? 'global/$id' : 'local/$id';
+        if (!nextRuntimes.any((r) => r.serviceId == serviceId)) {
+          final isStdio = tpl.transport == kMCPTransportStdio;
+          nextRuntimes.add(
+            MCPUpstreamRuntime(
+              serviceId: serviceId,
+              upstreamId: id,
+              scope: tpl.scope,
+              title: tpl.displayTitle,
+              transport: tpl.transport,
+              shareScope: kMCPShareScopeGlobal,
+              enabled: true,
+              localOnly: !isGlobal,
+              status: isStdio ? kMCPLifecycleSleeping : kMCPLifecycleRunning,
+              health: isStdio
+                  ? kMCPUpstreamHealthReady
+                  : kMCPUpstreamHealthRunning,
+              lifecycle: MCPManagedServiceStatus(
+                state: isStdio ? kMCPLifecycleSleeping : kMCPLifecycleRunning,
+              ),
+              exposedTools: 2,
+              totalTools: 2,
+              estimatedTokens: 240,
+              originalEstimatedTokens: 240,
+              tools: [
+                MCPCatalogToolItem(
+                  originalName: 'list_items',
+                  effectiveName: '${id}__list_items',
+                  exposedName: '${id}__list_items',
+                  description: '查看 ${tpl.displayTitle} 提供的资源列表',
+                  effectiveDescription: '查看 ${tpl.displayTitle} 提供的资源列表',
+                  overrideSource: kMCPOverrideSourceUpstream,
+                  estimatedTokens: 120,
+                  originalEstimatedTokens: 120,
+                ),
+                MCPCatalogToolItem(
+                  originalName: 'search',
+                  effectiveName: '${id}__search',
+                  exposedName: '${id}__search',
+                  description: '按关键字检索 ${tpl.displayTitle} 内容',
+                  effectiveDescription: '按关键字检索 ${tpl.displayTitle} 内容',
+                  overrideSource: kMCPOverrideSourceUpstream,
+                  estimatedTokens: 120,
+                  originalEstimatedTokens: 120,
+                ),
+              ],
+            ),
+          );
+        }
+      }
+
+      final nextVersion = cfg.version + 1;
+      final nextOverride = MCPDeviceOverride(
+        machineId: currentDetail.override.machineId,
+        enabled: currentDetail.override.enabled,
+        listenHost: currentDetail.override.listenHost,
+        listenPort: currentDetail.override.listenPort,
+        serverKey: currentDetail.override.serverKey,
+        projectRoots: currentDetail.override.projectRoots,
+        upstreamOverrides: currentDetail.override.upstreamOverrides,
+        localUpstreams: nextLocal,
+        updatedAt: DateTime.now(),
+      );
+      final nextDeviceOverrides = <MCPDeviceOverride>[
+        for (final ov in cfg.deviceOverrides)
+          if (ov.machineId == machineId) nextOverride else ov,
+        if (!cfg.deviceOverrides.any((ov) => ov.machineId == machineId))
+          nextOverride,
+      ];
+      final nextConfig = MCPConfigSnapshot(
+        version: nextVersion,
+        settings: cfg.settings,
+        upstreams: nextGlobal,
+        projects: cfg.projects,
+        deviceOverrides: nextDeviceOverrides,
+        entryTokens: cfg.entryTokens,
+        toolOverrides: cfg.toolOverrides,
+        secrets: nextSecrets,
+        updatedAt: DateTime.now(),
+      );
+
+      final runningCnt = nextRuntimes
+          .where((u) => u.status == kMCPLifecycleRunning)
+          .length;
+      final sleepingCnt = nextRuntimes
+          .where((u) => u.status == kMCPLifecycleSleeping)
+          .length;
+      final totalTools =
+          nextRuntimes.fold<int>(0, (s, u) => s + u.exposedTools);
+      final totalTokens =
+          nextRuntimes.fold<int>(0, (s, u) => s + u.estimatedTokens);
+      final oldSum = currentDetail.summary;
+      final nextSummary = MCPMachineSummary(
+        enabled: oldSum.enabled,
+        state: oldSum.state,
+        listenAddr: oldSum.listenAddr,
+        endpointUrl: oldSum.endpointUrl,
+        serverKey: oldSum.serverKey,
+        configVersion: nextVersion,
+        configHash: oldSum.configHash,
+        pendingSyncSessions: oldSum.pendingSyncSessions,
+        activeSessions: oldSum.activeSessions,
+        inFlightCalls: oldSum.inFlightCalls,
+        upstreamCount: nextRuntimes.length,
+        runningUpstreams: runningCnt,
+        sleepingUpstreams: sleepingCnt,
+        failedUpstreams: oldSum.failedUpstreams,
+        totalTools: totalTools,
+        exposedTools: totalTools,
+        estimatedTokens: totalTokens,
+        totalMemoryBytes: oldSum.totalMemoryBytes,
+        lastError: oldSum.lastError,
+        updatedAt: DateTime.now(),
+      );
+      final nextDetail = MCPMachineDetailResponse(
+        machineId: currentDetail.machineId,
+        machineName: currentDetail.machineName,
+        platform: currentDetail.platform,
+        online: currentDetail.online,
+        configVersion: nextVersion,
+        summary: nextSummary,
+        override: nextOverride,
+        upstreams: nextRuntimes,
+        activeSessions: currentDetail.activeSessions,
+        clientStatuses: currentDetail.clientStatuses,
+        updatedAt: DateTime.now(),
+      );
+      final nextDetails =
+          Map<String, MCPMachineDetailResponse>.from(state.machineDetails)
+            ..[machineId] = nextDetail;
+      final remainingCandidates = scan.candidates
+          .where((c) => !importedCandIds.contains(c.id))
+          .toList();
+      final nextScans = Map<String, MCPClientScanResult>.from(state.scanResults)
+        ..[machineId] = MCPClientScanResult(
+          machineId: scan.machineId,
+          mcpBaseUrl: scan.mcpBaseUrl,
+          clients: scan.clients,
+          candidates: remainingCandidates,
+          scannedAt: scan.scannedAt,
+        );
+      final nextOverview = state.overview == null
+          ? null
+          : MCPMachinesOverviewResponse(
+              configVersion: nextVersion,
+              machines: [
+                for (final m in state.overview!.machines)
+                  if (m.machineId == machineId)
+                    m.copyWith(summary: nextSummary)
+                  else
+                    m,
+              ],
+            );
+
+      state = state.copyWith(
+        config: nextConfig,
+        overview: nextOverview,
+        machineDetails: nextDetails,
+        scanResults: nextScans,
+      );
       return MCPClientImportResult(
         ok: true,
-        imported: selections.length,
-        created: selections.length,
-        secretsCreated: selections.where((s) => s.extractSecrets).length,
-        configVersion: (state.config?.version ?? 1) + 1,
-        importedIds: [for (final s in selections) s.upstreamId.isEmpty ? s.rawName : s.upstreamId],
+        imported: created + updated,
+        created: created,
+        updated: updated,
+        secretsCreated: secretsCreated,
+        configVersion: nextVersion,
+        importedIds: importedIds,
       );
     }
     final client = _client();
@@ -2337,17 +2621,18 @@ MCPClientScanResult _demoScanResult(String machineId) {
     candidates: const [
       MCPImportCandidate(
         id: 'cand-1',
-        sourceClient: 'cursor',
-        sourcePath: '~/.cursor/mcp.json',
-        rawName: 'legacy-github',
-        suggestedId: 'legacy-github',
+        sourceClient: 'claude-code',
+        sourcePath: '~/.claude.json',
+        rawName: 'linear-mcp',
+        suggestedId: 'linear',
         transport: kMCPTransportStreamableHTTP,
         isRemote: true,
         defaultTarget: kMCPImportTargetGlobal,
         redactedDefinition: MCPUpstreamTemplate(
-          id: 'legacy-github',
+          id: 'linear',
+          title: 'Linear 议题',
           transport: kMCPTransportStreamableHTTP,
-          url: 'https://api.githubcopilot.com/mcp/',
+          url: 'https://mcp.linear.app/mcp',
         ),
         detectedSecrets: ['Authorization'],
         conflict: kMCPImportConflictNone,
@@ -2363,10 +2648,29 @@ MCPClientScanResult _demoScanResult(String machineId) {
         defaultTarget: kMCPImportTargetDeviceOverride,
         redactedDefinition: MCPUpstreamTemplate(
           id: 'local-sqlite',
+          title: '本地 SQLite 查询',
           transport: kMCPTransportStdio,
           command: 'npx',
           args: ['-y', '@modelcontextprotocol/server-sqlite', './app.db'],
         ),
+        conflict: kMCPImportConflictNone,
+      ),
+      MCPImportCandidate(
+        id: 'cand-3',
+        sourceClient: 'codex',
+        sourcePath: '~/.codex/config.toml',
+        rawName: 'figma-remote',
+        suggestedId: 'figma',
+        transport: kMCPTransportStreamableHTTP,
+        isRemote: true,
+        defaultTarget: kMCPImportTargetGlobal,
+        redactedDefinition: MCPUpstreamTemplate(
+          id: 'figma',
+          title: 'Figma 设计稿',
+          transport: kMCPTransportStreamableHTTP,
+          url: 'https://mcp.figma.com/mcp',
+        ),
+        detectedSecrets: ['FIGMA_TOKEN'],
         conflict: kMCPImportConflictNone,
       ),
     ],

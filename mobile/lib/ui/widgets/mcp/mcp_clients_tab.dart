@@ -10,38 +10,35 @@ import '../common/dashboard_card.dart';
 import '../empty_state.dart';
 import 'mcp_client_dialogs.dart';
 import 'mcp_common_widgets.dart';
+import 'mcp_import_wizard.dart';
 
-/// Tab 4：16 类客户端探测扫描、旧配置预览导入（远程->全局 / 本地->单机覆写可调）、一键接入与快照回滚。
+/// Tab 1：客户端一键接入与快照回滚。
+/// 已安装/已接入的客户端置顶清晰展示，未检测到的默认折叠，不铺满整屏。
 class McpClientsTab extends ConsumerStatefulWidget {
   const McpClientsTab({
     super.key,
     required this.state,
-    required this.selectedMachineId,
-    required this.onSelectMachine,
+    required this.machine,
   });
 
   final McpGatewayState state;
-  final String? selectedMachineId;
-  final ValueChanged<String> onSelectMachine;
+  final MCPMachineOverviewItem? machine;
 
   @override
   ConsumerState<McpClientsTab> createState() => _McpClientsTabState();
 }
 
 class _McpClientsTabState extends ConsumerState<McpClientsTab> {
-  final Map<String, bool> _selectedCandidates = {};
-  final Map<String, String> _candidateTargets = {};
-  bool _extractSecrets = true;
-  bool _overwriteExisting = false;
+  bool _showUninstalled = false;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
     final desktopEdit = isMcpDesktopEditMode(context);
-    final machines = widget.state.machines;
     final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
+    final machine = widget.machine;
 
-    if (machines.isEmpty) {
+    if (machine == null) {
       return const DashboardCard(
         child: EmptyState(
           compact: true,
@@ -52,279 +49,264 @@ class _McpClientsTabState extends ConsumerState<McpClientsTab> {
       );
     }
 
-    final activeId = (widget.selectedMachineId != null &&
-            machines.any((m) => m.machineId == widget.selectedMachineId))
-        ? widget.selectedMachineId!
-        : machines.first.machineId;
-    final machine = machines.firstWhere((m) => m.machineId == activeId);
-    final detail = widget.state.detailFor(activeId);
-    final scan = widget.state.scanResults[activeId];
+    final detail = widget.state.detailFor(machine.machineId);
+    final scan = widget.state.scanResults[machine.machineId];
     final clients = (scan?.clients.isNotEmpty == true)
         ? scan!.clients
         : (detail?.clientStatuses ?? const <MCPClientSetupStatus>[]);
-    final candidates = scan?.candidates ?? const <MCPImportCandidate>[];
     final tokens = widget.state.config?.entryTokens ?? const <MCPEntryToken>[];
     final defaultServerKey = detail?.override.serverKey.isNotEmpty == true
         ? detail!.override.serverKey
         : widget.state.settings.defaultServerKey;
 
-    // 为扫描到的候选项初始化默认选择与目标层级（远程默认 global，本地默认 device_override）
-    for (final cand in candidates) {
-      _selectedCandidates.putIfAbsent(cand.id, () => cand.skippedReason.isEmpty);
-      _candidateTargets.putIfAbsent(
-        cand.id,
-        () => cand.defaultTarget.isNotEmpty
-            ? cand.defaultTarget
-            : (cand.isRemote
-                ? kMCPImportTargetGlobal
-                : kMCPImportTargetDeviceOverride),
-      );
-    }
-
-    final configuredCount = clients.where((e) => e.configured).length;
-    final installedCount = clients.where((e) => e.installed).length;
+    final detected =
+        clients.where((e) => e.configured || e.installed).toList()
+          ..sort((a, b) {
+            if (a.configured != b.configured) return a.configured ? -1 : 1;
+            return a.title.compareTo(b.title);
+          });
+    final uninstalled =
+        clients.where((e) => !e.configured && !e.installed).toList();
+    final configuredCount = detected.where((e) => e.configured).length;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        McpDeviceSelectorStrip(
-          machines: machines,
-          selectedMachineId: activeId,
-          onSelect: widget.onSelectMachine,
-        ),
-        const SizedBox(height: 12),
         if (!desktopEdit) ...[
           const McpDesktopOnlyHintCard(
-            subtitle: '扫描导入现有 MCP 配置、差异预览写入客户端文件及快照回滚请在轻芽桌面端操作。',
+            compact: true,
+            title: '客户端写入请在桌面端操作',
+            subtitle: '手机端可查看接入状态与快照记录，修改客户端配置文件请在轻芽桌面端完成。',
           ),
           const SizedBox(height: 12),
         ],
         DashboardCard(
-          title: '16 类预设客户端一键接入 · ${machine.machineName}',
+          title: '本机客户端接入',
           subtitle: clients.isEmpty
-              ? '点击扫描探测本机 16 类客户端（JSON / JSONC / TOML）与可导入旧 MCP 配置'
-              : '已安装 $installedCount 类 · 已接入网关 $configuredCount 类 · 默认服务键名 $defaultServerKey',
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+              ? '自动识别本机已安装的编程助手，一键写入网关配置并保留原文件备份'
+              : '已接入 $configuredCount 个 · 检测到 ${detected.length} 个已安装客户端',
+          trailing: Wrap(
+            spacing: 8,
+            runSpacing: 6,
             children: [
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  if (desktopEdit)
-                    FilledButton.tonalIcon(
-                      onPressed: (!machine.online || widget.state.busyHint != null)
-                          ? null
-                          : () => unawaited(repo.scanClients(activeId)),
-                      icon: const Icon(Icons.radar_rounded, size: 15),
-                      label: const Text('扫描 16 类客户端', style: TextStyle(fontSize: 12)),
-                    ),
-                  FilledButton.tonalIcon(
-                    onPressed: !machine.online
-                        ? null
-                        : () => unawaited(
-                              showMcpSnapshotsSheet(
-                                context,
-                                ref,
-                                machineId: activeId,
-                                machineName: machine.machineName,
+              if (desktopEdit)
+                OutlinedButton.icon(
+                  onPressed: (!machine.online || widget.state.busyHint != null)
+                      ? null
+                      : () async {
+                          final res = await showMcpImportWizardDialog(
+                            context,
+                            machineId: machine.machineId,
+                            machineName: machine.machineName,
+                          );
+                          if (!context.mounted || res == null) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                '导入完成：新增 ${res.created} 项，更新 ${res.updated} 项',
                               ),
                             ),
-                    icon: const Icon(Icons.history_rounded, size: 15),
-                    label: const Text('快照回滚', style: TextStyle(fontSize: 12)),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              if (clients.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  child: Text(
-                    desktopEdit
-                        ? '点击上方「扫描 16 类客户端」即可探测 Claude Code、Codex、Cursor、Antigravity、Windsurf、VS Code 等配置。'
-                        : '暂无该设备的缓存客户端探测状态，可在轻芽桌面端扫描并一键写入。',
-                    style: TextStyle(fontSize: 12.5, color: c.textTertiary),
-                  ),
-                )
-              else
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final cols = constraints.maxWidth >= 900
-                        ? 3
-                        : (constraints.maxWidth >= 560 ? 2 : 1);
-                    final itemW =
-                        (constraints.maxWidth - (cols - 1) * 10) / cols;
-                    return Wrap(
-                      spacing: 10,
-                      runSpacing: 10,
-                      children: [
-                        for (final item in clients)
-                          SizedBox(
-                            width: itemW,
-                            child: _ClientStatusTile(
-                              item: item,
-                              desktopEdit: desktopEdit,
-                              machineOnline: machine.online,
-                              onPreviewApply: () => unawaited(
-                                showMcpClientPreviewApplyDialog(
-                                  context,
-                                  ref,
-                                  machineId: activeId,
-                                  clientStatus: item,
-                                  tokens: tokens,
-                                  defaultServerKey: defaultServerKey,
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    );
-                  },
+                          );
+                        },
+                  icon: const Icon(Icons.auto_fix_high_rounded, size: 15),
+                  label: const Text('导入旧配置', style: TextStyle(fontSize: 12)),
                 ),
+              if (desktopEdit)
+                FilledButton.tonalIcon(
+                  onPressed: (!machine.online || widget.state.busyHint != null)
+                      ? null
+                      : () => unawaited(repo.scanClients(machine.machineId)),
+                  icon: const Icon(Icons.radar_rounded, size: 15),
+                  label: const Text('重新检测', style: TextStyle(fontSize: 12)),
+                ),
+              OutlinedButton.icon(
+                onPressed: !machine.online
+                    ? null
+                    : () => unawaited(
+                          showMcpSnapshotsSheet(
+                            context,
+                            ref,
+                            machineId: machine.machineId,
+                            machineName: machine.machineName,
+                          ),
+                        ),
+                icon: const Icon(Icons.history_rounded, size: 15),
+                label: const Text('快照回滚', style: TextStyle(fontSize: 12)),
+              ),
             ],
           ),
-        ),
-        if (candidates.isNotEmpty) ...[
-          const SizedBox(height: 14),
-          DashboardCard(
-            title: '扫描发现的可导入旧 MCP 配置（${candidates.length}）',
-            subtitle: '远程服务默认导入全局模板，本地服务默认导入单机覆写，导入前可逐项调整目标层级',
-            trailing: desktopEdit
-                ? FilledButton.icon(
-                    onPressed: widget.state.busyHint != null
-                        ? null
-                        : () => unawaited(_importSelected(activeId, candidates)),
-                    icon: const Icon(Icons.download_done_rounded, size: 16),
-                    label: const Text('导入选中项', style: TextStyle(fontSize: 12)),
-                  )
-                : null,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (desktopEdit) ...[
-                  Wrap(
-                    spacing: 16,
-                    runSpacing: 6,
-                    crossAxisAlignment: WrapCrossAlignment.center,
+          child: clients.isEmpty
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 20),
+                  child: Column(
                     children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Checkbox(
-                            value: _extractSecrets,
-                            onChanged: (v) =>
-                                setState(() => _extractSecrets = v ?? true),
-                          ),
-                          const Text(
-                            '自动抽离敏感凭据至加密密钥库',
-                            style: TextStyle(fontSize: 12.5),
-                          ),
-                        ],
-                      ),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Checkbox(
-                            value: _overwriteExisting,
-                            onChanged: (v) =>
-                                setState(() => _overwriteExisting = v ?? false),
-                          ),
-                          const Text(
-                            '覆盖同名已有服务',
-                            style: TextStyle(fontSize: 12.5),
-                          ),
-                        ],
+                      Text(
+                        desktopEdit
+                            ? '点击右上角「重新检测」即可自动识别本机已安装的客户端。'
+                            : '暂无该设备的客户端探测结果，可在桌面端触发检测。',
+                        style: TextStyle(fontSize: 13, color: c.textTertiary),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 8),
-                ],
-                for (var i = 0; i < candidates.length; i++) ...[
-                  if (i > 0) Divider(height: 16, color: c.divider),
-                  _ImportCandidateRow(
-                    candidate: candidates[i],
-                    desktopEdit: desktopEdit,
-                    checked: _selectedCandidates[candidates[i].id] ?? false,
-                    target: _candidateTargets[candidates[i].id] ??
-                        candidates[i].defaultTarget,
-                    onCheckedChanged: (v) => setState(
-                      () => _selectedCandidates[candidates[i].id] = v,
-                    ),
-                    onTargetChanged: (t) => setState(
-                      () => _candidateTargets[candidates[i].id] = t,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  Future<void> _importSelected(
-    String machineId,
-    List<MCPImportCandidate> candidates,
-  ) async {
-    final selections = <MCPImportSelection>[
-      for (final c in candidates)
-        if (_selectedCandidates[c.id] == true && c.skippedReason.isEmpty)
-          MCPImportSelection(
-            candidateId: c.id,
-            sourceClient: c.sourceClient,
-            sourcePath: c.sourcePath,
-            rawName: c.rawName,
-            target: _candidateTargets[c.id] ?? c.defaultTarget,
-            upstreamId: c.suggestedId,
-            overwrite: _overwriteExisting,
-            extractSecrets: _extractSecrets,
-          ),
-    ];
-    if (selections.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请先勾选至少一项待导入服务')),
-      );
-      return;
-    }
-    final res = await ref
-        .read(mcpGatewayRepositoryProvider.notifier)
-        .importCandidates(machineId, selections);
-    if (!mounted || res == null) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '导入完成：新增 ${res.created} / 更新 ${res.updated} / 抽离密钥 ${res.secretsCreated}',
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (detected.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        child: Text(
+                          '暂未检测到已安装的客户端，可展开下方完整列表手动配置路径。',
+                          style: TextStyle(fontSize: 13, color: c.textTertiary),
+                        ),
+                      )
+                    else
+                      _ClientCardGrid(
+                        items: detected,
+                        desktopEdit: desktopEdit,
+                        machineOnline: machine.online,
+                        onPreview: (item) => unawaited(
+                          showMcpClientPreviewApplyDialog(
+                            context,
+                            ref,
+                            machineId: machine.machineId,
+                            clientStatus: item,
+                            tokens: tokens,
+                            defaultServerKey: defaultServerKey,
+                          ),
+                        ),
+                      ),
+                    if (uninstalled.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Divider(height: 1, color: c.divider),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                        onTap: () => setState(
+                          () => _showUninstalled = !_showUninstalled,
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          child: Row(
+                            children: [
+                              Text(
+                                '未检测到的其他客户端（${uninstalled.length}）',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: c.textTertiary,
+                                ),
+                              ),
+                              const Spacer(),
+                              Icon(
+                                _showUninstalled
+                                    ? Icons.expand_less_rounded
+                                    : Icons.expand_more_rounded,
+                                size: 18,
+                                color: c.textTertiary,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (_showUninstalled) ...[
+                        const SizedBox(height: 6),
+                        _ClientCardGrid(
+                          items: uninstalled,
+                          desktopEdit: desktopEdit,
+                          machineOnline: machine.online,
+                          onPreview: (item) => unawaited(
+                            showMcpClientPreviewApplyDialog(
+                              context,
+                              ref,
+                              machineId: machine.machineId,
+                              clientStatus: item,
+                              tokens: tokens,
+                              defaultServerKey: defaultServerKey,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ],
+                ),
         ),
-      ),
+      ],
     );
   }
 }
 
-class _ClientStatusTile extends StatelessWidget {
-  const _ClientStatusTile({
+class _ClientCardGrid extends StatelessWidget {
+  const _ClientCardGrid({
+    required this.items,
+    required this.desktopEdit,
+    required this.machineOnline,
+    required this.onPreview,
+  });
+
+  final List<MCPClientSetupStatus> items;
+  final bool desktopEdit;
+  final bool machineOnline;
+  final ValueChanged<MCPClientSetupStatus> onPreview;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final cols = constraints.maxWidth >= 900
+            ? 3
+            : (constraints.maxWidth >= 560 ? 2 : 1);
+        final itemW = (constraints.maxWidth - (cols - 1) * 10) / cols;
+        return Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            for (final item in items)
+              SizedBox(
+                width: itemW,
+                child: _ClientTile(
+                  item: item,
+                  desktopEdit: desktopEdit,
+                  machineOnline: machineOnline,
+                  onPreview: () => onPreview(item),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _ClientTile extends StatelessWidget {
+  const _ClientTile({
     required this.item,
     required this.desktopEdit,
     required this.machineOnline,
-    required this.onPreviewApply,
+    required this.onPreview,
   });
 
   final MCPClientSetupStatus item;
   final bool desktopEdit;
   final bool machineOnline;
-  final VoidCallback onPreviewApply;
+  final VoidCallback onPreview;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final dotColor = item.configured
+        ? c.done
+        : (item.installed ? c.primary : c.offline);
+    final statusText = item.configured
+        ? '已接入'
+        : (item.installed ? '待接入' : '未安装');
+
     return Container(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(13),
       decoration: BoxDecoration(
-        color: c.surfaceSubtle.withValues(alpha: 0.6),
+        color: c.surfaceSubtle.withValues(alpha: 0.5),
         borderRadius: BorderRadius.circular(QingyaRadius.sm),
         border: Border.all(
           color: item.configured
-              ? c.done.withValues(alpha: 0.32)
+              ? c.done.withValues(alpha: 0.28)
               : c.hairline,
         ),
       ),
@@ -333,6 +315,8 @@ class _ClientStatusTile extends StatelessWidget {
         children: [
           Row(
             children: [
+              McpStatusDot(color: dotColor),
+              const SizedBox(width: 8),
               Expanded(
                 child: Text(
                   item.title,
@@ -345,36 +329,14 @@ class _ClientStatusTile extends StatelessWidget {
                   ),
                 ),
               ),
-              McpTagPill(
-                label: item.format.toUpperCase(),
-                color: c.textTertiary,
-                background: c.card,
-                mono: true,
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 6,
-            runSpacing: 4,
-            children: [
-              McpTagPill(
-                label: item.configured
-                    ? '已接入 (${item.serverKey.isEmpty ? kMCPDefaultServerKey : item.serverKey})'
-                    : (item.installed ? '已安装未接入' : '未检测到'),
-                color: item.configured
-                    ? c.done
-                    : (item.installed ? c.primary : c.textTertiary),
-                background: item.configured
-                    ? c.doneSoft
-                    : (item.installed ? c.primarySoft : c.card),
-              ),
-              if (item.reusableOldMcps.isNotEmpty)
-                McpTagPill(
-                  label: '${item.reusableOldMcps.length} 项旧配置',
-                  color: c.working,
-                  background: c.workingSoft,
+              Text(
+                statusText,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                  color: dotColor,
                 ),
+              ),
             ],
           ),
           if (item.defaultPath.isNotEmpty) ...[
@@ -383,133 +345,56 @@ class _ClientStatusTile extends StatelessWidget {
               item.defaultPath,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: qingyaMonoStyle(size: 10.5, color: c.textTertiary),
+              style: qingyaMonoStyle(size: 11, color: c.textTertiary),
             ),
           ],
           if (desktopEdit) ...[
-            const SizedBox(height: 8),
-            Align(
-              alignment: Alignment.centerRight,
-              child: FilledButton.tonal(
-                onPressed: machineOnline ? onPreviewApply : null,
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  minimumSize: const Size(0, 30),
-                ),
-                child: Text(
-                  item.configured ? '预览更新' : '预览并接入',
-                  style: const TextStyle(fontSize: 11.5),
-                ),
-              ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                if (item.reusableOldMcps.isNotEmpty)
+                  Expanded(
+                    child: Text(
+                      '含 ${item.reusableOldMcps.length} 项旧配置',
+                      style: TextStyle(fontSize: 11.5, color: c.working),
+                    ),
+                  )
+                else
+                  const Spacer(),
+                item.configured
+                    ? OutlinedButton(
+                        onPressed: machineOnline ? onPreview : null,
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          minimumSize: const Size(0, 30),
+                        ),
+                        child: const Text(
+                          '更新配置',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      )
+                    : FilledButton.tonal(
+                        onPressed: machineOnline ? onPreview : null,
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          minimumSize: const Size(0, 30),
+                        ),
+                        child: const Text(
+                          '一键接入',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
+              ],
             ),
           ],
         ],
       ),
-    );
-  }
-}
-
-class _ImportCandidateRow extends StatelessWidget {
-  const _ImportCandidateRow({
-    required this.candidate,
-    required this.desktopEdit,
-    required this.checked,
-    required this.target,
-    required this.onCheckedChanged,
-    required this.onTargetChanged,
-  });
-
-  final MCPImportCandidate candidate;
-  final bool desktopEdit;
-  final bool checked;
-  final String target;
-  final ValueChanged<bool> onCheckedChanged;
-  final ValueChanged<String> onTargetChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.qingya;
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (desktopEdit)
-          Checkbox(
-            value: checked,
-            onChanged: candidate.skippedReason.isNotEmpty
-                ? null
-                : (v) => onCheckedChanged(v ?? false),
-          ),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Wrap(
-                spacing: 6,
-                runSpacing: 4,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text(
-                    candidate.rawName,
-                    style: qingyaMonoStyle(
-                      size: 13,
-                      weight: FontWeight.w600,
-                      color: c.textPrimary,
-                      tabular: false,
-                    ),
-                  ),
-                  McpTagPill(
-                    label: mcpClientDisplayName(candidate.sourceClient),
-                    color: c.textSecondary,
-                    background: c.surfaceSubtle,
-                  ),
-                  McpTagPill(
-                    label: mcpTransportLabel(candidate.transport),
-                    color: candidate.isRemote ? c.primary : c.agentCodex,
-                    background: candidate.isRemote
-                        ? c.primarySoft
-                        : c.agentCodexSoft,
-                    mono: true,
-                  ),
-                  if (candidate.detectedSecrets.isNotEmpty)
-                    McpTagPill(
-                      label: '检出 ${candidate.detectedSecrets.length} 个凭据键',
-                      color: c.working,
-                      background: c.workingSoft,
-                      icon: Icons.key_rounded,
-                    ),
-                ],
-              ),
-              const SizedBox(height: 3),
-              Text(
-                candidate.sourcePath,
-                style: qingyaMonoStyle(size: 11, color: c.textTertiary),
-              ),
-              if (desktopEdit) ...[
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  children: [
-                    ChoiceChip(
-                      label: const Text('全局模板 (global)', style: TextStyle(fontSize: 11.5)),
-                      selected: target == kMCPImportTargetGlobal,
-                      onSelected: (_) => onTargetChanged(kMCPImportTargetGlobal),
-                    ),
-                    ChoiceChip(
-                      label: const Text('单机覆写 (local)', style: TextStyle(fontSize: 11.5)),
-                      selected: target == kMCPImportTargetDeviceOverride,
-                      onSelected: (_) =>
-                          onTargetChanged(kMCPImportTargetDeviceOverride),
-                    ),
-                  ],
-                ),
-              ],
-            ],
-          ),
-        ),
-      ],
     );
   }
 }

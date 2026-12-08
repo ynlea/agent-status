@@ -11,637 +11,901 @@ import '../common/dashboard_card.dart';
 import '../empty_state.dart';
 import 'mcp_common_widgets.dart';
 import 'mcp_editors.dart';
+import 'mcp_import_wizard.dart';
+import 'mcp_service_detail_sheet.dart';
 
-/// Tab 2：全局服务模板、逻辑项目、AES-256-GCM 加密密钥库与多命名入口令牌。
-class McpServicesTab extends ConsumerWidget {
+enum _ServiceScopeFilter { all, shared, localOnly }
+
+/// Tab 0（默认首页）：统一的「服务」列表。
+/// 把全设备共享服务、本机专属服务、运行态、休眠控制合为一处；
+/// 点开任意服务进入详情抽屉查看工具、试跑、本机覆写与日志。
+class McpServicesTab extends ConsumerStatefulWidget {
   const McpServicesTab({
     super.key,
     required this.state,
-    required this.selectedMachineId,
+    required this.machine,
+    required this.onJumpToClients,
   });
 
   final McpGatewayState state;
-  final String? selectedMachineId;
+  final MCPMachineOverviewItem? machine;
+  final VoidCallback onJumpToClients;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<McpServicesTab> createState() => _McpServicesTabState();
+}
+
+class _McpServicesTabState extends ConsumerState<McpServicesTab> {
+  _ServiceScopeFilter _filter = _ServiceScopeFilter.all;
+  bool _sessionsExpanded = false;
+
+  Future<void> _openImportWizard(MCPMachineOverviewItem machine) async {
+    final res = await showMcpImportWizardDialog(
+      context,
+      machineId: machine.machineId,
+      machineName: machine.machineName,
+    );
+    if (!mounted || res == null) return;
+    final parts = <String>[
+      if (res.created > 0) '新增 ${res.created} 项',
+      if (res.updated > 0) '更新 ${res.updated} 项',
+      if (res.secretsCreated > 0) '保护 ${res.secretsCreated} 项密钥',
+    ];
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          parts.isEmpty ? '已导入所选服务' : '导入完成：${parts.join('，')}',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openCreateService(
+    MCPMachineOverviewItem? machine,
+    MCPMachineDetailResponse? detail,
+  ) async {
+    final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
+    final tpl = await showMcpUpstreamEditorSheet(
+      context,
+      sheetTitle: '添加工具服务',
+    );
+    if (tpl == null) return;
+    if (tpl.scope.isEmpty && machine != null && detail != null) {
+      final list = [...detail.override.localUpstreams, tpl];
+      await repo.upsertDeviceOverride(
+        MCPDeviceOverride(
+          machineId: detail.override.machineId,
+          enabled: detail.override.enabled,
+          listenHost: detail.override.listenHost,
+          listenPort: detail.override.listenPort,
+          serverKey: detail.override.serverKey,
+          projectRoots: detail.override.projectRoots,
+          upstreamOverrides: detail.override.upstreamOverrides,
+          localUpstreams: list,
+        ),
+      );
+    } else {
+      await repo.upsertGlobalUpstream(tpl);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final c = context.qingya;
     final desktopEdit = isMcpDesktopEditMode(context);
-    final config = state.config;
-    final upstreams = config?.upstreams ?? const <MCPUpstreamTemplate>[];
-    final projects = config?.projects ?? const <MCPProject>[];
-    final secrets = config?.secrets ?? const <MCPSecretMeta>[];
-    final tokens = config?.entryTokens ?? const <MCPEntryToken>[];
     final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
+    final machine = widget.machine;
+    final detail =
+        machine == null ? null : widget.state.detailFor(machine.machineId);
+    final summary = detail?.summary ?? machine?.summary;
+
+    final globalUpstreams =
+        widget.state.config?.upstreams ?? const <MCPUpstreamTemplate>[];
+    final localUpstreams =
+        detail?.override.localUpstreams ?? const <MCPUpstreamTemplate>[];
+    final runtimes = detail?.upstreams ?? const <MCPUpstreamRuntime>[];
+    final overridesMap = detail?.override.upstreamOverrides ??
+        const <String, MCPUpstreamOverride>{};
+    final activeSessions =
+        detail?.activeSessions ?? const <MCPActiveSession>[];
+
+    // 将全局共享服务 + 本机专属服务合并为统一条目（每项附带对应运行态）
+    final runtimeByServiceId = <String, MCPUpstreamRuntime>{
+      for (final r in runtimes) r.serviceId: r,
+    };
+    final runtimeByUpstreamId = <String, MCPUpstreamRuntime>{
+      for (final r in runtimes) r.upstreamId: r,
+    };
+
+    final unified = <_UnifiedServiceItem>[
+      for (final g in globalUpstreams)
+        _UnifiedServiceItem(
+          serviceId: g.serviceId,
+          upstreamId: g.id,
+          displayName: g.displayTitle,
+          isLocalOnly: false,
+          template: g,
+          runtime:
+              runtimeByServiceId[g.serviceId] ?? runtimeByUpstreamId[g.id],
+          hasDeviceOverride: overridesMap.containsKey(g.serviceId),
+        ),
+      for (final l in localUpstreams)
+        _UnifiedServiceItem(
+          serviceId: 'local/${l.id}',
+          upstreamId: l.id,
+          displayName: l.displayTitle,
+          isLocalOnly: true,
+          template: l,
+          runtime:
+              runtimeByServiceId['local/${l.id}'] ?? runtimeByUpstreamId[l.id],
+          hasDeviceOverride: false,
+        ),
+    ];
+
+    // 若运行态里出现模板外条目（如项目级活跃服务），兜底补入展示
+    final seenIds = {for (final u in unified) u.serviceId};
+    for (final r in runtimes) {
+      if (seenIds.contains(r.serviceId)) continue;
+      unified.add(
+        _UnifiedServiceItem(
+          serviceId: r.serviceId,
+          upstreamId: r.upstreamId,
+          displayName: r.displayTitle,
+          isLocalOnly: r.localOnly,
+          runtime: r,
+          hasDeviceOverride: overridesMap.containsKey(r.serviceId),
+        ),
+      );
+    }
+
+    final hasBothScopes = globalUpstreams.isNotEmpty && localUpstreams.isNotEmpty;
+    final visibleServices = switch (_filter) {
+      _ServiceScopeFilter.shared =>
+        unified.where((e) => !e.isLocalOnly).toList(),
+      _ServiceScopeFilter.localOnly =>
+        unified.where((e) => e.isLocalOnly).toList(),
+      _ServiceScopeFilter.all => unified,
+    };
+
+    final configuredClients = (detail?.clientStatuses ?? const [])
+        .where((e) => e.configured)
+        .length;
+    final showOnboarding = unified.isEmpty ||
+        (detail != null &&
+            detail.clientStatuses.isNotEmpty &&
+            configuredClients == 0);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (!desktopEdit) ...[
           const McpDesktopOnlyHintCard(
-            subtitle: '手机端可直接启停全局服务模板；新建/编辑模板、逻辑项目、密钥值与令牌请在轻芽桌面端操作。',
+            compact: true,
+            title: '手机端为快捷控台',
+            subtitle: '可开关服务、休眠唤醒与查看状态；一键导入、新建服务与接入客户端请在桌面端操作。',
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
         ],
-        // 1. 全局上游服务模板
+
+        // 1. 顶部精简状态与主行动区（不再拆成多张指标大卡片）
+        if (machine != null && summary != null) ...[
+          _DeviceActionStrip(
+            machine: machine,
+            summary: summary,
+            serviceCount: unified.length,
+            desktopEdit: desktopEdit,
+            busy: widget.state.busyHint != null,
+            onImport: () => unawaited(_openImportWizard(machine)),
+            onAddService: () => unawaited(_openCreateService(machine, detail)),
+            onSleepAll: () => unawaited(repo.sleepAllServices(machine.machineId)),
+          ),
+          const SizedBox(height: 12),
+        ],
+
+        // 2. 待更新对话提示（仅存在待生效对话时显示）
+        if (machine != null &&
+            summary != null &&
+            summary.pendingSyncSessions > 0) ...[
+          McpPendingSyncBanner(
+            pendingSessions: summary.pendingSyncSessions,
+            machineLabel: machine.machineName,
+            busy: widget.state.busyHint != null,
+            onFlush: () => unawaited(repo.flushPrefixCache(machine.machineId)),
+          ),
+          const SizedBox(height: 12),
+        ],
+
+        // 3. 轻引导条（仅在空服务或尚未接入任何客户端时出现）
+        if (showOnboarding && machine != null) ...[
+          _QuickStartGuide(
+            hasServices: unified.isNotEmpty,
+            hasConfiguredClients: configuredClients > 0,
+            desktopEdit: desktopEdit,
+            machineOnline: machine.online,
+            onTapImport: () => unawaited(_openImportWizard(machine)),
+            onTapClients: widget.onJumpToClients,
+          ),
+          const SizedBox(height: 12),
+        ],
+
+        // 4. 统一服务列表（共享 + 本机合并为一处）
         DashboardCard(
-          title: '全局上游服务模板（${upstreams.length}）',
-          subtitle: '跨设备同步下发，支持 \${secret:NAME} 加密引用与单机字段级覆写',
-          trailing: desktopEdit
-              ? FilledButton.tonalIcon(
-                  onPressed: () async {
-                    final created = await showMcpUpstreamEditorSheet(
-                      context,
-                      sheetTitle: '新建全局 MCP 服务模板',
-                    );
-                    if (created != null) {
-                      await repo.upsertGlobalUpstream(created);
-                    }
-                  },
-                  icon: const Icon(Icons.add_rounded, size: 16),
-                  label: const Text('新建服务', style: TextStyle(fontSize: 12)),
+          title: '工具服务（${visibleServices.length}）',
+          subtitle: '点击任意服务可查看工具列表、试跑、日志与本机覆写',
+          trailing: (hasBothScopes && desktopEdit)
+              ? SegmentedToggle<_ServiceScopeFilter>(
+                  compact: true,
+                  value: _filter,
+                  options: const [
+                    (_ServiceScopeFilter.all, '全部'),
+                    (_ServiceScopeFilter.shared, '共享'),
+                    (_ServiceScopeFilter.localOnly, '仅本机'),
+                  ],
+                  onChanged: (v) => setState(() => _filter = v),
                 )
               : null,
-          child: upstreams.isEmpty
-              ? const EmptyState(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (hasBothScopes && !desktopEdit) ...[
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: SegmentedToggle<_ServiceScopeFilter>(
+                    compact: true,
+                    value: _filter,
+                    options: const [
+                      (_ServiceScopeFilter.all, '全部'),
+                      (_ServiceScopeFilter.shared, '共享'),
+                      (_ServiceScopeFilter.localOnly, '仅本机'),
+                    ],
+                    onChanged: (v) => setState(() => _filter = v),
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+              if (visibleServices.isEmpty)
+                EmptyState(
                   compact: true,
                   icon: Icons.extension_outlined,
-                  title: '尚未添加全局 MCP 服务',
-                  subtitle: '可在桌面端手动新建，或在「客户端接入」页直接扫描导入现有配置',
+                  title: '还没有配置工具服务',
+                  subtitle: desktopEdit && machine != null
+                      ? '直接点上方「一键导入」收拢本机已有配置，或手动添加新服务。'
+                      : '在轻芽桌面端导入或添加服务后，将自动同步到这里。',
                 )
-              : Column(
+              else
+                Column(
                   children: [
-                    for (var i = 0; i < upstreams.length; i++) ...[
-                      if (i > 0) Divider(height: 18, color: c.divider),
-                      _UpstreamTemplateRow(
-                        template: upstreams[i],
-                        desktopEdit: desktopEdit,
-                        onToggle: (v) => unawaited(
-                          repo.toggleGlobalUpstream(upstreams[i], v),
-                        ),
-                        onEdit: () async {
-                          final updated = await showMcpUpstreamEditorSheet(
-                            context,
-                            initial: upstreams[i],
-                            sheetTitle: '编辑全局服务 · ${upstreams[i].displayTitle}',
-                          );
-                          if (updated != null) {
-                            await repo.upsertGlobalUpstream(updated);
-                          }
-                        },
-                        onDelete: () => unawaited(
-                          repo.deleteGlobalUpstream(upstreams[i].id),
-                        ),
-                        onTest: selectedMachineId == null
+                    for (var i = 0; i < visibleServices.length; i++) ...[
+                      if (i > 0) Divider(height: 1, color: c.divider),
+                      _UnifiedServiceRow(
+                        item: visibleServices[i],
+                        machine: machine,
+                        busy: widget.state.busyHint != null,
+                        onOpenDetail: machine == null
                             ? null
                             : () => unawaited(
-                                  repo
-                                      .testUpstream(
-                                        selectedMachineId!,
-                                        upstreams[i].serviceId,
-                                      )
-                                      .then((res) {
-                                    if (context.mounted && res != null) {
-                                      ScaffoldMessenger.of(context)
-                                          .showSnackBar(
-                                        SnackBar(
-                                          content: Text(
-                                            res.ok
-                                                ? '${upstreams[i].displayTitle} 连通正常（${res.toolCount} 工具 · ~${res.estimatedTokens} tok · ${res.durationMs}ms）'
-                                                : '探测失败：${res.error}',
-                                          ),
-                                        ),
-                                      );
-                                    }
-                                  }),
-                                ),
-                      ),
-                    ],
-                  ],
-                ),
-        ),
-        const SizedBox(height: 14),
-
-        // 2. 跨设备逻辑项目
-        DashboardCard(
-          title: '逻辑项目（${projects.length}）',
-          subtitle: '支持自动路由按需切换与 ?project=<id> 严格隔离，本机路径由单机覆写映射',
-          trailing: desktopEdit
-              ? FilledButton.tonalIcon(
-                  onPressed: () async {
-                    final created = await showMcpProjectEditorSheet(context);
-                    if (created != null) {
-                      await repo.upsertProject(created);
-                    }
-                  },
-                  icon: const Icon(Icons.create_new_folder_outlined, size: 16),
-                  label: const Text('新建项目', style: TextStyle(fontSize: 12)),
-                )
-              : null,
-          child: projects.isEmpty
-              ? const EmptyState(
-                  compact: true,
-                  icon: Icons.folder_copy_outlined,
-                  title: '暂无逻辑项目',
-                  subtitle: '将项目专属工具按项目分组，可显著减少每次对话的上下文工具词元占用',
-                )
-              : Column(
-                  children: [
-                    for (var i = 0; i < projects.length; i++) ...[
-                      if (i > 0) Divider(height: 20, color: c.divider),
-                      _ProjectRow(
-                        project: projects[i],
-                        desktopEdit: desktopEdit,
-                        onEdit: () async {
-                          final updated = await showMcpProjectEditorSheet(
-                            context,
-                            initial: projects[i],
-                          );
-                          if (updated != null) {
-                            await repo.upsertProject(updated);
-                          }
-                        },
-                        onDelete: () =>
-                            unawaited(repo.deleteProject(projects[i].id)),
-                        onAddUpstream: () async {
-                          final u = await showMcpUpstreamEditorSheet(
-                            context,
-                            scope: projects[i].id,
-                            sheetTitle: '添加项目专属服务 · ${projects[i].name}',
-                          );
-                          if (u != null) {
-                            await repo.upsertProjectUpstream(projects[i].id, u);
-                          }
-                        },
-                        onDeleteUpstream: (uid) => unawaited(
-                          repo.deleteProjectUpstream(projects[i].id, uid),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-        ),
-        const SizedBox(height: 14),
-
-        // 3. 加密密钥库（脱敏展示，绝不回显明文）
-        DashboardCard(
-          title: '加密密钥库（${secrets.length}）',
-          subtitle: 'AES-256-GCM 落盘加密；列表仅展示脱敏提示，绝不回显明文',
-          trailing: desktopEdit
-              ? FilledButton.tonalIcon(
-                  onPressed: () async {
-                    final res = await showMcpSecretEditorSheet(
-                      context,
-                      machines: state.machines,
-                    );
-                    if (res != null) {
-                      await repo.upsertSecret(res.name, res.req);
-                    }
-                  },
-                  icon: const Icon(Icons.key_rounded, size: 16),
-                  label: const Text('新建密钥', style: TextStyle(fontSize: 12)),
-                )
-              : null,
-          child: secrets.isEmpty
-              ? Text(
-                  '暂无托管密钥。在桌面端添加后，可在服务模板中通过 \${secret:NAME} 安全引用。',
-                  style: TextStyle(fontSize: 12.5, color: c.textTertiary),
-                )
-              : Column(
-                  children: [
-                    for (var i = 0; i < secrets.length; i++) ...[
-                      if (i > 0) Divider(height: 16, color: c.divider),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Wrap(
-                                  spacing: 6,
-                                  runSpacing: 4,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    Text(
-                                      secrets[i].name,
-                                      style: qingyaMonoStyle(
-                                        size: 13,
-                                        weight: FontWeight.w600,
-                                        color: c.textPrimary,
-                                        tabular: false,
-                                      ),
-                                    ),
-                                    McpTagPill(
-                                      label: secrets[i].maskedHint,
-                                      color: c.done,
-                                      background: c.doneSoft,
-                                      mono: true,
-                                    ),
-                                    McpTagPill(
-                                      label: secrets[i].isGlobal
-                                          ? '全局'
-                                          : secrets[i].scope,
-                                      color: c.textSecondary,
-                                      background: c.surfaceSubtle,
-                                    ),
-                                  ],
-                                ),
-                                if (secrets[i].description.isNotEmpty) ...[
-                                  const SizedBox(height: 3),
-                                  Text(
-                                    secrets[i].description,
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      color: c.textTertiary,
-                                    ),
+                                  showMcpServiceDetailSheet(
+                                    context,
+                                    machineId: machine.machineId,
+                                    machineName: machine.machineName,
+                                    serviceId: visibleServices[i].serviceId,
+                                    upstreamId: visibleServices[i].upstreamId,
+                                    isLocalOnly: visibleServices[i].isLocalOnly,
+                                    machineOnline: machine.online,
                                   ),
-                                ],
-                              ],
+                                ),
+                        onToggleEnabled: (enabled) {
+                          final item = visibleServices[i];
+                          if (item.isLocalOnly &&
+                              machine != null &&
+                              detail != null &&
+                              item.template != null) {
+                            final nextList = [
+                              for (final u in detail.override.localUpstreams)
+                                u.id == item.upstreamId
+                                    ? MCPUpstreamTemplate(
+                                        id: u.id,
+                                        scope: u.scope,
+                                        title: u.title,
+                                        description: u.description,
+                                        icon: u.icon,
+                                        transport: u.transport,
+                                        command: u.command,
+                                        args: u.args,
+                                        env: u.env,
+                                        cwd: u.cwd,
+                                        url: u.url,
+                                        headers: u.headers,
+                                        shareScope: u.shareScope,
+                                        tools: u.tools,
+                                        agents: u.agents,
+                                        startupTimeoutSec: u.startupTimeoutSec,
+                                        enabled: enabled,
+                                        sleepPolicy: u.sleepPolicy,
+                                        idleSleepSec: u.idleSleepSec,
+                                        managed: u.managed,
+                                        updatedAt: u.updatedAt,
+                                      )
+                                    : u,
+                            ];
+                            unawaited(
+                              repo.upsertDeviceOverride(
+                                MCPDeviceOverride(
+                                  machineId: detail.override.machineId,
+                                  enabled: detail.override.enabled,
+                                  listenHost: detail.override.listenHost,
+                                  listenPort: detail.override.listenPort,
+                                  serverKey: detail.override.serverKey,
+                                  projectRoots: detail.override.projectRoots,
+                                  upstreamOverrides:
+                                      detail.override.upstreamOverrides,
+                                  localUpstreams: nextList,
+                                ),
+                              ),
+                            );
+                          } else if (item.template != null) {
+                            unawaited(
+                              repo.toggleGlobalUpstream(
+                                item.template!,
+                                enabled,
+                              ),
+                            );
+                          }
+                        },
+                        onWake: machine == null
+                            ? null
+                            : () => unawaited(
+                                  repo.wakeService(
+                                    machine.machineId,
+                                    visibleServices[i].serviceId,
+                                  ),
+                                ),
+                        onSleep: machine == null
+                            ? null
+                            : () => unawaited(
+                                  repo.sleepService(
+                                    machine.machineId,
+                                    visibleServices[i].serviceId,
+                                  ),
+                                ),
+                      ),
+                    ],
+                  ],
+                ),
+            ],
+          ),
+        ),
+
+        // 5. 活跃对话轻量折叠条（仅当存在活跃对话时展示，不喧宾夺主）
+        if (activeSessions.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Container(
+            decoration: BoxDecoration(
+              color: c.card,
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
+              border: Border.all(color: c.hairline),
+            ),
+            child: Column(
+              children: [
+                InkWell(
+                  borderRadius: BorderRadius.circular(QingyaRadius.md),
+                  onTap: () =>
+                      setState(() => _sessionsExpanded = !_sessionsExpanded),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 11,
+                    ),
+                    child: Row(
+                      children: [
+                        McpStatusDot(color: c.primary),
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: Text(
+                            '当前有 ${activeSessions.length} 个活跃对话正连接此网关',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                              color: c.textPrimary,
                             ),
                           ),
-                          if (desktopEdit) ...[
-                            TextButton(
-                              onPressed: () async {
-                                final res = await showMcpSecretEditorSheet(
-                                  context,
-                                  existing: secrets[i],
-                                  machines: state.machines,
-                                );
-                                if (res != null) {
-                                  await repo.upsertSecret(res.name, res.req);
-                                }
-                              },
-                              child: const Text('更新值'),
-                            ),
-                            IconButton(
-                              tooltip: '删除密钥',
-                              onPressed: () => unawaited(
-                                repo.deleteSecret(
-                                  secrets[i].name,
-                                  scope: secrets[i].scope,
-                                ),
-                              ),
-                              icon: Icon(
-                                Icons.delete_outline_rounded,
-                                size: 18,
-                                color: c.confirm,
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ],
-                  ],
+                        ),
+                        Icon(
+                          _sessionsExpanded
+                              ? Icons.expand_less_rounded
+                              : Icons.expand_more_rounded,
+                          size: 18,
+                          color: c.textTertiary,
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-        ),
-        const SizedBox(height: 14),
-
-        // 4. 多命名入口令牌
-        DashboardCard(
-          title: '网关入口令牌（${tokens.length}）',
-          subtitle: '用于本地回环 Bearer 鉴权，可绑定客户端类型以命中专属工具覆写',
-          trailing: desktopEdit
-              ? FilledButton.tonalIcon(
-                  onPressed: () async {
-                    final req = await showMcpTokenEditorSheet(
-                      context,
-                      machines: state.machines,
-                    );
-                    if (req == null) return;
-                    final created = await repo.createEntryToken(req);
-                    if (context.mounted && created != null) {
-                      await showMcpTokenOnceDialog(context, token: created);
-                    }
-                  },
-                  icon: const Icon(Icons.vpn_key_outlined, size: 16),
-                  label: const Text('新建令牌', style: TextStyle(fontSize: 12)),
-                )
-              : null,
-          child: tokens.isEmpty
-              ? Text(
-                  '服务端在启用网关时会自动签发默认入口令牌。',
-                  style: TextStyle(fontSize: 12.5, color: c.textTertiary),
-                )
-              : Column(
-                  children: [
-                    for (var i = 0; i < tokens.length; i++) ...[
-                      if (i > 0) Divider(height: 16, color: c.divider),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Wrap(
-                                  spacing: 6,
-                                  runSpacing: 4,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
+                if (_sessionsExpanded) ...[
+                  Divider(height: 1, color: c.divider),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
+                    ),
+                    child: Column(
+                      children: [
+                        for (var i = 0; i < activeSessions.length; i++) ...[
+                          if (i > 0) Divider(height: 12, color: c.divider),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      tokens[i].name,
+                                      activeSessions[i].clientName.isNotEmpty
+                                          ? activeSessions[i].clientName
+                                          : mcpClientDisplayName(
+                                              activeSessions[i].clientKind,
+                                            ),
                                       style: TextStyle(
-                                        fontSize: 13.5,
+                                        fontSize: 13,
                                         fontWeight: FontWeight.w600,
                                         color: c.textPrimary,
                                       ),
                                     ),
-                                    McpTagPill(
-                                      label: tokens[i].tokenSuffix,
-                                      color: c.textSecondary,
-                                      background: c.surfaceSubtle,
-                                      mono: true,
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      [
+                                        if (activeSessions[i]
+                                            .projectId
+                                            .isNotEmpty)
+                                          '项目 ${activeSessions[i].projectId}',
+                                        '${activeSessions[i].toolCount} 个工具',
+                                        if (activeSessions[i].pendingSync)
+                                          '待同步更新',
+                                      ].join(' · '),
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: activeSessions[i].pendingSync
+                                            ? c.working
+                                            : c.textTertiary,
+                                      ),
                                     ),
-                                    if (tokens[i].isDefault)
-                                      McpTagPill(
-                                        label: '默认',
-                                        color: c.primary,
-                                        background: c.primarySoft,
-                                      ),
-                                    if (tokens[i].clientKind.isNotEmpty)
-                                      McpTagPill(
-                                        label: mcpClientDisplayName(
-                                          tokens[i].clientKind,
-                                        ),
-                                        color: c.agentOpencode,
-                                        background: c.agentOpencodeSoft,
-                                      ),
                                   ],
                                 ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  '更新于 ${formatRelativeTime(tokens[i].updatedAt, empty: '刚刚')}'
-                                  '${tokens[i].machineId.isNotEmpty ? ' · 限定设备 ${tokens[i].machineId}' : ' · 跨设备通用'}',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: c.textTertiary,
+                              ),
+                              if (activeSessions[i].pendingSync &&
+                                  machine != null)
+                                TextButton(
+                                  onPressed: () => unawaited(
+                                    repo.flushPrefixCache(
+                                      machine.machineId,
+                                      sessionIds: [
+                                        activeSessions[i].sessionId,
+                                      ],
+                                    ),
+                                  ),
+                                  child: const Text(
+                                    '更新',
+                                    style: TextStyle(fontSize: 12),
                                   ),
                                 ),
-                              ],
-                            ),
+                            ],
                           ),
-                          if (desktopEdit) ...[
-                            TextButton(
-                              onPressed: () async {
-                                final revealed =
-                                    await repo.revealEntryToken(tokens[i].id);
-                                if (context.mounted && revealed != null) {
-                                  await showMcpTokenOnceDialog(
-                                    context,
-                                    token: revealed,
-                                    title: '查看入口令牌 · ${tokens[i].name}',
-                                  );
-                                }
-                              },
-                              child: const Text('查看'),
-                            ),
-                            TextButton(
-                              onPressed: () async {
-                                final rotated =
-                                    await repo.rotateEntryToken(tokens[i].id);
-                                if (context.mounted && rotated != null) {
-                                  await showMcpTokenOnceDialog(
-                                    context,
-                                    token: rotated,
-                                    title: '令牌已轮换 · ${tokens[i].name}',
-                                  );
-                                }
-                              },
-                              child: const Text('轮换'),
-                            ),
-                            if (!tokens[i].isDefault)
-                              IconButton(
-                                tooltip: '删除令牌',
-                                onPressed: () => unawaited(
-                                  repo.deleteEntryToken(tokens[i].id),
-                                ),
-                                icon: Icon(
-                                  Icons.delete_outline_rounded,
-                                  size: 18,
-                                  color: c.confirm,
-                                ),
-                              ),
-                          ],
                         ],
-                      ),
-                    ],
-                  ],
-                ),
-        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
       ],
     );
   }
 }
 
-class _UpstreamTemplateRow extends StatelessWidget {
-  const _UpstreamTemplateRow({
-    required this.template,
+class _DeviceActionStrip extends StatelessWidget {
+  const _DeviceActionStrip({
+    required this.machine,
+    required this.summary,
+    required this.serviceCount,
     required this.desktopEdit,
-    required this.onToggle,
-    required this.onEdit,
-    required this.onDelete,
-    this.onTest,
+    required this.busy,
+    required this.onImport,
+    required this.onAddService,
+    required this.onSleepAll,
   });
 
-  final MCPUpstreamTemplate template;
+  final MCPMachineOverviewItem machine;
+  final MCPMachineSummary summary;
+  final int serviceCount;
   final bool desktopEdit;
-  final ValueChanged<bool> onToggle;
-  final VoidCallback onEdit;
-  final VoidCallback onDelete;
-  final VoidCallback? onTest;
+  final bool busy;
+  final VoidCallback onImport;
+  final VoidCallback onAddService;
+  final VoidCallback onSleepAll;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+    final stateColor = !machine.online
+        ? c.offline
+        : (summary.isRunning
+            ? c.done
+            : (summary.hasPortConflict ? c.confirm : c.working));
+    final stateText =
+        !machine.online ? '设备离线' : mcpGatewayStateLabel(summary.state);
+
+    final metrics = <String>[
+      if (summary.listenAddr.isNotEmpty && summary.isRunning)
+        summary.listenAddr,
+      '$serviceCount 个服务',
+      if (summary.exposedTools > 0)
+        '${summary.exposedTools} 工具 (~${formatTokens(summary.estimatedTokens)})',
+      if (summary.totalMemoryBytes > 0)
+        '内存 ${formatMemoryBytes(summary.totalMemoryBytes)}',
+    ];
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      decoration: BoxDecoration(
+        color: c.card,
+        borderRadius: BorderRadius.circular(QingyaRadius.md),
+        border: Border.all(color: c.hairline),
+        boxShadow: c.cardShadow,
+      ),
+      child: Wrap(
+        spacing: 14,
+        runSpacing: 12,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  McpStatusDot(color: stateColor, size: 8.5),
+                  const SizedBox(width: 8),
+                  Text(
+                    stateText,
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                metrics.join(' · '),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: c.textSecondary,
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+              if (summary.lastError.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  summary.lastError,
+                  style: TextStyle(fontSize: 12, color: c.confirm),
+                ),
+              ],
+            ],
+          ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (machine.online && summary.runningUpstreams > 0)
+                OutlinedButton.icon(
+                  onPressed: busy ? null : onSleepAll,
+                  icon: const Icon(Icons.bedtime_outlined, size: 15),
+                  label: const Text('全部休眠', style: TextStyle(fontSize: 12.5)),
+                ),
+              if (desktopEdit) ...[
+                OutlinedButton.icon(
+                  onPressed: busy ? null : onAddService,
+                  icon: const Icon(Icons.add_rounded, size: 16),
+                  label: const Text('添加服务', style: TextStyle(fontSize: 12.5)),
+                ),
+                FilledButton.icon(
+                  onPressed: (!machine.online || busy) ? null : onImport,
+                  icon: const Icon(Icons.auto_fix_high_rounded, size: 15),
+                  label: const Text('一键导入', style: TextStyle(fontSize: 12.5)),
+                ),
+              ],
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _QuickStartGuide extends StatelessWidget {
+  const _QuickStartGuide({
+    required this.hasServices,
+    required this.hasConfiguredClients,
+    required this.desktopEdit,
+    required this.machineOnline,
+    required this.onTapImport,
+    required this.onTapClients,
+  });
+
+  final bool hasServices;
+  final bool hasConfiguredClients;
+  final bool desktopEdit;
+  final bool machineOnline;
+  final VoidCallback onTapImport;
+  final VoidCallback onTapClients;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: c.primarySoft.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(QingyaRadius.md),
+        border: Border.all(color: c.primary.withValues(alpha: 0.18)),
+      ),
+      child: Wrap(
+        spacing: 18,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          _step(
+            c,
+            done: hasServices,
+            num: '1',
+            label: '一键导入本机已有工具',
+            onTap: (desktopEdit && machineOnline) ? onTapImport : null,
+          ),
+          Icon(Icons.chevron_right_rounded, size: 16, color: c.textTertiary),
+          _step(
+            c,
+            done: hasConfiguredClients,
+            num: '2',
+            label: '接入常用客户端',
+            onTap: onTapClients,
+          ),
+          Icon(Icons.chevron_right_rounded, size: 16, color: c.textTertiary),
+          _step(
+            c,
+            done: hasServices && hasConfiguredClients,
+            num: '3',
+            label: '多设备自动同步使用',
+            onTap: null,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _step(
+    QingyaPalette c, {
+    required bool done,
+    required String num,
+    required String label,
+    required VoidCallback? onTap,
+  }) {
+    final content = Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Row(
+        Container(
+          width: 20,
+          height: 20,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: done ? c.done : c.primary,
+            shape: BoxShape.circle,
+          ),
+          child: done
+              ? Icon(Icons.check_rounded, size: 13, color: c.card)
+              : Text(
+                  num,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: c.card,
+                  ),
+                ),
+        ),
+        const SizedBox(width: 7),
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: done ? FontWeight.w400 : FontWeight.w600,
+            color: done ? c.textSecondary : c.textPrimary,
+            decoration: done ? TextDecoration.lineThrough : null,
+          ),
+        ),
+      ],
+    );
+    if (onTap == null) return content;
+    return InkWell(
+      borderRadius: BorderRadius.circular(QingyaRadius.xs),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2),
+        child: content,
+      ),
+    );
+  }
+}
+
+class _UnifiedServiceItem {
+  const _UnifiedServiceItem({
+    required this.serviceId,
+    required this.upstreamId,
+    required this.displayName,
+    required this.isLocalOnly,
+    this.template,
+    this.runtime,
+    this.hasDeviceOverride = false,
+  });
+
+  final String serviceId;
+  final String upstreamId;
+  final String displayName;
+  final bool isLocalOnly;
+  final MCPUpstreamTemplate? template;
+  final MCPUpstreamRuntime? runtime;
+  final bool hasDeviceOverride;
+}
+
+class _UnifiedServiceRow extends StatelessWidget {
+  const _UnifiedServiceRow({
+    required this.item,
+    required this.machine,
+    required this.busy,
+    required this.onOpenDetail,
+    required this.onToggleEnabled,
+    required this.onWake,
+    required this.onSleep,
+  });
+
+  final _UnifiedServiceItem item;
+  final MCPMachineOverviewItem? machine;
+  final bool busy;
+  final VoidCallback? onOpenDetail;
+  final ValueChanged<bool> onToggleEnabled;
+  final VoidCallback? onWake;
+  final VoidCallback? onSleep;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final runtime = item.runtime;
+    final tpl = item.template;
+    final enabled = tpl?.enabled ?? runtime?.enabled ?? true;
+    final transport = tpl?.transport ?? runtime?.transport ?? '';
+
+    final dotColor = !enabled
+        ? c.offline
+        : (runtime == null
+            ? c.done
+            : switch (runtime.status) {
+                kMCPLifecycleRunning => c.done,
+                kMCPLifecycleSleeping || kMCPLifecycleStarting => c.working,
+                kMCPLifecycleFailed => c.confirm,
+                _ => c.offline,
+              });
+
+    final kindText = transport == kMCPTransportStdio ? '本机命令' : '远程服务';
+    final stateText = !enabled
+        ? '已停用'
+        : (runtime != null ? mcpLifecycleStateLabel(runtime.status) : '就绪');
+    final subtitleParts = <String>[
+      kindText,
+      stateText,
+      if (runtime != null && runtime.exposedTools > 0)
+        '${runtime.exposedTools} 个工具',
+      if (runtime != null && runtime.memoryBytes > 0)
+        formatMemoryBytes(runtime.memoryBytes),
+      if (item.hasDeviceOverride) '已设本机覆写',
+    ];
+
+    final online = machine?.online == true;
+    final canWake = online &&
+        enabled &&
+        runtime != null &&
+        runtime.supportsLifecycle &&
+        (runtime.status == kMCPLifecycleSleeping ||
+            runtime.status == kMCPLifecycleStopped);
+    final canSleep = online &&
+        enabled &&
+        runtime != null &&
+        runtime.supportsLifecycle &&
+        runtime.status == kMCPLifecycleRunning;
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(QingyaRadius.sm),
+      onTap: onOpenDetail,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 12),
+        child: Row(
           children: [
+            McpStatusDot(color: dotColor, size: 8.5),
+            const SizedBox(width: 12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
+                  Row(
                     children: [
+                      Flexible(
+                        child: Text(
+                          item.displayName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: enabled ? c.textPrimary : c.textTertiary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
                       Text(
-                        template.displayTitle,
+                        item.isLocalOnly ? '仅此设备' : '全设备共享',
                         style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
+                          fontSize: 11.5,
+                          color: item.isLocalOnly
+                              ? c.device
+                              : c.textTertiary,
                         ),
                       ),
-                      McpTagPill(
-                        label: mcpTransportLabel(template.transport),
-                        color: template.isRemote ? c.primary : c.agentCodex,
-                        background: template.isRemote
-                            ? c.primarySoft
-                            : c.agentCodexSoft,
-                        mono: true,
-                      ),
-                      McpTagPill(
-                        label: mcpShareScopeLabel(template.effectiveShareScope),
-                        color: c.textSecondary,
-                        background: c.surfaceSubtle,
-                      ),
-                      if (template.managed?.enabled == true)
-                        McpTagPill(
-                          label: '本地托管 · ${template.managed!.runtime}',
-                          color: c.done,
-                          background: c.doneSoft,
-                        ),
                     ],
                   ),
                   const SizedBox(height: 3),
                   Text(
-                    template.isRemote
-                        ? template.url
-                        : '${template.command} ${template.args.join(' ')}'.trim(),
+                    runtime?.lastError.isNotEmpty == true
+                        ? runtime!.lastError
+                        : subtitleParts.join(' · '),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: qingyaMonoStyle(size: 11.5, color: c.textTertiary),
-                  ),
-                ],
-              ),
-            ),
-            Switch.adaptive(value: template.enabled, onChanged: onToggle),
-          ],
-        ),
-        if (desktopEdit) ...[
-          const SizedBox(height: 6),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              if (onTest != null)
-                TextButton.icon(
-                  onPressed: onTest,
-                  icon: const Icon(Icons.network_check_rounded, size: 15),
-                  label: const Text('探测', style: TextStyle(fontSize: 12)),
-                ),
-              TextButton.icon(
-                onPressed: onEdit,
-                icon: const Icon(Icons.edit_outlined, size: 15),
-                label: const Text('编辑', style: TextStyle(fontSize: 12)),
-              ),
-              TextButton.icon(
-                onPressed: onDelete,
-                icon: Icon(Icons.delete_outline_rounded, size: 15, color: c.confirm),
-                label: Text('删除', style: TextStyle(fontSize: 12, color: c.confirm)),
-              ),
-            ],
-          ),
-        ],
-      ],
-    );
-  }
-}
-
-class _ProjectRow extends StatelessWidget {
-  const _ProjectRow({
-    required this.project,
-    required this.desktopEdit,
-    required this.onEdit,
-    required this.onDelete,
-    required this.onAddUpstream,
-    required this.onDeleteUpstream,
-  });
-
-  final MCPProject project;
-  final bool desktopEdit;
-  final VoidCallback onEdit;
-  final VoidCallback onDelete;
-  final VoidCallback onAddUpstream;
-  final ValueChanged<String> onDeleteUpstream;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.qingya;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Text(
-                        project.name,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
-                        ),
-                      ),
-                      McpTagPill(
-                        label: '?project=${project.id}',
-                        color: c.primary,
-                        background: c.primarySoft,
-                        mono: true,
-                      ),
-                      if (project.disabledTools.isNotEmpty)
-                        McpTagPill(
-                          label: '禁用 ${project.disabledTools.length} 工具',
-                          color: c.working,
-                          background: c.workingSoft,
-                        ),
-                    ],
-                  ),
-                  if (project.description.isNotEmpty) ...[
-                    const SizedBox(height: 3),
-                    Text(
-                      project.description,
-                      style: TextStyle(fontSize: 12, color: c.textSecondary),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: runtime?.lastError.isNotEmpty == true
+                          ? c.confirm
+                          : c.textTertiary,
+                      fontFeatures: kTabularFigures,
                     ),
-                  ],
+                  ),
                 ],
               ),
             ),
-            if (desktopEdit) ...[
+            if (canWake && onWake != null)
               IconButton(
-                tooltip: '添加项目服务',
-                onPressed: onAddUpstream,
-                icon: const Icon(Icons.add_circle_outline_rounded, size: 18),
+                tooltip: '唤醒服务',
+                onPressed: busy ? null : onWake,
+                icon: Icon(Icons.play_arrow_rounded, size: 19, color: c.primary),
               ),
+            if (canSleep && onSleep != null)
               IconButton(
-                tooltip: '编辑项目',
-                onPressed: onEdit,
-                icon: const Icon(Icons.edit_outlined, size: 18),
+                tooltip: '暂停休眠',
+                onPressed: busy ? null : onSleep,
+                icon: Icon(
+                  Icons.bedtime_outlined,
+                  size: 18,
+                  color: c.textSecondary,
+                ),
               ),
-              IconButton(
-                tooltip: '删除项目',
-                onPressed: onDelete,
-                icon: Icon(Icons.delete_outline_rounded, size: 18, color: c.confirm),
+            if (tpl != null)
+              Switch.adaptive(
+                value: enabled,
+                onChanged: busy ? null : onToggleEnabled,
               ),
-            ],
+            Icon(Icons.chevron_right_rounded, size: 18, color: c.textTertiary),
           ],
         ),
-        if (project.upstreams.isNotEmpty) ...[
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              for (final u in project.upstreams)
-                InputChip(
-                  label: Text(
-                    '${u.displayTitle} (${mcpTransportLabel(u.transport)})',
-                    style: const TextStyle(fontSize: 11.5),
-                  ),
-                  onDeleted: desktopEdit ? () => onDeleteUpstream(u.id) : null,
-                ),
-            ],
-          ),
-        ],
-      ],
+      ),
     );
   }
 }

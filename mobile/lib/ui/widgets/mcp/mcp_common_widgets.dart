@@ -26,7 +26,7 @@ void navigateToMcpGateway(
     ref.read(mcpSelectedMachineIdProvider.notifier).state = machineId.trim();
   }
   if (tabIndex != null) {
-    ref.read(mcpGatewayTabProvider.notifier).state = tabIndex.clamp(0, 4);
+    ref.read(mcpGatewayTabProvider.notifier).state = tabIndex.clamp(0, 3);
   }
   final wide = isWideLayout(context);
   final q = (machineId != null && machineId.trim().isNotEmpty)
@@ -247,7 +247,7 @@ class McpCallStatusPill extends StatelessWidget {
   }
 }
 
-/// 前缀缓存待生效提示条：当设备存在已冻结工具列表的活跃会话时提示手动推送。
+/// 待更新提示条：活跃对话的工具列表处于缓存保护态时，提供一键立即生效入口。
 class McpPendingSyncBanner extends StatelessWidget {
   const McpPendingSyncBanner({
     super.key,
@@ -267,48 +267,195 @@ class McpPendingSyncBanner extends StatelessWidget {
     if (pendingSessions <= 0) return const SizedBox.shrink();
     final c = context.qingya;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       decoration: BoxDecoration(
         color: c.workingSoft,
         borderRadius: BorderRadius.circular(QingyaRadius.md),
-        border: Border.all(color: c.working.withValues(alpha: 0.24)),
+        border: Border.all(color: c.working.withValues(alpha: 0.2)),
       ),
       child: Row(
         children: [
-          Icon(Icons.layers_outlined, size: 17, color: c.working),
+          Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(color: c.working, shape: BoxShape.circle),
+          ),
           const SizedBox(width: 10),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            child: Text(
+              '配置已更新，当前有 $pendingSessions 个进行中的对话沿用旧工具列表（新对话会自动生效）',
+              style: TextStyle(fontSize: 12.5, color: c.textPrimary),
+            ),
+          ),
+          const SizedBox(width: 10),
+          TextButton(
+            onPressed: busy ? null : onFlush,
+            style: TextButton.styleFrom(
+              foregroundColor: c.working,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              minimumSize: const Size(0, 30),
+            ),
+            child: const Text(
+              '立即更新对话',
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 极简状态圆点（取代满屏厚重胶囊标签）。
+class McpStatusDot extends StatelessWidget {
+  const McpStatusDot({
+    super.key,
+    required this.color,
+    this.size = 8,
+  });
+
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+    );
+  }
+}
+
+/// 顶栏全局设备下拉切换器：选定一台电脑后，下方所有页签围绕该设备联动。
+class McpHeaderDeviceMenu extends StatelessWidget {
+  const McpHeaderDeviceMenu({
+    super.key,
+    required this.machines,
+    required this.selectedMachineId,
+    required this.onSelect,
+    this.compact = false,
+  });
+
+  final List<MCPMachineOverviewItem> machines;
+  final String? selectedMachineId;
+  final ValueChanged<String> onSelect;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    if (machines.isEmpty) return const SizedBox.shrink();
+    final c = context.qingya;
+    final active = machines.firstWhere(
+      (m) => m.machineId == selectedMachineId,
+      orElse: () => machines.first,
+    );
+    final dotColor = !active.online
+        ? c.offline
+        : (active.summary.isRunning
+            ? c.done
+            : (active.summary.hasPortConflict ? c.confirm : c.working));
+    final port = active.summary.listenAddr.contains(':')
+        ? ':${active.summary.listenAddr.split(':').last}'
+        : '';
+
+    return PopupMenuButton<String>(
+      tooltip: '切换设备',
+      initialValue: active.machineId,
+      onSelected: onSelect,
+      itemBuilder: (ctx) => [
+        for (final m in machines)
+          PopupMenuItem<String>(
+            value: m.machineId,
+            child: Row(
               children: [
-                Text(
-                  '$machineLabel 有 $pendingSessions 个活跃会话待同步最新工具列表',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                    color: c.working,
+                McpStatusDot(
+                  color: !m.online
+                      ? c.offline
+                      : (m.summary.isRunning
+                          ? c.done
+                          : (m.summary.hasPortConflict
+                              ? c.confirm
+                              : c.working)),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        m.machineName,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: m.machineId == active.machineId
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                        ),
+                      ),
+                      Text(
+                        m.online
+                            ? '${mcpGatewayStateLabel(m.summary.state)} · ${m.summary.upstreamCount} 个服务'
+                            : '离线',
+                        style: TextStyle(fontSize: 11, color: c.textTertiary),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  '为保护模型前缀缓存命中率，配置变更已暂存；手动同步后会立即下发 tools/list_changed。',
-                  style: TextStyle(fontSize: 11.5, color: c.textSecondary),
-                ),
+                if (m.machineId == active.machineId)
+                  Icon(Icons.check_rounded, size: 16, color: c.primary),
               ],
             ),
           ),
-          const SizedBox(width: 10),
-          FilledButton.tonal(
-            onPressed: busy ? null : onFlush,
-            style: FilledButton.styleFrom(
-              backgroundColor: c.working.withValues(alpha: 0.16),
-              foregroundColor: c.working,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              minimumSize: const Size(0, 34),
+      ],
+      child: Container(
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 9 : 11,
+          vertical: compact ? 5 : 6,
+        ),
+        decoration: BoxDecoration(
+          color: c.card,
+          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          border: Border.all(color: c.hairline),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            McpStatusDot(color: dotColor),
+            const SizedBox(width: 6),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: compact ? 104 : 160),
+              child: Text(
+                active.machineName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: compact ? 12 : 13,
+                  fontWeight: FontWeight.w600,
+                  color: c.textPrimary,
+                ),
+              ),
             ),
-            child: const Text('手动同步生效', style: TextStyle(fontSize: 12)),
-          ),
-        ],
+            if (!compact &&
+                active.online &&
+                active.summary.isRunning &&
+                port.isNotEmpty) ...[
+              const SizedBox(width: 5),
+              Text(
+                port,
+                style: qingyaMonoStyle(size: 11.5, color: c.textTertiary),
+              ),
+            ],
+            if (machines.length > 1) ...[
+              const SizedBox(width: 4),
+              Icon(
+                Icons.keyboard_arrow_down_rounded,
+                size: 16,
+                color: c.textTertiary,
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }
