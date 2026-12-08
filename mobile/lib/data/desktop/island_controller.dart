@@ -300,15 +300,8 @@ class IslandController extends StateNotifier<IslandViewModel> {
 
   void _scheduleTokensRefresh() {
     if (_disposed || !isQingyaDesktop) return;
-    // 主窗打开时不展示灵动岛，仅记脏并在切入岛形态时立即补齐，避免主窗高频使用期重复发请求。
-    if (!QingyaWindowController.instance.isBackground) {
-      _tokensDirtyWhileMainOpen = true;
-      return;
-    }
-    _tokensGate.schedule(() {
-      if (_disposed) return;
-      unawaited(_refreshTodayTokens());
-    });
+    // 主窗打开时不展示灵动岛；进岛时若脏则拉一次，进岛期间仅靠 60 秒定时同步，避免实时推送高频打接口。
+    _tokensDirtyWhileMainOpen = true;
   }
 
   Future<void> _refreshTodayTokens() async {
@@ -812,7 +805,10 @@ class IslandController extends StateNotifier<IslandViewModel> {
 
   void expand() => onTap();
 
-  Future<void> onMainCloseRequested({int? expectedShowSeq}) async {
+  Future<void> onMainCloseRequested({
+    int? expectedShowSeq,
+    bool keepTaskbar = false,
+  }) async {
     if (_disposed) return;
     final wc = QingyaWindowController.instance;
     final closeShowSeq = expectedShowSeq ?? wc.showIntentSeq;
@@ -827,6 +823,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       () => wc.hideToBackground(
         preferIsland: preferIsland,
         expectedShowSeq: closeShowSeq,
+        keepTaskbar: keepTaskbar,
       ),
       isCurrent: () => !_disposed && wc.showIntentSeq == closeShowSeq,
     );

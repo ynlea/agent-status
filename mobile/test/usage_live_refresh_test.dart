@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qingya/data/api/rest_client.dart';
 import 'package:qingya/data/prefs/settings_store.dart';
+import 'package:qingya/data/repo/live_refresh_coordinator.dart';
 import 'package:qingya/data/repo/quota_repository.dart';
 import 'package:qingya/data/repo/release_provider.dart';
 import 'package:qingya/data/repo/status_repository.dart';
@@ -260,7 +261,7 @@ void main() {
   });
 
   test(
-      'UsageRepository auto-refreshes on usage_updated when visible and catches up on return',
+      'UsageRepository marks pending updates without auto-fetching, supports opt-in timed refresh, and resets on leave',
       () async {
     SharedPreferences.setMockInitialValues({
       'base_url': 'https://example.test',
@@ -295,22 +296,41 @@ void main() {
       120000000,
     );
 
-    // 页面可见时收到 usage_updated 应防抖静默刷新到 190M。
+    // 页面可见时收到 usage_updated：默认不自动重拉接口，仅亮起待刷新提示点。
     repo.setPageVisible(true);
+    final callsAfterVisible = fakeClient.summaryCalls;
     fakeClient.realUsage = 190000000;
     repo.onUsageUpdated(machineId: 'm1', agents: const ['claude'], accepted: 2);
-    await Future<void>.delayed(const Duration(milliseconds: 80));
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(fakeClient.summaryCalls, callsAfterVisible);
+    expect(container.read(usageHasPendingUpdatesProvider), isTrue);
+
+    // 手动开启定时自动刷新后，按周期拉取最新数据并消除待刷新提示点。
+    repo.setAutoRefresh(
+      PageAutoRefreshInterval.sec30,
+      intervalOverrideForTest: const Duration(milliseconds: 35),
+    );
+    expect(
+      container.read(usageAutoRefreshProvider),
+      PageAutoRefreshInterval.sec30,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 70));
     expect(
       container.read(usageRepositoryProvider).summary?.metrics.realUsage,
       190000000,
     );
+    expect(container.read(usageHasPendingUpdatesProvider), isFalse);
 
-    // 页面隐藏期间收到更新只标脏不发请求；切回页面时立刻补刷到 250M。
+    // 离开页面时自动刷新立即失效并重置为关闭，隐藏期间不发请求；切回页面按需补刷一次。
     repo.setPageVisible(false);
+    expect(
+      container.read(usageAutoRefreshProvider),
+      PageAutoRefreshInterval.off,
+    );
     final callsBeforeHiddenUpdate = fakeClient.summaryCalls;
     fakeClient.realUsage = 250000000;
     repo.onUsageUpdated(machineId: 'm1', agents: const ['claude'], accepted: 3);
-    await Future<void>.delayed(const Duration(milliseconds: 60));
+    await Future<void>.delayed(const Duration(milliseconds: 80));
     expect(fakeClient.summaryCalls, callsBeforeHiddenUpdate);
 
     repo.setPageVisible(true);
@@ -322,7 +342,7 @@ void main() {
   });
 
   test(
-      'TodayOverviewRepository auto-refreshes on usage_updated and preserves data on error',
+      'TodayOverviewRepository marks pending updates without auto-fetching, supports opt-in timed refresh, and preserves data on error',
       () async {
     SharedPreferences.setMockInitialValues({
       'base_url': 'https://example.test',
@@ -362,10 +382,21 @@ void main() {
       120000000,
     );
 
+    // 可见时收到 usage_updated 只亮提示点，不自动拉接口。
     repo.setPageVisible(true);
+    final callsBeforeSignal = fakeClient.summaryCalls;
     fakeClient.realUsage = 190000000;
     repo.onUsageUpdated();
-    await Future<void>.delayed(const Duration(milliseconds: 80));
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(fakeClient.summaryCalls, callsBeforeSignal);
+    expect(container.read(overviewHasPendingUpdatesProvider), isTrue);
+
+    // 开启定时自动刷新后定时拉取并清掉提示点；离开页面立即关闭失效。
+    repo.setAutoRefresh(
+      PageAutoRefreshInterval.min1,
+      intervalOverrideForTest: const Duration(milliseconds: 35),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 70));
     expect(
       container
           .read(todayOverviewUsageProvider)
@@ -374,6 +405,13 @@ void main() {
           .metrics
           .realUsage,
       190000000,
+    );
+    expect(container.read(overviewHasPendingUpdatesProvider), isFalse);
+
+    repo.setPageVisible(false);
+    expect(
+      container.read(overviewAutoRefreshProvider),
+      PageAutoRefreshInterval.off,
     );
 
     // 静默刷新遇到瞬时网络错误时应保留 190M，不冲成空。

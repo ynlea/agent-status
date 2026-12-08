@@ -341,4 +341,86 @@ void main() {
       isEmpty,
     );
   });
+
+  test('minimize keeps taskbar proxy while close hides taskbar, and taskbar click restores main',
+      () async {
+    final wc = QingyaWindowController.instance;
+
+    // 1. 标题栏最小化：保留任务栏代理，进岛时传递 keepTaskbar=true。
+    wc.requestHideToBackground();
+    final keepFromMinimize = wc.takePendingKeepTaskbar();
+    expect(keepFromMinimize, isTrue);
+
+    await wc.hideToBackground(
+      preferIsland: true,
+      keepTaskbar: keepFromMinimize,
+    );
+    expect(wc.mode, DesktopWindowMode.island);
+    expect(wc.keepTaskbarInBackground, isTrue);
+    final enterIslandCall = geometryCalls.lastWhere(
+      (c) =>
+          c.method == 'setIslandMode' &&
+          (c.arguments as Map)['enabled'] == true,
+    );
+    expect((enterIslandCall.arguments as Map)['keepTaskbar'], isTrue);
+
+    // 2. 点击任务栏代理图标触发原生回调 onTaskbarRestoreRequested -> 自动拉起主窗。
+    geometryCalls.clear();
+    await wc.handleGeometryCallbackForTest(
+      const MethodCall('onTaskbarRestoreRequested'),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(wc.mode, DesktopWindowMode.normal);
+    expect(wc.keepTaskbarInBackground, isFalse);
+    expect(
+      geometryCalls.any((c) => c.method == 'presentMainWindow'),
+      isTrue,
+    );
+
+    // 3. 系统/任务栏最小化同样保留任务栏图标。
+    nativeMinimized = true;
+    wc.onWindowMinimize();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(wc.takePendingKeepTaskbar(), isTrue);
+
+    // 4. 点击关闭按钮（X）：不保留任务栏图标（走托盘/岛收起）。
+    geometryCalls.clear();
+    wc.onWindowClose();
+    final keepFromClose = wc.takePendingKeepTaskbar();
+    expect(keepFromClose, isFalse);
+
+    await wc.hideToBackground(
+      preferIsland: true,
+      keepTaskbar: keepFromClose,
+    );
+    expect(wc.mode, DesktopWindowMode.island);
+    expect(wc.keepTaskbarInBackground, isFalse);
+    final closeIslandCall = geometryCalls.lastWhere(
+      (c) =>
+          c.method == 'setIslandMode' &&
+          (c.arguments as Map)['enabled'] == true,
+    );
+    expect((closeIslandCall.arguments as Map)['keepTaskbar'], isFalse);
+
+    // 5. 关闭灵动岛时最小化（preferIsland=false, keepTaskbar=true）：显式打开任务栏代理。
+    await wc.showMain();
+    geometryCalls.clear();
+    await wc.hideToBackground(preferIsland: false, keepTaskbar: true);
+    expect(wc.mode, DesktopWindowMode.hidden);
+    expect(wc.keepTaskbarInBackground, isTrue);
+    expect(
+      geometryCalls.any(
+        (c) =>
+            c.method == 'setTaskbarProxy' &&
+            (c.arguments as Map)['visible'] == true,
+      ),
+      isTrue,
+    );
+
+    // 6. 从任务栏右键关闭代理时仅取消任务栏保留，不破坏后台状态。
+    await wc.handleGeometryCallbackForTest(
+      const MethodCall('onTaskbarProxyClosed'),
+    );
+    expect(wc.keepTaskbarInBackground, isFalse);
+  });
 }

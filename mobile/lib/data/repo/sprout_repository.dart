@@ -135,33 +135,28 @@ class SproutGardenNotifier
     super.dispose();
   }
 
-  /// 同步温室页可见状态：离开温室页时降低 90 天历史拉取频次，回到温室页且期间有新用量时立刻静默补齐。
+  /// 同步温室页可见状态：仅进入温室页且期间有新用量时按需补刷一次，平时不因实时推送频繁重拉 90 天快照。
   void setPageVisible(bool visible) {
     if (_pageVisible == visible) return;
     _pageVisible = visible;
-    if (visible && _dirtyWhileHidden && !_fetching) {
+    if (!visible) {
+      _liveGate.cancelPending();
+      return;
+    }
+    if (_dirtyWhileHidden && !_fetching) {
       _dirtyWhileHidden = false;
       _liveGate.cancelPending();
       unawaited(refresh(silent: true));
     }
   }
 
-  /// 接收用量推送：防抖 + 冷却合并，避免高频调用期间反复拉取 90 天温室快照。
+  /// 接收用量推送：仅记脏待进入温室或手动刷新时同步，避免高频用量推送在后台持续拉取 90 天温室数据。
   void onUsageUpdated() {
     final settings = _ref.read(settingsProvider);
     if (!settings.islandSproutEnabled || !settings.isConfigured || settings.demoMode) {
       return;
     }
-    if (!_pageVisible) {
-      _dirtyWhileHidden = true;
-    }
-    _liveGate.schedule(
-      () {
-        if (!mounted) return;
-        unawaited(refresh(silent: true));
-      },
-      minIntervalOverride: _currentCooldown,
-    );
+    _dirtyWhileHidden = true;
   }
 
   int? _currentLiveTodayScore() {

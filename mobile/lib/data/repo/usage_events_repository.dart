@@ -167,6 +167,14 @@ class UsageEventsState {
   }
 }
 
+/// 调用记录页定时自动刷新周期（默认关闭，离开页面后自动失效）。
+final recordsAutoRefreshProvider = StateProvider<PageAutoRefreshInterval>(
+  (ref) => PageAutoRefreshInterval.off,
+);
+
+/// 调用记录页待拉取新记录条数（独立订阅，避免新事件导致整张记录表反复重建）。
+final recordsPendingNewCountProvider = StateProvider<int>((ref) => 0);
+
 class UsageEventsRepository extends StateNotifier<UsageEventsState> {
   UsageEventsRepository(
     this._ref, {
@@ -205,15 +213,60 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
   bool _pageVisible = false;
   bool _nearTop = true;
   bool _dirtyWhileHidden = false;
+  PageAutoRefreshInterval _autoRefreshInterval = PageAutoRefreshInterval.off;
+  Timer? _pollTimer;
 
   bool get isPageVisible => _pageVisible;
+  PageAutoRefreshInterval get autoRefreshInterval => _autoRefreshInterval;
 
   AppSettings get _settings => _ref.read(settingsProvider);
+
+  void _setPendingCount(int value) {
+    if (!mounted) return;
+    try {
+      final ctrl = _ref.read(recordsPendingNewCountProvider.notifier);
+      if (ctrl.state != value) {
+        ctrl.state = value;
+      }
+    } catch (_) {}
+  }
+
+  void _syncAutoRefreshProvider(PageAutoRefreshInterval value) {
+    if (!mounted) return;
+    try {
+      final ctrl = _ref.read(recordsAutoRefreshProvider.notifier);
+      if (ctrl.state != value) {
+        ctrl.state = value;
+      }
+    } catch (_) {}
+  }
+
+  /// 开启或关闭调用记录页定时自动刷新；仅在页面可见时运行，离开页面自动失效。
+  void setAutoRefresh(
+    PageAutoRefreshInterval interval, {
+    Duration? intervalOverrideForTest,
+  }) {
+    _autoRefreshInterval = interval;
+    _syncAutoRefreshProvider(interval);
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    final period = intervalOverrideForTest ?? interval.duration;
+    if (!_pageVisible || !interval.isEnabled || period == null) return;
+    _pollTimer = Timer.periodic(period, (_) {
+      if (!mounted || !_pageVisible || !_autoRefreshInterval.isEnabled) return;
+      final s = _settings;
+      if (!s.isConfigured || s.demoMode) return;
+      if (state.query.range == UsageEventsRange.custom) return;
+      if (!_nearTop) return;
+      unawaited(refresh(silent: true));
+    });
+  }
 
   @override
   void dispose() {
     _seq++;
     _liveGate.dispose();
+    _pollTimer?.cancel();
     UiInteractionGate.instance.cancelPending('events_silent');
     super.dispose();
   }
@@ -221,6 +274,9 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
   void _handleSettingsChanged() {
     _seq++;
     _liveGate.cancelPending();
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _setPendingCount(0);
     UiInteractionGate.instance.cancelPending('events_silent');
     _lastFacetScope = null;
     _facetLoadedAt = null;
@@ -235,22 +291,31 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     }
   }
 
-  /// 记录调用记录页是否处于可见状态；隐藏时取消待执行防抖，回到页面且有新上报或未初始化时自动加载。
+  /// 记录调用记录页是否处于可见状态；隐藏时自动关闭定时刷新，回到页面且有新上报或未初始化时加载一次。
   void setPageVisible(bool visible) {
     _pageVisible = visible;
     if (!visible) {
       _liveGate.cancelPending();
+      _pollTimer?.cancel();
+      _pollTimer = null;
+      if (_autoRefreshInterval != PageAutoRefreshInterval.off) {
+        _autoRefreshInterval = PageAutoRefreshInterval.off;
+        _syncAutoRefreshProvider(PageAutoRefreshInterval.off);
+      }
       return;
     }
+    final hasPending = _ref.read(recordsPendingNewCountProvider) > 0;
     if (!state.initialized) {
       unawaited(ensureLoaded());
-    } else if (_dirtyWhileHidden && !_inFlightNonSilent && !_liveGate.isInFlight) {
+    } else if ((_dirtyWhileHidden || hasPending) &&
+        !_inFlightNonSilent &&
+        !_liveGate.isInFlight) {
       _dirtyWhileHidden = false;
       unawaited(refresh(silent: true));
     }
   }
 
-  /// 应用从后台回到前台时，若调用记录页正可见且处于顶部附近则静默同步一次。
+  /// 应用从后台回到前台时：若已开启定时刷新或期间有新记录，按需补刷一次。
   void onAppResumed() {
     if (!mounted || !_pageVisible || !state.initialized) return;
     if (state.query.range == UsageEventsRange.custom) return;
@@ -258,15 +323,20 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
       _dirtyWhileHidden = true;
       return;
     }
-    unawaited(refresh(silent: true));
+    if (_autoRefreshInterval.isEnabled ||
+        _dirtyWhileHidden ||
+        _ref.read(recordsPendingNewCountProvider) > 0) {
+      _dirtyWhileHidden = false;
+      unawaited(refresh(silent: true));
+    }
   }
 
-  /// 记录列表是否位于顶部附近；用户向下浏览历史时只累计待刷新计数，不打断滚动位置。
+  /// 记录列表是否位于顶部附近；用户向下浏览历史时定时刷新也不强行跳顶打断阅读。
   void setNearTop(bool nearTop) {
     _nearTop = nearTop;
   }
 
-  /// 接收 WebSocket 推送的 usage_updated 轻量事件，按防抖与冷却静默刷新首屏数据。
+  /// 接收 WebSocket 推送的 usage_updated 轻量事件：不自动拉取列表，仅累计待刷新计数供轻提示展示。
   void onUsageUpdated({
     required String machineId,
     List<String> agents = const [],
@@ -275,7 +345,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     final s = _settings;
     if (!s.isConfigured || s.demoMode) return;
     final q = state.query;
-    // 自定义历史区间属于静态时间窗，不触发实时刷新。
+    // 自定义历史区间属于静态时间窗，不提示刷新。
     if (q.range == UsageEventsRange.custom) return;
     if (q.machineId.isNotEmpty &&
         machineId.isNotEmpty &&
@@ -291,16 +361,9 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
       _dirtyWhileHidden = true;
       return;
     }
-    if (!_nearTop) {
-      final delta = accepted > 0 ? accepted : 1;
-      state = state.copyWith(pendingNewCount: state.pendingNewCount + delta);
-      return;
-    }
-    // 合并高频连续上报并按最小间隔限频，静默更新首屏与顶部汇总指标。
-    _liveGate.schedule(() {
-      if (!mounted || !_pageVisible || !_nearTop) return;
-      unawaited(refresh(silent: true));
-    });
+    final delta = accepted > 0 ? accepted : 1;
+    final cur = _ref.read(recordsPendingNewCountProvider);
+    _setPendingCount(cur + delta);
   }
 
   /// 设备被删除后清理失效筛选与本地明细，并在页面已加载时静默刷新。
@@ -309,6 +372,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     if (mid.isEmpty) return;
     _liveGate.cancelPending();
     UiInteractionGate.instance.cancelPending('events_silent');
+    _setPendingCount(0);
     final nextQuery = state.query.machineId == mid
         ? state.query.copyWith(machineId: '')
         : state.query;
@@ -336,6 +400,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     _liveGate.cancelPending();
     UiInteractionGate.instance.cancelPending('events_silent');
     _dirtyWhileHidden = false;
+    _setPendingCount(0);
     state = state.copyWith(query: next, pendingNewCount: 0);
     await refresh();
   }
@@ -376,6 +441,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
       if (s.demoMode) {
         await Future<void>.delayed(const Duration(milliseconds: 40));
         if (!mounted || seq != _seq) return;
+        _setPendingCount(0);
         final demo = demoUsageEventsPage(state.query);
         state = state.copyWith(
           items: demo.items,
@@ -471,6 +537,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
           agentsFuture != null ? await agentsFuture : state.availableAgents;
 
       if (!mounted || seq != _seq) return;
+      _setPendingCount(0);
       if (needFacets) {
         _lastFacetScope = facetScope;
         _facetLoadedAt = DateTime.now();

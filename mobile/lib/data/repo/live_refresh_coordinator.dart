@@ -4,6 +4,26 @@ import 'dart:collection';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
+/// 统计类页面可选定时自动刷新周期（默认关闭，离开当前页面后自动失效重置）。
+enum PageAutoRefreshInterval {
+  off(null, '关闭自动刷新', '自动'),
+  sec30(Duration(seconds: 30), '每 30 秒', '30s'),
+  min1(Duration(minutes: 1), '每 1 分钟', '1m'),
+  min5(Duration(minutes: 5), '每 5 分钟', '5m');
+
+  const PageAutoRefreshInterval(
+    this.duration,
+    this.labelZh,
+    this.shortLabel,
+  );
+
+  final Duration? duration;
+  final String labelZh;
+  final String shortLabel;
+
+  bool get isEnabled => duration != null;
+}
+
 /// 全局交互让路闸门：
 /// - 滚动、拖拽、页签切换等交互进行中时，暂缓静默刷新对状态树的写入
 /// - 同一业务键在交互期间多次到达的静默更新自动覆盖合并，仅保留最新一份

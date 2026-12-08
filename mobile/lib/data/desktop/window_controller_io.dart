@@ -32,6 +32,9 @@ class QingyaWindowController with WindowListener {
   bool _exitRequested = false;
   bool _transitioning = false;
   bool _redirectingMinimize = false;
+  bool _keepTaskbarInBackground = false;
+  bool _pendingKeepTaskbar = false;
+  bool _geometryHandlerBound = false;
 
   /// 每次显式请求显示主窗时递增，用于立即作废所有排队或进行中的退后台/进岛/最小化重定向。
   int _showSeq = 0;
@@ -70,7 +73,15 @@ class QingyaWindowController with WindowListener {
   bool get isBackground =>
       _mode == DesktopWindowMode.hidden || _mode == DesktopWindowMode.island;
   bool get isBackgroundDesired => _desiredMode != DesktopWindowMode.normal;
+  bool get keepTaskbarInBackground => _keepTaskbarInBackground;
   int get showIntentSeq => _showSeq;
+
+  /// 消费最近一次退后台请求是否保留任务栏图标（最小化=true，关闭=false）。
+  bool takePendingKeepTaskbar() {
+    final keep = _pendingKeepTaskbar;
+    _pendingKeepTaskbar = false;
+    return keep;
+  }
 
   /// 主窗口是否正处于可见且获得焦点的前台状态（用于原生通知前台免打扰）。
   bool get isMainWindowForeground => _mode == DesktopWindowMode.normal && _focused;
@@ -87,12 +98,37 @@ class QingyaWindowController with WindowListener {
     _exitRequested = false;
     _transitioning = false;
     _redirectingMinimize = false;
+    _keepTaskbarInBackground = false;
+    _pendingKeepTaskbar = false;
     _showSeq = 0;
     _savedPosition = null;
     _savedSize = null;
     _savedMaximized = false;
     _islandAnchor = null;
   }
+
+  void _ensureGeometryCallbackBound() {
+    if (_geometryHandlerBound) return;
+    _geometryHandlerBound = true;
+    _geometryChannel.setMethodCallHandler(_handleNativeGeometryCallback);
+  }
+
+  Future<dynamic> _handleNativeGeometryCallback(MethodCall call) async {
+    switch (call.method) {
+      case 'onTaskbarRestoreRequested':
+        unawaited(showMain());
+        return true;
+      case 'onTaskbarProxyClosed':
+        _keepTaskbarInBackground = false;
+        return true;
+      default:
+        return null;
+    }
+  }
+
+  @visibleForTesting
+  Future<dynamic> handleGeometryCallbackForTest(MethodCall call) =>
+      _handleNativeGeometryCallback(call);
 
   // ---------------------------------------------------------------------------
   // Win32 原生几何通道封装（缺失或调用失败时返回 null/false，自动无缝降级）
@@ -225,11 +261,30 @@ class QingyaWindowController with WindowListener {
     }
   }
 
-  Future<bool> _nativeSetIslandMode(bool enabled) async {
+  Future<bool> _nativeSetIslandMode(
+    bool enabled, {
+    bool? keepTaskbar,
+  }) async {
     try {
+      final args = <String, Object>{'enabled': enabled};
+      if (keepTaskbar != null) {
+        args['keepTaskbar'] = keepTaskbar;
+      }
       final res = await _geometryChannel.invokeMethod<bool>(
         'setIslandMode',
-        <String, Object>{'enabled': enabled},
+        args,
+      );
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _nativeSetTaskbarProxy(bool visible) async {
+    try {
+      final res = await _geometryChannel.invokeMethod<bool>(
+        'setTaskbarProxy',
+        <String, Object>{'visible': visible},
       );
       return res == true;
     } catch (_) {
@@ -315,6 +370,7 @@ class QingyaWindowController with WindowListener {
       await _rememberMainBounds();
     });
     windowManager.addListener(this);
+    _ensureGeometryCallbackBound();
     _ready = true;
   }
 
@@ -357,6 +413,8 @@ class QingyaWindowController with WindowListener {
     _desiredMode = DesktopWindowMode.normal;
     _showSeq++;
     _redirectingMinimize = false;
+    _keepTaskbarInBackground = false;
+    _pendingKeepTaskbar = false;
 
     var wait = 0;
     while (_transitioning && wait < 80) {
@@ -380,6 +438,7 @@ class QingyaWindowController with WindowListener {
           }
           await windowManager.show();
           await windowManager.focus();
+          await _nativeSetTaskbarProxy(false);
         }
         _focused = true;
         return;
@@ -424,12 +483,14 @@ class QingyaWindowController with WindowListener {
         }
         await windowManager.show();
         await windowManager.focus();
+        await _nativeSetTaskbarProxy(false);
       }
       _focused = true;
     } catch (e, st) {
       debugPrint('[QingyaWindow] showMain failed: $e\n$st');
       _setMode(DesktopWindowMode.normal);
       await _nativeSetIslandMode(false);
+      await _nativeSetTaskbarProxy(false);
       try {
         await _restoreNormalChromeProps(restoreTaskbar: true);
         await windowManager.setBackgroundColor(_windowBg);
@@ -463,6 +524,7 @@ class QingyaWindowController with WindowListener {
   Future<void> hideToBackground({
     required bool preferIsland,
     int? expectedShowSeq,
+    bool keepTaskbar = false,
   }) async {
     if (!isQingyaDesktop || !_ready) return;
     if (expectedShowSeq != null && expectedShowSeq != _showSeq) return;
@@ -478,16 +540,24 @@ class QingyaWindowController with WindowListener {
 
     _desiredMode =
         preferIsland ? DesktopWindowMode.island : DesktopWindowMode.hidden;
+    _keepTaskbarInBackground = keepTaskbar;
 
-    // 已在岛模式：仍要落到目标尺寸，避免细条停留在错误 HWND 上被压扁。
+    // 已在岛模式：同步任务栏代理状态并落到目标尺寸，避免细条停留在错误 HWND 上被压扁。
     if (_mode == DesktopWindowMode.island) {
+      await _nativeSetTaskbarProxy(keepTaskbar);
       if (preferIsland) {
-        await _enterIslandModeInternal(expectedShowSeq: showSeq);
+        await _enterIslandModeInternal(
+          expectedShowSeq: showSeq,
+          keepTaskbar: keepTaskbar,
+        );
       }
       return;
     }
     if (preferIsland) {
-      await _enterIslandModeInternal(expectedShowSeq: showSeq);
+      await _enterIslandModeInternal(
+        expectedShowSeq: showSeq,
+        keepTaskbar: keepTaskbar,
+      );
     } else {
       if (_transitioning ||
           _showSeq != showSeq ||
@@ -507,7 +577,8 @@ class QingyaWindowController with WindowListener {
         }
         _islandAnchor = null;
         _focused = false;
-        await _nativeSetIslandMode(false);
+        await _nativeSetTaskbarProxy(keepTaskbar);
+        await _nativeSetIslandMode(false, keepTaskbar: keepTaskbar);
         await windowManager.hide();
         _setMode(DesktopWindowMode.hidden);
       } finally {
@@ -527,6 +598,7 @@ class QingyaWindowController with WindowListener {
       width: width,
       height: height,
       expectedShowSeq: _showSeq,
+      keepTaskbar: _keepTaskbarInBackground,
     );
   }
 
@@ -534,6 +606,7 @@ class QingyaWindowController with WindowListener {
     double width = kIslandWindowWidth,
     double height = kIslandWindowHeight,
     required int expectedShowSeq,
+    bool? keepTaskbar,
   }) async {
     if (!isQingyaDesktop || !_ready) return;
     var wait = 0;
@@ -570,9 +643,13 @@ class QingyaWindowController with WindowListener {
       }
       final w = width.roundToDouble().clamp(1.0, 10000.0);
       final h = height.roundToDouble().clamp(1.0, 10000.0);
-      // 先切原生 WS_POPUP + WS_EX_TOOLWINDOW 样式并同步解除最大化/最小化态，
-      // 彻底去掉 WS_CAPTION 导致的系统最小宽度钳制与任务栏图标残留。
-      final nativeStyleOk = await _nativeSetIslandMode(true);
+      // 先挂好最小化任务栏代理（若本次是最小化进岛），再切原生 WS_POPUP + WS_EX_TOOLWINDOW 样式，
+      // 彻底去掉 WS_CAPTION 导致的系统最小宽度钳制，同时保持任务栏图标不断档。
+      final keep = keepTaskbar ?? _keepTaskbarInBackground;
+      final nativeStyleOk = await _nativeSetIslandMode(
+        true,
+        keepTaskbar: keep,
+      );
       if (!nativeStyleOk) {
         try {
           if (await _isWindowMaximized()) {
@@ -623,6 +700,7 @@ class QingyaWindowController with WindowListener {
     } catch (e, st) {
       debugPrint('[QingyaWindow] enterIslandMode: $e\n$st');
       _islandAnchor = null;
+      await _nativeSetTaskbarProxy(false);
       await _nativeSetIslandMode(false);
       // 进岛过程中任一步失败，都不能留下透明、置顶或不可调整大小的主窗。
       await _restoreNormalChromePropsBestEffort();
@@ -740,7 +818,11 @@ class QingyaWindowController with WindowListener {
       _desiredMode = DesktopWindowMode.hidden;
       _islandAnchor = null;
       _focused = false;
-      await _nativeSetIslandMode(false);
+      await _nativeSetTaskbarProxy(_keepTaskbarInBackground);
+      await _nativeSetIslandMode(
+        false,
+        keepTaskbar: _keepTaskbarInBackground,
+      );
       await windowManager.hide();
       _setMode(DesktopWindowMode.hidden);
     } finally {
@@ -751,6 +833,9 @@ class QingyaWindowController with WindowListener {
   Future<void> quitApp() async {
     if (!isQingyaDesktop) return;
     _exitRequested = true;
+    _keepTaskbarInBackground = false;
+    _pendingKeepTaskbar = false;
+    await _nativeSetTaskbarProxy(false);
     await _nativeSetIslandMode(false);
     try {
       await windowManager.setPreventClose(false);
@@ -965,6 +1050,7 @@ class QingyaWindowController with WindowListener {
         _desiredMode != DesktopWindowMode.normal) {
       return;
     }
+    _pendingKeepTaskbar = false;
     if (!_closeRequested.isClosed) {
       _closeRequested.add(_showSeq);
     }
@@ -1007,6 +1093,7 @@ class QingyaWindowController with WindowListener {
           _desiredMode != DesktopWindowMode.normal) {
         return;
       }
+      _pendingKeepTaskbar = true;
       if (!_closeRequested.isClosed) {
         _closeRequested.add(showSeq);
       }
@@ -1016,13 +1103,14 @@ class QingyaWindowController with WindowListener {
     }
   }
 
-  /// 标题栏最小化按钮：与关闭一样收进背景（岛/托盘）。
-  void requestHideToBackground() {
+  /// 标题栏最小化按钮：收起为灵动岛/后台，默认保留任务栏图标便于点回主窗。
+  void requestHideToBackground({bool keepTaskbar = true}) {
     if (_exitRequested) return;
     if (_mode != DesktopWindowMode.normal ||
         _desiredMode != DesktopWindowMode.normal) {
       return;
     }
+    _pendingKeepTaskbar = keepTaskbar;
     if (!_closeRequested.isClosed) {
       _closeRequested.add(_showSeq);
     }
@@ -1046,6 +1134,11 @@ class QingyaWindowController with WindowListener {
     if (_ready) {
       windowManager.removeListener(this);
     }
+    if (_geometryHandlerBound) {
+      _geometryChannel.setMethodCallHandler(null);
+      _geometryHandlerBound = false;
+    }
+    await _nativeSetTaskbarProxy(false);
     await _nativeSetIslandMode(false);
     await _modeController.close();
     await _closeRequested.close();

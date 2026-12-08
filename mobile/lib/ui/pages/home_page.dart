@@ -19,6 +19,7 @@ import '../shell/responsive_layout.dart';
 import '../widgets/charts/device_activity_strip.dart';
 import '../widgets/charts/usage_trend_chart.dart';
 import '../widgets/common/agent_icon.dart';
+import '../widgets/common/auto_refresh_control.dart';
 import '../widgets/common/command_palette.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
@@ -773,6 +774,7 @@ class _HomePageState extends ConsumerState<HomePage> {
           QingyaGlassHeader(
             title: '总览',
             showMobileSettings: true,
+            loading: wide && (status.loading || isTodayLoading),
             titleTrailing: !wide && sproutEnabled
                 ? HomeSproutHeaderBadge(
                     growth: sproutGrowth,
@@ -840,11 +842,14 @@ class _HomePageState extends ConsumerState<HomePage> {
                   onTap: () => unawaited(showQingyaCommandPalette(context, ref)),
                 ),
               if (wide)
-                QingyaHeaderIconButton(
-                  icon: Icons.refresh_rounded,
-                  tooltip: '刷新',
+                QingyaAutoRefreshControl(
+                  intervalProvider: overviewAutoRefreshProvider,
+                  pendingProvider: overviewHasPendingUpdatesProvider,
                   loading: status.loading || isTodayLoading,
-                  onTap: _refreshAll,
+                  onSelectInterval: (interval) => ref
+                      .read(todayOverviewUsageProvider.notifier)
+                      .setAutoRefresh(interval),
+                  onRefresh: _refreshAll,
                 ),
             ],
           ),

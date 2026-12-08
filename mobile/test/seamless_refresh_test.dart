@@ -13,6 +13,8 @@ import 'package:qingya/domain/models.dart';
 import 'package:qingya/domain/sprout_garden.dart';
 import 'package:qingya/theme/qingya_theme.dart';
 import 'package:qingya/ui/shell/responsive_layout.dart';
+import 'package:qingya/ui/widgets/charts/activity_heatmap_card.dart';
+import 'package:qingya/ui/widgets/charts/rhythm_grid_card.dart';
 import 'package:qingya/ui/widgets/charts/usage_trend_chart.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:syncfusion_flutter_charts/charts.dart';
@@ -549,5 +551,103 @@ void main() {
     );
     expect(currentSeriesAnim(), 360);
     await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+      'ActivityHeatmapCard and RhythmGridCard render desktop matrices with CustomPaint without per-cell Tooltip explosion',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final now = DateTime.now();
+    final todayKey =
+        '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+    final hourKey = '${todayKey}T10';
+    const sampleMetrics = UsageMetrics(
+      inputTokens: 10000,
+      outputTokens: 2000,
+      cacheHitTokens: 80000,
+      realUsage: 92000,
+      estimatedCostUsd: 0.42,
+      eventCount: 5,
+      priced: true,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: QingyaTheme.dark(),
+        home: Scaffold(
+          body: Row(
+            children: [
+              Expanded(
+                child: ActivityHeatmapCard(
+                  isDesktop: true,
+                  data: UsageBreakdown(
+                    from: now.subtract(const Duration(days: 7)),
+                    to: now,
+                    groupBy: 'day',
+                    groups: [
+                      UsageBreakdownGroup(key: todayKey, metrics: sampleMetrics),
+                    ],
+                  ),
+                ),
+              ),
+              Expanded(
+                child: RhythmGridCard(
+                  isDesktop: true,
+                  hourlyData: UsageBreakdown(
+                    from: now.subtract(const Duration(days: 7)),
+                    to: now,
+                    groupBy: 'hour',
+                    groups: [
+                      UsageBreakdownGroup(key: hourKey, metrics: sampleMetrics),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 桌面 24×7 + 7×24 矩阵不再产生 300+ 个独立 Tooltip 或 AnimatedContainer。
+    expect(
+      find.descendant(
+        of: find.byType(ActivityHeatmapCard),
+        matching: find.byType(Tooltip),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(ActivityHeatmapCard),
+        matching: find.byType(AnimatedContainer),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(RhythmGridCard),
+        matching: find.byType(Tooltip),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(ActivityHeatmapCard),
+        matching: find.byType(CustomPaint),
+      ),
+      findsWidgets,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(RhythmGridCard),
+        matching: find.byType(CustomPaint),
+      ),
+      findsWidgets,
+    );
   });
 }

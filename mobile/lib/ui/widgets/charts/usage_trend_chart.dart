@@ -310,6 +310,7 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
     enablePinching: true,
     enablePanning: true,
     enableDoubleTapZooming: true,
+    enableMouseWheelZooming: false,
   );
 
   String _slotSignature(List<UsageTrendPoint> points) {
@@ -786,8 +787,9 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
       margin: const EdgeInsets.fromLTRB(2, 8, 8, 2),
       plotAreaBorderWidth: 0,
       trackballBehavior: trackball,
-      // 手机端关闭会与页面竖向滚动冲突的捏合平移，保留单指轻点与横向滑看
-      zoomPanBehavior: isWideLayout(context) ? _zoomPan : null,
+      // 常规 24h / 30 天等少桶视图关闭缩放手势以减少桌面滚动时的手势竞争，仅超长序列开启。
+      zoomPanBehavior:
+          (isWideLayout(context) && widget.points.length > 30) ? _zoomPan : null,
       primaryXAxis: CategoryAxis(
         majorGridLines: const MajorGridLines(width: 0),
         majorTickLines: const MajorTickLines(size: 0),

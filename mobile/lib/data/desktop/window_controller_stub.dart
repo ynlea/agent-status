@@ -18,15 +18,18 @@ class QingyaWindowController {
   bool get isReady => false;
   bool get isBackground => false;
   bool get isBackgroundDesired => false;
+  bool get keepTaskbarInBackground => false;
   int get showIntentSeq => 0;
   bool get isMainWindowForeground => false;
 
+  bool takePendingKeepTaskbar() => false;
   Future<void> syncThemeBrightness(Brightness brightness) async {}
   Future<void> init() async {}
   Future<void> showMain() async {}
   Future<void> hideToBackground({
     required bool preferIsland,
     int? expectedShowSeq,
+    bool keepTaskbar = false,
   }) async {}
   Future<void> enterIslandMode({
     double width = kIslandWindowWidth,
@@ -40,6 +43,6 @@ class QingyaWindowController {
   Future<bool> isMaximized() async => false;
   Future<void> toggleMaximize() async {}
   Future<void> quitApp() async {}
-  void requestHideToBackground() {}
+  void requestHideToBackground({bool keepTaskbar = true}) {}
   Future<void> dispose() async {}
 }

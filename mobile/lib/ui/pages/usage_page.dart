@@ -17,6 +17,7 @@ import '../widgets/charts/multi_dim_ranking_grid.dart';
 import '../widgets/charts/rhythm_grid_card.dart';
 import '../widgets/charts/token_composition_bar.dart';
 import '../widgets/charts/usage_trend_chart.dart';
+import '../widgets/common/auto_refresh_control.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/interactive_stat_tiles.dart';
@@ -544,44 +545,43 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         ),
     ];
 
-    Widget buildBody() {
+    List<Widget> buildSections() {
       if (snap.loading && m == null) {
-        return const QingyaUsageSkeleton();
+        return const [QingyaUsageSkeleton()];
       }
       if (snap.error != null && m == null) {
-        return DashboardCard(
-          child: EmptyState(
-            icon: Icons.error_outline_rounded,
-            title: '加载失败',
-            subtitle: snap.error!,
+        return [
+          DashboardCard(
+            child: EmptyState(
+              icon: Icons.error_outline_rounded,
+              title: '加载失败',
+              subtitle: snap.error!,
+            ),
           ),
-        );
+        ];
       }
       if (m == null || m.eventCount == 0) {
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            ActiveFilterStrip(
-              chips: filterChips,
-              onClearAll: () => _apply(
-                q.copyWith(
-                  clearMachine: true,
-                  clearAgent: true,
-                  preset: q.preset == UsageRangePreset.custom
-                      ? UsageRangePreset.today
-                      : q.preset,
-                ),
+        return [
+          ActiveFilterStrip(
+            chips: filterChips,
+            onClearAll: () => _apply(
+              q.copyWith(
+                clearMachine: true,
+                clearAgent: true,
+                preset: q.preset == UsageRangePreset.custom
+                    ? UsageRangePreset.today
+                    : q.preset,
               ),
             ),
-            const DashboardCard(
-              child: EmptyState(
-                icon: Icons.bar_chart_rounded,
-                title: '这段时间暂无用量',
-                subtitle: '试试切换其他时间范围或清除筛选条件',
-              ),
+          ),
+          const DashboardCard(
+            child: EmptyState(
+              icon: Icons.bar_chart_rounded,
+              title: '这段时间暂无用量',
+              subtitle: '试试切换其他时间范围或清除筛选条件',
             ),
-          ],
-        );
+          ),
+        ];
       }
 
       final prev = snap.previousSummary?.metrics;
@@ -790,67 +790,65 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         ),
       );
 
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          QingyaDisconnectBanner(
-            connected: connected,
-            onRetry: () => ref
-                .read(usageRepositoryProvider.notifier)
-                .refresh(forceNetwork: true),
-          ),
-          ActiveFilterStrip(
-            chips: filterChips,
-            onClearAll: () => _apply(
-              q.copyWith(
-                clearMachine: true,
-                clearAgent: true,
-                preset: q.preset == UsageRangePreset.custom
-                    ? UsageRangePreset.today
-                    : q.preset,
-              ),
-            ),
-            trailingAction: TextButton(
-              onPressed: () => _openRecords(q),
-              style: TextButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                minimumSize: Size.zero,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              child: const Text('查看调用明细 ›', style: TextStyle(fontSize: 12)),
+      final sectionGap = wide ? 18.0 : 14.0;
+      return [
+        QingyaDisconnectBanner(
+          connected: connected,
+          onRetry: () => ref
+              .read(usageRepositoryProvider.notifier)
+              .refresh(forceNetwork: true),
+        ),
+        ActiveFilterStrip(
+          chips: filterChips,
+          onClearAll: () => _apply(
+            q.copyWith(
+              clearMachine: true,
+              clearAgent: true,
+              preset: q.preset == UsageRangePreset.custom
+                  ? UsageRangePreset.today
+                  : q.preset,
             ),
           ),
-          statTiles,
-          SizedBox(height: wide ? 10 : 8),
-          performanceStrip,
-          SizedBox(height: wide ? 16 : 12),
-          RepaintBoundary(child: trendCard),
-          SizedBox(height: wide ? 18 : 14),
-          RepaintBoundary(child: anatomyCard),
-          SizedBox(height: wide ? 18 : 14),
-          RepaintBoundary(child: rankingGrid),
-          SizedBox(height: wide ? 18 : 14),
-          if (expanded) ...[
-            SizedBox(
-              height: 312,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(child: RepaintBoundary(child: heatmapCard)),
-                  const SizedBox(width: 18),
-                  Expanded(child: RepaintBoundary(child: rhythmCard)),
-                ],
-              ),
+          trailingAction: TextButton(
+            onPressed: () => _openRecords(q),
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
-          ] else ...[
-            RepaintBoundary(child: heatmapCard),
-            const SizedBox(height: 14),
-            RepaintBoundary(child: rhythmCard),
-          ],
-          SizedBox(height: wide ? 18 : 14),
-          RepaintBoundary(child: moversCard),
+            child: const Text('查看调用明细 ›', style: TextStyle(fontSize: 12)),
+          ),
+        ),
+        RepaintBoundary(child: statTiles),
+        SizedBox(height: wide ? 10 : 8),
+        RepaintBoundary(child: performanceStrip),
+        SizedBox(height: wide ? 16 : 12),
+        RepaintBoundary(child: trendCard),
+        SizedBox(height: sectionGap),
+        RepaintBoundary(child: anatomyCard),
+        SizedBox(height: sectionGap),
+        RepaintBoundary(child: rankingGrid),
+        SizedBox(height: sectionGap),
+        if (expanded)
+          SizedBox(
+            height: 312,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(child: RepaintBoundary(child: heatmapCard)),
+                const SizedBox(width: 18),
+                Expanded(child: RepaintBoundary(child: rhythmCard)),
+              ],
+            ),
+          )
+        else ...[
+          RepaintBoundary(child: heatmapCard),
+          const SizedBox(height: 14),
+          RepaintBoundary(child: rhythmCard),
         ],
-      );
+        SizedBox(height: sectionGap),
+        RepaintBoundary(child: moversCard),
+      ];
     }
 
     final mobileQueryBar = Row(
@@ -878,35 +876,32 @@ class _UsagePageState extends ConsumerState<UsagePage> {
       ],
     );
 
-    final scrollBody = SingleChildScrollView(
+    final sections = <Widget>[
+      if (!wide) ...[
+        mobileQueryBar,
+        const SizedBox(height: 12),
+      ],
+      ...buildSections(),
+    ];
+
+    // 使用按需懒加载 ListView.builder，避免首屏一次性布局与绘制整页图表卡片。
+    final scrollBody = ListView.builder(
       controller: _scrollCtrl,
       physics: qingyaScrollPhysics(alwaysScrollable: true),
+      cacheExtent: 420,
       padding: EdgeInsets.fromLTRB(
         wide ? 24 : 16,
         wide ? 16 : 12,
         wide ? 24 : 16,
         wide ? 32 : kFloatingDockClearance,
       ),
-      child: Align(
-        alignment: Alignment.topCenter,
+      itemCount: sections.length,
+      itemBuilder: (context, index) => Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1360),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (!wide) ...[
-                mobileQueryBar,
-                const SizedBox(height: 12),
-              ],
-              QingyaFadeSwitcher(
-                child: KeyedSubtree(
-                  key: ValueKey(
-                    '${snap.loading && m == null}|${m == null || m.eventCount == 0}|${q.preset.name}|$machineValue|$agentValue',
-                  ),
-                  child: buildBody(),
-                ),
-              ),
-            ],
+          child: SizedBox(
+            width: double.infinity,
+            child: sections[index],
           ),
         ),
       ),
@@ -919,6 +914,7 @@ class _UsagePageState extends ConsumerState<UsagePage> {
           QingyaGlassHeader(
             title: '用量',
             showMobileSettings: true,
+            loading: wide && snap.loading,
             actions: [
               if (expanded) ...[
                 rangeToggle,
@@ -964,11 +960,14 @@ class _UsagePageState extends ConsumerState<UsagePage> {
                   ),
                 ),
               if (wide)
-                QingyaHeaderIconButton(
-                  icon: Icons.refresh_rounded,
-                  tooltip: '刷新',
+                QingyaAutoRefreshControl(
+                  intervalProvider: usageAutoRefreshProvider,
+                  pendingProvider: usageHasPendingUpdatesProvider,
                   loading: snap.loading,
-                  onTap: () {
+                  onSelectInterval: (interval) => ref
+                      .read(usageRepositoryProvider.notifier)
+                      .setAutoRefresh(interval),
+                  onRefresh: () {
                     unawaited(
                       ref
                           .read(usageRepositoryProvider.notifier)

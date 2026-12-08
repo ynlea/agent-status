@@ -281,6 +281,22 @@ class UsageSnapshot {
   }
 }
 
+/// 用量页定时自动刷新周期（默认关闭，离开页面后自动失效）。
+final usageAutoRefreshProvider = StateProvider<PageAutoRefreshInterval>(
+  (ref) => PageAutoRefreshInterval.off,
+);
+
+/// 用量页是否有未拉取的新用量（仅驱动顶栏小圆点提示，不重建图表区）。
+final usageHasPendingUpdatesProvider = StateProvider<bool>((ref) => false);
+
+/// 总览页定时自动刷新周期（默认关闭，离开页面后自动失效）。
+final overviewAutoRefreshProvider = StateProvider<PageAutoRefreshInterval>(
+  (ref) => PageAutoRefreshInterval.off,
+);
+
+/// 总览页是否有未拉取的新用量（仅驱动顶栏小圆点提示，不重建卡片区）。
+final overviewHasPendingUpdatesProvider = StateProvider<bool>((ref) => false);
+
 class UsageRepository extends StateNotifier<UsageSnapshot> {
   UsageRepository(
     this._ref, {
@@ -289,7 +305,6 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     Duration? liveMinInterval,
     Duration fallbackPollInterval = const Duration(seconds: 60),
   })  : _clientFactory = clientFactory ?? _defaultRestClient,
-        _fallbackPollInterval = fallbackPollInterval,
         _liveGate = LiveRefreshGate(
           debounce: liveDebounce,
           minInterval: liveMinInterval ??
@@ -305,6 +320,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         _resetScopes();
         _liveGate.cancelPending();
         _cancelPendingCacheWrite();
+        _setPendingUpdates(false);
         UiInteractionGate.instance.cancelPending('usage_silent');
         if (_pageVisible || state.summary != null) {
           unawaited(refresh(forceNetwork: true));
@@ -341,13 +357,13 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
 
   final Ref _ref;
   final RestClient Function(String baseUrl, String apiKey) _clientFactory;
-  final Duration _fallbackPollInterval;
   final LiveRefreshGate _liveGate;
 
   int _reqSeq = 0;
   bool _inFlightNonSilent = false;
   bool _pageVisible = false;
   bool _dirtyWhileHidden = false;
+  PageAutoRefreshInterval _autoRefreshInterval = PageAutoRefreshInterval.off;
   Timer? _pollTimer;
   Timer? _cacheWriteTimer;
   String? _pendingCacheKey;
@@ -371,9 +387,30 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
   DateTime? _agentsLoadedAt;
 
   AppSettings get _settings => _ref.read(settingsProvider);
+  PageAutoRefreshInterval get autoRefreshInterval => _autoRefreshInterval;
 
   UsageDiskCache get _cache =>
       UsageDiskCache(_ref.read(sharedPrefsProvider));
+
+  void _setPendingUpdates(bool value) {
+    if (!mounted) return;
+    try {
+      final ctrl = _ref.read(usageHasPendingUpdatesProvider.notifier);
+      if (ctrl.state != value) {
+        ctrl.state = value;
+      }
+    } catch (_) {}
+  }
+
+  void _syncAutoRefreshProvider(PageAutoRefreshInterval value) {
+    if (!mounted) return;
+    try {
+      final ctrl = _ref.read(usageAutoRefreshProvider.notifier);
+      if (ctrl.state != value) {
+        ctrl.state = value;
+      }
+    } catch (_) {}
+  }
 
   void _resetScopes() {
     _lastRangeScope = null;
@@ -413,10 +450,19 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     unawaited(_cache.write(key, data));
   }
 
-  void _startFallbackPoll() {
+  /// 开启或关闭用量页定时自动刷新；仅在页面可见期间生效，离开页面自动重置为关闭。
+  void setAutoRefresh(
+    PageAutoRefreshInterval interval, {
+    Duration? intervalOverrideForTest,
+  }) {
+    _autoRefreshInterval = interval;
+    _syncAutoRefreshProvider(interval);
     _pollTimer?.cancel();
-    _pollTimer = Timer.periodic(_fallbackPollInterval, (_) {
-      if (!mounted || !_pageVisible) return;
+    _pollTimer = null;
+    final period = intervalOverrideForTest ?? interval.duration;
+    if (!_pageVisible || !interval.isEnabled || period == null) return;
+    _pollTimer = Timer.periodic(period, (_) {
+      if (!mounted || !_pageVisible || !_autoRefreshInterval.isEnabled) return;
       final s = _settings;
       if (!s.isConfigured || s.demoMode) return;
       if (state.query.preset == UsageRangePreset.custom) return;
@@ -433,31 +479,32 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     super.dispose();
   }
 
-  /// 同步用量页可见状态：隐藏时暂停轮询并冲刷待写缓存，回到页面且有新上报或数据过期时立即静默刷新。
+  /// 同步用量页可见状态：离开页面时立即停掉定时自动刷新并失效重置；回到页面按需加载一次。
   void setPageVisible(bool visible) {
     if (_pageVisible == visible) return;
     _pageVisible = visible;
     if (!visible) {
       _liveGate.cancelPending();
       _pollTimer?.cancel();
+      _pollTimer = null;
+      if (_autoRefreshInterval != PageAutoRefreshInterval.off) {
+        _autoRefreshInterval = PageAutoRefreshInterval.off;
+        _syncAutoRefreshProvider(PageAutoRefreshInterval.off);
+      }
       _flushPendingCacheWrite();
       return;
     }
-    _startFallbackPoll();
     final s = _settings;
     if (!s.isConfigured || s.demoMode) return;
-    final stale = _rangeLoadedAt == null ||
-        DateTime.now().difference(_rangeLoadedAt!) > _fallbackPollInterval;
-    if (!_inFlightNonSilent &&
-        !_liveGate.isInFlight &&
-        (_dirtyWhileHidden ||
-            (state.query.preset != UsageRangePreset.custom && stale))) {
+    final hasPending = _ref.read(usageHasPendingUpdatesProvider);
+    final needLoad = state.summary == null || _dirtyWhileHidden || hasPending;
+    if (!_inFlightNonSilent && !_liveGate.isInFlight && needLoad) {
       _dirtyWhileHidden = false;
       unawaited(refresh(silent: state.summary != null));
     }
   }
 
-  /// 应用从后台回到前台时刷新当前可见的用量页，或标记待刷新。
+  /// 应用从后台回到前台时：若已开启定时刷新或期间有待更新，按需刷新一次。
   void onAppResumed() {
     final s = _settings;
     if (!s.isConfigured || s.demoMode) return;
@@ -466,10 +513,15 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
       _dirtyWhileHidden = true;
       return;
     }
-    unawaited(refresh(silent: state.summary != null));
+    if (_autoRefreshInterval.isEnabled ||
+        _dirtyWhileHidden ||
+        _ref.read(usageHasPendingUpdatesProvider)) {
+      _dirtyWhileHidden = false;
+      unawaited(refresh(silent: state.summary != null));
+    }
   }
 
-  /// 接收 WebSocket 推送的 usage_updated 事件，按防抖与冷却合并静默刷新统计。
+  /// 接收 WebSocket 推送的 usage_updated 事件：统计页不自动拉接口重绘，仅记录脏态或亮起顶栏刷新提示点。
   void onUsageUpdated({
     required String machineId,
     List<String> agents = const [],
@@ -478,7 +530,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     final s = _settings;
     if (!s.isConfigured || s.demoMode) return;
     final q = state.query;
-    // 自定义历史区间属于静态时间窗，不触发实时刷新。
+    // 自定义历史区间属于静态时间窗，不提示刷新。
     if (q.preset == UsageRangePreset.custom) return;
     if ((q.machineId ?? '').isNotEmpty &&
         machineId.isNotEmpty &&
@@ -495,10 +547,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
       _dirtyWhileHidden = true;
       return;
     }
-    _liveGate.schedule(() {
-      if (!mounted || !_pageVisible) return;
-      unawaited(refresh(silent: true));
-    });
+    _setPendingUpdates(true);
   }
 
   Future<void> setQuery(UsageQueryState query) async {
@@ -943,6 +992,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
       final nowDone = DateTime.now();
       _lastRangeScope = rangeScope;
       _rangeLoadedAt = nowDone;
+      _setPendingUpdates(false);
       if (!reusePrev && prevWin != null) {
         _lastPrevScope = prevScope;
         _prevLoadedAt = nowDone;
@@ -1074,7 +1124,6 @@ class TodayOverviewRepository
     Duration? liveMinInterval,
     Duration fallbackPollInterval = const Duration(seconds: 60),
   })  : _clientFactory = clientFactory ?? _defaultRestClient,
-        _fallbackPollInterval = fallbackPollInterval,
         _liveGate = LiveRefreshGate(
           debounce: liveDebounce,
           minInterval: liveMinInterval ??
@@ -1090,6 +1139,7 @@ class TodayOverviewRepository
         _liveGate.cancelPending();
         _auxLoadedAt = null;
         _auxMachineSig = null;
+        _setPendingUpdates(false);
         UiInteractionGate.instance.cancelPending('overview_silent');
         unawaited(refresh());
       }
@@ -1133,7 +1183,6 @@ class TodayOverviewRepository
 
   final Ref _ref;
   final RestClient Function(String baseUrl, String apiKey) _clientFactory;
-  final Duration _fallbackPollInterval;
   final LiveRefreshGate _liveGate;
 
   static const _auxReuseWindow = Duration(seconds: 60);
@@ -1142,17 +1191,47 @@ class TodayOverviewRepository
   bool _inFlightNonSilent = false;
   bool _pageVisible = false;
   bool _dirtyWhileHidden = false;
-  DateTime? _lastLoadedAt;
+  PageAutoRefreshInterval _autoRefreshInterval = PageAutoRefreshInterval.off;
   DateTime? _auxLoadedAt;
   String? _auxMachineSig;
   Timer? _pollTimer;
 
   AppSettings get _settings => _ref.read(settingsProvider);
+  PageAutoRefreshInterval get autoRefreshInterval => _autoRefreshInterval;
 
-  void _startFallbackPoll() {
+  void _setPendingUpdates(bool value) {
+    if (!mounted) return;
+    try {
+      final ctrl = _ref.read(overviewHasPendingUpdatesProvider.notifier);
+      if (ctrl.state != value) {
+        ctrl.state = value;
+      }
+    } catch (_) {}
+  }
+
+  void _syncAutoRefreshProvider(PageAutoRefreshInterval value) {
+    if (!mounted) return;
+    try {
+      final ctrl = _ref.read(overviewAutoRefreshProvider.notifier);
+      if (ctrl.state != value) {
+        ctrl.state = value;
+      }
+    } catch (_) {}
+  }
+
+  /// 开启或关闭总览页定时自动刷新；仅在页面可见时有效，离开页面自动关闭。
+  void setAutoRefresh(
+    PageAutoRefreshInterval interval, {
+    Duration? intervalOverrideForTest,
+  }) {
+    _autoRefreshInterval = interval;
+    _syncAutoRefreshProvider(interval);
     _pollTimer?.cancel();
-    _pollTimer = Timer.periodic(_fallbackPollInterval, (_) {
-      if (!mounted || !_pageVisible) return;
+    _pollTimer = null;
+    final period = intervalOverrideForTest ?? interval.duration;
+    if (!_pageVisible || !interval.isEnabled || period == null) return;
+    _pollTimer = Timer.periodic(period, (_) {
+      if (!mounted || !_pageVisible || !_autoRefreshInterval.isEnabled) return;
       final s = _settings;
       if (!s.isConfigured || s.demoMode) return;
       unawaited(refresh(silent: true));
@@ -1167,29 +1246,31 @@ class TodayOverviewRepository
     super.dispose();
   }
 
-  /// 同步总览/设备页可见状态：可见时开启轻量兜底轮询，切回且有新上报或数据过期时立即静默刷新。
+  /// 同步总览/设备页可见状态：离开页面立即停止定时自动刷新并失效；回到页面且有新数据时按需补刷一次。
   void setPageVisible(bool visible) {
     if (_pageVisible == visible) return;
     _pageVisible = visible;
     if (!visible) {
       _liveGate.cancelPending();
       _pollTimer?.cancel();
+      _pollTimer = null;
+      if (_autoRefreshInterval != PageAutoRefreshInterval.off) {
+        _autoRefreshInterval = PageAutoRefreshInterval.off;
+        _syncAutoRefreshProvider(PageAutoRefreshInterval.off);
+      }
       return;
     }
-    _startFallbackPoll();
     final s = _settings;
     if (!s.isConfigured || s.demoMode) return;
-    final stale = _lastLoadedAt == null ||
-        DateTime.now().difference(_lastLoadedAt!) > _fallbackPollInterval;
-    if (!_inFlightNonSilent &&
-        !_liveGate.isInFlight &&
-        (_dirtyWhileHidden || stale)) {
+    final hasPending = _ref.read(overviewHasPendingUpdatesProvider);
+    final needLoad = state.valueOrNull == null || _dirtyWhileHidden || hasPending;
+    if (!_inFlightNonSilent && !_liveGate.isInFlight && needLoad) {
       _dirtyWhileHidden = false;
       unawaited(refresh(silent: state.valueOrNull != null));
     }
   }
 
-  /// 应用回前台时立即静默刷新当前可见的总览页，或标记待刷新。
+  /// 应用回前台时：若已开启定时自动刷新或期间收到新用量，则静默补刷一次。
   void onAppResumed() {
     final s = _settings;
     if (!s.isConfigured || s.demoMode) return;
@@ -1197,10 +1278,15 @@ class TodayOverviewRepository
       _dirtyWhileHidden = true;
       return;
     }
-    unawaited(refresh(silent: true));
+    if (_autoRefreshInterval.isEnabled ||
+        _dirtyWhileHidden ||
+        _ref.read(overviewHasPendingUpdatesProvider)) {
+      _dirtyWhileHidden = false;
+      unawaited(refresh(silent: true));
+    }
   }
 
-  /// 收到 WebSocket usage_updated 广播后按防抖与冷却静默刷新今日总览。
+  /// 收到 WebSocket usage_updated 广播后不自动触发整页重拉，仅在当前可见时亮起刷新提示点。
   void onUsageUpdated() {
     final s = _settings;
     if (!s.isConfigured || s.demoMode) return;
@@ -1208,10 +1294,7 @@ class TodayOverviewRepository
       _dirtyWhileHidden = true;
       return;
     }
-    _liveGate.schedule(() {
-      if (!mounted || !_pageVisible) return;
-      unawaited(refresh(silent: true));
-    });
+    _setPendingUpdates(true);
   }
 
   Future<void> refresh({bool silent = false}) async {
@@ -1257,7 +1340,7 @@ class TodayOverviewRepository
           const SessionHistoryQueryState(sort: 'real_usage'),
         ).items.take(6).toList();
         if (seq != _reqSeq || !mounted) return;
-        _lastLoadedAt = DateTime.now();
+        _setPendingUpdates(false);
         state = AsyncValue.data(
           TodayOverviewUsage(
             summary: _demoSummary(from, now),
@@ -1360,7 +1443,7 @@ class TodayOverviewRepository
                   ),
             };
       final doneAt = DateTime.now();
-      _lastLoadedAt = doneAt;
+      _setPendingUpdates(false);
       if (!reuseAux) {
         _auxLoadedAt = doneAt;
         _auxMachineSig = machineSig;
