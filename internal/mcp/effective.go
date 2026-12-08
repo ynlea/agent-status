@@ -37,6 +37,8 @@ type EffectiveConfig struct {
 	ListenAddr      string
 	EndpointURL     string
 	ServerKey       string
+	Proxy           *apitypes.MCPProxyConfig
+	EffectiveProxy  ResolvedProxy
 	Projects        map[string]apitypes.MCPProject
 	ProjectIDs      []string
 	ProjectRoots    map[string]string
@@ -84,6 +86,65 @@ func (c *EffectiveConfig) ProjectRootFor(projectID string) string {
 		return ""
 	}
 	return strings.TrimSpace(c.ProjectRoots[projectID])
+}
+
+// MatchProjectByPath 按最长目录前缀匹配本机绝对路径所属的已注册项目。
+// 当 onlyEligible 为 true 时，仅在“对该客户端存在已启用且可见上游”的项目中匹配；若同一最长前缀命中多个项目则保守返回空。
+func (c *EffectiveConfig) MatchProjectByPath(rawPath string, visibilityAgent string, onlyEligible bool) (string, bool) {
+	if c == nil || len(c.ProjectRoots) == 0 {
+		return "", false
+	}
+	normPath := normalizeFSPathForMatch(rawPath)
+	if normPath == "" {
+		return "", false
+	}
+
+	bestLen := 0
+	var bestIDs []string
+	for _, pid := range c.ProjectIDs {
+		root := normalizeFSPathForMatch(c.ProjectRootFor(pid))
+		if root == "" {
+			continue
+		}
+		if normPath != root && !isSubPathNormalized(normPath, root) {
+			continue
+		}
+		if onlyEligible && len(ResolveVisibleUpstreams(c, false, pid, visibilityAgent)) == 0 {
+			continue
+		}
+		rootLen := len(root)
+		if rootLen > bestLen {
+			bestLen = rootLen
+			bestIDs = bestIDs[:0]
+			bestIDs = append(bestIDs, pid)
+		} else if rootLen == bestLen {
+			bestIDs = append(bestIDs, pid)
+		}
+	}
+	if len(bestIDs) == 1 {
+		return bestIDs[0], true
+	}
+	return "", false
+}
+
+// MatchProjectByPaths 从一组绝对路径线索中解析唯一归属项目；若多条路径指向不同项目则返回空。
+func (c *EffectiveConfig) MatchProjectByPaths(rawPaths []string, visibilityAgent string, onlyEligible bool) (string, bool) {
+	matched := ""
+	for _, p := range rawPaths {
+		pid, ok := c.MatchProjectByPath(p, visibilityAgent, onlyEligible)
+		if !ok {
+			continue
+		}
+		if matched == "" {
+			matched = pid
+		} else if matched != pid {
+			return "", false
+		}
+	}
+	if matched == "" {
+		return "", false
+	}
+	return matched, true
 }
 
 // normalizeSettings 补齐并裁剪全局网关设置的合法边界。
@@ -305,6 +366,8 @@ func ResolveEffectiveConfig(env *apitypes.MCPConfigSyncEnvelope, fallbackTokens 
 		ListenAddr:      listenAddr,
 		EndpointURL:     endpointURL,
 		ServerKey:       serverKey,
+		Proxy:           ov.Proxy,
+		EffectiveProxy:  ResolveEffectiveProxy(ov.Proxy),
 		Projects:        make(map[string]apitypes.MCPProject, len(src.Projects)),
 		ProjectRoots:    make(map[string]string, len(ov.ProjectRoots)),
 		Upstreams:       make(map[string]ResolvedUpstream, len(src.Upstreams)+len(ov.LocalUpstreams)),
@@ -429,6 +492,7 @@ func computeEffectiveConfigHash(cfg *EffectiveConfig) string {
 		Enabled      bool                        `json:"enabled"`
 		ListenAddr   string                      `json:"listen_addr"`
 		ServerKey    string                      `json:"server_key"`
+		Proxy        *apitypes.MCPProxyConfig    `json:"proxy,omitempty"`
 		Settings     apitypes.MCPGatewaySettings `json:"settings"`
 		ProjectIDs   []string                    `json:"project_ids"`
 		ProjectRoots map[string]string           `json:"project_roots"`
@@ -445,6 +509,7 @@ func computeEffectiveConfigHash(cfg *EffectiveConfig) string {
 		Enabled:      cfg.Enabled,
 		ListenAddr:   cfg.ListenAddr,
 		ServerKey:    cfg.ServerKey,
+		Proxy:        cfg.Proxy,
 		Settings:     cfg.Settings,
 		ProjectIDs:   cfg.ProjectIDs,
 		ProjectRoots: cfg.ProjectRoots,
@@ -770,7 +835,7 @@ func CatalogFingerprint(def apitypes.MCPUpstreamTemplate, projectRoot string) st
 }
 
 // RuntimeFingerprint 计算运行实例配置漂移指纹（前 16 位小写 SHA-256 hex）。
-func RuntimeFingerprint(def apitypes.MCPUpstreamTemplate, projectRoot string) string {
+func RuntimeFingerprint(def apitypes.MCPUpstreamTemplate, projectRoot string, proxyFP ...string) string {
 	type payload struct {
 		Transport         string                            `json:"transport"`
 		Command           string                            `json:"command,omitempty"`
@@ -783,6 +848,11 @@ func RuntimeFingerprint(def apitypes.MCPUpstreamTemplate, projectRoot string) st
 		StartupTimeoutSec int                               `json:"startup_timeout_sec,omitempty"`
 		Managed           *apitypes.MCPManagedProcessConfig `json:"managed,omitempty"`
 		ProjectRoot       string                            `json:"project_root,omitempty"`
+		ProxyFP           string                            `json:"proxy_fp,omitempty"`
+	}
+	pfp := ""
+	if len(proxyFP) > 0 {
+		pfp = proxyFP[0]
 	}
 	p := payload{
 		Transport:         apitypes.NormalizeMCPTransport(def.Transport),
@@ -796,6 +866,7 @@ func RuntimeFingerprint(def apitypes.MCPUpstreamTemplate, projectRoot string) st
 		StartupTimeoutSec: def.StartupTimeoutSec,
 		Managed:           def.Managed,
 		ProjectRoot:       projectRoot,
+		ProxyFP:           pfp,
 	}
 	b, _ := json.Marshal(p)
 	sum := sha256.Sum256(b)

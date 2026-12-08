@@ -23,6 +23,7 @@ import (
 	mcpclient "github.com/ThinkInAIXYZ/go-mcp/client"
 	"github.com/ThinkInAIXYZ/go-mcp/protocol"
 	"github.com/ThinkInAIXYZ/go-mcp/transport"
+	"github.com/gorilla/websocket"
 	"github.com/ynlea/agent-status/internal/mcp"
 	"github.com/ynlea/agent-status/internal/mcpclients"
 	"github.com/ynlea/agent-status/internal/monitor"
@@ -1304,5 +1305,182 @@ func TestMCPTestToolBoundsOversizedContentAndStructuredContent(t *testing.T) {
 	}
 	if len(parsed.StructuredContent) > 32*1024 {
 		t.Fatalf("expected bounded StructuredContent <= 32 KiB, got %d bytes", len(parsed.StructuredContent))
+	}
+}
+
+func TestMCPLiveWatchEndToEndToolCallFlow(t *testing.T) {
+	st, _, ts := newTestMCPServer(t, "live-e2e-key")
+	slowStarted := make(chan struct{})
+	slowRelease := make(chan struct{})
+	upstream := startMockMCPUpstream(t, slowStarted, slowRelease)
+	defer upstream.Close()
+
+	if _, _, err := st.UpsertMCPUpstream(apitypes.MCPUpstreamTemplate{
+		ID:        "demo",
+		Scope:     apitypes.MCPScopeGlobal,
+		Title:     "Demo Service",
+		Transport: apitypes.MCPTransportStreamableHTTP,
+		URL:       upstream.URL,
+		Enabled:   true,
+	}); err != nil {
+		t.Fatalf("UpsertMCPUpstream: %v", err)
+	}
+	tokResp, _, err := st.CreateMCPEntryToken(apitypes.MCPEntryTokenUpsertRequest{
+		Name:       "claude-live",
+		ClientKind: "claude-code",
+		Agent:      "claude-code",
+	}, false)
+	if err != nil {
+		t.Fatalf("CreateMCPEntryToken: %v", err)
+	}
+	plainTok := tokResp.Token
+
+	port := reserveFreeLoopbackPort(t)
+	enabled := true
+	cfg := &monitor.Config{
+		ServerURL:         ts.URL,
+		Key:               "live-e2e-key",
+		MachineID:         "m-live-e2e",
+		MachineName:       "Live-Host",
+		Platform:          "linux",
+		MCPGatewayEnabled: &enabled,
+		MCPPort:           port,
+		MCPDataDir:        filepath.Join(t.TempDir(), "mcp"),
+	}
+	rep := monitor.NewReporter(cfg)
+	ctrl := monitor.NewMCPController(cfg, rep, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := ctrl.Start(ctx); err != nil {
+		t.Fatalf("ctrl.Start: %v", err)
+	}
+	defer func() { _ = ctrl.Close(context.Background()) }()
+	if _, _, err := ctrl.SyncNow(ctx); err != nil {
+		t.Fatalf("ctrl.SyncNow: %v", err)
+	}
+	// 探测一次上游目录以便直接路由工具名
+	_ = ctrl.Gateway().TestUpstream(ctx, "global/demo", 5*time.Second)
+
+	cc := &monitor.CommandController{Cfg: cfg, Rep: rep, MCP: ctrl}
+	stopCC := make(chan struct{})
+	go cc.RunLoop(stopCC)
+	defer close(stopCC)
+
+	// 1. 页面未打开实时路由前，监测端实时推流保持关闭态
+	time.Sleep(150 * time.Millisecond)
+	if ctrl.IsLiveWatchActive() {
+		t.Fatal("expected IsLiveWatchActive=false before live routing page connects")
+	}
+
+	// 2. 模拟前端进入「实时路由」页面，打开 /api/v1/mcp/live/ws
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/mcp/live/ws?machine_id=m-live-e2e&key=live-e2e-key"
+	liveConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial live ws: %v", err)
+	}
+	liveEvents := make(chan apitypes.WSEvent, 32)
+	go func() {
+		defer close(liveEvents)
+		for {
+			_, data, err := liveConn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var ev apitypes.WSEvent
+			if json.Unmarshal(data, &ev) == nil {
+				liveEvents <- ev
+			}
+		}
+	}()
+
+	waitActive := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitActive) && !ctrl.IsLiveWatchActive() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !ctrl.IsLiveWatchActive() {
+		t.Fatal("expected IsLiveWatchActive=true after live routing page connected")
+	}
+
+	// 3. 真实 MCP 客户端调用阻塞工具 slow_op：在工具尚未返回前，页面即刻收到 started 事件
+	cli := dialGatewayMCPClient(t, fmt.Sprintf("http://127.0.0.1:%d/mcp", port), plainTok)
+	defer cli.Close()
+
+	callErrCh := make(chan error, 1)
+	go func() {
+		_, err := cli.CallTool(ctx, &protocol.CallToolRequest{
+			Name:      "demo__slow_op",
+			Arguments: map[string]any{},
+		})
+		callErrCh <- err
+	}()
+
+	select {
+	case <-slowStarted:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timeout waiting for slow_op upstream to start")
+	}
+
+	var gotStarted apitypes.MCPLiveCallEvent
+	deadline := time.After(3 * time.Second)
+waitStarted:
+	for {
+		select {
+		case ev := <-liveEvents:
+			if ev.Type != apitypes.WSMCPLiveCall {
+				continue
+			}
+			b, _ := json.Marshal(ev.Payload)
+			var lc apitypes.MCPLiveCallEvent
+			_ = json.Unmarshal(b, &lc)
+			if lc.Phase == apitypes.MCPLiveCallPhaseStarted && lc.ToolName == "demo__slow_op" {
+				gotStarted = lc
+				break waitStarted
+			}
+		case <-deadline:
+			t.Fatal("timeout waiting for real-time started event while slow_op is in flight")
+		}
+	}
+	if gotStarted.ServiceID != "global/demo" || gotStarted.SessionID == "" {
+		t.Fatalf("unexpected started payload: %+v", gotStarted)
+	}
+
+	// 4. 放行 slow_op：页面立刻收到 finished 事件
+	close(slowRelease)
+	if err := <-callErrCh; err != nil {
+		t.Fatalf("CallTool slow_op error: %v", err)
+	}
+
+	var gotFinished apitypes.MCPLiveCallEvent
+	deadlineDone := time.After(3 * time.Second)
+waitFinished:
+	for {
+		select {
+		case ev := <-liveEvents:
+			if ev.Type != apitypes.WSMCPLiveCall {
+				continue
+			}
+			b, _ := json.Marshal(ev.Payload)
+			var lc apitypes.MCPLiveCallEvent
+			_ = json.Unmarshal(b, &lc)
+			if lc.Phase == apitypes.MCPLiveCallPhaseFinished && lc.CallID == gotStarted.CallID {
+				gotFinished = lc
+				break waitFinished
+			}
+		case <-deadlineDone:
+			t.Fatal("timeout waiting for real-time finished event")
+		}
+	}
+	if gotFinished.Status != apitypes.MCPCallStatusOK {
+		t.Fatalf("expected ok finished status, got %+v", gotFinished)
+	}
+
+	// 5. 关闭实时路由页面连接：监测端自动停推，恢复零开销
+	_ = liveConn.Close()
+	waitOff := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitOff) && ctrl.IsLiveWatchActive() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ctrl.IsLiveWatchActive() {
+		t.Fatal("expected IsLiveWatchActive=false after live routing page closed")
 	}
 }

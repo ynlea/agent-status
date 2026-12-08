@@ -228,3 +228,78 @@ func TestTokensAuthFallbackAndClientAliases(t *testing.T) {
 		t.Fatalf("ResolveClientVisibilityID priority wrong: %q", got)
 	}
 }
+
+func TestMatchProjectByPathAndPaths(t *testing.T) {
+	env := &apitypes.MCPConfigSyncEnvelope{
+		Version:   1,
+		MachineID: "m-path",
+		Settings:  apitypes.DefaultMCPGatewaySettings(),
+		Projects: []apitypes.MCPProject{
+			{
+				ID: "outer",
+				Upstreams: []apitypes.MCPUpstreamTemplate{
+					{ID: "svc-outer", Transport: apitypes.MCPTransportStreamableHTTP, URL: "http://127.0.0.1:9001", Enabled: true},
+				},
+			},
+			{
+				ID: "inner",
+				Upstreams: []apitypes.MCPUpstreamTemplate{
+					{ID: "svc-inner", Transport: apitypes.MCPTransportStreamableHTTP, URL: "http://127.0.0.1:9002", Enabled: true},
+				},
+			},
+			{
+				ID: "empty-same-root",
+				Upstreams: []apitypes.MCPUpstreamTemplate{
+					{ID: "svc-off", Transport: apitypes.MCPTransportStreamableHTTP, URL: "http://127.0.0.1:9003", Enabled: false},
+				},
+			},
+			{
+				ID: "win-proj",
+				Upstreams: []apitypes.MCPUpstreamTemplate{
+					{ID: "svc-win", Transport: apitypes.MCPTransportStreamableHTTP, URL: "http://127.0.0.1:9004", Enabled: true},
+				},
+			},
+		},
+		DeviceOverride: apitypes.MCPDeviceOverride{
+			ProjectRoots: map[string]string{
+				"outer":           "/work/mono",
+				"inner":           "/work/mono/sub",
+				"empty-same-root": "/work/mono/sub",
+				"win-proj":        `C:\Users\Dev\MyRepo`,
+			},
+		},
+	}
+
+	cfg := ResolveEffectiveConfig(env, nil)
+
+	// 1. 最长目录前缀优先，且跳过无可用上游的同根项目
+	if pid, ok := cfg.MatchProjectByPath("/work/mono/sub/pkg/main.go", "claude-code", true); !ok || pid != "inner" {
+		t.Fatalf("expected inner for nested path, got pid=%q ok=%v", pid, ok)
+	}
+	if pid, ok := cfg.MatchProjectByPath("/work/mono/other", "claude-code", true); !ok || pid != "outer" {
+		t.Fatalf("expected outer for /work/mono/other, got pid=%q ok=%v", pid, ok)
+	}
+
+	// 2. 边界保护：/work/mono-2 不应误匹配 /work/mono
+	if pid, ok := cfg.MatchProjectByPath("/work/mono-2/file.go", "claude-code", true); ok || pid != "" {
+		t.Fatalf("sibling path should not match outer, got pid=%q ok=%v", pid, ok)
+	}
+
+	// 3. onlyEligible=false 时同根两项目冲突应保守返回空
+	if pid, ok := cfg.MatchProjectByPath("/work/mono/sub", "claude-code", false); ok || pid != "" {
+		t.Fatalf("ambiguous same-root match should return empty, got pid=%q ok=%v", pid, ok)
+	}
+
+	// 4. Windows 反斜杠与大小写无关匹配
+	if pid, ok := cfg.MatchProjectByPath(`c:\users\dev\myrepo\src\app.ts`, "claude-code", true); !ok || pid != "win-proj" {
+		t.Fatalf("expected win-proj for windows path, got pid=%q ok=%v", pid, ok)
+	}
+
+	// 5. 多路径汇总：指向同项目成功，指向不同项目返回空
+	if pid, ok := cfg.MatchProjectByPaths([]string{"/tmp/ignore", "/work/mono/sub/a.go", "/work/mono/sub/b.go"}, "claude-code", true); !ok || pid != "inner" {
+		t.Fatalf("expected inner for consistent paths, got pid=%q ok=%v", pid, ok)
+	}
+	if pid, ok := cfg.MatchProjectByPaths([]string{"/work/mono/sub/a.go", "/work/mono/other/b.go"}, "claude-code", true); ok || pid != "" {
+		t.Fatalf("expected empty for conflicting project paths, got pid=%q ok=%v", pid, ok)
+	}
+}

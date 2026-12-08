@@ -4,330 +4,694 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../data/repo/mcp_repository.dart';
-import '../../../domain/formatters.dart';
 import '../../../domain/mcp_models.dart';
+import '../../../domain/mcp_service_catalog.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/dashboard_card.dart';
+import '../common/glass_surface.dart';
 import '../empty_state.dart';
 import 'mcp_common_widgets.dart';
-import 'mcp_editors.dart';
+import 'mcp_service_detail_sheet.dart';
+import 'mcp_session_detail_sheet.dart';
 
-/// Tab 2：全局服务模板、逻辑项目、AES-256-GCM 加密密钥库与多命名入口令牌。
-class McpServicesTab extends ConsumerWidget {
+enum _ServiceScopeFilter { all, shared, localOnly }
+enum _ServiceStatusFilter { all, running, sleeping, disabled }
+
+/// Tab 1（工具服务）：
+/// - 仅展示当前选中设备的默认可见服务（全设备共享 + 本机专属），彻底剥离项目专属服务（归属「项目」页）
+/// - 通过顶栏右侧统一设备切换器按设备分视角管理
+/// - 宽屏（>=1040）呈现数据表；中窄屏与手机端自动切为独立卡片列表
+class McpServicesTab extends ConsumerStatefulWidget {
   const McpServicesTab({
     super.key,
     required this.state,
-    required this.selectedMachineId,
+    required this.machine,
+    required this.onJumpToClients,
+    this.onOpenImport,
   });
 
   final McpGatewayState state;
-  final String? selectedMachineId;
+  final MCPMachineOverviewItem? machine;
+  final VoidCallback onJumpToClients;
+  final VoidCallback? onOpenImport;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<McpServicesTab> createState() => _McpServicesTabState();
+}
+
+class _McpServicesTabState extends ConsumerState<McpServicesTab> {
+  final _searchCtrl = TextEditingController();
+  _ServiceScopeFilter _scopeFilter = _ServiceScopeFilter.all;
+  _ServiceStatusFilter _statusFilter = _ServiceStatusFilter.all;
+  String _lastHydrateMachineId = '';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _ensureDeviceDetailLoaded();
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant McpServicesTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _ensureDeviceDetailLoaded();
+    });
+  }
+
+  void _ensureDeviceDetailLoaded() {
+    final target = widget.machine;
+    if (target == null) return;
+    if (widget.state.machineDetails.containsKey(target.machineId)) return;
+    if (_lastHydrateMachineId == target.machineId) return;
+    _lastHydrateMachineId = target.machineId;
+    unawaited(
+      ref
+          .read(mcpGatewayRepositoryProvider.notifier)
+          .loadMachineDetail(target.machineId, silent: true),
+    );
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final c = context.qingya;
+    final screenW = MediaQuery.sizeOf(context).width;
     final desktopEdit = isMcpDesktopEditMode(context);
-    final config = state.config;
-    final upstreams = config?.upstreams ?? const <MCPUpstreamTemplate>[];
-    final projects = config?.projects ?? const <MCPProject>[];
-    final secrets = config?.secrets ?? const <MCPSecretMeta>[];
-    final tokens = config?.entryTokens ?? const <MCPEntryToken>[];
+    final useTable = screenW >= 1040;
+    final compactToolbar = screenW < 640;
     final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
+
+    final machines = collectKnownMcpMachines(widget.state);
+    final selectedMachine = widget.machine;
+    final effectiveFilterId = selectedMachine?.machineId;
+    final isSingleDevice = selectedMachine != null;
+
+    final unified = buildMcpAggregatedServices(
+      widget.state,
+      filterMachineId: effectiveFilterId,
+    );
+
+    final sharedCount = unified.where((e) => !e.isLocalOnly).length;
+    final localCount = unified.where((e) => e.isLocalOnly).length;
+    final hasBothScopes = sharedCount > 0 && localCount > 0;
+
+    final runningCount = unified.where((e) => e.isRunning).length;
+    final sleepingCount = unified.where((e) => e.isSleeping).length;
+    final disabledCount = unified.where((e) => !e.effectiveEnabled).length;
+    final totalTools = unified.fold<int>(0, (sum, e) => sum + e.exposedTools);
+    final totalMemory = unified.fold<int>(0, (sum, e) => sum + e.memoryBytes);
+
+    final query = _searchCtrl.text.trim().toLowerCase();
+    final visibleServices = unified.where((e) {
+      if (_scopeFilter == _ServiceScopeFilter.shared && e.isLocalOnly) {
+        return false;
+      }
+      if (_scopeFilter == _ServiceScopeFilter.localOnly && !e.isLocalOnly) {
+        return false;
+      }
+      if (_statusFilter == _ServiceStatusFilter.running && !e.isRunning) {
+        return false;
+      }
+      if (_statusFilter == _ServiceStatusFilter.sleeping && !e.isSleeping) {
+        return false;
+      }
+      if (_statusFilter == _ServiceStatusFilter.disabled &&
+          e.effectiveEnabled) {
+        return false;
+      }
+      if (query.isNotEmpty && !e.searchHaystack.contains(query)) {
+        return false;
+      }
+      return true;
+    }).toList();
+
+    final hasActiveFilter = _scopeFilter != _ServiceScopeFilter.all ||
+        _statusFilter != _ServiceStatusFilter.all ||
+        query.isNotEmpty;
+    final busy = widget.state.busyHint != null;
+
+    // 计算当前视野内可一键休眠的在线设备列表（仅按默认作用域下存在运行中服务的设备判断）
+    final sleepableMachineIds = <String>[];
+    if (isSingleDevice) {
+      if (selectedMachine.online && runningCount > 0) {
+        sleepableMachineIds.add(selectedMachine.machineId);
+      }
+    } else {
+      final runningMachines = <String>{};
+      for (final item in unified) {
+        for (final d in item.devices) {
+          if (d.machine.online && d.isRunning) {
+            runningMachines.add(d.machine.machineId);
+          }
+        }
+      }
+      sleepableMachineIds.addAll(runningMachines);
+    }
+    final canSleepAll = sleepableMachineIds.isNotEmpty;
+
+    // 活跃对话与异常提示按当前设备范围收集
+    final scopedMachines = isSingleDevice ? [selectedMachine] : machines;
+    final activeSessions = <(MCPMachineOverviewItem, MCPActiveSession)>[];
+    final errorEntries = <(MCPMachineOverviewItem, String)>[];
+    MCPMachineOverviewItem? pendingSyncMachine;
+    var pendingSyncTotal = 0;
+
+    for (final m in scopedMachines) {
+      final d = widget.state.detailFor(m.machineId);
+      final sum = d?.summary ?? m.summary;
+      if (sum.lastError.trim().isNotEmpty) {
+        errorEntries.add((m, sum.lastError.trim()));
+      }
+      if (sum.pendingSyncSessions > 0) {
+        pendingSyncMachine ??= m;
+        pendingSyncTotal += sum.pendingSyncSessions;
+      }
+      for (final s in d?.activeSessions ?? const <MCPActiveSession>[]) {
+        activeSessions.add((m, s));
+      }
+    }
+
+    Future<void> toggleLocalOnMachine(
+      String machineId,
+      String upstreamId,
+      bool enabled,
+    ) async {
+      final ov = resolveMachineOverride(widget.state, machineId) ??
+          MCPDeviceOverride(machineId: machineId);
+      final nextList = [
+        for (final u in ov.localUpstreams)
+          u.id == upstreamId ? u.copyWith(enabled: enabled) : u,
+      ];
+      await repo.upsertDeviceOverride(ov.copyWith(localUpstreams: nextList));
+    }
+
+    Future<void> toggleFieldOverrideOnMachine(
+      String machineId,
+      String serviceId,
+      MCPUpstreamOverride existing,
+      bool enabled,
+    ) async {
+      final ov = resolveMachineOverride(widget.state, machineId) ??
+          MCPDeviceOverride(machineId: machineId);
+      final nextMap = Map<String, MCPUpstreamOverride>.from(
+        ov.upstreamOverrides,
+      );
+      nextMap[serviceId] = MCPUpstreamOverride(
+        enabled: enabled,
+        command: existing.command,
+        args: existing.args,
+        env: existing.env,
+        cwd: existing.cwd,
+        url: existing.url,
+        headers: existing.headers,
+      );
+      await repo.upsertDeviceOverride(ov.copyWith(upstreamOverrides: nextMap));
+    }
+
+    void handleToggle(McpAggregatedServiceItem item, bool enabled) {
+      if (item.isSingleDeviceView && selectedMachine != null) {
+        if (item.singleDeviceLocalTemplate != null) {
+          unawaited(
+            toggleLocalOnMachine(
+              selectedMachine.machineId,
+              item.upstreamId,
+              enabled,
+            ),
+          );
+          return;
+        }
+        if (item.singleDeviceFieldOverride != null) {
+          unawaited(
+            toggleFieldOverrideOnMachine(
+              selectedMachine.machineId,
+              item.serviceId,
+              item.singleDeviceFieldOverride!,
+              enabled,
+            ),
+          );
+          return;
+        }
+        if (item.globalTemplate != null) {
+          unawaited(repo.toggleGlobalUpstream(item.globalTemplate!, enabled));
+        }
+        return;
+      }
+
+      if (item.globalTemplate != null) {
+        unawaited(repo.toggleGlobalUpstream(item.globalTemplate!, enabled));
+      } else if (item.devices.length == 1 &&
+          item.devices.first.localTemplate != null) {
+        unawaited(
+          toggleLocalOnMachine(
+            item.devices.first.machine.machineId,
+            item.upstreamId,
+            enabled,
+          ),
+        );
+      }
+    }
+
+    VoidCallback? openDetailFor(McpAggregatedServiceItem item) {
+      MCPMachineOverviewItem? target;
+      if (selectedMachine != null) {
+        target = selectedMachine;
+      } else if (item.directTargetMachine != null) {
+        target = item.directTargetMachine;
+      } else if (item.devices.isNotEmpty) {
+        target = item.devices
+                .cast<McpServiceDeviceSlice?>()
+                .firstWhere(
+                  (d) => d!.machine.online && d.hasAnyOverride,
+                  orElse: () => null,
+                )
+                ?.machine ??
+            item.devices
+                .cast<McpServiceDeviceSlice?>()
+                .firstWhere(
+                  (d) => d!.machine.online,
+                  orElse: () => null,
+                )
+                ?.machine ??
+            item.devices.first.machine;
+      } else {
+        target = widget.machine;
+      }
+      if (target == null) return null;
+      final pickedMachine = target;
+      final isLocalContext = item.isLocalOnly ||
+          (item.isSingleDeviceView && item.singleDeviceLocalTemplate != null);
+      final aggregatedView =
+          !item.isSingleDeviceView && (machines.length > 1 || item.overrideCount > 0);
+
+      return () => unawaited(
+            showMcpServiceDetailSheet(
+              context,
+              machineId: pickedMachine.machineId,
+              machineName: pickedMachine.machineName,
+              serviceId: item.serviceId,
+              upstreamId: item.upstreamId,
+              isLocalOnly: isLocalContext,
+              machineOnline: pickedMachine.online,
+              aggregatedView: aggregatedView,
+            ),
+          );
+    }
+
+    final metaParts = <String>[
+      if (unified.isNotEmpty) ...[
+        '$runningCount 运行',
+        '$sleepingCount 休眠',
+        if (totalTools > 0) '$totalTools 工具',
+        if (totalMemory > 0) formatMemoryBytes(totalMemory),
+      ],
+    ];
+
+    final importMachine = selectedMachine ?? widget.machine;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (!desktopEdit) ...[
           const McpDesktopOnlyHintCard(
-            subtitle: '手机端可直接启停全局服务模板；新建/编辑模板、逻辑项目、密钥值与令牌请在轻芽桌面端操作。',
+            compact: true,
+            title: '手机端为快捷控台',
+            subtitle: '可开关服务、休眠唤醒与查看状态；一键导入、新建服务与接入客户端请在桌面端操作。',
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (errorEntries.isNotEmpty) ...[
+          McpInlineErrorBanner(
+            message: errorEntries.length == 1
+                ? (isSingleDevice
+                    ? errorEntries.first.$2
+                    : '${errorEntries.first.$1.machineName}：${errorEntries.first.$2}')
+                : '${errorEntries.first.$1.machineName} 等 ${errorEntries.length} 台设备存在异常：${errorEntries.first.$2}',
           ),
           const SizedBox(height: 14),
         ],
-        // 1. 全局上游服务模板
-        DashboardCard(
-          title: '全局上游服务模板（${upstreams.length}）',
-          subtitle: '跨设备同步下发，支持 \${secret:NAME} 加密引用与单机字段级覆写',
-          trailing: desktopEdit
-              ? FilledButton.tonalIcon(
-                  onPressed: () async {
-                    final created = await showMcpUpstreamEditorSheet(
-                      context,
-                      sheetTitle: '新建全局 MCP 服务模板',
-                    );
-                    if (created != null) {
-                      await repo.upsertGlobalUpstream(created);
-                    }
-                  },
-                  icon: const Icon(Icons.add_rounded, size: 16),
-                  label: const Text('新建服务', style: TextStyle(fontSize: 12)),
-                )
-              : null,
-          child: upstreams.isEmpty
-              ? const EmptyState(
-                  compact: true,
-                  icon: Icons.extension_outlined,
-                  title: '尚未添加全局 MCP 服务',
-                  subtitle: '可在桌面端手动新建，或在「客户端接入」页直接扫描导入现有配置',
-                )
-              : Column(
-                  children: [
-                    for (var i = 0; i < upstreams.length; i++) ...[
-                      if (i > 0) Divider(height: 18, color: c.divider),
-                      _UpstreamTemplateRow(
-                        template: upstreams[i],
-                        desktopEdit: desktopEdit,
-                        onToggle: (v) => unawaited(
-                          repo.toggleGlobalUpstream(upstreams[i], v),
-                        ),
-                        onEdit: () async {
-                          final updated = await showMcpUpstreamEditorSheet(
-                            context,
-                            initial: upstreams[i],
-                            sheetTitle: '编辑全局服务 · ${upstreams[i].displayTitle}',
-                          );
-                          if (updated != null) {
-                            await repo.upsertGlobalUpstream(updated);
-                          }
-                        },
-                        onDelete: () => unawaited(
-                          repo.deleteGlobalUpstream(upstreams[i].id),
-                        ),
-                        onTest: selectedMachineId == null
-                            ? null
-                            : () => unawaited(
-                                  repo
-                                      .testUpstream(
-                                        selectedMachineId!,
-                                        upstreams[i].serviceId,
-                                      )
-                                      .then((res) {
-                                    if (context.mounted && res != null) {
-                                      ScaffoldMessenger.of(context)
-                                          .showSnackBar(
-                                        SnackBar(
-                                          content: Text(
-                                            res.ok
-                                                ? '${upstreams[i].displayTitle} 连通正常（${res.toolCount} 工具 · ~${res.estimatedTokens} tok · ${res.durationMs}ms）'
-                                                : '探测失败：${res.error}',
-                                          ),
-                                        ),
-                                      );
-                                    }
-                                  }),
-                                ),
-                      ),
-                    ],
-                  ],
-                ),
-        ),
-        const SizedBox(height: 14),
+        if (pendingSyncMachine != null && pendingSyncTotal > 0) ...[
+          McpPendingSyncBanner(
+            pendingSessions: pendingSyncTotal,
+            machineLabel: isSingleDevice
+                ? pendingSyncMachine.machineName
+                : '${pendingSyncMachine.machineName} 等设备',
+            busy: busy,
+            onFlush: () =>
+                unawaited(repo.flushPrefixCache(pendingSyncMachine!.machineId)),
+          ),
+          const SizedBox(height: 14),
+        ],
 
-        // 2. 跨设备逻辑项目
-        DashboardCard(
-          title: '逻辑项目（${projects.length}）',
-          subtitle: '支持自动路由按需切换与 ?project=<id> 严格隔离，本机路径由单机覆写映射',
-          trailing: desktopEdit
-              ? FilledButton.tonalIcon(
-                  onPressed: () async {
-                    final created = await showMcpProjectEditorSheet(context);
-                    if (created != null) {
-                      await repo.upsertProject(created);
-                    }
-                  },
-                  icon: const Icon(Icons.create_new_folder_outlined, size: 16),
-                  label: const Text('新建项目', style: TextStyle(fontSize: 12)),
-                )
-              : null,
-          child: projects.isEmpty
-              ? const EmptyState(
-                  compact: true,
-                  icon: Icons.folder_copy_outlined,
-                  title: '暂无逻辑项目',
-                  subtitle: '将项目专属工具按项目分组，可显著减少每次对话的上下文工具词元占用',
-                )
-              : Column(
-                  children: [
-                    for (var i = 0; i < projects.length; i++) ...[
-                      if (i > 0) Divider(height: 20, color: c.divider),
-                      _ProjectRow(
-                        project: projects[i],
-                        desktopEdit: desktopEdit,
-                        onEdit: () async {
-                          final updated = await showMcpProjectEditorSheet(
-                            context,
-                            initial: projects[i],
-                          );
-                          if (updated != null) {
-                            await repo.upsertProject(updated);
-                          }
-                        },
-                        onDelete: () =>
-                            unawaited(repo.deleteProject(projects[i].id)),
-                        onAddUpstream: () async {
-                          final u = await showMcpUpstreamEditorSheet(
-                            context,
-                            scope: projects[i].id,
-                            sheetTitle: '添加项目专属服务 · ${projects[i].name}',
-                          );
-                          if (u != null) {
-                            await repo.upsertProjectUpstream(projects[i].id, u);
-                          }
-                        },
-                        onDeleteUpstream: (uid) => unawaited(
-                          repo.deleteProjectUpstream(projects[i].id, uid),
-                        ),
+        // 搜索与状态筛选工具条
+        if (unified.isNotEmpty || hasActiveFilter) ...[
+          Row(
+            children: [
+              Expanded(
+                child: SizedBox(
+                  height: 40,
+                  child: TextField(
+                    controller: _searchCtrl,
+                    onChanged: (_) => setState(() {}),
+                    style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+                    decoration: InputDecoration(
+                      hintText: '搜索服务名、标识或命令',
+                      prefixIcon: Icon(
+                        Icons.search_rounded,
+                        size: 18,
+                        color: c.textTertiary,
                       ),
-                    ],
-                  ],
+                      suffixIcon: _searchCtrl.text.isEmpty
+                          ? null
+                          : IconButton(
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                setState(() {});
+                              },
+                              icon: Icon(
+                                Icons.close_rounded,
+                                size: 16,
+                                color: c.textTertiary,
+                              ),
+                            ),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 9,
+                      ),
+                    ),
+                  ),
                 ),
-        ),
-        const SizedBox(height: 14),
-
-        // 3. 加密密钥库（脱敏展示，绝不回显明文）
-        DashboardCard(
-          title: '加密密钥库（${secrets.length}）',
-          subtitle: 'AES-256-GCM 落盘加密；列表仅展示脱敏提示，绝不回显明文',
-          trailing: desktopEdit
-              ? FilledButton.tonalIcon(
-                  onPressed: () async {
-                    final res = await showMcpSecretEditorSheet(
-                      context,
-                      machines: state.machines,
-                    );
-                    if (res != null) {
-                      await repo.upsertSecret(res.name, res.req);
-                    }
+              ),
+              if (!compactToolbar && hasActiveFilter) ...[
+                const SizedBox(width: 8),
+                TextButton(
+                  onPressed: () {
+                    _searchCtrl.clear();
+                    setState(() {
+                      _scopeFilter = _ServiceScopeFilter.all;
+                      _statusFilter = _ServiceStatusFilter.all;
+                    });
                   },
-                  icon: const Icon(Icons.key_rounded, size: 16),
-                  label: const Text('新建密钥', style: TextStyle(fontSize: 12)),
-                )
-              : null,
-          child: secrets.isEmpty
-              ? Text(
-                  '暂无托管密钥。在桌面端添加后，可在服务模板中通过 \${secret:NAME} 安全引用。',
-                  style: TextStyle(fontSize: 12.5, color: c.textTertiary),
-                )
-              : Column(
-                  children: [
-                    for (var i = 0; i < secrets.length; i++) ...[
-                      if (i > 0) Divider(height: 16, color: c.divider),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Wrap(
-                                  spacing: 6,
-                                  runSpacing: 4,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    Text(
-                                      secrets[i].name,
-                                      style: qingyaMonoStyle(
-                                        size: 13,
-                                        weight: FontWeight.w600,
-                                        color: c.textPrimary,
-                                        tabular: false,
-                                      ),
-                                    ),
-                                    McpTagPill(
-                                      label: secrets[i].maskedHint,
-                                      color: c.done,
-                                      background: c.doneSoft,
-                                      mono: true,
-                                    ),
-                                    McpTagPill(
-                                      label: secrets[i].isGlobal
-                                          ? '全局'
-                                          : secrets[i].scope,
-                                      color: c.textSecondary,
-                                      background: c.surfaceSubtle,
-                                    ),
-                                  ],
-                                ),
-                                if (secrets[i].description.isNotEmpty) ...[
-                                  const SizedBox(height: 3),
-                                  Text(
-                                    secrets[i].description,
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      color: c.textTertiary,
-                                    ),
-                                  ),
-                                ],
-                              ],
+                  child: const Text('重置'),
+                ),
+              ],
+              if (canSleepAll) ...[
+                const SizedBox(width: 8),
+                McpSoftActionButton(
+                  label: '全部休眠',
+                  icon: Icons.bedtime_outlined,
+                  compact: !desktopEdit,
+                  onTap: busy
+                      ? null
+                      : () {
+                          for (final mid in sleepableMachineIds) {
+                            unawaited(repo.sleepAllServices(mid));
+                          }
+                        },
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilterPill(
+                label: '全部',
+                count: unified.length,
+                selected: _scopeFilter == _ServiceScopeFilter.all &&
+                    _statusFilter == _ServiceStatusFilter.all,
+                onTap: () => setState(() {
+                  _scopeFilter = _ServiceScopeFilter.all;
+                  _statusFilter = _ServiceStatusFilter.all;
+                }),
+              ),
+              if (runningCount > 0)
+                FilterPill(
+                  label: '运行中',
+                  count: runningCount,
+                  dotColor: c.done,
+                  selected: _statusFilter == _ServiceStatusFilter.running,
+                  onTap: () => setState(
+                    () => _statusFilter =
+                        _statusFilter == _ServiceStatusFilter.running
+                            ? _ServiceStatusFilter.all
+                            : _ServiceStatusFilter.running,
+                  ),
+                ),
+              if (sleepingCount > 0)
+                FilterPill(
+                  label: '已休眠',
+                  count: sleepingCount,
+                  dotColor: c.working,
+                  selected: _statusFilter == _ServiceStatusFilter.sleeping,
+                  onTap: () => setState(
+                    () => _statusFilter =
+                        _statusFilter == _ServiceStatusFilter.sleeping
+                            ? _ServiceStatusFilter.all
+                            : _ServiceStatusFilter.sleeping,
+                  ),
+                ),
+              if (disabledCount > 0)
+                FilterPill(
+                  label: '已停用',
+                  count: disabledCount,
+                  dotColor: c.offline,
+                  selected: _statusFilter == _ServiceStatusFilter.disabled,
+                  onTap: () => setState(
+                    () => _statusFilter =
+                        _statusFilter == _ServiceStatusFilter.disabled
+                            ? _ServiceStatusFilter.all
+                            : _ServiceStatusFilter.disabled,
+                  ),
+                ),
+              if (hasBothScopes) ...[
+                FilterPill(
+                  label: '全设备共享',
+                  count: sharedCount,
+                  selected: _scopeFilter == _ServiceScopeFilter.shared,
+                  onTap: () => setState(
+                    () => _scopeFilter =
+                        _scopeFilter == _ServiceScopeFilter.shared
+                            ? _ServiceScopeFilter.all
+                            : _ServiceScopeFilter.shared,
+                  ),
+                ),
+                FilterPill(
+                  label: isSingleDevice ? '仅此设备' : '设备专属',
+                  count: localCount,
+                  dotColor: c.device,
+                  selected: _scopeFilter == _ServiceScopeFilter.localOnly,
+                  onTap: () => setState(
+                    () => _scopeFilter =
+                        _scopeFilter == _ServiceScopeFilter.localOnly
+                            ? _ServiceScopeFilter.all
+                            : _ServiceScopeFilter.localOnly,
+                  ),
+                ),
+              ],
+              if (compactToolbar && hasActiveFilter)
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: () {
+                    _searchCtrl.clear();
+                    setState(() {
+                      _scopeFilter = _ServiceScopeFilter.all;
+                      _statusFilter = _ServiceStatusFilter.all;
+                    });
+                  },
+                  child: const Text('重置', style: TextStyle(fontSize: 12)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2),
+            child: Row(
+              children: [
+                Text(
+                  '工具服务（${visibleServices.length}）',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: c.textSecondary,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+                if (metaParts.isNotEmpty) ...[
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      metaParts.join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.right,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: c.textTertiary,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
+
+        // 服务主列表：宽屏数据表 / 中窄屏独立卡片
+        if (visibleServices.isEmpty)
+          DashboardCard(
+            child: EmptyState(
+              compact: true,
+              icon: hasActiveFilter
+                  ? Icons.search_off_rounded
+                  : Icons.extension_outlined,
+              title: hasActiveFilter ? '没有匹配的服务' : '还没有配置工具服务',
+              subtitle: hasActiveFilter
+                  ? '试试换个关键词，或清空筛选条件查看。'
+                  : (desktopEdit && importMachine != null
+                      ? '点右上角「一键导入」收拢本机已有配置，或点「添加服务」手动新增。'
+                      : '在轻芽桌面端导入或添加服务后，将自动同步到这里。'),
+              action: (!hasActiveFilter &&
+                      desktopEdit &&
+                      importMachine != null &&
+                      importMachine.online &&
+                      widget.onOpenImport != null)
+                  ? FilledButton.icon(
+                      onPressed: widget.onOpenImport,
+                      icon: const Icon(Icons.auto_fix_high_rounded, size: 16),
+                      label: const Text('一键导入'),
+                    )
+                  : null,
+            ),
+          )
+        else if (useTable)
+          McpDataTableCard(
+            header: const Row(
+              children: [
+                Expanded(flex: 5, child: McpTableHeadCell(label: '服务')),
+                SizedBox(width: 12),
+                SizedBox(width: 164, child: McpTableHeadCell(label: '归属')),
+                SizedBox(width: 12),
+                SizedBox(width: 112, child: McpTableHeadCell(label: '状态')),
+                SizedBox(width: 12),
+                SizedBox(
+                  width: 78,
+                  child: McpTableHeadCell(label: '工具', alignEnd: true),
+                ),
+                SizedBox(width: 12),
+                SizedBox(
+                  width: 76,
+                  child: McpTableHeadCell(label: '内存', alignEnd: true),
+                ),
+                SizedBox(width: 132),
+              ],
+            ),
+            rows: [
+              for (final item in visibleServices)
+                _UnifiedServiceTableRow(
+                  item: item,
+                  busy: busy,
+                  onOpenDetail: openDetailFor(item),
+                  onToggleEnabled: (v) => handleToggle(item, v),
+                  onWake: item.directTargetMachine == null
+                      ? null
+                      : () => unawaited(
+                            repo.wakeService(
+                              item.directTargetMachine!.machineId,
+                              item.serviceId,
                             ),
                           ),
-                          if (desktopEdit) ...[
-                            TextButton(
-                              onPressed: () async {
-                                final res = await showMcpSecretEditorSheet(
-                                  context,
-                                  existing: secrets[i],
-                                  machines: state.machines,
-                                );
-                                if (res != null) {
-                                  await repo.upsertSecret(res.name, res.req);
-                                }
-                              },
-                              child: const Text('更新值'),
+                  onSleep: item.directTargetMachine == null
+                      ? null
+                      : () => unawaited(
+                            repo.sleepService(
+                              item.directTargetMachine!.machineId,
+                              item.serviceId,
                             ),
-                            IconButton(
-                              tooltip: '删除密钥',
-                              onPressed: () => unawaited(
-                                repo.deleteSecret(
-                                  secrets[i].name,
-                                  scope: secrets[i].scope,
-                                ),
-                              ),
-                              icon: Icon(
-                                Icons.delete_outline_rounded,
-                                size: 18,
-                                color: c.confirm,
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ],
-                  ],
+                          ),
                 ),
-        ),
-        const SizedBox(height: 14),
+            ],
+          )
+        else
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < visibleServices.length; i++) ...[
+                if (i > 0) const SizedBox(height: 10),
+                _UnifiedServiceCard(
+                  item: visibleServices[i],
+                  busy: busy,
+                  onOpenDetail: openDetailFor(visibleServices[i]),
+                  onToggleEnabled: (v) => handleToggle(visibleServices[i], v),
+                  onWake: visibleServices[i].directTargetMachine == null
+                      ? null
+                      : () => unawaited(
+                            repo.wakeService(
+                              visibleServices[i].directTargetMachine!.machineId,
+                              visibleServices[i].serviceId,
+                            ),
+                          ),
+                  onSleep: visibleServices[i].directTargetMachine == null
+                      ? null
+                      : () => unawaited(
+                            repo.sleepService(
+                              visibleServices[i].directTargetMachine!.machineId,
+                              visibleServices[i].serviceId,
+                            ),
+                          ),
+                ),
+              ],
+            ],
+          ),
 
-        // 4. 多命名入口令牌
-        DashboardCard(
-          title: '网关入口令牌（${tokens.length}）',
-          subtitle: '用于本地回环 Bearer 鉴权，可绑定客户端类型以命中专属工具覆写',
-          trailing: desktopEdit
-              ? FilledButton.tonalIcon(
-                  onPressed: () async {
-                    final req = await showMcpTokenEditorSheet(
-                      context,
-                      machines: state.machines,
-                    );
-                    if (req == null) return;
-                    final created = await repo.createEntryToken(req);
-                    if (context.mounted && created != null) {
-                      await showMcpTokenOnceDialog(context, token: created);
-                    }
-                  },
-                  icon: const Icon(Icons.vpn_key_outlined, size: 16),
-                  label: const Text('新建令牌', style: TextStyle(fontSize: 12)),
-                )
-              : null,
-          child: tokens.isEmpty
-              ? Text(
-                  '服务端在启用网关时会自动签发默认入口令牌。',
-                  style: TextStyle(fontSize: 12.5, color: c.textTertiary),
-                )
-              : Column(
-                  children: [
-                    for (var i = 0; i < tokens.length; i++) ...[
-                      if (i > 0) Divider(height: 16, color: c.divider),
-                      Row(
+        // 活跃对话轻量折叠区（复用全站 QingyaCollapsibleSection）
+        if (activeSessions.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          QingyaCollapsibleSection(
+            title: '当前有 ${activeSessions.length} 个活跃对话正连接此网关',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (var i = 0; i < activeSessions.length; i++) ...[
+                  if (i > 0) Divider(height: 14, color: c.divider),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                    onTap: () => unawaited(
+                      showMcpSessionDetailSheet(
+                        context,
+                        machineId: activeSessions[i].$1.machineId,
+                        machineName: activeSessions[i].$1.machineName,
+                        session: activeSessions[i].$2,
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 4,
+                        horizontal: 2,
+                      ),
+                      child: Row(
                         children: [
+                          McpStatusDot(
+                            color: activeSessions[i].$2.pendingSync
+                                ? c.working
+                                : c.done,
+                          ),
+                          const SizedBox(width: 10),
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -338,310 +702,702 @@ class McpServicesTab extends ConsumerWidget {
                                   crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
                                     Text(
-                                      tokens[i].name,
+                                      activeSessions[i]
+                                              .$2
+                                              .clientName
+                                              .isNotEmpty
+                                          ? activeSessions[i].$2.clientName
+                                          : mcpClientDisplayName(
+                                              activeSessions[i].$2.clientKind,
+                                            ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontSize: 13.5,
+                                        fontSize: 13,
                                         fontWeight: FontWeight.w600,
                                         color: c.textPrimary,
                                       ),
                                     ),
-                                    McpTagPill(
-                                      label: tokens[i].tokenSuffix,
-                                      color: c.textSecondary,
-                                      background: c.surfaceSubtle,
-                                      mono: true,
-                                    ),
-                                    if (tokens[i].isDefault)
+                                    if (!isSingleDevice &&
+                                        machines.length > 1)
                                       McpTagPill(
-                                        label: '默认',
+                                        label:
+                                            activeSessions[i].$1.machineName,
+                                        color: c.textSecondary,
+                                        background: c.surfaceSubtle,
+                                      ),
+                                    if (activeSessions[i]
+                                        .$2
+                                        .agentSessionName
+                                        .isNotEmpty)
+                                      McpTagPill(
+                                        label: activeSessions[i]
+                                            .$2
+                                            .agentSessionName,
                                         color: c.primary,
                                         background: c.primarySoft,
-                                      ),
-                                    if (tokens[i].clientKind.isNotEmpty)
-                                      McpTagPill(
-                                        label: mcpClientDisplayName(
-                                          tokens[i].clientKind,
-                                        ),
-                                        color: c.agentOpencode,
-                                        background: c.agentOpencodeSoft,
                                       ),
                                   ],
                                 ),
                                 const SizedBox(height: 2),
                                 Text(
-                                  '更新于 ${formatRelativeTime(tokens[i].updatedAt, empty: '刚刚')}'
-                                  '${tokens[i].machineId.isNotEmpty ? ' · 限定设备 ${tokens[i].machineId}' : ' · 跨设备通用'}',
+                                  [
+                                    if (activeSessions[i]
+                                        .$2
+                                        .projectId
+                                        .isNotEmpty)
+                                      '项目 ${activeSessions[i].$2.projectId}',
+                                    '${activeSessions[i].$2.toolCount} 个工具',
+                                    if (activeSessions[i].$2.pendingSync)
+                                      '待同步更新',
+                                  ].join(' · '),
                                   style: TextStyle(
                                     fontSize: 11.5,
-                                    color: c.textTertiary,
+                                    color: activeSessions[i].$2.pendingSync
+                                        ? c.working
+                                        : c.textTertiary,
+                                    fontFeatures: kTabularFigures,
                                   ),
                                 ),
                               ],
                             ),
                           ),
-                          if (desktopEdit) ...[
-                            TextButton(
-                              onPressed: () async {
-                                final revealed =
-                                    await repo.revealEntryToken(tokens[i].id);
-                                if (context.mounted && revealed != null) {
-                                  await showMcpTokenOnceDialog(
-                                    context,
-                                    token: revealed,
-                                    title: '查看入口令牌 · ${tokens[i].name}',
-                                  );
-                                }
-                              },
-                              child: const Text('查看'),
-                            ),
-                            TextButton(
-                              onPressed: () async {
-                                final rotated =
-                                    await repo.rotateEntryToken(tokens[i].id);
-                                if (context.mounted && rotated != null) {
-                                  await showMcpTokenOnceDialog(
-                                    context,
-                                    token: rotated,
-                                    title: '令牌已轮换 · ${tokens[i].name}',
-                                  );
-                                }
-                              },
-                              child: const Text('轮换'),
-                            ),
-                            if (!tokens[i].isDefault)
-                              IconButton(
-                                tooltip: '删除令牌',
-                                onPressed: () => unawaited(
-                                  repo.deleteEntryToken(tokens[i].id),
+                          if (activeSessions[i].$2.pendingSync)
+                            McpSoftActionButton(
+                              label: '更新',
+                              compact: true,
+                              onTap: () => unawaited(
+                                repo.flushPrefixCache(
+                                  activeSessions[i].$1.machineId,
+                                  sessionIds: [activeSessions[i].$2.sessionId],
                                 ),
-                                icon: Icon(
-                                  Icons.delete_outline_rounded,
-                                  size: 18,
-                                  color: c.confirm,
+                              ),
+                            )
+                          else
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 16,
+                              color: c.textTertiary,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+({Color fg, Color bg, String label}) _aggregatedStateStyle(
+  QingyaPalette c,
+  McpAggregatedServiceItem item,
+) {
+  final multiDevice = !item.isSingleDeviceView && item.devices.length > 1;
+  if (!multiDevice) {
+    final enabled = item.effectiveEnabled;
+    final runtime = item.directRuntime;
+    if (!enabled) {
+      return (fg: c.textTertiary, bg: c.surfaceSubtle, label: '已停用');
+    }
+    if (runtime == null) {
+      return (fg: c.done, bg: c.doneSoft, label: '就绪');
+    }
+    return switch (runtime.status) {
+      kMCPLifecycleRunning => (fg: c.done, bg: c.doneSoft, label: '运行中'),
+      kMCPLifecycleSleeping => (fg: c.working, bg: c.workingSoft, label: '已休眠'),
+      kMCPLifecycleStarting => (fg: c.working, bg: c.workingSoft, label: '启动中'),
+      kMCPLifecycleFailed => (fg: c.confirm, bg: c.confirmSoft, label: '故障'),
+      _ => (
+          fg: c.textSecondary,
+          bg: c.surfaceSubtle,
+          label: mcpLifecycleStateLabel(runtime.status),
+        ),
+    };
+  }
+
+  // 多设备聚合状态汇总
+  final total = item.activeDeviceCount;
+  if (!item.effectiveEnabled && item.runningDeviceCount == 0) {
+    return (fg: c.textTertiary, bg: c.surfaceSubtle, label: '已停用');
+  }
+  if (item.runningDeviceCount > 0) {
+    return (
+      fg: c.done,
+      bg: c.doneSoft,
+      label: '${item.runningDeviceCount}/$total 运行',
+    );
+  }
+  if (item.failedDeviceCount > 0) {
+    return (
+      fg: c.confirm,
+      bg: c.confirmSoft,
+      label: '${item.failedDeviceCount}/$total 故障',
+    );
+  }
+  if (item.sleepingDeviceCount == total && total > 0) {
+    return (fg: c.working, bg: c.workingSoft, label: '全部休眠');
+  }
+  if (item.sleepingDeviceCount > 0) {
+    return (
+      fg: c.working,
+      bg: c.workingSoft,
+      label: '${item.sleepingDeviceCount}/$total 休眠',
+    );
+  }
+  return (fg: c.done, bg: c.doneSoft, label: '就绪');
+}
+
+/// 归属标签组合（主标签 + 可选覆盖提示小标）。
+({
+  String primaryLabel,
+  bool accentPrimary,
+  String? secondaryLabel,
+}) _scopeBadgeInfo(McpAggregatedServiceItem item) {
+  if (item.isSingleDeviceView) {
+    if (item.overridesGlobalOnCurrentDevice) {
+      return (
+        primaryLabel: '覆盖全局',
+        accentPrimary: true,
+        secondaryLabel: null,
+      );
+    }
+    if (item.isLocalOnly) {
+      final name = item.singleDeviceMachine?.machineName.trim() ?? '';
+      return (
+        primaryLabel: name.isNotEmpty ? '仅 $name' : '仅此设备',
+        accentPrimary: true,
+        secondaryLabel: null,
+      );
+    }
+    return (
+      primaryLabel: '全设备共享',
+      accentPrimary: false,
+      secondaryLabel: null,
+    );
+  }
+
+  // 全部设备视图
+  if (item.hasGlobalTemplate) {
+    return (
+      primaryLabel: '全设备共享',
+      accentPrimary: false,
+      secondaryLabel:
+          item.overrideCount > 0 ? '含 ${item.overrideCount} 台本机覆盖' : null,
+    );
+  }
+  if (item.devices.length == 1) {
+    final name = item.devices.first.machine.machineName.trim();
+    return (
+      primaryLabel: name.isNotEmpty ? '仅 $name' : '仅此设备',
+      accentPrimary: true,
+      secondaryLabel: null,
+    );
+  }
+  if (item.devices.length > 1) {
+    return (
+      primaryLabel: '${item.devices.length} 台设备专属',
+      accentPrimary: true,
+      secondaryLabel: null,
+    );
+  }
+  return (
+    primaryLabel: '仅此设备',
+    accentPrimary: true,
+    secondaryLabel: null,
+  );
+}
+
+String _serviceSubtitleText(McpAggregatedServiceItem item) {
+  if (item.firstError.isNotEmpty) return item.firstError;
+  final kindText =
+      item.transport == kMCPTransportStdio ? '本机命令' : '远程服务';
+  final parts = <String>[kindText];
+  if (!item.isSingleDeviceView &&
+      item.isLocalOnly &&
+      item.devices.length > 1) {
+    final names = item.devices
+        .map((d) => d.machine.machineName.trim())
+        .where((n) => n.isNotEmpty)
+        .take(3)
+        .join('、');
+    if (names.isNotEmpty) parts.add(names);
+  }
+  if (!item.isSingleDeviceView &&
+      item.hasGlobalTemplate &&
+      item.runningDeviceCount > 0 &&
+      item.failedDeviceCount > 0) {
+    parts.add('${item.failedDeviceCount} 台异常');
+  }
+  return parts.join(' · ');
+}
+
+class _UnifiedServiceTableRow extends StatelessWidget {
+  const _UnifiedServiceTableRow({
+    required this.item,
+    required this.busy,
+    required this.onOpenDetail,
+    required this.onToggleEnabled,
+    required this.onWake,
+    required this.onSleep,
+  });
+
+  final McpAggregatedServiceItem item;
+  final bool busy;
+  final VoidCallback? onOpenDetail;
+  final ValueChanged<bool> onToggleEnabled;
+  final VoidCallback? onWake;
+  final VoidCallback? onSleep;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final enabled = item.effectiveEnabled;
+    final runtime = item.directRuntime;
+    final targetMachine = item.directTargetMachine;
+    final st = _aggregatedStateStyle(c, item);
+    final badge = _scopeBadgeInfo(item);
+    final subtitle = _serviceSubtitleText(item);
+    final hasError = item.firstError.isNotEmpty;
+
+    final canDirectLifecycle =
+        targetMachine != null && targetMachine.online && enabled && runtime != null && runtime.supportsLifecycle;
+    final canWake = canDirectLifecycle &&
+        (runtime.status == kMCPLifecycleSleeping ||
+            runtime.status == kMCPLifecycleStopped);
+    final canSleep =
+        canDirectLifecycle && runtime.status == kMCPLifecycleRunning;
+
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        hoverColor: c.surfaceSubtle.withValues(alpha: 0.55),
+        onTap: onOpenDetail,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Row(
+            children: [
+              Expanded(
+                flex: 5,
+                child: Row(
+                  children: [
+                    McpStatusDot(color: st.fg, size: 8),
+                    const SizedBox(width: 12),
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                      ),
+                      alignment: Alignment.center,
+                      child: Icon(
+                        mcpServiceSemanticIcon(
+                          item.upstreamId,
+                          item.displayName,
+                          item.transport,
+                        ),
+                        size: 17,
+                        color: enabled ? c.textPrimary : c.textTertiary,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            item.displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: enabled ? c.textPrimary : c.textTertiary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: hasError ? c.confirm : c.textTertiary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              SizedBox(
+                width: 164,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    McpTagPill(
+                      label: badge.primaryLabel,
+                      color: badge.accentPrimary ? c.device : c.textSecondary,
+                      background:
+                          badge.accentPrimary ? c.deviceSoft : c.surfaceSubtle,
+                    ),
+                    if (badge.secondaryLabel != null) ...[
+                      const SizedBox(height: 4),
+                      McpTagPill(
+                        label: badge.secondaryLabel!,
+                        color: c.device,
+                        background: c.deviceSoft,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              SizedBox(
+                width: 112,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: st.bg,
+                      borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        McpStatusDot(color: st.fg, size: 5.5),
+                        const SizedBox(width: 5),
+                        Text(
+                          st.label,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: st.fg,
+                            fontFeatures: kTabularFigures,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              SizedBox(
+                width: 78,
+                child: Text(
+                  item.exposedTools > 0 ? '${item.exposedTools} 工具' : '—',
+                  textAlign: TextAlign.right,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                    color: item.exposedTools > 0
+                        ? c.textPrimary
+                        : c.textTertiary,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              SizedBox(
+                width: 76,
+                child: Text(
+                  item.memoryBytes > 0
+                      ? formatMemoryBytes(item.memoryBytes)
+                      : '—',
+                  textAlign: TextAlign.right,
+                  style: qingyaMonoStyle(size: 12, color: c.textTertiary),
+                ),
+              ),
+              SizedBox(
+                width: 132,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    if (canWake && onWake != null)
+                      IconButton(
+                        tooltip: '唤醒服务',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: busy ? null : onWake,
+                        icon: Icon(
+                          Icons.play_arrow_rounded,
+                          size: 18,
+                          color: c.primary,
+                        ),
+                      ),
+                    if (canSleep && onSleep != null)
+                      IconButton(
+                        tooltip: '暂停休眠',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: busy ? null : onSleep,
+                        icon: Icon(
+                          Icons.bedtime_outlined,
+                          size: 17,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    if (item.canToggle)
+                      Switch(
+                        value: enabled,
+                        onChanged: busy ? null : onToggleEnabled,
+                      ),
+                    const SizedBox(width: 2),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 17,
+                      color: c.textTertiary,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _UnifiedServiceCard extends StatelessWidget {
+  const _UnifiedServiceCard({
+    required this.item,
+    required this.busy,
+    required this.onOpenDetail,
+    required this.onToggleEnabled,
+    required this.onWake,
+    required this.onSleep,
+  });
+
+  final McpAggregatedServiceItem item;
+  final bool busy;
+  final VoidCallback? onOpenDetail;
+  final ValueChanged<bool> onToggleEnabled;
+  final VoidCallback? onWake;
+  final VoidCallback? onSleep;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final enabled = item.effectiveEnabled;
+    final runtime = item.directRuntime;
+    final targetMachine = item.directTargetMachine;
+    final st = _aggregatedStateStyle(c, item);
+    final badge = _scopeBadgeInfo(item);
+    final subtitle = _serviceSubtitleText(item);
+    final hasError = item.firstError.isNotEmpty;
+
+    final canDirectLifecycle =
+        targetMachine != null && targetMachine.online && enabled && runtime != null && runtime.supportsLifecycle;
+    final canWake = canDirectLifecycle &&
+        (runtime.status == kMCPLifecycleSleeping ||
+            runtime.status == kMCPLifecycleStopped);
+    final canSleep =
+        canDirectLifecycle && runtime.status == kMCPLifecycleRunning;
+
+    return QingyaTapScale(
+      onTap: onOpenDetail,
+      child: Container(
+        decoration: BoxDecoration(
+          color: c.card,
+          borderRadius: BorderRadius.circular(QingyaRadius.md),
+          border: Border.all(
+            color: item.isFailed
+                ? c.confirm.withValues(alpha: 0.35)
+                : c.hairline,
+          ),
+          boxShadow: c.cardShadow,
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            hoverColor: c.surfaceSubtle.withValues(alpha: 0.45),
+            onTap: onOpenDetail,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 13, 12, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 36,
+                        height: 36,
+                        decoration: BoxDecoration(
+                          color: c.surfaceSubtle,
+                          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                        ),
+                        alignment: Alignment.center,
+                        child: Icon(
+                          mcpServiceSemanticIcon(
+                            item.upstreamId,
+                            item.displayName,
+                            item.transport,
+                          ),
+                          size: 18,
+                          color: enabled ? c.textPrimary : c.textTertiary,
+                        ),
+                      ),
+                      const SizedBox(width: 11),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              item.displayName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: enabled ? c.textPrimary : c.textTertiary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: hasError ? c.confirm : c.textTertiary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (item.canToggle) ...[
+                        const SizedBox(width: 6),
+                        Switch(
+                          value: enabled,
+                          onChanged: busy ? null : onToggleEnabled,
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Divider(
+                    height: 1,
+                    color: c.divider.withValues(alpha: 0.72),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: st.bg,
+                                borderRadius:
+                                    BorderRadius.circular(QingyaRadius.pill),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  McpStatusDot(color: st.fg, size: 5.5),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    st.label,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: st.fg,
+                                      fontFeatures: kTabularFigures,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            McpTagPill(
+                              label: badge.primaryLabel,
+                              color: badge.accentPrimary
+                                  ? c.device
+                                  : c.textSecondary,
+                              background: badge.accentPrimary
+                                  ? c.deviceSoft
+                                  : c.surfaceSubtle,
+                            ),
+                            if (badge.secondaryLabel != null)
+                              McpTagPill(
+                                label: badge.secondaryLabel!,
+                                color: c.device,
+                                background: c.deviceSoft,
+                              ),
+                            if (item.exposedTools > 0)
+                              Text(
+                                '${item.exposedTools} 工具',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: c.textSecondary,
+                                  fontFeatures: kTabularFigures,
+                                ),
+                              ),
+                            if (item.memoryBytes > 0)
+                              Text(
+                                formatMemoryBytes(item.memoryBytes),
+                                style: qingyaMonoStyle(
+                                  size: 11,
+                                  color: c.textTertiary,
                                 ),
                               ),
                           ],
-                        ],
-                      ),
-                    ],
-                  ],
-                ),
-        ),
-      ],
-    );
-  }
-}
-
-class _UpstreamTemplateRow extends StatelessWidget {
-  const _UpstreamTemplateRow({
-    required this.template,
-    required this.desktopEdit,
-    required this.onToggle,
-    required this.onEdit,
-    required this.onDelete,
-    this.onTest,
-  });
-
-  final MCPUpstreamTemplate template;
-  final bool desktopEdit;
-  final ValueChanged<bool> onToggle;
-  final VoidCallback onEdit;
-  final VoidCallback onDelete;
-  final VoidCallback? onTest;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.qingya;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Text(
-                        template.displayTitle,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
                         ),
                       ),
-                      McpTagPill(
-                        label: mcpTransportLabel(template.transport),
-                        color: template.isRemote ? c.primary : c.agentCodex,
-                        background: template.isRemote
-                            ? c.primarySoft
-                            : c.agentCodexSoft,
-                        mono: true,
-                      ),
-                      McpTagPill(
-                        label: mcpShareScopeLabel(template.effectiveShareScope),
-                        color: c.textSecondary,
-                        background: c.surfaceSubtle,
-                      ),
-                      if (template.managed?.enabled == true)
-                        McpTagPill(
-                          label: '本地托管 · ${template.managed!.runtime}',
-                          color: c.done,
-                          background: c.doneSoft,
+                      if (canWake && onWake != null)
+                        IconButton(
+                          tooltip: '唤醒服务',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: busy ? null : onWake,
+                          icon: Icon(
+                            Icons.play_arrow_rounded,
+                            size: 18,
+                            color: c.primary,
+                          ),
                         ),
+                      if (canSleep && onSleep != null)
+                        IconButton(
+                          tooltip: '暂停休眠',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: busy ? null : onSleep,
+                          icon: Icon(
+                            Icons.bedtime_outlined,
+                            size: 17,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 16,
+                        color: c.textTertiary,
+                      ),
                     ],
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    template.isRemote
-                        ? template.url
-                        : '${template.command} ${template.args.join(' ')}'.trim(),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: qingyaMonoStyle(size: 11.5, color: c.textTertiary),
                   ),
                 ],
               ),
             ),
-            Switch.adaptive(value: template.enabled, onChanged: onToggle),
-          ],
-        ),
-        if (desktopEdit) ...[
-          const SizedBox(height: 6),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              if (onTest != null)
-                TextButton.icon(
-                  onPressed: onTest,
-                  icon: const Icon(Icons.network_check_rounded, size: 15),
-                  label: const Text('探测', style: TextStyle(fontSize: 12)),
-                ),
-              TextButton.icon(
-                onPressed: onEdit,
-                icon: const Icon(Icons.edit_outlined, size: 15),
-                label: const Text('编辑', style: TextStyle(fontSize: 12)),
-              ),
-              TextButton.icon(
-                onPressed: onDelete,
-                icon: Icon(Icons.delete_outline_rounded, size: 15, color: c.confirm),
-                label: Text('删除', style: TextStyle(fontSize: 12, color: c.confirm)),
-              ),
-            ],
           ),
-        ],
-      ],
-    );
-  }
-}
-
-class _ProjectRow extends StatelessWidget {
-  const _ProjectRow({
-    required this.project,
-    required this.desktopEdit,
-    required this.onEdit,
-    required this.onDelete,
-    required this.onAddUpstream,
-    required this.onDeleteUpstream,
-  });
-
-  final MCPProject project;
-  final bool desktopEdit;
-  final VoidCallback onEdit;
-  final VoidCallback onDelete;
-  final VoidCallback onAddUpstream;
-  final ValueChanged<String> onDeleteUpstream;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.qingya;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Text(
-                        project.name,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
-                        ),
-                      ),
-                      McpTagPill(
-                        label: '?project=${project.id}',
-                        color: c.primary,
-                        background: c.primarySoft,
-                        mono: true,
-                      ),
-                      if (project.disabledTools.isNotEmpty)
-                        McpTagPill(
-                          label: '禁用 ${project.disabledTools.length} 工具',
-                          color: c.working,
-                          background: c.workingSoft,
-                        ),
-                    ],
-                  ),
-                  if (project.description.isNotEmpty) ...[
-                    const SizedBox(height: 3),
-                    Text(
-                      project.description,
-                      style: TextStyle(fontSize: 12, color: c.textSecondary),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            if (desktopEdit) ...[
-              IconButton(
-                tooltip: '添加项目服务',
-                onPressed: onAddUpstream,
-                icon: const Icon(Icons.add_circle_outline_rounded, size: 18),
-              ),
-              IconButton(
-                tooltip: '编辑项目',
-                onPressed: onEdit,
-                icon: const Icon(Icons.edit_outlined, size: 18),
-              ),
-              IconButton(
-                tooltip: '删除项目',
-                onPressed: onDelete,
-                icon: Icon(Icons.delete_outline_rounded, size: 18, color: c.confirm),
-              ),
-            ],
-          ],
         ),
-        if (project.upstreams.isNotEmpty) ...[
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              for (final u in project.upstreams)
-                InputChip(
-                  label: Text(
-                    '${u.displayTitle} (${mcpTransportLabel(u.transport)})',
-                    style: const TextStyle(fontSize: 11.5),
-                  ),
-                  onDeleted: desktopEdit ? () => onDeleteUpstream(u.id) : null,
-                ),
-            ],
-          ),
-        ],
-      ],
+      ),
     );
   }
 }

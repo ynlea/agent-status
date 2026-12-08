@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -19,10 +20,37 @@ class RestClient {
   /// 全局复用的持久连接客户端，开启 HTTP Keep-Alive，避免每次并发请求重复 TCP/TLS 握手。
   static final http.Client _sharedClient = http.Client();
   static const int _isolateDecodeThresholdBytes = 16 * 1024;
+  static const int _maxRecentTerminalCommands = 64;
+  static final StreamController<MachineCommand> _commandUpdateCtrl =
+      StreamController<MachineCommand>.broadcast();
+  static final Map<String, MachineCommand> _recentTerminalCommands =
+      <String, MachineCommand>{};
+
+  /// 由 WebSocket 层在收到 `command_updated` 时调用，即时唤醒正在等待命令结果的调用方。
+  static void notifyCommandUpdated(MachineCommand cmd) {
+    if (cmd.id.isEmpty) return;
+    if (cmd.isTerminal) {
+      _recentTerminalCommands.remove(cmd.id);
+      _recentTerminalCommands[cmd.id] = cmd;
+      while (_recentTerminalCommands.length > _maxRecentTerminalCommands) {
+        _recentTerminalCommands.remove(_recentTerminalCommands.keys.first);
+      }
+    }
+    if (!_commandUpdateCtrl.isClosed) {
+      _commandUpdateCtrl.add(cmd);
+    }
+  }
 
   final String baseUrl;
   final String apiKey;
   final http.Client _client;
+
+  /// 暴露复用的 HTTP 长连接客户端供 MCP 等扩展接口共享连接池。
+  http.Client get httpClient => _client;
+
+  /// 供扩展接口复用的大报文后台 Isolate JSON 解码入口。
+  Future<Map<String, dynamic>> decodeJsonObject(String body) =>
+      _decodeJsonObject(body);
 
   Future<Map<String, dynamic>> _decodeJsonObject(String body) {
     if (kIsWeb || body.length < _isolateDecodeThresholdBytes) {
@@ -509,7 +537,7 @@ class RestClient {
     );
   }
 
-  /// Enqueue and poll until terminal status (or timeout).
+  /// Enqueue and wait for terminal status via WebSocket push with HTTP polling fallback.
   Future<MachineCommand> runCommandAndWait({
     required String machineId,
     required String app,
@@ -518,29 +546,71 @@ class RestClient {
     Duration timeout = const Duration(seconds: 90),
     Duration interval = const Duration(milliseconds: 500),
   }) async {
-    final id = await enqueueCommand(
-      machineId: machineId,
-      app: app,
-      type: type,
-      payload: payload,
-    );
-    if (id.isEmpty) {
-      throw RestException(500, '服务端未返回 command_id');
+    final completer = Completer<MachineCommand>();
+    String? pendingId;
+    final earlyBuffered = <String, MachineCommand>{};
+    final sub = _commandUpdateCtrl.stream.listen((cmd) {
+      if (!cmd.isTerminal) return;
+      if (pendingId != null) {
+        if (cmd.id == pendingId && !completer.isCompleted) {
+          completer.complete(cmd);
+        }
+      } else {
+        earlyBuffered[cmd.id] = cmd;
+      }
+    });
+    try {
+      final id = await enqueueCommand(
+        machineId: machineId,
+        app: app,
+        type: type,
+        payload: payload,
+      );
+      if (id.isEmpty) {
+        throw RestException(500, '服务端未返回 command_id');
+      }
+      pendingId = id;
+      final early = earlyBuffered[id] ?? _recentTerminalCommands[id];
+      if (early != null && early.isTerminal) {
+        return early;
+      }
+      final deadline = DateTime.now().add(timeout);
+      // 优先由 WebSocket 实时推送唤醒；首轮短等待后仅在未收到推送时按间隔兜底轮询。
+      var nextWait = Duration(
+        milliseconds:
+            interval.inMilliseconds < 250 ? interval.inMilliseconds : 250,
+      );
+      while (!completer.isCompleted && DateTime.now().isBefore(deadline)) {
+        final remaining = deadline.difference(DateTime.now());
+        final wait = nextWait < remaining ? nextWait : remaining;
+        nextWait = interval;
+        if (wait > Duration.zero) {
+          await Future.any<void>([
+            completer.future.then((_) {}),
+            Future<void>.delayed(wait),
+          ]);
+        }
+        if (completer.isCompleted) break;
+        final cmd = await fetchCommand(id);
+        if (cmd.isTerminal && !completer.isCompleted) {
+          completer.complete(cmd);
+          break;
+        }
+      }
+      if (completer.isCompleted) {
+        return await completer.future;
+      }
+      return MachineCommand(
+        id: id,
+        machineId: machineId,
+        app: app,
+        type: type,
+        status: 'timed_out',
+        errorMessage: '等待命令结果超时',
+      );
+    } finally {
+      await sub.cancel();
     }
-    final deadline = DateTime.now().add(timeout);
-    while (DateTime.now().isBefore(deadline)) {
-      final cmd = await fetchCommand(id);
-      if (cmd.isTerminal) return cmd;
-      await Future<void>.delayed(interval);
-    }
-    return MachineCommand(
-      id: id,
-      machineId: machineId,
-      app: app,
-      type: type,
-      status: 'timed_out',
-      errorMessage: '等待命令结果超时',
-    );
   }
 
   /// 生成 10 分钟一次性配对令牌及 Linux / Windows 安装命令。

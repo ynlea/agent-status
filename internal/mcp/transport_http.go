@@ -24,6 +24,7 @@ type httpTransportConfig struct {
 	Headers        map[string]string
 	ConnectTimeout time.Duration
 	HTTPClient     *http.Client
+	ProxyFunc      func(*http.Request) (*url.URL, error)
 }
 
 type streamableHTTPClientTransport struct {
@@ -57,8 +58,13 @@ func newStreamableHTTPClientTransport(cfg httpTransportConfig) (*streamableHTTPC
 		if ct <= 0 || ct > 15*time.Second {
 			ct = 15 * time.Second
 		}
+		proxyFn := cfg.ProxyFunc
+		if proxyFn == nil {
+			proxyFn = http.ProxyFromEnvironment
+		}
 		hc = &http.Client{
 			Transport: &http.Transport{
+				Proxy:               proxyFn,
 				MaxIdleConnsPerHost: 4,
 				IdleConnTimeout:     60 * time.Second,
 				TLSHandshakeTimeout: ct,

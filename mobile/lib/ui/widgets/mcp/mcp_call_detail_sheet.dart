@@ -8,21 +8,21 @@ import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../theme/qingya_theme.dart';
-import '../common/glass_surface.dart';
+import '../../shell/responsive_layout.dart';
+import '../common/agent_icon.dart';
 import 'mcp_common_widgets.dart';
 
-/// 手机端与桌面端共用的调用明细（按需从监测端拉取脱敏载荷）与一键重放弹层。
+/// 手机端与桌面端共用的调用明细（宽屏右侧抽屉，手机底部弹层）与一键重放面板。
 Future<void> showMcpCallDetailSheet(
   BuildContext context,
   WidgetRef ref, {
   required MCPCallSummary summary,
 }) {
-  return showQingyaAdaptiveSheet<void>(
-    context: context,
-    desktopMaxWidth: 680,
-    mobileHeightFactor: 0.90,
-    expandMobileHeight: true,
-    builder: (ctx) => _McpCallDetailBody(summary: summary),
+  return showMcpDetailPanel<void>(
+    context,
+    title: summary.toolName.isNotEmpty ? summary.toolName : '调用明细',
+    drawerWidth: 660,
+    child: _McpCallDetailBody(summary: summary),
   );
 }
 
@@ -128,60 +128,93 @@ class _McpCallDetailBodyState extends ConsumerState<_McpCallDetailBody> {
     final s = widget.summary;
     final desktopEdit = isMcpDesktopEditMode(context);
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 14, 12),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        McpCallStatusPill(status: s.status),
-                        const SizedBox(width: 8),
-                        McpTagPill(
-                          label: '已脱敏',
-                          color: c.done,
-                          background: c.doneSoft,
-                          icon: Icons.verified_user_outlined,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      s.toolName,
-                      style: qingyaMonoStyle(
-                        size: 14.5,
-                        weight: FontWeight.w600,
-                        color: c.textPrimary,
-                        tabular: false,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      [
-                        s.serviceId,
-                        if (s.machineName.isNotEmpty) s.machineName,
-                        if (s.clientName.isNotEmpty) s.clientName,
-                        formatDurationMs(s.durationMs),
-                        formatDateTimeCompact(s.occurredAt),
-                      ].join(' · '),
-                      style: TextStyle(fontSize: 11.5, color: c.textTertiary),
-                    ),
-                  ],
+    final agentSlug = mcpClientAgentSlug(
+      s.clientKind,
+      fallbackName: s.clientName,
+    );
+
+    return Material(
+      type: MaterialType.transparency,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 14, 12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                AgentIcon(
+                  agent: agentSlug,
+                  size: 18,
+                  framed: true,
+                  frameSize: 34,
+                  borderRadius: 9,
                 ),
-              ),
-              IconButton(
-                onPressed: () => Navigator.of(context).pop(),
-                icon: Icon(Icons.close_rounded, color: c.textSecondary),
-              ),
-            ],
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          McpCallStatusPill(status: s.status),
+                          McpTagPill(
+                            label: '已脱敏',
+                            color: c.done,
+                            background: c.doneSoft,
+                            icon: Icons.verified_user_outlined,
+                          ),
+                          if (s.requestBytes + s.responseBytes > 0)
+                            McpTagPill(
+                              label:
+                                  '${formatMemoryBytes(s.requestBytes, empty: '0B')} → ${formatMemoryBytes(s.responseBytes, empty: '0B')}',
+                              color: c.textSecondary,
+                              background: c.surfaceSubtle,
+                              mono: true,
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        s.toolName,
+                        style: qingyaMonoStyle(
+                          size: 14.5,
+                          weight: FontWeight.w600,
+                          color: c.textPrimary,
+                          tabular: false,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        [
+                          s.serviceId,
+                          if (s.machineName.isNotEmpty) s.machineName,
+                          if (s.clientName.isNotEmpty) s.clientName,
+                          formatDurationMs(s.durationMs),
+                          formatDateTimeCompact(s.occurredAt),
+                        ].join(' · '),
+                        style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: '关闭',
+                  onPressed: () {
+                    final drawer = QingyaDrawerStack.maybeOf(context);
+                    if (drawer != null) {
+                      drawer.pop();
+                    } else {
+                      Navigator.of(context).pop();
+                    }
+                  },
+                  icon: Icon(Icons.close_rounded, color: c.textSecondary),
+                ),
+              ],
+            ),
           ),
-        ),
         Divider(height: 1, color: c.divider),
         Expanded(
           child: ListView(
@@ -324,27 +357,27 @@ class _McpCallDetailBodyState extends ConsumerState<_McpCallDetailBody> {
           child: Row(
             children: [
               if (s.hasDetail)
-                TextButton.icon(
-                  onPressed: _loadingDetail ? null : _fetchDetail,
-                  icon: const Icon(Icons.refresh_rounded, size: 16),
-                  label: const Text('刷新明细'),
+                McpSoftActionButton(
+                  label: '刷新明细',
+                  icon: Icons.refresh_rounded,
+                  compact: true,
+                  loading: _loadingDetail,
+                  onTap: _loadingDetail ? null : _fetchDetail,
                 ),
               const Spacer(),
-              FilledButton.icon(
-                onPressed: (!s.hasDetail || _replaying) ? null : _replay,
-                icon: _replaying
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.replay_rounded, size: 16),
-                label: Text(_replaying ? '重放中…' : '重新执行'),
+              McpSoftActionButton(
+                label: _replaying ? '重放中…' : '重新执行',
+                icon: Icons.replay_rounded,
+                primary: true,
+                compact: true,
+                loading: _replaying,
+                onTap: (!s.hasDetail || _replaying) ? null : _replay,
               ),
             ],
           ),
         ),
-      ],
+        ],
+      ),
     );
   }
 }

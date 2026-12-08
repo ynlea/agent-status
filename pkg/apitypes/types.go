@@ -172,6 +172,9 @@ const (
 	WSMCPConfigUpdated = "mcp_config_updated" // server → app & monitor: MCP gateway config version changed
 	WSMCPStatusUpdated = "mcp_status_updated" // server → app: machine MCP gateway runtime status updated
 	WSMCPCallsUpdated  = "mcp_calls_updated"  // server → app: new MCP compact call summaries persisted
+	WSMCPLiveWatch     = "mcp_live_watch"     // server → monitor: toggle on-demand live routing event streaming
+	WSMCPLiveCall      = "mcp_live_call"      // monitor → server → live-page app: real-time tool call start/finish event
+	WSMCPLiveSnapshot  = "mcp_live_snapshot"  // monitor → server → live-page app: current in-flight calls snapshot
 )
 
 // MachineDeletedPayload is pushed over /api/v1/ws when a machine and its associated data are deleted.

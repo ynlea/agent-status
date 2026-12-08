@@ -171,7 +171,7 @@ var presetClientAliasTable = map[string][]string{
 	"claude-code": {"claude-code", "claude code", "claude", "cc"},
 	"codex":       {"codex", "codex-mcp-client", "openai-codex", "openai codex"},
 	"cursor":      {"cursor", "cursor-agent", "cursor-local", "cursor-cli", "cursor cli", "cursor-vscode"},
-	"antigravity": {"antigravity", "antigravity-app", "antigravity-agent", "antigravity-cli", "agy"},
+	"antigravity": {"antigravity", "antigravity-app", "antigravity-agent", "antigravity-cli", "antigravity-client", "agy"},
 	"windsurf":    {"windsurf", "windsurf-ide", "codeium-windsurf"},
 	"vscode":      {"vscode", "vs-code", "vs code", "visual-studio-code", "visual studio code"},
 	"opencode":    {"opencode", "open-code", "open code"},
@@ -301,6 +301,25 @@ func ResolveClientVisibilityID(clientKind, boundAgent, tokenName, clientInfoName
 		return NormalizeVisibilityAgentID(trimmed)
 	}
 	return "unknown"
+}
+
+// CanonicalMonitorAgentSlug 将网关客户端标识（如 claude-code / antigravity-client / gemini-cli）
+// 归一化为监控侧 Session.Agent 标识（如 claude / antigravity / gemini）；无法识别时返回空串。
+func CanonicalMonitorAgentSlug(raw string) string {
+	norm := NormalizeVisibilityAgentID(raw)
+	if norm == "" || norm == "unknown" || norm == "default" {
+		return ""
+	}
+	switch norm {
+	case "claude-code":
+		return "claude"
+	case "gemini-cli":
+		return "gemini"
+	case "kiro-cli":
+		return "kiro"
+	default:
+		return norm
+	}
 }
 
 // IsVisibleToAgent 判断上游服务是否对目标规范客户端可见。

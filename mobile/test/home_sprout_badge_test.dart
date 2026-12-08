@@ -166,23 +166,17 @@ void main() {
       // 默认开启时桌面侧栏展示「轻芽温室」入口
       expect(find.text('轻芽温室'), findsOneWidget);
 
-      // 进入设置页关闭「轻芽温室」开关
+      // 进入设置页 -> 「外观与显示」二级子页关闭「轻芽温室」开关
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
+      await tester.tap(find.text('外观与显示'));
+      await tester.pumpAndSettle();
 
-      final settingsScroll = find.descendant(
-        of: find.byType(SettingsPage),
-        matching: find.byType(Scrollable),
-      );
       final sproutSwitchLabel = find.descendant(
         of: find.byType(SettingsPage),
         matching: find.text('轻芽温室'),
       );
-      await tester.scrollUntilVisible(
-        sproutSwitchLabel,
-        220,
-        scrollable: settingsScroll.first,
-      );
+      await tester.ensureVisible(sproutSwitchLabel);
       await tester.pumpAndSettle();
 
       final switchRow = find.ancestor(

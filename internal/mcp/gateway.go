@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,14 +34,20 @@ type GatewayOptions struct {
 	Platform            string
 	DataDir             string
 	CallStorePath       string
+	CatalogCachePath    string
 	FallbackTokenPath   string
 	CallStoreCapacity   int
+	DisableAutoProbe    bool
 	ReconcileDebounce   time.Duration
 	MaintenanceInterval time.Duration
 	InitialEnvelope     *apitypes.MCPConfigSyncEnvelope
-	OnStateChanged      func(summary apitypes.MCPMachineSummary)
-	OnCallRecorded      func(summary apitypes.MCPCallSummary)
-	Logger              func(format string, args ...any)
+	OnStateChanged       func(summary apitypes.MCPMachineSummary)
+	OnCallRecorded       func(summary apitypes.MCPCallSummary)
+	OnLiveCallEvent      func(ev apitypes.MCPLiveCallEvent)
+	AgentSessionProvider func() []AgentSessionCandidate
+	PeerPIDResolver      func(remoteAddr, localAddr string) (int, []int)
+	PeerCwdResolver      func(pid int) string
+	Logger               func(format string, args ...any)
 }
 
 // ToolTestRequest 承载单工具试跑或路由干跑参数。
@@ -78,16 +85,23 @@ type Gateway struct {
 	inFlightCalls atomic.Int32
 	inFlightWG    sync.WaitGroup
 
+	liveCallsMu sync.RWMutex
+	liveCalls   map[string]apitypes.MCPLiveCallEvent
+
 	stopMaintOnce sync.Once
 	stopMaintCh   chan struct{}
 	maintWG       sync.WaitGroup
 
-	logs     *ServiceLogStore
-	memCache *ProcessMemoryCache
-	managed  *ManagedRuntime
-	pool     *UpstreamPool
-	sessions *SessionStore
-	calls    *LocalCallStore
+	logs             *ServiceLogStore
+	memCache         *ProcessMemoryCache
+	peerPIDs         *peerPIDCache
+	managed          *ManagedRuntime
+	pool             *UpstreamPool
+	sessions         *SessionStore
+	calls            *LocalCallStore
+	prober           *probeScheduler
+	catalogCachePath string
+	catalogSaveMu    sync.Mutex
 }
 
 // NewGateway 初始化嵌入式 MCP 网关（不立即绑定端口，需调用 Start）。
@@ -106,12 +120,19 @@ func NewGateway(opts GatewayOptions) *Gateway {
 	if fallbackPath == "" && strings.TrimSpace(opts.DataDir) != "" {
 		fallbackPath = filepath.Join(opts.DataDir, "mcp-local-fallback.json")
 	}
+	catalogPath := strings.TrimSpace(opts.CatalogCachePath)
+	if catalogPath == "" && strings.TrimSpace(opts.DataDir) != "" {
+		catalogPath = filepath.Join(opts.DataDir, "catalog-cache.json")
+	}
 
 	g := &Gateway{
-		opts:        opts,
-		state:       apitypes.MCPGatewayStateDisabled,
-		stopMaintCh: make(chan struct{}),
-		memCache:    NewProcessMemoryCache(),
+		opts:             opts,
+		state:            apitypes.MCPGatewayStateDisabled,
+		stopMaintCh:      make(chan struct{}),
+		memCache:         NewProcessMemoryCache(),
+		peerPIDs:         newPeerPIDCache(opts.PeerPIDResolver),
+		catalogCachePath: catalogPath,
+		liveCalls:        make(map[string]apitypes.MCPLiveCallEvent),
 	}
 
 	if tok, err := LoadOrCreateFallbackToken(fallbackPath); err == nil {
@@ -140,6 +161,10 @@ func NewGateway(opts GatewayOptions) *Gateway {
 		g.emitStateChange,
 	)
 	g.pool.SetRedactorGetter(g.redactor)
+	if cachedCats, err := loadCatalogCache(catalogPath); err == nil && len(cachedCats) > 0 {
+		g.pool.LoadCatalogs(cachedCats, initialCfg)
+	}
+	g.prober = newProbeScheduler(g)
 	g.sessions = NewSessionStore(
 		opts.ReconcileDebounce,
 		g.EffectiveConfig,
@@ -158,6 +183,20 @@ func (g *Gateway) logf(format string, args ...any) {
 	if g.opts.Logger != nil {
 		g.opts.Logger(format, args...)
 	}
+}
+
+// resolvePeerCwd 解析客户端进程工作目录；若测试注入了自定义 PeerPIDResolver 且未注入 PeerCwdResolver，则不误读宿主机 /proc。
+func (g *Gateway) resolvePeerCwd(pid int) string {
+	if g == nil || pid <= 1 {
+		return ""
+	}
+	if g.opts.PeerCwdResolver != nil {
+		return strings.TrimSpace(g.opts.PeerCwdResolver(pid))
+	}
+	if g.opts.PeerPIDResolver != nil {
+		return ""
+	}
+	return readProcessCwd(pid)
 }
 
 func (g *Gateway) redactor() *Redactor {
@@ -250,6 +289,7 @@ func (g *Gateway) Start(ctx context.Context) error {
 	err := g.bindAndServe(cfg.ListenAddr)
 	if err == nil {
 		g.managed.StartAlwaysOn(cfg)
+		g.prober.Schedule(cfg)
 	}
 	return err
 }
@@ -350,6 +390,58 @@ func (g *Gateway) endInFlightCall() {
 	g.inFlightWG.Done()
 }
 
+// trackLiveCallStart 登记正在执行的工具调用并实时回调（仅在有订阅者时由上层转发）。
+func (g *Gateway) trackLiveCallStart(ev apitypes.MCPLiveCallEvent) {
+	ev.Phase = apitypes.MCPLiveCallPhaseStarted
+	if ev.StartedAt.IsZero() {
+		ev.StartedAt = time.Now().UTC()
+	}
+	if ev.At.IsZero() {
+		ev.At = ev.StartedAt
+	}
+	if ev.CallID != "" {
+		g.liveCallsMu.Lock()
+		if g.liveCalls == nil {
+			g.liveCalls = make(map[string]apitypes.MCPLiveCallEvent)
+		}
+		g.liveCalls[ev.CallID] = ev
+		g.liveCallsMu.Unlock()
+	}
+	if g.opts.OnLiveCallEvent != nil {
+		g.opts.OnLiveCallEvent(ev)
+	}
+}
+
+// trackLiveCallFinish 移除已结束的在途调用并推送完成事件。
+func (g *Gateway) trackLiveCallFinish(ev apitypes.MCPLiveCallEvent) {
+	ev.Phase = apitypes.MCPLiveCallPhaseFinished
+	if ev.At.IsZero() {
+		ev.At = time.Now().UTC()
+	}
+	if ev.CallID != "" {
+		g.liveCallsMu.Lock()
+		delete(g.liveCalls, ev.CallID)
+		g.liveCallsMu.Unlock()
+	}
+	if g.opts.OnLiveCallEvent != nil {
+		g.opts.OnLiveCallEvent(ev)
+	}
+}
+
+// ActiveLiveCalls 返回当前所有正在执行中的工具调用快照（按开始时间倒序）。
+func (g *Gateway) ActiveLiveCalls() []apitypes.MCPLiveCallEvent {
+	g.liveCallsMu.RLock()
+	out := make([]apitypes.MCPLiveCallEvent, 0, len(g.liveCalls))
+	for _, ev := range g.liveCalls {
+		out = append(out, ev)
+	}
+	g.liveCallsMu.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].StartedAt.After(out[j].StartedAt)
+	})
+	return out
+}
+
 // DrainAndStop 进入 draining 状态拒绝新调用，等待在途调用完成（直至 ctx 超时），随后关闭 HTTP、会话及所有子进程树。
 func (g *Gateway) DrainAndStop(ctx context.Context) error {
 	g.drainMu.Lock()
@@ -381,7 +473,8 @@ func (g *Gateway) DrainAndStop(ctx context.Context) error {
 		drainErr = ctx.Err()
 	}
 
-	// 停止维护循环、关闭 HTTP、清理全部会话与子进程树
+	// 停止后台自动探测与维护循环、关闭 HTTP、清理全部会话与子进程树
+	g.prober.Close()
 	g.stopMaintOnce.Do(func() { close(g.stopMaintCh) })
 	g.maintWG.Wait()
 
@@ -438,8 +531,10 @@ func (g *Gateway) ApplySyncEnvelope(env *apitypes.MCPConfigSyncEnvelope) error {
 	// 协调连接池与托管进程配置漂移
 	g.pool.ReconcileConfig(nextCfg)
 	g.managed.ReconcileConfig(nextCfg)
+	g.persistCatalogCache()
 	if started && nextCfg.Enabled && !g.draining.Load() {
 		g.managed.StartAlwaysOn(nextCfg)
+		g.prober.Schedule(nextCfg)
 	}
 
 	// 前缀缓存状态机：freeze_session_tools 从 true -> false 时立即取消防抖并刷新，否则走尾部防抖
@@ -454,7 +549,28 @@ func (g *Gateway) ApplySyncEnvelope(env *apitypes.MCPConfigSyncEnvelope) error {
 }
 
 func (g *Gateway) onUpstreamCatalogChanged(_ string) {
+	g.persistCatalogCache()
 	g.sessions.ScheduleReconcile()
+	g.emitStateChange()
+}
+
+func (g *Gateway) persistCatalogCache() {
+	if strings.TrimSpace(g.catalogCachePath) == "" || g.pool == nil {
+		return
+	}
+	g.catalogSaveMu.Lock()
+	defer g.catalogSaveMu.Unlock()
+	if err := saveCatalogCache(g.catalogCachePath, g.pool.CatalogSnapshot()); err != nil {
+		g.logf("persist mcp catalog cache failed: %v", err)
+	}
+}
+
+// WaitProbes 等待指定服务（为空则等待全部）的后台自动目录探测完成或 ctx 超时。
+func (g *Gateway) WaitProbes(ctx context.Context, serviceIDs []string) {
+	if g == nil || g.prober == nil {
+		return
+	}
+	g.prober.Wait(ctx, serviceIDs)
 }
 
 func (g *Gateway) maintenanceLoop() {
@@ -502,13 +618,22 @@ func (g *Gateway) Summary() *apitypes.MCPMachineSummary {
 // MachineSummary 构建挂载在心跳与机器列表上的轻量网关摘要。
 func (g *Gateway) MachineSummary() *apitypes.MCPMachineSummary {
 	cfg := g.EffectiveConfig()
+	upstreams, totalMem := g.pool.BuildUpstreamRuntimes(cfg, g.memCache)
+	sessions, pendingSync, _ := g.sessions.SnapshotActiveSessions()
+	return g.buildMachineSummary(cfg, upstreams, totalMem, len(sessions), pendingSync)
+}
+
+func (g *Gateway) buildMachineSummary(
+	cfg *EffectiveConfig,
+	upstreams []apitypes.MCPUpstreamRuntime,
+	totalMem int64,
+	activeSessions int,
+	pendingSync int,
+) *apitypes.MCPMachineSummary {
 	g.stateMu.RLock()
 	state := g.state
 	lastErr := g.lastError
 	g.stateMu.RUnlock()
-
-	upstreams, totalMem := g.pool.BuildUpstreamRuntimes(cfg, g.memCache)
-	sessions, pendingSync, _ := g.sessions.SnapshotActiveSessions()
 
 	runningUp, sleepingUp, failedUp := 0, 0, 0
 	totalTools, exposedTools, estTokens := 0, 0, 0
@@ -545,7 +670,7 @@ func (g *Gateway) MachineSummary() *apitypes.MCPMachineSummary {
 		ConfigVersion:       ver,
 		ConfigHash:          hash,
 		PendingSyncSessions: pendingSync,
-		ActiveSessions:      len(sessions),
+		ActiveSessions:      activeSessions,
 		InFlightCalls:       int(g.inFlightCalls.Load()),
 		UpstreamCount:       len(upstreams),
 		RunningUpstreams:    runningUp,
@@ -563,9 +688,10 @@ func (g *Gateway) MachineSummary() *apitypes.MCPMachineSummary {
 // BuildReport 组装上报给中心服务端 POST /api/v1/mcp/report 的完整运行态与待确认调用摘要。
 func (g *Gateway) BuildReport() apitypes.MCPGatewayReportRequest {
 	cfg := g.EffectiveConfig()
-	upstreams, _ := g.pool.BuildUpstreamRuntimes(cfg, g.memCache)
-	sessions, _, _ := g.sessions.SnapshotActiveSessions()
-	summary := g.MachineSummary()
+	g.refreshAllSessionLinks(cfg)
+	upstreams, totalMem := g.pool.BuildUpstreamRuntimes(cfg, g.memCache)
+	sessions, pendingSync, _ := g.sessions.SnapshotActiveSessions()
+	summary := g.buildMachineSummary(cfg, upstreams, totalMem, len(sessions), pendingSync)
 	pendingCalls := g.calls.PeekPendingSummaries(200)
 
 	return apitypes.MCPGatewayReportRequest{
@@ -578,6 +704,27 @@ func (g *Gateway) BuildReport() apitypes.MCPGatewayReportRequest {
 		ActiveSessions: sessions,
 		Calls:          pendingCalls,
 	}
+}
+
+func (g *Gateway) agentSessionCandidates() []AgentSessionCandidate {
+	if g == nil || g.opts.AgentSessionProvider == nil {
+		return nil
+	}
+	return g.opts.AgentSessionProvider()
+}
+
+func (g *Gateway) resolveAgentSessionLink(req SessionLinkRequest) SessionLinkResult {
+	if strings.TrimSpace(req.ExplicitSessionID) == "" && g.opts.AgentSessionProvider == nil {
+		return SessionLinkResult{}
+	}
+	return MatchAgentSession(req, g.agentSessionCandidates())
+}
+
+func (g *Gateway) refreshAllSessionLinks(cfg *EffectiveConfig) {
+	if g == nil || g.sessions == nil || g.opts.AgentSessionProvider == nil {
+		return
+	}
+	g.sessions.RefreshSessionLinks(cfg, g.agentSessionCandidates())
 }
 
 // AckReportedCalls 确认前 count 条调用摘要已被中心服务端接收，将其移出待发送队列。

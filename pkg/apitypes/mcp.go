@@ -414,13 +414,76 @@ type MCPUpstreamOverride struct {
 	ManagedReadyURL *string           `json:"managed_ready_url,omitempty"`
 }
 
-// MCPDeviceOverride 描述单台设备上的本机差异配置（端口、开关、工作区路径映射、模板覆写及设备专属本地服务）。
+// 设备网关网络代理模式枚举。
+const (
+	MCPProxyModeSystem = "system" // 跟随设备系统/环境变量代理（默认）
+	MCPProxyModeCustom = "custom" // 使用手动指定的代理地址
+	MCPProxyModeDirect = "direct" // 强制直连，不走代理
+)
+
+// NormalizeMCPProxyMode 规范化代理模式字符串，空值默认回落为 system。
+func NormalizeMCPProxyMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", MCPProxyModeSystem:
+		return MCPProxyModeSystem
+	case MCPProxyModeCustom:
+		return MCPProxyModeCustom
+	case MCPProxyModeDirect:
+		return MCPProxyModeDirect
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// ValidMCPProxyMode 判断是否为受支持的代理模式。
+func ValidMCPProxyMode(raw string) bool {
+	switch NormalizeMCPProxyMode(raw) {
+	case MCPProxyModeSystem, MCPProxyModeCustom, MCPProxyModeDirect:
+		return true
+	default:
+		return false
+	}
+}
+
+// MCPProxyConfig 描述单台设备上本地 MCP 网关的网络代理策略。
+type MCPProxyConfig struct {
+	Mode    string `json:"mode,omitempty"`     // system | custom | direct（默认 system）
+	URL     string `json:"url,omitempty"`      // 自定义代理地址（http/https/socks5/socks5h）
+	NoProxy string `json:"no_proxy,omitempty"` // 逗号分隔的直连白名单
+}
+
+// MCPDetectedProxyInfo 描述从目标设备操作系统与环境变量中探测到的当前代理配置。
+type MCPDetectedProxyInfo struct {
+	Detected bool   `json:"detected"`
+	Source   string `json:"source,omitempty"` // env | windows_registry | macos_scutil | gnome_gsettings | kde_kioslaverc | none
+	URL      string `json:"url,omitempty"`    // 主要代理地址（已脱敏凭据）
+	HTTPURL  string `json:"http_url,omitempty"`
+	HTTPSURL string `json:"https_url,omitempty"`
+	SOCKSURL string `json:"socks_url,omitempty"`
+	NoProxy  string `json:"no_proxy,omitempty"`
+}
+
+// MCPProxyTestResult 是远程命令 mcp_test_proxy 返回的代理连通性探测结果。
+type MCPProxyTestResult struct {
+	OK             bool                 `json:"ok"`
+	Mode           string               `json:"mode"`
+	TargetURL      string               `json:"target_url"`
+	EffectiveProxy string               `json:"effective_proxy,omitempty"`
+	ProxySource    string               `json:"proxy_source,omitempty"`
+	StatusCode     int                  `json:"status_code,omitempty"`
+	LatencyMs      int64                `json:"latency_ms"`
+	Error          string               `json:"error,omitempty"`
+	SystemProxy    MCPDetectedProxyInfo `json:"system_proxy"`
+}
+
+// MCPDeviceOverride 描述单台设备上的本机差异配置（端口、开关、代理、工作区路径映射、模板覆写及设备专属本地服务）。
 type MCPDeviceOverride struct {
 	MachineID         string                         `json:"machine_id"`
 	Enabled           *bool                          `json:"enabled,omitempty"`
 	ListenHost        string                         `json:"listen_host,omitempty"` // 仅允许回环地址 127.0.0.1 或 ::1
 	ListenPort        *int                           `json:"listen_port,omitempty"`
 	ServerKey         string                         `json:"server_key,omitempty"`
+	Proxy             *MCPProxyConfig                `json:"proxy,omitempty"`              // 本机网关网络代理策略
 	ProjectRoots      map[string]string              `json:"project_roots,omitempty"`      // project_id -> 本机工作区绝对路径
 	UpstreamOverrides map[string]MCPUpstreamOverride `json:"upstream_overrides,omitempty"` // service_id (<scope>/<id>) -> 覆写项
 	LocalUpstreams    []MCPUpstreamTemplate          `json:"local_upstreams,omitempty"`    // 仅本设备生效的本地服务
@@ -622,22 +685,33 @@ type MCPUpstreamRuntime struct {
 	Tools                   []MCPCatalogToolItem      `json:"tools,omitempty"`
 }
 
+const (
+	MCPLinkConfidenceExact    = "exact"
+	MCPLinkConfidenceInferred = "inferred"
+)
+
 // MCPActiveSession 描述连接到本地网关的单个 MCP 客户端会话。
 type MCPActiveSession struct {
-	SessionID     string    `json:"session_id"`
-	ClientName    string    `json:"client_name"`
-	ClientKind    string    `json:"client_kind,omitempty"`
-	TokenName     string    `json:"token_name,omitempty"`
-	TokenSuffix   string    `json:"token_suffix,omitempty"`
-	Color         string    `json:"color,omitempty"`
-	ProjectID     string    `json:"project_id,omitempty"`
-	AutoMode      bool      `json:"auto_mode"`
-	PendingSync   bool      `json:"pending_sync"`
-	ConfigVersion int64     `json:"config_version,omitempty"`
-	InFlightCalls int       `json:"in_flight_calls,omitempty"`
-	ToolCount     int       `json:"tool_count,omitempty"`
-	ConnectedAt   time.Time `json:"connected_at"`
-	LastActiveAt  time.Time `json:"last_active_at"`
+	SessionID         string    `json:"session_id"`
+	ClientName        string    `json:"client_name"`
+	ClientKind        string    `json:"client_kind,omitempty"`
+	TokenName         string    `json:"token_name,omitempty"`
+	TokenSuffix       string    `json:"token_suffix,omitempty"`
+	Color             string    `json:"color,omitempty"`
+	ProjectID         string    `json:"project_id,omitempty"`
+	AutoMode          bool      `json:"auto_mode"`
+	PendingSync       bool      `json:"pending_sync"`
+	ConfigVersion     int64     `json:"config_version,omitempty"`
+	InFlightCalls     int       `json:"in_flight_calls,omitempty"`
+	ToolCount         int       `json:"tool_count,omitempty"`
+	ConnectedAt       time.Time `json:"connected_at"`
+	LastActiveAt      time.Time `json:"last_active_at"`
+	AgentSessionID    string    `json:"agent_session_id,omitempty"`    // 关联的监控代理会话 ID
+	AgentSessionName  string    `json:"agent_session_name,omitempty"`  // 关联的监控会话标题快照
+	AgentSessionState string    `json:"agent_session_state,omitempty"` // 关联的监控会话实时状态（working/done/confirm/idle）
+	AgentSlug         string    `json:"agent_slug,omitempty"`          // 关联的监控代理标识（如 claude/antigravity/codex）
+	AgentSessionCwd   string    `json:"agent_session_cwd,omitempty"`   // 关联的监控会话工作目录
+	LinkConfidence    string    `json:"link_confidence,omitempty"`     // exact | inferred
 }
 
 // MCPGatewayReportRequest 是监测端向中心服务端 POST /api/v1/mcp/report 上报的运行态与紧凑调用摘要。
@@ -1141,6 +1215,10 @@ type MCPCommandPayload struct {
 	IncludeAlwaysOn bool     `json:"include_always_on,omitempty"`
 	SessionIDs      []string `json:"session_ids,omitempty"` // 空表示同步所有待更新会话
 	TargetVersion   int64    `json:"target_version,omitempty"`
+
+	// 设备网络代理检测与连通性测试参数
+	Proxy   *MCPProxyConfig `json:"proxy,omitempty"`
+	TestURL string          `json:"test_url,omitempty"`
 }
 
 // WSMCPConfigUpdatedPayload 通过 WebSocket 广播或定向通知配置版本变更。
@@ -1163,4 +1241,46 @@ type WSMCPCallsUpdatedPayload struct {
 	MachineID string    `json:"machine_id"`
 	Accepted  int       `json:"accepted"`
 	At        time.Time `json:"at"`
+}
+
+const (
+	MCPLiveCallPhaseStarted  = "started"
+	MCPLiveCallPhaseFinished = "finished"
+)
+
+// WSMCPLiveWatchPayload 服务端向监测端按需下发实时路由推流开关（仅在实时路由页打开时开启）。
+type WSMCPLiveWatchPayload struct {
+	MachineID string    `json:"machine_id"`
+	Active    bool      `json:"active"`
+	At        time.Time `json:"at"`
+}
+
+// MCPLiveCallEvent 描述单次工具调用在本地网关上的实时流转事件（开始执行 / 执行完成）。
+type MCPLiveCallEvent struct {
+	CallID           string    `json:"call_id"`
+	MachineID        string    `json:"machine_id"`
+	MachineName      string    `json:"machine_name,omitempty"`
+	SessionID        string    `json:"session_id,omitempty"`
+	AgentSessionID   string    `json:"agent_session_id,omitempty"`
+	ClientName       string    `json:"client_name,omitempty"`
+	ClientKind       string    `json:"client_kind,omitempty"`
+	TokenName        string    `json:"token_name,omitempty"`
+	ProjectID        string    `json:"project_id,omitempty"`
+	UpstreamID       string    `json:"upstream_id"`
+	ServiceID        string    `json:"service_id"`
+	ToolName         string    `json:"tool_name"`
+	OriginalToolName string    `json:"original_tool_name,omitempty"`
+	Phase            string    `json:"phase"`            // started | finished
+	Status           string    `json:"status,omitempty"` // ok | tool_error | failed | blocked | cancelled
+	DurationMs       int64     `json:"duration_ms,omitempty"`
+	ErrorSummary     string    `json:"error_summary,omitempty"`
+	StartedAt        time.Time `json:"started_at"`
+	At               time.Time `json:"at"`
+}
+
+// WSMCPLiveSnapshotPayload 实时路由订阅建连时同步当前仍在执行中的工具调用列表。
+type WSMCPLiveSnapshotPayload struct {
+	MachineID string             `json:"machine_id"`
+	InFlight  []MCPLiveCallEvent `json:"in_flight"`
+	At        time.Time          `json:"at"`
 }

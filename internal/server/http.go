@@ -77,6 +77,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/sprout/reset", s.requireAuth(s.handleSproutReset))
 	mux.HandleFunc("/api/v1/sprout/profile", s.requireAuth(s.handleSproutProfile))
 	mux.HandleFunc("/api/v1/sprout/notes/", s.requireAuth(s.handleSproutDayNote))
+	mux.HandleFunc("/api/v1/mcp/live/ws", s.handleMCPLiveWS)
 	mux.HandleFunc("/api/v1/mcp/", s.requireAuth(s.handleMCP))
 	mux.HandleFunc("/api/v1/ws", s.handleWS)
 	mux.HandleFunc("/api/v1/monitor/ws", s.handleMonitorWS)
@@ -1234,12 +1235,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	configureClientWSKeepalive(c)
 	s.Hub.Add(c)
 	defer s.Hub.Remove(c)
 	for {
 		if _, _, err := c.ReadMessage(); err != nil {
 			return
 		}
+		_ = c.SetReadDeadline(time.Now().Add(wsReadTimeout))
 	}
 }
 
@@ -1279,6 +1282,9 @@ func (s *Server) handleMonitorWS(w http.ResponseWriter, r *http.Request) {
 
 	// Deliver any queued work immediately on connect.
 	s.notifyMonitorCommands(machineID)
+	if s.Hub.HasMCPLiveWatchers(machineID) {
+		s.notifyMonitorMCPLiveWatch(machineID, true)
+	}
 
 	// Keepalive: monitor sends WebSocket pings; reset deadline on any frame.
 	_ = c.SetReadDeadline(time.Now().Add(90 * time.Second))
@@ -1292,11 +1298,13 @@ func (s *Server) handleMonitorWS(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	for {
-		if _, _, err := c.ReadMessage(); err != nil {
+		_, data, err := c.ReadMessage()
+		if err != nil {
 			s.log().Info("监控端命令通道断开", "设备标识", machineID)
 			return
 		}
 		_ = c.SetReadDeadline(time.Now().Add(90 * time.Second))
+		s.handleMonitorWSMessage(machineID, data)
 	}
 }
 

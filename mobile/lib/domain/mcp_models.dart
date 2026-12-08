@@ -69,6 +69,9 @@ const kMCPCallStatusFailed = 'failed';
 const kMCPCallStatusBlocked = 'blocked';
 const kMCPCallStatusCancelled = 'cancelled';
 
+const kMCPLiveCallPhaseStarted = 'started';
+const kMCPLiveCallPhaseFinished = 'finished';
+
 const kMCPSnapshotKindApply = 'apply';
 const kMCPSnapshotKindPreRestore = 'pre_restore';
 
@@ -197,7 +200,7 @@ String mcpLifecycleStateLabel(String state) {
     case kMCPLifecycleRunning:
       return '运行中';
     case kMCPLifecycleSleeping:
-      return '休眠中';
+      return '已休眠';
     case kMCPLifecycleStarting:
       return '启动中';
     case kMCPLifecycleStopping:
@@ -859,6 +862,172 @@ class MCPUpstreamOverride {
       };
 }
 
+const String kMCPProxyModeSystem = 'system';
+const String kMCPProxyModeCustom = 'custom';
+const String kMCPProxyModeDirect = 'direct';
+
+const String kMCPDefaultProxyTestUrl = 'https://mcp.context7.com';
+
+/// 遮蔽代理地址中的用户名密码，避免明文凭据展示到界面。
+String redactMcpProxyUrl(String raw) {
+  final s = raw.trim();
+  if (s.isEmpty) return '';
+  final uri = Uri.tryParse(s);
+  if (uri == null || uri.userInfo.isEmpty) return s;
+  final userParts = uri.userInfo.split(':');
+  final maskedUser = userParts.length >= 2 && userParts.first.isNotEmpty
+      ? '${userParts.first}:***'
+      : '***';
+  final hostPort = uri.hasPort ? '${uri.host}:${uri.port}' : uri.host;
+  final path = uri.path;
+  final query = uri.hasQuery ? '?${uri.query}' : '';
+  return '${uri.scheme}://$maskedUser@$hostPort$path$query';
+}
+
+/// 将代理来源代码转为中文说明。
+String mcpProxySourceLabel(String source) {
+  switch (source.trim().toLowerCase()) {
+    case 'env':
+      return '环境变量';
+    case 'windows_registry':
+      return 'Windows 系统代理';
+    case 'macos_scutil':
+      return 'macOS 系统代理';
+    case 'gnome_gsettings':
+      return 'GNOME 系统代理';
+    case 'kde_kioslaverc':
+      return 'KDE 系统代理';
+    case 'custom':
+      return '自定义代理';
+    case 'direct':
+      return '直连';
+    default:
+      return '未设置';
+  }
+}
+
+class MCPProxyConfig {
+  const MCPProxyConfig({
+    this.mode = kMCPProxyModeSystem,
+    this.url = '',
+    this.noProxy = '',
+  });
+
+  final String mode;
+  final String url;
+  final String noProxy;
+
+  String get normalizedMode {
+    switch (mode.trim().toLowerCase()) {
+      case kMCPProxyModeCustom:
+        return kMCPProxyModeCustom;
+      case kMCPProxyModeDirect:
+        return kMCPProxyModeDirect;
+      default:
+        return kMCPProxyModeSystem;
+    }
+  }
+
+  factory MCPProxyConfig.fromJson(Map<String, dynamic> json) {
+    return MCPProxyConfig(
+      mode: _str(json['mode'], kMCPProxyModeSystem),
+      url: _str(json['url']),
+      noProxy: _str(json['no_proxy']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'mode': normalizedMode,
+        if (url.trim().isNotEmpty) 'url': url.trim(),
+        if (noProxy.trim().isNotEmpty) 'no_proxy': noProxy.trim(),
+      };
+
+  MCPProxyConfig copyWith({
+    String? mode,
+    String? url,
+    String? noProxy,
+  }) {
+    return MCPProxyConfig(
+      mode: mode ?? this.mode,
+      url: url ?? this.url,
+      noProxy: noProxy ?? this.noProxy,
+    );
+  }
+}
+
+class MCPDetectedProxyInfo {
+  const MCPDetectedProxyInfo({
+    this.detected = false,
+    this.source = '',
+    this.url = '',
+    this.httpUrl = '',
+    this.httpsUrl = '',
+    this.socksUrl = '',
+    this.noProxy = '',
+  });
+
+  final bool detected;
+  final String source;
+  final String url;
+  final String httpUrl;
+  final String httpsUrl;
+  final String socksUrl;
+  final String noProxy;
+
+  factory MCPDetectedProxyInfo.fromJson(Map<String, dynamic> json) {
+    return MCPDetectedProxyInfo(
+      detected: json['detected'] == true,
+      source: _str(json['source']),
+      url: _str(json['url']),
+      httpUrl: _str(json['http_url']),
+      httpsUrl: _str(json['https_url']),
+      socksUrl: _str(json['socks_url']),
+      noProxy: _str(json['no_proxy']),
+    );
+  }
+}
+
+class MCPProxyTestResult {
+  const MCPProxyTestResult({
+    this.ok = false,
+    this.mode = kMCPProxyModeSystem,
+    this.targetUrl = kMCPDefaultProxyTestUrl,
+    this.effectiveProxy = '',
+    this.proxySource = '',
+    this.statusCode = 0,
+    this.latencyMs = 0,
+    this.error = '',
+    this.systemProxy = const MCPDetectedProxyInfo(),
+  });
+
+  final bool ok;
+  final String mode;
+  final String targetUrl;
+  final String effectiveProxy;
+  final String proxySource;
+  final int statusCode;
+  final int latencyMs;
+  final String error;
+  final MCPDetectedProxyInfo systemProxy;
+
+  factory MCPProxyTestResult.fromJson(Map<String, dynamic> json) {
+    final rawSys = json['system_proxy'];
+    return MCPProxyTestResult(
+      ok: json['ok'] == true,
+      mode: _str(json['mode'], kMCPProxyModeSystem),
+      targetUrl: _str(json['target_url'], kMCPDefaultProxyTestUrl),
+      effectiveProxy: _str(json['effective_proxy']),
+      proxySource: _str(json['proxy_source']),
+      statusCode: _int(json['status_code']),
+      latencyMs: _int(json['latency_ms']),
+      error: _str(json['error']),
+      systemProxy: rawSys is Map
+          ? MCPDetectedProxyInfo.fromJson(rawSys.cast<String, dynamic>())
+          : const MCPDetectedProxyInfo(),
+    );
+  }
+}
+
 class MCPDeviceOverride {
   const MCPDeviceOverride({
     required this.machineId,
@@ -866,6 +1035,7 @@ class MCPDeviceOverride {
     this.listenHost = '',
     this.listenPort,
     this.serverKey = '',
+    this.proxy,
     this.projectRoots = const {},
     this.upstreamOverrides = const {},
     this.localUpstreams = const [],
@@ -877,6 +1047,7 @@ class MCPDeviceOverride {
   final String listenHost;
   final int? listenPort;
   final String serverKey;
+  final MCPProxyConfig? proxy;
   final Map<String, String> projectRoots;
   final Map<String, MCPUpstreamOverride> upstreamOverrides;
   final List<MCPUpstreamTemplate> localUpstreams;
@@ -894,12 +1065,16 @@ class MCPDeviceOverride {
       });
     }
     final rawLocals = json['local_upstreams'];
+    final rawProxy = json['proxy'];
     return MCPDeviceOverride(
       machineId: _str(json['machine_id']),
       enabled: json['enabled'] is bool ? json['enabled'] as bool : null,
       listenHost: _str(json['listen_host']),
       listenPort: _nullableInt(json['listen_port']),
       serverKey: _str(json['server_key']),
+      proxy: rawProxy is Map
+          ? MCPProxyConfig.fromJson(rawProxy.cast<String, dynamic>())
+          : null,
       projectRoots: _strMap(json['project_roots']),
       upstreamOverrides: overrides,
       localUpstreams: rawLocals is List
@@ -919,6 +1094,7 @@ class MCPDeviceOverride {
         if (listenHost.isNotEmpty) 'listen_host': listenHost,
         if (listenPort != null) 'listen_port': listenPort,
         if (serverKey.isNotEmpty) 'server_key': serverKey,
+        if (proxy != null) 'proxy': proxy!.toJson(),
         if (projectRoots.isNotEmpty) 'project_roots': projectRoots,
         if (upstreamOverrides.isNotEmpty)
           'upstream_overrides': {
@@ -936,6 +1112,8 @@ class MCPDeviceOverride {
     int? listenPort,
     bool clearListenPort = false,
     String? serverKey,
+    MCPProxyConfig? proxy,
+    bool clearProxy = false,
     Map<String, String>? projectRoots,
     Map<String, MCPUpstreamOverride>? upstreamOverrides,
     List<MCPUpstreamTemplate>? localUpstreams,
@@ -947,6 +1125,7 @@ class MCPDeviceOverride {
       listenHost: listenHost ?? this.listenHost,
       listenPort: clearListenPort ? null : (listenPort ?? this.listenPort),
       serverKey: serverKey ?? this.serverKey,
+      proxy: clearProxy ? null : (proxy ?? this.proxy),
       projectRoots: projectRoots ?? this.projectRoots,
       upstreamOverrides: upstreamOverrides ?? this.upstreamOverrides,
       localUpstreams: localUpstreams ?? this.localUpstreams,
@@ -1642,6 +1821,9 @@ class MCPUpstreamRuntime {
   }
 }
 
+const String kMCPLinkConfidenceExact = 'exact';
+const String kMCPLinkConfidenceInferred = 'inferred';
+
 class MCPActiveSession {
   const MCPActiveSession({
     required this.sessionId,
@@ -1658,6 +1840,12 @@ class MCPActiveSession {
     this.toolCount = 0,
     this.connectedAt,
     this.lastActiveAt,
+    this.agentSessionId = '',
+    this.agentSessionName = '',
+    this.agentSessionState = '',
+    this.agentSlug = '',
+    this.agentSessionCwd = '',
+    this.linkConfidence = '',
   });
 
   final String sessionId;
@@ -1674,6 +1862,14 @@ class MCPActiveSession {
   final int toolCount;
   final DateTime? connectedAt;
   final DateTime? lastActiveAt;
+  final String agentSessionId;
+  final String agentSessionName;
+  final String agentSessionState;
+  final String agentSlug;
+  final String agentSessionCwd;
+  final String linkConfidence;
+
+  bool get hasLinkedAgentSession => agentSessionId.isNotEmpty;
 
   factory MCPActiveSession.fromJson(Map<String, dynamic> json) {
     return MCPActiveSession(
@@ -1691,6 +1887,12 @@ class MCPActiveSession {
       toolCount: _int(json['tool_count']),
       connectedAt: _parseTime(json['connected_at']),
       lastActiveAt: _parseTime(json['last_active_at']),
+      agentSessionId: _str(json['agent_session_id']),
+      agentSessionName: _str(json['agent_session_name']),
+      agentSessionState: _str(json['agent_session_state']),
+      agentSlug: _str(json['agent_slug']),
+      agentSessionCwd: _str(json['agent_session_cwd']),
+      linkConfidence: _str(json['link_confidence']),
     );
   }
 }
@@ -2873,6 +3075,8 @@ class MCPCommandPayload {
     this.includeAlwaysOn = false,
     this.sessionIds = const [],
     this.targetVersion = 0,
+    this.proxy,
+    this.testUrl = '',
   });
 
   final String serviceId;
@@ -2900,6 +3104,8 @@ class MCPCommandPayload {
   final bool includeAlwaysOn;
   final List<String> sessionIds;
   final int targetVersion;
+  final MCPProxyConfig? proxy;
+  final String testUrl;
 
   Map<String, dynamic> toJson() => {
         if (serviceId.isNotEmpty) 'service_id': serviceId,
@@ -2928,6 +3134,8 @@ class MCPCommandPayload {
         if (includeAlwaysOn) 'include_always_on': includeAlwaysOn,
         if (sessionIds.isNotEmpty) 'session_ids': sessionIds,
         if (targetVersion > 0) 'target_version': targetVersion,
+        if (proxy != null) 'proxy': proxy!.toJson(),
+        if (testUrl.trim().isNotEmpty) 'test_url': testUrl.trim(),
       };
 
   /// 包装成 `CommandPayload` 外层 `{mcp: ...}` 结构。
@@ -2943,6 +3151,102 @@ String prettyFormatMcpJson(String raw) {
     return const JsonEncoder.withIndent('  ').convert(decoded);
   } catch (_) {
     return trimmed;
+  }
+}
+
+/// 实时路由页按需 WebSocket 推送的单次工具调用生命周期事件（开始执行 / 执行完成）。
+class MCPLiveCallEvent {
+  const MCPLiveCallEvent({
+    required this.callId,
+    required this.machineId,
+    this.machineName = '',
+    this.sessionId = '',
+    this.agentSessionId = '',
+    this.clientName = '',
+    this.clientKind = '',
+    this.tokenName = '',
+    this.projectId = '',
+    required this.upstreamId,
+    required this.serviceId,
+    required this.toolName,
+    this.originalToolName = '',
+    required this.phase,
+    this.status = '',
+    this.durationMs = 0,
+    this.errorSummary = '',
+    this.startedAt,
+    this.at,
+  });
+
+  final String callId;
+  final String machineId;
+  final String machineName;
+  final String sessionId;
+  final String agentSessionId;
+  final String clientName;
+  final String clientKind;
+  final String tokenName;
+  final String projectId;
+  final String upstreamId;
+  final String serviceId;
+  final String toolName;
+  final String originalToolName;
+  final String phase;
+  final String status;
+  final int durationMs;
+  final String errorSummary;
+  final DateTime? startedAt;
+  final DateTime? at;
+
+  bool get isStarted => phase == kMCPLiveCallPhaseStarted;
+  bool get isFinished => phase == kMCPLiveCallPhaseFinished;
+
+  factory MCPLiveCallEvent.fromJson(Map<String, dynamic> json) {
+    return MCPLiveCallEvent(
+      callId: _str(json['call_id']),
+      machineId: _str(json['machine_id']),
+      machineName: _str(json['machine_name']),
+      sessionId: _str(json['session_id']),
+      agentSessionId: _str(json['agent_session_id']),
+      clientName: _str(json['client_name']),
+      clientKind: _str(json['client_kind']),
+      tokenName: _str(json['token_name']),
+      projectId: _str(json['project_id']),
+      upstreamId: _str(json['upstream_id']),
+      serviceId: _str(json['service_id']),
+      toolName: _str(json['tool_name']),
+      originalToolName: _str(json['original_tool_name']),
+      phase: _str(json['phase'], kMCPLiveCallPhaseStarted),
+      status: _str(json['status']),
+      durationMs: _int(json['duration_ms']),
+      errorSummary: _str(json['error_summary']),
+      startedAt: _parseTime(json['started_at']),
+      at: _parseTime(json['at']),
+    );
+  }
+
+  /// 将完成态实时事件转为调用摘要，便于即时更新底部轨迹条与脉冲动效。
+  MCPCallSummary toCallSummary() {
+    return MCPCallSummary(
+      callId: callId,
+      machineId: machineId,
+      machineName: machineName,
+      sessionId: sessionId,
+      agentSessionId: agentSessionId,
+      clientName: clientName,
+      clientKind: clientKind,
+      tokenName: tokenName,
+      projectId: projectId,
+      upstreamId: upstreamId,
+      serviceId: serviceId,
+      toolName: toolName,
+      originalToolName: originalToolName,
+      status: status.isEmpty ? kMCPCallStatusOK : status,
+      durationMs: durationMs,
+      errorSummary: errorSummary,
+      hasDetail: true,
+      occurredAt: startedAt ?? at ?? DateTime.now(),
+    );
   }
 }
 

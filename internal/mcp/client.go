@@ -28,14 +28,14 @@ type CatalogTool struct {
 
 // UpstreamCatalog 缓存单个上游服务的探测工具列表与元数据。
 type UpstreamCatalog struct {
-	ServiceID     string
-	ServerName    string
-	ServerVersion string
-	Instructions  string
-	Tools         []CatalogTool
-	FetchedAt     time.Time
-	Fingerprint   string
-	LastError     string
+	ServiceID     string        `json:"service_id"`
+	ServerName    string        `json:"server_name,omitempty"`
+	ServerVersion string        `json:"server_version,omitempty"`
+	Instructions  string        `json:"instructions,omitempty"`
+	Tools         []CatalogTool `json:"tools,omitempty"`
+	FetchedAt     time.Time     `json:"fetched_at,omitempty"`
+	Fingerprint   string        `json:"fingerprint,omitempty"`
+	LastError     string        `json:"-"`
 }
 
 // RawCallToolResult 保留上游 tools/call 的完整内容块与可选 structuredContent。

@@ -237,6 +237,7 @@ func main() {
 
 	// 内嵌原生 MCP 网关（仅在常驻监测模式下启动，-print-sessions/-once/-self-check/-version 绝不启动）。
 	mcpCtrl := monitor.NewMCPController(cfg, rep, logger)
+	mcpCtrl.SetStateEngine(engine)
 	rep.MCPGatewaySummary = mcpCtrl.MachineSummary
 	if err := mcpCtrl.Start(ctx); err != nil {
 		logger.Warn("本地 MCP 网关初始化降级", "错误", err)

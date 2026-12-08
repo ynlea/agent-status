@@ -1429,3 +1429,211 @@ func TestVerifierRegressionStructuredContentSecretsAndAliasedTestTool(t *testing
 		}
 	}
 }
+
+func TestGatewayAutoMountOnInitializeReconnectAndFallback(t *testing.T) {
+	srvAlpha := startMockStreamableHTTPUpstream(t, "", "proja-alpha")
+	defer srvAlpha.Close()
+	srvSharedA := startMockStreamableHTTPUpstream(t, "", "proja-shared")
+	defer srvSharedA.Close()
+	srvBeta := startMockStreamableHTTPUpstream(t, "", "projb-beta")
+	defer srvBeta.Close()
+	srvSharedB := startMockStreamableHTTPUpstream(t, "", "projb-shared")
+	defer srvSharedB.Close()
+
+	gwPort := reserveFreeLoopbackPort(t)
+	tok := "qy_ent_44444444444444444444444444444444"
+	s := apitypes.DefaultMCPGatewaySettings()
+	s.DefaultListenPort = gwPort
+
+	env := &apitypes.MCPConfigSyncEnvelope{
+		Version:   1,
+		MachineID: "auto-mount-host",
+		Settings:  s,
+		Projects: []apitypes.MCPProject{
+			{
+				ID:   "proj-a",
+				Name: "Project A",
+				Upstreams: []apitypes.MCPUpstreamTemplate{
+					{ID: "alpha", Scope: "proj-a", Transport: apitypes.MCPTransportStreamableHTTP, URL: srvAlpha.URL, Enabled: true},
+					{ID: "shared", Scope: "proj-a", Transport: apitypes.MCPTransportStreamableHTTP, URL: srvSharedA.URL, Enabled: true},
+				},
+			},
+			{
+				ID:   "proj-b",
+				Name: "Project B",
+				Upstreams: []apitypes.MCPUpstreamTemplate{
+					{ID: "beta", Scope: "proj-b", Transport: apitypes.MCPTransportStreamableHTTP, URL: srvBeta.URL, Enabled: true},
+					{ID: "shared", Scope: "proj-b", Transport: apitypes.MCPTransportStreamableHTTP, URL: srvSharedB.URL, Enabled: true},
+				},
+			},
+		},
+		EntryTokens: []apitypes.MCPEntryToken{
+			{ID: "t1", Name: "default", Token: tok, IsDefault: true},
+		},
+		DeviceOverride: apitypes.MCPDeviceOverride{
+			ProjectRoots: map[string]string{
+				"proj-a": "/work/proj-a",
+				"proj-b": "/work/proj-b",
+			},
+		},
+	}
+
+	var mu sync.RWMutex
+	mockPeerCwd := "/work/proj-a/subdir"
+	var mockCandidates []AgentSessionCandidate
+
+	gw := NewGateway(GatewayOptions{
+		MachineID:        "auto-mount-host",
+		DataDir:          t.TempDir(),
+		DisableAutoProbe: true,
+		InitialEnvelope:  env,
+		PeerPIDResolver: func(_, _ string) (int, []int) {
+			return 5100, []int{5100, 5000}
+		},
+		PeerCwdResolver: func(pid int) string {
+			mu.RLock()
+			defer mu.RUnlock()
+			if pid == 5100 {
+				return mockPeerCwd
+			}
+			return ""
+		},
+		AgentSessionProvider: func() []AgentSessionCandidate {
+			mu.RLock()
+			defer mu.RUnlock()
+			return append([]AgentSessionCandidate(nil), mockCandidates...)
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := gw.Start(ctx); err != nil {
+		t.Fatalf("gw.Start: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = gw.DrainAndStop(stopCtx)
+	}()
+
+	for _, sid := range []string{"proj-a/alpha", "proj-a/shared", "proj-b/beta", "proj-b/shared"} {
+		if pr := gw.TestUpstream(ctx, sid, 5*time.Second); !pr.OK {
+			t.Fatalf("TestUpstream(%s) failed: %+v", sid, pr)
+		}
+	}
+
+	baseURL := gw.EndpointURL()
+
+	// 1. 首次建连与断线重连：客户端进程 cwd 位于 proj-a 子目录，握手后无需手动 use_project 即可直调项目工具
+	for _, attempt := range []string{"initial", "reconnect"} {
+		cli := connectGoMCPClient(t, baseURL, tok, "pi-client", nil)
+		if !strings.Contains(cli.GetServerInstructions(), "Active project auto-mounted for this session: proj-a") {
+			t.Fatalf("[%s] expected auto-mount notice in instructions, got: %s", attempt, cli.GetServerInstructions())
+		}
+		list, err := cli.ListTools(ctx)
+		if err != nil {
+			t.Fatalf("[%s] ListTools: %v", attempt, err)
+		}
+		joined := strings.Join(toolNamesFromList(list), ",")
+		if !strings.Contains(joined, "alpha__query_items") || !strings.Contains(joined, "shared__query_items") || strings.Contains(joined, "beta__query_items") {
+			t.Fatalf("[%s] unexpected auto-mounted tools: %s", attempt, joined)
+		}
+		callRes, err := cli.CallTool(ctx, protocol.NewCallToolRequest("alpha__query_items", map[string]any{"q": attempt}))
+		if err != nil || callRes.IsError || firstText(callRes) != "http-proja-alpha:query_items:"+attempt {
+			t.Fatalf("[%s] direct project tool call failed: err=%v res=%+v text=%q", attempt, err, callRes, firstText(callRes))
+		}
+		if attempt == "reconnect" {
+			// 仍允许显式传 "" 卸载回全局模式
+			unmountRes, err := cli.CallTool(ctx, protocol.NewCallToolRequest(apitypes.MCPMetaToolUseProject, map[string]any{"project": ""}))
+			if err != nil || unmountRes.IsError {
+				t.Fatalf("unmount failed: err=%v res=%+v", err, unmountRes)
+			}
+			afterUnmount, err := cli.ListTools(ctx)
+			if err != nil {
+				t.Fatalf("ListTools after unmount: %v", err)
+			}
+			if got := toolNamesFromList(afterUnmount); len(got) != 2 {
+				t.Fatalf("expected only 2 meta-tools after unmount, got %v", got)
+			}
+		}
+		_ = cli.Close()
+	}
+
+	// 2. 非项目目录建连：初始保持未挂载，调用时按路径参数 / 唯一归属项目兜底自动挂载，多项目同名工具返回明确指引
+	mu.Lock()
+	mockPeerCwd = "/tmp/unrelated"
+	mu.Unlock()
+
+	cliPathFallback := connectGoMCPClient(t, baseURL, tok, "pi-client", nil)
+	defer cliPathFallback.Close()
+	listEmpty, err := cliPathFallback.ListTools(ctx)
+	if err != nil {
+		t.Fatalf("unrelated ListTools: %v", err)
+	}
+	if got := toolNamesFromList(listEmpty); len(got) != 2 {
+		t.Fatalf("unrelated cwd should stay unmounted with 2 meta-tools, got %v", got)
+	}
+
+	// 传入 project_path=/work/proj-b/src 调用两项目共有工具 shared__query_items -> 自动按路径挂载 proj-b 并执行成功
+	pathCallRes, err := cliPathFallback.CallTool(ctx, protocol.NewCallToolRequest("shared__query_items", map[string]any{
+		"q":            "from-path",
+		"project_path": "/work/proj-b/src",
+	}))
+	if err != nil || pathCallRes.IsError || firstText(pathCallRes) != "http-projb-shared:query_items:from-path" {
+		t.Fatalf("path fallback call failed: err=%v res=%+v text=%q", err, pathCallRes, firstText(pathCallRes))
+	}
+	listAfterPath, err := cliPathFallback.ListTools(ctx)
+	if err != nil {
+		t.Fatalf("ListTools after path fallback: %v", err)
+	}
+	if !strings.Contains(strings.Join(toolNamesFromList(listAfterPath), ","), "beta__query_items") {
+		t.Fatalf("expected proj-b mounted after path fallback, got %v", toolNamesFromList(listAfterPath))
+	}
+
+	// 未挂载会话通过 qingya__call_tool 调用带误拼前缀 qingya_alpha__query_items -> 自动去前缀并按唯一归属挂载 proj-a
+	cliUniqueFallback := connectGoMCPClient(t, baseURL, tok, "pi-client", nil)
+	defer cliUniqueFallback.Close()
+	uniqueRes, err := cliUniqueFallback.CallTool(ctx, protocol.NewCallToolRequest(apitypes.MCPMetaToolCallTool, map[string]any{
+		"tool":      "qingya_alpha__query_items",
+		"arguments": map[string]any{"q": "via-prefix"},
+	}))
+	if err != nil || uniqueRes.IsError || firstText(uniqueRes) != "http-proja-alpha:query_items:via-prefix" {
+		t.Fatalf("unique owner + prefix fallback failed: err=%v res=%+v text=%q", err, uniqueRes, firstText(uniqueRes))
+	}
+
+	// 未挂载会话无路径直接调用多项目同名工具 shared__query_items -> 拒绝硬猜并提示候选项目
+	cliAmbig := connectGoMCPClient(t, baseURL, tok, "pi-client", nil)
+	defer cliAmbig.Close()
+	ambigRes, err := cliAmbig.CallTool(ctx, protocol.NewCallToolRequest("shared__query_items", map[string]any{"q": "ambig"}))
+	if err != nil || !ambigRes.IsError || !strings.Contains(firstText(ambigRes), "proj-a, proj-b") {
+		t.Fatalf("expected multi-project ambiguity guidance, got err=%v isErr=%v text=%q", err, ambigRes.IsError, firstText(ambigRes))
+	}
+
+	// 3. 进程 cwd 为通用根目录 / 时，通过监控会话 working 目录自动挂载 proj-b
+	mu.Lock()
+	mockPeerCwd = "/"
+	mockCandidates = []AgentSessionCandidate{
+		{SessionID: "s-agy-b", Agent: "antigravity", DisplayName: "ProjB", State: apitypes.StateWorking, Cwd: "/work/proj-b", OwnerPID: 5100},
+	}
+	mu.Unlock()
+
+	cliDaemon := connectGoMCPClient(t, baseURL, tok, "antigravity", nil)
+	defer cliDaemon.Close()
+	daemonList, err := cliDaemon.ListTools(ctx)
+	if err != nil {
+		t.Fatalf("daemon ListTools: %v", err)
+	}
+	if !strings.Contains(strings.Join(toolNamesFromList(daemonList), ","), "beta__query_items") {
+		t.Fatalf("expected proj-b auto-mounted from linked session cwd, got %v", toolNamesFromList(daemonList))
+	}
+
+	// 4. 项目隔离模式 (?project=proj-a) 绝不跨项目自动挂载或越界调用 proj-b
+	cliIso := connectGoMCPClient(t, baseURL+"?project=proj-a", tok, "pi-client", nil)
+	defer cliIso.Close()
+	isoBlocked, err := cliIso.CallTool(ctx, protocol.NewCallToolRequest("beta__query_items", map[string]any{
+		"q":            "escape",
+		"project_path": "/work/proj-b",
+	}))
+	if err != nil || !isoBlocked.IsError {
+		t.Fatalf("isolated project session must block cross-project tool call, got err=%v res=%+v", err, isoBlocked)
+	}
+}

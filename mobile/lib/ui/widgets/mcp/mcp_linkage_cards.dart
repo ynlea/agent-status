@@ -13,6 +13,7 @@ import '../../shell/responsive_layout.dart';
 import '../common/dashboard_card.dart';
 import 'mcp_call_detail_sheet.dart';
 import 'mcp_common_widgets.dart';
+import 'mcp_session_detail_sheet.dart';
 
 /// 升级前检查设备的活跃 MCP 会话，若存在活跃会话则生成平滑排空确认提示文案。
 String mcpUpgradeDrainWarningText(List<Machine> machines) {
@@ -79,7 +80,7 @@ class DeviceMcpGatewayBadge extends ConsumerWidget {
         context,
         ref,
         machineId: machine.machineId,
-        tabIndex: 2,
+        tabIndex: kMcpTabRouting,
       ),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -141,7 +142,7 @@ class DeviceMcpGatewayCard extends ConsumerWidget {
             context,
             ref,
             machineId: machine.machineId,
-            tabIndex: 2,
+            tabIndex: kMcpTabRouting,
           );
         },
         style: TextButton.styleFrom(
@@ -192,7 +193,9 @@ class DeviceMcpGatewayCard extends ConsumerWidget {
   }
 }
 
-/// 会话详情页中的「工具调用分布」联动卡片（调用数为 0 时静默隐藏，保持页面清爽）。
+/// 会话详情页中的 MCP 网关联动卡片：
+/// - 只要关联了活跃网关连接或产生过工具调用即展示（合并在同一张卡内，避免卡片碎片化）
+/// - 0 次调用但已接入网关时展示实时连接状态与「实时路由 ›」入口；两者皆无时静默隐藏
 class SessionMcpCallsCard extends ConsumerWidget {
   const SessionMcpCallsCard({
     super.key,
@@ -211,96 +214,224 @@ class SessionMcpCallsCard extends ConsumerWidget {
       ),
     );
     final data = asyncData.valueOrNull;
-    if (data == null || !data.hasCalls) return const SizedBox.shrink();
+
+    // 同步叠加内存中已加载的实时网关快照，保证活跃连接状态即时更新
+    final gwState = ref.watch(mcpGatewayRepositoryProvider);
+    final liveDetail = gwState.detailFor(machineId);
+    final seenConnIds = <String>{};
+    final activeConnections = <MCPActiveSession>[
+      if (liveDetail != null)
+        for (final s in liveDetail.activeSessions)
+          if ((s.agentSessionId == sessionId || s.sessionId == sessionId) &&
+              seenConnIds.add(s.sessionId))
+            s,
+      for (final s in data?.activeSessions ?? const <MCPActiveSession>[])
+        if (seenConnIds.add(s.sessionId)) s,
+    ];
+
+    final hasCalls = data != null && data.hasCalls;
+    final hasActiveConnections = activeConnections.isNotEmpty;
+    if (!hasCalls && !hasActiveConnections) return const SizedBox.shrink();
 
     final c = context.qingya;
-    final counts = data.analytics.counts;
-    final groups = data.analytics.groups;
+    final counts = data?.analytics.counts ?? const MCPCallStatusCounts();
+    final groups = data?.analytics.groups ?? const <MCPAnalyticsGroup>[];
     final maxCalls = groups.fold<int>(
       1,
       (m, g) => g.callCount > m ? g.callCount : m,
     );
+    final totalTools = activeConnections.fold<int>(
+      0,
+      (best, s) => s.toolCount > best ? s.toolCount : best,
+    );
+    final machineName = liveDetail?.machineName ?? '';
+
+    void jumpToGateway(int tabIndex) {
+      final stack = QingyaDrawerStack.maybeOf(context);
+      if (stack != null) stack.closeAll();
+      navigateToMcpGateway(
+        context,
+        ref,
+        machineId: machineId,
+        tabIndex: tabIndex,
+      );
+    }
 
     return Padding(
       padding: const EdgeInsets.only(top: 14),
       child: DashboardCard(
-        title: '工具调用分布',
-        subtitle:
-            '共 ${counts.all} 次 MCP 调用 · 错误率 ${(counts.errorRate * 100).toStringAsFixed(1)}% · 均耗 ${formatDurationMs(data.analytics.avgDurationMs)}',
+        title: hasCalls ? '工具调用分布' : 'MCP 网关连接',
+        subtitle: hasCalls
+            ? [
+                if (hasActiveConnections)
+                  '${activeConnections.length} 条活跃连接',
+                '共 ${counts.all} 次 MCP 调用',
+                '错误率 ${(counts.errorRate * 100).toStringAsFixed(1)}%',
+                '均耗 ${formatDurationMs(data.analytics.avgDurationMs)}',
+              ].join(' · ')
+            : [
+                '已接入轻芽网关',
+                '${activeConnections.length} 条活跃连接',
+                if (totalTools > 0) '$totalTools 个暴露工具',
+              ].join(' · '),
         trailing: TextButton(
-          onPressed: () {
-            final stack = QingyaDrawerStack.maybeOf(context);
-            if (stack != null) stack.closeAll();
-            navigateToMcpGateway(
-              context,
-              ref,
-              machineId: machineId,
-              tabIndex: 4,
-            );
-          },
+          onPressed: () =>
+              jumpToGateway(hasCalls ? kMcpTabCalls : kMcpTabRouting),
           style: TextButton.styleFrom(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
             minimumSize: Size.zero,
           ),
-          child: const Text('网关调用 ›', style: TextStyle(fontSize: 12)),
+          child: Text(
+            hasCalls ? '网关调用 ›' : '实时路由 ›',
+            style: const TextStyle(fontSize: 12),
+          ),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            for (var i = 0; i < groups.length && i < 6; i++) ...[
-              if (i > 0) const SizedBox(height: 10),
-              _ToolBreakdownRow(
-                group: groups[i],
-                maxCalls: maxCalls,
-                color: c.chartSeries[i % c.chartSeries.length],
+            if (hasActiveConnections) ...[
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final conn in activeConnections)
+                    InkWell(
+                      borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                      onTap: () => unawaited(
+                        showMcpSessionDetailSheet(
+                          context,
+                          machineId: machineId,
+                          machineName: machineName,
+                          session: conn,
+                        ),
+                      ),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.surfaceSubtle,
+                          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                          border: Border.all(
+                            color: c.hairline.withValues(alpha: 0.65),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            McpStatusDot(
+                              color: conn.inFlightCalls > 0
+                                  ? c.primary
+                                  : (conn.pendingSync ? c.working : c.done),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              conn.clientName.isNotEmpty
+                                  ? conn.clientName
+                                  : mcpClientDisplayName(conn.clientKind),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: c.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              [
+                                if (conn.projectId.isNotEmpty) conn.projectId
+                                else '全局路由',
+                                '${conn.toolCount} 工具',
+                                if (conn.inFlightCalls > 0) '调用中'
+                                else if (conn.pendingSync) '待同步'
+                                else '已连接',
+                              ].join(' · '),
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: c.textTertiary,
+                                fontFeatures: kTabularFigures,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 14,
+                              color: c.textTertiary,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
               ),
+              if (hasCalls) ...[
+                const SizedBox(height: 12),
+                Divider(height: 1, color: c.divider),
+                const SizedBox(height: 12),
+              ] else ...[
+                const SizedBox(height: 10),
+                Text(
+                  '本次对话暂未发起工具调用，触发后将自动在此归集分布与明细。',
+                  style: TextStyle(fontSize: 12, color: c.textTertiary),
+                ),
+              ],
             ],
-            if (data.calls.items.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              Divider(height: 1, color: c.divider),
-              const SizedBox(height: 8),
-              Text(
-                '近期调用（点击查看脱敏明细）',
-                style: TextStyle(fontSize: 11.5, color: c.textTertiary),
-              ),
-              const SizedBox(height: 6),
-              for (final call in data.calls.items.take(4))
-                InkWell(
-                  borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                  onTap: () => unawaited(
-                    showMcpCallDetailSheet(context, ref, summary: call),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: Row(
-                      children: [
-                        McpCallStatusPill(status: call.status),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            call.toolName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: qingyaMonoStyle(
-                              size: 12,
-                              color: c.textPrimary,
-                              tabular: false,
+            if (hasCalls) ...[
+              for (var i = 0; i < groups.length && i < 6; i++) ...[
+                if (i > 0) const SizedBox(height: 10),
+                _ToolBreakdownRow(
+                  group: groups[i],
+                  maxCalls: maxCalls,
+                  color: c.chartSeries[i % c.chartSeries.length],
+                ),
+              ],
+              if (data.calls.items.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Divider(height: 1, color: c.divider),
+                const SizedBox(height: 8),
+                Text(
+                  '近期调用（点击查看脱敏明细）',
+                  style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                ),
+                const SizedBox(height: 6),
+                for (final call in data.calls.items.take(4))
+                  InkWell(
+                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                    onTap: () => unawaited(
+                      showMcpCallDetailSheet(context, ref, summary: call),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Row(
+                        children: [
+                          McpCallStatusPill(status: call.status),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              call.toolName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: qingyaMonoStyle(
+                                size: 12,
+                                color: c.textPrimary,
+                                tabular: false,
+                              ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          formatDurationMs(call.durationMs),
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: c.textTertiary,
-                            fontFeatures: kTabularFigures,
+                          const SizedBox(width: 8),
+                          Text(
+                            formatDurationMs(call.durationMs),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: c.textTertiary,
+                              fontFeatures: kTabularFigures,
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
-                ),
+              ],
             ],
           ],
         ),
@@ -354,7 +485,7 @@ class UsageMcpSummaryCard extends ConsumerWidget {
           context,
           ref,
           machineId: query.machineId,
-          tabIndex: 4,
+          tabIndex: kMcpTabCalls,
         ),
         style: TextButton.styleFrom(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),

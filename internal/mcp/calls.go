@@ -242,7 +242,7 @@ func (s *LocalCallStore) List(filter CallDetailFilter) []apitypes.MCPCallDetail 
 	// 倒序遍历以保证最新记录在前
 	for i := len(s.ring) - 1; i >= 0; i-- {
 		d := s.ring[i]
-		if filter.SessionID != "" && d.SessionID != filter.SessionID {
+		if filter.SessionID != "" && d.SessionID != filter.SessionID && d.AgentSessionID != filter.SessionID {
 			continue
 		}
 		if filter.ClientKind != "" && !strings.EqualFold(d.ClientKind, filter.ClientKind) {

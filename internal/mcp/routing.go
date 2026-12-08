@@ -279,7 +279,7 @@ func BuildSessionView(
 
 	view.Tools = tools
 	view.RawToolsJSON = marshalCanonicalToolsList(tools)
-	view.Instructions = buildServerInstructions(autoMode, autoRulesText, upstreams, catalogs)
+	view.Instructions = buildServerInstructions(autoMode, activeProject, cfg.ProjectRootFor(activeProject), autoRulesText, upstreams, catalogs)
 	return view
 }
 
@@ -321,7 +321,7 @@ func replaceCaseInsensitive(s, needle, replacement string) string {
 	return out.String()
 }
 
-func buildServerInstructions(autoMode bool, autoRulesText string, upstreams []ResolvedUpstream, catalogs map[string]*UpstreamCatalog) string {
+func buildServerInstructions(autoMode bool, activeProject, activeProjectRoot, autoRulesText string, upstreams []ResolvedUpstream, catalogs map[string]*UpstreamCatalog) string {
 	var upstreamBlocks []string
 	for _, ru := range upstreams {
 		cat := catalogs[ru.ServiceID]
@@ -339,7 +339,16 @@ func buildServerInstructions(autoMode bool, autoRulesText string, upstreams []Re
 	}
 
 	if autoMode {
-		base := "[Qingya Auto Project Routing]\n" + autoRulesText
+		var header strings.Builder
+		header.WriteString("[Qingya Auto Project Routing]\n")
+		if activeProject != "" {
+			fmt.Fprintf(&header, "Active project auto-mounted for this session: %s (root: %s). Its tools are already exposed directly; only call `qingya__use_project` to switch projects or pass \"\" to unmount.\n",
+				activeProject,
+				sanitizeUntrustedProtocolText(normalizeRootDisplay(activeProjectRoot)),
+			)
+		}
+		header.WriteString(autoRulesText)
+		base := header.String()
 		if len(upstreamBlocks) == 0 {
 			return base
 		}
@@ -363,7 +372,7 @@ func buildAutoRoutingRulesText(idx FrozenProjectIndex) string {
 	return fmt.Sprintf(`Mount project tools [projects: %s]: call first when working in a listed root or using its dedicated services.
 Arguments: `+"`qingya__use_project({\"project\": \"<project_id>\"})`"+` activates a project; pass "" or null to unmount back to global-only mode.
 Rules:
-1. [Conditional Required Trigger] When cwd/workspace is inside any registered project root (or subdirectory) below and the task involves any dedicated service purpose or sample tool listed for that project (even if not named directly), immediately call `+"`qingya__use_project`"+` without asking the user first; if your client lazy-loads MCP tools, search for or call `+"`qingya__use_project`"+` directly.
+1. [Conditional Required Trigger] When cwd/workspace is inside any registered project root (or subdirectory) below and the task involves any dedicated service purpose or sample tool listed for that project (even if not named directly): if the project's tools are already exposed in your tool list (auto-mounted), call them directly; otherwise immediately call `+"`qingya__use_project`"+` without asking the user first (if your client lazy-loads MCP tools, search for or call `+"`qingya__use_project`"+` directly).
 2. [Pre-Workaround Check] Before writing ad-hoc workaround scripts, guessing external state, or telling the user you lack project tools or context, inspect the project index below and call `+"`qingya__use_project`"+`.
 3. [Avoid Unneeded Mounting] Do not mount a project early for ordinary file edits, general global tools, or casual Q&A unrelated to its dedicated services.
 4. [Fallback & Cross-Project Execution] Activation returns all project tools with compact inputSchema summaries and sends a list refresh; if your client has not refreshed native tools yet, invoke `+"`qingya__call_tool(tool, arguments, project?)`"+` directly (passing `+"`project`"+` binds and executes in one step; passing "" unmounts back to global-only mode).
@@ -777,15 +786,41 @@ func formatAmbiguousToolError(raw string, hits []ToolRouteTarget) string {
 	return fmt.Sprintf("ambiguous tool name `%s`; use full exposed tool name: %s", raw, strings.Join(names, ", "))
 }
 
+func findRenamedToolInView(view *SessionView, rawTool string) (string, bool) {
+	tool := strings.TrimSpace(rawTool)
+	if view == nil || tool == "" {
+		return "", false
+	}
+	for _, tgt := range view.Mapping {
+		if tgt.AliasSuffix != "" && (tgt.OrigExposedName == tool || tgt.OriginalName == tool) {
+			return tgt.ExposedName, true
+		}
+	}
+	return "", false
+}
+
+// stripServerKeyPrefix 兼容代理在调用 qingya__call_tool 时误带服务端名前缀（如 qingya_fast-context__...）的情况。
+func stripServerKeyPrefix(rawTool, serverKey string) (string, bool) {
+	tool := strings.TrimSpace(rawTool)
+	key := strings.TrimSpace(serverKey)
+	if tool == "" || key == "" {
+		return "", false
+	}
+	if tool == apitypes.MCPMetaToolUseProject || tool == apitypes.MCPMetaToolCallTool {
+		return "", false
+	}
+	prefix := key + "_"
+	if len(tool) > len(prefix) && strings.EqualFold(tool[:len(prefix)], prefix) && !strings.HasPrefix(tool[len(prefix):], "_") {
+		return tool[len(prefix):], true
+	}
+	return "", false
+}
+
 // DiagnoseBlockedTool 在找不到工具时检查是否已被别名重命名，返回精确可读提示。
 func DiagnoseBlockedTool(view *SessionView, rawTool string) string {
 	tool := strings.TrimSpace(rawTool)
-	if view != nil {
-		for _, tgt := range view.Mapping {
-			if tgt.AliasSuffix != "" && (tgt.OrigExposedName == tool || tgt.OriginalName == tool) {
-				return fmt.Sprintf("Tool `%s` was renamed to `%s`; call the new name instead", tool, tgt.ExposedName)
-			}
-		}
+	if renamed, ok := findRenamedToolInView(view, tool); ok {
+		return fmt.Sprintf("Tool `%s` was renamed to `%s`; call the new name instead", tool, renamed)
 	}
 	return fmt.Sprintf("Tool `%s` not found or not permitted in this session", tool)
 }
