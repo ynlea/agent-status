@@ -189,9 +189,17 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
       });
     }
 
-    final globalCount = mcpState.config?.upstreams.length ?? 0;
-    final localCount = activeDetail?.override.localUpstreams.length ?? 0;
-    final serviceTotal = globalCount + localCount;
+    final serviceIds = <String>{
+      for (final u in mcpState.config?.upstreams ?? const <MCPUpstreamTemplate>[])
+        u.serviceId,
+      for (final u
+          in activeDetail?.override.localUpstreams ??
+              const <MCPUpstreamTemplate>[])
+        u.serviceId,
+      for (final r in activeDetail?.upstreams ?? const <MCPUpstreamRuntime>[])
+        r.serviceId,
+    };
+    final serviceTotal = serviceIds.length;
     final projectsCount = mcpState.config?.projects.length ?? 0;
 
     final tabOptions = <(int, String)>[

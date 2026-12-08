@@ -596,6 +596,135 @@ void main() {
         expect(container.read(mcpGatewayRepositoryProvider).initialized, isTrue);
       },
     );
+
+    testWidgets(
+      'Device-local upstreams with global/<id> runtimes deduplicate cleanly and pass exact service_id',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues(const {
+          'base_url': 'http://127.0.0.1:18080',
+          'api_key': 'test-key',
+          'demo_mode': false,
+        });
+        final prefs = await SharedPreferences.getInstance();
+        final fakeClient = _CapturingMcpRestClient();
+        final localIds = ['sequential-thinking', 'fast-context', 'codegraph', 'context7', 'fastctx'];
+
+        final seededState = McpGatewayState(
+          initialized: true,
+          config: const MCPConfigSnapshot(version: 3),
+          overview: MCPMachinesOverviewResponse(
+            configVersion: 3,
+            machines: [
+              MCPMachineOverviewItem(
+                machineId: 'm-home',
+                machineName: '笔记本#家',
+                platform: 'windows',
+                online: true,
+                summary: const MCPMachineSummary(
+                  enabled: true,
+                  state: kMCPGatewayStateRunning,
+                  listenAddr: '127.0.0.1:18790',
+                  upstreamCount: 5,
+                  runningUpstreams: 1,
+                  sleepingUpstreams: 4,
+                  exposedTools: 10,
+                ),
+              ),
+            ],
+          ),
+          machineDetails: {
+            'm-home': MCPMachineDetailResponse(
+              machineId: 'm-home',
+              machineName: '笔记本#家',
+              platform: 'windows',
+              online: true,
+              configVersion: 3,
+              summary: const MCPMachineSummary(
+                enabled: true,
+                state: kMCPGatewayStateRunning,
+                listenAddr: '127.0.0.1:18790',
+                upstreamCount: 5,
+                runningUpstreams: 1,
+                sleepingUpstreams: 4,
+                exposedTools: 10,
+              ),
+              override: MCPDeviceOverride(
+                machineId: 'm-home',
+                localUpstreams: [
+                  for (final id in localIds)
+                    MCPUpstreamTemplate(
+                      id: id,
+                      scope: '',
+                      transport: kMCPTransportStdio,
+                      command: 'npx',
+                      enabled: true,
+                    ),
+                ],
+              ),
+              upstreams: [
+                for (final id in localIds)
+                  MCPUpstreamRuntime(
+                    serviceId: 'global/$id',
+                    scope: kMCPScopeGlobal,
+                    upstreamId: id,
+                    transport: kMCPTransportStdio,
+                    enabled: true,
+                    localOnly: true,
+                    status: id == 'fastctx'
+                        ? kMCPLifecycleRunning
+                        : kMCPLifecycleSleeping,
+                    exposedTools: 2,
+                    totalTools: 2,
+                  ),
+              ],
+            ),
+          },
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              sharedPrefsProvider.overrideWithValue(prefs),
+              mcpSelectedMachineIdProvider.overrideWith((ref) => 'm-home'),
+              mcpGatewayTabProvider.overrideWith((ref) => 0),
+              mcpGatewayRepositoryProvider.overrideWith(
+                (ref) => _TestMcpGatewayRepository(
+                  ref,
+                  fakeClient,
+                  initialState: seededState,
+                ),
+              ),
+            ],
+            child: MaterialApp(
+              theme: QingyaTheme.dark(),
+              home: const McpGatewayPage(initialMachineId: 'm-home'),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // 绝不重复：页签与卡片标题均为 5，且每个服务只渲染一次、每行都有 Switch
+        expect(find.text('服务 (5)'), findsOneWidget);
+        expect(find.text('工具服务（5）'), findsOneWidget);
+        expect(find.text('fastctx'), findsOneWidget);
+        expect(find.text('codegraph'), findsOneWidget);
+        expect(find.byType(Switch), findsNWidgets(5));
+
+        // 点击 fastctx 的休眠按钮，必须向监测端下发规范 service_id = "global/fastctx"
+        await tester.tap(find.byTooltip('暂停休眠').first);
+        await tester.pumpAndSettle();
+        final sleepCmd = fakeClient.commands.firstWhere(
+          (c) => c.type == 'mcp_sleep_service',
+        );
+        final mcpPayload = sleepCmd.payload['mcp'] as Map<String, dynamic>;
+        expect(mcpPayload['service_id'], 'global/fastctx');
+      },
+    );
   });
 }
 
@@ -650,7 +779,15 @@ class _CapturingMcpRestClient extends RestClient {
 }
 
 class _TestMcpGatewayRepository extends McpGatewayRepository {
-  _TestMcpGatewayRepository(super.ref, this._fakeClient);
+  _TestMcpGatewayRepository(
+    super.ref,
+    this._fakeClient, {
+    McpGatewayState? initialState,
+  }) {
+    if (initialState != null) {
+      state = initialState;
+    }
+  }
 
   final RestClient _fakeClient;
 

@@ -1538,7 +1538,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
           }
         }
 
-        final serviceId = isGlobal ? 'global/$id' : 'local/$id';
+        final serviceId = tpl.serviceId;
         if (!nextRuntimes.any((r) => r.serviceId == serviceId)) {
           final isStdio = tpl.transport == kMCPTransportStdio;
           nextRuntimes.add(

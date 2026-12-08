@@ -64,8 +64,19 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
       for (final r in runtimes) r.upstreamId: r,
     };
 
-    final unified = <_UnifiedServiceItem>[
-      for (final g in globalUpstreams)
+    // 与后端 ResolveEffectiveConfig 保持完全一致的 service_id 去重合并规则：
+    // 全局模板 -> 本机专属服务（同 service_id 覆盖模板）-> 兜底补入运行态独有条目（如项目级活跃服务）。
+    final unifiedById = <String, _UnifiedServiceItem>{};
+    final orderedIds = <String>[];
+    void putUnified(_UnifiedServiceItem item) {
+      if (!unifiedById.containsKey(item.serviceId)) {
+        orderedIds.add(item.serviceId);
+      }
+      unifiedById[item.serviceId] = item;
+    }
+
+    for (final g in globalUpstreams) {
+      putUnified(
         _UnifiedServiceItem(
           serviceId: g.serviceId,
           upstreamId: g.id,
@@ -76,23 +87,25 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
               runtimeByServiceId[g.serviceId] ?? runtimeByUpstreamId[g.id],
           hasDeviceOverride: overridesMap.containsKey(g.serviceId),
         ),
-      for (final l in localUpstreams)
+      );
+    }
+    for (final l in localUpstreams) {
+      final sid = l.serviceId;
+      putUnified(
         _UnifiedServiceItem(
-          serviceId: 'local/${l.id}',
+          serviceId: sid,
           upstreamId: l.id,
           displayName: l.displayTitle,
           isLocalOnly: true,
           template: l,
-          runtime:
-              runtimeByServiceId['local/${l.id}'] ?? runtimeByUpstreamId[l.id],
+          runtime: runtimeByServiceId[sid] ?? runtimeByUpstreamId[l.id],
           hasDeviceOverride: false,
         ),
-    ];
-
-    final seenIds = {for (final u in unified) u.serviceId};
+      );
+    }
     for (final r in runtimes) {
-      if (seenIds.contains(r.serviceId)) continue;
-      unified.add(
+      if (unifiedById.containsKey(r.serviceId)) continue;
+      putUnified(
         _UnifiedServiceItem(
           serviceId: r.serviceId,
           upstreamId: r.upstreamId,
@@ -103,6 +116,7 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
         ),
       );
     }
+    final unified = [for (final id in orderedIds) unifiedById[id]!];
 
     final sharedCount = unified.where((e) => !e.isLocalOnly).length;
     final localCount = unified.where((e) => e.isLocalOnly).length;
