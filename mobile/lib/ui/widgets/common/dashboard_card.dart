@@ -576,11 +576,21 @@ class _SegmentedToggleState<T> extends State<SegmentedToggle<T>> {
         ? Duration.zero
         : const Duration(milliseconds: 220);
 
+    final thumbColor = c.isDark
+        ? Color.lerp(c.cardElevated, Colors.white, 0.08)!
+        : c.cardElevated;
+    final thumbBorder = c.isDark
+        ? Colors.white.withValues(alpha: 0.12)
+        : c.hairline;
+
     return Container(
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: c.surfaceSubtle,
-        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+        color: c.isDark
+            ? Color.lerp(c.surfaceSubtle, Colors.black, 0.22)!
+            : c.surfaceSubtle,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: c.hairline, width: 0.8),
       ),
       child: Stack(
         key: _trackKey,
@@ -596,13 +606,14 @@ class _SegmentedToggleState<T> extends State<SegmentedToggle<T>> {
               child: IgnorePointer(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
-                    color: c.cardElevated,
-                    borderRadius: BorderRadius.circular(QingyaRadius.xs + 2),
+                    color: thumbColor,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(color: thumbBorder, width: 0.8),
                     boxShadow: [
                       BoxShadow(
                         color: c.shadow,
-                        blurRadius: 8,
-                        offset: const Offset(0, 2),
+                        blurRadius: 6,
+                        offset: const Offset(0, 1.5),
                       ),
                     ],
                   ),
@@ -625,20 +636,20 @@ class _SegmentedToggleState<T> extends State<SegmentedToggle<T>> {
                   },
                   child: Container(
                     padding: EdgeInsets.symmetric(
-                      horizontal: widget.compact ? 10 : 13,
-                      vertical: widget.compact ? 5.5 : 7,
+                      horizontal: widget.compact ? 10 : 12,
+                      vertical: widget.compact ? 5 : 6.5,
                     ),
                     decoration: (!hasMeasured &&
                             widget.options[i].$1 == widget.value)
                         ? BoxDecoration(
-                            color: c.cardElevated,
-                            borderRadius:
-                                BorderRadius.circular(QingyaRadius.xs + 2),
+                            color: thumbColor,
+                            borderRadius: BorderRadius.circular(7),
+                            border: Border.all(color: thumbBorder, width: 0.8),
                             boxShadow: [
                               BoxShadow(
                                 color: c.shadow,
-                                blurRadius: 8,
-                                offset: const Offset(0, 2),
+                                blurRadius: 6,
+                                offset: const Offset(0, 1.5),
                               ),
                             ],
                           )
@@ -699,81 +710,101 @@ class FilterPill extends StatelessWidget {
       onTap();
     }
 
+    final accent = dotColor ?? c.primary;
+    final isMutedZero = !selected && count == 0;
+    final bgColor = selected
+        ? (dotColor != null
+            ? accent.withValues(alpha: c.isDark ? 0.18 : 0.12)
+            : (c.isDark
+                ? Color.lerp(c.cardElevated, Colors.white, 0.10)!
+                : c.textPrimary.withValues(alpha: 0.09)))
+        : (c.isDark
+            ? c.surfaceSubtle.withValues(alpha: 0.55)
+            : c.surfaceSubtle.withValues(alpha: 0.78));
+    final borderColor = selected
+        ? (dotColor != null
+            ? accent.withValues(alpha: c.isDark ? 0.44 : 0.36)
+            : (c.isDark
+                ? Colors.white.withValues(alpha: 0.18)
+                : c.textPrimary.withValues(alpha: 0.20)))
+        : c.hairline;
+    final fgColor = selected
+        ? (dotColor != null && !c.isDark ? accent : c.textPrimary)
+        : (isMutedZero ? c.textTertiary : c.textSecondary);
+    final countColor = selected
+        ? (dotColor != null ? accent : c.textSecondary)
+        : c.textTertiary;
+
     return QingyaTapScale(
       onTap: handleTap,
       pressedScale: 0.96,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
-        decoration: BoxDecoration(
-          color: selected ? c.textPrimary : c.surfaceSubtle,
-          borderRadius: BorderRadius.circular(QingyaRadius.pill),
-        ),
-        child: Material(
-          color: Colors.transparent,
-          borderRadius: BorderRadius.circular(QingyaRadius.pill),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(QingyaRadius.pill),
-            hoverColor: selected ? null : c.surfaceHover,
-            onTap: handleTap,
-            child: Container(
-              constraints: BoxConstraints(minHeight: compact ? 36 : 32),
-              padding: EdgeInsets.symmetric(
-                horizontal: compact ? 13 : 11,
-                vertical: compact ? 7 : 5,
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (agent != null && agent!.trim().isNotEmpty) ...[
-                    AgentIcon(
-                      agent: agent!,
-                      size: 14,
-                      monochromeColor: selected ? c.card : null,
-                    ),
-                    const SizedBox(width: 6),
-                  ] else if (model != null && model!.trim().isNotEmpty) ...[
-                    ModelIcon(
-                      model: model!,
-                      size: 14,
-                      monochromeColor: selected ? c.card : null,
-                    ),
-                    const SizedBox(width: 6),
-                  ] else if (dotColor != null) ...[
-                    Container(
-                      width: 6.5,
-                      height: 6.5,
-                      decoration: BoxDecoration(
-                        color: dotColor,
-                        shape: BoxShape.circle,
+      child: AnimatedOpacity(
+        duration: const Duration(milliseconds: 160),
+        opacity: isMutedZero ? 0.62 : 1.0,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          decoration: BoxDecoration(
+            color: bgColor,
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            border: Border.all(color: borderColor, width: 0.85),
+          ),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+              hoverColor: selected ? null : c.surfaceHover,
+              onTap: handleTap,
+              child: Container(
+                constraints: BoxConstraints(minHeight: compact ? 34 : 30),
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 11 : 10,
+                  vertical: compact ? 6 : 4.5,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (agent != null && agent!.trim().isNotEmpty) ...[
+                      AgentIcon(agent: agent!, size: 14),
+                      const SizedBox(width: 6),
+                    ] else if (model != null && model!.trim().isNotEmpty) ...[
+                      ModelIcon(model: model!, size: 14),
+                      const SizedBox(width: 6),
+                    ] else if (dotColor != null) ...[
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          color: dotColor,
+                          shape: BoxShape.circle,
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      color: selected ? c.card : c.textSecondary,
-                      height: 1.15,
-                    ),
-                  ),
-                  if (count != null) ...[
-                    const SizedBox(width: 5),
+                      const SizedBox(width: 6),
+                    ],
                     Text(
-                      '$count',
+                      label,
                       style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        fontFeatures: kTabularFigures,
-                        color: selected
-                            ? c.card.withValues(alpha: 0.72)
-                            : c.textTertiary,
+                        fontSize: 12.5,
+                        fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                        color: fgColor,
+                        height: 1.15,
                       ),
                     ),
+                    if (count != null) ...[
+                      const SizedBox(width: 5),
+                      Text(
+                        '$count',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: kTabularFigures,
+                          color: countColor,
+                        ),
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
             ),
           ),
@@ -789,6 +820,7 @@ class CompactPerfItem {
     required this.label,
     required this.value,
     required this.accent,
+    this.valueColor,
     this.active = false,
     this.tag,
     this.hint,
@@ -799,6 +831,7 @@ class CompactPerfItem {
   final String label;
   final String value;
   final Color accent;
+  final Color? valueColor;
   final bool active;
   final String? tag;
   final String? hint;
@@ -875,7 +908,7 @@ class CompactPerfStrip extends StatelessWidget {
                         style: TextStyle(
                           fontSize: 14.5,
                           fontWeight: FontWeight.w700,
-                          color: c.textPrimary,
+                          color: item.valueColor ?? c.textPrimary,
                           height: 1.1,
                           letterSpacing: -0.2,
                           fontFeatures: kTabularFigures,
@@ -944,7 +977,7 @@ class CompactPerfStrip extends StatelessWidget {
                           style: TextStyle(
                             fontSize: 13.5,
                             fontWeight: FontWeight.w700,
-                            color: c.textPrimary,
+                            color: item.valueColor ?? c.textPrimary,
                             height: 1.1,
                             letterSpacing: -0.2,
                             fontFeatures: kTabularFigures,

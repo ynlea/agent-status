@@ -48,6 +48,8 @@ class SessionsPage extends ConsumerStatefulWidget {
 
 class _SessionsPageState extends ConsumerState<SessionsPage> {
   final _searchCtrl = TextEditingController();
+  final _searchFocus = FocusNode();
+  bool _searchExpanded = false;
   String _query = '';
   _SessionStatusFilter _statusFilter = _SessionStatusFilter.all;
   String _agentFilter = '';
@@ -58,6 +60,7 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
   @override
   void initState() {
     super.initState();
+    _searchFocus.addListener(_handleSearchFocusChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       unawaited(
@@ -66,8 +69,38 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
     });
   }
 
+  void _handleSearchFocusChanged() {
+    if (!_searchFocus.hasFocus &&
+        _searchExpanded &&
+        _searchCtrl.text.trim().isEmpty) {
+      setState(() => _searchExpanded = false);
+    }
+  }
+
+  void _openSearch() {
+    setState(() => _searchExpanded = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _searchExpanded) {
+        _searchFocus.requestFocus();
+      }
+    });
+  }
+
+  void _closeOrClearSearch() {
+    if (_searchCtrl.text.isNotEmpty) {
+      _searchCtrl.clear();
+      setState(() => _query = '');
+      _searchFocus.requestFocus();
+    } else {
+      _searchFocus.unfocus();
+      setState(() => _searchExpanded = false);
+    }
+  }
+
   @override
   void dispose() {
+    _searchFocus.removeListener(_handleSearchFocusChanged);
+    _searchFocus.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -374,6 +407,27 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
         q.isNotEmpty;
 
     final recentHistory = hist.items.take(3).toList();
+    final showControls = activeTotal > 0 || hasAnyFilter;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final inlineStatusInHeader = wide && screenWidth >= 1180;
+    final desktopSearchWidth =
+        (inlineStatusInHeader && screenWidth < 1300) ? 168.0 : 210.0;
+
+    final statusSegment = _SessionStatusSegment(
+      value: _statusFilter,
+      allCount: activeTotal,
+      confirmCount: confirmTotal,
+      workingCount: workingTotal,
+      doneCount: doneTotal,
+      compact: !wide,
+      onChanged: (next) => setState(() => _statusFilter = next),
+    );
+
+    final sortMenu = _SessionSortMenu(
+      value: _sort,
+      compact: !wide,
+      onSelected: (next) => setState(() => _sort = next),
+    );
 
     final listContent = ListView(
       physics: const AlwaysScrollableScrollPhysics(
@@ -381,7 +435,7 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
       ),
       padding: EdgeInsets.fromLTRB(
         wide ? 24 : 16,
-        16,
+        wide ? 16 : 12,
         wide ? 24 : 16,
         wide ? 32 : kFloatingDockClearance,
       ),
@@ -392,135 +446,56 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
           onRetry: () =>
               unawaited(ref.read(statusRepositoryProvider.notifier).refresh()),
         ),
-        // 仅在有活跃会话或开启了筛选时展示精简筛选栏，保持空态画面极致干净
-        if (activeTotal > 0 || hasAnyFilter) ...[
-          if (wide) ...[
-            Row(
-              children: [
-                Expanded(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 360),
-                    child: SizedBox(
-                      height: 38,
-                      child: TextField(
-                        controller: _searchCtrl,
-                        onChanged: (v) => setState(() => _query = v),
-                        style: TextStyle(fontSize: 13.5, color: c.textPrimary),
-                        decoration: InputDecoration(
-                          hintText: '搜索实时会话',
-                          prefixIcon: Icon(
-                            Icons.search_rounded,
-                            size: 18,
-                            color: c.textTertiary,
-                          ),
-                          suffixIcon: _query.isEmpty
-                              ? null
-                              : IconButton(
-                                  onPressed: () {
-                                    _searchCtrl.clear();
-                                    setState(() => _query = '');
-                                  },
-                                  icon: Icon(
-                                    Icons.close_rounded,
-                                    size: 16,
-                                    color: c.textTertiary,
-                                  ),
-                                ),
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 8,
-                          ),
+        // 手机端单行紧凑工具条（保持顶栏纯图标统一契约，点击搜索向左平滑展开输入框）
+        if (!wide && showControls) ...[
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final expandedW =
+                  (constraints.maxWidth - 8).clamp(160.0, 520.0);
+              return SizedBox(
+                height: 36,
+                child: Row(
+                  children: [
+                    if (!_searchExpanded) ...[
+                      Expanded(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: statusSegment,
                         ),
                       ),
+                      const SizedBox(width: 8),
+                    ] else
+                      const Spacer(),
+                    _ExpandableSearchBox(
+                      controller: _searchCtrl,
+                      focusNode: _searchFocus,
+                      expanded: _searchExpanded,
+                      expandedWidth: expandedW,
+                      hasQuery: _query.trim().isNotEmpty,
+                      onOpen: _openSearch,
+                      onCloseOrClear: _closeOrClearSearch,
+                      onChanged: (v) => setState(() => _query = v),
                     ),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                SegmentedToggle<_SessionSort>(
-                  compact: true,
-                  value: _sort,
-                  options: const [
-                    (_SessionSort.updated, '紧急度'),
-                    (_SessionSort.usage, '消耗'),
-                    (_SessionSort.duration, '时长'),
+                    if (!_searchExpanded) ...[
+                      const SizedBox(width: 6),
+                      sortMenu,
+                      const SizedBox(width: 6),
+                      _CompactToolbarIconBtn(
+                        icon: Icons.filter_list_rounded,
+                        tooltip: '更多筛选',
+                        active: extraFilterCount > 0,
+                        onTap: () => _showLiveFilterSheet(
+                          agentOptions: agentOptions,
+                          machines: machines,
+                        ),
+                      ),
+                    ],
                   ],
-                  onChanged: (v) => setState(() => _sort = v),
                 ),
-                const SizedBox(width: 10),
-                QingyaHeaderIconButton(
-                  icon: Icons.filter_list_rounded,
-                  tooltip: '更多筛选',
-                  badgeDot: extraFilterCount > 0,
-                  badgeColor: c.primary,
-                  onTap: () => _showLiveFilterSheet(
-                    agentOptions: agentOptions,
-                    machines: machines,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-          ],
-          // 状态快筛胶囊条（手机单行顺滑横滑）
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                FilterPill(
-                  label: '全部',
-                  count: activeTotal,
-                  selected: _statusFilter == _SessionStatusFilter.all,
-                  onTap: () => setState(
-                    () => _statusFilter = _SessionStatusFilter.all,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilterPill(
-                  label: '需确认',
-                  count: confirmTotal,
-                  dotColor: c.confirm,
-                  selected: _statusFilter == _SessionStatusFilter.confirm,
-                  onTap: () => setState(
-                    () => _statusFilter = _SessionStatusFilter.confirm,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilterPill(
-                  label: '工作中',
-                  count: workingTotal,
-                  dotColor: c.working,
-                  selected: _statusFilter == _SessionStatusFilter.working,
-                  onTap: () => setState(
-                    () => _statusFilter = _SessionStatusFilter.working,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilterPill(
-                  label: '已完成',
-                  count: doneTotal,
-                  dotColor: c.done,
-                  selected: _statusFilter == _SessionStatusFilter.done,
-                  onTap: () => setState(
-                    () => _statusFilter = _SessionStatusFilter.done,
-                  ),
-                ),
-                if (!wide) ...[
-                  const SizedBox(width: 8),
-                  FilterPill(
-                    label: extraFilterCount > 0
-                        ? '筛选 ($extraFilterCount)'
-                        : '筛选',
-                    selected: extraFilterCount > 0,
-                    onTap: () => _showLiveFilterSheet(
-                      agentOptions: agentOptions,
-                      machines: machines,
-                    ),
-                  ),
-                ],
-              ],
-            ),
+              );
+            },
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
         ],
         if (filtered.isEmpty) ...[
           DashboardCard(
@@ -534,8 +509,10 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                   ? TextButton(
                       onPressed: () {
                         _searchCtrl.clear();
+                        _searchFocus.unfocus();
                         setState(() {
                           _query = '';
+                          _searchExpanded = false;
                           _statusFilter = _SessionStatusFilter.all;
                           _agentFilter = '';
                           _machineFilter = '';
@@ -599,16 +576,17 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
         ] else
           LayoutBuilder(
             builder: (context, constraints) {
-              final cols = constraints.maxWidth >= 1160
+              final cols = constraints.maxWidth >= 1040
                   ? 3
-                  : (constraints.maxWidth >= 700 ? 2 : 1);
+                  : (constraints.maxWidth >= 660 ? 2 : 1);
               if (cols == 1) {
                 return Column(
                   children: [
                     for (var i = 0; i < filtered.length; i++) ...[
-                      if (i > 0) const SizedBox(height: 12),
+                      if (i > 0) const SizedBox(height: 10),
                       SessionCard(
                         session: filtered[i],
+                        compact: !wide,
                         subagentCount: childCountByParent[
                                 '${filtered[i].machineId}|${filtered[i].agent}|${filtered[i].sessionId}'] ??
                             0,
@@ -620,15 +598,14 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
               }
               final rows = <Widget>[];
               for (var i = 0; i < filtered.length; i += cols) {
-                if (i > 0) rows.add(const SizedBox(height: 14));
+                if (i > 0) rows.add(const SizedBox(height: 12));
                 rows.add(
-                  SizedBox(
-                    height: 184,
+                  IntrinsicHeight(
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         for (var col = 0; col < cols; col++) ...[
-                          if (col > 0) const SizedBox(width: 14),
+                          if (col > 0) const SizedBox(width: 12),
                           Expanded(
                             child: i + col < filtered.length
                                 ? SessionCard(
@@ -675,6 +652,30 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
             title: '会话',
             showMobileSettings: true,
             actions: [
+              if (inlineStatusInHeader && showControls) statusSegment,
+              if (wide && showControls) ...[
+                _ExpandableSearchBox(
+                  controller: _searchCtrl,
+                  focusNode: _searchFocus,
+                  expanded: _searchExpanded,
+                  expandedWidth: desktopSearchWidth,
+                  hasQuery: _query.trim().isNotEmpty,
+                  onOpen: _openSearch,
+                  onCloseOrClear: _closeOrClearSearch,
+                  onChanged: (v) => setState(() => _query = v),
+                ),
+                sortMenu,
+                QingyaHeaderIconButton(
+                  icon: Icons.filter_list_rounded,
+                  tooltip: '更多筛选',
+                  badgeDot: extraFilterCount > 0,
+                  badgeColor: c.primary,
+                  onTap: () => _showLiveFilterSheet(
+                    agentOptions: agentOptions,
+                    machines: machines,
+                  ),
+                ),
+              ],
               if (wide)
                 QingyaHeaderActionPill(
                   label: '历史',
@@ -697,6 +698,12 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                   ),
                 ),
             ],
+            bottom: (wide && !inlineStatusInHeader && showControls)
+                ? SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: statusSegment,
+                  )
+                : null,
           ),
           Expanded(child: scrollBody),
         ],
@@ -1656,10 +1663,7 @@ class _HistoryTableRow extends StatelessWidget {
                                 item.metrics.avgTps! > 0
                             ? FontWeight.w600
                             : FontWeight.w400,
-                        color: item.metrics.avgTps != null &&
-                                item.metrics.avgTps! > 0
-                            ? c.textPrimary
-                            : c.textTertiary,
+                        color: c.tpsColor(item.metrics.avgTps),
                         fontFeatures: kTabularFigures,
                       ),
                     ),
@@ -1672,7 +1676,8 @@ class _HistoryTableRow extends StatelessWidget {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 10.5,
-                          color: c.textTertiary,
+                          fontWeight: FontWeight.w500,
+                          color: c.ttftColor(item.metrics.avgTtftMs),
                           fontFeatures: kTabularFigures,
                         ),
                       ),
@@ -1856,8 +1861,8 @@ class _HistorySessionCard extends StatelessWidget {
                                 formatTps(item.metrics.avgTps),
                                 style: TextStyle(
                                   fontSize: 11.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: c.agentCodex,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.tpsColor(item.metrics.avgTps),
                                   fontFeatures: kTabularFigures,
                                 ),
                               ),
@@ -1867,7 +1872,8 @@ class _HistorySessionCard extends StatelessWidget {
                                 '首字 ${formatTtftMs(item.metrics.avgTtftMs)}',
                                 style: TextStyle(
                                   fontSize: 11.5,
-                                  color: c.working,
+                                  fontWeight: FontWeight.w500,
+                                  color: c.ttftColor(item.metrics.avgTtftMs),
                                   fontFeatures: kTabularFigures,
                                 ),
                               ),
@@ -1906,6 +1912,522 @@ class _HistorySessionCard extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 顶栏统一风格的状态分段槽（同心小圆角 + 柔和深色选中态 + 0 数量自然降噪）。
+class _SessionStatusSegment extends StatelessWidget {
+  const _SessionStatusSegment({
+    required this.value,
+    required this.allCount,
+    required this.confirmCount,
+    required this.workingCount,
+    required this.doneCount,
+    required this.onChanged,
+    this.compact = false,
+  });
+
+  final _SessionStatusFilter value;
+  final int allCount;
+  final int confirmCount;
+  final int workingCount;
+  final int doneCount;
+  final ValueChanged<_SessionStatusFilter> onChanged;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final items = <(_SessionStatusFilter, String, int, Color?)>[
+      (_SessionStatusFilter.all, '全部', allCount, null),
+      (_SessionStatusFilter.confirm, '需确认', confirmCount, c.confirm),
+      (_SessionStatusFilter.working, '工作中', workingCount, c.working),
+      (_SessionStatusFilter.done, '已完成', doneCount, c.done),
+    ];
+
+    final trackBg = c.isDark
+        ? Color.lerp(c.surfaceSubtle, Colors.black, 0.22)!
+        : c.surfaceSubtle;
+    final activeBg = c.isDark
+        ? Color.lerp(c.cardElevated, Colors.white, 0.08)!
+        : c.cardElevated;
+    final activeBorder = c.isDark
+        ? Colors.white.withValues(alpha: 0.12)
+        : c.hairline;
+
+    return Container(
+      height: compact ? 34 : 32,
+      padding: const EdgeInsets.all(2.5),
+      decoration: BoxDecoration(
+        color: trackBg,
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: c.hairline, width: 0.8),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final (key, label, count, dotColor) in items)
+            _buildSegmentItem(
+              c: c,
+              selected: value == key,
+              label: label,
+              count: count,
+              dotColor: dotColor,
+              activeBg: activeBg,
+              activeBorder: activeBorder,
+              onTap: () {
+                if (value != key) {
+                  qingyaHapticSelection();
+                  onChanged(key);
+                }
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSegmentItem({
+    required QingyaPalette c,
+    required bool selected,
+    required String label,
+    required int count,
+    required Color? dotColor,
+    required Color activeBg,
+    required Color activeBorder,
+    required VoidCallback onTap,
+  }) {
+    final isMutedZero = !selected && count == 0 && dotColor != null;
+    final itemBg = selected
+        ? (dotColor != null
+            ? Color.lerp(activeBg, dotColor, c.isDark ? 0.14 : 0.08)!
+            : activeBg)
+        : Colors.transparent;
+    final itemBorder = selected
+        ? (dotColor != null
+            ? dotColor.withValues(alpha: c.isDark ? 0.36 : 0.28)
+            : activeBorder)
+        : Colors.transparent;
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: AnimatedOpacity(
+        duration: const Duration(milliseconds: 150),
+        opacity: isMutedZero ? 0.56 : 1.0,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 8.5 : 9.5,
+          ),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: itemBg,
+            borderRadius: BorderRadius.circular(6.5),
+            border: Border.all(color: itemBorder, width: 0.75),
+            boxShadow: selected
+                ? [
+                    BoxShadow(
+                      color: c.shadow,
+                      blurRadius: 4,
+                      offset: const Offset(0, 1),
+                    ),
+                  ]
+                : null,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (dotColor != null) ...[
+                Container(
+                  width: 5.5,
+                  height: 5.5,
+                  decoration: BoxDecoration(
+                    color: dotColor,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 5),
+              ],
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: compact ? 12 : 11.5,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected ? c.textPrimary : c.textSecondary,
+                  height: 1.1,
+                ),
+              ),
+              const SizedBox(width: 4),
+              Text(
+                '$count',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: selected
+                      ? (dotColor ?? c.textSecondary)
+                      : c.textTertiary,
+                  fontFeatures: kTabularFigures,
+                  height: 1.1,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 点击向左平滑展开的顶栏搜索控件：收起为 34px 轻图标，展开后失焦且为空自动收回。
+class _ExpandableSearchBox extends StatelessWidget {
+  const _ExpandableSearchBox({
+    required this.controller,
+    required this.focusNode,
+    required this.expanded,
+    required this.expandedWidth,
+    required this.hasQuery,
+    required this.onOpen,
+    required this.onCloseOrClear,
+    required this.onChanged,
+  });
+
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final bool expanded;
+  final double expandedWidth;
+  final bool hasQuery;
+  final VoidCallback onOpen;
+  final VoidCallback onCloseOrClear;
+  final ValueChanged<String> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final duration =
+        disableAnim ? Duration.zero : const Duration(milliseconds: 220);
+
+    return AnimatedContainer(
+      duration: duration,
+      curve: Curves.easeOutCubic,
+      width: expanded ? expandedWidth : 34,
+      height: 34,
+      decoration: BoxDecoration(
+        color: expanded
+            ? (c.isDark
+                ? Color.lerp(c.surfaceSubtle, Colors.black, 0.14)!
+                : c.card)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(expanded ? 9 : 17),
+        border: Border.all(
+          color: expanded
+              ? (hasQuery
+                  ? c.primary.withValues(alpha: 0.50)
+                  : c.border)
+              : Colors.transparent,
+          width: 0.85,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: expanded
+          ? OverflowBox(
+              alignment: Alignment.centerRight,
+              minWidth: (expandedWidth - 2).clamp(120.0, 600.0),
+              maxWidth: (expandedWidth - 2).clamp(120.0, 600.0),
+              child: SizedBox(
+                width: (expandedWidth - 2).clamp(120.0, 600.0),
+                height: 32,
+                child: Row(
+                  children: [
+                    const SizedBox(width: 9),
+                    Icon(
+                      Icons.search_rounded,
+                      size: 16,
+                      color: hasQuery ? c.primary : c.textTertiary,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: TextField(
+                        controller: controller,
+                        focusNode: focusNode,
+                        onChanged: onChanged,
+                        textInputAction: TextInputAction.search,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: c.textPrimary,
+                          height: 1.2,
+                        ),
+                        decoration: InputDecoration(
+                          hintText: '搜索实时会话',
+                          hintStyle: TextStyle(
+                            fontSize: 12.5,
+                            color: c.textTertiary,
+                          ),
+                          isDense: true,
+                          filled: false,
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          contentPadding: const EdgeInsets.symmetric(
+                            vertical: 8,
+                          ),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: onCloseOrClear,
+                      tooltip: hasQuery ? '清空搜索' : '收起搜索',
+                      padding: EdgeInsets.zero,
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(
+                        minWidth: 28,
+                        minHeight: 28,
+                      ),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 15,
+                        color: c.textTertiary,
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                  ],
+                ),
+              ),
+            )
+          : _CompactToolbarIconBtn(
+              icon: Icons.search_rounded,
+              tooltip: '搜索会话',
+              active: hasQuery,
+              onTap: onOpen,
+            ),
+    );
+  }
+}
+
+/// 统一 34×34 轻量工具栏图标按钮（与状态分段槽和排序下拉同高、同圆角，不撑破移动端窄行）。
+class _CompactToolbarIconBtn extends StatelessWidget {
+  const _CompactToolbarIconBtn({
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+    this.active = false,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onTap;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(9),
+          onTap: () {
+            qingyaHapticSelection();
+            onTap();
+          },
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: active
+                      ? c.primarySoft.withValues(alpha: c.isDark ? 0.35 : 0.7)
+                      : c.surfaceSubtle.withValues(alpha: 0.7),
+                  borderRadius: BorderRadius.circular(9),
+                  border: Border.all(
+                    color: active
+                        ? c.primary.withValues(alpha: 0.42)
+                        : c.hairline,
+                    width: 0.8,
+                  ),
+                ),
+                child: Icon(
+                  icon,
+                  size: 16.5,
+                  color: active ? c.primary : c.textSecondary,
+                ),
+              ),
+              if (active)
+                Positioned(
+                  right: 4,
+                  top: 4,
+                  child: Container(
+                    width: 5.5,
+                    height: 5.5,
+                    decoration: BoxDecoration(
+                      color: c.primary,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 轻量化排序下拉按钮：桌面展示“↕ 紧急度 ▾”，手机端收紧为带活跃角点的单图标触发器。
+class _SessionSortMenu extends StatelessWidget {
+  const _SessionSortMenu({
+    required this.value,
+    required this.onSelected,
+    this.compact = false,
+  });
+
+  final _SessionSort value;
+  final ValueChanged<_SessionSort> onSelected;
+  final bool compact;
+
+  String _label(_SessionSort s) => switch (s) {
+        _SessionSort.updated => '紧急度',
+        _SessionSort.usage => '消耗',
+        _SessionSort.duration => '时长',
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final isCustom = value != _SessionSort.updated;
+
+    return PopupMenuButton<_SessionSort>(
+      tooltip: '排序方式',
+      initialValue: value,
+      offset: const Offset(0, 38),
+      color: c.cardElevated,
+      elevation: 6,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(QingyaRadius.md),
+        side: BorderSide(color: c.hairline),
+      ),
+      onSelected: (next) {
+        if (next != value) {
+          qingyaHapticSelection();
+          onSelected(next);
+        }
+      },
+      itemBuilder: (ctx) => [
+        for (final opt in _SessionSort.values)
+          PopupMenuItem<_SessionSort>(
+            value: opt,
+            height: 36,
+            child: Row(
+              children: [
+                Icon(
+                  opt == value ? Icons.check_rounded : Icons.circle_outlined,
+                  size: opt == value ? 15 : 8,
+                  color: opt == value ? c.primary : Colors.transparent,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  _label(opt),
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight:
+                        opt == value ? FontWeight.w600 : FontWeight.w500,
+                    color: opt == value ? c.textPrimary : c.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+      child: compact
+          ? Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: isCustom
+                        ? c.primarySoft.withValues(alpha: c.isDark ? 0.35 : 0.7)
+                        : c.surfaceSubtle.withValues(alpha: 0.7),
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(
+                      color: isCustom
+                          ? c.primary.withValues(alpha: 0.42)
+                          : c.hairline,
+                      width: 0.8,
+                    ),
+                  ),
+                  child: Icon(
+                    Icons.swap_vert_rounded,
+                    size: 17,
+                    color: isCustom ? c.primary : c.textSecondary,
+                  ),
+                ),
+                if (isCustom)
+                  Positioned(
+                    right: 4,
+                    top: 4,
+                    child: Container(
+                      width: 5.5,
+                      height: 5.5,
+                      decoration: BoxDecoration(
+                        color: c.primary,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+              ],
+            )
+          : Container(
+              height: 32,
+              padding: const EdgeInsets.symmetric(horizontal: 9),
+              decoration: BoxDecoration(
+                color: isCustom
+                    ? c.primarySoft.withValues(alpha: c.isDark ? 0.30 : 0.65)
+                    : (c.isDark
+                        ? c.surfaceSubtle.withValues(alpha: 0.65)
+                        : c.surfaceSubtle),
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(
+                  color: isCustom
+                      ? c.primary.withValues(alpha: 0.42)
+                      : c.hairline,
+                  width: 0.8,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.swap_vert_rounded,
+                    size: 14,
+                    color: isCustom ? c.primary : c.textTertiary,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    _label(value),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: isCustom ? c.textPrimary : c.textSecondary,
+                      height: 1.1,
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  Icon(
+                    Icons.keyboard_arrow_down_rounded,
+                    size: 15,
+                    color: c.textTertiary,
+                  ),
+                ],
+              ),
+            ),
     );
   }
 }

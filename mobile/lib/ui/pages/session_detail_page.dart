@@ -95,11 +95,14 @@ class SessionDetailPage extends ConsumerWidget {
     final historyEntries = sessionHistoryAsync.valueOrNull ?? const [];
     final meta = usageData?.meta;
 
-    final title = (session != null && session.title.trim().isNotEmpty)
-        ? session.title
-        : ((meta != null && meta.title.trim().isNotEmpty)
-            ? meta.title
-            : sessionId);
+    final liveMsg = session?.message.trim() ?? '';
+    final metaTitle = meta?.title.trim() ?? '';
+    final liveDisplay = session?.displayName.trim() ?? '';
+    final title = liveMsg.isNotEmpty
+        ? liveMsg
+        : (metaTitle.isNotEmpty
+            ? metaTitle
+            : (liveDisplay.isNotEmpty ? liveDisplay : sessionId));
     final fullPath = (session != null && session.projectPath.trim().isNotEmpty)
         ? session.projectPath
         : (meta?.cwd.trim() ?? '');
@@ -521,7 +524,8 @@ class SessionDetailPage extends ConsumerWidget {
                       CompactPerfItem(
                         label: '平均首字',
                         value: formatTtftMs(usageData.summary.avgTtftMs),
-                        accent: c.working,
+                        accent: c.ttftColor(usageData.summary.avgTtftMs),
+                        valueColor: c.ttftColor(usageData.summary.avgTtftMs),
                         hint: usageData.summary.p50TtftMs != null
                             ? 'P50 ${formatTtftMs(usageData.summary.p50TtftMs)}'
                             : null,
@@ -535,11 +539,8 @@ class SessionDetailPage extends ConsumerWidget {
                       CompactPerfItem(
                         label: '平均速度',
                         value: formatTps(usageData.summary.avgTps),
-                        accent: c.agentCodex,
-                        tag: formatTpsModeLabel(usageData.summary.tpsMode)
-                                .isNotEmpty
-                            ? formatTpsModeLabel(usageData.summary.tpsMode)
-                            : null,
+                        accent: c.tpsColor(usageData.summary.avgTps),
+                        valueColor: c.tpsColor(usageData.summary.avgTps),
                         tooltip: usageData.summary.tpsCount > 0
                             ? '${usageData.summary.tpsCount} 次样本'
                             : null,
@@ -547,7 +548,8 @@ class SessionDetailPage extends ConsumerWidget {
                       CompactPerfItem(
                         label: '峰值速度',
                         value: formatTps(usageData.summary.peakTps),
-                        accent: c.done,
+                        accent: c.tpsColor(usageData.summary.peakTps),
+                        valueColor: c.tpsColor(usageData.summary.peakTps),
                         tooltip: usageData.summary.peakTps != null &&
                                 usageData.summary.peakTps! > 0
                             ? '持续流式峰值'
@@ -776,6 +778,9 @@ class SessionDetailPage extends ConsumerWidget {
                     maxItems: 12,
                     compact: false,
                     fullText: true,
+                    filterNoise: true,
+                    singleSession: true,
+                    sessionTitle: title,
                   ),
                 ],
                 const SizedBox(height: 14),

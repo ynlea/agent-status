@@ -6,8 +6,11 @@ import '../../theme/qingya_theme.dart';
 import 'common/dashboard_card.dart';
 import 'common/glass_surface.dart';
 
-/// 通透简洁会话卡：去掉厚重左侧竖色条与双层套框，优先展示人类可读状态、短项目名、友好设备名与核心数据。
-class SessionCard extends StatelessWidget {
+/// 紧致层次感实时会话卡：
+/// - 按实际内容自然收紧高度（告别 184px 固定空洞），同行由外层 IntrinsicHeight 自动齐底
+/// - 左侧极细状态色条 + 极淡角光区分紧急度，工作/待确认配克制脉动微点
+/// - 底部细分隔线托住时长、用量与子会话指标，手机与桌面双端清爽可读
+class SessionCard extends StatefulWidget {
   const SessionCard({
     super.key,
     required this.session,
@@ -24,10 +27,21 @@ class SessionCard extends StatelessWidget {
   final bool compact;
 
   @override
+  State<SessionCard> createState() => _SessionCardState();
+}
+
+class _SessionCardState extends State<SessionCard> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final session = widget.session;
     final stateColor = c.stateColor(session.state);
     final isUrgent = session.state == SessionState.confirm;
+    final isWorking = session.state == SessionState.working;
+    final isLive = isUrgent || isWorking;
+
     final projectName = shortProjectName(session);
     final machineLabel = (session.machineName ?? '').trim().isNotEmpty
         ? session.machineName!.trim()
@@ -38,157 +52,247 @@ class SessionCard extends StatelessWidget {
       if (machineLabel.isNotEmpty) machineLabel,
     ].join(' · ');
 
-    final bg = isUrgent
+    final hasUrgentReason =
+        isUrgent && session.attentionReason.trim().isNotEmpty;
+
+    final baseBg = isUrgent
         ? Color.lerp(c.card, c.confirm, c.isDark ? 0.08 : 0.035)!
         : c.card;
+    final borderColor = widget.selected
+        ? c.primary
+        : _hovered
+            ? (isLive
+                ? stateColor.withValues(alpha: c.isDark ? 0.42 : 0.34)
+                : c.border)
+            : (isUrgent
+                ? stateColor.withValues(alpha: c.isDark ? 0.36 : 0.28)
+                : c.hairline);
 
-    return QingyaTapScale(
-      onTap: onTap,
-      child: Container(
-        decoration: BoxDecoration(
-          color: bg,
-          borderRadius: BorderRadius.circular(QingyaRadius.md),
-          border: Border.all(
-            color: selected
-                ? c.primary
-                : (isUrgent
-                    ? stateColor.withValues(alpha: c.isDark ? 0.42 : 0.30)
-                    : c.hairline),
-            width: selected ? 1.5 : 1.0,
-          ),
-          boxShadow: c.cardShadow,
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: Material(
-          color: Colors.transparent,
-          child: InkWell(
-            hoverColor: c.surfaceSubtle.withValues(alpha: 0.45),
-            onTap: onTap,
-            child: Padding(
-              padding: EdgeInsets.all(compact ? 14 : 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      // 顶行：状态胶囊 + 渠道色点名称 + 相对时间
-                      Row(
-                        children: [
-                          StateBadge(state: session.state, compact: true),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: AgentBadge(
-                              agent: session.agent,
-                              compact: true,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            formatRelativeTime(session.updatedAt, empty: '刚刚'),
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: c.textTertiary,
-                              fontFeatures: kTabularFigures,
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (isUrgent &&
-                          session.attentionReason.trim().isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 9,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: c.confirmSoft,
-                            borderRadius: BorderRadius.circular(QingyaRadius.xs),
-                          ),
-                          child: Text(
-                            session.attentionReason.trim(),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: c.confirm,
-                            ),
-                          ),
-                        ),
-                      ],
-                      SizedBox(height: compact ? 8 : 10),
-                      // 会话主标题（带醒目确认原因时限制为 1 行，确保固定高度卡片不溢出）
-                      Text(
-                        session.title,
-                        maxLines: (compact ||
-                                (isUrgent &&
-                                    session.attentionReason.trim().isNotEmpty))
-                            ? 1
-                            : 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
-                          height: 1.35,
-                        ),
-                      ),
-                      if (metaSubtitle.isNotEmpty) ...[
-                        const SizedBox(height: 4),
-                        Text(
-                          metaSubtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: c.textSecondary,
-                            height: 1.3,
-                          ),
-                        ),
-                      ],
+    final accentWidth = isUrgent ? 3.0 : 2.5;
+    final padH = widget.compact ? 12.0 : 14.0;
+    final padV = widget.compact ? 10.0 : 12.0;
+
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: QingyaTapScale(
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          decoration: BoxDecoration(
+            color: baseBg,
+            gradient: isLive
+                ? LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    stops: const [0.0, 0.42, 1.0],
+                    colors: [
+                      Color.lerp(
+                        baseBg,
+                        stateColor,
+                        c.isDark
+                            ? (isUrgent ? 0.13 : 0.08)
+                            : (isUrgent ? 0.065 : 0.04),
+                      )!,
+                      baseBg,
+                      baseBg,
                     ],
+                  )
+                : null,
+            borderRadius: BorderRadius.circular(QingyaRadius.md),
+            border: Border.all(
+              color: borderColor,
+              width: widget.selected ? 1.4 : 1.0,
+            ),
+            boxShadow: c.cardShadow,
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              hoverColor: c.surfaceSubtle.withValues(alpha: 0.36),
+              onTap: widget.onTap,
+              child: Stack(
+                children: [
+                  // 左侧极克制状态色条（不占正文字宽，远看一眼辨清状态）
+                  Positioned(
+                    left: 0,
+                    top: 10,
+                    bottom: 10,
+                    child: Container(
+                      width: accentWidth,
+                      decoration: BoxDecoration(
+                        color: stateColor.withValues(
+                          alpha: isLive ? 0.90 : 0.55,
+                        ),
+                        borderRadius: const BorderRadius.horizontal(
+                          right: Radius.circular(3),
+                        ),
+                      ),
+                    ),
                   ),
-                  SizedBox(height: compact ? 10 : 12),
-                  // 底部轻量化指标行（使用 Wrap 彻底避免窄屏溢出）
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      Expanded(
-                        child: Wrap(
-                          spacing: 12,
-                          runSpacing: 4,
-                          crossAxisAlignment: WrapCrossAlignment.center,
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(padH + 2, padV, padH, padV - 1),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            _MetaTag(
-                              icon: Icons.schedule_rounded,
-                              label: formatDurationShort(session.startedAt),
+                            // 第一层：轻状态指示 + 渠道标 + 相对时间
+                            Row(
+                              children: [
+                                _SessionStateDotLabel(
+                                  state: session.state,
+                                  color: stateColor,
+                                  animate: isLive,
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                  ),
+                                  child: Text(
+                                    '·',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: c.textTertiary,
+                                      height: 1.0,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: AgentBadge(
+                                    agent: session.agent,
+                                    compact: true,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  formatRelativeTime(
+                                    session.updatedAt,
+                                    empty: '刚刚',
+                                  ),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: c.textTertiary,
+                                    fontFeatures: kTabularFigures,
+                                  ),
+                                ),
+                              ],
                             ),
-                            if ((session.realUsage ?? 0) > 0)
-                              _MetaTag(
-                                icon: Icons.toll_rounded,
-                                label: formatTokens(session.realUsage),
+                            if (hasUrgentReason) ...[
+                              const SizedBox(height: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: c.confirmSoft,
+                                  borderRadius:
+                                      BorderRadius.circular(QingyaRadius.xs),
+                                ),
+                                child: Text(
+                                  session.attentionReason.trim(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: c.confirm,
+                                  ),
+                                ),
                               ),
-                            if (subagentCount > 0)
-                              _MetaTag(
-                                icon: Icons.account_tree_outlined,
-                                label: '$subagentCount 子会话',
-                                accent: c.primary,
+                            ],
+                            SizedBox(height: widget.compact ? 6 : 8),
+                            // 第二层：标题做视觉重心 + 项目/设备紧贴其下
+                            Text(
+                              session.title,
+                              maxLines: (widget.compact || hasUrgentReason)
+                                  ? 1
+                                  : 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: widget.compact ? 14 : 14.5,
+                                fontWeight: FontWeight.w600,
+                                color: c.textPrimary,
+                                height: 1.32,
+                                letterSpacing: -0.1,
                               ),
+                            ),
+                            if (metaSubtitle.isNotEmpty) ...[
+                              const SizedBox(height: 3),
+                              Text(
+                                metaSubtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: c.textSecondary,
+                                  height: 1.3,
+                                ),
+                              ),
+                            ],
                           ],
                         ),
-                      ),
-                      if (onTap != null)
-                        Icon(
-                          Icons.chevron_right_rounded,
-                          size: 17,
-                          color: c.textTertiary,
+                        SizedBox(height: widget.compact ? 9 : 11),
+                        // 第三层：细分隔线托住轻量化指标行与进入箭头
+                        Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              height: 0.7,
+                              color: c.divider.withValues(alpha: 0.72),
+                            ),
+                            const SizedBox(height: 8),
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                Expanded(
+                                  child: Wrap(
+                                    spacing: 12,
+                                    runSpacing: 4,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
+                                    children: [
+                                      _MetaTag(
+                                        icon: Icons.schedule_rounded,
+                                        label: formatDurationShort(
+                                          session.startedAt,
+                                        ),
+                                      ),
+                                      if ((session.realUsage ?? 0) > 0)
+                                        _MetaTag(
+                                          icon: Icons.toll_rounded,
+                                          label: formatTokens(session.realUsage),
+                                        ),
+                                      if (widget.subagentCount > 0)
+                                        _MetaTag(
+                                          icon: Icons.account_tree_outlined,
+                                          label: '${widget.subagentCount} 子会话',
+                                          accent: c.primary,
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                                if (widget.onTap != null)
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 16,
+                                    color: _hovered
+                                        ? c.textSecondary
+                                        : c.textTertiary,
+                                  ),
+                              ],
+                            ),
+                          ],
                         ),
-                    ],
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -196,6 +300,54 @@ class SessionCard extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _SessionStateDotLabel extends StatelessWidget {
+  const _SessionStateDotLabel({
+    required this.state,
+    required this.color,
+    required this.animate,
+  });
+
+  final SessionState state;
+  final Color color;
+  final bool animate;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 6.5,
+          height: 6.5,
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: animate ? 0.96 : 0.88),
+            shape: BoxShape.circle,
+            boxShadow: animate
+                ? [
+                    BoxShadow(
+                      color: color.withValues(alpha: 0.42),
+                      blurRadius: 5,
+                      spreadRadius: 0.5,
+                    ),
+                  ]
+                : null,
+          ),
+        ),
+        const SizedBox(width: 5.5),
+        Text(
+          state.labelZh,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
+            color: color,
+            height: 1.1,
+          ),
+        ),
+      ],
     );
   }
 }
@@ -218,7 +370,7 @@ class _MetaTag extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(icon, size: 13, color: fg.withValues(alpha: 0.85)),
+        Icon(icon, size: 12.5, color: fg.withValues(alpha: 0.85)),
         const SizedBox(width: 4),
         Text(
           label,

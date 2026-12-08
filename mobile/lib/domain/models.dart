@@ -1244,6 +1244,8 @@ class HistoryEntry {
     this.displayName = '',
     this.fromState,
     this.message = '',
+    this.detail = '',
+    this.durationSec = 0,
     this.at,
   });
 
@@ -1255,6 +1257,12 @@ class HistoryEntry {
   final SessionState? fromState;
   final SessionState toState;
   final String message;
+
+  /// 本次状态流转的实质信息（如待确认原因或完成摘要），避免与会话标题重复。
+  final String detail;
+
+  /// 进入完成/确认前的工作阶段耗时（秒）。
+  final int durationSec;
   final DateTime? at;
 
   String get title {
@@ -1275,6 +1283,8 @@ class HistoryEntry {
       fromState: rawFrom.isEmpty ? null : sessionStateFrom(rawFrom),
       toState: sessionStateFrom('${json['to_state'] ?? ''}'),
       message: '${json['message'] ?? ''}',
+      detail: '${json['detail'] ?? ''}',
+      durationSec: _asInt(json['duration_sec']),
       at: _parseTime(json['at']),
     );
   }

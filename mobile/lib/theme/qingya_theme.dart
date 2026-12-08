@@ -219,6 +219,24 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
     return Color.lerp(done, working, t)!;
   }
 
+  /// 首字延时三档表现色（编码代理长上下文口径）：
+  /// `< 5s` 绿、`5s–10s` 黄、`≥ 10s` 红；无数据时保持弱灰。
+  Color ttftColor(int? ms) {
+    if (ms == null || ms <= 0) return textTertiary;
+    if (ms < 5000) return done;
+    if (ms < 10000) return working;
+    return confirm;
+  }
+
+  /// 生成速度三档表现色（编码模型流速口径）：
+  /// `≥ 50 tok/s` 绿、`20–50 tok/s` 黄、`< 20 tok/s` 红；无数据时保持弱灰。
+  Color tpsColor(double? tps) {
+    if (tps == null || tps <= 0) return textTertiary;
+    if (tps >= 50) return done;
+    if (tps >= 20) return working;
+    return confirm;
+  }
+
   /// 降饱和环比涨跌色（克制易读，不做刺眼红绿灯）。
   Color get trendUp => Color.lerp(textSecondary, confirm, 0.64)!;
   Color get trendDown => Color.lerp(textSecondary, done, 0.64)!;
