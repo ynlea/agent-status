@@ -46,6 +46,8 @@ type Memory struct {
 	quotas           map[quotaStoreKey]apitypes.AgentQuotaSnapshot
 	quotaDiags       map[string][]apitypes.QuotaDiagnostic
 	contextSnapshots map[sessionKey]apitypes.SessionContextBreakdown
+	sproutProfile    apitypes.SproutProfile
+	sproutNotes      map[string]apitypes.SproutDayNote
 }
 
 func NewMemory(maxHistory int) *Memory {
@@ -66,6 +68,8 @@ func NewMemory(maxHistory int) *Memory {
 		quotas:           make(map[quotaStoreKey]apitypes.AgentQuotaSnapshot),
 		quotaDiags:       make(map[string][]apitypes.QuotaDiagnostic),
 		contextSnapshots: make(map[sessionKey]apitypes.SessionContextBreakdown),
+		sproutProfile:    apitypes.SproutProfile{EquippedPot: "terracotta"},
+		sproutNotes:      make(map[string]apitypes.SproutDayNote),
 	}
 	for _, p := range bundledPublicPrices {
 		m.prices.upsert(p, SourceBundled)
@@ -170,6 +174,23 @@ func (m *Memory) ApplyReport(req apitypes.ReportRequest) (changed []apitypes.Ses
 			}
 		}
 		s.RealUsage = m.realUsageLocked(s.MachineID, s.Agent, s.SessionID)
+		statusTitle := extractSessionTitleFromStatus(s)
+		effectiveTitle := statusTitle
+		if effectiveTitle == "" {
+			effectiveTitle = s.Message
+		}
+		var durationSec int64
+		if exists && old.State == apitypes.StateWorking &&
+			(s.State == apitypes.StateDone || s.State == apitypes.StateConfirm) &&
+			old.StartedAt != nil {
+			endAt := s.UpdatedAt
+			if endAt.IsZero() {
+				endAt = now
+			}
+			if d := int64(endAt.Sub(*old.StartedAt).Seconds()); d > 0 && d < 24*3600 {
+				durationSec = d
+			}
+		}
 		if !exists || old.State != s.State {
 			from := apitypes.SessionState("")
 			if exists {
@@ -183,13 +204,15 @@ func (m *Memory) ApplyReport(req apitypes.ReportRequest) (changed []apitypes.Ses
 				DisplayName: s.DisplayName,
 				FromState:   from,
 				ToState:     s.State,
-				Message:     s.Message,
+				Message:     effectiveTitle,
+				Detail:      buildHistoryTransitionDetail(s, s.State, effectiveTitle),
+				DurationSec: durationSec,
 				At:          s.UpdatedAt,
 			})
 			changed = append(changed, s)
 		}
 		m.sessions[key] = s
-		if strings.TrimSpace(s.Cwd) != "" || strings.TrimSpace(s.DisplayName) != "" || strings.TrimSpace(s.MachineName) != "" {
+		if strings.TrimSpace(s.Cwd) != "" || statusTitle != "" || strings.TrimSpace(s.MachineName) != "" {
 			prev := m.sessionProjects[key]
 			if strings.TrimSpace(s.MachineName) != "" {
 				prev.MachineName = s.MachineName
@@ -197,9 +220,7 @@ func (m *Memory) ApplyReport(req apitypes.ReportRequest) (changed []apitypes.Ses
 			if strings.TrimSpace(s.Cwd) != "" {
 				prev.Cwd = s.Cwd
 			}
-			if strings.TrimSpace(s.DisplayName) != "" {
-				prev.DisplayName = s.DisplayName
-			}
+			prev.DisplayName = pickBestSessionTitle(prev.DisplayName, statusTitle, prev.Cwd, s.SessionID)
 			m.sessionProjects[key] = prev
 		}
 	}
@@ -441,9 +462,7 @@ func (m *Memory) ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, du
 			if p.Cwd == "" && e.Cwd != "" {
 				p.Cwd = e.Cwd
 			}
-			if p.DisplayName == "" && e.SessionTitle != "" {
-				p.DisplayName = e.SessionTitle
-			}
+			p.DisplayName = pickBestSessionTitle(p.DisplayName, e.SessionTitle, p.Cwd, e.SessionID)
 			m.sessionProjects[sk] = p
 		}
 		if old, exists := m.usage[e.DedupeKey]; exists {

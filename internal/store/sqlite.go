@@ -192,6 +192,9 @@ CREATE TABLE IF NOT EXISTS session_projects (
 		{"sessions", "parent_session_id TEXT NOT NULL DEFAULT ''"},
 		{"sessions", "confidence TEXT NOT NULL DEFAULT ''"},
 		{"sessions", "attention_reason TEXT NOT NULL DEFAULT ''"},
+		// 扩展状态历史列：记录动作摘要与工作阶段耗时，提升时间线有效信息密度。
+		{"history", "detail TEXT NOT NULL DEFAULT ''"},
+		{"history", "duration_sec INTEGER NOT NULL DEFAULT 0"},
 		// 扩展用量事件列：子代理归并、1h 缓存写、工具实报费用、长上下文档位、耗时与轮次。
 		{"usage_events", "parent_session_id TEXT NOT NULL DEFAULT ''"},
 		{"usage_events", "cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0"},
@@ -309,6 +312,9 @@ ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
 		return err
 	}
 	if err := s.initQuotaSchema(); err != nil {
+		return err
+	}
+	if err := s.initSproutSchema(); err != nil {
 		return err
 	}
 	if err := s.normalizeLegacyTimestamps(); err != nil {
@@ -590,15 +596,14 @@ ON CONFLICT(machine_id) DO UPDATE SET
 			pk := e.Agent + "\x00" + e.SessionID
 			if _, done := seenProj[pk]; !done {
 				seenProj[pk] = struct{}{}
-				_, _ = tx.Exec(`
-INSERT INTO session_projects(machine_id, agent, session_id, machine_name, cwd, display_name, updated_at)
-VALUES(?,?,?,?,?,?,?)
-ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
-  machine_name=CASE WHEN session_projects.machine_name = '' AND excluded.machine_name != '' THEN excluded.machine_name ELSE session_projects.machine_name END,
-  cwd=CASE WHEN session_projects.cwd = '' AND excluded.cwd != '' THEN excluded.cwd ELSE session_projects.cwd END,
-  display_name=CASE WHEN session_projects.display_name = '' AND excluded.display_name != '' THEN excluded.display_name ELSE session_projects.display_name END,
-  updated_at=CASE WHEN (session_projects.cwd = '' AND excluded.cwd != '') OR (session_projects.display_name = '' AND excluded.display_name != '') THEN excluded.updated_at ELSE session_projects.updated_at END
-`, e.MachineID, e.Agent, e.SessionID, req.MachineName, e.Cwd, e.SessionTitle, formatSQLiteTime(now))
+				if upsertSessionProjectTx(tx, e.MachineID, e.Agent, e.SessionID, req.MachineName, e.Cwd, e.SessionTitle, formatSQLiteTime(now)) {
+					touchedRaw[rollupTargetKey{e.MachineID, e.Agent, e.SessionID}] = struct{}{}
+					if e.ParentSessionID != "" {
+						touchedRoot[rollupTargetKey{e.MachineID, e.Agent, e.ParentSessionID}] = struct{}{}
+					} else {
+						touchedRoot[rollupTargetKey{e.MachineID, e.Agent, e.SessionID}] = struct{}{}
+					}
+				}
 			}
 		}
 		repCost := 0.0
@@ -1263,6 +1268,8 @@ ON CONFLICT(machine_id) DO UPDATE SET
 
 	// Report is a full snapshot for this machine: upsert present sessions, drop the rest.
 	keep := make(map[string]struct{}, len(req.Sessions))
+	dirtyMetaRaw := map[rollupTargetKey]struct{}{}
+	dirtyMetaRoot := map[rollupTargetKey]struct{}{}
 	for _, sess := range req.Sessions {
 		if sess.SessionID == "" || sess.Agent == "" || !sess.State.Valid() {
 			continue
@@ -1304,15 +1311,37 @@ SELECT state, started_at FROM sessions WHERE machine_id=? AND agent=? AND sessio
 			}
 		}
 
+		// 优先保留已有真实会话标题，同时提炼本次状态流转的实际摘要与工作耗时。
+		statusTitle := extractSessionTitleFromStatus(sess)
+		effectiveTitle := statusTitle
+		if effectiveTitle == "" {
+			effectiveTitle = sess.Message
+		}
+		var durationSec int64
+		if exists && oldState == string(apitypes.StateWorking) &&
+			(sess.State == apitypes.StateDone || sess.State == apitypes.StateConfirm) &&
+			oldStarted.Valid && oldStarted.String != "" {
+			if st, perr := parseSQLiteTime(oldStarted.String); perr == nil {
+				endAt := sess.UpdatedAt
+				if endAt.IsZero() {
+					endAt = now
+				}
+				if d := int64(endAt.Sub(st).Seconds()); d > 0 && d < 24*3600 {
+					durationSec = d
+				}
+			}
+		}
+
 		if !exists || oldState != string(sess.State) {
 			from := apitypes.SessionState("")
 			if exists {
 				from = apitypes.SessionState(oldState)
 			}
+			histDetail := buildHistoryTransitionDetail(sess, sess.State, effectiveTitle)
 			_, err = tx.Exec(`
-INSERT INTO history(machine_id, machine_name, agent, session_id, display_name, from_state, to_state, message, at)
-VALUES(?,?,?,?,?,?,?,?,?)
-`, sess.MachineID, sess.MachineName, sess.Agent, sess.SessionID, sess.DisplayName, string(from), string(sess.State), sess.Message, formatSQLiteTime(sess.UpdatedAt))
+INSERT INTO history(machine_id, machine_name, agent, session_id, display_name, from_state, to_state, message, detail, duration_sec, at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)
+`, sess.MachineID, sess.MachineName, sess.Agent, sess.SessionID, sess.DisplayName, string(from), string(sess.State), effectiveTitle, histDetail, durationSec, formatSQLiteTime(sess.UpdatedAt))
 			if err != nil {
 				return nil, false
 			}
@@ -1337,19 +1366,16 @@ ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
 		if err != nil {
 			return nil, false
 		}
-		// Durable project map: keep cwd/display even after session row is pruned.
-		if strings.TrimSpace(sess.Cwd) != "" || strings.TrimSpace(sess.DisplayName) != "" || strings.TrimSpace(sess.MachineName) != "" {
-			_, err = tx.Exec(`
-INSERT INTO session_projects(machine_id, agent, session_id, machine_name, cwd, display_name, updated_at)
-VALUES(?,?,?,?,?,?,?)
-ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
-  machine_name=CASE WHEN excluded.machine_name != '' THEN excluded.machine_name ELSE session_projects.machine_name END,
-  cwd=CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE session_projects.cwd END,
-  display_name=CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE session_projects.display_name END,
-  updated_at=excluded.updated_at
-`, sess.MachineID, sess.Agent, sess.SessionID, sess.MachineName, sess.Cwd, sess.DisplayName, formatSQLiteTime(sess.UpdatedAt))
-			if err != nil {
-				return nil, false
+		// Durable project map: keep cwd & protected real session title (never overwrite real title with project dir name).
+		if strings.TrimSpace(sess.Cwd) != "" || statusTitle != "" || strings.TrimSpace(sess.MachineName) != "" {
+			if upsertSessionProjectTx(tx, sess.MachineID, sess.Agent, sess.SessionID, sess.MachineName, sess.Cwd, statusTitle, formatSQLiteTime(sess.UpdatedAt)) {
+				rk := rollupTargetKey{sess.MachineID, sess.Agent, sess.SessionID}
+				dirtyMetaRaw[rk] = struct{}{}
+				if strings.TrimSpace(sess.ParentSessionID) != "" {
+					dirtyMetaRoot[rollupTargetKey{sess.MachineID, sess.Agent, sess.ParentSessionID}] = struct{}{}
+				} else {
+					dirtyMetaRoot[rk] = struct{}{}
+				}
 			}
 		}
 	}
@@ -1410,6 +1436,9 @@ DELETE FROM sessions WHERE machine_id=? AND agent=? AND session_id=?
 
 	if err := tx.Commit(); err != nil {
 		return nil, false
+	}
+	if len(dirtyMetaRaw) > 0 || len(dirtyMetaRoot) > 0 {
+		s.refreshSessionRollups(dirtyMetaRaw, dirtyMetaRoot)
 	}
 	s.attachRealUsage(changed)
 	return changed, wasOnline
@@ -1700,6 +1729,51 @@ func firstNonEmptyStrStore(vals ...string) string {
 	return ""
 }
 
+// upsertSessionProjectTx 安全写入或升级 session_projects，确保目录兜底名不会覆盖已有的真实会话标题。
+func upsertSessionProjectTx(tx *sql.Tx, machineID, agent, sessionID, machineName, cwd, incomingTitle, nowSQL string) bool {
+	if strings.TrimSpace(machineID) == "" || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	var curName, curCwd, curTitle string
+	err := tx.QueryRow(`
+SELECT COALESCE(machine_name,''), COALESCE(cwd,''), COALESCE(display_name,'')
+FROM session_projects WHERE machine_id=? AND agent=? AND session_id=?`,
+		machineID, agent, sessionID).Scan(&curName, &curCwd, &curTitle)
+
+	nextName := strings.TrimSpace(curName)
+	if m := strings.TrimSpace(machineName); m != "" {
+		nextName = m
+	}
+	nextCwd := strings.TrimSpace(curCwd)
+	if c := strings.TrimSpace(cwd); c != "" {
+		nextCwd = c
+	}
+	nextTitle := pickBestSessionTitle(curTitle, incomingTitle, nextCwd, sessionID)
+
+	if err == sql.ErrNoRows {
+		if nextName == "" && nextCwd == "" && nextTitle == "" {
+			return false
+		}
+		_, insErr := tx.Exec(`
+INSERT INTO session_projects(machine_id, agent, session_id, machine_name, cwd, display_name, updated_at)
+VALUES(?,?,?,?,?,?,?)`,
+			machineID, agent, sessionID, nextName, nextCwd, nextTitle, nowSQL)
+		return insErr == nil && (nextTitle != "" || nextCwd != "")
+	}
+	if err != nil {
+		return false
+	}
+	if nextName == curName && nextCwd == curCwd && nextTitle == curTitle {
+		return false
+	}
+	_, updErr := tx.Exec(`
+UPDATE session_projects
+SET machine_name=?, cwd=?, display_name=?, updated_at=?
+WHERE machine_id=? AND agent=? AND session_id=?`,
+		nextName, nextCwd, nextTitle, nowSQL, machineID, agent, sessionID)
+	return updErr == nil && (nextTitle != curTitle || nextCwd != curCwd)
+}
+
 func (s *SQLiteStore) ListHistory(limit int) []apitypes.HistoryEntry {
 	return s.ListHistoryFiltered(apitypes.HistoryQuery{Limit: limit})
 }
@@ -1729,7 +1803,7 @@ func (s *SQLiteStore) ListHistoryFiltered(q apitypes.HistoryQuery) []apitypes.Hi
 	}
 	args = append(args, limit)
 	rows, err := s.rdb().Query(`
-SELECT machine_id, machine_name, agent, session_id, display_name, from_state, to_state, message, at
+SELECT machine_id, machine_name, agent, session_id, display_name, from_state, to_state, message, COALESCE(detail,''), COALESCE(duration_sec,0), at
 FROM history`+clause+` ORDER BY id DESC LIMIT ?
 `, args...)
 	if err != nil {
@@ -1740,7 +1814,7 @@ FROM history`+clause+` ORDER BY id DESC LIMIT ?
 	for rows.Next() {
 		var e apitypes.HistoryEntry
 		var from, to, at string
-		if err := rows.Scan(&e.MachineID, &e.MachineName, &e.Agent, &e.SessionID, &e.DisplayName, &from, &to, &e.Message, &at); err != nil {
+		if err := rows.Scan(&e.MachineID, &e.MachineName, &e.Agent, &e.SessionID, &e.DisplayName, &from, &to, &e.Message, &e.Detail, &e.DurationSec, &at); err != nil {
 			continue
 		}
 		e.FromState = apitypes.SessionState(from)

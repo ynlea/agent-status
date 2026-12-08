@@ -231,14 +231,15 @@ func (s *SQLiteStore) RebuildSessionRollups() error {
 		_ = pRows.Close()
 
 		sessMeta := map[rollupTargetKey]sessionMetaRow{}
-		sRows, err := conn.QueryContext(ctx, `SELECT machine_id, agent, session_id, COALESCE(machine_name,''), COALESCE(display_name,''), COALESCE(cwd,'') FROM sessions`)
+		sRows, err := conn.QueryContext(ctx, `SELECT machine_id, agent, session_id, COALESCE(machine_name,''), COALESCE(display_name,''), COALESCE(message,''), COALESCE(cwd,'') FROM sessions`)
 		if err != nil {
 			return err
 		}
 		for sRows.Next() {
-			var mid, ag, sid, mname, title, cwd string
-			if sRows.Scan(&mid, &ag, &sid, &mname, &title, &cwd) == nil {
-				sessMeta[rollupTargetKey{mid, ag, sid}] = sessionMetaRow{machineName: mname, title: title, cwd: cwd}
+			var mid, ag, sid, mname, display, msg, cwd string
+			if sRows.Scan(&mid, &ag, &sid, &mname, &display, &msg, &cwd) == nil {
+				best := pickBestSessionTitle(display, msg, cwd, sid)
+				sessMeta[rollupTargetKey{mid, ag, sid}] = sessionMetaRow{machineName: mname, title: best, cwd: cwd}
 			}
 		}
 		_ = sRows.Close()
@@ -344,14 +345,11 @@ WHERE session_id IS NOT NULL AND session_id != '' AND `+timedRowsFilter)
 					machineName = k.machineID
 				}
 			}
-			title = sp.title
-			if title == "" {
-				title = ss.title
-			}
 			cwd = sp.cwd
 			if cwd == "" {
 				cwd = ss.cwd
 			}
+			title = pickBestSessionTitle(sp.title, ss.title, cwd, k.sessionID)
 			title = fallbackSessionTitle(title, cwd, k.sessionID)
 			return machineName, title, cwd
 		}
@@ -753,9 +751,9 @@ func (s *SQLiteStore) lookupSessionMetaTx(tx *sql.Tx, machineID, agent, sessionI
 	var spName, spTitle, spCwd string
 	_ = tx.QueryRow(`SELECT COALESCE(machine_name,''), COALESCE(display_name,''), COALESCE(cwd,'') FROM session_projects WHERE machine_id=? AND agent=? AND session_id=?`,
 		machineID, agent, sessionID).Scan(&spName, &spTitle, &spCwd)
-	var ssName, ssTitle, ssCwd string
-	_ = tx.QueryRow(`SELECT COALESCE(machine_name,''), COALESCE(display_name,''), COALESCE(cwd,'') FROM sessions WHERE machine_id=? AND agent=? AND session_id=?`,
-		machineID, agent, sessionID).Scan(&ssName, &ssTitle, &ssCwd)
+	var ssName, ssTitle, ssMsg, ssCwd string
+	_ = tx.QueryRow(`SELECT COALESCE(machine_name,''), COALESCE(display_name,''), COALESCE(message,''), COALESCE(cwd,'') FROM sessions WHERE machine_id=? AND agent=? AND session_id=?`,
+		machineID, agent, sessionID).Scan(&ssName, &ssTitle, &ssMsg, &ssCwd)
 	if machineName == "" {
 		if spName != "" {
 			machineName = spName
@@ -765,14 +763,12 @@ func (s *SQLiteStore) lookupSessionMetaTx(tx *sql.Tx, machineID, agent, sessionI
 			machineName = machineID
 		}
 	}
-	title = spTitle
-	if title == "" {
-		title = ssTitle
-	}
 	cwd = spCwd
 	if cwd == "" {
 		cwd = ssCwd
 	}
+	title = pickBestSessionTitle(spTitle, ssMsg, cwd, sessionID)
+	title = pickBestSessionTitle(title, ssTitle, cwd, sessionID)
 	return machineName, title, cwd
 }
 
@@ -782,9 +778,9 @@ func (s *SQLiteStore) lookupSessionMetaDB(machineID, agent, sessionID string) (m
 	var spName, spTitle, spCwd string
 	_ = rdb.QueryRow(`SELECT COALESCE(machine_name,''), COALESCE(display_name,''), COALESCE(cwd,'') FROM session_projects WHERE machine_id=? AND agent=? AND session_id=?`,
 		machineID, agent, sessionID).Scan(&spName, &spTitle, &spCwd)
-	var ssName, ssTitle, ssCwd string
-	_ = rdb.QueryRow(`SELECT COALESCE(machine_name,''), COALESCE(display_name,''), COALESCE(cwd,'') FROM sessions WHERE machine_id=? AND agent=? AND session_id=?`,
-		machineID, agent, sessionID).Scan(&ssName, &ssTitle, &ssCwd)
+	var ssName, ssTitle, ssMsg, ssCwd string
+	_ = rdb.QueryRow(`SELECT COALESCE(machine_name,''), COALESCE(display_name,''), COALESCE(message,''), COALESCE(cwd,'') FROM sessions WHERE machine_id=? AND agent=? AND session_id=?`,
+		machineID, agent, sessionID).Scan(&ssName, &ssTitle, &ssMsg, &ssCwd)
 	if machineName == "" {
 		if spName != "" {
 			machineName = spName
@@ -794,14 +790,12 @@ func (s *SQLiteStore) lookupSessionMetaDB(machineID, agent, sessionID string) (m
 			machineName = machineID
 		}
 	}
-	title = spTitle
-	if title == "" {
-		title = ssTitle
-	}
 	cwd = spCwd
 	if cwd == "" {
 		cwd = ssCwd
 	}
+	title = pickBestSessionTitle(spTitle, ssMsg, cwd, sessionID)
+	title = pickBestSessionTitle(title, ssTitle, cwd, sessionID)
 	return machineName, title, cwd
 }
 

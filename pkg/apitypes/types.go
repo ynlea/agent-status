@@ -122,7 +122,11 @@ type HistoryEntry struct {
 	FromState   SessionState `json:"from_state,omitempty"`
 	ToState     SessionState `json:"to_state"`
 	Message     string       `json:"message,omitempty"`
-	At          time.Time    `json:"at"`
+	// Detail carries actionable transition context (e.g. confirm attention reason or concise completion summary).
+	Detail string `json:"detail,omitempty"`
+	// DurationSec records how long the preceding working streak lasted when transitioning to done/confirm.
+	DurationSec int64     `json:"duration_sec,omitempty"`
+	At          time.Time `json:"at"`
 }
 
 // HistoryQuery filters GET /api/v1/history.

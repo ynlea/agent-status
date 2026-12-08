@@ -81,5 +81,12 @@ type Store interface {
 	// ConsumePairingToken atomically validates and marks a pairing token as used.
 	ConsumePairingToken(rawToken, machineID string) (ok bool, err error)
 
+	// SproutGarden returns long-term greenhouse history, variety almanac, pot cosmetics, and milestone badges.
+	SproutGarden(q apitypes.SproutGardenQuery) apitypes.SproutGardenResponse
+	// UpdateSproutProfile validates and persists synced pot / featured badge preferences.
+	UpdateSproutProfile(req apitypes.SproutProfileUpdateRequest, tzOffsetMin int) (apitypes.SproutProfile, error)
+	// UpsertSproutDayNote saves a short daily journal note or harvest timestamp for one local day.
+	UpsertSproutDayNote(day string, req apitypes.SproutDayNoteUpdateRequest) (apitypes.SproutDayNote, error)
+
 	Close() error
 }
