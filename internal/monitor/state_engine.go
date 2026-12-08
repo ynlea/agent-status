@@ -876,8 +876,8 @@ func enrichAntigravitySessions(sessions []apitypes.Session, roots []string) {
 				s.Message = ShortSummary(m.Title, defaultSummaryRunes)
 			}
 		} else {
-			if strings.TrimSpace(s.Message) == "" && m.Title != "" {
-				s.Message = ShortSummary(m.Title, defaultSummaryRunes)
+			if m.Title != "" {
+				s.Message = choosePreferredSessionTitle(s.Message, m.Title, defaultSummaryRunes)
 			}
 			if strings.TrimSpace(s.DisplayName) == "" || strings.HasPrefix(s.DisplayName, "agy-") {
 				if strings.TrimSpace(s.Cwd) != "" {

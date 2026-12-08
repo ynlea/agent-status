@@ -47,23 +47,30 @@ func ParseClaudeFamilyUsageFile(path, agent string, fromOffset int64) (events []
 	r := bufio.NewReader(f)
 	var pos = fromOffset
 	expectTurnStart := fromOffset == 0
+	sessionTitle := ""
 	for {
 		line, err := r.ReadString('\n')
 		if len(line) > 0 {
 			pos += int64(len(line))
 			trim := strings.TrimSpace(line)
 			if trim != "" {
-				if ev, isUser, ok := parseClaudeFamilyLine(trim, path, agent); ok {
+				if ev, userText, isUser, ok := parseClaudeFamilyLine(trim, path, agent); ok {
 					if _, dup := seen[ev.DedupeKey]; !dup {
 						seen[ev.DedupeKey] = struct{}{}
 						if expectTurnStart {
 							ev.IsTurnStart = true
 							expectTurnStart = false
 						}
+						if ev.SessionTitle == "" && sessionTitle != "" {
+							ev.SessionTitle = sessionTitle
+						}
 						events = append(events, ev)
 					}
 				} else if isUser {
 					expectTurnStart = true
+					if sessionTitle == "" && userText != "" {
+						sessionTitle = cleanSessionTitleCandidate(userText, defaultSummaryRunes)
+					}
 				}
 			}
 		}
@@ -81,20 +88,26 @@ func ParseClaudeFamilyUsageFile(path, agent string, fromOffset int64) (events []
 	return events, pos, nil
 }
 
-func parseClaudeFamilyLine(line, path, agent string) (apitypes.UsageEvent, bool, bool) {
+func parseClaudeFamilyLine(line, path, agent string) (apitypes.UsageEvent, string, bool, bool) {
 	var rec map[string]interface{}
 	if err := json.Unmarshal([]byte(line), &rec); err != nil {
-		return apitypes.UsageEvent{}, false, false
+		return apitypes.UsageEvent{}, "", false, false
 	}
 	typ, _ := rec["type"].(string)
 	msg, _ := rec["message"].(map[string]interface{})
 	if typ == "user" || (msg != nil && strField(msg, "role") == "user") {
-		return apitypes.UsageEvent{}, true, false
+		userText := ""
+		if _, isToolRes := rec["toolUseResult"]; !isToolRes {
+			if isMeta, _ := rec["isMeta"].(bool); !isMeta && msg != nil {
+				userText = claudeMessageText(msg)
+			}
+		}
+		return apitypes.UsageEvent{}, userText, true, false
 	}
 	if typ != "assistant" && (msg == nil || strField(msg, "role") != "assistant") {
 		// still allow usage nested under message without type
 		if msg == nil {
-			return apitypes.UsageEvent{}, false, false
+			return apitypes.UsageEvent{}, "", false, false
 		}
 	}
 	usage := mapField(msg, "usage")
@@ -102,7 +115,7 @@ func parseClaudeFamilyLine(line, path, agent string) (apitypes.UsageEvent, bool,
 		usage, _ = rec["usage"].(map[string]interface{})
 	}
 	if usage == nil {
-		return apitypes.UsageEvent{}, false, false
+		return apitypes.UsageEvent{}, "", false, false
 	}
 	in := int64Field(usage, "input_tokens")
 	out := int64Field(usage, "output_tokens")
@@ -119,7 +132,7 @@ func parseClaudeFamilyLine(line, path, agent string) (apitypes.UsageEvent, bool,
 	}
 	ch := int64Field(usage, "cache_read_input_tokens")
 	if in == 0 && out == 0 && cw == 0 && ch == 0 {
-		return apitypes.UsageEvent{}, false, false
+		return apitypes.UsageEvent{}, "", false, false
 	}
 	model := strField(msg, "model")
 	if model == "" {
@@ -180,7 +193,7 @@ func parseClaudeFamilyLine(line, path, agent string) (apitypes.UsageEvent, bool,
 		CacheHitTokens:     ch,
 		ReportedCostUSD:    float64PtrIfPositive(repCost),
 		DurationMs:         durMs,
-	}, false, true
+	}, "", false, true
 }
 
 // codexTotalBaseline is the last seen total_token_usage counters for a rollout.
@@ -283,6 +296,7 @@ func ParseCodexUsageFileWithState(path string, fromOffset int64, startModel stri
 	lastTotal = startTotal
 	cwd := ""
 	parentSID := ""
+	sessionTitle := ""
 	turnState := startTurn
 	expectTurnStart := startTurn.ExpectTurnStart
 	if fromOffset == 0 && startTurn.EventCount == 0 {
@@ -358,6 +372,11 @@ func ParseCodexUsageFileWithState(path string, fromOffset int64, startModel stri
 					expectTurnStart = true
 					turnState = codexTurnState{}
 					firstInBatchIdx = -1
+					if sessionTitle == "" {
+						if txt := cleanSessionTitleCandidate(strField(payload, "message"), defaultSummaryRunes); txt != "" {
+							sessionTitle = txt
+						}
+					}
 					break
 				}
 				if evSubtype == "task_complete" {
@@ -498,6 +517,7 @@ func ParseCodexUsageFileWithState(path string, fromOffset int64, startModel stri
 					Model:           model,
 					SessionID:       sid,
 					ParentSessionID: evParent,
+					SessionTitle:    sessionTitle,
 					Cwd:             cwd,
 					OccurredAt:      at,
 					InputTokens:     billed,

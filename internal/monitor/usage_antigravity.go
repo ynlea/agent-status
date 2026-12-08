@@ -176,6 +176,26 @@ func loadAntigravityMeta(roots []string) map[string]antigravitySessionMeta {
 			out[convID] = m
 		}
 	}
+	// 对主会话：若自动生成标题为空或纯英文，则检查 transcript 首条用户提问，含中文时优先取中文首句。
+	for convID, m := range out {
+		if m.ParentSessionID != "" {
+			continue
+		}
+		if m.Title != "" && hasCJK(m.Title) {
+			continue
+		}
+		for _, root := range roots {
+			if strings.TrimSpace(root) == "" {
+				continue
+			}
+			tp := antigravityTranscriptPathForRoot(root, convID)
+			if prompt := firstAntigravityUserPrompt(tp); prompt != "" {
+				m.Title = choosePreferredSessionTitle(m.Title, prompt, defaultSummaryRunes)
+				out[convID] = m
+				break
+			}
+		}
+	}
 	return out
 }
 
@@ -257,6 +277,11 @@ func ParseAntigravityUsageFileWithMeta(path string, fromOffset int64, meta antig
 
 	convID := antigravityConvIDFromPath(path)
 	convTiming := loadAntigravityConvTiming(path)
+	if meta.ParentSessionID == "" && (strings.TrimSpace(meta.Title) == "" || !hasCJK(meta.Title)) {
+		if prompt := firstAntigravityUserPrompt(path); prompt != "" {
+			meta.Title = choosePreferredSessionTitle(meta.Title, prompt, defaultSummaryRunes)
+		}
+	}
 	seen := map[string]struct{}{}
 	r := bufio.NewReader(f)
 	pos := fromOffset
