@@ -100,17 +100,20 @@ type ReportRequest struct {
 	// pi extension) send false so they upsert their session without deleting
 	// others. Absent (nil) means true, keeping older monitors' behavior.
 	FullSnapshot *bool `json:"full_snapshot,omitempty"`
+	// MCPGateway carries optional local MCP gateway runtime summary (including active session count for upgrade safety).
+	MCPGateway *MCPMachineSummary `json:"mcp_gateway,omitempty"`
 }
 
 type Machine struct {
-	MachineID    string    `json:"machine_id"`
-	MachineName  string    `json:"machine_name"`
-	Platform     string    `json:"platform"`
-	Arch         string    `json:"arch,omitempty"`          // last reported monitor GOARCH
-	Version      string    `json:"version,omitempty"`       // last reported monitor version
-	BinarySHA256 string    `json:"binary_sha256,omitempty"` // last reported monitor binary sha256
-	Online       bool      `json:"online"`
-	LastSeenAt   time.Time `json:"last_seen_at"`
+	MachineID    string             `json:"machine_id"`
+	MachineName  string             `json:"machine_name"`
+	Platform     string             `json:"platform"`
+	Arch         string             `json:"arch,omitempty"`          // last reported monitor GOARCH
+	Version      string             `json:"version,omitempty"`       // last reported monitor version
+	BinarySHA256 string             `json:"binary_sha256,omitempty"` // last reported monitor binary sha256
+	Online       bool               `json:"online"`
+	LastSeenAt   time.Time          `json:"last_seen_at"`
+	MCPGateway   *MCPMachineSummary `json:"mcp_gateway,omitempty"`
 }
 
 type HistoryEntry struct {
@@ -164,8 +167,11 @@ const (
 	WSMonitorHello     = "monitor_hello"     // monitor → server (optional)
 	WSCommandAvailable = "command_available" // optional notify
 	WSUsageUpdated     = "usage_updated"     // server → app: new usage events persisted
-	WSQuotaUpdated     = "quota_updated"     // server → app: subscription quota snapshots updated
-	WSCommandUpdated   = "command_updated"   // server → app: remote command / upgrade stage updated
+	WSQuotaUpdated     = "quota_updated"      // server → app: subscription quota snapshots updated
+	WSCommandUpdated   = "command_updated"    // server → app: remote command / upgrade stage updated
+	WSMCPConfigUpdated = "mcp_config_updated" // server → app & monitor: MCP gateway config version changed
+	WSMCPStatusUpdated = "mcp_status_updated" // server → app: machine MCP gateway runtime status updated
+	WSMCPCallsUpdated  = "mcp_calls_updated"  // server → app: new MCP compact call summaries persisted
 )
 
 // MachineDeletedPayload is pushed over /api/v1/ws when a machine and its associated data are deleted.

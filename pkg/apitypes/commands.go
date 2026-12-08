@@ -18,6 +18,28 @@ const (
 	CommandTypeGetQuotaConfig    = "get_quota_config"
 	CommandTypeUpdateQuotaConfig = "update_quota_config"
 
+	// MCP 网关远程控制与观测命令类型（app == "monitor"）
+	CommandTypeMCPSyncConfig       = "mcp_sync_config"
+	CommandTypeMCPGetStatus        = "mcp_get_status"
+	CommandTypeMCPScanClients      = "mcp_scan_clients"
+	CommandTypeMCPPreviewClient    = "mcp_preview_client"
+	CommandTypeMCPApplyClient      = "mcp_apply_client"
+	CommandTypeMCPListSnapshots    = "mcp_list_snapshots"
+	CommandTypeMCPGetSnapshot      = "mcp_get_snapshot"
+	CommandTypeMCPRestoreSnapshot  = "mcp_restore_snapshot"
+	CommandTypeMCPDeleteSnapshots  = "mcp_delete_snapshots"
+	CommandTypeMCPImportClients    = "mcp_import_clients"
+	CommandTypeMCPTestUpstream     = "mcp_test_upstream"
+	CommandTypeMCPTestTool         = "mcp_test_tool"
+	CommandTypeMCPReplayCall       = "mcp_replay_call"
+	CommandTypeMCPGetCallDetail    = "mcp_get_call_detail"
+	CommandTypeMCPGetServiceLogs   = "mcp_get_service_logs"
+	CommandTypeMCPClearServiceLogs = "mcp_clear_service_logs"
+	CommandTypeMCPWakeService      = "mcp_wake_service"
+	CommandTypeMCPSleepService     = "mcp_sleep_service"
+	CommandTypeMCPSleepAllServices = "mcp_sleep_all_services"
+	CommandTypeMCPFlushPrefixCache = "mcp_flush_prefix_cache"
+
 	CommandStatusQueued     = "queued"
 	CommandStatusRunning    = "running"
 	CommandStatusSucceeded  = "succeeded"
@@ -44,7 +66,17 @@ func ValidMonitorCommandType(t string) bool {
 		CommandTypeRescanUsage, CommandTypeGetUsageConfig,
 		CommandTypeGetStatusConfig, CommandTypeSetupStatusHooks,
 		CommandTypeRefreshQuota, CommandTypeGetQuotaConfig,
-		CommandTypeUpdateQuotaConfig:
+		CommandTypeUpdateQuotaConfig,
+		CommandTypeMCPSyncConfig, CommandTypeMCPGetStatus,
+		CommandTypeMCPScanClients, CommandTypeMCPPreviewClient,
+		CommandTypeMCPApplyClient, CommandTypeMCPListSnapshots,
+		CommandTypeMCPGetSnapshot, CommandTypeMCPRestoreSnapshot,
+		CommandTypeMCPDeleteSnapshots, CommandTypeMCPImportClients,
+		CommandTypeMCPTestUpstream, CommandTypeMCPTestTool,
+		CommandTypeMCPReplayCall, CommandTypeMCPGetCallDetail,
+		CommandTypeMCPGetServiceLogs, CommandTypeMCPClearServiceLogs,
+		CommandTypeMCPWakeService, CommandTypeMCPSleepService,
+		CommandTypeMCPSleepAllServices, CommandTypeMCPFlushPrefixCache:
 		return true
 	default:
 		return false
@@ -94,8 +126,9 @@ type CommandPayload struct {
 	UninstallAgents      []string          `json:"uninstall_agents,omitempty"`
 	InstallAll           bool              `json:"install_all,omitempty"`
 	QuotaAgent           string            `json:"quota_agent,omitempty"`
-	QuotaDisabledAgents  *[]string         `json:"quota_disabled_agents,omitempty"`
-	QuotaIntervalSec     *int              `json:"quota_interval_sec,omitempty"`
+	QuotaDisabledAgents  *[]string          `json:"quota_disabled_agents,omitempty"`
+	QuotaIntervalSec     *int               `json:"quota_interval_sec,omitempty"`
+	MCP                  *MCPCommandPayload `json:"mcp,omitempty"`
 }
 
 // MachineCommand is a queued remote action for one machine.
