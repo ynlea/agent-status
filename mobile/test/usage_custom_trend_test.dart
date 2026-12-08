@@ -75,6 +75,73 @@ void main() {
   );
 
   test(
+    'buildUsageTrendPoints keeps empty hourly slots at zero without UTC key fallback ghosting',
+    () {
+      // 模拟跨天 24 小时槽位（12-07 10:00 .. 12-08 09:00），仅在 17:00 与 21:00 有数据
+      final start = DateTime(2026, 12, 7, 10);
+      final slots = [
+        for (var i = 0; i < 24; i++) start.add(Duration(hours: i)),
+      ];
+      const m17 = UsageMetrics(
+        realUsage: 76000000,
+        estimatedCostUsd: 30.0,
+        eventCount: 271,
+      );
+      const m21 = UsageMetrics(
+        realUsage: 60000000,
+        estimatedCostUsd: 18.0,
+        eventCount: 279,
+      );
+      final trend = UsageBreakdown(
+        from: start,
+        to: start.add(const Duration(hours: 24)),
+        groupBy: 'hour',
+        groups: const [
+          UsageBreakdownGroup(key: '2026-12-07T17', metrics: m17),
+          UsageBreakdownGroup(key: '2026-12-07T21', metrics: m21),
+        ],
+      );
+      final agentTrend = UsageBreakdown(
+        from: start,
+        to: start.add(const Duration(hours: 24)),
+        groupBy: 'hour_agent',
+        groups: const [
+          UsageBreakdownGroup(key: '2026-12-07T17|antigravity', metrics: m17),
+          UsageBreakdownGroup(key: '2026-12-07T21|antigravity', metrics: m21),
+        ],
+      );
+
+      final points = buildUsageTrendPoints(
+        trend: trend,
+        agentTrend: agentTrend,
+        byHour: true,
+        bucketed: false,
+        slots: slots,
+      );
+
+      expect(points.length, 24);
+      // 索引 7 = 12-07 17:00，索引 11 = 12-07 21:00；其余 22 个空槽（含次日 01:00 与 05:00）必须严格为 0
+      for (var i = 0; i < points.length; i++) {
+        if (i == 7) {
+          expect(points[i].metrics.realUsage, 76000000);
+          expect(points[i].byAgent['antigravity']?.eventCount, 271);
+        } else if (i == 11) {
+          expect(points[i].metrics.realUsage, 60000000);
+          expect(points[i].byAgent['antigravity']?.eventCount, 279);
+        } else {
+          expect(
+            points[i].metrics.realUsage,
+            0,
+            reason: 'slot ${points[i].title} should stay empty',
+          );
+          expect(points[i].metrics.eventCount, 0);
+          expect(points[i].byAgent, isEmpty);
+        }
+      }
+    },
+  );
+
+  test(
     'alignDualComparePoints aligns sparse buckets by offset and keeps X-axis monotonic in current period',
     () {
       // 上期有 4 个稀疏桶（12-01..12-07），本期只有 2 个稀疏桶（12-08, 12-12）

@@ -625,7 +625,6 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         ],
       );
 
-      final tpsModeLabel = formatTpsModeLabel(m.tpsMode);
       final ttftTooltipParts = <String>[
         if (m.p50TtftMs != null) 'P50 ${formatTtftMs(m.p50TtftMs)}',
         if (m.p90TtftMs != null) 'P90 ${formatTtftMs(m.p90TtftMs)}',
@@ -636,7 +635,10 @@ class _UsagePageState extends ConsumerState<UsagePage> {
           CompactPerfItem(
             label: '平均首字',
             value: formatTtftMs(m.avgTtftMs),
-            accent: c.working,
+            accent: m.avgTtftMs != null && m.avgTtftMs! > 0
+                ? c.ttftColor(m.avgTtftMs)
+                : c.working,
+            valueColor: c.ttftColor(m.avgTtftMs),
             active: _selectedMetric == UsageTrendMetric.ttft,
             hint: m.p50TtftMs != null ? 'P50 ${formatTtftMs(m.p50TtftMs)}' : null,
             tooltip: ttftTooltipParts.isEmpty
@@ -647,18 +649,23 @@ class _UsagePageState extends ConsumerState<UsagePage> {
           CompactPerfItem(
             label: '平均速度',
             value: formatTps(m.avgTps),
-            accent: c.agentCodex,
+            accent: m.avgTps != null && m.avgTps! > 0
+                ? c.tpsColor(m.avgTps)
+                : c.agentCodex,
+            valueColor: c.tpsColor(m.avgTps),
             active: _selectedMetric == UsageTrendMetric.tps,
-            tag: tpsModeLabel.isNotEmpty ? tpsModeLabel : null,
             tooltip: m.tpsCount > 0
-                ? '${m.tpsCount} 次样本${tpsModeLabel.isNotEmpty ? ' · $tpsModeLabel' : ''}（点击切换速度趋势）'
+                ? '${m.tpsCount} 次样本（点击切换速度趋势）'
                 : '点击在下方趋势图查看生成速度',
             onTap: () => setState(() => _selectedMetric = UsageTrendMetric.tps),
           ),
           CompactPerfItem(
             label: '峰值速度',
             value: formatTps(m.peakTps),
-            accent: c.done,
+            accent: m.peakTps != null && m.peakTps! > 0
+                ? c.tpsColor(m.peakTps)
+                : c.done,
+            valueColor: c.tpsColor(m.peakTps),
             tooltip: m.peakTps != null && m.peakTps! > 0
                 ? '持续流式峰值（点击切换速度趋势）'
                 : '暂无峰值样本',

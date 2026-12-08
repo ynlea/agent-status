@@ -220,12 +220,6 @@ class InsightSpeedCompareStrip extends StatelessWidget {
 
     return DashboardCard(
       title: '响应体感',
-      trailing: metrics.tpsMode.isNotEmpty
-          ? Text(
-              formatTpsModeLabel(metrics.tpsMode),
-              style: TextStyle(fontSize: 11.5, color: c.textTertiary),
-            )
-          : null,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final twoCol = constraints.maxWidth >= 420;
@@ -233,6 +227,7 @@ class InsightSpeedCompareStrip extends StatelessWidget {
               ? _SpeedSubBox(
                   title: '首字延时',
                   mainValue: formatTtftMs(metrics.avgTtftMs),
+                  valueColor: c.ttftColor(metrics.avgTtftMs),
                   detail: [
                     if ((metrics.p50TtftMs ?? 0) > 0)
                       '中位 ${formatTtftMs(metrics.p50TtftMs)}',
@@ -251,6 +246,7 @@ class InsightSpeedCompareStrip extends StatelessWidget {
               ? _SpeedSubBox(
                   title: '生成速度',
                   mainValue: formatTps(metrics.avgTps),
+                  valueColor: c.tpsColor(metrics.avgTps),
                   detail: (metrics.peakTps ?? 0) > 0
                       ? '峰值 ${formatTps(metrics.peakTps)}'
                       : '样本 ${metrics.tpsCount} 次',
@@ -292,12 +288,14 @@ class _SpeedSubBox extends StatelessWidget {
     required this.mainValue,
     required this.detail,
     required this.badge,
+    this.valueColor,
   });
 
   final String title;
   final String mainValue;
   final String detail;
   final Widget badge;
+  final Color? valueColor;
 
   @override
   Widget build(BuildContext context) {
@@ -331,7 +329,7 @@ class _SpeedSubBox extends StatelessWidget {
             style: TextStyle(
               fontSize: 16,
               fontWeight: FontWeight.w700,
-              color: c.textPrimary,
+              color: valueColor ?? c.textPrimary,
               fontFeatures: kTabularFigures,
             ),
           ),

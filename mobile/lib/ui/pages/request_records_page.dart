@@ -425,7 +425,6 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
     Widget buildMetricsStrip() {
       final sum = state.summary;
       if (sum == null) return const SizedBox.shrink();
-      final tpsModeLabel = formatTpsModeLabel(sum.tpsMode);
       final ttftSub = (sum.p50TtftMs != null || sum.p90TtftMs != null)
           ? 'P50 ${formatTtftMs(sum.p50TtftMs)} · P90 ${formatTtftMs(sum.p90TtftMs)}'
           : (sum.ttftCount > 0 ? '${sum.ttftCount} 次样本' : null);
@@ -474,7 +473,8 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
               CompactPerfItem(
                 label: '平均首字',
                 value: formatTtftMs(sum.avgTtftMs),
-                accent: c.working,
+                accent: c.ttftColor(sum.avgTtftMs),
+                valueColor: c.ttftColor(sum.avgTtftMs),
                 hint: sum.p50TtftMs != null
                     ? 'P50 ${formatTtftMs(sum.p50TtftMs)}'
                     : null,
@@ -483,14 +483,15 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
               CompactPerfItem(
                 label: '平均速度',
                 value: formatTps(sum.avgTps),
-                accent: c.agentCodex,
-                tag: tpsModeLabel.isNotEmpty ? tpsModeLabel : null,
+                accent: c.tpsColor(sum.avgTps),
+                valueColor: c.tpsColor(sum.avgTps),
                 tooltip: tpsSub,
               ),
               CompactPerfItem(
                 label: '峰值速度',
                 value: formatTps(sum.peakTps),
-                accent: c.done,
+                accent: c.tpsColor(sum.peakTps),
+                valueColor: c.tpsColor(sum.peakTps),
                 tooltip: sum.peakTps != null && sum.peakTps! > 0
                     ? '持续流式峰值'
                     : null,
@@ -622,6 +623,13 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
         );
       }
 
+      final showCardCache = state.items.any((e) => e.cacheHitTokens > 0);
+      final showCardContext = state.items.any((e) => e.totalContextTokens > 0);
+      final showCardDuration = state.items.any((e) => e.durationMs > 0);
+      final showCardSaved = state.items.any(
+        (e) => e.cacheSavedUsd != null && e.cacheSavedUsd! > 0,
+      );
+
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -629,6 +637,12 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
             if (i > 0) const SizedBox(height: 10),
             _CompactRecordCard(
               item: state.items[i],
+              showCache: showCardCache,
+              showContext: showCardContext,
+              showTtft: showTtftCol,
+              showTps: showTpsCol,
+              showDuration: showCardDuration,
+              showSaved: showCardSaved,
               onTap: () => _openRecordDetail(state.items[i]),
             ),
           ],
@@ -1284,10 +1298,11 @@ class _RecordTableRow extends StatelessWidget {
                     textAlign: TextAlign.end,
                     style: TextStyle(
                       fontSize: 12,
+                      fontWeight: item.ttftMs > 0
+                          ? FontWeight.w500
+                          : FontWeight.w400,
                       fontFeatures: kTabularFigures,
-                      color: item.ttftMs > 0
-                          ? c.textSecondary
-                          : c.textTertiary,
+                      color: c.ttftColor(item.ttftMs),
                     ),
                   ),
                 ),
@@ -1296,37 +1311,19 @@ class _RecordTableRow extends StatelessWidget {
                 const SizedBox(width: 10),
                 SizedBox(
                   width: 82,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Text(
-                        formatTps(item.tps),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: item.tps != null && item.tps! > 0
-                              ? FontWeight.w600
-                              : FontWeight.w400,
-                          fontFeatures: kTabularFigures,
-                          color: item.tps != null && item.tps! > 0
-                              ? c.textPrimary
-                              : c.textTertiary,
-                        ),
-                      ),
-                      if (item.tps != null &&
-                          item.tps! > 0 &&
-                          formatTpsModeLabel(item.tpsMode).isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          formatTpsModeLabel(item.tpsMode),
-                          style: TextStyle(
-                            fontSize: 10,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                      ],
-                    ],
+                  child: Text(
+                    formatTps(item.tps),
+                    textAlign: TextAlign.end,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: item.tps != null && item.tps! > 0
+                          ? FontWeight.w600
+                          : FontWeight.w400,
+                      fontFeatures: kTabularFigures,
+                      color: c.tpsColor(item.tps),
+                    ),
                   ),
                 ),
               ],
@@ -1371,10 +1368,22 @@ class _CompactRecordCard extends StatelessWidget {
   const _CompactRecordCard({
     required this.item,
     required this.onTap,
+    this.showCache = true,
+    this.showContext = true,
+    this.showTtft = true,
+    this.showTps = true,
+    this.showDuration = true,
+    this.showSaved = true,
   });
 
   final UsageEventItem item;
   final VoidCallback onTap;
+  final bool showCache;
+  final bool showContext;
+  final bool showTtft;
+  final bool showTps;
+  final bool showDuration;
+  final bool showSaved;
 
   @override
   Widget build(BuildContext context) {
@@ -1386,6 +1395,117 @@ class _CompactRecordCard extends StatelessWidget {
       else if (item.shortProject.isNotEmpty)
         item.shortProject,
     ].join(' · ');
+
+    // 按当前页存在列组织固定宽度槽位，宽卡片下纵向严丝合缝，窄屏自动回退 Wrap
+    final slots = <({double width, Widget? child})>[
+      (
+        width: 94,
+        child: Text(
+          formatDateTimeCompact(item.occurredAt),
+          style: qingyaMonoStyle(
+            size: 11,
+            color: c.textTertiary,
+          ),
+        ),
+      ),
+      (
+        width: 114,
+        child: Text(
+          '入 ${formatTokens(item.inputTokens, empty: '0')} · 出 ${formatTokens(item.outputTotal, empty: '0')}',
+          style: TextStyle(
+            fontSize: 11.5,
+            fontFeatures: kTabularFigures,
+            color: c.textSecondary,
+          ),
+        ),
+      ),
+      if (showCache)
+        (
+          width: 62,
+          child: item.cacheHitTokens > 0
+              ? Text(
+                  '缓 ${formatTokens(item.cacheHitTokens, empty: '0')}',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontFeatures: kTabularFigures,
+                    color: c.done,
+                  ),
+                )
+              : null,
+        ),
+      if (showContext)
+        (
+          width: 78,
+          child: item.totalContextTokens > 0
+              ? Text(
+                  '上下文 ${formatTokens(item.totalContextTokens, empty: '0')}',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontFeatures: kTabularFigures,
+                    color: c.textTertiary,
+                  ),
+                )
+              : null,
+        ),
+      if (showTtft)
+        (
+          width: 72,
+          child: item.ttftMs > 0
+              ? Text(
+                  '首字 ${formatTtftMs(item.ttftMs)}',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                    fontFeatures: kTabularFigures,
+                    color: c.ttftColor(item.ttftMs),
+                  ),
+                )
+              : null,
+        ),
+      if (showTps)
+        (
+          width: 72,
+          child: item.tps != null && item.tps! > 0
+              ? Text(
+                  formatTps(item.tps),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: kTabularFigures,
+                    color: c.tpsColor(item.tps),
+                  ),
+                )
+              : null,
+        ),
+      if (showDuration)
+        (
+          width: 50,
+          child: item.durationMs > 0
+              ? Text(
+                  formatDurationMs(item.durationMs, empty: '--'),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontFeatures: kTabularFigures,
+                    color: c.textTertiary,
+                  ),
+                )
+              : null,
+        ),
+      if (showSaved)
+        (
+          width: 60,
+          child: item.cacheSavedUsd != null && item.cacheSavedUsd! > 0
+              ? Text(
+                  '省 ${formatCacheSavedUsd(item.cacheSavedUsd)}',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontFeatures: kTabularFigures,
+                    color: c.done,
+                  ),
+                )
+              : null,
+        ),
+    ];
 
     return QingyaTapScale(
       onTap: onTap,
@@ -1408,12 +1528,12 @@ class _CompactRecordCard extends StatelessWidget {
                 children: [
                   Row(
                     children: [
-                      Flexible(
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 140),
                         child: AgentBadge(agent: item.agent, compact: true),
                       ),
                       const SizedBox(width: 8),
                       Expanded(
-                        flex: 2,
                         child: Row(
                           children: [
                             ModelIcon(model: item.model, size: 14),
@@ -1446,108 +1566,77 @@ class _CompactRecordCard extends StatelessWidget {
                       ),
                     ],
                   ),
-                  if (subTitle.isNotEmpty) ...[
+                  if (subTitle.isNotEmpty || item.promptTier > 0) ...[
                     const SizedBox(height: 6),
-                    Text(
-                      subTitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        color: c.textSecondary,
-                      ),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: subTitle.isNotEmpty
+                              ? Text(
+                                  subTitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: c.textSecondary,
+                                  ),
+                                )
+                              : const SizedBox.shrink(),
+                        ),
+                        if (item.promptTier > 0) ...[
+                          const SizedBox(width: 8),
+                          _PromptTierPill(tier: item.promptTier),
+                        ],
+                      ],
                     ),
                   ],
                   const SizedBox(height: 9),
-                  // 使用 Wrap 杜绝手机窄屏下多字段溢出
-                  Wrap(
-                    spacing: 10,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Text(
-                        formatDateTimeCompact(item.occurredAt),
-                        style: qingyaMonoStyle(
-                          size: 11,
-                          color: c.textTertiary,
-                        ),
-                      ),
-                      Text(
-                        '入 ${formatTokens(item.inputTokens, empty: '0')} · 出 ${formatTokens(item.outputTotal, empty: '0')}',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontFeatures: kTabularFigures,
-                          color: c.textSecondary,
-                        ),
-                      ),
-                      if (item.cacheHitTokens > 0)
-                        Text(
-                          '缓 ${formatTokens(item.cacheHitTokens, empty: '0')}',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontFeatures: kTabularFigures,
-                            color: c.done,
-                          ),
-                        ),
-                      if (item.totalContextTokens > 0)
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      const gap = 10.0;
+                      final textScale =
+                          (MediaQuery.textScalerOf(context).scale(14) / 14)
+                              .clamp(1.0, 2.0);
+                      final requiredWidth = slots.fold<double>(
+                            0,
+                            (sum, slot) => sum + slot.width * textScale,
+                          ) +
+                          (slots.length > 1 ? (slots.length - 1) * gap : 0.0);
+
+                      if (constraints.maxWidth >= requiredWidth) {
+                        return Row(
                           children: [
-                            Text(
-                              '上下文 ${formatTokens(item.totalContextTokens, empty: '0')}',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontFeatures: kTabularFigures,
-                                color: c.textTertiary,
+                            for (var i = 0; i < slots.length; i++) ...[
+                              if (i > 0) const SizedBox(width: gap),
+                              SizedBox(
+                                width: slots[i].width * textScale,
+                                child: slots[i].child == null
+                                    ? null
+                                    : Align(
+                                        alignment: Alignment.centerLeft,
+                                        child: FittedBox(
+                                          fit: BoxFit.scaleDown,
+                                          alignment: Alignment.centerLeft,
+                                          child: slots[i].child,
+                                        ),
+                                      ),
                               ),
-                            ),
-                            if (item.promptTier > 0) ...[
-                              const SizedBox(width: 4),
-                              _PromptTierPill(tier: item.promptTier),
                             ],
                           ],
-                        ),
-                      if (item.ttftMs > 0)
-                        Text(
-                          '首字 ${formatTtftMs(item.ttftMs)}',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontFeatures: kTabularFigures,
-                            color: c.working,
-                          ),
-                        ),
-                      if (item.tps != null && item.tps! > 0)
-                        Text(
-                          formatTpsModeLabel(item.tpsMode).isNotEmpty
-                              ? '${formatTps(item.tps)} (${formatTpsModeLabel(item.tpsMode)})'
-                              : formatTps(item.tps),
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w500,
-                            fontFeatures: kTabularFigures,
-                            color: c.agentCodex,
-                          ),
-                        ),
-                      if (item.durationMs > 0)
-                        Text(
-                          formatDurationMs(item.durationMs, empty: '--'),
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontFeatures: kTabularFigures,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                      if (item.cacheSavedUsd != null &&
-                          item.cacheSavedUsd! > 0)
-                        Text(
-                          '省 ${formatCacheSavedUsd(item.cacheSavedUsd)}',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontFeatures: kTabularFigures,
-                            color: c.done,
-                          ),
-                        ),
-                    ],
+                        );
+                      }
+
+                      // 手机窄屏下退回流式换行，杜绝多字段溢出
+                      return Wrap(
+                        spacing: 10,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          for (final slot in slots)
+                            if (slot.child != null) slot.child!,
+                        ],
+                      );
+                    },
                   ),
                 ],
               ),
@@ -1783,17 +1872,16 @@ class _RequestRecordDetailView extends StatelessWidget {
                   CompactPerfItem(
                     label: '首字延时',
                     value: formatTtftMs(item.ttftMs),
-                    accent: c.working,
+                    accent: c.ttftColor(item.ttftMs),
+                    valueColor: c.ttftColor(item.ttftMs),
                     tag: item.bufferedTail ? '尾包批冲' : null,
                     tooltip: item.bufferedTail ? '尾包批冲估算首字延时' : null,
                   ),
                   CompactPerfItem(
                     label: '生成速度',
                     value: formatTps(item.tps),
-                    accent: c.agentCodex,
-                    tag: formatTpsModeLabel(item.tpsMode).isNotEmpty
-                        ? formatTpsModeLabel(item.tpsMode)
-                        : null,
+                    accent: c.tpsColor(item.tps),
+                    valueColor: c.tpsColor(item.tps),
                   ),
                   CompactPerfItem(
                     label: '上下文',
@@ -1902,11 +1990,6 @@ class _RequestRecordDetailView extends StatelessWidget {
                       label: '流式耗时',
                       value: formatDurationMs(item.streamingMs, empty: '--'),
                     ),
-                    if (formatTpsModeLabel(item.tpsMode).isNotEmpty)
-                      _DetailKVRow(
-                        label: '速度口径',
-                        value: formatTpsModeLabel(item.tpsMode),
-                      ),
                     if (item.cwd.isNotEmpty)
                       _DetailKVRow(
                         label: '工作目录',

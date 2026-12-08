@@ -49,7 +49,7 @@ class UsageTrendPoint {
   }
 }
 
-/// 将服务端返回的时间桶（优先本地时区键，兼容旧服务端 UTC 键）映射到前端槽位。
+/// 将服务端返回的本地时区时间桶映射到前端槽位。
 List<UsageTrendPoint> buildUsageTrendPoints({
   required UsageBreakdown? trend,
   required UsageBreakdown? agentTrend,
@@ -72,39 +72,17 @@ List<UsageTrendPoint> buildUsageTrendPoints({
   String localHourKey(DateTime t) =>
       '${t.year.toString().padLeft(4, '0')}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')}T${t.hour.toString().padLeft(2, '0')}';
 
-  String utcHourKey(DateTime t) {
-    final u = t.toUtc();
-    return '${u.year.toString().padLeft(4, '0')}-${u.month.toString().padLeft(2, '0')}-${u.day.toString().padLeft(2, '0')}T${u.hour.toString().padLeft(2, '0')}';
-  }
-
   String localDayKey(DateTime d) =>
       '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
 
-  String utcMidDayKey(DateTime d) {
-    final u = DateTime(d.year, d.month, d.day, 12).toUtc();
-    return '${u.year.toString().padLeft(4, '0')}-${u.month.toString().padLeft(2, '0')}-${u.day.toString().padLeft(2, '0')}';
-  }
-
   UsageMetrics lookupSlot(DateTime slot) {
-    if (byHour) {
-      return byKey[localHourKey(slot)] ??
-          byKey[utcHourKey(slot)] ??
-          const UsageMetrics();
-    }
-    return byKey[localDayKey(slot)] ??
-        byKey[utcMidDayKey(slot)] ??
-        const UsageMetrics();
+    final key = byHour ? localHourKey(slot) : localDayKey(slot);
+    return byKey[key] ?? const UsageMetrics();
   }
 
   Map<String, UsageMetrics> lookupAgents(DateTime slot) {
-    if (byHour) {
-      return agentByKey[localHourKey(slot)] ??
-          agentByKey[utcHourKey(slot)] ??
-          const {};
-    }
-    return agentByKey[localDayKey(slot)] ??
-        agentByKey[utcMidDayKey(slot)] ??
-        const {};
+    final key = byHour ? localHourKey(slot) : localDayKey(slot);
+    return agentByKey[key] ?? const {};
   }
 
   UsageMetrics sumMetrics(Iterable<UsageMetrics> list) {
@@ -1043,14 +1021,15 @@ class _TrackballTooltipCard extends StatelessWidget {
                 ),
               ],
               if (metric == UsageTrendMetric.tps &&
-                  point.metrics.tpsMode.isNotEmpty) ...[
+                  point.metrics.tpsCount > 0) ...[
                 const SizedBox(width: 6),
                 Text(
-                  formatTpsModeLabel(point.metrics.tpsMode),
+                  '${point.metrics.tpsCount} 次',
                   style: const TextStyle(
                     fontSize: 10.5,
                     fontWeight: FontWeight.w600,
                     color: sub,
+                    fontFeatures: kTabularFigures,
                   ),
                 ),
               ],

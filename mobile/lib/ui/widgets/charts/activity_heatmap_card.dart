@@ -37,11 +37,6 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
   String _localDayKey(DateTime day) =>
       '${day.year.toString().padLeft(4, '0')}-${day.month.toString().padLeft(2, '0')}-${day.day.toString().padLeft(2, '0')}';
 
-  String _utcMidDayKey(DateTime day) {
-    final mid = DateTime(day.year, day.month, day.day, 12).toUtc();
-    return '${mid.year.toString().padLeft(4, '0')}-${mid.month.toString().padLeft(2, '0')}-${mid.day.toString().padLeft(2, '0')}';
-  }
-
   List<Color> _legendSwatches(QingyaPalette c) => [
         c.heatmapUnrecorded,
         c.heatmapValueColor(0.20),
@@ -83,8 +78,7 @@ class _ActivityHeatmapCardState extends State<ActivityHeatmapCard> {
         g.key: g.metrics,
     };
 
-    UsageMetrics? metricsOf(DateTime day) =>
-        byKey[_localDayKey(day)] ?? byKey[_utcMidDayKey(day)];
+    UsageMetrics? metricsOf(DateTime day) => byKey[_localDayKey(day)];
 
     final cells = <({DateTime day, UsageMetrics? metrics, bool future})>[];
     final positiveValues = <int>[];

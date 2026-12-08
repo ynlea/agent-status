@@ -103,18 +103,6 @@ String formatTps(double? tps, {String empty = '--', bool withUnit = true}) {
   return withUnit ? '$numStr tok/s' : numStr;
 }
 
-/// 速度计算口径短标签。
-String formatTpsModeLabel(String mode) {
-  switch (mode) {
-    case 'stream':
-      return '纯解码';
-    case 'whole':
-      return '含等待';
-    default:
-      return '';
-  }
-}
-
 /// 格式化缓存节省金额，无节省或未定价时展示 `--`。
 String formatCacheSavedUsd(double? saved, {String empty = '--'}) {
   if (saved == null || saved <= 0) return empty;

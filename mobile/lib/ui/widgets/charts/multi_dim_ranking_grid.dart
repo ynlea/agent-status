@@ -278,21 +278,19 @@ class RankingSlotCard extends StatelessWidget {
               name: _displayName(top[i]),
               subtitle: _subLabel(top[i]),
               valueText: _formatMetric(top[i].metrics),
-              valueColor: metric == UsageTrendMetric.hitRate
-                  ? c.cacheRateColor(top[i].metrics.cacheHitRate)
-                  : ((metric == UsageTrendMetric.tps ||
-                          metric == UsageTrendMetric.ttft) &&
-                      !_hasMetricValue(top[i].metrics))
-                      ? c.textTertiary
-                      : c.textPrimary,
+              valueColor: switch (metric) {
+                UsageTrendMetric.hitRate =>
+                  c.cacheRateColor(top[i].metrics.cacheHitRate),
+                UsageTrendMetric.tps => c.tpsColor(top[i].metrics.avgTps),
+                UsageTrendMetric.ttft => c.ttftColor(top[i].metrics.avgTtftMs),
+                _ => c.textPrimary,
+              },
               shareText: switch (metric) {
                 UsageTrendMetric.hitRate =>
                   formatTokens(top[i].metrics.realUsage, empty: '0'),
-                UsageTrendMetric.tps => top[i].metrics.tpsMode.isNotEmpty
-                    ? formatTpsModeLabel(top[i].metrics.tpsMode)
-                    : (top[i].metrics.tpsCount > 0
-                        ? '${top[i].metrics.tpsCount} 次'
-                        : ''),
+                UsageTrendMetric.tps => top[i].metrics.tpsCount > 0
+                    ? '${top[i].metrics.tpsCount} 次'
+                    : '',
                 UsageTrendMetric.ttft => top[i].metrics.ttftCount > 0
                     ? '${top[i].metrics.ttftCount} 次'
                     : '',
