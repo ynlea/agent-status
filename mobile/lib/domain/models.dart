@@ -1672,6 +1672,7 @@ class UsageEventItem {
     this.machineName = '',
     required this.agent,
     required this.model,
+    this.responseModel = '',
     this.sessionId = '',
     this.parentSessionId = '',
     this.sessionTitle = '',
@@ -1706,6 +1707,7 @@ class UsageEventItem {
   final String machineName;
   final String agent;
   final String model;
+  final String responseModel;
   final String sessionId;
   final String parentSessionId;
   final String sessionTitle;
@@ -1735,6 +1737,12 @@ class UsageEventItem {
   final bool isTurnStart;
 
   int get outputTotal => effectiveOutput > 0 ? effectiveOutput : (outputTokens + reasoningTokens);
+
+  bool get hasResponseModel => responseModel.trim().isNotEmpty;
+
+  bool get hasDistinctResponseModel =>
+      hasResponseModel &&
+      responseModel.trim().toLowerCase() != model.trim().toLowerCase();
 
   int get totalContextTokens =>
       contextTokens > 0 ? contextTokens : (inputTokens + cacheHitTokens + cacheWriteTokens);
@@ -1789,6 +1797,7 @@ class UsageEventItem {
       machineName: '${json['machine_name'] ?? ''}',
       agent: '${json['agent'] ?? ''}',
       model: '${json['model'] ?? ''}',
+      responseModel: '${json['response_model'] ?? ''}'.trim(),
       sessionId: '${json['session_id'] ?? ''}',
       parentSessionId: '${json['parent_session_id'] ?? ''}',
       sessionTitle: '${json['session_title'] ?? ''}',

@@ -71,6 +71,14 @@ class StatusSnapshot {
     return ids.join('|');
   }
 
+  /// 稳定的设备标识+名称签名，供历史、用量、额度页按需监听设备列表，避免被实时会话轮询误重建。
+  String get machineNamesSignature {
+    if (machines.isEmpty) return '';
+    final items = [for (final m in machines) '${m.machineId}=${m.machineName}']
+      ..sort();
+    return items.join('\n');
+  }
+
   List<Session> get activeSessions => sortActiveSessions(
         sessions.where((s) => s.isRoot).map((s) {
           final m = machines.where((e) => e.machineId == s.machineId);
@@ -356,6 +364,18 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       final sessions = <Session>[
         for (final list in sessionLists) ...list,
       ];
+      // 轮询数据完全未变且连接状态正常时跳过写入，避免每 5 秒触发整棵页面树与图表无意义重建。
+      if (state.connected &&
+          state.error == null &&
+          !state.loading &&
+          _sameStatusSnapshotData(
+            state.machines,
+            state.sessions,
+            machines,
+            sessions,
+          )) {
+        return;
+      }
       final changed =
           sessionStateSignature(state.sessions) != sessionStateSignature(sessions);
       state = state.copyWith(
@@ -546,6 +566,60 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     unawaited(_ws?.dispose() ?? Future.value());
     super.dispose();
   }
+}
+
+bool _sameStatusSnapshotData(
+  List<Machine> prevMachines,
+  List<Session> prevSessions,
+  List<Machine> nextMachines,
+  List<Session> nextSessions,
+) {
+  if (prevMachines.length != nextMachines.length ||
+      prevSessions.length != nextSessions.length) {
+    return false;
+  }
+  final mMap = <String, Machine>{
+    for (final m in prevMachines) m.machineId: m,
+  };
+  if (mMap.length != nextMachines.length) return false;
+  for (final n in nextMachines) {
+    final p = mMap[n.machineId];
+    if (p == null ||
+        p.machineName != n.machineName ||
+        p.platform != n.platform ||
+        p.online != n.online ||
+        p.lastSeenAt != n.lastSeenAt ||
+        p.version != n.version ||
+        p.arch != n.arch ||
+        p.binarySha256 != n.binarySha256) {
+      return false;
+    }
+  }
+
+  final sMap = <String, Session>{
+    for (final s in prevSessions) '${s.machineId}|${s.agent}|${s.sessionId}': s,
+  };
+  if (sMap.length != nextSessions.length) return false;
+  for (final n in nextSessions) {
+    final p = sMap['${n.machineId}|${n.agent}|${n.sessionId}'];
+    if (p == null ||
+        p.displayName != n.displayName ||
+        p.state != n.state ||
+        p.message != n.message ||
+        p.confidence != n.confidence ||
+        p.attentionReason != n.attentionReason ||
+        p.updatedAt != n.updatedAt ||
+        p.startedAt != n.startedAt ||
+        p.realUsage != n.realUsage ||
+        p.machineName != n.machineName ||
+        p.cwd != n.cwd ||
+        p.lastAssistantMessage != n.lastAssistantMessage ||
+        p.parentSessionId != n.parentSessionId ||
+        p.source != n.source) {
+      return false;
+    }
+  }
+  return true;
 }
 
 final statusRepositoryProvider =

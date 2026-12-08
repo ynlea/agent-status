@@ -140,27 +140,32 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
     final bottomInset = MediaQuery.paddingOf(context).bottom;
     final count = widget.items.length;
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        28,
-        0,
-        28,
-        math.max(10.0, bottomInset + 4.0),
-      ),
-      child: Center(
-        heightFactor: 1.0,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 316),
-          child: Container(
-            height: 52,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(QingyaRadius.pill),
-              boxShadow: c.floatingShadow,
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(QingyaRadius.pill),
-              child: BackdropFilter(
-                filter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+    return RepaintBoundary(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          28,
+          0,
+          28,
+          math.max(10.0, bottomInset + 4.0),
+        ),
+        child: Center(
+          heightFactor: 1.0,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 316),
+            child: Container(
+              height: 52,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                boxShadow: c.floatingShadow,
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                child: BackdropFilter(
+                  filter: ImageFilter.blur(
+                    sigmaX: 16,
+                    sigmaY: 16,
+                    tileMode: TileMode.clamp,
+                  ),
                 child: Container(
                   padding: const EdgeInsets.all(4),
                   decoration: BoxDecoration(
@@ -333,6 +338,7 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
             ),
           ),
         ),
+      ),
       ),
     );
   }

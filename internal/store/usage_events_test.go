@@ -209,3 +209,102 @@ func TestListUsageEventsSQLiteAndMemory(t *testing.T) {
 		runUsageEventsSuite(t, st)
 	})
 }
+
+func runResponseModelStoreSuite(t *testing.T, st Store) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 8, 5, 30, 0, 0, time.UTC)
+
+	// 1. 首次写入仅带 model（模拟升级前的历史记录），随后同 dedupe_key 重报回填 response_model
+	acc, dup := st.ApplyUsageReport(apitypes.UsageReportRequest{
+		MachineID:   "m-ag",
+		MachineName: "主力机",
+		Events: []apitypes.UsageEvent{
+			{
+				DedupeKey:    "antigravity:c1:step:2",
+				Agent:        "antigravity",
+				Model:        "gemini-4-neon-high",
+				SessionID:    "c1",
+				OccurredAt:   t0,
+				InputTokens:  1200,
+				OutputTokens: 300,
+			},
+			{
+				DedupeKey:    "gemini:g1:m1",
+				Agent:        "gemini",
+				Model:        "gemini-2.5-pro",
+				SessionID:    "g1",
+				OccurredAt:   t0.Add(2 * time.Minute),
+				InputTokens:  800,
+				OutputTokens: 150,
+			},
+		},
+	})
+	if acc != 2 || dup != 0 {
+		t.Fatalf("first upsert acc=%d dup=%d", acc, dup)
+	}
+
+	// 同 dedupe_key 回填 response_model，同时用 TimingPatch 回填另一条记录的 response_model
+	acc, dup = st.ApplyUsageReport(apitypes.UsageReportRequest{
+		MachineID:   "m-ag",
+		MachineName: "主力机",
+		Events: []apitypes.UsageEvent{
+			{
+				DedupeKey:     "antigravity:c1:step:2",
+				Agent:         "antigravity",
+				Model:         "gemini-4-neon-high",
+				ResponseModel: "neon-s",
+				SessionID:     "c1",
+				OccurredAt:    t0,
+				InputTokens:   1200,
+				OutputTokens:  300,
+			},
+		},
+		TimingPatches: []apitypes.UsageTimingPatch{
+			{
+				Agent:         "gemini",
+				Model:         "gemini-2.5-pro",
+				ResponseModel: "gemini-2.5-pro-06-05",
+				SessionID:     "g1",
+				OccurredAt:    t0.Add(2*time.Minute + time.Second),
+				OutputTokens:  150,
+			},
+		},
+	})
+	if acc != 2 || dup != 0 {
+		t.Fatalf("backfill upsert acc=%d dup=%d", acc, dup)
+	}
+
+	all, err := st.ListUsageEvents(apitypes.UsageEventsQuery{Limit: 10})
+	if err != nil || len(all.Items) != 2 {
+		t.Fatalf("list err=%v items=%+v", err, all.Items)
+	}
+	if all.Items[0].ResponseModel != "gemini-2.5-pro-06-05" {
+		t.Fatalf("expected gemini patched response_model, got %+v", all.Items[0])
+	}
+	if all.Items[1].ResponseModel != "neon-s" {
+		t.Fatalf("expected antigravity backfilled response_model=neon-s, got %+v", all.Items[1])
+	}
+
+	// 关键字搜索可命中上游返回模型名
+	found, err := st.ListUsageEvents(apitypes.UsageEventsQuery{Query: "neon-s"})
+	if err != nil || len(found.Items) != 1 || found.Items[0].ResponseModel != "neon-s" {
+		t.Fatalf("search neon-s err=%v items=%+v", err, found.Items)
+	}
+}
+
+func TestResponseModelStoreAndPatchSQLiteAndMemory(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		st, err := NewSQLite(filepath.Join(t.TempDir(), "resp_model.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		runResponseModelStoreSuite(t, st)
+	})
+
+	t.Run("memory", func(t *testing.T) {
+		st := NewMemory(50)
+		defer st.Close()
+		runResponseModelStoreSuite(t, st)
+	})
+}

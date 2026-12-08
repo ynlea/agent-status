@@ -136,14 +136,14 @@ enum SproutVariety {
       };
 
   String get conditionZh => switch (this) {
-        SproutVariety.sunny => '单日成长分达到 260 分默认绽放',
-        SproutVariety.dew => '清晨 05:00–09:00 产出占比 ≥ 35% 并满级',
-        SproutVariety.moonlight => '深夜 23:00–04:00 产出占比 ≥ 35% 并满级',
-        SproutVariety.twin => '同日使用 2 种以上工具稳步协作并满级',
-        SproutVariety.cloud => '同日 2 台以上设备接力产出并满级',
-        SproutVariety.frost => '当日缓存命中率 ≥ 75% 且用量达 10M 以上并满级',
-        SproutVariety.amber => '当日深度推理消耗高或单会话持续 90 分钟以上并满级',
-        SproutVariety.golden => '单日成长分达 520 分，或累计 3 朵后打破个人高分纪录',
+        SproutVariety.sunny => '每日满 260 分抽花可出 · 常规品种',
+        SproutVariety.dew => '每日抽花可出 · 清晨活跃概率微升',
+        SproutVariety.moonlight => '每日抽花可出 · 深夜专注概率微升',
+        SproutVariety.twin => '每日抽花可出 · 多工具协作概率微升',
+        SproutVariety.cloud => '每日抽花可出 · 多设备接力概率微升',
+        SproutVariety.frost => '每日抽花可出 · 高缓存命中概率微升',
+        SproutVariety.amber => '每日抽花可出 · 深度推理概率微升',
+        SproutVariety.golden => '每日抽花稀有掉落 · 10 抽典藏保底必出',
       };
 
   String get poemZh => switch (this) {

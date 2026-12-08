@@ -124,7 +124,11 @@ class GlassSurface extends StatelessWidget {
       child: ClipRRect(
         borderRadius: borderRadius,
         child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+          filter: ImageFilter.blur(
+            sigmaX: blur,
+            sigmaY: blur,
+            tileMode: TileMode.clamp,
+          ),
           child: Container(
             padding: padding,
             decoration: BoxDecoration(
@@ -177,6 +181,26 @@ class QingyaTapScale extends StatefulWidget {
 class _QingyaTapScaleState extends State<QingyaTapScale> {
   bool _pressed = false;
   Offset? _downPos;
+  Timer? _pressDelay;
+
+  void _cancelPressDelay() {
+    _pressDelay?.cancel();
+    _pressDelay = null;
+  }
+
+  void _releasePress() {
+    _cancelPressDelay();
+    _downPos = null;
+    if (_pressed && mounted) {
+      setState(() => _pressed = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _cancelPressDelay();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -186,23 +210,29 @@ class _QingyaTapScaleState extends State<QingyaTapScale> {
     return Listener(
       behavior: HitTestBehavior.translucent,
       onPointerDown: (e) {
+        // 若列表正在滚动中，不触发按压缩放，避免打断滑动观感。
+        final scrollable = Scrollable.maybeOf(context);
+        if (scrollable != null &&
+            scrollable.position.isScrollingNotifier.value) {
+          return;
+        }
         _downPos = e.position;
-        if (!_pressed) setState(() => _pressed = true);
+        _cancelPressDelay();
+        // 类似 iOS delaysContentTouches：延迟 55ms 再缩放，手指开始滑动时零重建零卡顿。
+        _pressDelay = Timer(const Duration(milliseconds: 55), () {
+          if (mounted && _downPos != null && !_pressed) {
+            setState(() => _pressed = true);
+          }
+        });
       },
       onPointerMove: (e) {
         final start = _downPos;
-        if (_pressed && start != null && (e.position - start).distance > 8) {
-          setState(() => _pressed = false);
+        if (start != null && (e.position - start).distance > 6) {
+          _releasePress();
         }
       },
-      onPointerUp: (_) {
-        _downPos = null;
-        if (_pressed) setState(() => _pressed = false);
-      },
-      onPointerCancel: (_) {
-        _downPos = null;
-        if (_pressed) setState(() => _pressed = false);
-      },
+      onPointerUp: (_) => _releasePress(),
+      onPointerCancel: (_) => _releasePress(),
       child: AnimatedScale(
         scale: _pressed ? widget.pressedScale : 1.0,
         duration: const Duration(milliseconds: 110),

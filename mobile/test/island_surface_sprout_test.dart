@@ -191,4 +191,51 @@ void main() {
     await pending;
     expect(prefs.getBool('island_enabled'), isFalse);
   });
+
+  testWidgets(
+      'IslandSurface stays intact without sprout badge when sproutEnabled is false',
+      (tester) async {
+    final sessions = [
+      _session(id: '1', agent: 'claude', state: SessionState.working),
+    ];
+    final hoverVm = IslandViewModel.fromSessions(
+      sessions,
+      phase: IslandPhase.hover,
+      connected: true,
+      onlineMachines: 2,
+      workingSessions: 1,
+      todayTokens: 6500000,
+      todayEvents: 18,
+      sproutEnabled: false,
+    );
+    final cardVm = hoverVm.copyWith(phase: IslandPhase.card, pinned: true);
+
+    for (final vm in [hoverVm, cardVm]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: QingyaTheme.dark(),
+          home: MediaQuery(
+            data: const MediaQueryData(disableAnimations: true),
+            child: Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: 420,
+                  height: 360,
+                  child: IslandSurface(
+                    viewModel: vm,
+                    onOpenSession: (_) {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.takeException(), isNull);
+      expect(find.byType(QingyaSproutBadge), findsNothing);
+      expect(find.textContaining('Lv.'), findsNothing);
+      expect(find.textContaining('2 在线'), findsOneWidget);
+    }
+  });
 }

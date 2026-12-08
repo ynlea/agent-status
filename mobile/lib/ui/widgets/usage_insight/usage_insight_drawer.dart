@@ -16,6 +16,7 @@ import '../../shell/responsive_layout.dart';
 import '../charts/token_composition_bar.dart';
 import '../common/glass_surface.dart';
 import '../common/skeleton.dart';
+import '../common/smooth_scroll.dart';
 import 'usage_insight_charts.dart';
 import 'usage_insight_sections.dart';
 
@@ -831,9 +832,14 @@ class _UsageInsightDrawerContentState
       );
     }
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
-      children: sections,
+    return QingyaScrollHost(
+      builder: (context, scrollCtrl) => ListView(
+        controller: scrollCtrl,
+        physics: qingyaScrollPhysics(),
+        cacheExtent: kQingyaScrollCacheExtent,
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+        children: sections,
+      ),
     );
   }
 }

@@ -213,10 +213,22 @@ func parsePiFamilyLineWithTurn(line, path, agent string, sessionID, lastModel, l
 	if durMs > 0 && ttftMs > 0 && durMs > ttftMs {
 		streamMs = durMs - ttftMs
 	}
+	responseModel := firstNonEmptyStr(
+		strField(msg, "responseModel"),
+		strField(msg, "response_model"),
+		strField(rec, "responseModel"),
+		strField(rec, "response_model"),
+	)
+	if responseModel == "" && agent == "openclaw" {
+		if m := strField(msg, "model"); m != "" && !strings.EqualFold(m, "unknown") {
+			responseModel = m
+		}
+	}
 	return apitypes.UsageEvent{
 		DedupeKey:        dedupeKey,
 		Agent:            agent,
 		Model:            model,
+		ResponseModel:    responseModel,
 		SessionID:        sid,
 		Cwd:              *lastCwd,
 		OccurredAt:       at,

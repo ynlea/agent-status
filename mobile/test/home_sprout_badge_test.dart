@@ -7,6 +7,7 @@ import 'package:qingya/domain/models.dart';
 import 'package:qingya/domain/sprout_growth.dart';
 import 'package:qingya/theme/qingya_theme.dart';
 import 'package:qingya/ui/pages/home_page.dart';
+import 'package:qingya/ui/pages/settings_page.dart';
 import 'package:qingya/ui/widgets/common/glass_surface.dart';
 import 'package:qingya/ui/widgets/common/home_sprout_badge.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -150,7 +151,7 @@ void main() {
   );
 
   testWidgets(
-    'Desktop HomePage does not duplicate sprout badge in header',
+    'Desktop HomePage does not duplicate sprout badge in header and hides sidebar entry when toggled off while keeping Dynamic Island enabled',
     (tester) async {
       await pumpApp(tester, size: const Size(1280, 800));
 
@@ -162,6 +163,47 @@ void main() {
         tester.widget<QingyaGlassHeader>(homeHeader).titleTrailing,
         isNull,
       );
+      // 默认开启时桌面侧栏展示「轻芽温室」入口
+      expect(find.text('轻芽温室'), findsOneWidget);
+
+      // 进入设置页关闭「轻芽温室」开关
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+
+      final settingsScroll = find.descendant(
+        of: find.byType(SettingsPage),
+        matching: find.byType(Scrollable),
+      );
+      final sproutSwitchLabel = find.descendant(
+        of: find.byType(SettingsPage),
+        matching: find.text('轻芽温室'),
+      );
+      await tester.scrollUntilVisible(
+        sproutSwitchLabel,
+        220,
+        scrollable: settingsScroll.first,
+      );
+      await tester.pumpAndSettle();
+
+      final switchRow = find.ancestor(
+        of: sproutSwitchLabel,
+        matching: find.byType(Row),
+      );
+      final toggle = find.descendant(
+        of: switchRow.first,
+        matching: find.byType(Switch),
+      );
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+
+      // 侧栏「轻芽温室」入口应立即隐藏（仅剩设置页开关自身文案），且顶栏灵动岛保持开启
+      expect(find.text('轻芽温室'), findsOneWidget);
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(QingyaApp)),
+      );
+      final saved = container.read(settingsProvider);
+      expect(saved.islandSproutEnabled, isFalse);
+      expect(saved.islandEnabled, isTrue);
     },
   );
 }

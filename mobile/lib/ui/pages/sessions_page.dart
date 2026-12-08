@@ -16,6 +16,7 @@ import '../widgets/common/glass_surface.dart';
 import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/common/model_icon.dart';
 import '../widgets/common/skeleton.dart';
+import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/session_card.dart';
 import 'session_detail_page.dart';
@@ -47,6 +48,7 @@ class SessionsPage extends ConsumerStatefulWidget {
 }
 
 class _SessionsPageState extends ConsumerState<SessionsPage> {
+  final _scrollCtrl = QingyaScrollController();
   final _searchCtrl = TextEditingController();
   final _searchFocus = FocusNode();
   bool _searchExpanded = false;
@@ -99,6 +101,7 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
 
   @override
   void dispose() {
+    _scrollCtrl.dispose();
     _searchFocus.removeListener(_handleSearchFocusChanged);
     _searchFocus.dispose();
     _searchCtrl.dispose();
@@ -429,205 +432,259 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
       onSelected: (next) => setState(() => _sort = next),
     );
 
-    final listContent = ListView(
-      physics: const AlwaysScrollableScrollPhysics(
-        parent: BouncingScrollPhysics(),
-      ),
-      padding: EdgeInsets.fromLTRB(
-        wide ? 24 : 16,
-        wide ? 16 : 12,
-        wide ? 24 : 16,
-        wide ? 32 : kFloatingDockClearance,
-      ),
-      children: [
-        QingyaDisconnectBanner(
-          connected: status.connected,
-          error: status.error,
-          onRetry: () =>
-              unawaited(ref.read(statusRepositoryProvider.notifier).refresh()),
-        ),
-        // 手机端单行紧凑工具条（保持顶栏纯图标统一契约，点击搜索向左平滑展开输入框）
-        if (!wide && showControls) ...[
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final expandedW =
-                  (constraints.maxWidth - 8).clamp(160.0, 520.0);
-              return SizedBox(
-                height: 36,
-                child: Row(
+    final listPadding = EdgeInsets.fromLTRB(
+      wide ? 24 : 16,
+      wide ? 16 : 12,
+      wide ? 24 : 16,
+      wide ? 32 : kFloatingDockClearance,
+    );
+
+    final listContent = LayoutBuilder(
+      builder: (context, constraints) {
+        final contentWidth =
+            (constraints.maxWidth - listPadding.horizontal).clamp(0.0, 1360.0);
+        final cols = contentWidth >= 1040 ? 3 : (contentWidth >= 660 ? 2 : 1);
+        final rowCount = cols == 1
+            ? filtered.length
+            : (filtered.length + cols - 1) ~/ cols;
+
+        return CustomScrollView(
+          controller: _scrollCtrl,
+          physics: qingyaScrollPhysics(alwaysScrollable: true),
+          cacheExtent: kQingyaScrollCacheExtent,
+          slivers: [
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(
+                listPadding.left,
+                listPadding.top,
+                listPadding.right,
+                0,
+              ),
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (!_searchExpanded) ...[
-                      Expanded(
-                        child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: statusSegment,
-                        ),
+                    QingyaDisconnectBanner(
+                      connected: status.connected,
+                      error: status.error,
+                      onRetry: () => unawaited(
+                        ref.read(statusRepositoryProvider.notifier).refresh(),
                       ),
-                      const SizedBox(width: 8),
-                    ] else
-                      const Spacer(),
-                    _ExpandableSearchBox(
-                      controller: _searchCtrl,
-                      focusNode: _searchFocus,
-                      expanded: _searchExpanded,
-                      expandedWidth: expandedW,
-                      hasQuery: _query.trim().isNotEmpty,
-                      onOpen: _openSearch,
-                      onCloseOrClear: _closeOrClearSearch,
-                      onChanged: (v) => setState(() => _query = v),
                     ),
-                    if (!_searchExpanded) ...[
-                      const SizedBox(width: 6),
-                      sortMenu,
-                      const SizedBox(width: 6),
-                      _CompactToolbarIconBtn(
-                        icon: Icons.filter_list_rounded,
-                        tooltip: '更多筛选',
-                        active: extraFilterCount > 0,
-                        onTap: () => _showLiveFilterSheet(
-                          agentOptions: agentOptions,
-                          machines: machines,
-                        ),
+                    // 手机端单行紧凑工具条（保持顶栏纯图标统一契约，点击搜索向左平滑展开输入框）
+                    if (!wide && showControls) ...[
+                      LayoutBuilder(
+                        builder: (context, barConstraints) {
+                          final expandedW = (barConstraints.maxWidth - 8)
+                              .clamp(160.0, 520.0);
+                          return SizedBox(
+                            height: 36,
+                            child: Row(
+                              children: [
+                                if (!_searchExpanded) ...[
+                                  Expanded(
+                                    child: SingleChildScrollView(
+                                      scrollDirection: Axis.horizontal,
+                                      child: statusSegment,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                ] else
+                                  const Spacer(),
+                                _ExpandableSearchBox(
+                                  controller: _searchCtrl,
+                                  focusNode: _searchFocus,
+                                  expanded: _searchExpanded,
+                                  expandedWidth: expandedW,
+                                  hasQuery: _query.trim().isNotEmpty,
+                                  onOpen: _openSearch,
+                                  onCloseOrClear: _closeOrClearSearch,
+                                  onChanged: (v) => setState(() => _query = v),
+                                ),
+                                if (!_searchExpanded) ...[
+                                  const SizedBox(width: 6),
+                                  sortMenu,
+                                  const SizedBox(width: 6),
+                                  _CompactToolbarIconBtn(
+                                    icon: Icons.filter_list_rounded,
+                                    tooltip: '更多筛选',
+                                    active: extraFilterCount > 0,
+                                    onTap: () => _showLiveFilterSheet(
+                                      agentOptions: agentOptions,
+                                      machines: machines,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          );
+                        },
                       ),
+                      const SizedBox(height: 12),
                     ],
                   ],
-                ),
-              );
-            },
-          ),
-          const SizedBox(height: 12),
-        ],
-        if (filtered.isEmpty) ...[
-          DashboardCard(
-            child: EmptyState(
-              icon: hasAnyFilter
-                  ? Icons.search_off_rounded
-                  : Icons.bolt_outlined,
-              title: hasAnyFilter ? '没有匹配的实时会话' : '当前没有活跃会话',
-              subtitle: hasAnyFilter ? '调整筛选条件后重新查看' : '新的运行中任务会第一时间出现在这里',
-              action: hasAnyFilter
-                  ? TextButton(
-                      onPressed: () {
-                        _searchCtrl.clear();
-                        _searchFocus.unfocus();
-                        setState(() {
-                          _query = '';
-                          _searchExpanded = false;
-                          _statusFilter = _SessionStatusFilter.all;
-                          _agentFilter = '';
-                          _machineFilter = '';
-                          _includeIdle = false;
-                          _sort = _SessionSort.updated;
-                        });
-                      },
-                      child: const Text('清除筛选'),
-                    )
-                  : OutlinedButton.icon(
-                      onPressed: _openHistoryPage,
-                      icon: const Icon(Icons.history_rounded, size: 16),
-                      label: const Text('查看历史会话'),
-                    ),
-            ),
-          ),
-          // 无活跃会话时顺带列出最近 3 条历史方便一键回看
-          if (!hasAnyFilter && recentHistory.isNotEmpty) ...[
-            const SizedBox(height: 22),
-            Row(
-              children: [
-                Text(
-                  '最近历史',
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w600,
-                    color: c.textSecondary,
-                  ),
-                ),
-                const Spacer(),
-                TextButton(
-                  onPressed: _openHistoryPage,
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
-                    ),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  child: const Text('全部 ›'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            for (var i = 0; i < recentHistory.length; i++) ...[
-              if (i > 0) const SizedBox(height: 10),
-              _HistorySessionCard(
-                item: recentHistory[i],
-                onTap: () => _openSessionById(
-                  machineId: recentHistory[i].machineId,
-                  agent: recentHistory[i].agent,
-                  sessionId: recentHistory[i].sessionId,
-                  title: recentHistory[i].title.isNotEmpty
-                      ? recentHistory[i].title
-                      : recentHistory[i].sessionId,
                 ),
               ),
-            ],
-          ],
-        ] else
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final cols = constraints.maxWidth >= 1040
-                  ? 3
-                  : (constraints.maxWidth >= 660 ? 2 : 1);
-              if (cols == 1) {
-                return Column(
-                  children: [
-                    for (var i = 0; i < filtered.length; i++) ...[
-                      if (i > 0) const SizedBox(height: 10),
-                      SessionCard(
-                        session: filtered[i],
-                        compact: !wide,
-                        subagentCount: childCountByParent[
-                                '${filtered[i].machineId}|${filtered[i].agent}|${filtered[i].sessionId}'] ??
-                            0,
-                        onTap: () => _openSession(filtered[i]),
+            ),
+            if (filtered.isEmpty)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(
+                  listPadding.left,
+                  0,
+                  listPadding.right,
+                  listPadding.bottom,
+                ),
+                sliver: SliverToBoxAdapter(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      DashboardCard(
+                        child: EmptyState(
+                          icon: hasAnyFilter
+                              ? Icons.search_off_rounded
+                              : Icons.bolt_outlined,
+                          title: hasAnyFilter ? '没有匹配的实时会话' : '当前没有活跃会话',
+                          subtitle: hasAnyFilter
+                              ? '调整筛选条件后重新查看'
+                              : '新的运行中任务会第一时间出现在这里',
+                          action: hasAnyFilter
+                              ? TextButton(
+                                  onPressed: () {
+                                    _searchCtrl.clear();
+                                    _searchFocus.unfocus();
+                                    setState(() {
+                                      _query = '';
+                                      _searchExpanded = false;
+                                      _statusFilter = _SessionStatusFilter.all;
+                                      _agentFilter = '';
+                                      _machineFilter = '';
+                                      _includeIdle = false;
+                                      _sort = _SessionSort.updated;
+                                    });
+                                  },
+                                  child: const Text('清除筛选'),
+                                )
+                              : OutlinedButton.icon(
+                                  onPressed: _openHistoryPage,
+                                  icon: const Icon(
+                                    Icons.history_rounded,
+                                    size: 16,
+                                  ),
+                                  label: const Text('查看历史会话'),
+                                ),
+                        ),
                       ),
-                    ],
-                  ],
-                );
-              }
-              final rows = <Widget>[];
-              for (var i = 0; i < filtered.length; i += cols) {
-                if (i > 0) rows.add(const SizedBox(height: 12));
-                rows.add(
-                  IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        for (var col = 0; col < cols; col++) ...[
-                          if (col > 0) const SizedBox(width: 12),
-                          Expanded(
-                            child: i + col < filtered.length
-                                ? SessionCard(
-                                    session: filtered[i + col],
-                                    subagentCount: childCountByParent[
-                                            '${filtered[i + col].machineId}|${filtered[i + col].agent}|${filtered[i + col].sessionId}'] ??
-                                        0,
-                                    onTap: () =>
-                                        _openSession(filtered[i + col]),
-                                  )
-                                : const SizedBox.shrink(),
+                      // 无活跃会话时顺带列出最近 3 条历史方便一键回看
+                      if (!hasAnyFilter && recentHistory.isNotEmpty) ...[
+                        const SizedBox(height: 22),
+                        Row(
+                          children: [
+                            Text(
+                              '最近历史',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: c.textSecondary,
+                              ),
+                            ),
+                            const Spacer(),
+                            TextButton(
+                              onPressed: _openHistoryPage,
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 4,
+                                ),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              child: const Text('全部 ›'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        for (var i = 0; i < recentHistory.length; i++) ...[
+                          if (i > 0) const SizedBox(height: 10),
+                          _HistorySessionCard(
+                            item: recentHistory[i],
+                            onTap: () => _openSessionById(
+                              machineId: recentHistory[i].machineId,
+                              agent: recentHistory[i].agent,
+                              sessionId: recentHistory[i].sessionId,
+                              title: recentHistory[i].title.isNotEmpty
+                                  ? recentHistory[i].title
+                                  : recentHistory[i].sessionId,
+                            ),
                           ),
                         ],
                       ],
-                    ),
+                    ],
                   ),
-                );
-              }
-              return Column(children: rows);
-            },
-          ),
-      ],
+                ),
+              )
+            else
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(
+                  listPadding.left,
+                  0,
+                  listPadding.right,
+                  listPadding.bottom,
+                ),
+                sliver: SliverList.builder(
+                  itemCount: rowCount,
+                  itemBuilder: (context, rowIdx) {
+                    if (cols == 1) {
+                      final s = filtered[rowIdx];
+                      return Padding(
+                        padding: EdgeInsets.only(top: rowIdx == 0 ? 0 : 10),
+                        child: SessionCard(
+                          key: ValueKey(
+                            '${s.machineId}|${s.agent}|${s.sessionId}',
+                          ),
+                          session: s,
+                          compact: !wide,
+                          subagentCount: childCountByParent[
+                                  '${s.machineId}|${s.agent}|${s.sessionId}'] ??
+                              0,
+                          onTap: () => _openSession(s),
+                        ),
+                      );
+                    }
+                    final start = rowIdx * cols;
+                    return Padding(
+                      padding: EdgeInsets.only(top: rowIdx == 0 ? 0 : 12),
+                      child: IntrinsicHeight(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (var col = 0; col < cols; col++) ...[
+                              if (col > 0) const SizedBox(width: 12),
+                              Expanded(
+                                child: start + col < filtered.length
+                                    ? SessionCard(
+                                        key: ValueKey(
+                                          '${filtered[start + col].machineId}|${filtered[start + col].agent}|${filtered[start + col].sessionId}',
+                                        ),
+                                        session: filtered[start + col],
+                                        subagentCount: childCountByParent[
+                                                '${filtered[start + col].machineId}|${filtered[start + col].agent}|${filtered[start + col].sessionId}'] ??
+                                            0,
+                                        onTap: () =>
+                                            _openSession(filtered[start + col]),
+                                      )
+                                    : const SizedBox.shrink(),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+          ],
+        );
+      },
     );
 
     final scrollBody = wide
@@ -724,7 +781,7 @@ class SessionHistoryListPage extends ConsumerStatefulWidget {
 class _SessionHistoryListPageState
     extends ConsumerState<SessionHistoryListPage> {
   final _searchCtrl = TextEditingController();
-  final _scrollCtrl = ScrollController();
+  final _scrollCtrl = QingyaScrollController();
   Timer? _searchDebounce;
 
   @override
@@ -1015,10 +1072,12 @@ class _SessionHistoryListPageState
     // 安全断点：仅在足够宽裕时展示 8 列桌面数据表，中等宽度自动切精致卡片
     final useTable = width >= 1150;
 
-    final status = ref.watch(statusRepositoryProvider);
+    ref.watch(statusRepositoryProvider.select((s) => s.machineNamesSignature));
     final hist = ref.watch(sessionHistoryRepositoryProvider);
-    final usageAgents = ref.watch(usageRepositoryProvider).availableAgents;
-    final machines = status.machines;
+    final usageAgents = ref.watch(
+      usageRepositoryProvider.select((u) => u.availableAgents),
+    );
+    final machines = ref.read(statusRepositoryProvider).machines;
     final hq = hist.query;
 
     if (hq.query != _searchCtrl.text && !(_searchDebounce?.isActive ?? false)) {
@@ -1056,321 +1115,394 @@ class _SessionHistoryListPageState
       );
     }
 
-    final listContent = ListView(
+    final hPad = wide ? 24.0 : 16.0;
+    final listContent = CustomScrollView(
       controller: _scrollCtrl,
-      physics: const AlwaysScrollableScrollPhysics(
-        parent: BouncingScrollPhysics(),
-      ),
-      padding: EdgeInsets.fromLTRB(
-        wide ? 24 : 16,
-        16,
-        wide ? 24 : 16,
-        36,
-      ),
-      children: [
-        // 柔和搜索 + 筛选行（去掉厚重卡片外框）
-        Row(
-          children: [
-            Expanded(
-              child: SizedBox(
-                height: 42,
-                child: TextField(
-                  controller: _searchCtrl,
-                  onChanged: _onSearchChanged,
-                  style: TextStyle(fontSize: 13.5, color: c.textPrimary),
-                  decoration: InputDecoration(
-                    hintText: '搜索会话、项目或模型',
-                    prefixIcon: Icon(
-                      Icons.search_rounded,
-                      size: 18,
-                      color: c.textTertiary,
-                    ),
-                    suffixIcon: _searchCtrl.text.isEmpty
-                        ? null
-                        : IconButton(
-                            onPressed: () {
-                              _searchCtrl.clear();
-                              unawaited(
-                                ref
-                                    .read(
-                                      sessionHistoryRepositoryProvider.notifier,
-                                    )
-                                    .setQuery(hq.copyWith(query: '')),
-                              );
-                              setState(() {});
-                            },
-                            icon: Icon(
-                              Icons.close_rounded,
-                              size: 16,
-                              color: c.textTertiary,
-                            ),
-                          ),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 10,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            QingyaHeaderActionPill(
-              label: activeFilterCount > 0 ? '筛选 ($activeFilterCount)' : '筛选',
-              icon: Icons.filter_list_rounded,
-              primary: activeFilterCount > 0,
-              onTap: () => _showFilterSheet(
-                hq: hq,
-                agentOptions: agentOptions,
-                machines: machines,
-              ),
-            ),
-          ],
-        ),
-        if (wide || hq.hasCustomDate || activeFilterCount > 0) ...[
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              if (hq.hasCustomDate)
-                InputChip(
-                  label: Text(hq.customDateLabel ?? '自定义日期'),
-                  onDeleted: () => unawaited(
-                    ref
-                        .read(sessionHistoryRepositoryProvider.notifier)
-                        .setQuery(hq.copyWith(clearCustomDate: true)),
-                  ),
-                ),
-              if (wide)
-                for (final r in SessionHistoryRange.values)
-                  FilterPill(
-                    label: _rangeLabel(r),
-                    selected: !hq.hasCustomDate && hq.range == r,
-                    onTap: () => unawaited(
-                      ref
-                          .read(sessionHistoryRepositoryProvider.notifier)
-                          .setQuery(
-                            hq.copyWith(range: r, clearCustomDate: true),
-                          ),
-                    ),
-                  ),
-              if (hq.agent.isNotEmpty)
-                InputChip(
-                  label: Text(agentDisplayName(hq.agent)),
-                  onDeleted: () => unawaited(
-                    ref
-                        .read(sessionHistoryRepositoryProvider.notifier)
-                        .setQuery(hq.copyWith(agent: '')),
-                  ),
-                ),
-              if (validMachine.isNotEmpty)
-                InputChip(
-                  label: Text(
-                    machines
-                        .firstWhere((m) => m.machineId == validMachine)
-                        .machineName,
-                  ),
-                  onDeleted: () => unawaited(
-                    ref
-                        .read(sessionHistoryRepositoryProvider.notifier)
-                        .setQuery(hq.copyWith(machineId: '')),
-                  ),
-                ),
-              if (activeFilterCount > 0 || hq.query.isNotEmpty)
-                TextButton(
-                  onPressed: () {
-                    _searchCtrl.clear();
-                    unawaited(
-                      ref
-                          .read(sessionHistoryRepositoryProvider.notifier)
-                          .setQuery(const SessionHistoryQueryState()),
-                    );
-                  },
-                  child: const Text('清空'),
-                ),
-            ],
-          ),
-        ],
-        if (!wide && hist.total > 0 && hist.items.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 2),
-            child: Text(
-              '共 ${hist.total} 条历史会话',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-                fontFeatures: kTabularFigures,
-                color: c.textTertiary,
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-        ] else
-          const SizedBox(height: 16),
-        if (hist.loading && hist.items.isEmpty)
-          const QingyaListSkeleton(itemCount: 5)
-        else if (hist.error != null && hist.items.isEmpty)
-          DashboardCard(
-            child: EmptyState(
-              icon: Icons.error_outline_rounded,
-              title: '加载失败',
-              subtitle: hist.error!,
-            ),
-          )
-        else if (hist.items.isEmpty)
-          DashboardCard(
-            child: EmptyState(
-              icon: hq.query.isNotEmpty || activeFilterCount > 0
-                  ? Icons.search_off_rounded
-                  : Icons.history_rounded,
-              title: hq.query.isNotEmpty || activeFilterCount > 0
-                  ? '没有匹配的历史会话'
-                  : '暂无历史会话',
-            ),
-          )
-        else if (useTable)
-          Container(
-            decoration: BoxDecoration(
-              color: c.card,
-              borderRadius: BorderRadius.circular(QingyaRadius.md),
-              border: Border.all(color: c.hairline),
-              boxShadow: c.cardShadow,
-            ),
-            clipBehavior: Clip.antiAlias,
+      physics: qingyaScrollPhysics(alwaysScrollable: true),
+      cacheExtent: kQingyaScrollCacheExtent,
+      slivers: [
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(hPad, 16, hPad, 0),
+          sliver: SliverToBoxAdapter(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Container(
-                  height: 40,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  decoration: BoxDecoration(
-                    color: c.surfaceSubtle.withValues(alpha: 0.55),
-                    border: Border(bottom: BorderSide(color: c.divider)),
-                  ),
-                  child: Row(
+                // 柔和搜索 + 筛选行（去掉厚重卡片外框）
+                Row(
+                  children: [
+                    Expanded(
+                      child: SizedBox(
+                        height: 42,
+                        child: TextField(
+                          controller: _searchCtrl,
+                          onChanged: _onSearchChanged,
+                          style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+                          decoration: InputDecoration(
+                            hintText: '搜索会话、项目或模型',
+                            prefixIcon: Icon(
+                              Icons.search_rounded,
+                              size: 18,
+                              color: c.textTertiary,
+                            ),
+                            suffixIcon: _searchCtrl.text.isEmpty
+                                ? null
+                                : IconButton(
+                                    onPressed: () {
+                                      _searchCtrl.clear();
+                                      unawaited(
+                                        ref
+                                            .read(
+                                              sessionHistoryRepositoryProvider
+                                                  .notifier,
+                                            )
+                                            .setQuery(hq.copyWith(query: '')),
+                                      );
+                                      setState(() {});
+                                    },
+                                    icon: Icon(
+                                      Icons.close_rounded,
+                                      size: 16,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    QingyaHeaderActionPill(
+                      label: activeFilterCount > 0
+                          ? '筛选 ($activeFilterCount)'
+                          : '筛选',
+                      icon: Icons.filter_list_rounded,
+                      primary: activeFilterCount > 0,
+                      onTap: () => _showFilterSheet(
+                        hq: hq,
+                        agentOptions: agentOptions,
+                        machines: machines,
+                      ),
+                    ),
+                  ],
+                ),
+                if (wide || hq.hasCustomDate || activeFilterCount > 0) ...[
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      const SizedBox(
-                        width: 112,
-                        child: _TableHeadCell(label: '渠道'),
-                      ),
-                      const Expanded(
-                        flex: 5,
-                        child: _TableHeadCell(label: '会话与项目'),
-                      ),
-                      const SizedBox(width: 10),
-                      const SizedBox(
-                        width: 110,
-                        child: _TableHeadCell(label: '设备'),
-                      ),
-                      const SizedBox(width: 10),
-                      const SizedBox(
-                        width: 136,
-                        child: _TableHeadCell(label: '模型'),
-                      ),
-                      const SizedBox(width: 10),
-                      SizedBox(
-                        width: 68,
-                        child: _TableHeadCell(
-                          label: '耗时',
-                          alignEnd: true,
-                          sorted: hq.sort == 'duration',
-                          onTap: () => updateSort('duration'),
+                      if (hq.hasCustomDate)
+                        InputChip(
+                          label: Text(hq.customDateLabel ?? '自定义日期'),
+                          onDeleted: () => unawaited(
+                            ref
+                                .read(sessionHistoryRepositoryProvider.notifier)
+                                .setQuery(hq.copyWith(clearCustomDate: true)),
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 10),
-                      SizedBox(
-                        width: 80,
-                        child: _TableHeadCell(
-                          label: '速度',
-                          alignEnd: true,
-                          sorted: hq.sort == 'tps',
-                          onTap: () => updateSort('tps'),
+                      if (wide)
+                        for (final r in SessionHistoryRange.values)
+                          FilterPill(
+                            label: _rangeLabel(r),
+                            selected: !hq.hasCustomDate && hq.range == r,
+                            onTap: () => unawaited(
+                              ref
+                                  .read(
+                                    sessionHistoryRepositoryProvider.notifier,
+                                  )
+                                  .setQuery(
+                                    hq.copyWith(
+                                      range: r,
+                                      clearCustomDate: true,
+                                    ),
+                                  ),
+                            ),
+                          ),
+                      if (hq.agent.isNotEmpty)
+                        InputChip(
+                          label: Text(agentDisplayName(hq.agent)),
+                          onDeleted: () => unawaited(
+                            ref
+                                .read(sessionHistoryRepositoryProvider.notifier)
+                                .setQuery(hq.copyWith(agent: '')),
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 10),
-                      SizedBox(
-                        width: 82,
-                        child: _TableHeadCell(
-                          label: '用量',
-                          alignEnd: true,
-                          sorted: hq.sort == 'real_usage',
-                          onTap: () => updateSort('real_usage'),
+                      if (validMachine.isNotEmpty)
+                        InputChip(
+                          label: Text(
+                            machines
+                                .firstWhere((m) => m.machineId == validMachine)
+                                .machineName,
+                          ),
+                          onDeleted: () => unawaited(
+                            ref
+                                .read(sessionHistoryRepositoryProvider.notifier)
+                                .setQuery(hq.copyWith(machineId: '')),
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 10),
-                      SizedBox(
-                        width: 72,
-                        child: _TableHeadCell(
-                          label: '费用',
-                          alignEnd: true,
-                          sorted: hq.sort == 'cost',
-                          onTap: () => updateSort('cost'),
+                      if (activeFilterCount > 0 || hq.query.isNotEmpty)
+                        TextButton(
+                          onPressed: () {
+                            _searchCtrl.clear();
+                            unawaited(
+                              ref
+                                  .read(
+                                    sessionHistoryRepositoryProvider.notifier,
+                                  )
+                                  .setQuery(const SessionHistoryQueryState()),
+                            );
+                          },
+                          child: const Text('清空'),
                         ),
-                      ),
-                      const SizedBox(width: 10),
-                      SizedBox(
-                        width: 80,
-                        child: _TableHeadCell(
-                          label: '时间',
-                          alignEnd: true,
-                          sorted: hq.sort == 'last_at',
-                          onTap: () => updateSort('last_at'),
-                        ),
-                      ),
                     ],
                   ),
-                ),
-                for (var i = 0; i < hist.items.length; i++) ...[
-                  if (i > 0) Divider(height: 1, color: c.divider),
-                  _HistoryTableRow(
-                    item: hist.items[i],
-                    onTap: () => _openSession(hist.items[i]),
-                  ),
                 ],
+                if (!wide && hist.total > 0 && hist.items.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                    child: Text(
+                      '共 ${hist.total} 条历史会话',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        fontFeatures: kTabularFigures,
+                        color: c.textTertiary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ] else
+                  const SizedBox(height: 16),
               ],
             ),
+          ),
+        ),
+        if (hist.loading && hist.items.isEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 36),
+            sliver: const SliverToBoxAdapter(
+              child: QingyaListSkeleton(itemCount: 5),
+            ),
           )
-        else
-          Column(
-            children: [
-              for (var i = 0; i < hist.items.length; i++) ...[
-                if (i > 0) const SizedBox(height: 10),
-                _HistorySessionCard(
-                  item: hist.items[i],
-                  onTap: () => _openSession(hist.items[i]),
+        else if (hist.error != null && hist.items.isEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 36),
+            sliver: SliverToBoxAdapter(
+              child: DashboardCard(
+                child: EmptyState(
+                  icon: Icons.error_outline_rounded,
+                  title: '加载失败',
+                  subtitle: hist.error!,
                 ),
-              ],
-            ],
-          ),
-        if (hist.items.isNotEmpty) ...[
-          const SizedBox(height: 18),
-          Center(
-            child: hist.loadingMore
-                ? const Padding(
-                    padding: EdgeInsets.all(8),
-                    child: SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  )
-                : hist.hasMore
-                    ? OutlinedButton(
-                        onPressed: () => unawaited(
-                          ref
-                              .read(sessionHistoryRepositoryProvider.notifier)
-                              .loadMore(),
+              ),
+            ),
+          )
+        else if (hist.items.isEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 36),
+            sliver: SliverToBoxAdapter(
+              child: DashboardCard(
+                child: EmptyState(
+                  icon: hq.query.isNotEmpty || activeFilterCount > 0
+                      ? Icons.search_off_rounded
+                      : Icons.history_rounded,
+                  title: hq.query.isNotEmpty || activeFilterCount > 0
+                      ? '没有匹配的历史会话'
+                      : '暂无历史会话',
+                ),
+              ),
+            ),
+          )
+        else if (useTable)
+          SliverPadding(
+            padding: EdgeInsets.symmetric(horizontal: hPad),
+            sliver: DecoratedSliver(
+              decoration: BoxDecoration(
+                color: c.card,
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                border: Border.all(color: c.hairline),
+                boxShadow: c.cardShadow,
+              ),
+              sliver: SliverPadding(
+                padding: const EdgeInsets.all(1),
+                sliver: SliverMainAxisGroup(
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Container(
+                        height: 40,
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        decoration: BoxDecoration(
+                          color: c.surfaceSubtle.withValues(alpha: 0.55),
+                          borderRadius: const BorderRadius.vertical(
+                            top: Radius.circular(QingyaRadius.md - 1),
+                          ),
+                          border: Border(bottom: BorderSide(color: c.divider)),
                         ),
-                        child: Text('加载更多 (${hist.items.length}/${hist.total})'),
-                      )
-                    : Text(
-                        '共 ${hist.total} 条历史会话',
-                        style: TextStyle(fontSize: 12, color: c.textTertiary),
+                        child: Row(
+                          children: [
+                            const SizedBox(
+                              width: 112,
+                              child: _TableHeadCell(label: '渠道'),
+                            ),
+                            const Expanded(
+                              flex: 5,
+                              child: _TableHeadCell(label: '会话与项目'),
+                            ),
+                            const SizedBox(width: 10),
+                            const SizedBox(
+                              width: 110,
+                              child: _TableHeadCell(label: '设备'),
+                            ),
+                            const SizedBox(width: 10),
+                            const SizedBox(
+                              width: 136,
+                              child: _TableHeadCell(label: '模型'),
+                            ),
+                            const SizedBox(width: 10),
+                            SizedBox(
+                              width: 68,
+                              child: _TableHeadCell(
+                                label: '耗时',
+                                alignEnd: true,
+                                sorted: hq.sort == 'duration',
+                                onTap: () => updateSort('duration'),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            SizedBox(
+                              width: 80,
+                              child: _TableHeadCell(
+                                label: '速度',
+                                alignEnd: true,
+                                sorted: hq.sort == 'tps',
+                                onTap: () => updateSort('tps'),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            SizedBox(
+                              width: 82,
+                              child: _TableHeadCell(
+                                label: '用量',
+                                alignEnd: true,
+                                sorted: hq.sort == 'real_usage',
+                                onTap: () => updateSort('real_usage'),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            SizedBox(
+                              width: 72,
+                              child: _TableHeadCell(
+                                label: '费用',
+                                alignEnd: true,
+                                sorted: hq.sort == 'cost',
+                                onTap: () => updateSort('cost'),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            SizedBox(
+                              width: 80,
+                              child: _TableHeadCell(
+                                label: '时间',
+                                alignEnd: true,
+                                sorted: hq.sort == 'last_at',
+                                onTap: () => updateSort('last_at'),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
+                    ),
+                    SliverList.builder(
+                      itemCount: hist.items.length,
+                      itemBuilder: (context, i) {
+                        final item = hist.items[i];
+                        final row = _HistoryTableRow(
+                          item: item,
+                          onTap: () => _openSession(item),
+                        );
+                        final rowKey = ValueKey(
+                          '${item.machineId}|${item.agent}|${item.sessionId}',
+                        );
+                        if (i == 0) {
+                          return KeyedSubtree(key: rowKey, child: row);
+                        }
+                        return Column(
+                          key: rowKey,
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Divider(height: 1, color: c.divider),
+                            row,
+                          ],
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ) else
+          SliverPadding(
+            padding: EdgeInsets.symmetric(horizontal: hPad),
+            sliver: SliverList.builder(
+              itemCount: hist.items.length,
+              itemBuilder: (context, i) {
+                final item = hist.items[i];
+                return Padding(
+                  key: ValueKey(
+                    '${item.machineId}|${item.agent}|${item.sessionId}',
+                  ),
+                  padding: EdgeInsets.only(top: i == 0 ? 0 : 10),
+                  child: _HistorySessionCard(
+                    item: item,
+                    onTap: () => _openSession(item),
+                  ),
+                );
+              },
+            ),
           ),
-        ],
+        if (hist.items.isNotEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(hPad, 18, hPad, 36),
+            sliver: SliverToBoxAdapter(
+              child: Center(
+                child: hist.loadingMore
+                    ? const Padding(
+                        padding: EdgeInsets.all(8),
+                        child: SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      )
+                    : hist.hasMore
+                        ? OutlinedButton(
+                            onPressed: () => unawaited(
+                              ref
+                                  .read(
+                                    sessionHistoryRepositoryProvider.notifier,
+                                  )
+                                  .loadMore(),
+                            ),
+                            child: Text(
+                              '加载更多 (${hist.items.length}/${hist.total})',
+                            ),
+                          )
+                        : Text(
+                            '共 ${hist.total} 条历史会话',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: c.textTertiary,
+                            ),
+                          ),
+              ),
+            ),
+          ),
       ],
     );
 

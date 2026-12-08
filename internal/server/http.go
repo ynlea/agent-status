@@ -70,6 +70,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/machines/", s.requireAuth(s.handleMachineSub))
 	mux.HandleFunc("/api/v1/history", s.requireAuth(s.handleHistory))
 	mux.HandleFunc("/api/v1/sprout/garden", s.requireAuth(s.handleSproutGarden))
+	mux.HandleFunc("/api/v1/sprout/draw", s.requireAuth(s.handleSproutDraw))
+	mux.HandleFunc("/api/v1/sprout/reset", s.requireAuth(s.handleSproutReset))
 	mux.HandleFunc("/api/v1/sprout/profile", s.requireAuth(s.handleSproutProfile))
 	mux.HandleFunc("/api/v1/sprout/notes/", s.requireAuth(s.handleSproutDayNote))
 	mux.HandleFunc("/api/v1/ws", s.handleWS)

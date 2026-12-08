@@ -17,6 +17,7 @@ import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/model_icon.dart';
 import '../widgets/common/skeleton.dart';
+import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
 import 'session_detail_page.dart';
 
@@ -39,7 +40,7 @@ class RequestRecordsPage extends ConsumerStatefulWidget {
 }
 
 class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
-  final _scrollCtrl = ScrollController();
+  final _scrollCtrl = QingyaScrollController();
   final _searchCtrl = TextEditingController();
   Timer? _searchDebounce;
   late final UsageEventsRepository _eventsRepo;
@@ -513,142 +514,12 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
       );
     }
 
-    Widget buildRecordsSection() {
-      if (state.loading && state.items.isEmpty) {
-        return QingyaListSkeleton(
-          itemCount: 5,
-          showMetricsStrip: state.summary == null,
-        );
-      }
-      if (state.error != null && state.items.isEmpty) {
-        return DashboardCard(
-          child: EmptyState(
-            icon: Icons.error_outline_rounded,
-            title: '加载失败',
-            subtitle: state.error!,
-          ),
-        );
-      }
-      if (state.items.isEmpty) {
-        final filtered = q.activeFilterCount > 0 || q.hasCustomDate;
-        return DashboardCard(
-          child: EmptyState(
-            icon: filtered
-                ? Icons.search_off_rounded
-                : Icons.receipt_long_rounded,
-            title: filtered ? '没有匹配的调用记录' : '这段时间暂无调用记录',
-          ),
-        );
-      }
-
-      if (useTable) {
-        return Container(
-          decoration: BoxDecoration(
-            color: c.card,
-            borderRadius: BorderRadius.circular(QingyaRadius.md),
-            border: Border.all(color: c.hairline),
-            boxShadow: c.cardShadow,
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Container(
-                height: 40,
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                decoration: BoxDecoration(
-                  color: c.surfaceSubtle.withValues(alpha: 0.55),
-                  border: Border(bottom: BorderSide(color: c.divider)),
-                ),
-                child: Row(
-                  children: [
-                    const SizedBox(width: 88, child: _TableHeadCell(label: '时间')),
-                    const SizedBox(width: 10),
-                    const SizedBox(
-                      width: 134,
-                      child: _TableHeadCell(label: '渠道 / 设备'),
-                    ),
-                    const SizedBox(width: 10),
-                    const Expanded(flex: 3, child: _TableHeadCell(label: '模型')),
-                    const SizedBox(width: 10),
-                    const Expanded(flex: 3, child: _TableHeadCell(label: '会话')),
-                    const SizedBox(width: 10),
-                    const SizedBox(
-                      width: 118,
-                      child: _TableHeadCell(label: '输入 / 上下文', alignEnd: true),
-                    ),
-                    const SizedBox(width: 10),
-                    const SizedBox(
-                      width: 86,
-                      child: _TableHeadCell(label: '缓存', alignEnd: true),
-                    ),
-                    if (showTtftCol) ...[
-                      const SizedBox(width: 10),
-                      const SizedBox(
-                        width: 62,
-                        child: _TableHeadCell(label: '首字', alignEnd: true),
-                      ),
-                    ],
-                    if (showTpsCol) ...[
-                      const SizedBox(width: 10),
-                      const SizedBox(
-                        width: 82,
-                        child: _TableHeadCell(label: '速度', alignEnd: true),
-                      ),
-                    ],
-                    const SizedBox(width: 10),
-                    const SizedBox(
-                      width: 62,
-                      child: _TableHeadCell(label: '耗时', alignEnd: true),
-                    ),
-                    const SizedBox(width: 10),
-                    const SizedBox(
-                      width: 74,
-                      child: _TableHeadCell(label: '费用', alignEnd: true),
-                    ),
-                  ],
-                ),
-              ),
-              for (var i = 0; i < state.items.length; i++) ...[
-                if (i > 0) Divider(height: 1, color: c.divider),
-                _RecordTableRow(
-                  item: state.items[i],
-                  showTtftCol: showTtftCol,
-                  showTpsCol: showTpsCol,
-                  onTap: () => _openRecordDetail(state.items[i]),
-                ),
-              ],
-            ],
-          ),
-        );
-      }
-
-      final showCardCache = state.items.any((e) => e.cacheHitTokens > 0);
-      final showCardContext = state.items.any((e) => e.totalContextTokens > 0);
-      final showCardDuration = state.items.any((e) => e.durationMs > 0);
-      final showCardSaved = state.items.any(
-        (e) => e.cacheSavedUsd != null && e.cacheSavedUsd! > 0,
-      );
-
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (var i = 0; i < state.items.length; i++) ...[
-            if (i > 0) const SizedBox(height: 10),
-            _CompactRecordCard(
-              item: state.items[i],
-              showCache: showCardCache,
-              showContext: showCardContext,
-              showTtft: showTtftCol,
-              showTps: showTpsCol,
-              showDuration: showCardDuration,
-              showSaved: showCardSaved,
-              onTap: () => _openRecordDetail(state.items[i]),
-            ),
-          ],
-        ],
-      );
-    }
+    final showCardCache = state.items.any((e) => e.cacheHitTokens > 0);
+    final showCardContext = state.items.any((e) => e.totalContextTokens > 0);
+    final showCardDuration = state.items.any((e) => e.durationMs > 0);
+    final showCardSaved = state.items.any(
+      (e) => e.cacheSavedUsd != null && e.cacheSavedUsd! > 0,
+    );
 
     final hasAnyChip = q.sessionId.isNotEmpty ||
         machineValue.isNotEmpty ||
@@ -656,280 +527,464 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
         modelValue.isNotEmpty ||
         q.hasCustomDate;
 
-    final scrollBody = SingleChildScrollView(
+    final hPad = wide ? 24.0 : 16.0;
+    final topPad = wide ? 16.0 : 12.0;
+
+    final listContent = CustomScrollView(
       controller: _scrollCtrl,
-      physics: const AlwaysScrollableScrollPhysics(
-        parent: BouncingScrollPhysics(),
-      ),
-      padding: EdgeInsets.fromLTRB(
-        wide ? 24 : 16,
-        wide ? 16 : 12,
-        wide ? 24 : 16,
-        36,
-      ),
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1360),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (!wide) ...[
+      physics: qingyaScrollPhysics(alwaysScrollable: true),
+      cacheExtent: kQingyaScrollCacheExtent,
+      slivers: [
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(hPad, topPad, hPad, 0),
+          sliver: SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (!wide) ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: rangeToggle,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      QingyaHeaderIconButton(
+                        icon: Icons.filter_list_rounded,
+                        tooltip: '筛选',
+                        badgeDot: extraFilterCount > 0,
+                        badgeColor: c.primary,
+                        onTap: () => _showFilterSheet(
+                          q: q,
+                          machines: machines,
+                          agentOptions: agentOptions,
+                          modelOptions: modelOptions,
+                          machineValue: machineValue,
+                          agentValue: agentValue,
+                          modelValue: modelValue,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 Row(
                   children: [
                     Expanded(
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: rangeToggle,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    QingyaHeaderIconButton(
-                      icon: Icons.filter_list_rounded,
-                      tooltip: '筛选',
-                      badgeDot: extraFilterCount > 0,
-                      badgeColor: c.primary,
-                      onTap: () => _showFilterSheet(
-                        q: q,
-                        machines: machines,
-                        agentOptions: agentOptions,
-                        modelOptions: modelOptions,
-                        machineValue: machineValue,
-                        agentValue: agentValue,
-                        modelValue: modelValue,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-              ],
-              Row(
-                children: [
-                  Expanded(
-                    child: SizedBox(
-                      height: 42,
-                      child: TextField(
-                        controller: _searchCtrl,
-                        onChanged: _onSearchChanged,
-                        style: TextStyle(fontSize: 13.5, color: c.textPrimary),
-                        decoration: InputDecoration(
-                          hintText: '搜索模型、会话或设备',
-                          prefixIcon: Icon(
-                            Icons.search_rounded,
-                            size: 18,
-                            color: c.textTertiary,
-                          ),
-                          suffixIcon: _searchCtrl.text.isEmpty
-                              ? null
-                              : IconButton(
-                                  onPressed: () {
-                                    _searchCtrl.clear();
-                                    setState(() {});
-                                    unawaited(_apply(q.copyWith(query: '')));
-                                  },
-                                  icon: Icon(
-                                    Icons.close_rounded,
-                                    size: 16,
-                                    color: c.textTertiary,
+                      child: SizedBox(
+                        height: 42,
+                        child: TextField(
+                          controller: _searchCtrl,
+                          onChanged: _onSearchChanged,
+                          style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+                          decoration: InputDecoration(
+                            hintText: '搜索模型、会话或设备',
+                            prefixIcon: Icon(
+                              Icons.search_rounded,
+                              size: 18,
+                              color: c.textTertiary,
+                            ),
+                            suffixIcon: _searchCtrl.text.isEmpty
+                                ? null
+                                : IconButton(
+                                    onPressed: () {
+                                      _searchCtrl.clear();
+                                      setState(() {});
+                                      unawaited(_apply(q.copyWith(query: '')));
+                                    },
+                                    icon: Icon(
+                                      Icons.close_rounded,
+                                      size: 16,
+                                      color: c.textTertiary,
+                                    ),
                                   ),
-                                ),
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 10,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                  if (q.activeFilterCount > 0 || q.hasCustomDate) ...[
-                    const SizedBox(width: 8),
-                    TextButton(
-                      onPressed: () {
-                        _searchCtrl.clear();
-                        setState(() {});
-                        unawaited(
-                          ref
-                              .read(usageEventsRepositoryProvider.notifier)
-                              .resetFilters(),
-                        );
-                      },
-                      child: const Text('重置'),
-                    ),
-                  ],
-                ],
-              ),
-              if (hasAnyChip) ...[
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    if (q.sessionId.isNotEmpty)
-                      InputChip(
-                        label: Text(
-                          q.sessionLabel.isNotEmpty
-                              ? q.sessionLabel
-                              : q.sessionId,
-                        ),
-                        onDeleted: () => _apply(q.copyWith(clearSession: true)),
+                    if (q.activeFilterCount > 0 || q.hasCustomDate) ...[
+                      const SizedBox(width: 8),
+                      TextButton(
+                        onPressed: () {
+                          _searchCtrl.clear();
+                          setState(() {});
+                          unawaited(
+                            ref
+                                .read(usageEventsRepositoryProvider.notifier)
+                                .resetFilters(),
+                          );
+                        },
+                        child: const Text('重置'),
                       ),
-                    if (machineValue.isNotEmpty)
-                      InputChip(
-                        label: Text(
-                          machines
-                              .firstWhere((e) => e.machineId == machineValue)
-                              .machineName,
-                        ),
-                        onDeleted: () => _apply(q.copyWith(machineId: '')),
-                      ),
-                    if (agentValue.isNotEmpty)
-                      InputChip(
-                        label: Text(agentDisplayName(agentValue)),
-                        onDeleted: () => _apply(q.copyWith(agent: '')),
-                      ),
-                    if (modelValue.isNotEmpty)
-                      InputChip(
-                        label: Text(modelValue),
-                        onDeleted: () => _apply(q.copyWith(model: '')),
-                      ),
-                    if (q.hasCustomDate)
-                      InputChip(
-                        label: Text(q.customDateLabel ?? '自定义日期'),
-                        onDeleted: () => _apply(
-                          q.copyWith(
-                            range: UsageEventsRange.day1,
-                            clearCustomDate: true,
-                          ),
-                        ),
-                      ),
+                    ],
                   ],
                 ),
-              ],
-              if (!wide && state.initialized) ...[
-                const SizedBox(height: 10),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 2),
-                  child: Row(
+                if (hasAnyChip) ...[
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
                     children: [
-                      Text(
-                        '共 ${formatCompactInt(state.total)} 条记录',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w500,
-                          fontFeatures: kTabularFigures,
-                          color: c.textTertiary,
+                      if (q.sessionId.isNotEmpty)
+                        InputChip(
+                          label: Text(
+                            q.sessionLabel.isNotEmpty
+                                ? q.sessionLabel
+                                : q.sessionId,
+                          ),
+                          onDeleted: () => _apply(q.copyWith(clearSession: true)),
                         ),
-                      ),
-                      if (wsConnected &&
-                          q.range != UsageEventsRange.custom) ...[
-                        const SizedBox(width: 8),
-                        Container(
-                          width: 6,
-                          height: 6,
-                          decoration: BoxDecoration(
-                            color: c.done,
-                            shape: BoxShape.circle,
+                      if (machineValue.isNotEmpty)
+                        InputChip(
+                          label: Text(
+                            machines
+                                .firstWhere((e) => e.machineId == machineValue)
+                                .machineName,
+                          ),
+                          onDeleted: () => _apply(q.copyWith(machineId: '')),
+                        ),
+                      if (agentValue.isNotEmpty)
+                        InputChip(
+                          label: Text(agentDisplayName(agentValue)),
+                          onDeleted: () => _apply(q.copyWith(agent: '')),
+                        ),
+                      if (modelValue.isNotEmpty)
+                        InputChip(
+                          label: Text(modelValue),
+                          onDeleted: () => _apply(q.copyWith(model: '')),
+                        ),
+                      if (q.hasCustomDate)
+                        InputChip(
+                          label: Text(q.customDateLabel ?? '自定义日期'),
+                          onDeleted: () => _apply(
+                            q.copyWith(
+                              range: UsageEventsRange.day1,
+                              clearCustomDate: true,
+                            ),
                           ),
                         ),
-                        const SizedBox(width: 5),
-                        Text(
-                          '实时同步',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                      ],
                     ],
                   ),
-                ),
-              ],
-              if (state.summary != null) ...[
-                const SizedBox(height: 14),
-                buildMetricsStrip(),
-              ],
-              if (state.pendingNewCount > 0) ...[
-                const SizedBox(height: 12),
-                Center(
-                  child: ActionChip(
-                    avatar: Icon(
-                      Icons.arrow_upward_rounded,
-                      size: 14,
-                      color: c.primary,
+                ],
+                if (!wide && state.initialized) ...[
+                  const SizedBox(height: 10),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                    child: Row(
+                      children: [
+                        Text(
+                          '共 ${formatCompactInt(state.total)} 条记录',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            fontFeatures: kTabularFigures,
+                            color: c.textTertiary,
+                          ),
+                        ),
+                        if (wsConnected &&
+                            q.range != UsageEventsRange.custom) ...[
+                          const SizedBox(width: 8),
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: c.done,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            '实时同步',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
-                    label: Text(
-                      '${state.pendingNewCount} 条新记录，点击刷新',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
+                  ),
+                ],
+                if (state.summary != null) ...[
+                  const SizedBox(height: 14),
+                  buildMetricsStrip(),
+                ],
+                if (state.pendingNewCount > 0) ...[
+                  const SizedBox(height: 12),
+                  Center(
+                    child: ActionChip(
+                      avatar: Icon(
+                        Icons.arrow_upward_rounded,
+                        size: 14,
                         color: c.primary,
                       ),
-                    ),
-                    onPressed: () {
-                      if (_scrollCtrl.hasClients) {
-                        unawaited(
-                          _scrollCtrl.animateTo(
-                            0,
-                            duration: const Duration(milliseconds: 220),
-                            curve: Curves.easeOut,
-                          ),
-                        );
-                      }
-                      _eventsRepo.setNearTop(true);
-                      unawaited(_eventsRepo.refresh());
-                    },
-                  ),
-                ),
-              ],
-              const SizedBox(height: 14),
-              QingyaFadeSwitcher(
-                duration: const Duration(milliseconds: 200),
-                child: KeyedSubtree(
-                  key: ValueKey(
-                    '${state.loading && state.items.isEmpty}|${state.items.isEmpty}|${q.range.name}|$machineValue|$agentValue|$modelValue',
-                  ),
-                  child: buildRecordsSection(),
-                ),
-              ),
-              if (state.items.isNotEmpty) ...[
-                const SizedBox(height: 18),
-                Center(
-                  child: state.loadingMore
-                      ? const Padding(
-                          padding: EdgeInsets.all(8),
-                          child: SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          ),
-                        )
-                      : state.hasMore
-                          ? OutlinedButton(
-                              onPressed: () => unawaited(
-                                ref
-                                    .read(
-                                      usageEventsRepositoryProvider.notifier,
-                                    )
-                                    .loadMore(),
-                              ),
-                              child: Text(
-                                '加载更多 (${state.items.length}/${formatCompactInt(state.total)})',
-                              ),
-                            )
-                          : Text(
-                              '共 ${formatCompactInt(state.total)} 条记录',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: c.textTertiary,
-                              ),
+                      label: Text(
+                        '${state.pendingNewCount} 条新记录，点击刷新',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: c.primary,
+                        ),
+                      ),
+                      onPressed: () {
+                        if (_scrollCtrl.hasClients) {
+                          unawaited(
+                            _scrollCtrl.animateTo(
+                              0,
+                              duration: const Duration(milliseconds: 220),
+                              curve: Curves.easeOut,
                             ),
-                ),
+                          );
+                        }
+                        _eventsRepo.setNearTop(true);
+                        unawaited(_eventsRepo.refresh());
+                      },
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 14),
               ],
-            ],
+            ),
           ),
         ),
-      ),
+        if (state.loading && state.items.isEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 36),
+            sliver: SliverToBoxAdapter(
+              child: QingyaListSkeleton(
+                itemCount: 5,
+                showMetricsStrip: state.summary == null,
+              ),
+            ),
+          )
+        else if (state.error != null && state.items.isEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 36),
+            sliver: SliverToBoxAdapter(
+              child: DashboardCard(
+                child: EmptyState(
+                  icon: Icons.error_outline_rounded,
+                  title: '加载失败',
+                  subtitle: state.error!,
+                ),
+              ),
+            ),
+          )
+        else if (state.items.isEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 36),
+            sliver: SliverToBoxAdapter(
+              child: DashboardCard(
+                child: EmptyState(
+                  icon: (q.activeFilterCount > 0 || q.hasCustomDate)
+                      ? Icons.search_off_rounded
+                      : Icons.receipt_long_rounded,
+                  title: (q.activeFilterCount > 0 || q.hasCustomDate)
+                      ? '没有匹配的调用记录'
+                      : '这段时间暂无调用记录',
+                ),
+              ),
+            ),
+          )
+        else if (useTable)
+          SliverPadding(
+            padding: EdgeInsets.symmetric(horizontal: hPad),
+            sliver: DecoratedSliver(
+              decoration: BoxDecoration(
+                color: c.card,
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                border: Border.all(color: c.hairline),
+                boxShadow: c.cardShadow,
+              ),
+              sliver: SliverPadding(
+                padding: const EdgeInsets.all(1),
+                sliver: SliverMainAxisGroup(
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Container(
+                        height: 40,
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        decoration: BoxDecoration(
+                          color: c.surfaceSubtle.withValues(alpha: 0.55),
+                          borderRadius: const BorderRadius.vertical(
+                            top: Radius.circular(QingyaRadius.md - 1),
+                          ),
+                          border: Border(bottom: BorderSide(color: c.divider)),
+                        ),
+                        child: Row(
+                          children: [
+                            const SizedBox(
+                              width: 88,
+                              child: _TableHeadCell(label: '时间'),
+                            ),
+                            const SizedBox(width: 10),
+                            const SizedBox(
+                              width: 134,
+                              child: _TableHeadCell(label: '渠道 / 设备'),
+                            ),
+                            const SizedBox(width: 10),
+                            const Expanded(
+                              flex: 3,
+                              child: _TableHeadCell(label: '模型'),
+                            ),
+                            const SizedBox(width: 10),
+                            const Expanded(
+                              flex: 3,
+                              child: _TableHeadCell(label: '会话'),
+                            ),
+                            const SizedBox(width: 10),
+                            const SizedBox(
+                              width: 118,
+                              child: _TableHeadCell(
+                                label: '输入 / 上下文',
+                                alignEnd: true,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            const SizedBox(
+                              width: 86,
+                              child: _TableHeadCell(label: '缓存', alignEnd: true),
+                            ),
+                            if (showTtftCol) ...[
+                              const SizedBox(width: 10),
+                              const SizedBox(
+                                width: 62,
+                                child: _TableHeadCell(
+                                  label: '首字',
+                                  alignEnd: true,
+                                ),
+                              ),
+                            ],
+                            if (showTpsCol) ...[
+                              const SizedBox(width: 10),
+                              const SizedBox(
+                                width: 82,
+                                child: _TableHeadCell(
+                                  label: '速度',
+                                  alignEnd: true,
+                                ),
+                              ),
+                            ],
+                            const SizedBox(width: 10),
+                            const SizedBox(
+                              width: 62,
+                              child: _TableHeadCell(label: '耗时', alignEnd: true),
+                            ),
+                            const SizedBox(width: 10),
+                            const SizedBox(
+                              width: 74,
+                              child: _TableHeadCell(label: '费用', alignEnd: true),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    SliverList.builder(
+                      itemCount: state.items.length,
+                      itemBuilder: (context, i) {
+                        final item = state.items[i];
+                        final row = _RecordTableRow(
+                          item: item,
+                          showTtftCol: showTtftCol,
+                          showTpsCol: showTpsCol,
+                          onTap: () => _openRecordDetail(item),
+                        );
+                        final rowKey = ValueKey(item.dedupeKey);
+                        if (i == 0) {
+                          return KeyedSubtree(key: rowKey, child: row);
+                        }
+                        return Column(
+                          key: rowKey,
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Divider(height: 1, color: c.divider),
+                            row,
+                          ],
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ) else
+          SliverPadding(
+            padding: EdgeInsets.symmetric(horizontal: hPad),
+            sliver: SliverList.builder(
+              itemCount: state.items.length,
+              itemBuilder: (context, i) {
+                final item = state.items[i];
+                return Padding(
+                  key: ValueKey(item.dedupeKey),
+                  padding: EdgeInsets.only(top: i == 0 ? 0 : 10),
+                  child: _CompactRecordCard(
+                    item: item,
+                    showCache: showCardCache,
+                    showContext: showCardContext,
+                    showTtft: showTtftCol,
+                    showTps: showTpsCol,
+                    showDuration: showCardDuration,
+                    showSaved: showCardSaved,
+                    onTap: () => _openRecordDetail(item),
+                  ),
+                );
+              },
+            ),
+          ),
+        if (state.items.isNotEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(hPad, 18, hPad, 36),
+            sliver: SliverToBoxAdapter(
+              child: Center(
+                child: state.loadingMore
+                    ? const Padding(
+                        padding: EdgeInsets.all(8),
+                        child: SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      )
+                    : state.hasMore
+                        ? OutlinedButton(
+                            onPressed: () => unawaited(
+                              ref
+                                  .read(usageEventsRepositoryProvider.notifier)
+                                  .loadMore(),
+                            ),
+                            child: Text(
+                              '加载更多 (${state.items.length}/${formatCompactInt(state.total)})',
+                            ),
+                          )
+                        : Text(
+                            '共 ${formatCompactInt(state.total)} 条记录',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: c.textTertiary,
+                            ),
+                          ),
+              ),
+            ),
+          ),
+      ],
     );
+
+    final scrollBody = wide
+        ? Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1360),
+              child: listContent,
+            ),
+          )
+        : listContent;
 
     return Scaffold(
       backgroundColor: c.scaffold,
@@ -1150,23 +1205,39 @@ class _RecordTableRow extends StatelessWidget {
               const SizedBox(width: 10),
               Expanded(
                 flex: 3,
-                child: Row(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    ModelIcon(model: item.model, size: 15),
-                    const SizedBox(width: 7),
-                    Expanded(
-                      child: Text(
-                        item.model,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: qingyaMonoStyle(
-                          size: 12,
-                          weight: FontWeight.w500,
-                          color: c.textPrimary,
-                          tabular: false,
+                    Row(
+                      children: [
+                        ModelIcon(model: item.model, size: 15),
+                        const SizedBox(width: 7),
+                        Expanded(
+                          child: Text(
+                            item.model,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: qingyaMonoStyle(
+                              size: 12,
+                              weight: FontWeight.w500,
+                              color: c.textPrimary,
+                              tabular: false,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (item.hasResponseModel) ...[
+                      const SizedBox(height: 2),
+                      Padding(
+                        padding: const EdgeInsets.only(left: 22),
+                        child: _UpstreamModelTag(
+                          responseModel: item.responseModel,
+                          distinct: item.hasDistinctResponseModel,
                         ),
                       ),
-                    ),
+                    ],
                   ],
                 ),
               ),
@@ -1534,23 +1605,40 @@ class _CompactRecordCard extends StatelessWidget {
                       ),
                       const SizedBox(width: 8),
                       Expanded(
-                        child: Row(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            ModelIcon(model: item.model, size: 14),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Text(
-                                item.model,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: qingyaMonoStyle(
-                                  size: 12,
-                                  weight: FontWeight.w500,
-                                  color: c.textPrimary,
-                                  tabular: false,
+                            Row(
+                              children: [
+                                ModelIcon(model: item.model, size: 14),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    item.model,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: qingyaMonoStyle(
+                                      size: 12,
+                                      weight: FontWeight.w500,
+                                      color: c.textPrimary,
+                                      tabular: false,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            if (item.hasResponseModel) ...[
+                              const SizedBox(height: 2),
+                              Padding(
+                                padding: const EdgeInsets.only(left: 20),
+                                child: _UpstreamModelTag(
+                                  responseModel: item.responseModel,
+                                  distinct: item.hasDistinctResponseModel,
+                                  compact: true,
                                 ),
                               ),
-                            ),
+                            ],
                           ],
                         ),
                       ),
@@ -1744,10 +1832,13 @@ class _RequestRecordDetailView extends StatelessWidget {
         ),
         Divider(height: 1, color: c.divider),
         Expanded(
-          child: ListView(
-            physics: const BouncingScrollPhysics(),
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
-            children: [
+          child: QingyaScrollHost(
+            builder: (context, scrollCtrl) => ListView(
+              controller: scrollCtrl,
+              physics: qingyaScrollPhysics(),
+              cacheExtent: kQingyaScrollCacheExtent,
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
+              children: [
               DashboardCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -1785,6 +1876,30 @@ class _RequestRecordDetailView extends StatelessWidget {
                         ),
                       ],
                     ),
+                    if (item.hasResponseModel) ...[
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _UpstreamModelTag(
+                              responseModel: item.responseModel,
+                              distinct: item.hasDistinctResponseModel,
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: '复制上游返回模型',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () =>
+                                _copy(context, '上游返回模型', item.responseModel),
+                            icon: Icon(
+                              Icons.copy_rounded,
+                              size: 14,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                     const SizedBox(height: 4),
                     Text(
                       '${formatDateTimeCompact(item.occurredAt, includeYear: true)} · ${item.displayMachine}',
@@ -1990,6 +2105,13 @@ class _RequestRecordDetailView extends StatelessWidget {
                       label: '流式耗时',
                       value: formatDurationMs(item.streamingMs, empty: '--'),
                     ),
+                    if (item.hasResponseModel)
+                      _DetailKVRow(
+                        label: '上游返回',
+                        value: item.responseModel,
+                        onCopy: () =>
+                            _copy(context, '上游返回模型', item.responseModel),
+                      ),
                     if (item.cwd.isNotEmpty)
                       _DetailKVRow(
                         label: '工作目录',
@@ -2013,8 +2135,71 @@ class _RequestRecordDetailView extends StatelessWidget {
               ),
             ],
           ),
+          ),
         ),
       ],
+    );
+  }
+}
+
+class _UpstreamModelTag extends StatelessWidget {
+  const _UpstreamModelTag({
+    required this.responseModel,
+    required this.distinct,
+    this.compact = false,
+  });
+
+  final String responseModel;
+  final bool distinct;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final tip = distinct
+        ? '上游返回模型：$responseModel'
+        : '上游返回模型（与调用名一致）：$responseModel';
+    return Tooltip(
+      message: tip,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 4 : 5,
+              vertical: 1,
+            ),
+            decoration: BoxDecoration(
+              color: distinct
+                  ? c.workingSoft
+                  : c.surfaceSubtle.withValues(alpha: 0.9),
+              borderRadius: BorderRadius.circular(QingyaRadius.pill),
+            ),
+            child: Text(
+              '上游',
+              style: TextStyle(
+                fontSize: compact ? 9 : 9.5,
+                fontWeight: FontWeight.w600,
+                color: distinct ? c.working : c.textTertiary,
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              responseModel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: qingyaMonoStyle(
+                size: compact ? 10.5 : 11,
+                weight: distinct ? FontWeight.w500 : FontWeight.w400,
+                color: distinct ? c.textSecondary : c.textTertiary,
+                tabular: false,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

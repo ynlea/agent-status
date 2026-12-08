@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qingya/data/prefs/settings_store.dart';
+import 'package:qingya/data/repo/usage_repository.dart';
 import 'package:qingya/domain/models.dart';
 import 'package:qingya/theme/qingya_theme.dart';
+import 'package:qingya/ui/pages/home_page.dart';
 import 'package:qingya/ui/pages/request_records_page.dart';
 import 'package:qingya/ui/pages/settings_page.dart';
 import 'package:qingya/ui/widgets/charts/rhythm_grid_card.dart';
@@ -352,4 +354,99 @@ void main() {
       expect(tester.getSize(stripFinder).height, lessThanOrEqualTo(96.0));
     },
   );
+
+  testWidgets(
+    'Mobile HomePage top-aligns single channel in 今日渠道 card without centered empty gap',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues(const {'demo_mode': true});
+      final prefs = await SharedPreferences.getInstance();
+
+      final singleChannelToday = TodayOverviewUsage(
+        summary: const UsageSummary(
+          from: null,
+          to: null,
+          metrics: UsageMetrics(realUsage: 330000000, eventCount: 42),
+        ),
+        hourlyTrend: const UsageBreakdown(
+          from: null,
+          to: null,
+          groupBy: 'hour',
+          groups: [],
+        ),
+        hourlyByAgent: const UsageBreakdown(
+          from: null,
+          to: null,
+          groupBy: 'hour_agent',
+          groups: [],
+        ),
+        byAgent: const UsageBreakdown(
+          from: null,
+          to: null,
+          groupBy: 'agent',
+          groups: [
+            UsageBreakdownGroup(
+              key: 'antigravity',
+              metrics: UsageMetrics(realUsage: 330000000, eventCount: 42),
+            ),
+          ],
+        ),
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            todayOverviewUsageProvider.overrideWith(
+              (ref) => _FixedTodayOverviewRepo(ref, singleChannelToday),
+            ),
+          ],
+          child: MaterialApp(
+            theme: QingyaTheme.dark(),
+            home: const HomePage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      final titleFinder = find.text('今日渠道');
+      final channelFinder = find.text('Antigravity');
+      expect(titleFinder, findsOneWidget);
+      expect(channelFinder, findsOneWidget);
+
+      final titleBottom = tester.getBottomLeft(titleFinder).dy;
+      final channelTop = tester.getTopLeft(channelFinder).dy;
+      // 单条渠道应紧贴卡片标题下方顶部对齐，不再悬空居中在 196px 容器中间
+      expect(channelTop - titleBottom, lessThanOrEqualTo(36.0));
+
+      final cardFinder = find.ancestor(
+        of: titleFinder,
+        matching: find.byType(DashboardCard),
+      );
+      expect(tester.getSize(cardFinder.first).height, lessThanOrEqualTo(130.0));
+
+      // 切换到「趋势」页签应平滑撑开展示图表且无溢出
+      await tester.tap(find.text('趋势'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('今日趋势'), findsOneWidget);
+    },
+  );
+}
+
+class _FixedTodayOverviewRepo extends TodayOverviewRepository {
+  _FixedTodayOverviewRepo(super.ref, TodayOverviewUsage fixed) : _fixed = fixed {
+    state = AsyncValue.data(_fixed);
+  }
+
+  final TodayOverviewUsage _fixed;
+
+  @override
+  Future<void> refresh({bool silent = false}) async {
+    state = AsyncValue.data(_fixed);
+  }
 }

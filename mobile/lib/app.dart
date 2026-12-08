@@ -26,6 +26,7 @@ import 'ui/pages/usage_page.dart';
 import 'ui/pages/welcome_page.dart';
 import 'ui/shell/main_shell.dart';
 import 'ui/shell/responsive_layout.dart';
+import 'ui/widgets/common/smooth_scroll.dart';
 
 final rootNavigatorKey = GlobalKey<NavigatorState>();
 
@@ -37,10 +38,14 @@ final routerProvider = Provider<GoRouter>((ref) {
     initialLocation: configured ? '/home' : '/welcome',
     refreshListenable: _SettingsRefresh(ref),
     redirect: (context, state) {
-      final loggingIn = state.matchedLocation == '/welcome' ||
-          state.matchedLocation == '/setup';
+      final loc = state.matchedLocation;
+      final loggingIn = loc == '/welcome' || loc == '/setup';
       if (!configured && !loggingIn) return '/welcome';
-      if (configured && state.matchedLocation == '/welcome') return '/home';
+      if (configured && loc == '/welcome') return '/home';
+      final sproutEnabled = ref.read(settingsProvider).islandSproutEnabled;
+      if (!sproutEnabled && (loc == '/sprout' || loc == '/mobile-sprout')) {
+        return '/home';
+      }
       return null;
     },
     routes: [
@@ -220,6 +225,10 @@ class _SettingsRefresh extends ChangeNotifier {
       settingsProvider.select((s) => s.isConfigured),
       (_, __) => notifyListeners(),
     );
+    ref.listen<bool>(
+      settingsProvider.select((s) => s.islandSproutEnabled),
+      (_, __) => notifyListeners(),
+    );
   }
 
   final Ref ref;
@@ -271,6 +280,7 @@ class QingyaApp extends ConsumerWidget {
     return MaterialApp.router(
       title: '轻芽',
       debugShowCheckedModeBanner: false,
+      scrollBehavior: const QingyaScrollBehavior(),
       theme: theme ?? QingyaTheme.light(preset: colorPreset),
       darkTheme: darkTheme ?? QingyaTheme.dark(preset: colorPreset),
       themeMode: switch (themeMode) {

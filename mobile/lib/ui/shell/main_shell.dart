@@ -9,6 +9,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_platform.dart';
+import '../../data/prefs/settings_store.dart';
 import '../../data/repo/history_repository.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
@@ -355,20 +356,40 @@ class _MainShellState extends ConsumerState<MainShell>
     final c = context.qingya;
     final viewport = viewportOf(context);
     final index = widget.navigationShell.currentIndex;
-    final snapshot = ref.watch(statusRepositoryProvider);
     final latestRel = ref.watch(latestReleaseProvider).valueOrNull;
-    final quotaAlertCount = ref.watch(quotaRepositoryProvider).lowOrExpired().length;
+    final shellStats = ref.watch(
+      statusRepositoryProvider.select((snap) {
+        var confirm = 0;
+        var active = 0;
+        for (final s in snap.sessions) {
+          if (!s.isRoot || !s.state.isActive) continue;
+          active++;
+          if (s.state == SessionState.confirm) confirm++;
+        }
+        final outdated = latestRel == null
+            ? 0
+            : snap.machines
+                .where((m) => isMachineUpgradeAvailable(m, latestRel))
+                .length;
+        return (
+          connected: snap.connected,
+          confirmCount: confirm,
+          activeCount: active,
+          outdatedDevicesCount: outdated,
+        );
+      }),
+    );
+    final quotaAlertCount = ref.watch(
+      quotaRepositoryProvider.select((q) => q.lowOrExpired().length),
+    );
     final appUpdate = ref.watch(appUpdateControllerProvider);
+    final sproutEnabled = ref.watch(
+      settingsProvider.select((s) => s.islandSproutEnabled),
+    );
 
-    final confirmCount = snapshot.activeSessions
-        .where((s) => s.state == SessionState.confirm)
-        .length;
-    final activeCount = snapshot.activeSessions.length;
-    final outdatedDevicesCount = latestRel == null
-        ? 0
-        : snapshot.machines
-            .where((m) => isMachineUpgradeAvailable(m, latestRel))
-            .length;
+    final confirmCount = shellStats.confirmCount;
+    final activeCount = shellStats.activeCount;
+    final outdatedDevicesCount = shellStats.outdatedDevicesCount;
 
     Widget shellBody;
     if (viewport != QingyaViewport.compact) {
@@ -384,11 +405,12 @@ class _MainShellState extends ConsumerState<MainShell>
             index: index,
             collapsed: collapsed,
             labelOpacity: labelOpacity,
-            connected: snapshot.connected,
+            connected: shellStats.connected,
             confirmCount: confirmCount,
             activeCount: activeCount,
             outdatedDevicesCount: outdatedDevicesCount,
             quotaAlertCount: quotaAlertCount,
+            showSprout: sproutEnabled,
             desktopMonitor: _desktopMonitor,
             appUpdate: appUpdate,
             onTap: _onTap,
@@ -475,7 +497,9 @@ class _MainShellState extends ConsumerState<MainShell>
         backgroundColor: c.scaffold,
         body: Stack(
           children: [
-            Positioned.fill(child: widget.navigationShell),
+            Positioned.fill(
+              child: RepaintBoundary(child: widget.navigationShell),
+            ),
             if (appUpdate.shouldShowFloatingBanner)
               Positioned(
                 left: 14,
@@ -803,6 +827,7 @@ class _CollapsibleSidebar extends StatelessWidget {
     required this.activeCount,
     required this.outdatedDevicesCount,
     required this.quotaAlertCount,
+    required this.showSprout,
     required this.desktopMonitor,
     required this.appUpdate,
     required this.onTap,
@@ -820,6 +845,7 @@ class _CollapsibleSidebar extends StatelessWidget {
   final int activeCount;
   final int outdatedDevicesCount;
   final int quotaAlertCount;
+  final bool showSprout;
   final DesktopMonitorState desktopMonitor;
   final AppUpdateState appUpdate;
   final ValueChanged<int> onTap;
@@ -955,14 +981,15 @@ class _CollapsibleSidebar extends StatelessWidget {
                 badgeCount: 0,
                 onTap: () => onTap(5),
               ),
-              _SidebarTile(
-                destination: _secondaryDestinations[3],
-                selected: index == 7,
-                collapsed: collapsed,
-                labelOpacity: labelOpacity,
-                badgeCount: 0,
-                onTap: () => onTap(7),
-              ),
+              if (showSprout)
+                _SidebarTile(
+                  destination: _secondaryDestinations[3],
+                  selected: index == 7,
+                  collapsed: collapsed,
+                  labelOpacity: labelOpacity,
+                  badgeCount: 0,
+                  onTap: () => onTap(7),
+                ),
             ],
           ),
         ),

@@ -40,6 +40,7 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
   StreamSubscription<DesktopWindowMode>? _modeSub;
   StreamSubscription<DesktopNotificationActivation>? _notifyActivationSub;
   DesktopWindowMode _mode = DesktopWindowMode.normal;
+  Brightness? _lastSyncedBrightness;
 
   @override
   void initState() {
@@ -90,44 +91,20 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
   Widget build(BuildContext context) {
     if (!isQingyaDesktop) return widget.child;
 
-    // 同步深浅主题底色到 Windows 主窗，消除深色模式下恢复主窗闪白。
+    // 仅在深浅主题实际变化时同步 Windows 主窗底色，避免每次重建都走原生通道。
     final brightness = Theme.of(context).brightness;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      unawaited(QingyaWindowController.instance.syncThemeBrightness(brightness));
-    });
+    if (_lastSyncedBrightness != brightness) {
+      _lastSyncedBrightness = brightness;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(
+          QingyaWindowController.instance.syncThemeBrightness(brightness),
+        );
+      });
+    }
 
-    final island = ref.watch(islandControllerProvider);
-    final ctrl = ref.read(islandControllerProvider.notifier);
-
-    // 仅主窗隐藏（岛形态）时在屏幕上显示灵动岛
+    // 仅主窗隐藏（岛形态）时订阅并绘制灵动岛，主窗日常浏览滚动时不受岛状态更新牵连重建。
     if (_mode == DesktopWindowMode.island) {
-      // DesktopHost 位于 MaterialApp.builder 内（Navigator/Overlay 之上），
-      // 必须为独立岛宿主提供局部 Overlay，防止 Tooltip 等依赖 Overlay 的组件在 Release 下渲染灰块。
-      return Material(
-        color: const Color(0x00000000),
-        child: _IslandOverlayHost(
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: Padding(
-              padding: EdgeInsets.only(
-                top: island.phase == IslandPhase.strip ? 3 : 4,
-              ),
-              child: IslandSurface(
-                viewModel: island,
-                standalone: true,
-                onOpenSession: widget.onOpenSession,
-                onOpenMain: () =>
-                    unawaited(QingyaWindowController.instance.showMain()),
-                onHoverEnter: ctrl.onHoverEnter,
-                onHoverExit: ctrl.onHoverExit,
-                onTap: ctrl.onTap,
-                onCollapse: ctrl.collapse,
-                onAnnouncementFinished: ctrl.onAnnouncementFinished,
-              ),
-            ),
-          ),
-        ),
-      );
+      return _StandaloneIslandHost(onOpenSession: widget.onOpenSession);
     }
 
     // 主窗打开：不展示灵动岛
@@ -138,6 +115,46 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
           const DesktopTitleBar(),
           Expanded(child: widget.child),
         ],
+      ),
+    );
+  }
+}
+
+class _StandaloneIslandHost extends ConsumerWidget {
+  const _StandaloneIslandHost({required this.onOpenSession});
+
+  final void Function(Session session) onOpenSession;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final island = ref.watch(islandControllerProvider);
+    final ctrl = ref.read(islandControllerProvider.notifier);
+
+    // DesktopHost 位于 MaterialApp.builder 内（Navigator/Overlay 之上），
+    // 必须为独立岛宿主提供局部 Overlay，防止 Tooltip 等依赖 Overlay 的组件在 Release 下渲染灰块。
+    return Material(
+      color: const Color(0x00000000),
+      child: _IslandOverlayHost(
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: Padding(
+            padding: EdgeInsets.only(
+              top: island.phase == IslandPhase.strip ? 3 : 4,
+            ),
+            child: IslandSurface(
+              viewModel: island,
+              standalone: true,
+              onOpenSession: onOpenSession,
+              onOpenMain: () =>
+                  unawaited(QingyaWindowController.instance.showMain()),
+              onHoverEnter: ctrl.onHoverEnter,
+              onHoverExit: ctrl.onHoverExit,
+              onTap: ctrl.onTap,
+              onCollapse: ctrl.collapse,
+              onAnnouncementFinished: ctrl.onAnnouncementFinished,
+            ),
+          ),
+        ),
       ),
     );
   }

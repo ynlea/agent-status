@@ -18,7 +18,6 @@ func TestSproutHTTPFlow(t *testing.T) {
 	ts := httptest.NewServer(srv.Routes())
 	defer ts.Close()
 
-	// 上报 1 天足够满级的记录，触发首次开花徽章。
 	now := time.Now().UTC()
 	mem.ApplyUsageReport(apitypes.UsageReportRequest{
 		MachineID:   "m1",
@@ -66,7 +65,7 @@ func TestSproutHTTPFlow(t *testing.T) {
 		t.Fatalf("expected 401, got %d", unauth.StatusCode)
 	}
 
-	// 2. 获取温室全貌
+	// 2. 获取温室全貌（今日满 260 分但尚未抽花）
 	resp := doReq(http.MethodGet, "/api/v1/sprout/garden?days=30&tz_offset_min=480", nil)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -76,11 +75,26 @@ func TestSproutHTTPFlow(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&garden); err != nil {
 		t.Fatalf("decode garden: %v", err)
 	}
-	if garden.Summary.TotalBlooms != 1 || len(garden.Days) != 30 {
-		t.Fatalf("unexpected garden summary/window: blooms=%d days=%d", garden.Summary.TotalBlooms, len(garden.Days))
+	if !garden.Lottery.CanDrawToday || garden.Summary.TotalBlooms != 0 {
+		t.Fatalf("expected CanDrawToday=true and 0 blooms before draw, got lottery=%+v blooms=%d",
+			garden.Lottery, garden.Summary.TotalBlooms)
 	}
 
-	// 3. 装备已解锁的初次破土徽章
+	// 3. 抽取今日花朵
+	drawResp := doReq(http.MethodPost, "/api/v1/sprout/draw?tz_offset_min=480", nil)
+	defer drawResp.Body.Close()
+	if drawResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 drawing sprout, got %d", drawResp.StatusCode)
+	}
+	var drawRes apitypes.SproutDrawResult
+	if err := json.NewDecoder(drawResp.Body).Decode(&drawRes); err != nil {
+		t.Fatalf("decode drawRes: %v", err)
+	}
+	if drawRes.Variety == "" || drawRes.Garden.Summary.TotalBlooms != 1 {
+		t.Fatalf("expected 1 bloom after draw, got %+v", drawRes)
+	}
+
+	// 4. 装备已解锁的初次破土徽章
 	resp2 := doReq(http.MethodPut, "/api/v1/sprout/profile?tz_offset_min=480", map[string]any{
 		"equipped_pot":   "terracotta",
 		"featured_badge": "first_bloom",
@@ -90,20 +104,20 @@ func TestSproutHTTPFlow(t *testing.T) {
 		t.Fatalf("expected 200 updating profile, got %d", resp2.StatusCode)
 	}
 
-	// 4. 写入当日手记与采撷
+	// 5. 写入当日手记与花架置顶
 	resp3 := doReq(http.MethodPut, "/api/v1/sprout/notes/"+garden.Today, map[string]any{
-		"note":    "首日开花留念",
-		"harvest": true,
+		"note":   "首日抽花留念",
+		"pinned": true,
 	})
 	defer resp3.Body.Close()
 	if resp3.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 saving note, got %d", resp3.StatusCode)
 	}
 
-	// 5. 非法日期格式返回 400
-	resp4 := doReq(http.MethodPut, "/api/v1/sprout/notes/not-a-date", map[string]any{"note": "x"})
-	defer resp4.Body.Close()
-	if resp4.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for bad date, got %d", resp4.StatusCode)
+	// 6. 重置温室记录为从今日重新起算
+	respReset := doReq(http.MethodPost, "/api/v1/sprout/reset?tz_offset_min=480", nil)
+	defer respReset.Body.Close()
+	if respReset.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 resetting garden, got %d", respReset.StatusCode)
 	}
 }

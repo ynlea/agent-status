@@ -37,6 +37,56 @@ func (s *Server) handleSproutGarden(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.Store.SproutGarden(q))
 }
 
+func (s *Server) handleSproutDraw(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+		return
+	}
+	tzOffsetMin := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("tz_offset_min")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid tz_offset_min")
+			return
+		}
+		tzOffsetMin = n
+	}
+	res, err := s.Store.DrawTodaySprout(tzOffsetMin)
+	if err != nil {
+		if errors.Is(err, store.ErrSproutInvalidInput) {
+			writeErr(w, http.StatusBadRequest, "cannot_draw_sprout", err.Error())
+			return
+		}
+		s.log().Error("抽取今日轻芽花朵失败", "err", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "failed to draw sprout")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSproutReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+		return
+	}
+	tzOffsetMin := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("tz_offset_min")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid tz_offset_min")
+			return
+		}
+		tzOffsetMin = n
+	}
+	garden, err := s.Store.ResetSproutGarden(tzOffsetMin)
+	if err != nil {
+		s.log().Error("重置轻芽温室记录失败", "err", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "failed to reset sprout garden")
+		return
+	}
+	writeJSON(w, http.StatusOK, garden)
+}
+
 func (s *Server) handleSproutProfile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPut && r.Method != http.MethodPatch {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "PUT required")

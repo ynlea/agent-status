@@ -257,6 +257,11 @@ func parseOpenCodeMessageJSON(raw []byte, agent, rowID, rowSessionID string, row
 	if model == "" {
 		model = "unknown"
 	}
+	responseModel := firstNonEmptyStr(
+		strField(rec, "responseModelID"),
+		strField(rec, "response_model"),
+		strField(rec, "responseModel"),
+	)
 
 	msgID := firstNonEmptyStr(strField(rec, "id"), rowID)
 	sid := firstNonEmptyStr(strField(rec, "sessionID"), strField(rec, "session_id"), rowSessionID, "unknown")
@@ -307,6 +312,7 @@ func parseOpenCodeMessageJSON(raw []byte, agent, rowID, rowSessionID string, row
 		DedupeKey:        agent + ":" + msgID,
 		Agent:            agent,
 		Model:            model,
+		ResponseModel:    responseModel,
 		SessionID:        sid,
 		ParentSessionID:  parent,
 		SessionTitle:     strings.TrimSpace(sessionTitle),

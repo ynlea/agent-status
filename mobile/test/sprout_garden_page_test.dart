@@ -54,8 +54,37 @@ void main() {
         'candidate_variety': 'moonlight',
         'qualifying_varieties': ['moonlight'],
         'hint_zh': '再添 40 分满级，今日有望开出新品种「月光夜芽」',
+        'traits': [
+          {
+            'variety': 'moonlight',
+            'label_zh': '月光夜芽',
+            'current_text': '深夜 42% / 35%',
+            'ratio': 1.0,
+            'qualified': true,
+          },
+          {
+            'variety': 'frost',
+            'label_zh': '霜晶灵芽',
+            'current_text': '缓存 78% / 75%',
+            'ratio': 0.92,
+            'qualified': false,
+          },
+        ],
       },
       'days': [
+        {
+          'day': '2026-12-06',
+          'score': 290,
+          'stage': 'bloom',
+          'variety': 'sunny',
+          'real_usage': 42000000,
+          'event_count': 30,
+          'session_count': 2,
+          'machine_count': 1,
+          'agent_count': 1,
+          'harvested_at': '2026-12-06T12:00:00Z',
+          'pinned': false,
+        },
         {
           'day': '2026-12-07',
           'score': 310,
@@ -73,6 +102,7 @@ void main() {
           'is_record': false,
           'note': '深夜攻坚完成',
           'harvested_at': '2026-12-07T15:00:00Z',
+          'pinned': true,
         },
       ],
       'almanac': [
@@ -112,12 +142,73 @@ void main() {
     expect(snap.todaySpecimen?.variety, SproutVariety.moonlight);
     expect(snap.todaySpecimen?.traits, [SproutVariety.twin]);
     expect(snap.todaySpecimen?.isHarvested, isTrue);
+    expect(snap.todaySpecimen?.isPinned, isTrue);
+    expect(snap.todayForecast.traits.length, 2);
+    expect(snap.todayForecast.traits.first.qualified, isTrue);
+    expect(snap.showcaseSpecimens.first.day, '2026-12-07');
     expect(snap.unlockedVarietyCount, 1);
     expect(snap.unlockedBadgeCount, 1);
   });
 
-  testWidgets('SproutGardenPage renders calendar, almanac, badges and pots in demo mode',
+  test('10-draw legendary pity guarantees golden bloom and epoch filters old history', () {
+    // 第 10 抽（pityCount == 9）必定触发传说鎏金繁花且标记 isPity
+    final guaranteed = drawLotteryVariety(
+      pityCount: 9,
+      unlocked: const {},
+      recentVarieties: const [SproutVariety.sunny, SproutVariety.dew],
+      affinityTraits: const [],
+      nextUnitRandom: () => 0.01,
+    );
+    expect(guaranteed.variety, SproutVariety.golden);
+    expect(guaranteed.isPity, isTrue);
+
+    // 起算日之前的旧历史花朵会被清理为空白种子，仅保留起算日及之后记录
+    final raw = SproutGardenSnapshot.fromJson({
+      'today': '2026-12-08',
+      'window_days': 2,
+      'summary': {'total_blooms': 50},
+      'profile': {'equipped_pot': 'astral'},
+      'today_forecast': <String, dynamic>{},
+      'days': [
+        {
+          'day': '2026-12-07',
+          'score': 620,
+          'stage': 'bloom',
+          'variety': 'golden',
+        },
+        {
+          'day': '2026-12-08',
+          'score': 280,
+          'stage': 'bloom',
+          'variety': 'golden',
+        },
+      ],
+      'almanac': const [],
+      'pots': const [],
+      'badges': const [],
+    });
+    final clean = evaluateLocalLotteryEpoch(
+      raw,
+      sinceDay: '2026-12-08',
+      existingDraws: const {},
+    ).garden;
+    expect(clean.summary.totalBlooms, 0);
+    expect(clean.days.first.score, 0);
+    expect(clean.days.first.isBloom, isFalse);
+    expect(clean.todaySpecimen?.drawPending, isTrue);
+    expect(clean.lottery.canDrawToday, isTrue);
+    expect(clean.lottery.pityCount, 0);
+    expect(clean.lottery.pityTarget, 10);
+    expect(clean.profile.equippedPot, SproutPot.terracotta);
+  });
+
+  testWidgets(
+      'SproutGardenPage renders daily draw & pity, reveals drawn flower and scrolls cleanly on 360px mobile with 1.25x text scale',
       (tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
     SharedPreferences.setMockInitialValues({
       'demo_mode': true,
     });
@@ -130,25 +221,80 @@ void main() {
         ],
         child: MaterialApp(
           theme: QingyaTheme.light(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: const TextScaler.linear(1.25),
+            ),
+            child: child!,
+          ),
           home: const SproutGardenPage(),
         ),
       ),
     );
     await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
 
+    // 初始从今日全新起算，呈现待抽取主舞台与 10 抽典藏保底进度
     expect(find.text('轻芽温室'), findsOneWidget);
-    expect(find.text('花圃日历'), findsOneWidget);
-    expect(find.text('双生连理芽'), findsWidgets);
+    expect(find.text('今日花朵待抽取'), findsOneWidget);
+    expect(find.text('典藏保底 0 / 10'), findsOneWidget);
 
-    final listView = find.byType(Scrollable).first;
+    // 点击「抽取今日花朵」，弹出揭晓卡片并收入温室
+    final drawBtn = find.text('抽取今日花朵');
+    expect(drawBtn, findsOneWidget);
+    await tester.ensureVisible(drawBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(drawBtn);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('新解锁品种'), findsOneWidget);
+    expect(find.text('收入温室'), findsOneWidget);
+
+    await tester.tap(find.text('收入温室'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('抽取今日花朵'), findsNothing);
+    expect(find.text('已收录'), findsOneWidget);
+
+    final mainScrollable = find
+        .descendant(
+          of: find.byType(ListView).first,
+          matching: find.byType(Scrollable),
+        )
+        .first;
+
+    // 向下滚动校验精选花架与花圃日历在 360px + 1.25x 字号下零溢出
+    await tester.scrollUntilVisible(
+      find.text('精选花架'),
+      200,
+      scrollable: mainScrollable,
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('精选花架'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.text('花圃日历'),
+      220,
+      scrollable: mainScrollable,
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('花圃日历'), findsOneWidget);
+
     final badgeTab = find.textContaining('里程碑徽章');
-    await tester.scrollUntilVisible(badgeTab, 240, scrollable: listView);
+    await tester.scrollUntilVisible(badgeTab, 240, scrollable: mainScrollable);
     await tester.pumpAndSettle();
 
     // 切换到里程碑徽章页签
     await tester.tap(badgeTab);
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(find.text('初次破土'), 200, scrollable: listView);
+    expect(tester.takeException(), isNull);
+    await tester.scrollUntilVisible(
+      find.text('初次破土'),
+      200,
+      scrollable: mainScrollable,
+    );
     expect(find.text('初次破土'), findsOneWidget);
     expect(find.text('七日花期'), findsOneWidget);
 
@@ -157,10 +303,101 @@ void main() {
     await tester.ensureVisible(potTab);
     await tester.tap(potTab);
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(find.text('星穹浮台'), 200, scrollable: listView);
+    expect(tester.takeException(), isNull);
+    await tester.scrollUntilVisible(
+      find.text('星穹浮台'),
+      200,
+      scrollable: mainScrollable,
+    );
     expect(find.text('素陶小盆'), findsOneWidget);
     expect(find.text('黑曜石钵'), findsOneWidget);
     expect(find.text('青瓷茶盏'), findsOneWidget);
     expect(find.text('星穹浮台'), findsOneWidget);
+  });
+
+  testWidgets(
+      'SproutGardenPage desktop split layout, medium window and share card dialog render with zero overflow',
+      (tester) async {
+    addTearDown(tester.view.reset);
+    SharedPreferences.setMockInitialValues({
+      'demo_mode': true,
+    });
+    final prefs = await SharedPreferences.getInstance();
+
+    // 1. 中宽窗口（780x820）：单列舒展排布，全程滚动零溢出
+    tester.view.physicalSize = const Size(780, 820);
+    tester.view.devicePixelRatio = 1.0;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          sharedPrefsProvider.overrideWithValue(prefs),
+        ],
+        child: MaterialApp(
+          theme: QingyaTheme.dark(),
+          home: const SproutGardenPage(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('精选花架'), findsOneWidget);
+    final mediumScroll = find
+        .descendant(
+          of: find.byType(ListView).first,
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    await tester.scrollUntilVisible(
+      find.text('花圃日历'),
+      220,
+      scrollable: mediumScroll,
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('花圃日历'), findsOneWidget);
+
+    // 2. 桌面宽屏（1280x860）：双栏首屏同时呈现主舞台、精选花架与紧凑花圃日历
+    tester.view.physicalSize = const Size(1280, 860);
+    tester.view.devicePixelRatio = 1.0;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          sharedPrefsProvider.overrideWithValue(prefs),
+        ],
+        child: MaterialApp(
+          key: const ValueKey('desktop-1280'),
+          theme: QingyaTheme.dark(),
+          home: const SproutGardenPage(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('精选花架'), findsOneWidget);
+    expect(find.text('花圃日历'), findsOneWidget);
+
+    // 抽取今日花朵后，打开标本详情弹层并切换花架置顶
+    await tester.tap(find.text('抽取今日花朵'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('收入温室'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('写手记'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('置顶花架'), findsOneWidget);
+    await tester.tap(find.text('置顶花架'));
+    await tester.pumpAndSettle();
+    expect(find.text('取消置顶'), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+
+    // 打开温室标本分享卡弹窗校验
+    await tester.tap(find.byTooltip('生成温室标本卡'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('轻芽温室 · 标本典藏卡'), findsOneWidget);
+    expect(find.text('复制摘要'), findsOneWidget);
+    expect(find.text('保存高清图卡'), findsOneWidget);
   });
 }

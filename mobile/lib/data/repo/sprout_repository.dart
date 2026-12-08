@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -9,6 +11,7 @@ import '../../domain/sprout_growth.dart';
 import '../api/rest_client.dart';
 import '../prefs/settings_store.dart';
 import 'status_repository.dart';
+import 'usage_repository.dart';
 
 /// 轻芽进阶 / 新品种 / 新徽章轻播报事件。
 enum SproutCelebrationKind {
@@ -45,14 +48,23 @@ final sproutGardenProvider = StateNotifierProvider<SproutGardenNotifier,
     AsyncValue<SproutGardenSnapshot>>((ref) {
   final notifier = SproutGardenNotifier(ref);
   ref.listen<AppSettings>(settingsProvider, (prev, next) {
+    if (prev?.islandSproutEnabled != next.islandSproutEnabled) {
+      if (!next.islandSproutEnabled) {
+        ref.read(sproutCelebrationProvider.notifier).state = null;
+        return;
+      }
+      unawaited(notifier.refresh(silent: true));
+      return;
+    }
     final connChanged = prev?.baseUrl != next.baseUrl ||
         prev?.apiKey != next.apiKey ||
         prev?.demoMode != next.demoMode;
-    if (connChanged) {
+    if (connChanged && next.islandSproutEnabled) {
       unawaited(notifier.refresh(silent: false));
     }
   });
   ref.listen<StatusSnapshot>(statusRepositoryProvider, (prev, next) {
+    if (!ref.read(settingsProvider).islandSproutEnabled) return;
     if (prev?.usageUpdateSignal.seq != next.usageUpdateSignal.seq &&
         next.usageUpdateSignal.seq > 0) {
       unawaited(notifier.refresh(silent: true));
@@ -68,25 +80,108 @@ class SproutGardenNotifier
   }
 
   final Ref _ref;
-  static const _kWatermarkDay = 'sprout_celebrated_day_v1';
-  static const _kWatermarkStage = 'sprout_celebrated_stage_v1';
-  static const _kKnownVarieties = 'sprout_known_varieties_v1';
-  static const _kKnownBadges = 'sprout_known_badges_v1';
-  static const _kInitialized = 'sprout_celebration_seeded_v1';
+  static const _kWatermarkDay = 'sprout_celebrated_day_v2';
+  static const _kWatermarkStage = 'sprout_celebrated_stage_v2';
+  static const _kKnownVarieties = 'sprout_known_varieties_v2';
+  static const _kKnownBadges = 'sprout_known_badges_v2';
+  static const _kInitialized = 'sprout_celebration_seeded_v2';
+  static const _kLocalSinceDayV2 = 'sprout_local_since_day_v2';
+  static const _kLocalDrawsV2 = 'sprout_local_draws_v2';
 
   bool _fetching = false;
   SproutGardenSnapshot? _demoCache;
+  SproutGardenSnapshot? _rawV1Base;
+  final Map<String, SproutDayDraw> _demoDraws = {};
+
+  int? _currentLiveTodayScore() {
+    final status = _ref.read(statusRepositoryProvider);
+    final todayMetrics =
+        _ref.read(todayOverviewUsageProvider).valueOrNull?.summary.metrics;
+    if (todayMetrics == null && status.sessions.isEmpty) return null;
+    final active = status.activeSessions;
+    final confirmCount =
+        active.where((s) => s.state == SessionState.confirm).length;
+    final workingCount =
+        active.where((s) => s.state == SessionState.working).length;
+    final doneCount = active.where((s) => s.state == SessionState.done).length;
+    final tokens = todayMetrics?.realUsage ??
+        status.sessions.fold<int>(0, (sum, s) => sum + (s.realUsage ?? 0));
+    final g = SproutGrowthState.compute(
+      connected: status.connected,
+      confirmCount: confirmCount,
+      workingCount: workingCount,
+      doneCount: doneCount,
+      todayTokens: tokens,
+      todayEvents: todayMetrics?.eventCount ?? 0,
+    );
+    return g.score;
+  }
+
+  Future<SproutGardenSnapshot> _adaptLegacyServerSnapshot(
+    SproutGardenSnapshot raw,
+  ) async {
+    _rawV1Base = raw;
+    final prefs = await SharedPreferences.getInstance();
+    var sinceDay = (prefs.getString(_kLocalSinceDayV2) ?? '').trim();
+    if (sinceDay.isEmpty) {
+      sinceDay = raw.today;
+      await prefs.setString(_kLocalSinceDayV2, sinceDay);
+    }
+    final draws = _decodeDraws(prefs.getString(_kLocalDrawsV2));
+    final evaluated = evaluateLocalLotteryEpoch(
+      raw,
+      sinceDay: sinceDay,
+      existingDraws: draws,
+      liveTodayScore: _currentLiveTodayScore(),
+    );
+    if (evaluated.autoSettled.isNotEmpty) {
+      for (final d in evaluated.autoSettled) {
+        draws[d.day] = d;
+      }
+      await prefs.setString(_kLocalDrawsV2, _encodeDraws(draws));
+    }
+    return evaluated.garden;
+  }
+
+  Map<String, SproutDayDraw> _decodeDraws(String? rawJson) {
+    if (rawJson == null || rawJson.trim().isEmpty) return {};
+    try {
+      final decoded = jsonDecode(rawJson);
+      if (decoded is Map<String, dynamic>) {
+        final out = <String, SproutDayDraw>{};
+        decoded.forEach((k, v) {
+          if (v is Map<String, dynamic>) {
+            out[k] = SproutDayDraw.fromJson(v);
+          } else if (v is Map) {
+            out[k] = SproutDayDraw.fromJson(v.cast<String, dynamic>());
+          }
+        });
+        return out;
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  String _encodeDraws(Map<String, SproutDayDraw> draws) {
+    return jsonEncode({
+      for (final e in draws.entries) e.key: e.value.toJson(),
+    });
+  }
 
   Future<void> refresh({bool silent = false}) async {
     if (_fetching) return;
     final settings = _ref.read(settingsProvider);
-    if (settings.demoMode) {
-      _demoCache ??= buildDemoSproutGarden();
+    if (settings.demoMode || !settings.isConfigured) {
+      final base = _demoCache ?? buildDemoSproutGarden();
+      final evaluated = evaluateLocalLotteryEpoch(
+        base,
+        sinceDay: base.profile.sinceDay.isNotEmpty
+            ? base.profile.sinceDay
+            : base.today,
+        existingDraws: _demoDraws,
+      );
+      _demoCache = evaluated.garden;
       state = AsyncValue.data(_demoCache!);
-      return;
-    }
-    if (!settings.isConfigured) {
-      state = AsyncValue.data(buildDemoSproutGarden());
       return;
     }
 
@@ -99,7 +194,12 @@ class SproutGardenNotifier
         baseUrl: settings.baseUrl,
         apiKey: settings.apiKey,
       );
-      final snap = await client.fetchSproutGarden(days: 90);
+      var snap = await client.fetchSproutGarden(days: 90);
+      if (snap.lottery.version < 2) {
+        snap = await _adaptLegacyServerSnapshot(snap);
+      } else {
+        _rawV1Base = null;
+      }
       if (!mounted) return;
       state = AsyncValue.data(snap);
       if (settings.islandSproutEnabled) {
@@ -113,6 +213,132 @@ class SproutGardenNotifier
     } finally {
       _fetching = false;
     }
+  }
+
+  /// 抽取今日花朵（满 260 分可抽 1 次，10 抽典藏保底必出鎏金繁花）。
+  Future<SproutDrawResult> drawToday() async {
+    final cur = state.valueOrNull;
+    if (cur == null) {
+      throw StateError('温室数据尚未就绪');
+    }
+    final settings = _ref.read(settingsProvider);
+    if (settings.demoMode || !settings.isConfigured) {
+      final res = _drawInMemory(
+        base: _demoCache ?? cur,
+        sinceDay: cur.profile.sinceDay.isNotEmpty
+            ? cur.profile.sinceDay
+            : cur.today,
+        draws: _demoDraws,
+      );
+      _demoCache = res.garden;
+      state = AsyncValue.data(res.garden);
+      if (settings.islandSproutEnabled) {
+        unawaited(_detectCelebrations(res.garden));
+      }
+      return res;
+    }
+
+    try {
+      final client = RestClient(
+        baseUrl: settings.baseUrl,
+        apiKey: settings.apiKey,
+      );
+      final res = await client.drawTodaySprout();
+      if (mounted) {
+        state = AsyncValue.data(res.garden);
+        if (settings.islandSproutEnabled) {
+          unawaited(_detectCelebrations(res.garden));
+        }
+      }
+      return res;
+    } on RestException catch (e) {
+      // 兼容尚未升级至 v2 接口的远端服务端：本地持久化抽花与 10 抽保底
+      if (e.statusCode != 404 && e.statusCode != 405) rethrow;
+      final prefs = await SharedPreferences.getInstance();
+      var sinceDay = (prefs.getString(_kLocalSinceDayV2) ?? '').trim();
+      if (sinceDay.isEmpty) {
+        sinceDay = cur.today;
+        await prefs.setString(_kLocalSinceDayV2, sinceDay);
+      }
+      final draws = _decodeDraws(prefs.getString(_kLocalDrawsV2));
+      final res = _drawInMemory(
+        base: _rawV1Base ?? cur,
+        sinceDay: sinceDay,
+        draws: draws,
+        liveTodayScore: _currentLiveTodayScore(),
+      );
+      await prefs.setString(_kLocalDrawsV2, _encodeDraws(draws));
+      if (mounted) {
+        state = AsyncValue.data(res.garden);
+        if (settings.islandSproutEnabled) {
+          unawaited(_detectCelebrations(res.garden));
+        }
+      }
+      return res;
+    }
+  }
+
+  SproutDrawResult _drawInMemory({
+    required SproutGardenSnapshot base,
+    required String sinceDay,
+    required Map<String, SproutDayDraw> draws,
+    int? liveTodayScore,
+  }) {
+    final before = evaluateLocalLotteryEpoch(
+      base,
+      sinceDay: sinceDay,
+      existingDraws: draws,
+      liveTodayScore: liveTodayScore,
+    );
+    for (final d in before.autoSettled) {
+      draws[d.day] = d;
+    }
+    final existing = draws[base.today];
+    if (existing != null) {
+      return SproutDrawResult(
+        day: existing.day,
+        variety: existing.variety,
+        isNewVariety: false,
+        isPity: existing.isPity,
+        pityCount: before.garden.lottery.pityCount,
+        pityTarget: before.garden.lottery.pityTarget,
+        garden: before.garden,
+      );
+    }
+    final todayScore = before.garden.todaySpecimen?.score ?? 0;
+    if (todayScore < 260) {
+      throw StateError('今日成长分尚未达到 260 分（当前 $todayScore 分）');
+    }
+    final rng = math.Random();
+    final picked = drawLotteryVariety(
+      pityCount: before.pityBeforeToday,
+      unlocked: before.unlockedBeforeToday,
+      recentVarieties: before.recentBeforeToday,
+      affinityTraits: before.garden.todaySpecimen?.traits ?? const [],
+      nextUnitRandom: rng.nextDouble,
+    );
+    final isNew = !before.unlockedBeforeToday.contains(picked.variety);
+    draws[base.today] = SproutDayDraw(
+      day: base.today,
+      variety: picked.variety,
+      isPity: picked.isPity,
+      drawnAt: DateTime.now().toUtc().toIso8601String(),
+    );
+    final after = evaluateLocalLotteryEpoch(
+      base,
+      sinceDay: sinceDay,
+      existingDraws: draws,
+      liveTodayScore: liveTodayScore,
+    );
+    return SproutDrawResult(
+      day: base.today,
+      variety: picked.variety,
+      isNewVariety: isNew,
+      isPity: picked.isPity,
+      pityCount: after.garden.lottery.pityCount,
+      pityTarget: after.garden.lottery.pityTarget,
+      garden: after.garden,
+    );
   }
 
   /// 切换装备花盆（乐观更新 + 双端同步服务端，失败自动回滚）。
@@ -135,6 +361,7 @@ class SproutGardenNotifier
       );
       final saved = await client.updateSproutProfile(equippedPot: pot.slug);
       if (!mounted) return;
+      _rawV1Base = _rawV1Base?.withProfile(saved);
       state = AsyncValue.data(cur.withProfile(saved));
     } catch (e) {
       if (!mounted) return;
@@ -170,6 +397,7 @@ class SproutGardenNotifier
         featuredBadge: badge?.slug ?? '',
       );
       if (!mounted) return;
+      _rawV1Base = _rawV1Base?.withProfile(saved);
       state = AsyncValue.data(cur.withProfile(saved));
     } catch (e) {
       if (!mounted) return;
@@ -197,11 +425,18 @@ class SproutGardenNotifier
       );
       final saved = await client.upsertSproutDayNote(day, note: trimmed);
       if (!mounted) return;
+      _rawV1Base = _rawV1Base?.withDayUpdated(
+        saved.day,
+        note: saved.note,
+        harvestedAt: saved.harvestedAt,
+        pinned: saved.pinned,
+      );
       state = AsyncValue.data(
         cur.withDayUpdated(
           saved.day,
           note: saved.note,
           harvestedAt: saved.harvestedAt,
+          pinned: saved.pinned,
         ),
       );
     } catch (e) {
@@ -230,11 +465,57 @@ class SproutGardenNotifier
       );
       final saved = await client.upsertSproutDayNote(day, harvest: true);
       if (!mounted) return;
+      _rawV1Base = _rawV1Base?.withDayUpdated(
+        saved.day,
+        note: saved.note,
+        harvestedAt: saved.harvestedAt,
+        pinned: saved.pinned,
+      );
       state = AsyncValue.data(
         cur.withDayUpdated(
           saved.day,
           note: saved.note,
           harvestedAt: saved.harvestedAt,
+          pinned: saved.pinned,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      state = AsyncValue.data(cur);
+      rethrow;
+    }
+  }
+
+  /// 切换某株开花标本在精选花架上的置顶状态（双端同步）。
+  Future<void> togglePinDay(String day, bool pinned) async {
+    final cur = state.valueOrNull;
+    if (cur == null) return;
+    final settings = _ref.read(settingsProvider);
+    final optimistic = cur.withDayUpdated(day, pinned: pinned);
+    state = AsyncValue.data(optimistic);
+    if (settings.demoMode || !settings.isConfigured) {
+      _demoCache = optimistic;
+      return;
+    }
+    try {
+      final client = RestClient(
+        baseUrl: settings.baseUrl,
+        apiKey: settings.apiKey,
+      );
+      final saved = await client.upsertSproutDayNote(day, pinned: pinned);
+      if (!mounted) return;
+      _rawV1Base = _rawV1Base?.withDayUpdated(
+        saved.day,
+        note: saved.note,
+        harvestedAt: saved.harvestedAt,
+        pinned: saved.pinned,
+      );
+      state = AsyncValue.data(
+        cur.withDayUpdated(
+          saved.day,
+          note: saved.note,
+          harvestedAt: saved.harvestedAt,
+          pinned: saved.pinned,
         ),
       );
     } catch (e) {

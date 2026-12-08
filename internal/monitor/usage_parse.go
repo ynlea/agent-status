@@ -134,12 +134,24 @@ func parseClaudeFamilyLine(line, path, agent string) (apitypes.UsageEvent, strin
 	if in == 0 && out == 0 && cw == 0 && ch == 0 {
 		return apitypes.UsageEvent{}, "", false, false
 	}
-	model := strField(msg, "model")
+	msgModel := strField(msg, "model")
+	model := msgModel
 	if model == "" {
 		model = strField(rec, "model")
 	}
 	if model == "" {
 		model = "unknown"
+	}
+	responseModel := firstNonEmptyStr(
+		strField(msg, "response_model"),
+		strField(msg, "responseModel"),
+		strField(rec, "response_model"),
+		strField(rec, "responseModel"),
+		strField(rec, "resolvedModel"),
+	)
+	// Claude Code 的 assistant.message.model 直接来源于 Anthropic 响应体，属于上游返回模型。
+	if responseModel == "" && agent == "claude" && msgModel != "" && !strings.EqualFold(msgModel, "<synthetic>") && !strings.EqualFold(msgModel, "unknown") {
+		responseModel = msgModel
 	}
 	mid := strField(msg, "id")
 	if mid == "" {
@@ -182,6 +194,7 @@ func parseClaudeFamilyLine(line, path, agent string) (apitypes.UsageEvent, strin
 		DedupeKey:          agent + ":" + mid,
 		Agent:              agent,
 		Model:              model,
+		ResponseModel:      responseModel,
 		SessionID:          sid,
 		ParentSessionID:    parentSID,
 		Cwd:                strings.TrimSpace(strField(rec, "cwd")),
@@ -511,10 +524,17 @@ func ParseCodexUsageFileWithState(path string, fromOffset int64, startModel stri
 					turnState = codexTurnState{}
 					firstInBatchIdx = -1
 				}
+				respModel := firstNonEmptyStr(
+					strField(infoM, "served_model"),
+					strField(infoM, "response_model"),
+					strField(payload, "served_model"),
+					strField(payload, "response_model"),
+				)
 				ev := apitypes.UsageEvent{
 					DedupeKey:       key,
 					Agent:           "codex",
 					Model:           model,
+					ResponseModel:   respModel,
 					SessionID:       sid,
 					ParentSessionID: evParent,
 					SessionTitle:    sessionTitle,

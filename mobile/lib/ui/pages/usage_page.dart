@@ -22,6 +22,7 @@ import '../widgets/common/glass_surface.dart';
 import '../widgets/common/interactive_stat_tiles.dart';
 import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/common/skeleton.dart';
+import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/quota_section.dart';
 import '../widgets/usage_insight/usage_insight_drawer.dart';
@@ -38,7 +39,14 @@ class UsagePage extends ConsumerStatefulWidget {
 }
 
 class _UsagePageState extends ConsumerState<UsagePage> {
+  final _scrollCtrl = QingyaScrollController();
   UsageTrendMetric _selectedMetric = UsageTrendMetric.tokens;
+
+  @override
+  void dispose() {
+    _scrollCtrl.dispose();
+    super.dispose();
+  }
 
   Future<void> _apply(UsageQueryState next) async {
     await ref.read(usageRepositoryProvider.notifier).setQuery(next);
@@ -452,8 +460,11 @@ class _UsagePageState extends ConsumerState<UsagePage> {
     final expanded = viewport == QingyaViewport.expanded;
 
     final snap = ref.watch(usageRepositoryProvider);
-    final status = ref.watch(statusRepositoryProvider);
-    final machines = status.machines;
+    final connected = ref.watch(
+      statusRepositoryProvider.select((s) => s.connected),
+    );
+    ref.watch(statusRepositoryProvider.select((s) => s.machineNamesSignature));
+    final machines = ref.read(statusRepositoryProvider).machines;
     final q = snap.query;
     final m = snap.summary?.metrics;
     final machineIds = machines.map((e) => e.machineId).toSet();
@@ -779,7 +790,7 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           QingyaDisconnectBanner(
-            connected: status.connected,
+            connected: connected,
             onRetry: () => ref
                 .read(usageRepositoryProvider.notifier)
                 .refresh(forceNetwork: true),
@@ -809,11 +820,11 @@ class _UsagePageState extends ConsumerState<UsagePage> {
           SizedBox(height: wide ? 10 : 8),
           performanceStrip,
           SizedBox(height: wide ? 16 : 12),
-          trendCard,
+          RepaintBoundary(child: trendCard),
           SizedBox(height: wide ? 18 : 14),
-          anatomyCard,
+          RepaintBoundary(child: anatomyCard),
           SizedBox(height: wide ? 18 : 14),
-          rankingGrid,
+          RepaintBoundary(child: rankingGrid),
           SizedBox(height: wide ? 18 : 14),
           if (expanded) ...[
             SizedBox(
@@ -821,19 +832,19 @@ class _UsagePageState extends ConsumerState<UsagePage> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(child: heatmapCard),
+                  Expanded(child: RepaintBoundary(child: heatmapCard)),
                   const SizedBox(width: 18),
-                  Expanded(child: rhythmCard),
+                  Expanded(child: RepaintBoundary(child: rhythmCard)),
                 ],
               ),
             ),
           ] else ...[
-            heatmapCard,
+            RepaintBoundary(child: heatmapCard),
             const SizedBox(height: 14),
-            rhythmCard,
+            RepaintBoundary(child: rhythmCard),
           ],
           SizedBox(height: wide ? 18 : 14),
-          moversCard,
+          RepaintBoundary(child: moversCard),
         ],
       );
     }
@@ -864,9 +875,8 @@ class _UsagePageState extends ConsumerState<UsagePage> {
     );
 
     final scrollBody = SingleChildScrollView(
-      physics: const AlwaysScrollableScrollPhysics(
-        parent: BouncingScrollPhysics(),
-      ),
+      controller: _scrollCtrl,
+      physics: qingyaScrollPhysics(alwaysScrollable: true),
       padding: EdgeInsets.fromLTRB(
         wide ? 24 : 16,
         wide ? 16 : 12,

@@ -25,6 +25,7 @@ import '../widgets/common/brand_mark.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/liquid_nav_bar.dart';
+import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/quota_section.dart';
 import '../widgets/session_card.dart';
@@ -43,8 +44,15 @@ class DevicesPage extends ConsumerStatefulWidget {
 }
 
 class _DevicesPageState extends ConsumerState<DevicesPage> {
+  final _scrollCtrl = QingyaScrollController();
   bool _opBusy = false;
   String? _opHint;
+
+  @override
+  void dispose() {
+    _scrollCtrl.dispose();
+    super.dispose();
+  }
 
   Future<void> _refresh() async {
     await Future.wait([
@@ -371,9 +379,9 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
             .toList();
 
     final listContent = ListView(
-      physics: const AlwaysScrollableScrollPhysics(
-        parent: BouncingScrollPhysics(),
-      ),
+      controller: _scrollCtrl,
+      physics: qingyaScrollPhysics(alwaysScrollable: true),
+      cacheExtent: kQingyaScrollCacheExtent,
       padding: EdgeInsets.fromLTRB(
         wide ? 24 : 16,
         16,
@@ -1875,10 +1883,13 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
             ],
           ),
           Expanded(
-            child: ListView(
-              physics: const BouncingScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 36),
-              children: [
+            child: QingyaScrollHost(
+              builder: (context, scrollCtrl) => ListView(
+                controller: scrollCtrl,
+                physics: qingyaScrollPhysics(),
+                cacheExtent: kQingyaScrollCacheExtent,
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 36),
+                children: [
                 // 远程管理操作卡（4 格紧凑横排操作条，避免手机端 2×2 换行浪费空间）
                 DashboardCard(
                   title: '远程管理',
@@ -2092,6 +2103,7 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                   ),
                 ),
               ],
+            ),
             ),
           ),
         ],

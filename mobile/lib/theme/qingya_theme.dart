@@ -930,6 +930,31 @@ class QingyaTheme {
       splashColor: p.textPrimary.withValues(alpha: 0.05),
       highlightColor: p.textPrimary.withValues(alpha: 0.03),
       hoverColor: p.textPrimary.withValues(alpha: 0.035),
+      scrollbarTheme: ScrollbarThemeData(
+        radius: const Radius.circular(QingyaRadius.pill),
+        thickness: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.hovered) ||
+              states.contains(WidgetState.dragged)) {
+            return 7.0;
+          }
+          return 5.0;
+        }),
+        thumbColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.dragged)) {
+            return p.textTertiary.withValues(alpha: p.isDark ? 0.62 : 0.56);
+          }
+          if (states.contains(WidgetState.hovered)) {
+            return p.textTertiary.withValues(alpha: p.isDark ? 0.46 : 0.40);
+          }
+          return p.textTertiary.withValues(alpha: p.isDark ? 0.28 : 0.24);
+        }),
+        trackColor: const WidgetStatePropertyAll(Colors.transparent),
+        trackBorderColor: const WidgetStatePropertyAll(Colors.transparent),
+        crossAxisMargin: 2.5,
+        mainAxisMargin: 6.0,
+        minThumbLength: 36.0,
+        interactive: true,
+      ),
       progressIndicatorTheme: ProgressIndicatorThemeData(color: p.primary),
       cardTheme: CardThemeData(
         color: p.card,

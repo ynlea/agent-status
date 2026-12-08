@@ -14,6 +14,7 @@ import '../widgets/common/agent_icon.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/skeleton.dart';
+import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/quota_section.dart';
 
@@ -28,6 +29,7 @@ class QuotasPage extends ConsumerStatefulWidget {
 }
 
 class _QuotasPageState extends ConsumerState<QuotasPage> {
+  final _scrollCtrl = QingyaScrollController();
   Timer? _clockTimer;
   DateTime _now = DateTime.now();
   String _selectedMachineId = '';
@@ -50,6 +52,7 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
 
   @override
   void dispose() {
+    _scrollCtrl.dispose();
     _clockTimer?.cancel();
     super.dispose();
   }
@@ -63,11 +66,12 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
     final c = context.qingya;
     final wide = isWideLayout(context);
     final quotaState = ref.watch(quotaRepositoryProvider);
-    final status = ref.watch(statusRepositoryProvider);
+    ref.watch(statusRepositoryProvider.select((s) => s.machineNamesSignature));
+    final machines = ref.read(statusRepositoryProvider).machines;
 
     // 收集设备名称映射，方便筛选条和诊断区展示设备名。
     final machineNameMap = <String, String>{};
-    for (final m in status.machines) {
+    for (final m in machines) {
       machineNameMap[m.machineId] =
           m.machineName.trim().isNotEmpty ? m.machineName.trim() : m.machineId;
     }
@@ -111,9 +115,9 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
     }
 
     final listContent = ListView(
-      physics: const AlwaysScrollableScrollPhysics(
-        parent: BouncingScrollPhysics(),
-      ),
+      controller: _scrollCtrl,
+      physics: qingyaScrollPhysics(alwaysScrollable: true),
+      cacheExtent: kQingyaScrollCacheExtent,
       padding: EdgeInsets.fromLTRB(
         wide ? 24 : 16,
         16,

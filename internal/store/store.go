@@ -83,6 +83,10 @@ type Store interface {
 
 	// SproutGarden returns long-term greenhouse history, variety almanac, pot cosmetics, and milestone badges.
 	SproutGarden(q apitypes.SproutGardenQuery) apitypes.SproutGardenResponse
+	// DrawTodaySprout performs today's flower lottery draw once daily growth score reaches 260, enforcing 10-draw legendary pity.
+	DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResult, error)
+	// ResetSproutGarden clears greenhouse notes/draws/cosmetics and restarts greenhouse accumulation from local today (leaving usage history intact).
+	ResetSproutGarden(tzOffsetMin int) (apitypes.SproutGardenResponse, error)
 	// UpdateSproutProfile validates and persists synced pot / featured badge preferences.
 	UpdateSproutProfile(req apitypes.SproutProfileUpdateRequest, tzOffsetMin int) (apitypes.SproutProfile, error)
 	// UpsertSproutDayNote saves a short daily journal note or harvest timestamp for one local day.

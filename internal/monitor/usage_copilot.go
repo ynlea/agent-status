@@ -297,13 +297,9 @@ func parseCopilotUsageRecord(rec, data map[string]interface{}, sid, currentModel
 	if in == 0 && out == 0 && cr == 0 && cw == 0 && re == 0 {
 		return apitypes.UsageEvent{}, false
 	}
-	model := firstNonEmptyStr(
-		strField(u, "copilot_usage_model"),
-		strField(u, "model"),
-		strField(data, "model"),
-		currentModel,
-		"unknown",
-	)
+	reqModel := firstNonEmptyStr(strField(u, "model"), strField(data, "model"), currentModel)
+	respModel := firstNonEmptyStr(strField(u, "response_model"), strField(u, "copilot_usage_model"))
+	model := pickCopilotDisplayModel(reqModel, respModel)
 	at := parseTimeField(rec, "timestamp")
 	if at.IsZero() {
 		at = parseTimeField(u, "created_at")
@@ -324,6 +320,7 @@ func parseCopilotUsageRecord(rec, data map[string]interface{}, sid, currentModel
 		DedupeKey:        "copilot:state:" + sid + ":" + id,
 		Agent:            "copilot",
 		Model:            model,
+		ResponseModel:    respModel,
 		SessionID:        sid,
 		Cwd:              cwd,
 		OccurredAt:       at,
@@ -423,10 +420,12 @@ ORDER BY e.id ASC`
 		if nanoAIU > 0 {
 			repCostUSD = float64(nanoAIU) / copilotNanoAIUPerUSD
 		}
+		respModel := strings.TrimSpace(copilotModel)
 		events = append(events, apitypes.UsageEvent{
 			DedupeKey:        "copilot:store:" + sid + ":" + itoa(id),
 			Agent:            "copilot",
-			Model:            firstNonEmptyStr(copilotModel, model, "unknown"),
+			Model:            pickCopilotDisplayModel(model, respModel),
+			ResponseModel:    respModel,
 			SessionID:        sid,
 			SessionTitle:     strings.TrimSpace(title),
 			Cwd:              strings.TrimSpace(cwd),
@@ -511,12 +510,9 @@ func parseCopilotOTELLine(line, path string, lineStart int64, fallbackAt time.Ti
 	if in == 0 && out == 0 && cr == 0 && cw == 0 && re == 0 {
 		return apitypes.UsageEvent{}, false
 	}
-	model := firstNonEmptyStr(
-		strField(attrs, "gen_ai.response.model"),
-		strField(attrs, "gen_ai.request.model"),
-		strField(attrs, "model"),
-		"unknown",
-	)
+	reqModel := firstNonEmptyStr(strField(attrs, "gen_ai.request.model"), strField(attrs, "model"))
+	respModel := firstNonEmptyStr(strField(attrs, "gen_ai.response.model"), strField(attrs, "response_model"))
+	model := pickCopilotDisplayModel(reqModel, respModel)
 	durMs, ttftMs, streamMs, otelAt := extractOtelTimingFromMap(rec, attrs)
 	at := otelAt
 	if at.IsZero() {
@@ -531,6 +527,7 @@ func parseCopilotOTELLine(line, path string, lineStart int64, fallbackAt time.Ti
 		DedupeKey:        "copilot:otel:" + filepath.Base(path) + ":" + spanID,
 		Agent:            "copilot",
 		Model:            model,
+		ResponseModel:    respModel,
 		SessionID:        sid,
 		OccurredAt:       at,
 		InputTokens:      in,
@@ -555,6 +552,16 @@ func parseTimestampString(s string) time.Time {
 		}
 	}
 	return time.Time{}
+}
+
+func pickCopilotDisplayModel(reqModel, respModel string) string {
+	req := strings.TrimSpace(reqModel)
+	resp := strings.TrimSpace(respModel)
+	// 请求为 auto 路由占位时，主模型优先回落到实际计费模型以保障定价匹配；否则保留请求名并在 response_model 保留上游返回名。
+	if req != "" && !strings.EqualFold(req, "auto") && !strings.EqualFold(req, "copilot-auto") {
+		return req
+	}
+	return firstNonEmptyStr(resp, req, "unknown")
 }
 
 // unused sql import guard when needed

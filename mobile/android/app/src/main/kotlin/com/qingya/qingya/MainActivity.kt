@@ -229,10 +229,38 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestHighRefreshRate()
         ensureNotificationPermission(requestIfNeeded = true)
         ensureMonitorFromDisk("onCreate")
         handleUpdateInstallIntent(intent)
         handleNotificationOpenIntent(intent)
+    }
+
+    /// 优先申请当前分辨率下的最高屏幕刷新率（90/120/144Hz），避免高刷安卓机型默认锁 60Hz。
+    private fun requestHighRefreshRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        runCatching {
+            val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+            val active = currentDisplay.mode
+            val best = currentDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == active.physicalWidth &&
+                        it.physicalHeight == active.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate } ?: return
+            if (best.modeId != window.attributes.preferredDisplayModeId &&
+                best.refreshRate > active.refreshRate + 0.5f
+            ) {
+                val lp = window.attributes
+                lp.preferredDisplayModeId = best.modeId
+                window.attributes = lp
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

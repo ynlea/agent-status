@@ -345,16 +345,18 @@ func extractTimingPatchFromRecord(rec, attrs map[string]interface{}, agent strin
 	}
 	// 过滤掉明显无关的 span（例如纯文件系统/工具执行），除非带有 LLM 模型、词元或首字计时字段。
 	name := strings.ToLower(firstNonEmptyStr(strField(rec, "name"), strField(attrs, "event.name"), strField(rec, "event")))
+	reqModel := strField(attrs, "gen_ai.request.model")
+	respModel := firstNonEmptyStr(strField(attrs, "gen_ai.response.model"), strField(attrs, "response_model"))
 	model := firstNonEmptyStr(
-		strField(attrs, "gen_ai.response.model"),
-		strField(attrs, "gen_ai.request.model"),
+		reqModel,
+		respModel,
 		strField(attrs, "model"),
 		strField(rec, "model"),
 	)
 	inTok := maxZero(firstInt64Field(attrs, "gen_ai.usage.input_tokens", "input_tokens", "input_token_count", "prompt_tokens"))
 	outTok := maxZero(firstInt64Field(attrs, "gen_ai.usage.output_tokens", "output_tokens", "output_token_count", "completion_tokens"))
 	durMs, ttftMs, streamMs, at := extractOtelTimingFromMap(rec, attrs)
-	if durMs == 0 && ttftMs == 0 && streamMs == 0 {
+	if durMs == 0 && ttftMs == 0 && streamMs == 0 && respModel == "" {
 		return apitypes.UsageTimingPatch{}, false
 	}
 	isLLMEvent := model != "" || inTok > 0 || outTok > 0 || ttftMs > 0 ||
@@ -380,15 +382,16 @@ func extractTimingPatchFromRecord(rec, attrs map[string]interface{}, agent strin
 		strField(rec, "session_id"),
 	)
 	return apitypes.UsageTimingPatch{
-		Agent:        strings.ToLower(strings.TrimSpace(agent)),
-		Model:        model,
-		SessionID:    sid,
-		OccurredAt:   at.UTC(),
-		InputTokens:  inTok,
-		OutputTokens: outTok,
-		DurationMs:   durMs,
-		TTFTMs:       ttftMs,
-		StreamingMs:  streamMs,
+		Agent:         strings.ToLower(strings.TrimSpace(agent)),
+		Model:         model,
+		ResponseModel: respModel,
+		SessionID:     sid,
+		OccurredAt:    at.UTC(),
+		InputTokens:   inTok,
+		OutputTokens:  outTok,
+		DurationMs:    durMs,
+		TTFTMs:        ttftMs,
+		StreamingMs:   streamMs,
 	}, true
 }
 
@@ -621,7 +624,8 @@ func bindTimingPatchesToEvents(events []apitypes.UsageEvent, patches []apitypes.
 			}
 			canFill := (ev.DurationMs == 0 && p.DurationMs > 0) ||
 				(ev.TTFTMs == 0 && p.TTFTMs > 0) ||
-				(ev.StreamingMs == 0 && p.StreamingMs > 0)
+				(ev.StreamingMs == 0 && p.StreamingMs > 0) ||
+				(ev.ResponseModel == "" && p.ResponseModel != "")
 			if !canFill {
 				continue
 			}
@@ -635,14 +639,18 @@ func bindTimingPatchesToEvents(events []apitypes.UsageEvent, patches []apitypes.
 			if p.SessionID != "" && ev.SessionID != "" && p.SessionID != ev.SessionID {
 				continue
 			}
-			if p.Model != "" && ev.Model != "" && !otelModelsCompatible(p.Model, ev.Model) {
+			modelMatch := (p.Model == "" && p.ResponseModel == "") || ev.Model == "" ||
+				(p.Model != "" && otelModelsCompatible(p.Model, ev.Model)) ||
+				(p.ResponseModel != "" && otelModelsCompatible(p.ResponseModel, ev.Model))
+			if !modelMatch {
 				continue
 			}
 			score := 100
 			if p.SessionID != "" && ev.SessionID == p.SessionID {
 				score += 500
 			}
-			if p.Model != "" && strings.EqualFold(p.Model, ev.Model) {
+			if (p.Model != "" && strings.EqualFold(p.Model, ev.Model)) ||
+				(p.ResponseModel != "" && strings.EqualFold(p.ResponseModel, ev.Model)) {
 				score += 300
 			}
 			effOut := ev.OutputTokens + ev.ReasoningTokens
@@ -680,6 +688,9 @@ func bindTimingPatchesToEvents(events []apitypes.UsageEvent, patches []apitypes.
 			}
 			if ev.StreamingMs == 0 && p.StreamingMs > 0 {
 				ev.StreamingMs = p.StreamingMs
+			}
+			if ev.ResponseModel == "" && p.ResponseModel != "" {
+				ev.ResponseModel = p.ResponseModel
 			}
 		} else {
 			remaining = append(remaining, p)

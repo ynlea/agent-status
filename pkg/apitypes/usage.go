@@ -9,6 +9,7 @@ type UsageEvent struct {
 	MachineID          string    `json:"machine_id,omitempty"`
 	Agent              string    `json:"agent"` // canonical agent slug, e.g. claude | codex | pi | opencode | ...
 	Model              string    `json:"model,omitempty"`
+	ResponseModel      string    `json:"response_model,omitempty"`
 	SessionID          string    `json:"session_id,omitempty"`
 	ParentSessionID    string    `json:"parent_session_id,omitempty"`
 	SessionTitle       string    `json:"session_title,omitempty"`
@@ -29,9 +30,10 @@ type UsageEvent struct {
 
 // UsageTimingPatch 仅用于将可选本地 OTel 遥测的计时字段绑定回填到既有调用记录，绝不新增扣费事件。
 type UsageTimingPatch struct {
-	Agent        string    `json:"agent"`
-	Model        string    `json:"model,omitempty"`
-	SessionID    string    `json:"session_id,omitempty"`
+	Agent         string    `json:"agent"`
+	Model         string    `json:"model,omitempty"`
+	ResponseModel string    `json:"response_model,omitempty"`
+	SessionID     string    `json:"session_id,omitempty"`
 	OccurredAt   time.Time `json:"occurred_at"`
 	InputTokens  int64     `json:"input_tokens,omitempty"`
 	OutputTokens int64     `json:"output_tokens,omitempty"`
@@ -291,6 +293,7 @@ type UsageEventItem struct {
 	MachineName        string    `json:"machine_name"`
 	Agent              string    `json:"agent"`
 	Model              string    `json:"model"`
+	ResponseModel      string    `json:"response_model,omitempty"`
 	SessionID          string    `json:"session_id,omitempty"`
 	ParentSessionID    string    `json:"parent_session_id,omitempty"`
 	SessionTitle       string    `json:"session_title,omitempty"`

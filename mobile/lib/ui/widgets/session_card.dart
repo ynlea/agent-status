@@ -31,7 +31,26 @@ class SessionCard extends StatefulWidget {
 }
 
 class _SessionCardState extends State<SessionCard> {
-  bool _hovered = false;
+  final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
+
+  @override
+  void dispose() {
+    _hovered.dispose();
+    super.dispose();
+  }
+
+  void _setHovered(bool next) {
+    if (_hovered.value == next) return;
+    if (next) {
+      // 滚轮滚动经过卡片时不触发悬停高亮重绘，保持滑动顺滑。
+      final scrollable = Scrollable.maybeOf(context);
+      if (scrollable != null &&
+          scrollable.position.isScrollingNotifier.value) {
+        return;
+      }
+    }
+    _hovered.value = next;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -58,245 +77,251 @@ class _SessionCardState extends State<SessionCard> {
     final baseBg = isUrgent
         ? Color.lerp(c.card, c.confirm, c.isDark ? 0.08 : 0.035)!
         : c.card;
-    final borderColor = widget.selected
+    final idleBorderColor = widget.selected
         ? c.primary
-        : _hovered
-            ? (isLive
-                ? stateColor.withValues(alpha: c.isDark ? 0.42 : 0.34)
-                : c.border)
-            : (isUrgent
-                ? stateColor.withValues(alpha: c.isDark ? 0.36 : 0.28)
-                : c.hairline);
+        : (isUrgent
+            ? stateColor.withValues(alpha: c.isDark ? 0.36 : 0.28)
+            : c.hairline);
+    final hoverBorderColor = widget.selected
+        ? c.primary
+        : (isLive
+            ? stateColor.withValues(alpha: c.isDark ? 0.42 : 0.34)
+            : c.border);
+    final gradient = isLive
+        ? LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            stops: const [0.0, 0.42, 1.0],
+            colors: [
+              Color.lerp(
+                baseBg,
+                stateColor,
+                c.isDark
+                    ? (isUrgent ? 0.13 : 0.08)
+                    : (isUrgent ? 0.065 : 0.04),
+              )!,
+              baseBg,
+              baseBg,
+            ],
+          )
+        : null;
 
     final accentWidth = isUrgent ? 3.0 : 2.5;
     final padH = widget.compact ? 12.0 : 14.0;
     final padV = widget.compact ? 10.0 : 12.0;
 
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: QingyaTapScale(
+    final cardContent = Material(
+      color: Colors.transparent,
+      child: InkWell(
+        hoverColor: c.surfaceSubtle.withValues(alpha: 0.36),
         onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-          decoration: BoxDecoration(
-            color: baseBg,
-            gradient: isLive
-                ? LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    stops: const [0.0, 0.42, 1.0],
-                    colors: [
-                      Color.lerp(
-                        baseBg,
-                        stateColor,
-                        c.isDark
-                            ? (isUrgent ? 0.13 : 0.08)
-                            : (isUrgent ? 0.065 : 0.04),
-                      )!,
-                      baseBg,
-                      baseBg,
-                    ],
-                  )
-                : null,
-            borderRadius: BorderRadius.circular(QingyaRadius.md),
-            border: Border.all(
-              color: borderColor,
-              width: widget.selected ? 1.4 : 1.0,
-            ),
-            boxShadow: c.cardShadow,
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-              hoverColor: c.surfaceSubtle.withValues(alpha: 0.36),
-              onTap: widget.onTap,
-              child: Stack(
-                children: [
-                  // 左侧极克制状态色条（不占正文字宽，远看一眼辨清状态）
-                  Positioned(
-                    left: 0,
-                    top: 10,
-                    bottom: 10,
-                    child: Container(
-                      width: accentWidth,
-                      decoration: BoxDecoration(
-                        color: stateColor.withValues(
-                          alpha: isLive ? 0.90 : 0.55,
-                        ),
-                        borderRadius: const BorderRadius.horizontal(
-                          right: Radius.circular(3),
-                        ),
-                      ),
-                    ),
+        child: Stack(
+          children: [
+            // 左侧极克制状态色条（不占正文字宽，远看一眼辨清状态）
+            Positioned(
+              left: 0,
+              top: 10,
+              bottom: 10,
+              child: Container(
+                width: accentWidth,
+                decoration: BoxDecoration(
+                  color: stateColor.withValues(
+                    alpha: isLive ? 0.90 : 0.55,
                   ),
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(padH + 2, padV, padH, padV - 1),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            // 第一层：轻状态指示 + 渠道标 + 相对时间
-                            Row(
-                              children: [
-                                _SessionStateDotLabel(
-                                  state: session.state,
-                                  color: stateColor,
-                                  animate: isLive,
-                                ),
-                                Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 7,
-                                  ),
-                                  child: Text(
-                                    '·',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: c.textTertiary,
-                                      height: 1.0,
-                                    ),
-                                  ),
-                                ),
-                                Expanded(
-                                  child: AgentBadge(
-                                    agent: session.agent,
-                                    compact: true,
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Text(
-                                  formatRelativeTime(
-                                    session.updatedAt,
-                                    empty: '刚刚',
-                                  ),
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: c.textTertiary,
-                                    fontFeatures: kTabularFigures,
-                                  ),
-                                ),
-                              ],
+                  borderRadius: const BorderRadius.horizontal(
+                    right: Radius.circular(3),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: EdgeInsets.fromLTRB(padH + 2, padV, padH, padV - 1),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      // 第一层：轻状态指示 + 渠道标 + 相对时间
+                      Row(
+                        children: [
+                          _SessionStateDotLabel(
+                            state: session.state,
+                            color: stateColor,
+                            animate: isLive,
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
                             ),
-                            if (hasUrgentReason) ...[
-                              const SizedBox(height: 6),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: c.confirmSoft,
-                                  borderRadius:
-                                      BorderRadius.circular(QingyaRadius.xs),
-                                ),
-                                child: Text(
-                                  session.attentionReason.trim(),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: c.confirm,
-                                  ),
-                                ),
-                              ),
-                            ],
-                            SizedBox(height: widget.compact ? 6 : 8),
-                            // 第二层：标题做视觉重心 + 项目/设备紧贴其下
-                            Text(
-                              session.title,
-                              maxLines: (widget.compact || hasUrgentReason)
-                                  ? 1
-                                  : 2,
-                              overflow: TextOverflow.ellipsis,
+                            child: Text(
+                              '·',
                               style: TextStyle(
-                                fontSize: widget.compact ? 14 : 14.5,
-                                fontWeight: FontWeight.w600,
-                                color: c.textPrimary,
-                                height: 1.32,
-                                letterSpacing: -0.1,
+                                fontSize: 12,
+                                color: c.textTertiary,
+                                height: 1.0,
                               ),
                             ),
-                            if (metaSubtitle.isNotEmpty) ...[
-                              const SizedBox(height: 3),
-                              Text(
-                                metaSubtitle,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: c.textSecondary,
-                                  height: 1.3,
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                        SizedBox(height: widget.compact ? 9 : 11),
-                        // 第三层：细分隔线托住轻量化指标行与进入箭头
-                        Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              height: 0.7,
-                              color: c.divider.withValues(alpha: 0.72),
+                          ),
+                          Expanded(
+                            child: AgentBadge(
+                              agent: session.agent,
+                              compact: true,
                             ),
-                            const SizedBox(height: 8),
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.center,
-                              children: [
-                                Expanded(
-                                  child: Wrap(
-                                    spacing: 12,
-                                    runSpacing: 4,
-                                    crossAxisAlignment:
-                                        WrapCrossAlignment.center,
-                                    children: [
-                                      _MetaTag(
-                                        icon: Icons.schedule_rounded,
-                                        label: formatDurationShort(
-                                          session.startedAt,
-                                        ),
-                                      ),
-                                      if ((session.realUsage ?? 0) > 0)
-                                        _MetaTag(
-                                          icon: Icons.toll_rounded,
-                                          label: formatTokens(session.realUsage),
-                                        ),
-                                      if (widget.subagentCount > 0)
-                                        _MetaTag(
-                                          icon: Icons.account_tree_outlined,
-                                          label: '${widget.subagentCount} 子会话',
-                                          accent: c.primary,
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                                if (widget.onTap != null)
-                                  Icon(
-                                    Icons.chevron_right_rounded,
-                                    size: 16,
-                                    color: _hovered
-                                        ? c.textSecondary
-                                        : c.textTertiary,
-                                  ),
-                              ],
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            formatRelativeTime(
+                              session.updatedAt,
+                              empty: '刚刚',
                             ),
-                          ],
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.textTertiary,
+                              fontFeatures: kTabularFigures,
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (hasUrgentReason) ...[
+                        const SizedBox(height: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: c.confirmSoft,
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.xs),
+                          ),
+                          child: Text(
+                            session.attentionReason.trim(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: c.confirm,
+                            ),
+                          ),
                         ),
                       ],
-                    ),
+                      SizedBox(height: widget.compact ? 6 : 8),
+                      // 第二层：标题做视觉重心 + 项目/设备紧贴其下
+                      Text(
+                        session.title,
+                        maxLines: (widget.compact || hasUrgentReason) ? 1 : 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: widget.compact ? 14 : 14.5,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                          height: 1.32,
+                          letterSpacing: -0.1,
+                        ),
+                      ),
+                      if (metaSubtitle.isNotEmpty) ...[
+                        const SizedBox(height: 3),
+                        Text(
+                          metaSubtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: c.textSecondary,
+                            height: 1.3,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  SizedBox(height: widget.compact ? 9 : 11),
+                  // 第三层：细分隔线托住轻量化指标行与进入箭头
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        height: 0.7,
+                        color: c.divider.withValues(alpha: 0.72),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          Expanded(
+                            child: Wrap(
+                              spacing: 12,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                _MetaTag(
+                                  icon: Icons.schedule_rounded,
+                                  label: formatDurationShort(
+                                    session.startedAt,
+                                  ),
+                                ),
+                                if ((session.realUsage ?? 0) > 0)
+                                  _MetaTag(
+                                    icon: Icons.toll_rounded,
+                                    label: formatTokens(session.realUsage),
+                                  ),
+                                if (widget.subagentCount > 0)
+                                  _MetaTag(
+                                    icon: Icons.account_tree_outlined,
+                                    label: '${widget.subagentCount} 子会话',
+                                    accent: c.primary,
+                                  ),
+                              ],
+                            ),
+                          ),
+                          if (widget.onTap != null)
+                            ValueListenableBuilder<bool>(
+                              valueListenable: _hovered,
+                              builder: (_, hovered, __) => Icon(
+                                Icons.chevron_right_rounded,
+                                size: 16,
+                                color: hovered
+                                    ? c.textSecondary
+                                    : c.textTertiary,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
                   ),
                 ],
               ),
             ),
+          ],
+        ),
+      ),
+    );
+
+    return MouseRegion(
+      onEnter: (_) => _setHovered(true),
+      onExit: (_) => _setHovered(false),
+      child: QingyaTapScale(
+        onTap: widget.onTap,
+        child: ValueListenableBuilder<bool>(
+          valueListenable: _hovered,
+          child: cardContent,
+          builder: (_, hovered, child) => Container(
+            decoration: BoxDecoration(
+              color: baseBg,
+              gradient: gradient,
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
+              border: Border.all(
+                color: hovered ? hoverBorderColor : idleBorderColor,
+                width: widget.selected ? 1.4 : 1.0,
+              ),
+              boxShadow: c.cardShadow,
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: child,
           ),
         ),
       ),

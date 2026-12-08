@@ -204,6 +204,7 @@ CREATE TABLE IF NOT EXISTS session_projects (
 		{"usage_events", "ttft_ms INTEGER NOT NULL DEFAULT 0"},
 		{"usage_events", "streaming_ms INTEGER NOT NULL DEFAULT 0"},
 		{"usage_events", "is_turn_start INTEGER NOT NULL DEFAULT 0"},
+		{"usage_events", "response_model TEXT NOT NULL DEFAULT ''"},
 		// 扩展模型价表列：1h 缓存写、长上下文阶梯价及模型目录元数据。
 		{"model_prices", "cache_write_1h_per_mtok REAL NOT NULL DEFAULT 0"},
 		{"model_prices", "long_ctx_threshold INTEGER NOT NULL DEFAULT 0"},
@@ -617,11 +618,11 @@ ON CONFLICT(machine_id) DO UPDATE SET
 		}
 		res, err := tx.Exec(`
 INSERT OR IGNORE INTO usage_events(
-  dedupe_key, machine_id, agent, model, session_id, parent_session_id, occurred_at,
+  dedupe_key, machine_id, agent, model, response_model, session_id, parent_session_id, occurred_at,
   input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_write_1h_tokens,
   cache_hit_tokens, reported_cost_usd, prompt_tier, duration_ms, ttft_ms, streaming_ms, is_turn_start, created_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-`, e.DedupeKey, e.MachineID, e.Agent, e.Model, e.SessionID, e.ParentSessionID, formatSQLiteTime(e.OccurredAt),
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+`, e.DedupeKey, e.MachineID, e.Agent, e.Model, e.ResponseModel, e.SessionID, e.ParentSessionID, formatSQLiteTime(e.OccurredAt),
 			e.InputTokens, e.OutputTokens, e.ReasoningTokens, e.CacheWriteTokens, e.CacheWrite1hTokens,
 			e.CacheHitTokens, repCost, tier, e.DurationMs, e.TTFTMs, e.StreamingMs, isTurn, formatSQLiteTime(now))
 		if err != nil {
@@ -631,15 +632,19 @@ INSERT OR IGNORE INTO usage_events(
 		changedRow := n > 0
 		if !changedRow {
 			// 重复 dedupe_key：读取既有记录并用 mergeTimingTriple 保持回填三元组内部自洽（绝不写出 ttft_ms > duration_ms）。
-			var oldModel, oldParent string
+			var oldModel, oldRespModel, oldParent string
 			var oldRep float64
 			var oldDur, oldTTFT, oldStream int64
 			if qErr := tx.QueryRow(`
-SELECT model, COALESCE(parent_session_id,''), reported_cost_usd, duration_ms, ttft_ms, streaming_ms
-FROM usage_events WHERE dedupe_key = ?`, e.DedupeKey).Scan(&oldModel, &oldParent, &oldRep, &oldDur, &oldTTFT, &oldStream); qErr == nil {
+SELECT model, COALESCE(response_model,''), COALESCE(parent_session_id,''), reported_cost_usd, duration_ms, ttft_ms, streaming_ms
+FROM usage_events WHERE dedupe_key = ?`, e.DedupeKey).Scan(&oldModel, &oldRespModel, &oldParent, &oldRep, &oldDur, &oldTTFT, &oldStream); qErr == nil {
 				newModel := oldModel
 				if isUnknownUsageModel(oldModel) && !isUnknownUsageModel(e.Model) {
 					newModel = e.Model
+				}
+				newRespModel := oldRespModel
+				if e.ResponseModel != "" && oldRespModel != e.ResponseModel {
+					newRespModel = e.ResponseModel
 				}
 				newParent := oldParent
 				if oldParent == "" && e.ParentSessionID != "" {
@@ -653,12 +658,12 @@ FROM usage_events WHERE dedupe_key = ?`, e.DedupeKey).Scan(&oldModel, &oldParent
 					oldDur, oldTTFT, oldStream,
 					e.DurationMs, e.TTFTMs, e.StreamingMs,
 				)
-				if newModel != oldModel || newParent != oldParent || newRep != oldRep || timingChanged {
+				if newModel != oldModel || newRespModel != oldRespModel || newParent != oldParent || newRep != oldRep || timingChanged {
 					if uRes, uErr := tx.Exec(`
 UPDATE usage_events
-SET model = ?, parent_session_id = ?, reported_cost_usd = ?, duration_ms = ?, ttft_ms = ?, streaming_ms = ?
+SET model = ?, response_model = ?, parent_session_id = ?, reported_cost_usd = ?, duration_ms = ?, ttft_ms = ?, streaming_ms = ?
 WHERE dedupe_key = ?`,
-						newModel, newParent, newRep, newDur, newTTFT, newStream, e.DedupeKey); uErr == nil {
+						newModel, newRespModel, newParent, newRep, newDur, newTTFT, newStream, e.DedupeKey); uErr == nil {
 						if un, _ := uRes.RowsAffected(); un > 0 {
 							changedRow = true
 						}
@@ -692,21 +697,21 @@ WHERE dedupe_key = ?`,
 			pWhere, pArgs = appendTimeBoundLower(pWhere, pArgs, "occurred_at", patch.OccurredAt.UTC().Add(-timingPatchMatchWindow))
 			pWhere, pArgs = appendTimeBoundUpper(pWhere, pArgs, "occurred_at", patch.OccurredAt.UTC().Add(timingPatchMatchWindow))
 			rows, qErr := tx.Query(`
-SELECT dedupe_key, model, session_id, parent_session_id, occurred_at, output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
+SELECT dedupe_key, model, COALESCE(response_model,''), session_id, parent_session_id, occurred_at, output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
 FROM usage_events
 WHERE `+strings.Join(pWhere, " AND "), pArgs...)
 			if qErr != nil {
 				continue
 			}
-			var bestKey, bestSID, bestParent string
+			var bestKey, bestRespModel, bestSID, bestParent string
 			var bestOcc time.Time
 			var bestDur, bestTTFT, bestStream int64
 			bestScore := -1
 			bestDiff := int64(1<<62 - 1)
 			for rows.Next() {
-				var dk, model, sid, parent, occRaw string
+				var dk, model, respModel, sid, parent, occRaw string
 				var outTok, reasonTok, durMs, ttftMs, streamMs int64
-				if err := rows.Scan(&dk, &model, &sid, &parent, &occRaw, &outTok, &reasonTok, &durMs, &ttftMs, &streamMs); err != nil {
+				if err := rows.Scan(&dk, &model, &respModel, &sid, &parent, &occRaw, &outTok, &reasonTok, &durMs, &ttftMs, &streamMs); err != nil {
 					continue
 				}
 				occ, err := parseSQLiteTime(occRaw)
@@ -714,7 +719,7 @@ WHERE `+strings.Join(pWhere, " AND "), pArgs...)
 					continue
 				}
 				sc, diffMs := scoreTimingPatchCandidate(
-					patch, model, sid, occ, outTok, reasonTok, durMs, ttftMs, streamMs,
+					patch, model, respModel, sid, occ, outTok, reasonTok, durMs, ttftMs, streamMs,
 				)
 				if sc < 0 {
 					continue
@@ -723,6 +728,7 @@ WHERE `+strings.Join(pWhere, " AND "), pArgs...)
 					bestScore = sc
 					bestDiff = diffMs
 					bestKey = dk
+					bestRespModel = respModel
 					bestSID = sid
 					bestParent = parent
 					bestOcc = occ
@@ -739,13 +745,18 @@ WHERE `+strings.Join(pWhere, " AND "), pArgs...)
 				bestDur, bestTTFT, bestStream,
 				patch.DurationMs, patch.TTFTMs, patch.StreamingMs,
 			)
+			newRespModel := bestRespModel
+			if bestRespModel == "" && patch.ResponseModel != "" {
+				newRespModel = patch.ResponseModel
+				changed = true
+			}
 			if !changed {
 				continue
 			}
 			res, uErr := tx.Exec(`
 UPDATE usage_events
-SET duration_ms = ?, ttft_ms = ?, streaming_ms = ?
-WHERE dedupe_key = ?`, newDur, newTTFT, newStream, bestKey)
+SET duration_ms = ?, ttft_ms = ?, streaming_ms = ?, response_model = ?
+WHERE dedupe_key = ?`, newDur, newTTFT, newStream, newRespModel, bestKey)
 			if uErr != nil {
 				continue
 			}

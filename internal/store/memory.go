@@ -48,6 +48,7 @@ type Memory struct {
 	contextSnapshots map[sessionKey]apitypes.SessionContextBreakdown
 	sproutProfile    apitypes.SproutProfile
 	sproutNotes      map[string]apitypes.SproutDayNote
+	sproutDraws      map[string]apitypes.SproutDayDraw
 }
 
 func NewMemory(maxHistory int) *Memory {
@@ -70,6 +71,7 @@ func NewMemory(maxHistory int) *Memory {
 		contextSnapshots: make(map[sessionKey]apitypes.SessionContextBreakdown),
 		sproutProfile:    apitypes.SproutProfile{EquippedPot: "terracotta"},
 		sproutNotes:      make(map[string]apitypes.SproutDayNote),
+		sproutDraws:      make(map[string]apitypes.SproutDayDraw),
 	}
 	for _, p := range bundledPublicPrices {
 		m.prices.upsert(p, SourceBundled)
@@ -471,6 +473,10 @@ func (m *Memory) ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, du
 				old.Model = e.Model
 				updated = true
 			}
+			if e.ResponseModel != "" && old.ResponseModel != e.ResponseModel {
+				old.ResponseModel = e.ResponseModel
+				updated = true
+			}
 			if old.ParentSessionID == "" && e.ParentSessionID != "" {
 				old.ParentSessionID = e.ParentSessionID
 				updated = true
@@ -512,7 +518,7 @@ func (m *Memory) ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, du
 				continue
 			}
 			sc, diffMs := scoreTimingPatchCandidate(
-				patch, ev.Model, ev.SessionID, ev.OccurredAt,
+				patch, ev.Model, ev.ResponseModel, ev.SessionID, ev.OccurredAt,
 				ev.OutputTokens, ev.ReasoningTokens, ev.DurationMs, ev.TTFTMs, ev.StreamingMs,
 			)
 			if sc < 0 {
@@ -528,13 +534,20 @@ func (m *Memory) ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, du
 			continue
 		}
 		ev := m.usage[bestKey]
-		if dur, ttft, stream, updated := mergeTimingTriple(
+		dur, ttft, stream, updated := mergeTimingTriple(
 			ev.DurationMs, ev.TTFTMs, ev.StreamingMs,
 			patch.DurationMs, patch.TTFTMs, patch.StreamingMs,
-		); updated {
+		)
+		if updated {
 			ev.DurationMs = dur
 			ev.TTFTMs = ttft
 			ev.StreamingMs = stream
+		}
+		if ev.ResponseModel == "" && patch.ResponseModel != "" {
+			ev.ResponseModel = patch.ResponseModel
+			updated = true
+		}
+		if updated {
 			m.usage[bestKey] = ev
 			accepted++
 		}

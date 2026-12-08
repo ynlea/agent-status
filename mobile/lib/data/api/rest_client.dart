@@ -647,15 +647,18 @@ class RestClient {
     );
   }
 
-  /// 保存指定日期的轻芽开发手记或当日采撷标记。
-  Future<({String day, String note, String harvestedAt})> upsertSproutDayNote(
+  /// 保存指定日期的轻芽开发手记、当日采撷标记或花架置顶状态。
+  Future<({String day, String note, String harvestedAt, bool pinned})>
+      upsertSproutDayNote(
     String day, {
     String? note,
     bool? harvest,
+    bool? pinned,
   }) async {
     final payload = <String, dynamic>{
       if (note != null) 'note': note,
       if (harvest != null) 'harvest': harvest,
+      if (pinned != null) 'pinned': pinned,
     };
     final res = await http
         .put(
@@ -673,6 +676,51 @@ class RestClient {
       day: '${body['day'] ?? day}',
       note: '${body['note'] ?? ''}',
       harvestedAt: '${body['harvested_at'] ?? ''}',
+      pinned: body['pinned'] == true,
+    );
+  }
+
+  /// 抽取今日满 260 分后的随机花朵（含 10 抽典藏保底推进）。
+  Future<SproutDrawResult> drawTodaySprout() async {
+    final tzMin = DateTime.now().timeZoneOffset.inMinutes;
+    final uri = _u('/api/v1/sprout/draw').replace(
+      queryParameters: {'tz_offset_min': '$tzMin'},
+    );
+    final res = await http
+        .post(
+          uri,
+          headers: {
+            ..._headers,
+            'Content-Type': 'application/json',
+          },
+          body: '{}',
+        )
+        .timeout(const Duration(seconds: 20));
+    _ensureOk(res);
+    return SproutDrawResult.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
+  }
+
+  /// 重置温室历史记录并从今日重新起算（保留所有底层用量与会话统计）。
+  Future<SproutGardenSnapshot> resetSproutGarden() async {
+    final tzMin = DateTime.now().timeZoneOffset.inMinutes;
+    final uri = _u('/api/v1/sprout/reset').replace(
+      queryParameters: {'tz_offset_min': '$tzMin'},
+    );
+    final res = await http
+        .post(
+          uri,
+          headers: {
+            ..._headers,
+            'Content-Type': 'application/json',
+          },
+          body: '{}',
+        )
+        .timeout(const Duration(seconds: 20));
+    _ensureOk(res);
+    return SproutGardenSnapshot.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
     );
   }
 

@@ -62,7 +62,7 @@ func normalizeUsageEventsLimit(limit int) int {
 // buildUsageEventItem 计算单次调用的真实用量、缓存命中率、缓存节省、阶梯费用与速度指标，保证口径与聚合统计完全一致。
 func buildUsageEventItem(
 	lookup PriceLookup,
-	dedupeKey, machineID, machineName, agent, model, sessionID, parentSessionID, sessionTitle, cwd string,
+	dedupeKey, machineID, machineName, agent, model, responseModel, sessionID, parentSessionID, sessionTitle, cwd string,
 	occurredAt time.Time,
 	in, out, reason, cw, cw1h, ch int64,
 	reportedCost float64,
@@ -102,6 +102,7 @@ func buildUsageEventItem(
 		MachineName:        machineName,
 		Agent:              agent,
 		Model:              model,
+		ResponseModel:      strings.TrimSpace(responseModel),
 		SessionID:          sessionID,
 		ParentSessionID:    parentSessionID,
 		SessionTitle:       fallbackEventTitle(sessionTitle, cwd),
@@ -185,6 +186,7 @@ func (s *SQLiteStore) ListUsageEvents(q apitypes.UsageEventsQuery) (apitypes.Usa
 		like := "%" + kw + "%"
 		baseWhere = append(baseWhere, `(
   LOWER(e.model) LIKE ?
+  OR LOWER(COALESCE(e.response_model,'')) LIKE ?
   OR LOWER(e.agent) LIKE ?
   OR LOWER(COALESCE(e.session_id,'')) LIKE ?
   OR LOWER(e.dedupe_key) LIKE ?
@@ -194,7 +196,7 @@ func (s *SQLiteStore) ListUsageEvents(q apitypes.UsageEventsQuery) (apitypes.Usa
   OR LOWER(COALESCE(ss.display_name,'')) LIKE ?
   OR LOWER(COALESCE(ss.cwd,'')) LIKE ?
 )`)
-		baseArgs = append(baseArgs, like, like, like, like, like, like, like, like, like)
+		baseArgs = append(baseArgs, like, like, like, like, like, like, like, like, like, like)
 	}
 
 	joinClause := `
@@ -285,7 +287,7 @@ GROUP BY e.model, e.prompt_tier, has_rep`
 		listSQL = `
 SELECT e.dedupe_key, e.machine_id,
        COALESCE(NULLIF(m.machine_name,''), NULLIF(sp.machine_name,''), NULLIF(ss.machine_name,''), e.machine_id),
-       e.agent, e.model, COALESCE(e.session_id,''), COALESCE(e.parent_session_id,''),
+       e.agent, e.model, COALESCE(e.response_model,''), COALESCE(e.session_id,''), COALESCE(e.parent_session_id,''),
        COALESCE(NULLIF(sp.display_name,''), NULLIF(ss.display_name,''), ''),
        COALESCE(NULLIF(sp.cwd,''), NULLIF(ss.cwd,''), ''),
        e.occurred_at, e.input_tokens, e.output_tokens, e.reasoning_tokens,
@@ -299,14 +301,14 @@ LIMIT ?`
 		listSQL = `
 SELECT e.dedupe_key, e.machine_id,
        COALESCE(NULLIF(m.machine_name,''), NULLIF(sp.machine_name,''), NULLIF(ss.machine_name,''), e.machine_id),
-       e.agent, e.model, COALESCE(e.session_id,''), COALESCE(e.parent_session_id,''),
+       e.agent, e.model, COALESCE(e.response_model,''), COALESCE(e.session_id,''), COALESCE(e.parent_session_id,''),
        COALESCE(NULLIF(sp.display_name,''), NULLIF(ss.display_name,''), ''),
        COALESCE(NULLIF(sp.cwd,''), NULLIF(ss.cwd,''), ''),
        e.occurred_at, e.input_tokens, e.output_tokens, e.reasoning_tokens,
        e.cache_write_tokens, e.cache_write_1h_tokens, e.cache_hit_tokens,
        e.reported_cost_usd, e.prompt_tier, e.duration_ms, e.ttft_ms, e.streaming_ms, e.is_turn_start
 FROM (
-  SELECT dedupe_key, machine_id, agent, model, session_id, parent_session_id,
+  SELECT dedupe_key, machine_id, agent, model, response_model, session_id, parent_session_id,
          occurred_at, input_tokens, output_tokens, reasoning_tokens,
          cache_write_tokens, cache_write_1h_tokens, cache_hit_tokens,
          reported_cost_usd, prompt_tier, duration_ms, ttft_ms, streaming_ms, is_turn_start
@@ -334,12 +336,12 @@ ORDER BY e.occurred_at DESC, e.dedupe_key DESC`
 	}
 	collected := make([]scannedEvent, 0, limit+1)
 	for rows.Next() {
-		var dedupeKey, machineID, machineName, agent, model, sessionID, parentSID, title, cwd, atRaw string
+		var dedupeKey, machineID, machineName, agent, model, responseModel, sessionID, parentSID, title, cwd, atRaw string
 		var in, outn, reason, cw, cw1h, ch, durMs, ttftMs, streamMs int64
 		var repCost float64
 		var promptTier, isTurn int
 		if err := rows.Scan(
-			&dedupeKey, &machineID, &machineName, &agent, &model,
+			&dedupeKey, &machineID, &machineName, &agent, &model, &responseModel,
 			&sessionID, &parentSID, &title, &cwd, &atRaw,
 			&in, &outn, &reason, &cw, &cw1h, &ch,
 			&repCost, &promptTier, &durMs, &ttftMs, &streamMs, &isTurn,
@@ -352,7 +354,7 @@ ORDER BY e.occurred_at DESC, e.dedupe_key DESC`
 		}
 		it := buildUsageEventItem(
 			s.LookupModelPrice,
-			dedupeKey, machineID, machineName, agent, model, sessionID, parentSID, title, cwd,
+			dedupeKey, machineID, machineName, agent, model, responseModel, sessionID, parentSID, title, cwd,
 			at.UTC(), in, outn, reason, cw, cw1h, ch, repCost, promptTier, durMs, ttftMs, streamMs, isTurn == 1,
 		)
 		collected = append(collected, scannedEvent{item: it, occurredAtRaw: atRaw})
@@ -464,7 +466,7 @@ func (m *Memory) ListUsageEvents(q apitypes.UsageEventsQuery) (apitypes.UsageEve
 
 		if kw != "" {
 			hay := strings.ToLower(
-				e.Model + " " + e.Agent + " " + e.SessionID + " " + e.DedupeKey + " " +
+				e.Model + " " + e.ResponseModel + " " + e.Agent + " " + e.SessionID + " " + e.DedupeKey + " " +
 					machineName + " " + title + " " + cwd,
 			)
 			if !strings.Contains(hay, kw) {
@@ -533,7 +535,7 @@ func (m *Memory) ListUsageEvents(q apitypes.UsageEventsQuery) (apitypes.UsageEve
 		tier := PromptContextTier(c.ev.InputTokens, c.ev.CacheHitTokens, c.ev.CacheWriteTokens)
 		items[i] = buildUsageEventItem(
 			m.LookupModelPrice,
-			c.ev.DedupeKey, c.ev.MachineID, c.machineName, c.ev.Agent, c.ev.Model,
+			c.ev.DedupeKey, c.ev.MachineID, c.machineName, c.ev.Agent, c.ev.Model, c.ev.ResponseModel,
 			c.ev.SessionID, c.ev.ParentSessionID, c.title, c.cwd,
 			c.ev.OccurredAt.UTC(),
 			c.ev.InputTokens, c.ev.OutputTokens, c.ev.ReasoningTokens,

@@ -8,7 +8,7 @@ import (
 	"github.com/ynlea/agent-status/pkg/apitypes"
 )
 
-func (m *Memory) loadSproutDailyRawLocked(tzOffsetMin int) map[string]*sproutDayRaw {
+func (m *Memory) loadSproutDailyRawLocked(tzOffsetMin int, sinceDay string) map[string]*sproutDayRaw {
 	rawByDay := make(map[string]*sproutDayRaw)
 	tzOff := time.Duration(clampTZOffsetMin(tzOffsetMin)) * time.Minute
 
@@ -29,6 +29,9 @@ func (m *Memory) loadSproutDailyRawLocked(tzOffsetMin int) map[string]*sproutDay
 	for _, e := range m.usage {
 		local := e.OccurredAt.UTC().Add(tzOff)
 		dayKey := local.Format("2006-01-02")
+		if sinceDay != "" && dayKey < sinceDay {
+			continue
+		}
 		d := rawByDay[dayKey]
 		if d == nil {
 			d = newSproutDayRaw(dayKey)
@@ -97,12 +100,102 @@ func (m *Memory) SproutGarden(q apitypes.SproutGardenQuery) apitypes.SproutGarde
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	rawByDay := m.loadSproutDailyRawLocked(q.TZOffsetMin)
+	rawByDay := m.loadSproutDailyRawLocked(q.TZOffsetMin, m.sproutProfile.SinceDay)
 	notesCopy := make(map[string]apitypes.SproutDayNote, len(m.sproutNotes))
 	for k, v := range m.sproutNotes {
 		notesCopy[k] = v
 	}
-	return buildSproutGarden(time.Now().UTC(), q, rawByDay, m.sproutProfile, notesCopy)
+	drawsCopy := make(map[string]apitypes.SproutDayDraw, len(m.sproutDraws))
+	for k, v := range m.sproutDraws {
+		drawsCopy[k] = v
+	}
+	return evaluateSproutGarden(time.Now().UTC(), q, rawByDay, m.sproutProfile, notesCopy, drawsCopy).Garden
+}
+
+// DrawTodaySprout 在内存中执行当日抽花与 10 抽保底。
+func (m *Memory) DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := time.Now().UTC()
+	todayStr, _ := localTodayStr(now, tzOffsetMin)
+	rawByDay := m.loadSproutDailyRawLocked(tzOffsetMin, m.sproutProfile.SinceDay)
+	ev := evaluateSproutGarden(
+		now,
+		apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin},
+		rawByDay,
+		m.sproutProfile,
+		m.sproutNotes,
+		m.sproutDraws,
+	)
+	for _, settled := range ev.AutoSettledDraws {
+		m.sproutDraws[settled.Day] = settled
+	}
+	if existing, ok := m.sproutDraws[todayStr]; ok && isKnownSproutVariety(existing.Variety) {
+		return apitypes.SproutDrawResult{
+			Day:        todayStr,
+			Variety:    existing.Variety,
+			IsPity:     existing.IsPity,
+			PityCount:  ev.Garden.Lottery.PityCount,
+			PityTarget: ev.Garden.Lottery.PityTarget,
+			Garden:     ev.Garden,
+		}, nil
+	}
+	if ev.TodayScore < 260 {
+		return apitypes.SproutDrawResult{}, fmt.Errorf(
+			"%w: today's growth score (%d) has not reached 260 yet",
+			ErrSproutInvalidInput,
+			ev.TodayScore,
+		)
+	}
+	variety, isPity := drawSproutVariety(
+		cryptoRandSeed(),
+		ev.PityBeforeToday,
+		ev.UnlockedBeforeNow,
+		ev.RecentBeforeNow,
+		ev.TodayAffinity,
+	)
+	isNew := !ev.UnlockedBeforeNow[variety]
+	m.sproutDraws[todayStr] = apitypes.SproutDayDraw{
+		Day:       todayStr,
+		Variety:   variety,
+		IsPity:    isPity,
+		DrawnAt:   now.Format(time.RFC3339),
+		UpdatedAt: now,
+	}
+	finalEv := evaluateSproutGarden(
+		now,
+		apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin},
+		rawByDay,
+		m.sproutProfile,
+		m.sproutNotes,
+		m.sproutDraws,
+	)
+	return apitypes.SproutDrawResult{
+		Day:          todayStr,
+		Variety:      variety,
+		IsNewVariety: isNew,
+		IsPity:       isPity,
+		PityCount:    finalEv.Garden.Lottery.PityCount,
+		PityTarget:   finalEv.Garden.Lottery.PityTarget,
+		Garden:       finalEv.Garden,
+	}, nil
+}
+
+// ResetSproutGarden 清空内存中的温室记录并将起算日设为今日（保留历史用量事件）。
+func (m *Memory) ResetSproutGarden(tzOffsetMin int) (apitypes.SproutGardenResponse, error) {
+	m.mu.Lock()
+	now := time.Now().UTC()
+	todayStr, _ := localTodayStr(now, tzOffsetMin)
+	m.sproutNotes = make(map[string]apitypes.SproutDayNote)
+	m.sproutDraws = make(map[string]apitypes.SproutDayDraw)
+	m.sproutProfile = apitypes.SproutProfile{
+		EquippedPot: "terracotta",
+		SinceDay:    todayStr,
+		UpdatedAt:   now,
+	}
+	m.mu.Unlock()
+	return m.SproutGarden(apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin}), nil
 }
 
 // UpdateSproutProfile 校验并更新内存中的轻芽装扮配置。
@@ -110,8 +203,15 @@ func (m *Memory) UpdateSproutProfile(req apitypes.SproutProfileUpdateRequest, tz
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	rawByDay := m.loadSproutDailyRawLocked(tzOffsetMin)
-	garden := buildSproutGarden(time.Now().UTC(), apitypes.SproutGardenQuery{Days: 7, TZOffsetMin: tzOffsetMin}, rawByDay, m.sproutProfile, m.sproutNotes)
+	rawByDay := m.loadSproutDailyRawLocked(tzOffsetMin, m.sproutProfile.SinceDay)
+	garden := evaluateSproutGarden(
+		time.Now().UTC(),
+		apitypes.SproutGardenQuery{Days: 7, TZOffsetMin: tzOffsetMin},
+		rawByDay,
+		m.sproutProfile,
+		m.sproutNotes,
+		m.sproutDraws,
+	).Garden
 	next := garden.Profile
 
 	if req.EquippedPot != nil {
@@ -157,7 +257,7 @@ func (m *Memory) UpdateSproutProfile(req apitypes.SproutProfileUpdateRequest, tz
 	return next, nil
 }
 
-// UpsertSproutDayNote 保存指定日期的轻芽开发手记与采撷时间。
+// UpsertSproutDayNote 保存指定日期的轻芽开发手记、收录时间与花架置顶状态。
 func (m *Memory) UpsertSproutDayNote(day string, req apitypes.SproutDayNoteUpdateRequest) (apitypes.SproutDayNote, error) {
 	normDay, err := normalizeSproutDay(day)
 	if err != nil {
@@ -171,6 +271,9 @@ func (m *Memory) UpsertSproutDayNote(day string, req apitypes.SproutDayNoteUpdat
 	cur.Day = normDay
 	if req.Note != nil {
 		cur.Note = normalizeSproutNote(*req.Note)
+	}
+	if req.Pinned != nil {
+		cur.Pinned = *req.Pinned
 	}
 	now := time.Now().UTC()
 	if req.Harvest != nil && *req.Harvest && cur.HarvestedAt == "" {

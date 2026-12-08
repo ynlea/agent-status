@@ -31,17 +31,19 @@ type fileCursor struct {
 }
 
 const (
-	currentTimingBackfillVersion  = 1
-	currentContextBackfillVersion = 1
+	currentTimingBackfillVersion        = 1
+	currentContextBackfillVersion       = 1
+	currentResponseModelBackfillVersion = 1
 )
 
 type usageState struct {
-	ServerURL              string                    `json:"server_url,omitempty"`
-	BackfillDone           bool                      `json:"backfill_done"`
-	LastDiscoverUnix       int64                     `json:"last_discover_unix,omitempty"`
-	CodexModelHealDone     bool                      `json:"codex_model_heal_done,omitempty"`
-	TimingBackfillVersion  int                       `json:"timing_backfill_version,omitempty"`
-	ContextBackfillVersion int                       `json:"context_backfill_version,omitempty"`
+	ServerURL                    string                    `json:"server_url,omitempty"`
+	BackfillDone                 bool                      `json:"backfill_done"`
+	LastDiscoverUnix             int64                     `json:"last_discover_unix,omitempty"`
+	CodexModelHealDone           bool                      `json:"codex_model_heal_done,omitempty"`
+	TimingBackfillVersion        int                       `json:"timing_backfill_version,omitempty"`
+	ContextBackfillVersion       int                       `json:"context_backfill_version,omitempty"`
+	ResponseModelBackfillVersion int                       `json:"response_model_backfill_version,omitempty"`
 	Files                  map[string]fileCursor     `json:"files"`
 	HermesTotals           map[string]hermesBaseline `json:"hermes_totals,omitempty"`
 	CumulativeTotals       map[string]hermesBaseline `json:"cumulative_totals,omitempty"`
@@ -134,7 +136,8 @@ func (u *UsageSyncer) rebindServerIfNeeded() {
 	u.state = usageState{
 		ServerURL:             target,
 		BackfillDone:          false,
-		TimingBackfillVersion: currentTimingBackfillVersion,
+		TimingBackfillVersion:        currentTimingBackfillVersion,
+		ResponseModelBackfillVersion: currentResponseModelBackfillVersion,
 		Files:                 map[string]fileCursor{},
 		HermesTotals:          map[string]hermesBaseline{},
 		CumulativeTotals:      map[string]hermesBaseline{},
@@ -227,6 +230,9 @@ func (u *UsageSyncer) SyncOnce() error {
 		dirty = true
 	}
 	if u.healContextBackfill() {
+		dirty = true
+	}
+	if u.healResponseModelBackfill() {
 		dirty = true
 	}
 	doDiscover := u.shouldDiscover(now)
@@ -841,6 +847,29 @@ func (u *UsageSyncer) healContextBackfill() bool {
 		u.state.Files[path] = cur
 	}
 	u.state.ContextBackfillVersion = currentContextBackfillVersion
+	return true
+}
+
+// healResponseModelBackfill 在版本升级后自动一次性重扫支持上游返回模型字段的渠道文件，回填历史调用记录。
+func (u *UsageSyncer) healResponseModelBackfill() bool {
+	if u.state.ResponseModelBackfillVersion >= currentResponseModelBackfillVersion {
+		return false
+	}
+	resetCount := 0
+	for path, cur := range u.state.Files {
+		kind := usageKindOrInfer(cur.Kind, path)
+		switch {
+		case kind == "antigravity" || kind == "copilot-db" || kind == "copilot-state" || kind == "copilot-otel" ||
+			kind == "claude" || kind == "gemini-json" || kind == "gemini-jsonl" ||
+			kind == "openclaw-db" || kind == "openclaw-jsonl" || strings.HasPrefix(kind, "otel-"):
+			u.state.Files[path] = fileCursor{Kind: kind}
+			resetCount++
+		}
+	}
+	u.state.ResponseModelBackfillVersion = currentResponseModelBackfillVersion
+	if resetCount > 0 && u.Logger != nil {
+		u.Logger.Info("用量回填：升级上游返回模型解析，自动一次性重扫相关渠道日志", "文件数", resetCount)
+	}
 	return true
 }
 

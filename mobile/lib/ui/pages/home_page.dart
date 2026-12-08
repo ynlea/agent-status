@@ -26,6 +26,7 @@ import '../widgets/common/home_sprout_badge.dart';
 import '../widgets/common/interactive_stat_tiles.dart';
 import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/common/recent_sessions_card.dart';
+import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/quota_section.dart';
 import 'devices_page.dart';
@@ -42,7 +43,14 @@ class HomePage extends ConsumerStatefulWidget {
 }
 
 class _HomePageState extends ConsumerState<HomePage> {
+  final _scrollCtrl = QingyaScrollController();
   int _mobileChartTab = 0; // 0: 渠道分布, 1: 今日趋势
+
+  @override
+  void dispose() {
+    _scrollCtrl.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -150,8 +158,10 @@ class _HomePageState extends ConsumerState<HomePage> {
     final sproutEnabled = ref.watch(
       settingsProvider.select((s) => s.islandSproutEnabled),
     );
-    final gardenSnap = ref.watch(sproutGardenProvider).valueOrNull;
-    final celebration = ref.watch(sproutCelebrationProvider);
+    final gardenSnap =
+        sproutEnabled ? ref.watch(sproutGardenProvider).valueOrNull : null;
+    final celebration =
+        sproutEnabled ? ref.watch(sproutCelebrationProvider) : null;
 
     final machines = status.machines;
     final onlineMachines = machines.where((m) => m.online).length;
@@ -454,9 +464,12 @@ class _HomePageState extends ConsumerState<HomePage> {
               ),
             )
           : (expandChild
-              ? SingleChildScrollView(
-                  physics: const BouncingScrollPhysics(),
-                  child: buildAgentShareList(maxItems: 8),
+              ? Align(
+                  alignment: Alignment.topCenter,
+                  child: SingleChildScrollView(
+                    physics: const BouncingScrollPhysics(),
+                    child: buildAgentShareList(maxItems: 8),
+                  ),
                 )
               : buildAgentShareList(maxItems: 6));
 
@@ -508,9 +521,9 @@ class _HomePageState extends ConsumerState<HomePage> {
         );
 
     final listContent = ListView(
-      physics: const AlwaysScrollableScrollPhysics(
-        parent: BouncingScrollPhysics(),
-      ),
+      controller: _scrollCtrl,
+      physics: qingyaScrollPhysics(alwaysScrollable: true),
+      cacheExtent: kQingyaScrollCacheExtent,
       padding: EdgeInsets.fromLTRB(
         wide ? 24 : 16,
         16,
@@ -591,11 +604,16 @@ class _HomePageState extends ConsumerState<HomePage> {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(flex: 8, child: trendCard(expandHeight: true)),
+                Expanded(
+                  flex: 8,
+                  child: RepaintBoundary(child: trendCard(expandHeight: true)),
+                ),
                 const SizedBox(width: 18),
                 Expanded(
                   flex: 4,
-                  child: agentDistributionCard(expandChild: true),
+                  child: RepaintBoundary(
+                    child: agentDistributionCard(expandChild: true),
+                  ),
                 ),
               ],
             ),
@@ -608,24 +626,28 @@ class _HomePageState extends ConsumerState<HomePage> {
               children: [
                 Expanded(
                   flex: 6,
-                  child: deviceActivityCard(expandChild: true),
+                  child: RepaintBoundary(
+                    child: deviceActivityCard(expandChild: true),
+                  ),
                 ),
                 const SizedBox(width: 18),
                 Expanded(
                   flex: 6,
-                  child: recentActivityCard(expandChild: true),
+                  child: RepaintBoundary(
+                    child: recentActivityCard(expandChild: true),
+                  ),
                 ),
               ],
             ),
           ),
         ] else if (wide) ...[
-          trendCard(height: 224),
+          RepaintBoundary(child: trendCard(height: 224)),
           const SizedBox(height: 16),
-          agentDistributionCard(),
+          RepaintBoundary(child: agentDistributionCard()),
           const SizedBox(height: 16),
-          deviceActivityCard(),
+          RepaintBoundary(child: deviceActivityCard()),
           const SizedBox(height: 16),
-          recentActivityCard(),
+          RepaintBoundary(child: recentActivityCard()),
         ] else ...[
           DashboardCard(
             title: _mobileChartTab == 0 ? '今日渠道' : '今日趋势',
@@ -635,40 +657,46 @@ class _HomePageState extends ConsumerState<HomePage> {
               options: const [(0, '渠道'), (1, '趋势')],
               onChanged: (v) => setState(() => _mobileChartTab = v),
             ),
-            child: SizedBox(
-              height: 196,
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 220),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
+            child: AnimatedSize(
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: QingyaFadeSwitcher(
                 child: _mobileChartTab == 0
                     ? KeyedSubtree(
                         key: const ValueKey('channels'),
-                        child: sortedAgentGroups.isEmpty || totalAgentUsage <= 0
-                            ? const Center(
-                                child: EmptyState(
-                                  compact: true,
-                                  icon: Icons.hub_outlined,
-                                  title: '今日暂无用量',
-                                ),
-                              )
-                            : SingleChildScrollView(
-                                physics: const BouncingScrollPhysics(),
-                                child: buildAgentShareList(maxItems: 5),
-                              ),
+                        child: SizedBox(
+                          width: double.infinity,
+                          child:
+                              sortedAgentGroups.isEmpty || totalAgentUsage <= 0
+                                  ? const Padding(
+                                      padding:
+                                          EdgeInsets.symmetric(vertical: 20),
+                                      child: EmptyState(
+                                        compact: true,
+                                        icon: Icons.hub_outlined,
+                                        title: '今日暂无用量',
+                                      ),
+                                    )
+                                  : buildAgentShareList(maxItems: 5),
+                        ),
                       )
                     : KeyedSubtree(
                         key: const ValueKey('trend'),
-                        child: Center(
-                          child: MiniTrendChart(
-                            labels: [for (final p in trendPoints) p.label],
-                            values: [
-                              for (final p in trendPoints)
-                                p.metrics.realUsage.toDouble(),
-                            ],
-                            valueFormatter: (v) =>
-                                formatTokens(v.round(), empty: '0'),
-                            height: 176,
+                        child: SizedBox(
+                          width: double.infinity,
+                          height: 184,
+                          child: Center(
+                            child: MiniTrendChart(
+                              labels: [for (final p in trendPoints) p.label],
+                              values: [
+                                for (final p in trendPoints)
+                                  p.metrics.realUsage.toDouble(),
+                              ],
+                              valueFormatter: (v) =>
+                                  formatTokens(v.round(), empty: '0'),
+                              height: 176,
+                            ),
                           ),
                         ),
                       ),
@@ -714,6 +742,45 @@ class _HomePageState extends ConsumerState<HomePage> {
                         doneCount: doneCount,
                         confirmCount: confirmCount,
                         garden: gardenSnap,
+                        liveConsumer: (buildBody) => Consumer(
+                          builder: (_, sheetRef, __) {
+                            final st = sheetRef.watch(statusRepositoryProvider);
+                            final td = sheetRef
+                                .watch(todayOverviewUsageProvider)
+                                .valueOrNull
+                                ?.summary
+                                .metrics;
+                            final gd =
+                                sheetRef.watch(sproutGardenProvider).valueOrNull;
+                            final act = st.activeSessions;
+                            final cCnt = act
+                                .where((s) => s.state == SessionState.confirm)
+                                .length;
+                            final wCnt = act
+                                .where((s) => s.state == SessionState.working)
+                                .length;
+                            final dCnt = act
+                                .where((s) => s.state == SessionState.done)
+                                .length;
+                            final tok = td?.realUsage ??
+                                st.sessions.fold<int>(
+                                  0,
+                                  (sum, s) => sum + (s.realUsage ?? 0),
+                                );
+                            final liveG = SproutGrowthState.compute(
+                              connected: st.connected,
+                              confirmCount: cCnt,
+                              workingCount: wCnt,
+                              doneCount: dCnt,
+                              todayTokens: tok,
+                              todayEvents: td?.eventCount ?? 0,
+                              variety: gd?.todaySpecimen?.variety,
+                              equippedPot:
+                                  gd?.profile.equippedPot ?? SproutPot.terracotta,
+                            );
+                            return buildBody(liveG, dCnt, cCnt, gd);
+                          },
+                        ),
                         onOpenSessions: () => context.go('/sessions'),
                         onOpenGarden: () => wide
                             ? context.go('/sprout')

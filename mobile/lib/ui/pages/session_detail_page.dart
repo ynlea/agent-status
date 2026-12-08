@@ -20,6 +20,7 @@ import '../widgets/charts/token_composition_bar.dart';
 import '../widgets/charts/usage_trend_chart.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
+import '../widgets/common/smooth_scroll.dart';
 import '../widgets/status_dot.dart';
 
 /// 会话详情（手机全屏 / 桌面毛玻璃抽屉）：
@@ -50,7 +51,18 @@ class SessionDetailPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
-    final snapshot = ref.watch(statusRepositoryProvider);
+    // 仅订阅当前会话与关联设备/实时子任务指纹，避免其他会话或用量广播引发整页及图表重建。
+    ref.watch(
+      statusRepositoryProvider.select(
+        (snap) => _sessionDetailLiveFingerprint(
+          snap,
+          machineId: machineId,
+          agent: agent,
+          sessionId: sessionId,
+        ),
+      ),
+    );
+    final snapshot = ref.read(statusRepositoryProvider);
 
     Session? session;
     for (final s in snapshot.sessions) {
@@ -249,15 +261,18 @@ class SessionDetailPage extends ConsumerWidget {
             actions: headerActions,
           ),
           Expanded(
-            child: ListView(
-              physics: const BouncingScrollPhysics(),
-              padding: EdgeInsets.fromLTRB(
-                embedded ? 22 : 16,
-                18,
-                embedded ? 22 : 16,
-                36,
-              ),
-              children: [
+            child: QingyaScrollHost(
+              builder: (context, scrollCtrl) => ListView(
+                controller: scrollCtrl,
+                physics: qingyaScrollPhysics(),
+                cacheExtent: kQingyaScrollCacheExtent,
+                padding: EdgeInsets.fromLTRB(
+                  embedded ? 22 : 16,
+                  18,
+                  embedded ? 22 : 16,
+                  36,
+                ),
+                children: [
                 // 标题与人类可读概要卡
                 DashboardCard(
                   child: Column(
@@ -570,12 +585,16 @@ class SessionDetailPage extends ConsumerWidget {
                     ],
                   ),
                   const SizedBox(height: 14),
-                  TokenCompositionCard(metrics: usageData.summary),
+                  RepaintBoundary(
+                    child: TokenCompositionCard(metrics: usageData.summary),
+                  ),
                   if (usageData.contextBreakdown != null &&
                       usageData.contextBreakdown!.hasAnyBucket) ...[
                     const SizedBox(height: 14),
-                    ContextWindowBreakdownCard(
-                      breakdown: usageData.contextBreakdown!,
+                    RepaintBoundary(
+                      child: ContextWindowBreakdownCard(
+                        breakdown: usageData.contextBreakdown!,
+                      ),
                     ),
                   ],
                 ],
@@ -583,12 +602,15 @@ class SessionDetailPage extends ConsumerWidget {
                     (usageData.series.isNotEmpty ||
                         contextTrace.isNotEmpty)) ...[
                   const SizedBox(height: 14),
-                  _SessionTrendCard(
-                    agent: agent,
-                    series: usageData.series,
-                    contextTrace: contextTrace,
-                    cacheAnomalyCount: cacheAnomalyCount,
-                    cacheHitRate: cacheHitRate,
+                  RepaintBoundary(
+                    child: _SessionTrendCard(
+                      agent: agent,
+                      series: usageData.series,
+                      contextTrace: contextTrace,
+                      cacheAnomalyCount: cacheAnomalyCount,
+                      cacheHitRate: cacheHitRate,
+                      hasSubagents: subagents.isNotEmpty,
+                    ),
                   ),
                 ],
                 if (models.isNotEmpty) ...[
@@ -825,11 +847,45 @@ class SessionDetailPage extends ConsumerWidget {
                 ),
               ],
             ),
+            ),
           ),
         ],
       ),
     );
   }
+}
+
+String _sessionDetailLiveFingerprint(
+  StatusSnapshot snap, {
+  required String machineId,
+  required String agent,
+  required String sessionId,
+}) {
+  final buf = StringBuffer();
+  for (final m in snap.machines) {
+    if (m.machineId == machineId) {
+      buf.write('${m.machineName}|${m.online}');
+      break;
+    }
+  }
+  buf.write('#');
+  for (final s in snap.sessions) {
+    if (s.machineId != machineId || s.agent != agent) continue;
+    if (s.sessionId == sessionId) {
+      buf.write(
+        'M:${s.state.name}|${s.message}|${s.displayName}|${s.attentionReason}|'
+        '${s.realUsage}|${s.updatedAt?.millisecondsSinceEpoch}|'
+        '${s.startedAt?.millisecondsSinceEpoch}|${s.cwd}|'
+        '${s.lastAssistantMessage.hashCode}|${s.lastAssistantMessage.length};',
+      );
+    } else if (s.parentSessionId == sessionId) {
+      buf.write(
+        'C:${s.sessionId}|${s.state.name}|${s.message}|'
+        '${s.updatedAt?.millisecondsSinceEpoch}|${s.realUsage};',
+      );
+    }
+  }
+  return buf.toString();
 }
 
 String _formatSessionStamp(DateTime t) {
@@ -884,6 +940,7 @@ class _SessionTrendCard extends StatefulWidget {
     required this.contextTrace,
     required this.cacheAnomalyCount,
     required this.cacheHitRate,
+    this.hasSubagents = false,
   });
 
   final String agent;
@@ -891,6 +948,7 @@ class _SessionTrendCard extends StatefulWidget {
   final List<SessionContextPoint> contextTrace;
   final int cacheAnomalyCount;
   final double? cacheHitRate;
+  final bool hasSubagents;
 
   @override
   State<_SessionTrendCard> createState() => _SessionTrendCardState();
@@ -995,12 +1053,25 @@ class _SessionTrendCardState extends State<_SessionTrendCard> {
       _SessionTrendTab.context => '上下文增长轨迹',
     };
 
+    final String? contextSubtitle;
+    if (effectiveTab == _SessionTrendTab.context) {
+      if (widget.cacheAnomalyCount > 0 && widget.hasSubagents) {
+        contextSubtitle =
+            '仅主会话 · 检测到 ${widget.cacheAnomalyCount} 次缓存命中异常回落';
+      } else if (widget.cacheAnomalyCount > 0) {
+        contextSubtitle = '检测到 ${widget.cacheAnomalyCount} 次缓存命中异常回落';
+      } else if (widget.hasSubagents) {
+        contextSubtitle = '仅展示主会话轨迹，子会话请点击下方单独查看';
+      } else {
+        contextSubtitle = null;
+      }
+    } else {
+      contextSubtitle = null;
+    }
+
     return DashboardCard(
       title: title,
-      subtitle: effectiveTab == _SessionTrendTab.context &&
-              widget.cacheAnomalyCount > 0
-          ? '检测到 ${widget.cacheAnomalyCount} 次缓存命中异常回落'
-          : null,
+      subtitle: contextSubtitle,
       trailing: options.length > 1
           ? SegmentedToggle<_SessionTrendTab>(
               compact: true,

@@ -1,5 +1,3 @@
-import 'dart:ui';
-
 import 'package:flutter/material.dart';
 
 import '../../theme/qingya_theme.dart';
@@ -203,130 +201,125 @@ class _StackedDrawerHostState extends State<_StackedDrawerHost> {
             ),
           ],
         ),
-        child: ClipRect(
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-            child: Container(
-              decoration: BoxDecoration(
-                color: c.isDark
-                    ? c.scaffold.withValues(alpha: 0.94)
-                    : c.scaffold.withValues(alpha: 0.95),
-                border: Border(left: BorderSide(color: c.glassBorder)),
-              ),
-              child: QingyaDrawerStack(
-                depth: _stack.length,
-                breadcrumbs: crumbs,
-                push: _push,
-                pop: _pop,
-                popToIndex: _popToIndex,
-                closeAll: widget.onClose,
-                child: Column(
-                  children: [
-                    if (_stack.length > 1)
-                      Container(
-                        height: 40,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        decoration: BoxDecoration(
-                          color: c.glassSubtle,
-                          border: Border(bottom: BorderSide(color: c.hairline)),
-                        ),
-                        child: Row(
-                          children: [
-                            InkWell(
-                              borderRadius:
-                                  BorderRadius.circular(QingyaRadius.xs),
-                              onTap: _pop,
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 5,
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      Icons.arrow_back_ios_new_rounded,
-                                      size: 13,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: c.scaffold,
+            border: Border(left: BorderSide(color: c.hairline)),
+          ),
+          child: RepaintBoundary(
+            child: QingyaDrawerStack(
+              depth: _stack.length,
+              breadcrumbs: crumbs,
+              push: _push,
+              pop: _pop,
+              popToIndex: _popToIndex,
+              closeAll: widget.onClose,
+              child: Column(
+                children: [
+                  if (_stack.length > 1)
+                    Container(
+                      height: 40,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      decoration: BoxDecoration(
+                        color: c.glassSubtle,
+                        border: Border(bottom: BorderSide(color: c.hairline)),
+                      ),
+                      child: Row(
+                        children: [
+                          InkWell(
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.xs),
+                            onTap: _pop,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 5,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.arrow_back_ios_new_rounded,
+                                    size: 13,
+                                    color: c.primary,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '返回',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
                                       color: c.primary,
                                     ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      '返回',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w600,
-                                        color: c.primary,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children: [
+                                  for (var i = 0; i < _stack.length; i++) ...[
+                                    if (i > 0)
+                                      Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 4,
+                                        ),
+                                        child: Icon(
+                                          Icons.chevron_right_rounded,
+                                          size: 14,
+                                          color: c.textTertiary,
+                                        ),
+                                      ),
+                                    InkWell(
+                                      borderRadius: BorderRadius.circular(
+                                        QingyaRadius.xs,
+                                      ),
+                                      onTap: i < _stack.length - 1
+                                          ? () => _popToIndex(i)
+                                          : null,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 4,
+                                          vertical: 3,
+                                        ),
+                                        child: Text(
+                                          _stack[i].title,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: i == _stack.length - 1
+                                                ? FontWeight.w600
+                                                : FontWeight.w500,
+                                            color: i == _stack.length - 1
+                                                ? c.textPrimary
+                                                : c.textSecondary,
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ],
-                                ),
+                                ],
                               ),
                             ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: SingleChildScrollView(
-                                scrollDirection: Axis.horizontal,
-                                child: Row(
-                                  children: [
-                                    for (var i = 0; i < _stack.length; i++) ...[
-                                      if (i > 0)
-                                        Padding(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 4,
-                                          ),
-                                          child: Icon(
-                                            Icons.chevron_right_rounded,
-                                            size: 14,
-                                            color: c.textTertiary,
-                                          ),
-                                        ),
-                                      InkWell(
-                                        borderRadius: BorderRadius.circular(
-                                          QingyaRadius.xs,
-                                        ),
-                                        onTap: i < _stack.length - 1
-                                            ? () => _popToIndex(i)
-                                            : null,
-                                        child: Padding(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 4,
-                                            vertical: 3,
-                                          ),
-                                          child: Text(
-                                            _stack[i].title,
-                                            style: TextStyle(
-                                              fontSize: 12,
-                                              fontWeight: i == _stack.length - 1
-                                                  ? FontWeight.w600
-                                                  : FontWeight.w500,
-                                              color: i == _stack.length - 1
-                                                  ? c.textPrimary
-                                                  : c.textSecondary,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    Expanded(
-                      child: AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 160),
-                        child: KeyedSubtree(
-                          key: ValueKey(
-                            'drawer-layer-${_stack.length}-${_stack.last.title}',
                           ),
-                          child: _stack.last.child,
-                        ),
+                        ],
                       ),
                     ),
-                  ],
-                ),
+                  Expanded(
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 160),
+                      child: KeyedSubtree(
+                        key: ValueKey(
+                          'drawer-layer-${_stack.length}-${_stack.last.title}',
+                        ),
+                        child: _stack.last.child,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
           ),

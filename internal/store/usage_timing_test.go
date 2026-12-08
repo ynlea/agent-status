@@ -116,6 +116,89 @@ func TestBuildSessionContextTraceAnomalyDetection(t *testing.T) {
 	}
 }
 
+func TestSessionUsageContextTraceExcludesSubagents(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "subagent_trace.db")
+	sqlStore, err := NewSQLite(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlStore.Close()
+	memStore := NewMemory(100)
+
+	t0 := time.Date(2026, 12, 8, 5, 24, 0, 0, time.UTC)
+	report := apitypes.UsageReportRequest{
+		MachineID:   "m1",
+		MachineName: "DevBox",
+		Events: []apitypes.UsageEvent{
+			{
+				DedupeKey: "ag:main:1", Agent: "antigravity", Model: "gemini-4-carbon-high",
+				SessionID: "main-sess", OccurredAt: t0,
+				InputTokens: 20000, CacheHitTokens: 275000, OutputTokens: 600,
+			},
+			// 并行子代理在同一时刻从 23k 独立上下文起步，不应混入主会话上下文轨迹。
+			{
+				DedupeKey: "ag:sub1:1", Agent: "antigravity", Model: "gemini-4-carbon-high",
+				SessionID: "sub-1", ParentSessionID: "main-sess", OccurredAt: t0.Add(5 * time.Second),
+				InputTokens: 23000, CacheHitTokens: 0, OutputTokens: 400,
+			},
+			{
+				DedupeKey: "ag:sub2:1", Agent: "antigravity", Model: "gemini-4-carbon-high",
+				SessionID: "sub-2", ParentSessionID: "main-sess", OccurredAt: t0.Add(6 * time.Second),
+				InputTokens: 24000, CacheHitTokens: 0, OutputTokens: 500,
+			},
+			{
+				DedupeKey: "ag:main:2", Agent: "antigravity", Model: "gemini-4-carbon-high",
+				SessionID: "main-sess", OccurredAt: t0.Add(12 * time.Second),
+				InputTokens: 4000, CacheHitTokens: 295000, OutputTokens: 300,
+			},
+			{
+				DedupeKey: "ag:sub1:2", Agent: "antigravity", Model: "gemini-4-carbon-high",
+				SessionID: "sub-1", ParentSessionID: "main-sess", OccurredAt: t0.Add(15 * time.Second),
+				InputTokens: 25000, CacheHitTokens: 23000, OutputTokens: 350,
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		name string
+		st   Store
+	}{
+		{"sqlite", sqlStore},
+		{"memory", memStore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.st.ApplyUsageReport(report)
+
+			mainResp := tc.st.SessionUsage(apitypes.SessionUsageQuery{
+				MachineID: "m1", Agent: "antigravity", SessionID: "main-sess",
+			})
+			// 汇总统计仍包含主会话与子代理，并拆出 2 个子会话。
+			if mainResp.Summary.EventCount != 5 || len(mainResp.Subagents) != 2 {
+				t.Fatalf("want 5 merged events & 2 subagents, got events=%d subs=%d",
+					mainResp.Summary.EventCount, len(mainResp.Subagents))
+			}
+			// 主会话上下文轨迹仅含主会话自身 2 次调用，单调增长无子代理锯齿。
+			if len(mainResp.ContextTrace) != 2 {
+				t.Fatalf("want 2 main context trace points, got %d: %+v", len(mainResp.ContextTrace), mainResp.ContextTrace)
+			}
+			if mainResp.ContextTrace[0].ContextTokens != 295000 || mainResp.ContextTrace[1].ContextTokens != 299000 {
+				t.Fatalf("unexpected main context trace values: %+v", mainResp.ContextTrace)
+			}
+
+			// 单独查看子会话时，应展示该子会话自身的独立上下文轨迹。
+			subResp := tc.st.SessionUsage(apitypes.SessionUsageQuery{
+				MachineID: "m1", Agent: "antigravity", SessionID: "sub-1",
+			})
+			if len(subResp.ContextTrace) != 2 {
+				t.Fatalf("want 2 subagent trace points, got %d", len(subResp.ContextTrace))
+			}
+			if subResp.ContextTrace[0].ContextTokens != 23000 || subResp.ContextTrace[1].ContextTokens != 48000 {
+				t.Fatalf("unexpected subagent context trace values: %+v", subResp.ContextTrace)
+			}
+		})
+	}
+}
+
 func TestTimingBackfillAndEndToEndStoreMetrics(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "timing.db")
 	sqlStore, err := NewSQLite(dbPath)

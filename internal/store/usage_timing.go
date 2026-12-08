@@ -616,9 +616,10 @@ func sanitizeTimingPatch(raw apitypes.UsageTimingPatch) (apitypes.UsageTimingPat
 		return p, false
 	}
 	p.Model = strings.TrimSpace(p.Model)
+	p.ResponseModel = sanitizeResponseModel(p.ResponseModel)
 	p.SessionID = strings.TrimSpace(p.SessionID)
 	p.DurationMs, p.TTFTMs, p.StreamingMs = normalizeTimingTriple(p.DurationMs, p.TTFTMs, p.StreamingMs)
-	if p.DurationMs == 0 && p.TTFTMs == 0 && p.StreamingMs == 0 {
+	if p.DurationMs == 0 && p.TTFTMs == 0 && p.StreamingMs == 0 && p.ResponseModel == "" {
 		return p, false
 	}
 	return p, true
@@ -645,14 +646,15 @@ func timingModelsCompatible(a, b string) bool {
 // scoreTimingPatchCandidate 返回匹配分值（<0 表示不可匹配），用于避免并发调用错误串绑。
 func scoreTimingPatchCandidate(
 	patch apitypes.UsageTimingPatch,
-	evModel, evSessionID string,
+	evModel, evResponseModel, evSessionID string,
 	evOccurredAt time.Time,
 	evOut, evReason, evDur, evTTFT, evStream int64,
 ) (score int, diffMs int64) {
-	// 至少要能补全一个缺失字段
+	// 至少要能补全一个缺失字段（耗时指标或上游返回模型）
 	canFill := (evDur == 0 && patch.DurationMs > 0) ||
 		(evTTFT == 0 && patch.TTFTMs > 0) ||
-		(evStream == 0 && patch.StreamingMs > 0)
+		(evStream == 0 && patch.StreamingMs > 0) ||
+		(evResponseModel == "" && patch.ResponseModel != "")
 	if !canFill {
 		return -1, 0
 	}
@@ -666,14 +668,17 @@ func scoreTimingPatchCandidate(
 	if patch.SessionID != "" && evSessionID != "" && patch.SessionID != evSessionID {
 		return -1, 0
 	}
-	if !timingModelsCompatible(patch.Model, evModel) {
+	modelMatch := timingModelsCompatible(patch.Model, evModel) ||
+		(patch.ResponseModel != "" && timingModelsCompatible(patch.ResponseModel, evModel))
+	if !modelMatch {
 		return -1, 0
 	}
 	score = 100
 	if patch.SessionID != "" && evSessionID == patch.SessionID {
 		score += 500
 	}
-	if patch.Model != "" && !isUnknownUsageModel(patch.Model) && strings.EqualFold(patch.Model, evModel) {
+	if (patch.Model != "" && !isUnknownUsageModel(patch.Model) && strings.EqualFold(patch.Model, evModel)) ||
+		(patch.ResponseModel != "" && strings.EqualFold(patch.ResponseModel, evModel)) {
 		score += 300
 	}
 	effOut := evOut + evReason

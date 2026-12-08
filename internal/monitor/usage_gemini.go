@@ -159,7 +159,17 @@ func buildGeminiEvent(msg map[string]interface{}, sid, modelHint, cwd string, id
 	if toks == nil {
 		return apitypes.UsageEvent{}, false
 	}
-	model := firstNonEmptyStr(strField(msg, "model"), modelHint)
+	msgModel := strField(msg, "model")
+	responseModel := firstNonEmptyStr(
+		strField(msg, "modelVersion"),
+		strField(msg, "responseModel"),
+		strField(msg, "response_model"),
+	)
+	// Gemini CLI 会话消息上的 model 字段已记录响应 modelVersion（回落到会话级 modelHint 时不视为上游返回）。
+	if responseModel == "" && msgModel != "" && !strings.EqualFold(msgModel, "unknown") {
+		responseModel = msgModel
+	}
+	model := firstNonEmptyStr(msgModel, responseModel, modelHint)
 	if model == "" {
 		return apitypes.UsageEvent{}, false
 	}
@@ -186,6 +196,7 @@ func buildGeminiEvent(msg map[string]interface{}, sid, modelHint, cwd string, id
 		DedupeKey:       "gemini:" + sid + ":" + msgID + ":" + itoa(at.UnixMilli()),
 		Agent:           "gemini",
 		Model:           model,
+		ResponseModel:   responseModel,
 		SessionID:       sid,
 		Cwd:             cwd,
 		OccurredAt:      at,

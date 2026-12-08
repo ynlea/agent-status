@@ -7,11 +7,12 @@ import (
 	"strings"
 )
 
-// agStepTiming 保存从 Antigravity 本地 conversations/<id>.db 解码出的单步计时指标。
+// agStepTiming 保存从 Antigravity 本地 conversations/<id>.db 解码出的单步计时与上游返回模型。
 type agStepTiming struct {
-	TTFTMs      int64
-	StreamingMs int64
-	DurationMs  int64
+	TTFTMs        int64
+	StreamingMs   int64
+	DurationMs    int64
+	ResponseModel string
 }
 
 type pbFieldVal struct {
@@ -93,6 +94,14 @@ func pbFirstBytes(m map[int][]pbFieldVal, field int) []byte {
 		}
 	}
 	return nil
+}
+
+func pbFirstString(m map[int][]pbFieldVal, field int) string {
+	raw := pbFirstBytes(m, field)
+	if len(raw) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 func pbFirstInt64(m map[int][]pbFieldVal, field int) (int64, bool) {
@@ -254,6 +263,8 @@ func loadAntigravityConvTiming(transcriptPath string) map[int64]agStepTiming {
 				}
 				chat := decodePBFields(pbFirstBytes(gen, 1))
 				var t agStepTiming
+				// ChatModelMetadata field 19 为服务端实际返回模型标识（response_model，如 neon-s / gemini-4-neon）。
+				t.ResponseModel = pbFirstString(chat, 19)
 				if v, ok := pbDurationOrTimestampMs(pbFirstBytes(chat, 11)); ok && v > 0 && v <= 3600*1000 {
 					t.TTFTMs = v
 				}
@@ -278,10 +289,13 @@ func loadAntigravityConvTiming(transcriptPath string) map[int64]agStepTiming {
 				if t.DurationMs == 0 && t.TTFTMs > 0 && t.StreamingMs > 0 {
 					t.DurationMs = t.TTFTMs + t.StreamingMs
 				}
-				if t.TTFTMs > 0 || t.StreamingMs > 0 || t.DurationMs > 0 {
+				if t.TTFTMs > 0 || t.StreamingMs > 0 || t.DurationMs > 0 || t.ResponseModel != "" {
 					for _, si := range stepIndices {
-						if _, exists := out[si]; !exists {
+						if prev, exists := out[si]; !exists {
 							out[si] = t
+						} else if prev.ResponseModel == "" && t.ResponseModel != "" {
+							prev.ResponseModel = t.ResponseModel
+							out[si] = prev
 						}
 					}
 				}

@@ -343,7 +343,6 @@ func parseAntigravityLine(line, convID string, meta antigravitySessionMeta, line
 	if in == 0 && out == 0 && ch == 0 && cw == 0 && re == 0 {
 		return apitypes.UsageEvent{}, false
 	}
-	model := firstNonEmptyStr(strField(rec, "model"), "unknown")
 	at := parseTimeField(rec, "created_at")
 	if at.IsZero() {
 		at = parseTimeField(rec, "timestamp")
@@ -366,6 +365,7 @@ func parseAntigravityLine(line, convID string, meta antigravitySessionMeta, line
 	durMs := maxZero(firstInt64Field(rec, "duration_ms", "latency_ms"))
 	ttftMs := maxZero(firstInt64Field(rec, "ttft_ms", "time_to_first_token_ms"))
 	streamMs := maxZero(firstInt64Field(rec, "streaming_ms", "generation_ms"))
+	responseModel := firstNonEmptyStr(strField(rec, "response_model"), strField(rec, "served_model"))
 	if hasStep && len(convTiming) > 0 {
 		if ct, ok := convTiming[stepIdx]; ok {
 			if ttftMs == 0 && ct.TTFTMs > 0 {
@@ -377,8 +377,12 @@ func parseAntigravityLine(line, convID string, meta antigravitySessionMeta, line
 			if durMs == 0 && ct.DurationMs > 0 {
 				durMs = ct.DurationMs
 			}
+			if responseModel == "" && ct.ResponseModel != "" {
+				responseModel = ct.ResponseModel
+			}
 		}
 	}
+	model := firstNonEmptyStr(strField(rec, "model"), responseModel, "unknown")
 	if durMs == 0 && ttftMs > 0 && streamMs > 0 {
 		durMs = ttftMs + streamMs
 	}
@@ -386,6 +390,7 @@ func parseAntigravityLine(line, convID string, meta antigravitySessionMeta, line
 		DedupeKey:        "antigravity:" + convID + ":" + stepKey,
 		Agent:            "antigravity",
 		Model:            model,
+		ResponseModel:    responseModel,
 		SessionID:        convID,
 		ParentSessionID:  parentSID,
 		SessionTitle:     strings.TrimSpace(meta.Title),

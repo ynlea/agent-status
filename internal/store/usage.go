@@ -102,7 +102,19 @@ func sanitizeUsageEvent(machineID string, e apitypes.UsageEvent) (apitypes.Usage
 	if e.Model == "" {
 		e.Model = "unknown"
 	}
+	e.ResponseModel = sanitizeResponseModel(e.ResponseModel)
 	return e, true
+}
+
+func sanitizeResponseModel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || isUnknownUsageModel(s) || strings.EqualFold(s, "<synthetic>") {
+		return ""
+	}
+	if runes := []rune(s); len(runes) > 160 {
+		s = string(runes[:160])
+	}
+	return s
 }
 
 func metricsFromParts(in, out, reason, cw, ch, n int64) apitypes.UsageMetrics {
@@ -485,7 +497,7 @@ func buildSessionUsageResponse(lookup PriceLookup, q apitypes.SessionUsageQuery,
 		return resp
 	}
 
-	sort.Slice(events, func(i, j int) bool {
+	sort.SliceStable(events, func(i, j int) bool {
 		return events[i].OccurredAt.Before(events[j].OccurredAt)
 	})
 
@@ -717,7 +729,19 @@ func buildSessionUsageResponse(lookup PriceLookup, q apitypes.SessionUsageQuery,
 		})
 	}
 	resp.Series = series
-	resp.ContextTrace, resp.CacheAnomalyCount = BuildSessionContextTrace(events)
+	// 上下文轨迹仅统计当前查询会话自身的调用，避免主会话与并行子代理各自独立的上下文窗口交错产生锯齿跳变。
+	targetSID := strings.TrimSpace(q.SessionID)
+	traceEvents := events
+	if targetSID != "" {
+		ownEvents := make([]apitypes.UsageEvent, 0, len(events))
+		for _, e := range events {
+			if strings.TrimSpace(e.SessionID) == targetSID {
+				ownEvents = append(ownEvents, e)
+			}
+		}
+		traceEvents = ownEvents
+	}
+	resp.ContextTrace, resp.CacheAnomalyCount = BuildSessionContextTrace(traceEvents)
 	return resp
 }
 

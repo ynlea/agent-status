@@ -20,6 +20,7 @@ import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
+import '../widgets/common/smooth_scroll.dart';
 import '../widgets/prototype_widgets.dart';
 
 enum _UpdateDialogAction { cancel, backgroundDownload, proceed, redownload }
@@ -1359,16 +1360,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                   ],
                 ),
         ),
-        if (!isQingyaDesktop) ...[
-          Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
-          _SettingsSwitchRow(
-            label: '总览页每日嫩芽',
-            subtitle: '在总览顶栏展示随今日产出动态成长的嫩芽，次日自动重置',
-            value: settings.islandSproutEnabled,
-            onChanged: (value) =>
-                saveLocal(settings.copyWith(islandSproutEnabled: value)),
-          ),
-        ],
+        Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+        _SettingsSwitchRow(
+          label: '轻芽温室',
+          subtitle: isQingyaDesktop
+              ? '展示侧栏轻芽温室入口与嫩芽生长态；关闭后仍正常保留顶栏灵动岛'
+              : '在总览顶栏展示每日嫩芽与轻芽温室入口',
+          value: settings.islandSproutEnabled,
+          onChanged: (value) =>
+              saveLocal(settings.copyWith(islandSproutEnabled: value)),
+        ),
       ],
     );
 
@@ -1697,14 +1698,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                 onChanged: (value) =>
                     saveLocal(settings.copyWith(islandEnabled: value)),
               ),
-              Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
-              _SettingsSwitchRow(
-                label: '灵动岛嫩芽生长态',
-                subtitle: '嫩芽图标随实时会话状态与今日产出动态成长，次日自动重置',
-                value: settings.islandSproutEnabled,
-                onChanged: (value) =>
-                    saveLocal(settings.copyWith(islandSproutEnabled: value)),
-              ),
             ],
           ),
         ],
@@ -1745,7 +1738,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
               icon: Icons.palette_outlined,
               accent: c.agentOpencode,
               title: '外观与显示',
-              subtitle: '$themeLabel · $colorPresetLabel',
+              subtitle:
+                  '$themeLabel · $colorPresetLabel${settings.islandSproutEnabled ? '' : ' · 温室已关'}',
               onTap: () => openSection(SettingsSection.appearance),
             ),
             Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
@@ -1786,15 +1780,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
       ],
     ];
 
-    final list = ListView(
-      physics: const BouncingScrollPhysics(),
-      padding: EdgeInsets.fromLTRB(
-        wide ? 24 : 16,
-        wide ? 18 : 14,
-        wide ? 24 : 16,
-        MediaQuery.paddingOf(context).bottom + 32,
+    final list = QingyaScrollHost(
+      builder: (context, scrollCtrl) => ListView(
+        controller: scrollCtrl,
+        physics: qingyaScrollPhysics(),
+        cacheExtent: kQingyaScrollCacheExtent,
+        padding: EdgeInsets.fromLTRB(
+          wide ? 24 : 16,
+          wide ? 18 : 14,
+          wide ? 24 : 16,
+          MediaQuery.paddingOf(context).bottom + 32,
+        ),
+        children: listChildren,
       ),
-      children: listChildren,
     );
 
     return Scaffold(
