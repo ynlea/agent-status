@@ -11,7 +11,7 @@ import '../empty_state.dart';
 import 'mcp_common_widgets.dart';
 import 'mcp_editors.dart';
 
-/// Tab 2：项目隔离与当前设备的目录映射（把项目定义和本机路径放回同一处，无需跨页签找）。
+/// Tab 2：项目隔离与当前设备的目录映射（与全站统一轻芽卡片与柔和按钮风格）。
 class McpProjectsTab extends ConsumerWidget {
   const McpProjectsTab({
     super.key,
@@ -42,7 +42,7 @@ class McpProjectsTab extends ConsumerWidget {
           const McpDesktopOnlyHintCard(
             compact: true,
             title: '项目编辑请在桌面端操作',
-            subtitle: '手机端可查看与开关项目；新增项目与设置本机目录映射请在轻芽桌面端操作。',
+            subtitle: '手机端可查看项目清单；新增项目与设置本机目录映射请在轻芽桌面端操作。',
           ),
           const SizedBox(height: 12),
         ],
@@ -50,15 +50,16 @@ class McpProjectsTab extends ConsumerWidget {
           title: '工作区项目（${projects.length}）',
           subtitle: '可选功能：把项目专属工具按目录隔离，日常不需要隔离可直接用「服务」里的共享工具',
           trailing: desktopEdit
-              ? FilledButton.tonalIcon(
-                  onPressed: () async {
+              ? McpSoftActionButton(
+                  label: '新建项目',
+                  icon: Icons.add_rounded,
+                  compact: true,
+                  onTap: () async {
                     final created = await showMcpProjectEditorSheet(context);
                     if (created != null) {
                       await repo.upsertProject(created);
                     }
                   },
-                  icon: const Icon(Icons.add_rounded, size: 16),
-                  label: const Text('新建项目', style: TextStyle(fontSize: 12)),
                 )
               : null,
           child: projects.isEmpty
@@ -74,7 +75,7 @@ class McpProjectsTab extends ConsumerWidget {
                       if (i > 0) Divider(height: 1, color: c.divider),
                       _ProjectCleanRow(
                         project: projects[i],
-                        machine: machine,
+                        machine: currentMachine,
                         localPath: projectRoots[projects[i].id] ?? '',
                         desktopEdit: desktopEdit,
                         busy: state.busyHint != null,
@@ -87,11 +88,11 @@ class McpProjectsTab extends ConsumerWidget {
                             await repo.upsertProject(edited);
                           }
                         },
-                        onEditLocalPath: (machine != null && detail != null)
+                        onEditLocalPath: (currentMachine != null && detail != null)
                             ? () => _editLocalRoot(
                                   context,
                                   repo,
-                                  machine: machine!,
+                                  machine: currentMachine,
                                   detail: detail,
                                   project: projects[i],
                                   currentPath:
@@ -121,7 +122,9 @@ class McpProjectsTab extends ConsumerWidget {
     final saved = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('设置本机目录 · ${project.name.isEmpty ? project.id : project.name}'),
+        title: Text(
+          '设置本机目录 · ${project.name.isEmpty ? project.id : project.name}',
+        ),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -145,9 +148,11 @@ class McpProjectsTab extends ConsumerWidget {
             onPressed: () => Navigator.of(ctx).pop(),
             child: const Text('取消'),
           ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
-            child: const Text('保存'),
+          McpSoftActionButton(
+            label: '保存',
+            primary: true,
+            compact: true,
+            onTap: () => Navigator.of(ctx).pop(ctrl.text.trim()),
           ),
         ],
       ),
@@ -202,12 +207,12 @@ class _ProjectCleanRow extends StatelessWidget {
     final title = project.name.trim().isNotEmpty ? project.name : project.id;
 
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
+      padding: const EdgeInsets.symmetric(vertical: 11),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           McpStatusDot(color: localPath.isNotEmpty ? c.done : c.primary),
-          const SizedBox(width: 12),
+          const SizedBox(width: 11),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -217,12 +222,12 @@ class _ProjectCleanRow extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 14,
+                    fontSize: 13.5,
                     fontWeight: FontWeight.w600,
                     color: c.textPrimary,
                   ),
                 ),
-                const SizedBox(height: 3),
+                const SizedBox(height: 2),
                 Text(
                   [
                     '${project.upstreams.length} 个专属服务',
@@ -238,23 +243,25 @@ class _ProjectCleanRow extends StatelessWidget {
               ],
             ),
           ),
-          if (desktopEdit && onEditLocalPath != null)
-            TextButton(
-              onPressed: busy ? null : onEditLocalPath,
-              child: Text(
-                localPath.isEmpty ? '映射目录' : '改目录',
-                style: const TextStyle(fontSize: 12),
-              ),
+          if (desktopEdit && onEditLocalPath != null) ...[
+            McpSoftActionButton(
+              label: localPath.isEmpty ? '映射目录' : '改目录',
+              compact: true,
+              onTap: busy ? null : onEditLocalPath,
             ),
+            const SizedBox(width: 4),
+          ],
           if (desktopEdit)
             IconButton(
               tooltip: '编辑项目',
+              visualDensity: VisualDensity.compact,
               onPressed: busy ? null : onEditProject,
               icon: const Icon(Icons.edit_outlined, size: 17),
             ),
           if (desktopEdit)
             IconButton(
               tooltip: '删除项目',
+              visualDensity: VisualDensity.compact,
               onPressed: busy ? null : onDelete,
               icon: Icon(
                 Icons.delete_outline_rounded,

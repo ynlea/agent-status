@@ -244,42 +244,43 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
             ),
             const SizedBox(height: 12),
 
-            // 简洁操作栏
+            // 简洁操作栏（对齐轻芽柔和按钮）
             Wrap(
               spacing: 8,
               runSpacing: 8,
               children: [
                 if (widget.machineOnline)
-                  FilledButton.tonalIcon(
-                    onPressed: _testing ? null : () => unawaited(_runTest()),
-                    icon: _testing
-                        ? const SizedBox(
-                            width: 13,
-                            height: 13,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.bolt_rounded, size: 15),
-                    label: const Text('测试连接', style: TextStyle(fontSize: 12)),
+                  McpSoftActionButton(
+                    label: '测试连接',
+                    icon: Icons.bolt_rounded,
+                    loading: _testing,
+                    compact: true,
+                    onTap: _testing ? null : () => unawaited(_runTest()),
                   ),
                 if (canWake)
-                  FilledButton.tonalIcon(
-                    onPressed: () => unawaited(
+                  McpSoftActionButton(
+                    label: '唤醒',
+                    icon: Icons.play_arrow_rounded,
+                    compact: true,
+                    onTap: () => unawaited(
                       repo.wakeService(widget.machineId, widget.serviceId),
                     ),
-                    icon: const Icon(Icons.play_arrow_rounded, size: 16),
-                    label: const Text('唤醒', style: TextStyle(fontSize: 12)),
                   ),
                 if (canSleep)
-                  FilledButton.tonalIcon(
-                    onPressed: () => unawaited(
+                  McpSoftActionButton(
+                    label: '休眠',
+                    icon: Icons.bedtime_outlined,
+                    compact: true,
+                    onTap: () => unawaited(
                       repo.sleepService(widget.machineId, widget.serviceId),
                     ),
-                    icon: const Icon(Icons.bedtime_outlined, size: 15),
-                    label: const Text('休眠', style: TextStyle(fontSize: 12)),
                   ),
                 if (desktopEdit && tpl != null)
-                  OutlinedButton.icon(
-                    onPressed: () async {
+                  McpSoftActionButton(
+                    label: '编辑配置',
+                    icon: Icons.edit_outlined,
+                    compact: true,
+                    onTap: () async {
                       final edited = await showMcpUpstreamEditorSheet(
                         context,
                         initial: tpl,
@@ -308,12 +309,14 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                         await repo.upsertGlobalUpstream(edited);
                       }
                     },
-                    icon: const Icon(Icons.edit_outlined, size: 15),
-                    label: const Text('编辑配置', style: TextStyle(fontSize: 12)),
                   ),
                 if (desktopEdit && tpl != null)
-                  TextButton.icon(
-                    onPressed: () async {
+                  McpSoftActionButton(
+                    label: '删除',
+                    icon: Icons.delete_outline_rounded,
+                    danger: true,
+                    compact: true,
+                    onTap: () async {
                       if (widget.isLocalOnly && detail != null) {
                         final next = detail.override.localUpstreams
                             .where((u) => u.id != tpl!.id)
@@ -335,9 +338,6 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                       }
                       if (context.mounted) Navigator.of(context).pop();
                     },
-                    style: TextButton.styleFrom(foregroundColor: c.confirm),
-                    icon: const Icon(Icons.delete_outline_rounded, size: 16),
-                    label: const Text('删除', style: TextStyle(fontSize: 12)),
                   ),
               ],
             ),
@@ -597,8 +597,10 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                     style: TextStyle(fontSize: 13, color: c.textSecondary),
                   ),
                 ),
-                FilledButton.tonal(
-                  onPressed: detail == null
+                McpSoftActionButton(
+                  label: '设置本机覆写',
+                  compact: true,
+                  onTap: detail == null
                       ? null
                       : () async {
                           final res = await showMcpUpstreamOverrideEditorSheet(
@@ -631,7 +633,6 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                             ),
                           );
                         },
-                  child: const Text('设置本机覆写', style: TextStyle(fontSize: 12)),
                 ),
               ],
             ),
@@ -665,8 +666,10 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                 const SizedBox(height: 10),
                 Row(
                   children: [
-                    FilledButton.tonal(
-                      onPressed: detail == null
+                    McpSoftActionButton(
+                      label: '编辑覆写',
+                      compact: true,
+                      onTap: detail == null
                           ? null
                           : () async {
                               final res =
@@ -704,7 +707,6 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                                 ),
                               );
                             },
-                      child: const Text('编辑覆写', style: TextStyle(fontSize: 12)),
                     ),
                     const SizedBox(width: 8),
                     TextButton(

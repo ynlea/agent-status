@@ -188,8 +188,11 @@ class _McpSettingsDrawerBodyState
             const SizedBox(height: 8),
             Align(
               alignment: Alignment.centerLeft,
-              child: OutlinedButton.icon(
-                onPressed: () async {
+              child: McpSoftActionButton(
+                label: '修改端口、键名或项目目录',
+                icon: Icons.tune_rounded,
+                compact: true,
+                onTap: () async {
                   final edited = await showMcpDeviceOverrideEditorSheet(
                     context,
                     machineName: machine.machineName,
@@ -200,8 +203,6 @@ class _McpSettingsDrawerBodyState
                     await repo.upsertDeviceOverride(edited);
                   }
                 },
-                icon: const Icon(Icons.tune_rounded, size: 15),
-                label: const Text('修改端口、键名或项目目录', style: TextStyle(fontSize: 12)),
               ),
             ),
           ],
@@ -253,8 +254,11 @@ class _McpSettingsDrawerBodyState
         if (desktopEdit)
           Align(
             alignment: Alignment.centerLeft,
-            child: FilledButton.tonalIcon(
-              onPressed: () async {
+            child: McpSoftActionButton(
+              label: '修改全局策略',
+              icon: Icons.edit_outlined,
+              compact: true,
+              onTap: () async {
                 final edited = await showMcpSettingsEditorSheet(
                   context,
                   initial: s,
@@ -263,8 +267,6 @@ class _McpSettingsDrawerBodyState
                   await repo.updateSettings(edited);
                 }
               },
-              icon: const Icon(Icons.edit_outlined, size: 15),
-              label: const Text('修改全局策略', style: TextStyle(fontSize: 12)),
             ),
           )
         else
@@ -297,8 +299,11 @@ class _McpSettingsDrawerBodyState
               ),
             ),
             if (desktopEdit)
-              FilledButton.tonalIcon(
-                onPressed: () async {
+              McpSoftActionButton(
+                label: '新增密钥',
+                icon: Icons.add_rounded,
+                compact: true,
+                onTap: () async {
                   final res = await showMcpSecretEditorSheet(
                     context,
                     machines: mcpState.machines,
@@ -307,8 +312,6 @@ class _McpSettingsDrawerBodyState
                     await repo.upsertSecret(res.name, res.req);
                   }
                 },
-                icon: const Icon(Icons.add_rounded, size: 16),
-                label: const Text('新增密钥', style: TextStyle(fontSize: 12)),
               ),
           ],
         ),
@@ -421,8 +424,11 @@ class _McpSettingsDrawerBodyState
               ),
             ),
             if (desktopEdit)
-              FilledButton.tonalIcon(
-                onPressed: () async {
+              McpSoftActionButton(
+                label: '新建令牌',
+                icon: Icons.add_rounded,
+                compact: true,
+                onTap: () async {
                   final req = await showMcpTokenEditorSheet(
                     context,
                     machines: mcpState.machines,
@@ -433,8 +439,6 @@ class _McpSettingsDrawerBodyState
                     await showMcpTokenOnceDialog(context, token: created);
                   }
                 },
-                icon: const Icon(Icons.add_rounded, size: 16),
-                label: const Text('新建令牌', style: TextStyle(fontSize: 12)),
               ),
           ],
         ),
@@ -600,17 +604,13 @@ class _McpSettingsDrawerBodyState
                   child: const Text('同步', style: TextStyle(fontSize: 12)),
                 ),
               if (!isSelected)
-                FilledButton.tonal(
-                  onPressed: () {
+                McpSoftActionButton(
+                  label: '切换查看',
+                  compact: true,
+                  onTap: () {
                     widget.onSelectMachine(m.machineId);
                     Navigator.of(context).pop();
                   },
-                  style: FilledButton.styleFrom(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                    minimumSize: const Size(0, 30),
-                  ),
-                  child: const Text('切换查看', style: TextStyle(fontSize: 12)),
                 )
               else
                 Text(

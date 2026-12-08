@@ -530,11 +530,8 @@ void main() {
 
         // 活跃对话折叠条展开后在 360px 下不溢出
         final sessionsToggle = find.textContaining('活跃对话正连接此网关');
-        await tester.scrollUntilVisible(
-          sessionsToggle,
-          240,
-          scrollable: find.byType(Scrollable).last,
-        );
+        await tester.ensureVisible(sessionsToggle);
+        await tester.pumpAndSettle();
         await tester.tap(sessionsToggle);
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);

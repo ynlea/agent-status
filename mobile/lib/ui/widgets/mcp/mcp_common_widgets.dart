@@ -7,6 +7,7 @@ import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
+import '../common/glass_surface.dart';
 
 /// 桌面与移动端能力边界判定：
 /// - 桌面宽屏（>= 720）：开放全部 Phase 1 + Phase 2 配置编辑、密钥/令牌管理与客户端接入能力
@@ -306,6 +307,104 @@ class McpPendingSyncBanner extends StatelessWidget {
   }
 }
 
+/// 轻芽全站统一风格的柔和按钮（8px 同心圆角、极细边框、轻按压缩放），
+/// 用于卡片与抽屉内操作，与 FilterPill / QingyaHeaderActionPill 视觉同族。
+class McpSoftActionButton extends StatelessWidget {
+  const McpSoftActionButton({
+    super.key,
+    required this.label,
+    required this.onTap,
+    this.icon,
+    this.primary = false,
+    this.danger = false,
+    this.loading = false,
+    this.compact = false,
+  });
+
+  final String label;
+  final VoidCallback? onTap;
+  final IconData? icon;
+  final bool primary;
+  final bool danger;
+  final bool loading;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final disabled = onTap == null || loading;
+    final Color bg;
+    final Color fg;
+    final Color border;
+    if (primary) {
+      bg = c.textPrimary;
+      fg = c.card;
+      border = Colors.transparent;
+    } else if (danger) {
+      bg = c.confirmSoft;
+      fg = c.confirm;
+      border = c.confirm.withValues(alpha: 0.24);
+    } else {
+      bg = c.isDark
+          ? c.surfaceSubtle.withValues(alpha: 0.65)
+          : c.surfaceSubtle.withValues(alpha: 0.85);
+      fg = c.textPrimary;
+      border = c.hairline;
+    }
+
+    return QingyaTapScale(
+      onTap: disabled ? null : onTap,
+      pressedScale: 0.97,
+      child: AnimatedOpacity(
+        duration: const Duration(milliseconds: 140),
+        opacity: disabled ? 0.45 : 1.0,
+        child: Material(
+          color: bg,
+          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            onTap: disabled ? null : onTap,
+            child: Container(
+              height: compact ? 30 : 34,
+              padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 12),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                border: Border.all(color: border, width: 0.85),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (loading) ...[
+                    SizedBox(
+                      width: 13,
+                      height: 13,
+                      child:
+                          CircularProgressIndicator(strokeWidth: 1.8, color: fg),
+                    ),
+                    const SizedBox(width: 6),
+                  ] else if (icon != null) ...[
+                    Icon(icon, size: compact ? 14 : 15, color: fg),
+                    const SizedBox(width: 5),
+                  ],
+                  Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: compact ? 12 : 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: fg,
+                      height: 1.1,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// 极简状态圆点（取代满屏厚重胶囊标签）。
 class McpStatusDot extends StatelessWidget {
   const McpStatusDot({
@@ -409,14 +508,14 @@ class McpHeaderDeviceMenu extends StatelessWidget {
           ),
       ],
       child: Container(
-        padding: EdgeInsets.symmetric(
-          horizontal: compact ? 9 : 11,
-          vertical: compact ? 5 : 6,
-        ),
+        height: compact ? 32 : 34,
+        padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 11),
         decoration: BoxDecoration(
-          color: c.card,
+          color: c.isDark
+              ? c.surfaceSubtle.withValues(alpha: 0.72)
+              : c.surfaceSubtle.withValues(alpha: 0.85),
           borderRadius: BorderRadius.circular(QingyaRadius.sm),
-          border: Border.all(color: c.hairline),
+          border: Border.all(color: c.hairline, width: 0.85),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,

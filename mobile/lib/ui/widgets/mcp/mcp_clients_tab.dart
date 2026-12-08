@@ -12,8 +12,7 @@ import 'mcp_client_dialogs.dart';
 import 'mcp_common_widgets.dart';
 import 'mcp_import_wizard.dart';
 
-/// Tab 1：客户端一键接入与快照回滚。
-/// 已安装/已接入的客户端置顶清晰展示，未检测到的默认折叠，不铺满整屏。
+/// Tab 1：客户端一键接入与快照回滚（全量使用轻芽柔和按钮与统一卡片圆角）。
 class McpClientsTab extends ConsumerStatefulWidget {
   const McpClientsTab({
     super.key,
@@ -68,6 +67,7 @@ class _McpClientsTabState extends ConsumerState<McpClientsTab> {
     final uninstalled =
         clients.where((e) => !e.configured && !e.installed).toList();
     final configuredCount = detected.where((e) => e.configured).length;
+    final busy = widget.state.busyHint != null;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -90,8 +90,11 @@ class _McpClientsTabState extends ConsumerState<McpClientsTab> {
             runSpacing: 6,
             children: [
               if (desktopEdit)
-                OutlinedButton.icon(
-                  onPressed: (!machine.online || widget.state.busyHint != null)
+                McpSoftActionButton(
+                  label: '导入旧配置',
+                  icon: Icons.auto_fix_high_rounded,
+                  compact: true,
+                  onTap: (!machine.online || busy)
                       ? null
                       : () async {
                           final res = await showMcpImportWizardDialog(
@@ -108,19 +111,21 @@ class _McpClientsTabState extends ConsumerState<McpClientsTab> {
                             ),
                           );
                         },
-                  icon: const Icon(Icons.auto_fix_high_rounded, size: 15),
-                  label: const Text('导入旧配置', style: TextStyle(fontSize: 12)),
                 ),
               if (desktopEdit)
-                FilledButton.tonalIcon(
-                  onPressed: (!machine.online || widget.state.busyHint != null)
+                McpSoftActionButton(
+                  label: '重新检测',
+                  icon: Icons.radar_rounded,
+                  compact: true,
+                  onTap: (!machine.online || busy)
                       ? null
                       : () => unawaited(repo.scanClients(machine.machineId)),
-                  icon: const Icon(Icons.radar_rounded, size: 15),
-                  label: const Text('重新检测', style: TextStyle(fontSize: 12)),
                 ),
-              OutlinedButton.icon(
-                onPressed: !machine.online
+              McpSoftActionButton(
+                label: '快照回滚',
+                icon: Icons.history_rounded,
+                compact: true,
+                onTap: !machine.online
                     ? null
                     : () => unawaited(
                           showMcpSnapshotsSheet(
@@ -130,23 +135,17 @@ class _McpClientsTabState extends ConsumerState<McpClientsTab> {
                             machineName: machine.machineName,
                           ),
                         ),
-                icon: const Icon(Icons.history_rounded, size: 15),
-                label: const Text('快照回滚', style: TextStyle(fontSize: 12)),
               ),
             ],
           ),
           child: clients.isEmpty
               ? Padding(
                   padding: const EdgeInsets.symmetric(vertical: 20),
-                  child: Column(
-                    children: [
-                      Text(
-                        desktopEdit
-                            ? '点击右上角「重新检测」即可自动识别本机已安装的客户端。'
-                            : '暂无该设备的客户端探测结果，可在桌面端触发检测。',
-                        style: TextStyle(fontSize: 13, color: c.textTertiary),
-                      ),
-                    ],
+                  child: Text(
+                    desktopEdit
+                        ? '点击右上角「重新检测」即可自动识别本机已安装的客户端。'
+                        : '暂无该设备的客户端探测结果，可在桌面端触发检测。',
+                    style: TextStyle(fontSize: 13, color: c.textTertiary),
                   ),
                 )
               : Column(
@@ -251,13 +250,13 @@ class _ClientCardGrid extends StatelessWidget {
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final cols = constraints.maxWidth >= 900
+        final cols = constraints.maxWidth >= 960
             ? 3
             : (constraints.maxWidth >= 560 ? 2 : 1);
-        final itemW = (constraints.maxWidth - (cols - 1) * 10) / cols;
+        final itemW = (constraints.maxWidth - (cols - 1) * 12) / cols;
         return Wrap(
-          spacing: 10,
-          runSpacing: 10,
+          spacing: 12,
+          runSpacing: 12,
           children: [
             for (final item in items)
               SizedBox(
@@ -300,14 +299,15 @@ class _ClientTile extends StatelessWidget {
         : (item.installed ? '待接入' : '未安装');
 
     return Container(
-      padding: const EdgeInsets.all(13),
+      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: c.surfaceSubtle.withValues(alpha: 0.5),
-        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+        color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.5 : 0.65),
+        borderRadius: BorderRadius.circular(QingyaRadius.md),
         border: Border.all(
           color: item.configured
               ? c.done.withValues(alpha: 0.28)
               : c.hairline,
+          width: 0.85,
         ),
       ),
       child: Column(
@@ -361,35 +361,12 @@ class _ClientTile extends StatelessWidget {
                   )
                 else
                   const Spacer(),
-                item.configured
-                    ? OutlinedButton(
-                        onPressed: machineOnline ? onPreview : null,
-                        style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 4,
-                          ),
-                          minimumSize: const Size(0, 30),
-                        ),
-                        child: const Text(
-                          '更新配置',
-                          style: TextStyle(fontSize: 12),
-                        ),
-                      )
-                    : FilledButton.tonal(
-                        onPressed: machineOnline ? onPreview : null,
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 4,
-                          ),
-                          minimumSize: const Size(0, 30),
-                        ),
-                        child: const Text(
-                          '一键接入',
-                          style: TextStyle(fontSize: 12),
-                        ),
-                      ),
+                McpSoftActionButton(
+                  label: item.configured ? '更新配置' : '一键接入',
+                  primary: !item.configured && item.installed,
+                  compact: true,
+                  onTap: machineOnline ? onPreview : null,
+                ),
               ],
             ),
           ],

@@ -11,17 +11,20 @@ import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
+import '../widgets/common/skeleton.dart';
 import '../widgets/common/smooth_scroll.dart';
 import '../widgets/mcp/mcp_calls_tab.dart';
 import '../widgets/mcp/mcp_clients_tab.dart';
 import '../widgets/mcp/mcp_common_widgets.dart';
+import '../widgets/mcp/mcp_editors.dart';
+import '../widgets/mcp/mcp_import_wizard.dart';
 import '../widgets/mcp/mcp_projects_tab.dart';
 import '../widgets/mcp/mcp_services_tab.dart';
 import '../widgets/mcp/mcp_settings_sheet.dart';
 
-/// 轻芽多设备 MCP 网关主页面（极简重构版）：
-/// - 顶栏统一选定当前设备 + 同步 + 「设置」抽屉（密钥、令牌、端口、全设备总览）
-/// - 主导航收口为 4 个贴近直觉的视图：服务 / 客户端 / 项目 / 调用
+/// 轻芽多设备 MCP 网关主页面（与设备/调用记录/总览完全同源视觉体系）：
+/// - 1360 统一版心 + QingyaGlassHeader 顶栏加载线 + QingyaHeaderActionPill 主操作 + 骨架屏
+/// - 顶栏统一选定设备与「设置」抽屉，主导航为「服务 / 客户端 / 项目 / 调用」4 项
 class McpGatewayPage extends ConsumerStatefulWidget {
   const McpGatewayPage({
     super.key,
@@ -101,6 +104,56 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
     );
   }
 
+  Future<void> _openImportWizard(MCPMachineOverviewItem machine) async {
+    final res = await showMcpImportWizardDialog(
+      context,
+      machineId: machine.machineId,
+      machineName: machine.machineName,
+    );
+    if (!mounted || res == null) return;
+    final parts = <String>[
+      if (res.created > 0) '新增 ${res.created} 项',
+      if (res.updated > 0) '更新 ${res.updated} 项',
+      if (res.secretsCreated > 0) '保护 ${res.secretsCreated} 项密钥',
+    ];
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          parts.isEmpty ? '已导入所选服务' : '导入完成：${parts.join('，')}',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openCreateService(
+    MCPMachineOverviewItem? machine,
+    MCPMachineDetailResponse? detail,
+  ) async {
+    final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
+    final tpl = await showMcpUpstreamEditorSheet(
+      context,
+      sheetTitle: '添加工具服务',
+    );
+    if (tpl == null) return;
+    if (tpl.scope.isEmpty && machine != null && detail != null) {
+      final list = [...detail.override.localUpstreams, tpl];
+      await repo.upsertDeviceOverride(
+        MCPDeviceOverride(
+          machineId: detail.override.machineId,
+          enabled: detail.override.enabled,
+          listenHost: detail.override.listenHost,
+          listenPort: detail.override.listenPort,
+          serverKey: detail.override.serverKey,
+          projectRoots: detail.override.projectRoots,
+          upstreamOverrides: detail.override.upstreamOverrides,
+          localUpstreams: list,
+        ),
+      );
+    } else {
+      await repo.upsertGlobalUpstream(tpl);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
@@ -118,11 +171,13 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
             (m) => m.machineId == selectedMachineId,
             orElse: () => machines.first,
           );
+    final activeDetail = activeMachine == null
+        ? null
+        : mcpState.detailFor(activeMachine.machineId);
 
-    // 首次加载完设备列表后自动拉取当前设备的详情
     if (activeMachine != null &&
         _loadedDetailId != activeMachine.machineId &&
-        mcpState.detailFor(activeMachine.machineId) == null) {
+        activeDetail == null) {
       _loadedDetailId = activeMachine.machineId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -135,10 +190,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
     }
 
     final globalCount = mcpState.config?.upstreams.length ?? 0;
-    final localCount = activeMachine == null
-        ? 0
-        : (mcpState.detailFor(activeMachine.machineId)?.override.localUpstreams.length ??
-            0);
+    final localCount = activeDetail?.override.localUpstreams.length ?? 0;
     final serviceTotal = globalCount + localCount;
     final projectsCount = mcpState.config?.projects.length ?? 0;
 
@@ -176,6 +228,9 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
       _ => McpServicesTab(
           state: mcpState,
           machine: activeMachine,
+          onOpenImport: activeMachine == null
+              ? null
+              : () => unawaited(_openImportWizard(activeMachine)),
           onJumpToClients: () {
             ref.read(mcpGatewayTabProvider.notifier).state = 1;
             if (_scrollCtrl.hasClients) _scrollCtrl.jumpTo(0);
@@ -186,6 +241,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
     final listContent = ListView(
       controller: _scrollCtrl,
       physics: qingyaScrollPhysics(alwaysScrollable: true),
+      cacheExtent: kQingyaScrollCacheExtent,
       padding: EdgeInsets.fromLTRB(
         wide ? 24 : 16,
         16,
@@ -199,43 +255,31 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
           onRetry: () => unawaited(_refresh(activeMachine?.machineId)),
         ),
         if (mcpState.busyHint != null) ...[
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            decoration: BoxDecoration(
-              color: c.primarySoft,
-              borderRadius: BorderRadius.circular(QingyaRadius.md),
-            ),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
             child: Row(
               children: [
                 SizedBox(
-                  width: 14,
-                  height: 14,
+                  width: 12,
+                  height: 12,
                   child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: c.primary,
+                    strokeWidth: 1.8,
+                    color: c.textTertiary,
                   ),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     mcpState.busyHint!,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                      color: c.primary,
-                    ),
+                    style: TextStyle(fontSize: 12, color: c.textSecondary),
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 12),
         ],
         if (mcpState.loading && !mcpState.initialized)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 64),
-            child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
-          )
+          const QingyaListSkeleton(itemCount: 4, showMetricsStrip: true)
         else
           QingyaFadeSwitcher(
             child: KeyedSubtree(
@@ -250,7 +294,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
         ? Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1120),
+              constraints: const BoxConstraints(maxWidth: 1360),
               child: listContent,
             ),
           )
@@ -266,12 +310,15 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
       compact: !wide,
     );
 
+    final busy = mcpState.busyHint != null;
+
     return Scaffold(
       backgroundColor: c.scaffold,
       body: Column(
         children: [
           QingyaGlassHeader(
             title: '网关',
+            loading: mcpState.loading || busy,
             leading: (!wide && !widget.managedByShell)
                 ? QingyaHeaderIconButton(
                     icon: Icons.arrow_back_ios_new_rounded,
@@ -287,11 +334,30 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
                 : null,
             titleTrailing: machines.isNotEmpty ? deviceSwitcher : null,
             actions: [
+              if (wide && activeMachine != null)
+                QingyaHeaderActionPill(
+                  label: '一键导入',
+                  icon: Icons.auto_fix_high_rounded,
+                  primary: true,
+                  onTap: (!activeMachine.online || busy)
+                      ? null
+                      : () => unawaited(_openImportWizard(activeMachine)),
+                ),
+              if (wide)
+                QingyaHeaderActionPill(
+                  label: '添加服务',
+                  icon: Icons.add_rounded,
+                  onTap: busy
+                      ? null
+                      : () => unawaited(
+                            _openCreateService(activeMachine, activeDetail),
+                          ),
+                ),
               if (wide)
                 QingyaHeaderIconButton(
                   icon: Icons.sync_rounded,
                   tooltip: activeMachine?.online == true ? '立即同步配置' : '刷新',
-                  loading: mcpState.loading || mcpState.busyHint != null,
+                  loading: mcpState.loading || busy,
                   onTap: () {
                     if (activeMachine != null && activeMachine.online) {
                       unawaited(
