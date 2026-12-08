@@ -38,6 +38,7 @@ flutter:
     - assets/icons/app_icon.ico
     - assets/icons/agents/
     - assets/icons/models/
+    - assets/sprout/
   fonts:
     - family: Inter
       fonts:

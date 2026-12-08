@@ -5,10 +5,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/prefs/settings_store.dart';
-import '../../data/repo/history_repository.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
 import '../../data/repo/session_history_repository.dart';
+import '../../data/repo/sprout_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
@@ -16,7 +16,6 @@ import '../../domain/models.dart';
 import '../../domain/sprout_growth.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
-import '../widgets/charts/activity_timeline_card.dart';
 import '../widgets/charts/device_activity_strip.dart';
 import '../widgets/charts/usage_trend_chart.dart';
 import '../widgets/common/agent_icon.dart';
@@ -26,6 +25,7 @@ import '../widgets/common/glass_surface.dart';
 import '../widgets/common/home_sprout_badge.dart';
 import '../widgets/common/interactive_stat_tiles.dart';
 import '../widgets/common/liquid_nav_bar.dart';
+import '../widgets/common/recent_sessions_card.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/quota_section.dart';
 import 'devices_page.dart';
@@ -44,10 +44,21 @@ class HomePage extends ConsumerStatefulWidget {
 class _HomePageState extends ConsumerState<HomePage> {
   int _mobileChartTab = 0; // 0: 渠道分布, 1: 今日趋势
 
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(
+        ref.read(sessionHistoryRepositoryProvider.notifier).ensureLoaded(),
+      );
+    });
+  }
+
   Future<void> _refreshAll() async {
     await Future.wait([
       ref.read(statusRepositoryProvider.notifier).refresh(),
-      ref.read(historyRepositoryProvider.notifier).refresh(),
+      ref.read(sessionHistoryRepositoryProvider.notifier).refresh(),
       ref.read(quotaRepositoryProvider.notifier).refresh(silent: true),
       ref.read(todayOverviewUsageProvider.notifier).refresh(),
     ]);
@@ -91,13 +102,13 @@ class _HomePageState extends ConsumerState<HomePage> {
     );
   }
 
-  void _openHistoryEntry(BuildContext context, HistoryEntry e) {
+  void _openRecentSession(BuildContext context, RecentSessionRowData item) {
     _openSessionById(
       context,
-      machineId: e.machineId,
-      agent: e.agent,
-      sessionId: e.sessionId,
-      title: e.displayName.isNotEmpty ? e.displayName : e.sessionId,
+      machineId: item.machineId,
+      agent: item.agent,
+      sessionId: item.sessionId,
+      title: item.title,
     );
   }
 
@@ -133,12 +144,14 @@ class _HomePageState extends ConsumerState<HomePage> {
     final expanded = viewport == QingyaViewport.expanded;
 
     final status = ref.watch(statusRepositoryProvider);
-    final history = ref.watch(historyRepositoryProvider);
+    final sessionHistory = ref.watch(sessionHistoryRepositoryProvider);
     final todayAsync = ref.watch(todayOverviewUsageProvider);
     final latestRel = ref.watch(latestReleaseProvider).valueOrNull;
     final sproutEnabled = ref.watch(
       settingsProvider.select((s) => s.islandSproutEnabled),
     );
+    final gardenSnap = ref.watch(sproutGardenProvider).valueOrNull;
+    final celebration = ref.watch(sproutCelebrationProvider);
 
     final machines = status.machines;
     final onlineMachines = machines.where((m) => m.online).length;
@@ -168,6 +181,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     // 与桌面灵动岛共用同一成长公式：优先采用今日汇总，未就绪时回退活跃会话用量总和。
     final sproutTokens = todayMetrics?.realUsage ??
         status.sessions.fold<int>(0, (sum, s) => sum + (s.realUsage ?? 0));
+    final todaySpecimen = gardenSnap?.todaySpecimen;
     final sproutGrowth = SproutGrowthState.compute(
       connected: status.connected,
       confirmCount: confirmCount,
@@ -175,6 +189,8 @@ class _HomePageState extends ConsumerState<HomePage> {
       doneCount: doneCount,
       todayTokens: sproutTokens,
       todayEvents: todayMetrics?.eventCount ?? 0,
+      variety: todaySpecimen?.variety,
+      equippedPot: gardenSnap?.profile.equippedPot ?? SproutPot.terracotta,
     );
     const todayQuery = UsageQueryState(preset: UsageRangePreset.today);
     final trendPoints = buildUsageTrendPoints(
@@ -482,40 +498,14 @@ class _HomePageState extends ConsumerState<HomePage> {
           onViewAll: () => context.go('/devices'),
         );
 
-    Widget recentActivityCard({bool expandChild = false}) {
-      final timeline = ActivityTimelineCard(
-        entries: history.entries,
-        maxItems: wide ? 8 : 6,
-        compact: true,
-        embedded: true,
-        onTapEntry: (e) => _openHistoryEntry(context, e),
-      );
-      return DashboardCard(
-        title: '近期动态',
-        expandChild: expandChild,
-        trailing: TextButton(
-          onPressed: () {
-            if (wide) {
-              context.go('/sessions/history');
-            } else {
-              context.push('/history');
-            }
-          },
-          style: TextButton.styleFrom(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            minimumSize: Size.zero,
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          ),
-          child: const Text('历史会话 ›'),
-        ),
-        child: expandChild
-            ? SingleChildScrollView(
-                physics: const BouncingScrollPhysics(),
-                child: timeline,
-              )
-            : timeline,
-      );
-    }
+    Widget recentActivityCard({bool expandChild = false}) => RecentSessionsCard(
+          liveSessions: activeSessions,
+          historyItems: sessionHistory.items,
+          maxItems: wide ? 8 : 6,
+          expandChild: expandChild,
+          onTapSession: (item) => _openRecentSession(context, item),
+          onViewAll: () => context.go('/sessions'),
+        );
 
     final listContent = ListView(
       physics: const AlwaysScrollableScrollPhysics(
@@ -716,13 +706,18 @@ class _HomePageState extends ConsumerState<HomePage> {
             titleTrailing: !wide && sproutEnabled
                 ? HomeSproutHeaderBadge(
                     growth: sproutGrowth,
+                    streakDays: gardenSnap?.summary.currentStreak ?? 0,
                     onTap: () => unawaited(
                       showSproutGrowthSheet(
                         context,
                         growth: sproutGrowth,
                         doneCount: doneCount,
                         confirmCount: confirmCount,
+                        garden: gardenSnap,
                         onOpenSessions: () => context.go('/sessions'),
+                        onOpenGarden: () => wide
+                            ? context.go('/sprout')
+                            : context.push('/mobile-sprout'),
                       ),
                     ),
                   )
@@ -744,6 +739,15 @@ class _HomePageState extends ConsumerState<HomePage> {
                 ),
             ],
           ),
+          if (sproutEnabled && celebration != null)
+            SproutCelebrationBanner(
+              event: celebration,
+              onDismiss: () =>
+                  ref.read(sproutCelebrationProvider.notifier).state = null,
+              onOpenGarden: () => wide
+                  ? context.go('/sprout')
+                  : context.push('/mobile-sprout'),
+            ),
           Expanded(child: scrollBody),
         ],
       ),

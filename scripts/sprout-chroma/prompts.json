@@ -1,0 +1,75 @@
+{
+  "styleAnchor": "Unified storybook botanical watercolor icon set (Sakura-benchmark quality): warm hand-inked dark cocoa-brown outlines (#4A352A) with subtle organic colored-pencil/watercolor paper tooth texture enclosing every contour; luminous soft creamy paper highlights (#FAF5EA) blended with delicate translucent watercolor shading. Strictly NO #00FF00, NO neon green, NO bright lime green inside any subject (keep all foliage strictly in muted warm olive, dusty sage, or deep pine-teal). Generous empty solid #00FF00 chroma-key green margins around every icon and wide clean #00FF00 center gutters. Strictly NO text, NO letters, NO numbers, NO watermark, NO frame, NO grid lines, NO dividers, NO drop shadows, NO reflections, NO white sticker outline.",
+  "boards": [
+    {
+      "id": "01-base-stages",
+      "file": "01-base-stages.png",
+      "quadrants": {
+        "top-left": "stage_seed.png — Plump warm chestnut-brown and creamy-ivory dormant plant seed resting on a tiny curved warm-soil mound, with a subtle pale sage-teal pinpoint tip at top ready to sprout.",
+        "top-right": "stage_germinate.png — Freshly germinating seedling breaking gently out of a tiny curved warm-soil mound: one curved creamy-tan stem unfurling a single soft dusty-sage watercolor leaf tilted right and a tiny unopened cream bud on the left.",
+        "bottom-left": "stage_sprout.png — Balanced young two-leaf sprout rising from a tiny curved warm-soil mound: delicate upright stem with one creamy-ivory-tinted sage leaf on the left and a larger rich muted olive-teal main leaf on the right.",
+        "bottom-right": "stage_flourish.png — Lush flourishing leafy stem rising from a tiny curved warm-soil mound: three graceful layered leaves in muted warm olive, dusty sage, and deep pine-teal, accented by two glistening pearly dewdrops."
+      }
+    },
+    {
+      "id": "02-blooms-a",
+      "file": "02-blooms-a.png",
+      "quadrants": {
+        "top-left": "bloom_sunny.png — Sunny Classic Bloom: graceful three-leaf botanical stem in warm olive and sage crowned with a radiant warm honey-gold four-petal star blossom with a creamy white pearl center.",
+        "top-right": "bloom_moonlight.png — Moonlight Night Sprout: deep twilight indigo-sage leaves with delicate pale silver veins, crowned with a luminous pale icy-blue crescent-petal blossom and tiny warm golden star specks.",
+        "bottom-left": "bloom_dew.png — Morning Dew Sprout: warm dawn-tinted dusty olive leaves adorned with three sparkling crystal-clear morning dewdrops and a soft apricot-peach sunrise blossom at top.",
+        "bottom-right": "bloom_twin.png — Twin Collaboration Sprout: two intertwined slender stems rising together from one soil mound, crowned by a pair of harmonizing watercolor blossoms (one soft blush-pink, one warm butter-gold)."
+      }
+    },
+    {
+      "id": "03-blooms-b",
+      "file": "03-blooms-b.png",
+      "quadrants": {
+        "top-left": "bloom_cloud.png — Cloud Cross-Device Sprout: airy teal-sage botanical sprout nestled atop two tiny fluffy cream-and-sky watercolor cloud puffs, crowned with a gentle sky-blue five-petal flower.",
+        "top-right": "bloom_frost.png — Frost Crystal Sprout: translucent glacier-blue and frosted sage-teal crystalline leaves topped by a delicate six-point snow-crystal blossom with pearly highlights.",
+        "bottom-left": "bloom_amber.png — Contemplative Amber Sprout: warm autumn-olive leaves cradling a glowing translucent honey-amber gem-like star bud at the center of soft golden petals.",
+        "bottom-right": "bloom_golden.png — Legendary Golden Crown Bloom: regal double-layered warm antique-gold and butter-cream crown flower blooming atop deep pine-olive leaves accented with subtle golden vein highlights."
+      }
+    },
+    {
+      "id": "04-pots",
+      "file": "04-pots.png",
+      "quadrants": {
+        "top-left": "pot_terracotta.png — Classic warm terracotta clay miniature plant pot with a softly rounded rim and gentle handmade brush grain.",
+        "top-right": "pot_obsidian.png — Sleek faceted charcoal-obsidian ceramic bonsai bowl accented with a thin muted jade-teal inlay band.",
+        "bottom-left": "pot_celadon.png — Elegant pale celadon jade porcelain tea-cup planter with delicate crackle-glaze highlights and warm wood foot ring.",
+        "bottom-right": "pot_astral.png — Mystical deep midnight-indigo levitating planter saucer encircled by a delicate antique-gold orbital star ring."
+      }
+    },
+    {
+      "id": "05-badges-a",
+      "file": "05-badges-a.png",
+      "quadrants": {
+        "top-left": "badge_first_bloom.png — Hand-painted circular botanical medallion: warm sage-teal wax-seal badge embossed with a tiny golden sprouting star.",
+        "top-right": "badge_streak_7.png — Hand-painted warm sunset-amber circular badge featuring a seven-petal botanical wreath around a cozy glowing flame-leaf.",
+        "bottom-left": "badge_garden_30.png — Hand-painted rose-blush botanical crest framed by a flourishing mini bouquet of watercolor blossoms.",
+        "bottom-right": "badge_forest_100.png — Hand-painted deep pine-teal circular medallion displaying a serene miniature evergreen grove under a golden star."
+      }
+    },
+    {
+      "id": "06-badges-b",
+      "file": "06-badges-b.png",
+      "quadrants": {
+        "top-left": "badge_cache_master.png — Hand-painted icy sky-blue circular medallion featuring a crisp frost crystal paired with a tiny olive leaf.",
+        "top-right": "badge_multi_device.png — Hand-painted periwinkle-indigo badge depicting two tiny linked floating botanical islands bridged by a golden arc.",
+        "bottom-left": "badge_multi_agent.png — Hand-painted soft lavender-plum medallion showing three harmonizing watercolor petals arranged in a graceful triskelion.",
+        "bottom-right": "badge_record_breaker.png — Hand-painted antique-gold ribboned trophy medallion crowned with a radiant eight-point golden flower."
+      }
+    },
+    {
+      "id": "07-ui-props",
+      "file": "07-ui-props.png",
+      "quadrants": {
+        "top-left": "prop_greenhouse.png — Charming miniature arched glass conservatory greenhouse with warm wooden frames and tiny muted olive plants visible inside.",
+        "top-right": "prop_almanac.png — Leather-bound botanical field almanac journal with creamy pages and a pressed sage leaf ribbon bookmark.",
+        "bottom-left": "prop_harvest_seal.png — Vintage wooden botanical stamp with a warm crimson-terracotta wax seal impression of a tiny sprout.",
+        "bottom-right": "prop_mystery_seed.png — Tied kraft-paper mystery seed packet tied with cream twine and a small wax botanical seal."
+      }
+    }
+  ]
+}

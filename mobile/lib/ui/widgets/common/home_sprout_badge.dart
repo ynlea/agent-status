@@ -3,24 +3,29 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../../data/repo/sprout_repository.dart';
 import '../../../domain/formatters.dart';
+import '../../../domain/sprout_garden.dart';
 import '../../../domain/sprout_growth.dart';
 import '../../../theme/qingya_theme.dart';
 import 'glass_surface.dart';
 import 'qingya_sprout.dart';
+import 'sprout_art.dart';
 
-/// 手机端总览顶栏标题旁的每日嫩芽徽章：
-/// - 高度严格控制在单行顶栏内（28px），与右侧纯图标按钮视觉等重且不挤占数据区
+/// 总览顶栏标题旁的每日嫩芽徽章（手机端与桌面宽屏通用）：
+/// - 高度严格控制在单行顶栏内（28px），不挤占数据区
 /// - 仅在首次出现、成长进阶或实时状态切换时触发一次柔和微动，静置零额外 GPU 消耗
 class HomeSproutHeaderBadge extends StatefulWidget {
   const HomeSproutHeaderBadge({
     super.key,
     required this.growth,
     required this.onTap,
+    this.streakDays = 0,
   });
 
   final SproutGrowthState growth;
   final VoidCallback onTap;
+  final int streakDays;
 
   @override
   State<HomeSproutHeaderBadge> createState() => _HomeSproutHeaderBadgeState();
@@ -55,7 +60,8 @@ class _HomeSproutHeaderBadgeState extends State<HomeSproutHeaderBadge>
   @override
   void didUpdateWidget(covariant HomeSproutHeaderBadge oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final stageChanged = oldWidget.growth.stage != widget.growth.stage;
+    final stageChanged = oldWidget.growth.stage != widget.growth.stage ||
+        oldWidget.growth.variety != widget.growth.variety;
     final moodChanged = oldWidget.growth.mood != widget.growth.mood;
     if (stageChanged ||
         (moodChanged && widget.growth.mood != SproutMood.offline)) {
@@ -106,6 +112,8 @@ class _HomeSproutHeaderBadgeState extends State<HomeSproutHeaderBadge>
         : (growth.stage == SproutStage.bloom
             ? c.working.withValues(alpha: 0.34)
             : c.hairline);
+
+    final badgeText = 'Lv.${growth.stage.level}';
 
     return Tooltip(
       message: '${growth.stage.shortTag} · ${growth.hintText}',
@@ -167,7 +175,7 @@ class _HomeSproutHeaderBadgeState extends State<HomeSproutHeaderBadge>
                   ),
                   const SizedBox(width: 5),
                   Text(
-                    'Lv.${growth.stage.level}',
+                    badgeText,
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
@@ -176,6 +184,20 @@ class _HomeSproutHeaderBadgeState extends State<HomeSproutHeaderBadge>
                       fontFeatures: kTabularFigures,
                     ),
                   ),
+                  if (widget.streakDays >= 2 &&
+                      MediaQuery.sizeOf(context).width >= 400) ...[
+                    const SizedBox(width: 4),
+                    Text(
+                      '· ${widget.streakDays}天',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w500,
+                        color: c.textTertiary,
+                        height: 1.0,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -186,44 +208,169 @@ class _HomeSproutHeaderBadgeState extends State<HomeSproutHeaderBadge>
   }
 }
 
-/// 弹出今日嫩芽成长详情弹层：展示当前等级、实时情绪、升级进度、5 档演化路径与今日产出。
+/// 应用内顶部轻播报胶囊：展示破土、绽放、新品种或新徽章里程碑，点击直达温室。
+class SproutCelebrationBanner extends StatelessWidget {
+  const SproutCelebrationBanner({
+    super.key,
+    required this.event,
+    required this.onDismiss,
+    required this.onOpenGarden,
+  });
+
+  final SproutCelebrationEvent event;
+  final VoidCallback onDismiss;
+  final VoidCallback onOpenGarden;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Material(
+      color: Colors.transparent,
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: c.cardElevated,
+          borderRadius: BorderRadius.circular(QingyaRadius.md),
+          border: Border.all(color: c.done.withValues(alpha: 0.42)),
+          boxShadow: [
+            BoxShadow(
+              color: c.shadowStrong,
+              blurRadius: 16,
+              offset: const Offset(0, 6),
+            ),
+          ],
+        ),
+        child: Row(
+          children: [
+            if (event.badge != null)
+              QingyaMilestoneBadgeArt(badge: event.badge!, size: 36)
+            else
+              QingyaPlantArt(
+                stage: event.stage ?? SproutStage.bloom,
+                variety: event.variety,
+                mood: SproutMood.done,
+                size: 36,
+              ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    event.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    event.subtitle,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: c.textSecondary,
+                      height: 1.3,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            TextButton(
+              onPressed: () {
+                onDismiss();
+                onOpenGarden();
+              },
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                minimumSize: const Size(0, 32),
+              ),
+              child: Text(
+                '去温室',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: c.done,
+                ),
+              ),
+            ),
+            IconButton(
+              onPressed: onDismiss,
+              icon: Icon(Icons.close_rounded, size: 16, color: c.textTertiary),
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 弹出今日嫩芽成长详情弹层：展示盆栽互动、品种预告、5 档演化、今日产出及轻芽温室入口。
 Future<void> showSproutGrowthSheet(
   BuildContext context, {
   required SproutGrowthState growth,
   required int doneCount,
   required int confirmCount,
+  SproutGardenSnapshot? garden,
   VoidCallback? onOpenSessions,
+  VoidCallback? onOpenGarden,
 }) {
   return showQingyaAdaptiveSheet<void>(
     context: context,
-    desktopMaxWidth: 440,
+    desktopMaxWidth: 460,
     builder: (ctx) => _SproutGrowthSheetBody(
       growth: growth,
       doneCount: doneCount,
       confirmCount: confirmCount,
+      garden: garden,
       onOpenSessions: onOpenSessions,
+      onOpenGarden: onOpenGarden,
     ),
   );
 }
 
-class _SproutGrowthSheetBody extends StatelessWidget {
+class _SproutGrowthSheetBody extends StatefulWidget {
   const _SproutGrowthSheetBody({
     required this.growth,
     required this.doneCount,
     required this.confirmCount,
+    this.garden,
     this.onOpenSessions,
+    this.onOpenGarden,
   });
 
   final SproutGrowthState growth;
   final int doneCount;
   final int confirmCount;
+  final SproutGardenSnapshot? garden;
   final VoidCallback? onOpenSessions;
+  final VoidCallback? onOpenGarden;
+
+  @override
+  State<_SproutGrowthSheetBody> createState() => _SproutGrowthSheetBodyState();
+}
+
+class _SproutGrowthSheetBodyState extends State<_SproutGrowthSheetBody> {
+  int _tapCount = 0;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final growth = widget.growth;
     final mood = growth.mood;
     final stage = growth.stage;
+    final garden = widget.garden;
+    final todaySpec = garden?.todaySpecimen;
 
     final moodColor = switch (mood) {
       SproutMood.confirm => c.confirm,
@@ -244,8 +391,20 @@ class _SproutGrowthSheetBody extends StatelessWidget {
         ? null
         : SproutStage.values[stage.index + 1];
     final pct = (growth.stageProgress * 100).round().clamp(0, 100);
-    final progressColor =
-        growth.isMaxStage ? c.working : (mood == SproutMood.confirm ? c.confirm : c.done);
+    final progressColor = growth.isMaxStage
+        ? c.working
+        : (mood == SproutMood.confirm ? c.confirm : c.done);
+
+    final whisper = _tapCount > 0
+        ? sproutWhisperText(
+            growth,
+            tapIndex: _tapCount - 1,
+            cacheHitRate: todaySpec?.cacheHitRate,
+            streak: garden?.summary.currentStreak ?? 0,
+          )
+        : (growth.isMaxStage && growth.variety != null
+            ? growth.variety!.poemZh
+            : stage.descriptionZh);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
@@ -253,15 +412,26 @@ class _SproutGrowthSheetBody extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // 顶部主视觉：动态大嫩芽 + 等级与实时情绪
+          // 顶部主视觉：可轻触互动的大号盆栽 + 等级/品种与实时情绪
           Row(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              QingyaSproutBadge(
-                growth: growth,
-                size: 54,
-                dotColor: mood == SproutMood.idle ? null : moodColor,
-                animate: true,
+              QingyaTapScale(
+                pressedScale: 0.91,
+                onTap: () {
+                  qingyaHapticSelection();
+                  setState(() => _tapCount++);
+                },
+                child: Tooltip(
+                  message: '轻触嫩芽听听心声',
+                  child: QingyaPottedSprout(
+                    stage: stage,
+                    variety: growth.variety,
+                    pot: growth.equippedPot,
+                    mood: mood,
+                    size: 68,
+                  ),
+                ),
               ),
               const SizedBox(width: 14),
               Expanded(
@@ -283,6 +453,28 @@ class _SproutGrowthSheetBody extends StatelessWidget {
                             ),
                           ),
                         ),
+                        if (growth.isMaxStage && growth.variety != null) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: c.workingSoft,
+                              borderRadius:
+                                  BorderRadius.circular(QingyaRadius.pill),
+                            ),
+                            child: Text(
+                              growth.variety!.labelZh,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                color: c.working,
+                              ),
+                            ),
+                          ),
+                        ],
                         const SizedBox(width: 8),
                         Container(
                           padding: const EdgeInsets.symmetric(
@@ -306,12 +498,16 @@ class _SproutGrowthSheetBody extends StatelessWidget {
                       ],
                     ),
                     const SizedBox(height: 5),
-                    Text(
-                      stage.descriptionZh,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        height: 1.4,
-                        color: c.textSecondary,
+                    AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 220),
+                      child: Text(
+                        whisper,
+                        key: ValueKey(whisper),
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          height: 1.4,
+                          color: c.textSecondary,
+                        ),
                       ),
                     ),
                   ],
@@ -319,9 +515,9 @@ class _SproutGrowthSheetBody extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 14),
 
-          // 今日升级进度条
+          // 今日升级进度条 + 当日品种分化预告
           Container(
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
@@ -369,10 +565,34 @@ class _SproutGrowthSheetBody extends StatelessWidget {
                     backgroundColor: c.card,
                   ),
                 ),
+                if (garden != null &&
+                    garden.todayForecast.hintZh.trim().isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.auto_awesome_rounded,
+                        size: 13.5,
+                        color: c.working,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          garden.todayForecast.hintZh,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: c.textSecondary,
+                            height: 1.35,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
 
           // 5 档成长形态总览
           Row(
@@ -382,12 +602,13 @@ class _SproutGrowthSheetBody extends StatelessWidget {
                   child: _StageStepCell(
                     stage: s,
                     currentStage: stage,
+                    variety: s == SproutStage.bloom ? growth.variety : null,
                     mood: mood,
                   ),
                 ),
             ],
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
 
           // 今日养分统计（Token、有效调用、完成会话）
           Container(
@@ -416,37 +637,67 @@ class _SproutGrowthSheetBody extends StatelessWidget {
                 Expanded(
                   child: _MetricMiniColumn(
                     label: '完成会话',
-                    value: '$doneCount 轮',
+                    value: '${widget.doneCount} 轮',
                   ),
                 ),
               ],
             ),
           ),
+
+          if (garden != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: c.doneSoft.withValues(alpha: c.isDark ? 0.25 : 0.45),
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                border: Border.all(color: c.done.withValues(alpha: 0.22)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Lv.${garden.summary.treeLevel} ${garden.summary.treeTitle} · '
+                      '累计绽放 ${garden.summary.totalBlooms} 朵 · '
+                      '图鉴 ${garden.unlockedVarietyCount}/${SproutVariety.values.length}',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 12),
 
           Row(
             children: [
               Expanded(
                 child: Text(
-                  '次日零点自然重置，每天重新破土成长',
+                  garden != null
+                      ? '每日成果自动记入轻芽温室，次日零点自然重置开启新株'
+                      : '次日零点自然重置，每天重新破土成长',
                   style: TextStyle(
                     fontSize: 11.5,
                     color: c.textTertiary,
                   ),
                 ),
               ),
-              if (confirmCount > 0 && onOpenSessions != null)
+              if (widget.confirmCount > 0 && widget.onOpenSessions != null)
                 TextButton(
                   onPressed: () {
                     Navigator.of(context).pop();
-                    onOpenSessions!();
+                    widget.onOpenSessions!();
                   },
                   style: TextButton.styleFrom(
                     padding: const EdgeInsets.symmetric(horizontal: 10),
                     minimumSize: const Size(0, 32),
                   ),
                   child: Text(
-                    '查看待确认 ($confirmCount)',
+                    '查看待确认 (${widget.confirmCount})',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -454,6 +705,28 @@ class _SproutGrowthSheetBody extends StatelessWidget {
                     ),
                   ),
                 ),
+              if (widget.onOpenGarden != null) ...[
+                const SizedBox(width: 4),
+                FilledButton.tonalIcon(
+                  onPressed: () {
+                    Navigator.of(context).pop();
+                    widget.onOpenGarden!();
+                  },
+                  icon: const QingyaPropArt(
+                    prop: SproutPropKind.greenhouse,
+                    size: 18,
+                  ),
+                  label: const Text('轻芽温室'),
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    minimumSize: const Size(0, 34),
+                    textStyle: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
         ],
@@ -467,11 +740,13 @@ class _StageStepCell extends StatelessWidget {
     required this.stage,
     required this.currentStage,
     required this.mood,
+    this.variety,
   });
 
   final SproutStage stage;
   final SproutStage currentStage;
   final SproutMood mood;
+  final SproutVariety? variety;
 
   @override
   Widget build(BuildContext context) {
@@ -485,6 +760,7 @@ class _StageStepCell extends StatelessWidget {
       stageProgress: reached ? 1.0 : 0.0,
       todayTokens: 0,
       todayEvents: 0,
+      variety: stage == SproutStage.bloom ? variety : null,
     );
 
     return Container(

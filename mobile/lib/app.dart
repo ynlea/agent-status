@@ -21,6 +21,7 @@ import 'ui/pages/request_records_page.dart';
 import 'ui/pages/session_detail_page.dart';
 import 'ui/pages/sessions_page.dart';
 import 'ui/pages/settings_page.dart';
+import 'ui/pages/sprout_garden_page.dart';
 import 'ui/pages/usage_page.dart';
 import 'ui/pages/welcome_page.dart';
 import 'ui/shell/main_shell.dart';
@@ -81,6 +82,10 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/mobile-records',
         builder: (_, __) => const RequestRecordsPage(),
+      ),
+      GoRoute(
+        path: '/mobile-sprout',
+        builder: (_, __) => const SproutGardenPage(),
       ),
       GoRoute(
         path: '/mobile-settings',
@@ -190,6 +195,16 @@ final routerProvider = Provider<GoRouter>((ref) {
               GoRoute(
                 path: '/settings',
                 builder: (_, __) => const SettingsPage(),
+              ),
+            ],
+          ),
+          // 7: 轻芽温室（桌面侧栏直达 / 手机由总览顶栏嫩芽弹层进入）
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/sprout',
+                builder: (_, __) =>
+                    const SproutGardenPage(managedByShell: true),
               ),
             ],
           ),

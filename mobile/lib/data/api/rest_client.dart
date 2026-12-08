@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../../domain/models.dart';
+import '../../domain/sprout_garden.dart';
 
 class RestClient {
   RestClient({required this.baseUrl, required this.apiKey});
@@ -596,6 +597,82 @@ class RestClient {
       type: type,
       payload: payload,
       timeout: timeout,
+    );
+  }
+
+  /// 获取轻芽温室全貌（历史花圃、品种图鉴、花盆装扮与里程碑徽章）。
+  Future<SproutGardenSnapshot> fetchSproutGarden({int days = 90}) async {
+    final tzMin = DateTime.now().timeZoneOffset.inMinutes;
+    final uri = _u('/api/v1/sprout/garden').replace(
+      queryParameters: {
+        'days': '$days',
+        'tz_offset_min': '$tzMin',
+      },
+    );
+    final res = await http
+        .get(uri, headers: _headers)
+        .timeout(const Duration(seconds: 25));
+    _ensureOk(res);
+    return SproutGardenSnapshot.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
+  }
+
+  /// 更新服务端同步的轻芽花盆外观或展示徽章。
+  Future<SproutProfile> updateSproutProfile({
+    String? equippedPot,
+    String? featuredBadge,
+  }) async {
+    final tzMin = DateTime.now().timeZoneOffset.inMinutes;
+    final uri = _u('/api/v1/sprout/profile').replace(
+      queryParameters: {'tz_offset_min': '$tzMin'},
+    );
+    final payload = <String, dynamic>{
+      if (equippedPot != null) 'equipped_pot': equippedPot,
+      if (featuredBadge != null) 'featured_badge': featuredBadge,
+    };
+    final res = await http
+        .put(
+          uri,
+          headers: {
+            ..._headers,
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode(payload),
+        )
+        .timeout(const Duration(seconds: 20));
+    _ensureOk(res);
+    return SproutProfile.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
+  }
+
+  /// 保存指定日期的轻芽开发手记或当日采撷标记。
+  Future<({String day, String note, String harvestedAt})> upsertSproutDayNote(
+    String day, {
+    String? note,
+    bool? harvest,
+  }) async {
+    final payload = <String, dynamic>{
+      if (note != null) 'note': note,
+      if (harvest != null) 'harvest': harvest,
+    };
+    final res = await http
+        .put(
+          _u('/api/v1/sprout/notes/${Uri.encodeComponent(day)}'),
+          headers: {
+            ..._headers,
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode(payload),
+        )
+        .timeout(const Duration(seconds: 20));
+    _ensureOk(res);
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    return (
+      day: '${body['day'] ?? day}',
+      note: '${body['note'] ?? ''}',
+      harvestedAt: '${body['harvested_at'] ?? ''}',
     );
   }
 

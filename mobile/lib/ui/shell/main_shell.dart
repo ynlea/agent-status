@@ -76,6 +76,11 @@ const _secondaryDestinations = <_NavDestination>[
     icon: Icons.tune_outlined,
     activeIcon: Icons.tune_rounded,
   ),
+  _NavDestination(
+    label: '轻芽温室',
+    icon: Icons.yard_outlined,
+    activeIcon: Icons.yard_rounded,
+  ),
 ];
 
 class _OpenPaletteIntent extends Intent {
@@ -949,6 +954,14 @@ class _CollapsibleSidebar extends StatelessWidget {
                 labelOpacity: labelOpacity,
                 badgeCount: 0,
                 onTap: () => onTap(5),
+              ),
+              _SidebarTile(
+                destination: _secondaryDestinations[3],
+                selected: index == 7,
+                collapsed: collapsed,
+                labelOpacity: labelOpacity,
+                badgeCount: 0,
+                onTap: () => onTap(7),
               ),
             ],
           ),
