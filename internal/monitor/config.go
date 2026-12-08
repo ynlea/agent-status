@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -75,6 +76,17 @@ type Config struct {
 	// CommandPollSec is how often to pull remote commands (default 5). 0 disables polling fallback.
 	CommandPollSec int `json:"command_poll_sec,omitempty"`
 
+	// MCPGatewayEnabled turns on the embedded local MCP gateway (default true; json: mcp_enabled).
+	MCPGatewayEnabled *bool `json:"mcp_enabled,omitempty"`
+	// MCPListenHost overrides local loopback listen host (default 127.0.0.1; non-loopback ignored).
+	MCPListenHost string `json:"mcp_listen_host,omitempty"`
+	// MCPPort overrides local loopback listen port (default 18790).
+	MCPPort int `json:"mcp_port,omitempty"`
+	// MCPDataDir stores local MCP gateway cache, snapshots, fallback token, and call detail logs (default ~/.agent-status/mcp).
+	MCPDataDir string `json:"mcp_data_dir,omitempty"`
+	// MCPServerKey overrides default gateway server key in client configs (default qingya).
+	MCPServerKey string `json:"mcp_server_key,omitempty"`
+
 	// ConfigPath is the absolute path of this monitor.json (not serialized).
 	ConfigPath string `json:"-"`
 	// usageAutoDiscover is enabled by LoadConfig so production monitors scan
@@ -132,6 +144,69 @@ func (c *Config) EffectiveQuotaPushDir() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".agent-status", "quota-push")
+}
+
+// MCPEnabled 返回是否默认启用内嵌本地 MCP 网关（未显式配置时默认 true）。
+func (c *Config) MCPEnabled() bool {
+	if c == nil || c.MCPGatewayEnabled == nil {
+		return true
+	}
+	return *c.MCPGatewayEnabled
+}
+
+// EffectiveMCPListenHost 返回合法的回环监听地址（仅允许 127.0.0.1 / ::1，非法值自动回落 127.0.0.1）。
+func (c *Config) EffectiveMCPListenHost() string {
+	if c == nil {
+		return apitypes.MCPDefaultListenHost
+	}
+	h := strings.TrimSpace(c.MCPListenHost)
+	if h == "" {
+		return apitypes.MCPDefaultListenHost
+	}
+	h = strings.Trim(h, "[]")
+	if strings.EqualFold(h, "localhost") {
+		return apitypes.MCPDefaultListenHost
+	}
+	ip, err := netip.ParseAddr(h)
+	if err != nil || !ip.IsLoopback() {
+		return apitypes.MCPDefaultListenHost
+	}
+	return ip.String()
+}
+
+// EffectiveMCPPort 返回本地 MCP 网关默认监听端口（合法范围 1024..65535，默认 18790）。
+func (c *Config) EffectiveMCPPort() int {
+	if c != nil && c.MCPPort >= 1024 && c.MCPPort <= 65535 {
+		return c.MCPPort
+	}
+	return apitypes.MCPDefaultListenPort
+}
+
+// EffectiveMCPDataDir 返回本地 MCP 网关数据目录（默认 ~/.agent-status/mcp）。
+func (c *Config) EffectiveMCPDataDir() string {
+	if c != nil && strings.TrimSpace(c.MCPDataDir) != "" {
+		p := strings.TrimSpace(c.MCPDataDir)
+		if p == "~" {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				return home
+			}
+		} else if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				return filepath.Join(home, p[2:])
+			}
+		}
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".agent-status", "mcp")
+}
+
+// EffectiveMCPServerKey 返回写入客户端配置时的默认网关服务键名（默认 qingya）。
+func (c *Config) EffectiveMCPServerKey() string {
+	if c != nil && strings.TrimSpace(c.MCPServerKey) != "" {
+		return strings.TrimSpace(c.MCPServerKey)
+	}
+	return apitypes.MCPDefaultServerKey
 }
 
 func (c *Config) QuotaAgentDisabled(agent string) bool {
@@ -263,6 +338,10 @@ func LoadConfig(path string) (*Config, error) {
 	if c.QuotaPushDir == "" {
 		home, _ := os.UserHomeDir()
 		c.QuotaPushDir = filepath.Join(home, ".agent-status", "quota-push")
+	}
+	if strings.TrimSpace(c.MCPDataDir) == "" {
+		home, _ := os.UserHomeDir()
+		c.MCPDataDir = filepath.Join(home, ".agent-status", "mcp")
 	}
 	// CommandPollSec default 5; explicit 0 disables command polling fallback.
 	if c.CommandPollSec < 0 {

@@ -183,6 +183,7 @@ func patchIsolatedMonitorConfig(t *testing.T, cfgPath string) {
 	doc["markers_dir"] = emptyDir
 	doc["usage_enabled"] = false
 	doc["quota_enabled"] = false
+	doc["mcp_data_dir"] = filepath.Join(t.TempDir(), "mcp")
 	out, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)

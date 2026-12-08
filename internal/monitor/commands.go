@@ -103,6 +103,7 @@ type CommandController struct {
 	Usage  *UsageSyncer
 	Quota  *QuotaSyncer
 	State  *StateEngine
+	MCP    *MCPController
 	Logger *slog.Logger
 
 	// OnRequestRestart 在 self_update 替换完成后触发，用于通知主进程优雅退出并拉起新版本。
@@ -284,6 +285,10 @@ func (p *CommandController) commandWSSession(stop <-chan struct{}) error {
 		switch ev.Type {
 		case apitypes.WSCommandAvailable, apitypes.WSMonitorCommand:
 			p.pullAndRun()
+		case apitypes.WSMCPConfigUpdated:
+			if p.MCP != nil {
+				p.MCP.TriggerSync()
+			}
 		default:
 			// ignore unknown
 		}

@@ -197,6 +197,9 @@ func (p *CommandController) runMonitorCommand(cmd apitypes.MachineCommand) (stri
 		return res, err
 
 	default:
+		if isMCPCommand(cmd.Type) {
+			return p.runMCPCommand(cmd)
+		}
 		return "", fmt.Errorf("unsupported monitor command: %s", cmd.Type)
 	}
 }
@@ -647,6 +650,20 @@ func (p *CommandController) executeSelfUpdate(cmd apitypes.MachineCommand) (stri
 	if err := p.runSelfUpdatePrecheck(newPath); err != nil {
 		_ = os.Remove(newPath)
 		return "", apitypes.CommandStageVerifying, false, err
+	}
+
+	// 若本机启用了内嵌 MCP 网关，替换与重启前先优雅排空在途工具调用（默认最多 15 秒）并释放回环端口。
+	if p.MCP != nil {
+		activeSess := p.MCP.ActiveSessionCount()
+		inFlight := p.MCP.InFlightCalls()
+		drainTimeout := p.MCP.DrainTimeout()
+		if activeSess > 0 || inFlight > 0 {
+			msg := fmt.Sprintf("正在排空本地 MCP 网关（%d 个活跃会话，%d 个在途调用，最多等待 %d 秒）", activeSess, inFlight, int(drainTimeout.Seconds()))
+			p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageRestarting, msg, 100, 90, "")
+		}
+		if err := p.MCP.DrainForUpgrade(context.Background(), drainTimeout); err != nil {
+			p.log().Warn("自更新前排空本地 MCP 网关超时，将继续替换与重启", "错误", err)
+		}
 	}
 
 	// 步骤 4：写入升级事务标记，保留旧版备份并原子替换

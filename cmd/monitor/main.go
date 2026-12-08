@@ -69,6 +69,14 @@ func main() {
 			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
 			runStatuslineSubcommand()
 			return
+		case "mcp":
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+			cliLogger := newMCPCLILogger(os.Stderr)
+			if err := runMCPSubcommand(cliLogger, os.Args[1:], os.Stdout); err != nil {
+				cliLogger.Error("MCP 网关命令执行失败", "错误", err)
+				os.Exit(1)
+			}
+			return
 		}
 	}
 
@@ -227,7 +235,29 @@ func main() {
 		go qs.RunLoop(ctx.Done())
 	}
 
-	// 监测端远程运维命令通道（self_update / usage config / status config & hooks / quota）。
+	// 内嵌原生 MCP 网关（仅在常驻监测模式下启动，-print-sessions/-once/-self-check/-version 绝不启动）。
+	mcpCtrl := monitor.NewMCPController(cfg, rep, logger)
+	rep.MCPGatewaySummary = mcpCtrl.MachineSummary
+	if err := mcpCtrl.Start(ctx); err != nil {
+		logger.Warn("本地 MCP 网关初始化降级", "错误", err)
+	}
+	var stopMCPOnce sync.Once
+	stopMCP := func() {
+		stopMCPOnce.Do(func() {
+			if mcpCtrl == nil {
+				return
+			}
+			drainTimeout := mcpCtrl.DrainTimeout()
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), drainTimeout+3*time.Second)
+			defer shutCancel()
+			if err := mcpCtrl.Close(shutCtx); err != nil {
+				logger.Warn("优雅排空并关闭本地 MCP 网关出现警告", "错误", err)
+			}
+		})
+	}
+	defer stopMCP()
+
+	// 监测端远程运维命令通道（self_update / usage config / status config & hooks / quota / mcp_*）。
 	var restartRequested atomic.Bool
 	var restartCmdIDMu sync.Mutex
 	var restartCmdID string
@@ -237,6 +267,7 @@ func main() {
 		Usage:              us,
 		Quota:              qs,
 		State:              engine,
+		MCP:                mcpCtrl,
 		Logger:             logger,
 		SelfUpdateExecPath: startupExePath,
 		OnSelfUpdateRestart: func(cmdID string) {
@@ -267,9 +298,11 @@ func main() {
 	for {
 		select {
 		case <-stop:
+			stopMCP()
 			logger.Info("监控端已停止")
 			return
 		case <-ctx.Done():
+			stopMCP()
 			stopEngine()
 			if restartRequested.Load() {
 				if monitor.IsSupervised() {
