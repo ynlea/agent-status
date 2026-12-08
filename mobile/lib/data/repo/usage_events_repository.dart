@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
 import '../prefs/settings_store.dart';
+import 'live_refresh_coordinator.dart';
 
 enum UsageEventsRange { today, day1, day7, day30, all, custom }
 
@@ -170,9 +171,16 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
   UsageEventsRepository(
     this._ref, {
     RestClient Function(String baseUrl, String apiKey)? clientFactory,
-    Duration liveDebounce = const Duration(milliseconds: 1200),
+    Duration liveDebounce = const Duration(milliseconds: 1500),
+    Duration? liveMinInterval,
   })  : _clientFactory = clientFactory ?? _defaultRestClient,
-        _liveDebounce = liveDebounce,
+        _liveGate = LiveRefreshGate(
+          debounce: liveDebounce,
+          minInterval: liveMinInterval ??
+              (liveDebounce < const Duration(milliseconds: 250)
+                  ? liveDebounce
+                  : const Duration(seconds: 4)),
+        ),
         super(const UsageEventsState()) {
     _ref.listen<AppSettings>(settingsProvider, (prev, next) {
       if (prev?.baseUrl != next.baseUrl ||
@@ -188,15 +196,15 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
 
   final Ref _ref;
   final RestClient Function(String baseUrl, String apiKey) _clientFactory;
-  final Duration _liveDebounce;
+  final LiveRefreshGate _liveGate;
   static const int _pageSize = 50;
   int _seq = 0;
   String? _lastFacetScope;
   DateTime? _facetLoadedAt;
+  bool _inFlightNonSilent = false;
   bool _pageVisible = false;
   bool _nearTop = true;
   bool _dirtyWhileHidden = false;
-  Timer? _liveRefreshTimer;
 
   bool get isPageVisible => _pageVisible;
 
@@ -205,14 +213,15 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
   @override
   void dispose() {
     _seq++;
-    _liveRefreshTimer?.cancel();
+    _liveGate.dispose();
+    UiInteractionGate.instance.cancelPending('events_silent');
     super.dispose();
   }
 
   void _handleSettingsChanged() {
     _seq++;
-    _liveRefreshTimer?.cancel();
-    _liveRefreshTimer = null;
+    _liveGate.cancelPending();
+    UiInteractionGate.instance.cancelPending('events_silent');
     _lastFacetScope = null;
     _facetLoadedAt = null;
     _dirtyWhileHidden = false;
@@ -230,13 +239,12 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
   void setPageVisible(bool visible) {
     _pageVisible = visible;
     if (!visible) {
-      _liveRefreshTimer?.cancel();
-      _liveRefreshTimer = null;
+      _liveGate.cancelPending();
       return;
     }
     if (!state.initialized) {
       unawaited(ensureLoaded());
-    } else if (_dirtyWhileHidden) {
+    } else if (_dirtyWhileHidden && !_inFlightNonSilent && !_liveGate.isInFlight) {
       _dirtyWhileHidden = false;
       unawaited(refresh(silent: true));
     }
@@ -258,7 +266,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     _nearTop = nearTop;
   }
 
-  /// 接收 WebSocket 推送的 usage_updated 轻量事件，防抖静默刷新首屏数据。
+  /// 接收 WebSocket 推送的 usage_updated 轻量事件，按防抖与冷却静默刷新首屏数据。
   void onUsageUpdated({
     required String machineId,
     List<String> agents = const [],
@@ -288,9 +296,8 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
       state = state.copyWith(pendingNewCount: state.pendingNewCount + delta);
       return;
     }
-    // 1.2s 防抖，合并高频连续上报，静默更新首屏与顶部汇总指标。
-    _liveRefreshTimer?.cancel();
-    _liveRefreshTimer = Timer(_liveDebounce, () {
+    // 合并高频连续上报并按最小间隔限频，静默更新首屏与顶部汇总指标。
+    _liveGate.schedule(() {
       if (!mounted || !_pageVisible || !_nearTop) return;
       unawaited(refresh(silent: true));
     });
@@ -300,7 +307,8 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
   void onMachineDeleted(String machineId) {
     final mid = machineId.trim();
     if (mid.isEmpty) return;
-    _liveRefreshTimer?.cancel();
+    _liveGate.cancelPending();
+    UiInteractionGate.instance.cancelPending('events_silent');
     final nextQuery = state.query.machineId == mid
         ? state.query.copyWith(machineId: '')
         : state.query;
@@ -325,7 +333,8 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
   }
 
   Future<void> setQuery(UsageEventsQueryState next) async {
-    _liveRefreshTimer?.cancel();
+    _liveGate.cancelPending();
+    UiInteractionGate.instance.cancelPending('events_silent');
     _dirtyWhileHidden = false;
     state = state.copyWith(query: next, pendingNewCount: 0);
     await refresh();
@@ -341,6 +350,21 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
       state = UsageEventsState(query: state.query, initialized: true);
       return;
     }
+    if (silent && _inFlightNonSilent) {
+      _dirtyWhileHidden = true;
+      return;
+    }
+    var acquiredSilentGate = false;
+    if (silent) {
+      if (!_liveGate.tryBegin()) {
+        return;
+      }
+      acquiredSilentGate = true;
+    } else {
+      _liveGate.cancelPending();
+      UiInteractionGate.instance.cancelPending('events_silent');
+      _inFlightNonSilent = true;
+    }
 
     final seq = ++_seq;
     _dirtyWhileHidden = false;
@@ -348,39 +372,39 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
       state = state.copyWith(loading: true, pendingNewCount: 0, clearError: true);
     }
 
-    if (s.demoMode) {
-      await Future<void>.delayed(const Duration(milliseconds: 40));
-      if (!mounted || seq != _seq) return;
-      final demo = demoUsageEventsPage(state.query);
-      state = state.copyWith(
-        items: demo.items,
-        total: demo.total ?? demo.items.length,
-        summary: demo.summary,
-        nextCursor: demo.nextCursor,
-        hasMore: demo.hasMore,
-        availableModels: const [
-          'claude-opus-4-6',
-          'claude-sonnet-4-6',
-          'gpt-5-4',
-          'gemini-2.5-pro',
-          'deepseek-v4-flash',
-        ],
-        availableAgents: const [
-          'claude',
-          'codex',
-          'antigravity',
-          'opencode',
-          'pi',
-        ],
-        loading: false,
-        loadingMore: false,
-        initialized: true,
-        clearError: true,
-      );
-      return;
-    }
-
     try {
+      if (s.demoMode) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+        if (!mounted || seq != _seq) return;
+        final demo = demoUsageEventsPage(state.query);
+        state = state.copyWith(
+          items: demo.items,
+          total: demo.total ?? demo.items.length,
+          summary: demo.summary,
+          nextCursor: demo.nextCursor,
+          hasMore: demo.hasMore,
+          availableModels: const [
+            'claude-opus-4-6',
+            'claude-sonnet-4-6',
+            'gpt-5-4',
+            'gemini-2.5-pro',
+            'deepseek-v4-flash',
+          ],
+          availableAgents: const [
+            'claude',
+            'codex',
+            'antigravity',
+            'opencode',
+            'pi',
+          ],
+          loading: false,
+          loadingMore: false,
+          initialized: true,
+          clearError: true,
+        );
+        return;
+      }
+
       final client = _clientFactory(s.baseUrl, s.apiKey);
       final q = state.query;
       final (from, to) = q.window();
@@ -451,7 +475,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
         _lastFacetScope = facetScope;
         _facetLoadedAt = DateTime.now();
       }
-      state = state.copyWith(
+      final nextState = state.copyWith(
         items: page.items,
         total: page.total ?? page.items.length,
         summary: page.summary,
@@ -465,6 +489,17 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
         pendingNewCount: 0,
         clearError: true,
       );
+      if (silent) {
+        if (_sameUsageEventsState(state, nextState)) {
+          return;
+        }
+        UiInteractionGate.instance.runWhenIdle('events_silent', () {
+          if (!mounted || seq != _seq) return;
+          state = nextState;
+        });
+      } else {
+        state = nextState;
+      }
     } catch (e) {
       if (!mounted || seq != _seq) return;
       if (silent) {
@@ -476,6 +511,25 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
         initialized: true,
         error: e.toString(),
       );
+    } finally {
+      if (acquiredSilentGate) {
+        _liveGate.markCompleted(
+          onPending: () {
+            if (!mounted || !_pageVisible || !_nearTop) return;
+            unawaited(refresh(silent: true));
+          },
+        );
+      } else if (!silent && seq == _seq) {
+        _inFlightNonSilent = false;
+        _liveGate.markExternalRefreshCompleted();
+        if (_dirtyWhileHidden && _pageVisible && _nearTop && mounted) {
+          _dirtyWhileHidden = false;
+          _liveGate.schedule(() {
+            if (!mounted || !_pageVisible || !_nearTop) return;
+            unawaited(refresh(silent: true));
+          });
+        }
+      }
     }
   }
 
@@ -526,6 +580,48 @@ final usageEventsRepositoryProvider =
     StateNotifierProvider<UsageEventsRepository, UsageEventsState>((ref) {
   return UsageEventsRepository(ref);
 });
+
+bool _sameUsageEventsState(UsageEventsState a, UsageEventsState b) {
+  if (a.total != b.total ||
+      a.hasMore != b.hasMore ||
+      a.nextCursor != b.nextCursor ||
+      a.pendingNewCount != b.pendingNewCount ||
+      a.items.length != b.items.length ||
+      a.availableModels.length != b.availableModels.length ||
+      a.availableAgents.length != b.availableAgents.length) {
+    return false;
+  }
+  final sa = a.summary;
+  final sb = b.summary;
+  if ((sa == null) != (sb == null)) return false;
+  if (sa != null && sb != null) {
+    if (sa.realUsage != sb.realUsage ||
+        sa.eventCount != sb.eventCount ||
+        sa.estimatedCostUsd != sb.estimatedCostUsd ||
+        sa.cacheHitTokens != sb.cacheHitTokens ||
+        sa.avgTtftMs != sb.avgTtftMs ||
+        sa.avgTps != sb.avgTps) {
+      return false;
+    }
+  }
+  for (var i = 0; i < a.items.length; i++) {
+    final ia = a.items[i];
+    final ib = b.items[i];
+    if (ia.dedupeKey != ib.dedupeKey ||
+        ia.realUsage != ib.realUsage ||
+        ia.durationMs != ib.durationMs ||
+        ia.ttftMs != ib.ttftMs) {
+      return false;
+    }
+  }
+  for (var i = 0; i < a.availableModels.length; i++) {
+    if (a.availableModels[i] != b.availableModels[i]) return false;
+  }
+  for (var i = 0; i < a.availableAgents.length; i++) {
+    if (a.availableAgents[i] != b.availableAgents[i]) return false;
+  }
+  return true;
+}
 
 /// 跨页下钻桥接：从用量分析或会话详情直达调用记录页并预填筛选条件。
 void navigateToRequestRecords(

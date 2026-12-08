@@ -64,8 +64,8 @@ func TestSetupInstallPreserveUserConfigSafetyAndUninstall(t *testing.T) {
 		t.Fatalf("claude second setup failed: %+v", r2)
 	}
 	raw, _ := os.ReadFile(claudeSettings)
-	if !strings.Contains(string(raw), "my-custom-lint") || strings.Count(string(raw), "--event PreToolUse") != 1 {
-		t.Fatalf("claude settings corrupted or duplicated: %s", string(raw))
+	if !strings.Contains(string(raw), "my-custom-lint") || strings.Count(string(raw), "--event PreToolUse") != 1 || !strings.Contains(string(raw), "--event SubagentStart") {
+		t.Fatalf("claude settings corrupted, duplicated, or missing SubagentStart: %s", string(raw))
 	}
 	u1 := UninstallStatusAgent("claude", opts)
 	if !u1.OK {
@@ -102,8 +102,8 @@ func TestSetupInstallPreserveUserConfigSafetyAndUninstall(t *testing.T) {
 		t.Fatalf("copilot setup failed: %+v", copRes)
 	}
 	copRaw, _ := os.ReadFile(copRes.ConfigPath)
-	if strings.Contains(string(copRaw), "permissionRequest") || !strings.Contains(string(copRaw), "notification") {
-		t.Fatalf("copilot hooks violated safety contract: %s", string(copRaw))
+	if strings.Contains(string(copRaw), "permissionRequest") || !strings.Contains(string(copRaw), "notification") || !strings.Contains(string(copRaw), "subagentStart") {
+		t.Fatalf("copilot hooks violated safety/subagent contract: %s", string(copRaw))
 	}
 
 	// 4. CodeBuddy Windows Git Bash slash normalization!
@@ -145,14 +145,14 @@ func TestSetupInstallPreserveUserConfigSafetyAndUninstall(t *testing.T) {
 			t.Fatalf("%s setup failed: %+v", slug, res)
 		}
 	}
-	// Verify OpenCode wrote BOTH 1.x and 2.x plugin files.
+	// Verify OpenCode wrote BOTH 1.x and 2.x plugin files and caches subagent parent metadata.
 	for _, p := range []string{
 		filepath.Join(home, ".config", "opencode", "plugin", "agent-status.js"),
 		filepath.Join(home, ".config", "opencode", "plugins", "agent-status", "tui.js"),
 	} {
 		data, err := os.ReadFile(p)
-		if err != nil || !strings.Contains(string(data), ManagedSentinel) {
-			t.Fatalf("expected managed opencode plugin at %s, err=%v", p, err)
+		if err != nil || !strings.Contains(string(data), ManagedSentinel) || !strings.Contains(string(data), "sessionMetaCache") {
+			t.Fatalf("expected managed opencode plugin with sessionMetaCache at %s, err=%v", p, err)
 		}
 	}
 

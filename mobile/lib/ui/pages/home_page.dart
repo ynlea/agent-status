@@ -26,6 +26,7 @@ import '../widgets/common/home_sprout_badge.dart';
 import '../widgets/common/interactive_stat_tiles.dart';
 import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/common/recent_sessions_card.dart';
+import '../widgets/common/skeleton.dart';
 import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/quota_section.dart';
@@ -146,6 +147,10 @@ class _HomePageState extends ConsumerState<HomePage> {
 
   @override
   Widget build(BuildContext context) {
+    return ShellFreezeConsumer(builder: _buildContent);
+  }
+
+  Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final viewport = viewportOf(context);
     final wide = viewport != QingyaViewport.compact;
@@ -186,6 +191,11 @@ class _HomePageState extends ConsumerState<HomePage> {
         activeSessions.where((s) => s.state == SessionState.done).length;
 
     final todayData = todayAsync.valueOrNull;
+    final isTodayLoading = todayAsync.isLoading && todayData == null;
+    final isColdLoading = status.loading &&
+        status.machines.isEmpty &&
+        status.sessions.isEmpty &&
+        todayData == null;
     final todayMetrics = todayData?.summary.metrics;
     final yesterdayMetrics = todayData?.yesterdaySummary?.metrics;
     // 与桌面灵动岛共用同一成长公式：优先采用今日汇总，未就绪时回退活跃会话用量总和。
@@ -455,23 +465,28 @@ class _HomePageState extends ConsumerState<HomePage> {
     }
 
     Widget agentDistributionCard({bool expandChild = false}) {
-      final content = (sortedAgentGroups.isEmpty || totalAgentUsage <= 0)
-          ? const Center(
-              child: EmptyState(
-                compact: true,
-                icon: Icons.hub_outlined,
-                title: '今日暂无用量',
-              ),
-            )
-          : (expandChild
-              ? Align(
-                  alignment: Alignment.topCenter,
-                  child: SingleChildScrollView(
-                    physics: const BouncingScrollPhysics(),
-                    child: buildAgentShareList(maxItems: 8),
-                  ),
-                )
-              : buildAgentShareList(maxItems: 6));
+      final Widget content;
+      if (isTodayLoading) {
+        content = const QingyaChannelBarsSkeleton(itemCount: 4);
+      } else if (sortedAgentGroups.isEmpty || totalAgentUsage <= 0) {
+        content = const Center(
+          child: EmptyState(
+            compact: true,
+            icon: Icons.hub_outlined,
+            title: '今日暂无用量',
+          ),
+        );
+      } else {
+        content = expandChild
+            ? Align(
+                alignment: Alignment.topCenter,
+                child: SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  child: buildAgentShareList(maxItems: 8),
+                ),
+              )
+            : buildAgentShareList(maxItems: 6);
+      }
 
       return DashboardCard(
         title: '今日渠道',
@@ -491,14 +506,22 @@ class _HomePageState extends ConsumerState<HomePage> {
       );
     }
 
-    Widget trendCard({double height = 240, bool expandHeight = false}) =>
-        UsageTrendChartCard(
+    Widget trendCard({double height = 240, bool expandHeight = false}) {
+      if (isTodayLoading) {
+        return DashboardCard(
           title: '今日趋势',
-          points: trendPoints,
-          height: height,
-          expandHeight: expandHeight,
-          allowControls: wide,
+          expandChild: expandHeight,
+          child: QingyaChartSkeleton(height: height),
         );
+      }
+      return UsageTrendChartCard(
+        title: '今日趋势',
+        points: trendPoints,
+        height: height,
+        expandHeight: expandHeight,
+        allowControls: wide,
+      );
+    }
 
     Widget deviceActivityCard({bool expandChild = false}) =>
         DeviceActivityStripCard(
@@ -536,6 +559,16 @@ class _HomePageState extends ConsumerState<HomePage> {
           error: status.error,
           onRetry: _refreshAll,
         ),
+        QingyaFadeSwitcher(
+          child: isColdLoading
+              ? const KeyedSubtree(
+                  key: ValueKey('home-skeleton'),
+                  child: QingyaHomeSkeleton(),
+                )
+              : Column(
+                  key: const ValueKey('home-content'),
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
         // 条件提醒条：仅存在待确认会话时出现
         if (confirmCount > 0) ...[
           QingyaTapScale(
@@ -667,8 +700,10 @@ class _HomePageState extends ConsumerState<HomePage> {
                         key: const ValueKey('channels'),
                         child: SizedBox(
                           width: double.infinity,
-                          child:
-                              sortedAgentGroups.isEmpty || totalAgentUsage <= 0
+                          child: isTodayLoading
+                              ? const QingyaChannelBarsSkeleton(itemCount: 4)
+                              : (sortedAgentGroups.isEmpty ||
+                                      totalAgentUsage <= 0
                                   ? const Padding(
                                       padding:
                                           EdgeInsets.symmetric(vertical: 20),
@@ -678,7 +713,7 @@ class _HomePageState extends ConsumerState<HomePage> {
                                         title: '今日暂无用量',
                                       ),
                                     )
-                                  : buildAgentShareList(maxItems: 5),
+                                  : buildAgentShareList(maxItems: 5)),
                         ),
                       )
                     : KeyedSubtree(
@@ -686,18 +721,22 @@ class _HomePageState extends ConsumerState<HomePage> {
                         child: SizedBox(
                           width: double.infinity,
                           height: 184,
-                          child: Center(
-                            child: MiniTrendChart(
-                              labels: [for (final p in trendPoints) p.label],
-                              values: [
-                                for (final p in trendPoints)
-                                  p.metrics.realUsage.toDouble(),
-                              ],
-                              valueFormatter: (v) =>
-                                  formatTokens(v.round(), empty: '0'),
-                              height: 176,
-                            ),
-                          ),
+                          child: isTodayLoading
+                              ? const QingyaChartSkeleton(height: 184)
+                              : Center(
+                                  child: MiniTrendChart(
+                                    labels: [
+                                      for (final p in trendPoints) p.label,
+                                    ],
+                                    values: [
+                                      for (final p in trendPoints)
+                                        p.metrics.realUsage.toDouble(),
+                                    ],
+                                    valueFormatter: (v) =>
+                                        formatTokens(v.round(), empty: '0'),
+                                    height: 176,
+                                  ),
+                                ),
                         ),
                       ),
               ),
@@ -708,6 +747,9 @@ class _HomePageState extends ConsumerState<HomePage> {
           const SizedBox(height: 14),
           recentActivityCard(),
         ],
+                  ],
+                ),
+        ),
       ],
     );
 
@@ -801,7 +843,7 @@ class _HomePageState extends ConsumerState<HomePage> {
                 QingyaHeaderIconButton(
                   icon: Icons.refresh_rounded,
                   tooltip: '刷新',
-                  loading: status.loading,
+                  loading: status.loading || isTodayLoading,
                   onTap: _refreshAll,
                 ),
             ],

@@ -204,7 +204,8 @@ class _QingyaTapScaleState extends State<QingyaTapScale> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.onTap == null && widget.onLongPress == null) {
+    if ((widget.onTap == null && widget.onLongPress == null) ||
+        MediaQuery.disableAnimationsOf(context)) {
       return widget.child;
     }
     return Listener(
@@ -405,6 +406,7 @@ class QingyaGlassHeader extends StatelessWidget {
     this.actions = const [],
     this.bottom,
     this.showMobileSettings = false,
+    this.loading = false,
     this.maxWidth = 1360,
   });
 
@@ -414,6 +416,7 @@ class QingyaGlassHeader extends StatelessWidget {
   final List<Widget> actions;
   final Widget? bottom;
   final bool showMobileSettings;
+  final bool loading;
   final double maxWidth;
 
   @override
@@ -510,7 +513,10 @@ class QingyaGlassHeader extends StatelessWidget {
       ),
     );
 
-    return Container(
+    final isHeaderLoading = loading ||
+        actions.any((w) => w is QingyaHeaderIconButton && w.loading);
+
+    final headerContainer = Container(
       decoration: BoxDecoration(
         color: c.glassSubtle,
         border: Border(bottom: BorderSide(color: c.hairline)),
@@ -525,6 +531,122 @@ class QingyaGlassHeader extends StatelessWidget {
                 child: headerBody,
               ),
             ),
+    );
+
+    // 桌面宽屏刷新时在顶栏底缘叠放 2px 细柔光进度线，零额外占高。
+    if (!wide) return headerContainer;
+
+    return Stack(
+      children: [
+        headerContainer,
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: IgnorePointer(
+            child: _QingyaHeaderProgressLine(active: isHeaderLoading),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// 桌面端顶栏底缘极细刷新进度线：
+/// - 刷新中呈柔和光束滑行，静止时立即停表零额外开销
+/// - 自动尊重系统「减少动态效果」设置（切换为柔和静态色线）
+class _QingyaHeaderProgressLine extends StatefulWidget {
+  const _QingyaHeaderProgressLine({required this.active});
+
+  final bool active;
+
+  @override
+  State<_QingyaHeaderProgressLine> createState() =>
+      _QingyaHeaderProgressLineState();
+}
+
+class _QingyaHeaderProgressLineState extends State<_QingyaHeaderProgressLine>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1350),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncTicker();
+  }
+
+  @override
+  void didUpdateWidget(covariant _QingyaHeaderProgressLine oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active != widget.active) {
+      _syncTicker();
+    }
+  }
+
+  void _syncTicker() {
+    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    if (widget.active && !disableAnim) {
+      if (!_controller.isAnimating) {
+        _controller.repeat();
+      }
+    } else if (_controller.isAnimating) {
+      _controller.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final disableAnim = MediaQuery.disableAnimationsOf(context);
+
+    return AnimatedOpacity(
+      opacity: widget.active ? 1.0 : 0.0,
+      duration: disableAnim ? Duration.zero : const Duration(milliseconds: 160),
+      curve: Curves.easeOutCubic,
+      child: SizedBox(
+        height: 2,
+        width: double.infinity,
+        child: disableAnim || !widget.active
+            ? ColoredBox(
+                color: c.primary.withValues(alpha: c.isDark ? 0.55 : 0.48),
+              )
+            : AnimatedBuilder(
+                animation: _controller,
+                builder: (context, _) {
+                  final pos = -1.3 + _controller.value * 2.6;
+                  return DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: c.primary.withValues(alpha: c.isDark ? 0.16 : 0.12),
+                      gradient: LinearGradient(
+                        begin: Alignment(pos - 0.45, 0),
+                        end: Alignment(pos + 0.45, 0),
+                        colors: [
+                          c.primary.withValues(alpha: 0.0),
+                          c.primary.withValues(alpha: c.isDark ? 0.85 : 0.78),
+                          c.primary.withValues(alpha: 0.0),
+                        ],
+                        stops: const [0.0, 0.5, 1.0],
+                      ),
+                    ),
+                  );
+                },
+              ),
+      ),
     );
   }
 }
@@ -636,67 +758,71 @@ class QingyaDisconnectBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final show = !connected || (error != null && error!.trim().isNotEmpty);
+    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final banner = !show
+        ? const SizedBox.shrink()
+        : Padding(
+            padding: const EdgeInsets.only(bottom: 14),
+            child: Container(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: 10,
+              ),
+              decoration: BoxDecoration(
+                color: c.confirmSoft,
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                border: Border.all(
+                  color: c.confirm.withValues(alpha: 0.22),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.cloud_off_rounded,
+                    size: 16,
+                    color: c.confirm,
+                  ),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Text(
+                      (error != null && error!.trim().isNotEmpty)
+                          ? error!.trim()
+                          : '服务连接已断开，正在等待恢复',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        color: c.confirm,
+                      ),
+                    ),
+                  ),
+                  if (onRetry != null) ...[
+                    const SizedBox(width: 8),
+                    TextButton(
+                      onPressed: onRetry,
+                      style: TextButton.styleFrom(
+                        foregroundColor: c.confirm,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        minimumSize: const Size(0, 32),
+                      ),
+                      child: const Text('重试'),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          );
+
+    if (disableAnim) return banner;
 
     return AnimatedSize(
       duration: const Duration(milliseconds: 220),
       curve: Curves.easeOutCubic,
-      child: !show
-          ? const SizedBox.shrink()
-          : Padding(
-              padding: const EdgeInsets.only(bottom: 14),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  color: c.confirmSoft,
-                  borderRadius: BorderRadius.circular(QingyaRadius.md),
-                  border: Border.all(
-                    color: c.confirm.withValues(alpha: 0.22),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.cloud_off_rounded,
-                      size: 16,
-                      color: c.confirm,
-                    ),
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Text(
-                        (error != null && error!.trim().isNotEmpty)
-                            ? error!.trim()
-                            : '服务连接已断开，正在等待恢复',
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
-                          color: c.confirm,
-                        ),
-                      ),
-                    ),
-                    if (onRetry != null) ...[
-                      const SizedBox(width: 8),
-                      TextButton(
-                        onPressed: onRetry,
-                        style: TextButton.styleFrom(
-                          foregroundColor: c.confirm,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                          minimumSize: const Size(0, 32),
-                        ),
-                        child: const Text('重试'),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
+      child: banner,
     );
   }
 }
@@ -725,6 +851,9 @@ class _QingyaCollapsibleSectionState extends State<QingyaCollapsibleSection> {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final toggleDuration =
+        disableAnim ? Duration.zero : const Duration(milliseconds: 180);
     return Container(
       decoration: BoxDecoration(
         color: c.card,
@@ -754,7 +883,7 @@ class _QingyaCollapsibleSectionState extends State<QingyaCollapsibleSection> {
                   ),
                   AnimatedRotation(
                     turns: _expanded ? 0.5 : 0.0,
-                    duration: const Duration(milliseconds: 180),
+                    duration: toggleDuration,
                     curve: Curves.easeOutCubic,
                     child: Icon(
                       Icons.expand_more_rounded,
@@ -766,24 +895,39 @@ class _QingyaCollapsibleSectionState extends State<QingyaCollapsibleSection> {
               ),
             ),
           ),
-          AnimatedCrossFade(
-            firstChild: const SizedBox.shrink(),
-            secondChild: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Divider(height: 1, color: c.divider),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
-                  child: widget.child,
-                ),
-              ],
+          if (disableAnim)
+            if (_expanded)
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Divider(height: 1, color: c.divider),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+                    child: widget.child,
+                  ),
+                ],
+              )
+            else
+              const SizedBox.shrink()
+          else
+            AnimatedCrossFade(
+              firstChild: const SizedBox.shrink(),
+              secondChild: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Divider(height: 1, color: c.divider),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+                    child: widget.child,
+                  ),
+                ],
+              ),
+              crossFadeState: _expanded
+                  ? CrossFadeState.showSecond
+                  : CrossFadeState.showFirst,
+              duration: toggleDuration,
+              sizeCurve: Curves.easeOutCubic,
             ),
-            crossFadeState: _expanded
-                ? CrossFadeState.showSecond
-                : CrossFadeState.showFirst,
-            duration: const Duration(milliseconds: 180),
-            sizeCurve: Curves.easeOutCubic,
-          ),
         ],
       ),
     );
@@ -801,12 +945,19 @@ Future<T?> showQingyaAdaptiveSheet<T>({
   bool expandMobileHeight = false,
 }) {
   final wide = isWideLayout(context);
+  final disableAnim = MediaQuery.disableAnimationsOf(context);
   if (wide) {
-    return showDialog<T>(
+    final barrierLabel =
+        MaterialLocalizations.of(context).modalBarrierDismissLabel;
+    return showGeneralDialog<T>(
       context: context,
       useRootNavigator: true,
+      barrierDismissible: true,
+      barrierLabel: barrierLabel,
       barrierColor: Colors.black.withValues(alpha: 0.34),
-      builder: (ctx) {
+      transitionDuration:
+          disableAnim ? Duration.zero : const Duration(milliseconds: 190),
+      pageBuilder: (ctx, _, __) {
         final c = ctx.qingya;
         return Dialog(
           backgroundColor: Colors.transparent,
@@ -833,6 +984,26 @@ Future<T?> showQingyaAdaptiveSheet<T>({
           ),
         );
       },
+      transitionBuilder: (_, animation, __, child) {
+        if (disableAnim) return child;
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        final scale = Tween<double>(begin: 0.965, end: 1.0).animate(curved);
+        final slide = Tween<Offset>(
+          begin: const Offset(0, 0.015),
+          end: Offset.zero,
+        ).animate(curved);
+        return FadeTransition(
+          opacity: curved,
+          child: SlideTransition(
+            position: slide,
+            child: ScaleTransition(scale: scale, child: child),
+          ),
+        );
+      },
     );
   }
 
@@ -843,6 +1014,11 @@ Future<T?> showQingyaAdaptiveSheet<T>({
     useSafeArea: true,
     backgroundColor: Colors.transparent,
     barrierColor: Colors.black.withValues(alpha: 0.36),
+    sheetAnimationStyle: AnimationStyle(
+      duration: disableAnim ? Duration.zero : const Duration(milliseconds: 260),
+      reverseDuration:
+          disableAnim ? Duration.zero : const Duration(milliseconds: 200),
+    ),
     builder: (ctx) {
       final c = ctx.qingya;
       final bottomInset = MediaQuery.viewInsetsOf(ctx).bottom;

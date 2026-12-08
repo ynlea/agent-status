@@ -49,12 +49,17 @@ func CollectAntigravityUsageFiles(roots []string) []string {
 	return out
 }
 
-// antigravitySessionMeta 保存同级 conversation_summaries.db 中的会话元信息。
+// antigravitySessionMeta 保存同级 conversation_summaries.db 中的会话元信息与运行状态。
 type antigravitySessionMeta struct {
-	Cwd             string
-	Title           string
-	AgentName       string
-	ParentSessionID string
+	Cwd                string
+	Title              string
+	AgentName          string
+	ParentSessionID    string
+	Status             string
+	NotFullyIdle       bool
+	HasNotFullyIdleCol bool
+	Killed             bool
+	LastModifiedAt     time.Time
 }
 
 // loadAntigravityWorkspaces 保留目录映射便捷入口。
@@ -101,12 +106,29 @@ func loadAntigravityMeta(roots []string) map[string]antigravitySessionMeta {
 			if sqliteColumnExists(db, "conversation_summaries", "parent_conversation_id") {
 				parentExpr = "COALESCE(parent_conversation_id, '')"
 			}
-			q := `SELECT conversation_id, COALESCE(workspace_uris, ''), ` + titleExpr + `, ` + agentNameExpr + `, ` + parentExpr + ` FROM conversation_summaries`
+			statusExpr := "''"
+			if sqliteColumnExists(db, "conversation_summaries", "status") {
+				statusExpr = "COALESCE(status, '')"
+			}
+			hasNotFullyIdleCol := sqliteColumnExists(db, "conversation_summaries", "not_fully_idle")
+			notFullyIdleExpr := "'0'"
+			if hasNotFullyIdleCol {
+				notFullyIdleExpr = "COALESCE(CAST(not_fully_idle AS TEXT), '0')"
+			}
+			killedExpr := "'0'"
+			if sqliteColumnExists(db, "conversation_summaries", "killed") {
+				killedExpr = "COALESCE(CAST(killed AS TEXT), '0')"
+			}
+			lastModExpr := "''"
+			if sqliteColumnExists(db, "conversation_summaries", "last_modified_time") {
+				lastModExpr = "COALESCE(CAST(last_modified_time AS TEXT), '')"
+			}
+			q := `SELECT conversation_id, COALESCE(workspace_uris, ''), ` + titleExpr + `, ` + agentNameExpr + `, ` + parentExpr + `, ` + statusExpr + `, ` + notFullyIdleExpr + `, ` + killedExpr + `, ` + lastModExpr + ` FROM conversation_summaries`
 			rows, err := db.Query(q)
 			if err == nil {
 				for rows.Next() {
-					var convID, rawURIs, title, agentName, parentID string
-					if rows.Scan(&convID, &rawURIs, &title, &agentName, &parentID) == nil && convID != "" {
+					var convID, rawURIs, title, agentName, parentID, status, rawNotIdle, rawKilled, rawLastMod string
+					if rows.Scan(&convID, &rawURIs, &title, &agentName, &parentID, &status, &rawNotIdle, &rawKilled, &rawLastMod) == nil && convID != "" {
 						m := out[convID]
 						if cwd := firstWorkspacePathFromURIs(rawURIs); cwd != "" {
 							m.Cwd = cwd
@@ -120,6 +142,20 @@ func loadAntigravityMeta(roots []string) map[string]antigravitySessionMeta {
 						if p := strings.TrimSpace(parentID); p != "" && p != convID {
 							m.ParentSessionID = p
 							parentMap[convID] = p
+						}
+						rowMod := parseFlexibleTimestamp(rawLastMod, time.Time{})
+						if m.LastModifiedAt.IsZero() || (!rowMod.IsZero() && !rowMod.Before(m.LastModifiedAt)) {
+							if s := strings.TrimSpace(status); s != "" {
+								m.Status = s
+							}
+							if hasNotFullyIdleCol {
+								m.HasNotFullyIdleCol = true
+								m.NotFullyIdle = parseSQLiteBool(rawNotIdle)
+							}
+							m.Killed = parseSQLiteBool(rawKilled)
+							if !rowMod.IsZero() {
+								m.LastModifiedAt = rowMod
+							}
 						}
 						out[convID] = m
 					}

@@ -42,10 +42,12 @@ type NormalizedHookEvent struct {
 	Message         string
 	Reason          string
 	TranscriptPath  string
-	PermissionMode  string
-	IsCancel        bool
-	PID             int
-	RawEventName    string
+	PermissionMode    string
+	IsCancel          bool
+	WaitingBackground bool
+	StopFullyIdle     bool
+	PID               int
+	RawEventName      string
 }
 
 // HookStdoutForAgent returns the required fail-open stdout response for a command-hook agent.
@@ -84,21 +86,33 @@ func NormalizeHookPayload(agent, explicitEvent string, raw map[string]interface{
 	subagentID := firstString(raw, "agent_id", "agentId", "subagent_id", "subagentId", "subagent_session_id")
 	cwd := strings.TrimSpace(firstString(raw, "cwd", "working_directory", "workingDirectory", "workspace", "project_dir", "projectDir"))
 	toolName := firstString(raw, "tool_name", "toolName", "tool")
-	promptText := firstString(raw, "user_prompt", "userPrompt", "prompt", "input")
+	promptText := firstString(raw, "user_prompt", "userPrompt", "last_user_input", "lastUserInput", "prompt", "input")
 	transcriptPath := firstString(raw, "transcript_path", "transcriptPath")
 	notifType := firstString(raw, "notification_type", "notificationType", "notification_kind")
 	message := firstString(raw, "message", "title", "summary")
-	reason := firstString(raw, "reason", "stop_reason", "stopReason")
+	reason := firstString(raw, "reason", "stop_reason", "stopReason", "termination_reason", "terminationReason")
+	errText := firstString(raw, "error", "error_message", "errorMessage")
 	permMode := firstString(raw, "permission_mode", "permissionMode", "approval_mode", "approvalMode")
+	subagentName := firstString(raw, "agent_type", "agentType", "agent_name", "agentName", "subagent_type", "subagentType")
 
-	// Subagent lifecycle isolation: when SubagentStop / subagentStop carries a distinct agent_id,
-	// bind the event to the subagent row with parent_session_id pointing to the root session so
-	// root stays working until its own Stop event fires.
+	// 子代理生命周期隔离：子代理自身事件（含携带独立 agent_id 的工具/审批钩子）绑定到子会话行，
+	// 避免根会话先触发 Stop 时覆盖仍在运行的后台子代理状态。
 	lowEvent := strings.ToLower(strings.TrimSpace(rawEvent))
-	if (lowEvent == "subagentstop" || lowEvent == "subagent_stop" || lowEvent == "subagentstart" || lowEvent == "subagent_start") &&
-		subagentID != "" && sessionID != "" && subagentID != sessionID {
+	isSubagentScopedEvent := lowEvent == "subagentstop" || lowEvent == "subagent_stop" ||
+		lowEvent == "subagentstart" || lowEvent == "subagent_start" ||
+		lowEvent == "pretooluse" || lowEvent == "pre_tool_use" ||
+		lowEvent == "posttooluse" || lowEvent == "post_tool_use" ||
+		lowEvent == "posttoolusefailure" || lowEvent == "post_tool_use_failure" ||
+		lowEvent == "permissionrequest" || lowEvent == "permission_request" ||
+		lowEvent == "permissionresolved" || lowEvent == "permission_resolved" ||
+		lowEvent == "notification"
+	displayName := ""
+	if isSubagentScopedEvent && subagentID != "" && sessionID != "" && subagentID != sessionID {
 		parentID = sessionID
 		sessionID = subagentID
+		if subagentName != "" {
+			displayName = subagentName
+		}
 	}
 
 	if sessionID == "" {
@@ -118,6 +132,7 @@ func NormalizeHookPayload(agent, explicitEvent string, raw map[string]interface{
 		SessionID:       sessionID,
 		ParentSessionID: parentID,
 		Cwd:             cwd,
+		DisplayName:     displayName,
 		ToolName:        toolName,
 		PromptText:      promptText,
 		Message:         message,
@@ -168,6 +183,13 @@ func NormalizeHookPayload(agent, explicitEvent string, raw map[string]interface{
 		"taskcomplete", "task_complete":
 		ev.Kind = EventTurnDone
 		ev.IsCancel = isCancelReason(reason) || isCancelReason(message)
+		hasErr := strings.EqualFold(strings.TrimSpace(reason), "error") || errText != ""
+		hasBg, confirmedIdle := inspectTurnEndBackgroundState(raw)
+		if !ev.IsCancel && !hasErr && hasBg {
+			ev.WaitingBackground = true
+		} else if confirmedIdle || ev.IsCancel {
+			ev.StopFullyIdle = true
+		}
 
 	case "stopfailure", "stop_failure", "taskcancel", "task_cancel":
 		ev.Kind = EventTurnDone
@@ -182,6 +204,46 @@ func NormalizeHookPayload(agent, explicitEvent string, raw map[string]interface{
 	}
 
 	return ev, true
+}
+
+// inspectTurnEndBackgroundState 识别结束钩子负载中显式携带的后台任务运行标记（如 Antigravity 的 fullyIdle）。
+func inspectTurnEndBackgroundState(raw map[string]interface{}) (hasBackground bool, confirmedFullyIdle bool) {
+	if raw == nil {
+		return false, false
+	}
+	for _, key := range []string{"fullyIdle", "fully_idle"} {
+		if v, ok := raw[key]; ok {
+			if b, isBool := v.(bool); isBool {
+				if !b {
+					return true, false
+				}
+				return false, true
+			}
+		}
+	}
+	for _, key := range []string{
+		"notFullyIdle", "not_fully_idle",
+		"hasActiveBackgroundTasks", "has_active_background_tasks",
+		"backgroundTasksRunning", "background_tasks_running",
+	} {
+		if v, ok := raw[key]; ok {
+			if b, isBool := v.(bool); isBool && b {
+				return true, false
+			}
+		}
+	}
+	for _, key := range []string{
+		"activeBackgroundTasks", "active_background_tasks",
+		"runningBackgroundTasks", "running_background_tasks",
+		"backgroundTaskCount", "background_task_count",
+	} {
+		if v, ok := raw[key]; ok {
+			if n, isNum := v.(float64); isNum && n > 0 {
+				return true, false
+			}
+		}
+	}
+	return false, false
 }
 
 func classifyNotificationEvent(notifType, message, toolName string) (CanonicalEventKind, string, bool) {
@@ -289,6 +351,8 @@ func ApplyNormalizedHookToMarkers(markersDir string, ev NormalizedHookEvent, now
 
 	state := apitypes.StateWorking
 	reason := ""
+	stopFullyIdle := false
+	waitingBg := false
 	switch ev.Kind {
 	case EventSessionStart:
 		state = apitypes.StateIdle
@@ -317,8 +381,14 @@ func ApplyNormalizedHookToMarkers(markersDir string, ev NormalizedHookEvent, now
 	case EventTurnDone:
 		if ev.IsCancel {
 			state = apitypes.StateIdle
+			stopFullyIdle = true
+		} else if ev.WaitingBackground {
+			// 模型本轮已回复完但仍有后台命令/任务在跑，保持运行态避免误判完成。
+			state = apitypes.StateWorking
+			waitingBg = true
 		} else {
 			state = apitypes.StateDone
+			stopFullyIdle = ev.StopFullyIdle
 		}
 		if msg == "" {
 			if sum := ShortSummary(promptText, defaultSummaryRunes); sum != "" {
@@ -327,14 +397,19 @@ func ApplyNormalizedHookToMarkers(markersDir string, ev NormalizedHookEvent, now
 				if sum := ShortSummary(ev.Reason, defaultSummaryRunes); sum != "" {
 					msg = sum
 				}
+			} else if waitingBg {
+				msg = "等待后台任务"
 			}
 		}
 	case EventSessionEnd:
 		state = apitypes.StateIdle
+		stopFullyIdle = true
 	case EventNoop:
 		if hasPrev {
 			state = prev.State
 			reason = prev.AttentionReason
+			stopFullyIdle = prev.StopFullyIdle
+			waitingBg = prev.WaitingBackground
 		} else {
 			state = apitypes.StateIdle
 		}
@@ -370,6 +445,8 @@ func ApplyNormalizedHookToMarkers(markersDir string, ev NormalizedHookEvent, now
 		PID:                  pid,
 		Source:               ev.Agent + "-hook",
 		UpdatedAt:            now,
+		StopFullyIdle:        stopFullyIdle,
+		WaitingBackground:    waitingBg,
 	}
 	if _, err := WriteMarkerAtomic(markersDir, entry); err != nil {
 		return entry, err

@@ -303,34 +303,67 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
   late UsageTrendStyle _style;
   late UsageTrendMetric _metric;
   final Set<String> _focusedAgents = <String>{};
+  bool _animateNext = true;
+  bool _disarmScheduled = false;
+  String _lastSlotSignature = '';
   final ZoomPanBehavior _zoomPan = ZoomPanBehavior(
     enablePinching: true,
     enablePanning: true,
     enableDoubleTapZooming: true,
   );
 
+  String _slotSignature(List<UsageTrendPoint> points) {
+    if (points.isEmpty) return '';
+    return '${points.length}|${points.first.label}|${points.last.label}';
+  }
+
+  void _armAnimation() {
+    _animateNext = true;
+    _scheduleDisarm();
+  }
+
+  void _scheduleDisarm() {
+    if (_disarmScheduled) return;
+    _disarmScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _disarmScheduled = false;
+      if (mounted) _animateNext = false;
+    });
+  }
+
   @override
   void initState() {
     super.initState();
     _style = widget.initialStyle;
     _metric = widget.metric ?? widget.initialMetric;
+    _lastSlotSignature = _slotSignature(widget.points);
+    _scheduleDisarm();
   }
 
   @override
   void didUpdateWidget(covariant UsageTrendChartCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.metric != null && widget.metric != _metric) {
+    final nextSig = _slotSignature(widget.points);
+    final metricChanged = widget.metric != null && widget.metric != _metric;
+    if (metricChanged) {
       _metric = widget.metric!;
+      _armAnimation();
+    } else if (nextSig != _lastSlotSignature) {
+      // 仅在切换时间范围/槽位结构时播放入场动画，同时间窗的静默增量刷新原地更新不重播动画。
+      _lastSlotSignature = nextSig;
+      _armAnimation();
     }
   }
 
   void _selectMetric(UsageTrendMetric next) {
     if (next == _metric) return;
+    _armAnimation();
     setState(() => _metric = next);
     widget.onMetricChanged?.call(next);
   }
 
   void _toggleLegendAgent(String agent) {
+    _armAnimation();
     setState(() {
       if (_focusedAgents.contains(agent)) {
         _focusedAgents.remove(agent);
@@ -447,7 +480,10 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
     final styleToggle = _ChartStyleIconToggle(
       value: effectiveStyle,
       canStack: canStack,
-      onChanged: (v) => setState(() => _style = v),
+      onChanged: (v) {
+        _armAnimation();
+        setState(() => _style = v);
+      },
     );
 
     return DashboardCard(
@@ -663,6 +699,11 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
     final showAvgBand =
         !isStacked && stats.avg > 0 && stats.peak > stats.avg * 1.08;
 
+    final disableAnim =
+        !_animateNext || MediaQuery.disableAnimationsOf(context);
+    final areaAnimMs = disableAnim ? 0.0 : 360.0;
+    final barAnimMs = disableAnim ? 0.0 : 340.0;
+
     final List<CartesianSeries<UsageTrendPoint, String>> seriesList =
         switch (style) {
       UsageTrendStyle.area => [
@@ -686,7 +727,7 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
               ],
             ),
             markerSettings: const MarkerSettings(isVisible: false),
-            animationDuration: 360,
+            animationDuration: areaAnimMs,
           ),
         ],
       UsageTrendStyle.bar => [
@@ -698,7 +739,7 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
             width: 0.56,
             borderRadius: const BorderRadius.vertical(top: Radius.circular(3)),
             color: accent.withValues(alpha: c.isDark ? 0.88 : 0.85),
-            animationDuration: 340,
+            animationDuration: barAnimMs,
           ),
         ],
       UsageTrendStyle.stackedArea => [
@@ -719,7 +760,7 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
                   c.agentColor(agent).withValues(alpha: 0.02),
                 ],
               ),
-              animationDuration: 360,
+              animationDuration: areaAnimMs,
             ),
         ],
       UsageTrendStyle.stackedAgent => [
@@ -734,7 +775,7 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
               borderRadius: i == agents.length - 1
                   ? const BorderRadius.vertical(top: Radius.circular(3))
                   : BorderRadius.zero,
-              animationDuration: 340,
+              animationDuration: barAnimMs,
             ),
         ],
     };
@@ -1102,7 +1143,7 @@ class _MiniPoint {
 }
 
 /// 轻量迷你趋势曲线（Syncfusion 单调平滑面积 + 悬停十字游标，用于设备近 7 天、手机首屏与单会话曲线）。
-class MiniTrendChart extends StatelessWidget {
+class MiniTrendChart extends StatefulWidget {
   const MiniTrendChart({
     super.key,
     required this.labels,
@@ -1119,12 +1160,53 @@ class MiniTrendChart extends StatelessWidget {
   final double height;
 
   @override
+  State<MiniTrendChart> createState() => _MiniTrendChartState();
+}
+
+class _MiniTrendChartState extends State<MiniTrendChart> {
+  bool _animateNext = true;
+  bool _disarmScheduled = false;
+  String _lastSig = '';
+
+  String _sig(List<String> labels, int len) {
+    if (labels.isEmpty) return '$len';
+    return '$len|${labels.first}|${labels.last}';
+  }
+
+  void _scheduleDisarm() {
+    if (_disarmScheduled) return;
+    _disarmScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _disarmScheduled = false;
+      if (mounted) _animateNext = false;
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _lastSig = _sig(widget.labels, widget.values.length);
+    _scheduleDisarm();
+  }
+
+  @override
+  void didUpdateWidget(covariant MiniTrendChart oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextSig = _sig(widget.labels, widget.values.length);
+    if (nextSig != _lastSig) {
+      _lastSig = nextSig;
+      _animateNext = true;
+      _scheduleDisarm();
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final accent = color ?? c.primary;
-    if (values.isEmpty) {
+    final accent = widget.color ?? c.primary;
+    if (widget.values.isEmpty) {
       return SizedBox(
-        height: height,
+        height: widget.height,
         child: Center(
           child: Text(
             '暂无曲线数据',
@@ -1135,8 +1217,9 @@ class MiniTrendChart extends StatelessWidget {
     }
 
     final pts = <_MiniPoint>[
-      for (var i = 0; i < values.length; i++)
-        _MiniPoint(i < labels.length ? labels[i] : '$i', values[i]),
+      for (var i = 0; i < widget.values.length; i++)
+        _MiniPoint(i < widget.labels.length ? widget.labels[i] : '$i',
+            widget.values[i]),
     ];
 
     final trackball = TrackballBehavior(
@@ -1180,7 +1263,7 @@ class MiniTrendChart extends StatelessWidget {
                 ),
               ),
               Text(
-                valueFormatter(pt.value),
+                widget.valueFormatter(pt.value),
                 style: const TextStyle(
                   fontSize: 11.5,
                   fontWeight: FontWeight.w800,
@@ -1194,8 +1277,10 @@ class MiniTrendChart extends StatelessWidget {
       },
     );
 
+    final disableAnim =
+        !_animateNext || MediaQuery.disableAnimationsOf(context);
     return SizedBox(
-      height: height,
+      height: widget.height,
       child: SfCartesianChart(
         margin: const EdgeInsets.fromLTRB(0, 6, 4, 0),
         plotAreaBorderWidth: 0,
@@ -1247,7 +1332,7 @@ class MiniTrendChart extends StatelessWidget {
               borderColor: accent,
               borderWidth: 1.8,
             ),
-            animationDuration: 420,
+            animationDuration: disableAnim ? 0 : 420,
           ),
         ],
       ),

@@ -1,15 +1,35 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../../domain/models.dart';
 import '../../domain/sprout_garden.dart';
 
+Map<String, dynamic> _decodeJsonMapSync(String raw) =>
+    jsonDecode(raw) as Map<String, dynamic>;
+
 class RestClient {
-  RestClient({required this.baseUrl, required this.apiKey});
+  RestClient({
+    required this.baseUrl,
+    required this.apiKey,
+    http.Client? httpClient,
+  }) : _client = httpClient ?? _sharedClient;
+
+  /// 全局复用的持久连接客户端，开启 HTTP Keep-Alive，避免每次并发请求重复 TCP/TLS 握手。
+  static final http.Client _sharedClient = http.Client();
+  static const int _isolateDecodeThresholdBytes = 16 * 1024;
 
   final String baseUrl;
   final String apiKey;
+  final http.Client _client;
+
+  Future<Map<String, dynamic>> _decodeJsonObject(String body) {
+    if (kIsWeb || body.length < _isolateDecodeThresholdBytes) {
+      return Future<Map<String, dynamic>>.value(_decodeJsonMapSync(body));
+    }
+    return compute(_decodeJsonMapSync, body);
+  }
 
   /// 规范化用户输入：去空白、去尾 `/`、去掉误填的 `/api` 后缀。
   String get _root {
@@ -35,25 +55,25 @@ class RestClient {
       };
 
   Future<List<Machine>> fetchMachines() async {
-    final res = await http
+    final res = await _client
         .get(_u('/api/v1/machines'), headers: _headers)
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await _decodeJsonObject(res.body);
     final list =
         (body['machines'] as List? ?? const []).cast<Map<String, dynamic>>();
     return list.map(Machine.fromJson).toList();
   }
 
   Future<List<Session>> fetchSessions(String machineId) async {
-    final res = await http
+    final res = await _client
         .get(
           _u('/api/v1/machines/${Uri.encodeComponent(machineId)}/sessions'),
           headers: _headers,
         )
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await _decodeJsonObject(res.body);
     final list =
         (body['sessions'] as List? ?? const []).cast<Map<String, dynamic>>();
     return list
@@ -63,7 +83,7 @@ class RestClient {
 
   /// 修改设备显示名（服务端锁定，监测端上报不再覆盖）。
   Future<Machine> renameMachine(String machineId, String name) async {
-    final res = await http
+    final res = await _client
         .patch(
           _u('/api/v1/machines/${Uri.encodeComponent(machineId)}'),
           headers: {
@@ -74,7 +94,7 @@ class RestClient {
         )
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await _decodeJsonObject(res.body);
     final m = body['machine'];
     if (m is Map<String, dynamic>) {
       return Machine.fromJson(m);
@@ -87,7 +107,7 @@ class RestClient {
 
   /// 永久删除设备及其关联的全部服务端数据（会话、历史、用量与额度）。
   Future<void> deleteMachine(String machineId) async {
-    final res = await http
+    final res = await _client
         .delete(
           _u('/api/v1/machines/${Uri.encodeComponent(machineId)}'),
           headers: _headers,
@@ -103,7 +123,7 @@ class RestClient {
     String? agent,
     String? model,
   }) async {
-    final res = await http
+    final res = await _client
         .get(
           _usageUri('/api/v1/usage/summary', from, to,
               machineId: machineId, agent: agent, model: model),
@@ -112,7 +132,7 @@ class RestClient {
         .timeout(const Duration(seconds: 30));
     _ensureOk(res);
     return UsageSummary.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -124,7 +144,7 @@ class RestClient {
     String? agent,
     String? model,
   }) async {
-    final res = await http
+    final res = await _client
         .get(
           _usageUri(
             '/api/v1/usage/breakdown',
@@ -140,7 +160,7 @@ class RestClient {
         .timeout(const Duration(seconds: 30));
     _ensureOk(res);
     return UsageBreakdown.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -153,11 +173,11 @@ class RestClient {
     final uri = q.isEmpty
         ? _u('/api/v1/usage/pricing')
         : _u('/api/v1/usage/pricing').replace(queryParameters: q);
-    final res = await http
+    final res = await _client
         .get(uri, headers: _headers)
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await _decodeJsonObject(res.body);
     final list = (body['models'] as List? ?? const [])
         .whereType<Map>()
         .map((e) => ModelPriceInfo.fromJson(e.cast<String, dynamic>()))
@@ -195,7 +215,7 @@ class RestClient {
     if (machineId != null && machineId.isNotEmpty) q['machine_id'] = machineId;
     if (agent != null && agent.isNotEmpty) q['agent'] = agent;
 
-    final res = await http
+    final res = await _client
         .get(
           _u('/api/v1/usage/insight').replace(queryParameters: q),
           headers: _headers,
@@ -203,7 +223,7 @@ class RestClient {
         .timeout(const Duration(seconds: 25));
     _ensureOk(res);
     return UsageInsightData.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -248,11 +268,11 @@ class RestClient {
     if (machineId != null && machineId.isNotEmpty) q['machine_id'] = machineId;
     if (agent != null && agent.isNotEmpty) q['agent'] = agent;
     if (sessionId != null && sessionId.isNotEmpty) q['session_id'] = sessionId;
-    final res = await http
+    final res = await _client
         .get(_u('/api/v1/history').replace(queryParameters: q), headers: _headers)
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await _decodeJsonObject(res.body);
     final list =
         (body['history'] as List? ?? const []).cast<Map<String, dynamic>>();
     return list.map(HistoryEntry.fromJson).toList();
@@ -281,7 +301,7 @@ class RestClient {
     if (agent != null && agent.isNotEmpty) q['agent'] = agent;
     if (from != null) q['from'] = from.toUtc().toIso8601String();
     if (to != null) q['to'] = to.toUtc().toIso8601String();
-    final res = await http
+    final res = await _client
         .get(
           _u('/api/v1/sessions/history').replace(queryParameters: q),
           headers: _headers,
@@ -289,7 +309,7 @@ class RestClient {
         .timeout(const Duration(seconds: 25));
     _ensureOk(res);
     return SessionHistoryPage.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -306,7 +326,7 @@ class RestClient {
       'tz_offset_min': '$tzOffsetMin',
     };
     if (agent != null && agent.isNotEmpty) q['agent'] = agent;
-    final res = await http
+    final res = await _client
         .get(
           _u('/api/v1/usage/session').replace(queryParameters: q),
           headers: _headers,
@@ -314,7 +334,7 @@ class RestClient {
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
     return SessionUsageData.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -341,7 +361,7 @@ class RestClient {
     if (sessionId != null && sessionId.isNotEmpty) q['session_id'] = sessionId;
     if (query != null && query.trim().isNotEmpty) q['q'] = query.trim();
     if (cursor != null && cursor.isNotEmpty) q['cursor'] = cursor;
-    final res = await http
+    final res = await _client
         .get(
           _u('/api/v1/usage/events').replace(queryParameters: q),
           headers: _headers,
@@ -349,7 +369,7 @@ class RestClient {
         .timeout(const Duration(seconds: 25));
     _ensureOk(res);
     return UsageEventsPage.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -375,7 +395,7 @@ class RestClient {
     required String type,
     required Map<String, dynamic> payload,
   }) async {
-    final res = await http
+    final res = await _client
         .post(
           _u('/api/v1/machines/${Uri.encodeComponent(machineId)}/commands'),
           headers: {
@@ -390,7 +410,7 @@ class RestClient {
         )
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await _decodeJsonObject(res.body);
     final rawCmd = body['command'];
     if (rawCmd is Map) {
       return MachineCommand.fromJson(rawCmd.cast<String, dynamic>());
@@ -422,14 +442,14 @@ class RestClient {
       if (!activeOnly && recentSec > 0) 'recent_sec': '$recentSec',
       'limit': '$limit',
     };
-    final res = await http
+    final res = await _client
         .get(
           _u('/api/v1/commands').replace(queryParameters: q),
           headers: _headers,
         )
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await _decodeJsonObject(res.body);
     final raw = body['commands'];
     if (raw is! List) return const [];
     return [
@@ -443,7 +463,7 @@ class RestClient {
     required List<Map<String, dynamic>> targets,
     String targetVersion = '',
   }) async {
-    final res = await http
+    final res = await _client
         .post(
           _u('/api/v1/upgrades/batch'),
           headers: {
@@ -459,12 +479,12 @@ class RestClient {
         .timeout(const Duration(seconds: 25));
     _ensureOk(res);
     return BatchUpgradeResult.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
   Future<MachineCommand> fetchCommand(String commandId) async {
-    final res = await http
+    final res = await _client
         .get(
           _u('/api/v1/commands/${Uri.encodeComponent(commandId)}'),
           headers: _headers,
@@ -472,7 +492,7 @@ class RestClient {
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
     return MachineCommand.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -515,7 +535,7 @@ class RestClient {
     String label = '',
     int ttlSeconds = 600,
   }) async {
-    final res = await http
+    final res = await _client
         .post(
           _u('/api/v1/pairing-tokens'),
           headers: {
@@ -530,7 +550,7 @@ class RestClient {
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
     return PairingTokenInfo.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -539,12 +559,12 @@ class RestClient {
     final uri = _u('/api/v1/releases/latest').replace(
       queryParameters: refresh ? {'refresh': '1'} : null,
     );
-    final res = await http
+    final res = await _client
         .get(uri, headers: _headers)
         .timeout(const Duration(seconds: 25));
     _ensureOk(res);
     return ReleaseInfo.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -559,12 +579,12 @@ class RestClient {
     final uri = _u('/api/v1/quotas').replace(
       queryParameters: q.isEmpty ? null : q,
     );
-    final res = await http
+    final res = await _client
         .get(uri, headers: _headers)
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
     return QuotaListData.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -609,12 +629,12 @@ class RestClient {
         'tz_offset_min': '$tzMin',
       },
     );
-    final res = await http
+    final res = await _client
         .get(uri, headers: _headers)
         .timeout(const Duration(seconds: 25));
     _ensureOk(res);
     return SproutGardenSnapshot.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -631,7 +651,7 @@ class RestClient {
       if (equippedPot != null) 'equipped_pot': equippedPot,
       if (featuredBadge != null) 'featured_badge': featuredBadge,
     };
-    final res = await http
+    final res = await _client
         .put(
           uri,
           headers: {
@@ -643,7 +663,7 @@ class RestClient {
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
     return SproutProfile.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -660,7 +680,7 @@ class RestClient {
       if (harvest != null) 'harvest': harvest,
       if (pinned != null) 'pinned': pinned,
     };
-    final res = await http
+    final res = await _client
         .put(
           _u('/api/v1/sprout/notes/${Uri.encodeComponent(day)}'),
           headers: {
@@ -671,7 +691,7 @@ class RestClient {
         )
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await _decodeJsonObject(res.body);
     return (
       day: '${body['day'] ?? day}',
       note: '${body['note'] ?? ''}',
@@ -686,7 +706,7 @@ class RestClient {
     final uri = _u('/api/v1/sprout/draw').replace(
       queryParameters: {'tz_offset_min': '$tzMin'},
     );
-    final res = await http
+    final res = await _client
         .post(
           uri,
           headers: {
@@ -698,7 +718,7 @@ class RestClient {
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
     return SproutDrawResult.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 
@@ -708,7 +728,7 @@ class RestClient {
     final uri = _u('/api/v1/sprout/reset').replace(
       queryParameters: {'tz_offset_min': '$tzMin'},
     );
-    final res = await http
+    final res = await _client
         .post(
           uri,
           headers: {
@@ -720,7 +740,7 @@ class RestClient {
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
     return SproutGardenSnapshot.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await _decodeJsonObject(res.body),
     );
   }
 

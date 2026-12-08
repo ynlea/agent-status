@@ -22,6 +22,14 @@ class QingyaRollingText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      return Text(
+        text,
+        maxLines: 1,
+        textAlign: textAlign,
+        style: style,
+      );
+    }
     return AnimatedSwitcher(
       duration: const Duration(milliseconds: 220),
       switchInCurve: Curves.easeOutCubic,

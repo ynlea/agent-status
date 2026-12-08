@@ -10,9 +10,9 @@ import 'package:go_router/go_router.dart';
 import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/prefs/settings_store.dart';
-import '../../data/repo/history_repository.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
+import '../../data/repo/sprout_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_events_repository.dart';
 import '../../data/repo/usage_repository.dart';
@@ -113,6 +113,7 @@ class _MainShellState extends ConsumerState<MainShell>
   TodayOverviewRepository? _overviewRepo;
   UsageRepository? _usageRepo;
   UsageEventsRepository? _recordsRepo;
+  SproutGardenNotifier? _sproutRepo;
   AppUpdateController? _updateCtrl;
   bool _wasSettingsTab = false;
 
@@ -123,6 +124,7 @@ class _MainShellState extends ConsumerState<MainShell>
     final usageVisible = idx == 3;
     final recordsVisible = idx == 5;
     final settingsVisible = idx == 6;
+    final sproutVisible = idx == 7;
     if (overviewVisible || _overviewRepo != null) {
       _overviewRepo ??= ref.read(todayOverviewUsageProvider.notifier);
       _overviewRepo!.setPageVisible(overviewVisible);
@@ -134,6 +136,10 @@ class _MainShellState extends ConsumerState<MainShell>
     if (recordsVisible || _recordsRepo != null) {
       _recordsRepo ??= ref.read(usageEventsRepositoryProvider.notifier);
       _recordsRepo!.setPageVisible(recordsVisible);
+    }
+    if (sproutVisible || _sproutRepo != null) {
+      _sproutRepo ??= ref.read(sproutGardenProvider.notifier);
+      _sproutRepo!.setPageVisible(sproutVisible);
     }
     if (settingsVisible != _wasSettingsTab) {
       _wasSettingsTab = settingsVisible;
@@ -147,9 +153,6 @@ class _MainShellState extends ConsumerState<MainShell>
       index,
       initialLocation: index == widget.navigationShell.currentIndex,
     );
-    if (index == 0) {
-      unawaited(ref.read(historyRepositoryProvider.notifier).refresh(silent: true));
-    }
   }
 
   @override
@@ -177,6 +180,7 @@ class _MainShellState extends ConsumerState<MainShell>
     _overviewRepo?.setPageVisible(false);
     _usageRepo?.setPageVisible(false);
     _recordsRepo?.setPageVisible(false);
+    _sproutRepo?.setPageVisible(false);
     unawaited(_desktopMonSub?.cancel() ?? Future.value());
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -189,7 +193,6 @@ class _MainShellState extends ConsumerState<MainShell>
         ref.read(statusRepositoryProvider.notifier).setAppBackgrounded(false);
       }
       unawaited(ref.read(statusRepositoryProvider.notifier).softRefresh());
-      unawaited(ref.read(historyRepositoryProvider.notifier).refresh(silent: true));
       unawaited(ref.read(quotaRepositoryProvider.notifier).refresh(silent: true));
       _overviewRepo?.onAppResumed();
       _usageRepo?.onAppResumed();
@@ -517,19 +520,28 @@ class _MainShellState extends ConsumerState<MainShell>
               bottom: 0,
               child: IgnorePointer(
                 ignoring: !showDock,
-                child: AnimatedSlide(
-                  offset: showDock ? Offset.zero : const Offset(0, 1.3),
-                  duration: const Duration(milliseconds: 240),
-                  curve: Curves.easeOutCubic,
-                  child: AnimatedOpacity(
-                    opacity: showDock ? 1.0 : 0.0,
-                    duration: const Duration(milliseconds: 180),
-                    child: LiquidGlassNavBar(
-                      items: dockItems,
-                      currentIndex: index.clamp(0, 3),
-                      onTap: _onTap,
-                    ),
-                  ),
+                child: Builder(
+                  builder: (context) {
+                    final disableAnim = MediaQuery.disableAnimationsOf(context);
+                    return AnimatedSlide(
+                      offset: showDock ? Offset.zero : const Offset(0, 1.3),
+                      duration: disableAnim
+                          ? Duration.zero
+                          : const Duration(milliseconds: 240),
+                      curve: Curves.easeOutCubic,
+                      child: AnimatedOpacity(
+                        opacity: showDock ? 1.0 : 0.0,
+                        duration: disableAnim
+                            ? Duration.zero
+                            : const Duration(milliseconds: 180),
+                        child: LiquidGlassNavBar(
+                          items: dockItems,
+                          currentIndex: index.clamp(0, 3),
+                          onTap: _onTap,
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ),
             ),

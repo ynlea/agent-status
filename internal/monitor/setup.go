@@ -181,7 +181,7 @@ func SetupStatusAgent(agent string, opts SetupOptions) apitypes.MonitorStatusOpR
 		events := []string{
 			"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
 			"PostToolUseFailure", "PermissionRequest", "Notification",
-			"Stop", "SubagentStop", "StopFailure", "SessionEnd",
+			"SubagentStart", "Stop", "SubagentStop", "StopFailure", "SessionEnd",
 		}
 		return installJSONNestedHooks(slug, paths[0], bin, events, opts.goos(), slug == "codebuddy")
 
@@ -191,7 +191,7 @@ func SetupStatusAgent(agent string, opts SetupOptions) apitypes.MonitorStatusOpR
 
 	case "copilot":
 		// 严禁接入 deciding permissionRequest，仅接入只读生命周期与 notification。
-		events := []string{"sessionStart", "userPromptSubmitted", "preToolUse", "postToolUse", "notification", "agentStop", "subagentStop", "sessionEnd"}
+		events := []string{"sessionStart", "userPromptSubmitted", "preToolUse", "postToolUse", "notification", "subagentStart", "agentStop", "subagentStop", "sessionEnd"}
 		return installJSONNestedHooks(slug, paths[0], bin, events, opts.goos(), false)
 
 	case "antigravity":

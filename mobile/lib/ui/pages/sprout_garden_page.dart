@@ -20,6 +20,7 @@ import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
+import '../widgets/common/skeleton.dart';
 import '../widgets/common/sprout_art.dart';
 
 /// 轻芽温室：克制通透的今日主舞台、连续陈列花架、无框轻盈日历与三大典藏馆。
@@ -42,10 +43,12 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
 
   late final AnimationController _plantBounceCtrl;
   late final AnimationController _sealStampCtrl;
+  late final SproutGardenNotifier _sproutRepo;
 
   @override
   void initState() {
     super.initState();
+    _sproutRepo = ref.read(sproutGardenProvider.notifier);
     _plantBounceCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 480),
@@ -55,10 +58,19 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
       duration: const Duration(milliseconds: 560),
       value: 1.0,
     );
+    if (!widget.managedByShell) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _sproutRepo.setPageVisible(true);
+      });
+    }
   }
 
   @override
   void dispose() {
+    if (!widget.managedByShell) {
+      _sproutRepo.setPageVisible(false);
+    }
     _plantBounceCtrl.dispose();
     _sealStampCtrl.dispose();
     super.dispose();
@@ -229,22 +241,44 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
 
   @override
   Widget build(BuildContext context) {
+    return ShellFreezeConsumer(builder: _buildContent);
+  }
+
+  Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final wide = isWideLayout(context);
     final gardenAsync = ref.watch(sproutGardenProvider);
-    final status = ref.watch(statusRepositoryProvider);
+    final liveStats = ref.watch(
+      statusRepositoryProvider.select((snap) {
+        var confirm = 0;
+        var working = 0;
+        var done = 0;
+        for (final s in snap.sessions) {
+          if (!s.isRoot) continue;
+          switch (s.state.name) {
+            case 'confirm':
+              confirm++;
+            case 'working':
+              working++;
+            case 'done':
+              done++;
+          }
+        }
+        return (
+          connected: snap.connected,
+          confirm: confirm,
+          working: working,
+          done: done,
+        );
+      }),
+    );
     final todayMetrics =
         ref.watch(todayOverviewUsageProvider).valueOrNull?.summary.metrics;
 
-    final liveConfirm = status.activeSessions
-        .where((s) => s.state.name == 'confirm')
-        .length;
-    final liveWorking = status.activeSessions
-        .where((s) => s.state.name == 'working')
-        .length;
-    final liveDone = status.activeSessions
-        .where((s) => s.state.name == 'done')
-        .length;
+    final liveConfirm = liveStats.confirm;
+    final liveWorking = liveStats.working;
+    final liveDone = liveStats.done;
+    final status = (connected: liveStats.connected);
 
     return Scaffold(
       backgroundColor: c.scaffold,
@@ -288,46 +322,52 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
             ],
           ),
           Expanded(
-            child: gardenAsync.when(
-              loading: () => const Center(
-                child: CircularProgressIndicator(strokeWidth: 2.2),
-              ),
-              error: (err, _) => Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.cloud_off_rounded,
-                        size: 36,
-                        color: c.textTertiary,
+            child: QingyaFadeSwitcher(
+              child: gardenAsync.when(
+                loading: () => const KeyedSubtree(
+                  key: ValueKey('sprout-loading'),
+                  child: QingyaSproutGardenSkeleton(),
+                ),
+                error: (err, _) => KeyedSubtree(
+                  key: const ValueKey('sprout-error'),
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.cloud_off_rounded,
+                            size: 36,
+                            color: c.textTertiary,
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            '暂时无法读取温室记录',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            '$err',
+                            textAlign: TextAlign.center,
+                            style:
+                                TextStyle(fontSize: 12, color: c.textSecondary),
+                          ),
+                          const SizedBox(height: 14),
+                          FilledButton.tonal(
+                            onPressed: _refresh,
+                            child: const Text('重试'),
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 10),
-                      Text(
-                        '暂时无法读取温室记录',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        '$err',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: 12, color: c.textSecondary),
-                      ),
-                      const SizedBox(height: 14),
-                      FilledButton.tonal(
-                        onPressed: _refresh,
-                        child: const Text('重试'),
-                      ),
-                    ],
+                    ),
                   ),
                 ),
-              ),
-              data: (garden) {
+                data: (garden) {
                 final live = _mergeLiveGrowth(
                   garden,
                   connected: status.connected,
@@ -464,13 +504,17 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                   ),
                 );
 
-                return wide
-                    ? constrained
-                    : QingyaRefreshIndicator(
-                        onRefresh: _refresh,
-                        child: constrained,
-                      );
+                return KeyedSubtree(
+                  key: const ValueKey('sprout-data'),
+                  child: wide
+                      ? constrained
+                      : QingyaRefreshIndicator(
+                          onRefresh: _refresh,
+                          child: constrained,
+                        ),
+                );
               },
+            ),
             ),
           ),
         ],

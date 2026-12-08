@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
 import '../prefs/settings_store.dart';
+import 'live_refresh_coordinator.dart';
 import 'session_history_repository.dart';
 import 'status_repository.dart';
 import 'usage_cache.dart';
@@ -284,18 +285,27 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
   UsageRepository(
     this._ref, {
     RestClient Function(String baseUrl, String apiKey)? clientFactory,
-    Duration liveDebounce = const Duration(milliseconds: 1500),
-    Duration fallbackPollInterval = const Duration(seconds: 30),
+    Duration liveDebounce = const Duration(milliseconds: 1800),
+    Duration? liveMinInterval,
+    Duration fallbackPollInterval = const Duration(seconds: 60),
   })  : _clientFactory = clientFactory ?? _defaultRestClient,
-        _liveDebounce = liveDebounce,
         _fallbackPollInterval = fallbackPollInterval,
+        _liveGate = LiveRefreshGate(
+          debounce: liveDebounce,
+          minInterval: liveMinInterval ??
+              (liveDebounce < const Duration(milliseconds: 250)
+                  ? liveDebounce
+                  : const Duration(seconds: 8)),
+        ),
         super(const UsageSnapshot()) {
     _ref.listen<AppSettings>(settingsProvider, (prev, next) {
       if (prev?.baseUrl != next.baseUrl ||
           prev?.apiKey != next.apiKey ||
           prev?.demoMode != next.demoMode) {
         _resetScopes();
-        _liveRefreshTimer?.cancel();
+        _liveGate.cancelPending();
+        _cancelPendingCacheWrite();
+        UiInteractionGate.instance.cancelPending('usage_silent');
         if (_pageVisible || state.summary != null) {
           unawaited(refresh(forceNetwork: true));
         } else {
@@ -313,7 +323,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
       },
     );
     _ref.listen<UsageUpdateSignal>(
-      statusRepositoryProvider.select((s) => s.usageUpdateSignal),
+      usageUpdateSignalProvider,
       (prev, next) {
         if (next.seq != prev?.seq && next.seq > 0) {
           onUsageUpdated(
@@ -331,23 +341,28 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
 
   final Ref _ref;
   final RestClient Function(String baseUrl, String apiKey) _clientFactory;
-  final Duration _liveDebounce;
   final Duration _fallbackPollInterval;
+  final LiveRefreshGate _liveGate;
 
   int _reqSeq = 0;
   bool _inFlightNonSilent = false;
   bool _pageVisible = false;
   bool _dirtyWhileHidden = false;
-  Timer? _liveRefreshTimer;
   Timer? _pollTimer;
+  Timer? _cacheWriteTimer;
+  String? _pendingCacheKey;
+  CachedUsage? _pendingCacheData;
 
   static const _freshCacheWindow = Duration(seconds: 45);
   static const _auxReuseWindow = Duration(minutes: 5);
   static const _liveAuxReuseWindow = Duration(seconds: 60);
+  static const _silentCacheWriteDelay = Duration(seconds: 15);
 
   String? _lastRangeScope;
   DateTime? _rangeLoadedAt;
   DateTime? _lastLiveUpdateAt;
+  String? _lastPrevScope;
+  DateTime? _prevLoadedAt;
   String? _lastHeatmapScope;
   DateTime? _heatmapLoadedAt;
   String? _lastRhythmScope;
@@ -363,12 +378,39 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
   void _resetScopes() {
     _lastRangeScope = null;
     _rangeLoadedAt = null;
+    _lastPrevScope = null;
+    _prevLoadedAt = null;
     _lastHeatmapScope = null;
     _heatmapLoadedAt = null;
     _lastRhythmScope = null;
     _rhythmLoadedAt = null;
     _lastAgentsScope = null;
     _agentsLoadedAt = null;
+  }
+
+  void _cancelPendingCacheWrite() {
+    _cacheWriteTimer?.cancel();
+    _cacheWriteTimer = null;
+    _pendingCacheKey = null;
+    _pendingCacheData = null;
+  }
+
+  void _scheduleCacheWrite(String key, CachedUsage data) {
+    _pendingCacheKey = key;
+    _pendingCacheData = data;
+    _cacheWriteTimer?.cancel();
+    _cacheWriteTimer = Timer(_silentCacheWriteDelay, _flushPendingCacheWrite);
+  }
+
+  void _flushPendingCacheWrite() {
+    _cacheWriteTimer?.cancel();
+    _cacheWriteTimer = null;
+    final key = _pendingCacheKey;
+    final data = _pendingCacheData;
+    _pendingCacheKey = null;
+    _pendingCacheData = null;
+    if (key == null || data == null || !mounted) return;
+    unawaited(_cache.write(key, data));
   }
 
   void _startFallbackPoll() {
@@ -384,18 +426,21 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
 
   @override
   void dispose() {
-    _liveRefreshTimer?.cancel();
+    _liveGate.dispose();
     _pollTimer?.cancel();
+    _cancelPendingCacheWrite();
+    UiInteractionGate.instance.cancelPending('usage_silent');
     super.dispose();
   }
 
-  /// 同步用量页可见状态：隐藏时暂停轮询，回到页面且有新上报或数据过期时立即静默刷新。
+  /// 同步用量页可见状态：隐藏时暂停轮询并冲刷待写缓存，回到页面且有新上报或数据过期时立即静默刷新。
   void setPageVisible(bool visible) {
     if (_pageVisible == visible) return;
     _pageVisible = visible;
     if (!visible) {
-      _liveRefreshTimer?.cancel();
+      _liveGate.cancelPending();
       _pollTimer?.cancel();
+      _flushPendingCacheWrite();
       return;
     }
     _startFallbackPoll();
@@ -404,6 +449,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     final stale = _rangeLoadedAt == null ||
         DateTime.now().difference(_rangeLoadedAt!) > _fallbackPollInterval;
     if (!_inFlightNonSilent &&
+        !_liveGate.isInFlight &&
         (_dirtyWhileHidden ||
             (state.query.preset != UsageRangePreset.custom && stale))) {
       _dirtyWhileHidden = false;
@@ -423,7 +469,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     unawaited(refresh(silent: state.summary != null));
   }
 
-  /// 接收 WebSocket 推送的 usage_updated 事件，防抖静默刷新统计，避免高频重复查询。
+  /// 接收 WebSocket 推送的 usage_updated 事件，按防抖与冷却合并静默刷新统计。
   void onUsageUpdated({
     required String machineId,
     List<String> agents = const [],
@@ -449,8 +495,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
       _dirtyWhileHidden = true;
       return;
     }
-    _liveRefreshTimer?.cancel();
-    _liveRefreshTimer = Timer(_liveDebounce, () {
+    _liveGate.schedule(() {
       if (!mounted || !_pageVisible) return;
       unawaited(refresh(silent: true));
     });
@@ -463,9 +508,11 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
 
   /// 设备被删除后清除本地磁盘缓存、重置失效筛选并强制拉取最新统计。
   Future<void> onMachineDeleted(String machineId) async {
+    _cancelPendingCacheWrite();
     await _cache.clearAll();
     _resetScopes();
-    _liveRefreshTimer?.cancel();
+    _liveGate.cancelPending();
+    UiInteractionGate.instance.cancelPending('usage_silent');
     final nextQuery = state.query.machineId == machineId
         ? state.query.copyWith(clearMachine: true)
         : state.query;
@@ -490,8 +537,16 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
       _dirtyWhileHidden = true;
       return;
     }
-    if (!silent) {
-      _liveRefreshTimer?.cancel();
+    // 静默自动刷新采用单飞闸门，防止上一轮请求尚未返回时重叠发起下一轮十余个并发请求。
+    var acquiredSilentGate = false;
+    if (silent) {
+      if (!_liveGate.tryBegin()) {
+        return;
+      }
+      acquiredSilentGate = true;
+    } else {
+      _liveGate.cancelPending();
+      UiInteractionGate.instance.cancelPending('usage_silent');
       _inFlightNonSilent = true;
     }
 
@@ -702,8 +757,17 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         return;
       }
 
-      // 情况 2：按需并发请求，重型辅助视图在复用窗口内减少重复拉取。
+      // 情况 2：按需并发请求，重型辅助视图与上一周期基线在复用窗口内减少重复拉取。
       final auxWindow = silent ? _liveAuxReuseWindow : _auxReuseWindow;
+      final prevScope = '$rangeScope|${q.groupBy}';
+      final reusePrev = silent &&
+          !forceNetwork &&
+          prevWin != null &&
+          _lastPrevScope == prevScope &&
+          _prevLoadedAt != null &&
+          n.difference(_prevLoadedAt!) <= auxWindow &&
+          state.previousSummary != null &&
+          state.previousBreakdown != null;
       final reuseHeatmap = !forceNetwork &&
           _lastHeatmapScope == heatmapScope &&
           state.heatmap != null &&
@@ -802,24 +866,28 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         // 6: previousSummary
         prevWin == null
             ? Future<Object?>.value(null)
-            : client
-                .fetchUsageSummary(
-                  from: prevWin.$1,
-                  to: prevWin.$2,
-                  machineId: q.machineId,
-                  agent: q.agent,
-                )
-                .then<Object?>((v) => v)
-                .catchError((_) => null),
+            : (reusePrev
+                ? Future<Object?>.value(state.previousSummary)
+                : client
+                    .fetchUsageSummary(
+                      from: prevWin.$1,
+                      to: prevWin.$2,
+                      machineId: q.machineId,
+                      agent: q.agent,
+                    )
+                    .then<Object?>((v) => v)
+                    .catchError((_) => null)),
         // 7: previousBreakdown
         prevWin == null
             ? Future<Object?>.value(null)
-            : safeBreakdown(
-                q.groupBy,
-                f: prevWin.$1,
-                t: prevWin.$2,
-                agentOverride: q.agent,
-              ),
+            : (reusePrev
+                ? Future<Object?>.value(state.previousBreakdown)
+                : safeBreakdown(
+                    q.groupBy,
+                    f: prevWin.$1,
+                    t: prevWin.$2,
+                    agentOverride: q.agent,
+                  )),
         // 8: modelBreakdown
         q.groupBy == 'model'
             ? Future<Object?>.value(null)
@@ -875,6 +943,10 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
       final nowDone = DateTime.now();
       _lastRangeScope = rangeScope;
       _rangeLoadedAt = nowDone;
+      if (!reusePrev && prevWin != null) {
+        _lastPrevScope = prevScope;
+        _prevLoadedAt = nowDone;
+      }
       if (!reuseHeatmap && heatmap != null) {
         _lastHeatmapScope = heatmapScope;
         _heatmapLoadedAt = nowDone;
@@ -887,7 +959,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         _lastAgentsScope = agentsScope;
         _agentsLoadedAt = nowDone;
       }
-      state = state.copyWith(
+      final nextState = state.copyWith(
         loading: false,
         fromCache: false,
         summary: summary,
@@ -907,25 +979,37 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         availableAgents: availableAgents,
         clearError: true,
       );
-      await _cache.write(
-        cacheKey,
-        CachedUsage(
-          savedAt: nowDone,
-          summary: summary,
-          previousSummary: previousSummary,
-          breakdown: breakdown,
-          previousBreakdown: previousBreakdown,
-          modelBreakdown: modelBreakdown,
-          agentBreakdown: agentBreakdown,
-          projectBreakdown: projectBreakdown,
-          machineBreakdown: machineBreakdown,
-          trend: trend,
-          agentTrend: agentTrend,
-          heatmap: heatmap,
-          rhythmHourly: rhythmHourly,
-          availableAgents: availableAgents,
-        ),
+      final cachedPayload = CachedUsage(
+        savedAt: nowDone,
+        summary: summary,
+        previousSummary: previousSummary,
+        breakdown: breakdown,
+        previousBreakdown: previousBreakdown,
+        modelBreakdown: modelBreakdown,
+        agentBreakdown: agentBreakdown,
+        projectBreakdown: projectBreakdown,
+        machineBreakdown: machineBreakdown,
+        trend: trend,
+        agentTrend: agentTrend,
+        heatmap: heatmap,
+        rhythmHourly: rhythmHourly,
+        availableAgents: availableAgents,
       );
+      if (silent) {
+        // 静默刷新数据无实质变化时跳过写入与落盘，彻底避免无效重建。
+        if (_sameUsageSnapshotData(state, nextState)) {
+          return;
+        }
+        UiInteractionGate.instance.runWhenIdle('usage_silent', () {
+          if (!mounted || seq != _reqSeq) return;
+          state = nextState;
+        });
+        _scheduleCacheWrite(cacheKey, cachedPayload);
+      } else {
+        _cancelPendingCacheWrite();
+        state = nextState;
+        await _cache.write(cacheKey, cachedPayload);
+      }
     } catch (e) {
       if (seq != _reqSeq || !mounted) return;
       if (silent) return;
@@ -934,12 +1018,19 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         error: state.summary == null ? e.toString() : null,
       );
     } finally {
-      if (!silent && seq == _reqSeq) {
+      if (acquiredSilentGate) {
+        _liveGate.markCompleted(
+          onPending: () {
+            if (!mounted || !_pageVisible) return;
+            unawaited(refresh(silent: true));
+          },
+        );
+      } else if (!silent && seq == _reqSeq) {
         _inFlightNonSilent = false;
+        _liveGate.markExternalRefreshCompleted();
         if (_dirtyWhileHidden && _pageVisible && mounted) {
           _dirtyWhileHidden = false;
-          _liveRefreshTimer?.cancel();
-          _liveRefreshTimer = Timer(_liveDebounce, () {
+          _liveGate.schedule(() {
             if (!mounted || !_pageVisible) return;
             unawaited(refresh(silent: true));
           });
@@ -979,25 +1070,36 @@ class TodayOverviewRepository
   TodayOverviewRepository(
     this._ref, {
     RestClient Function(String baseUrl, String apiKey)? clientFactory,
-    Duration liveDebounce = const Duration(milliseconds: 1200),
-    Duration fallbackPollInterval = const Duration(seconds: 30),
+    Duration liveDebounce = const Duration(milliseconds: 1500),
+    Duration? liveMinInterval,
+    Duration fallbackPollInterval = const Duration(seconds: 60),
   })  : _clientFactory = clientFactory ?? _defaultRestClient,
-        _liveDebounce = liveDebounce,
         _fallbackPollInterval = fallbackPollInterval,
+        _liveGate = LiveRefreshGate(
+          debounce: liveDebounce,
+          minInterval: liveMinInterval ??
+              (liveDebounce < const Duration(milliseconds: 250)
+                  ? liveDebounce
+                  : const Duration(seconds: 6)),
+        ),
         super(const AsyncValue.loading()) {
     _ref.listen<AppSettings>(settingsProvider, (prev, next) {
       if (prev?.baseUrl != next.baseUrl ||
           prev?.apiKey != next.apiKey ||
           prev?.demoMode != next.demoMode) {
-        _liveRefreshTimer?.cancel();
+        _liveGate.cancelPending();
+        _auxLoadedAt = null;
+        _auxMachineSig = null;
+        UiInteractionGate.instance.cancelPending('overview_silent');
         unawaited(refresh());
       }
     });
-    // 仅在设备集合真实变化或设备删除时重载，避免 5 秒轮询创建新列表引用触发高频请求风暴。
+    // 仅在设备集合真实变化或设备删除时重载，避免轮询创建新列表引用触发高频请求风暴。
     _ref.listen<String>(
       statusRepositoryProvider.select((s) => s.machineIdsSignature),
       (prev, next) {
         if (prev != next) {
+          _auxMachineSig = null;
           if (_pageVisible || state.valueOrNull == null) {
             unawaited(refresh(silent: state.valueOrNull != null));
           } else {
@@ -1010,12 +1112,14 @@ class TodayOverviewRepository
       statusRepositoryProvider.select((s) => s.machineDeletedSeq),
       (prev, next) {
         if (next != prev && next > 0) {
+          _auxLoadedAt = null;
+          _auxMachineSig = null;
           unawaited(refresh(silent: state.valueOrNull != null));
         }
       },
     );
     _ref.listen<UsageUpdateSignal>(
-      statusRepositoryProvider.select((s) => s.usageUpdateSignal),
+      usageUpdateSignalProvider,
       (prev, next) {
         if (next.seq != prev?.seq && next.seq > 0) {
           onUsageUpdated();
@@ -1029,15 +1133,18 @@ class TodayOverviewRepository
 
   final Ref _ref;
   final RestClient Function(String baseUrl, String apiKey) _clientFactory;
-  final Duration _liveDebounce;
   final Duration _fallbackPollInterval;
+  final LiveRefreshGate _liveGate;
+
+  static const _auxReuseWindow = Duration(seconds: 60);
 
   int _reqSeq = 0;
-  bool _inFlight = false;
+  bool _inFlightNonSilent = false;
   bool _pageVisible = false;
   bool _dirtyWhileHidden = false;
   DateTime? _lastLoadedAt;
-  Timer? _liveRefreshTimer;
+  DateTime? _auxLoadedAt;
+  String? _auxMachineSig;
   Timer? _pollTimer;
 
   AppSettings get _settings => _ref.read(settingsProvider);
@@ -1054,8 +1161,9 @@ class TodayOverviewRepository
 
   @override
   void dispose() {
-    _liveRefreshTimer?.cancel();
+    _liveGate.dispose();
     _pollTimer?.cancel();
+    UiInteractionGate.instance.cancelPending('overview_silent');
     super.dispose();
   }
 
@@ -1064,7 +1172,7 @@ class TodayOverviewRepository
     if (_pageVisible == visible) return;
     _pageVisible = visible;
     if (!visible) {
-      _liveRefreshTimer?.cancel();
+      _liveGate.cancelPending();
       _pollTimer?.cancel();
       return;
     }
@@ -1073,7 +1181,9 @@ class TodayOverviewRepository
     if (!s.isConfigured || s.demoMode) return;
     final stale = _lastLoadedAt == null ||
         DateTime.now().difference(_lastLoadedAt!) > _fallbackPollInterval;
-    if (!_inFlight && (_dirtyWhileHidden || stale)) {
+    if (!_inFlightNonSilent &&
+        !_liveGate.isInFlight &&
+        (_dirtyWhileHidden || stale)) {
       _dirtyWhileHidden = false;
       unawaited(refresh(silent: state.valueOrNull != null));
     }
@@ -1090,7 +1200,7 @@ class TodayOverviewRepository
     unawaited(refresh(silent: true));
   }
 
-  /// 收到 WebSocket usage_updated 广播后防抖静默刷新今日总览。
+  /// 收到 WebSocket usage_updated 广播后按防抖与冷却静默刷新今日总览。
   void onUsageUpdated() {
     final s = _settings;
     if (!s.isConfigured || s.demoMode) return;
@@ -1098,8 +1208,7 @@ class TodayOverviewRepository
       _dirtyWhileHidden = true;
       return;
     }
-    _liveRefreshTimer?.cancel();
-    _liveRefreshTimer = Timer(_liveDebounce, () {
+    _liveGate.schedule(() {
       if (!mounted || !_pageVisible) return;
       unawaited(refresh(silent: true));
     });
@@ -1111,16 +1220,29 @@ class TodayOverviewRepository
       state = const AsyncValue.data(null);
       return;
     }
-    if (!silent) {
-      _liveRefreshTimer?.cancel();
+    if (silent && _inFlightNonSilent) {
+      _dirtyWhileHidden = true;
+      return;
+    }
+    var acquiredSilentGate = false;
+    if (silent) {
+      if (!_liveGate.tryBegin()) {
+        return;
+      }
+      acquiredSilentGate = true;
+    } else {
+      _liveGate.cancelPending();
+      UiInteractionGate.instance.cancelPending('overview_silent');
+      _inFlightNonSilent = true;
       if (state.valueOrNull == null) {
         state = const AsyncValue.loading();
       }
     }
     final seq = ++_reqSeq;
-    _inFlight = true;
     _dirtyWhileHidden = false;
-    final machines = _ref.read(statusRepositoryProvider).machines;
+    final statusSnap = _ref.read(statusRepositoryProvider);
+    final machines = statusSnap.machines;
+    final machineSig = statusSnap.machineIdsSignature;
     final now = DateTime.now();
     final from = DateTime(now.year, now.month, now.day);
     final prevFrom = from.subtract(const Duration(days: 1));
@@ -1153,6 +1275,14 @@ class TodayOverviewRepository
 
       final client = _clientFactory(s.baseUrl, s.apiKey);
       final topMachines = machines.take(6).toList();
+      final existing = state.valueOrNull;
+      // 静默增量刷新时复用 60 秒内的昨日基线、高耗会话与逐台 12h 活跃条带，将并发请求从最多 13 条压至 5 条。
+      final reuseAux = silent &&
+          existing != null &&
+          _auxLoadedAt != null &&
+          _auxMachineSig == machineSig &&
+          now.difference(_auxLoadedAt!) <= _auxReuseWindow;
+
       final results = await Future.wait<Object?>([
         client.fetchUsageSummary(from: from, to: now),
         client.fetchUsageBreakdown(from: from, to: now, groupBy: 'hour'),
@@ -1172,20 +1302,24 @@ class TodayOverviewRepository
                   groupBy: 'agent',
                   groups: const [],
                 )),
-        client
-            .fetchSessionHistory(
-              from: weekFrom,
-              to: now,
-              sort: 'real_usage',
-              rollupSubagents: true,
-              limit: 6,
-              offset: 0,
-            )
-            .catchError((_) => const SessionHistoryPage()),
-        client
-            .fetchUsageSummary(from: prevFrom, to: prevTo)
-            .then<Object?>((v) => v)
-            .catchError((_) => null),
+        reuseAux
+            ? Future<Object?>.value(null)
+            : client
+                .fetchSessionHistory(
+                  from: weekFrom,
+                  to: now,
+                  sort: 'real_usage',
+                  rollupSubagents: true,
+                  limit: 6,
+                  offset: 0,
+                )
+                .catchError((_) => const SessionHistoryPage()),
+        reuseAux
+            ? Future<Object?>.value(existing.yesterdaySummary)
+            : client
+                .fetchUsageSummary(from: prevFrom, to: prevTo)
+                .then<Object?>((v) => v)
+                .catchError((_) => null),
         client
             .fetchUsageBreakdown(from: from, to: now, groupBy: 'machine')
             .catchError((_) => UsageBreakdown(
@@ -1194,47 +1328,64 @@ class TodayOverviewRepository
                   groupBy: 'machine',
                   groups: const [],
                 )),
-        for (final m in topMachines)
-          client
-              .fetchUsageBreakdown(
-                from: last12Start,
-                to: now,
-                groupBy: 'hour',
-                machineId: m.machineId,
-              )
-              .catchError((_) => UsageBreakdown(
-                    from: last12Start,
-                    to: now,
-                    groupBy: 'hour',
-                    groups: const [],
-                  )),
+        if (!reuseAux)
+          for (final m in topMachines)
+            client
+                .fetchUsageBreakdown(
+                  from: last12Start,
+                  to: now,
+                  groupBy: 'hour',
+                  machineId: m.machineId,
+                )
+                .catchError((_) => UsageBreakdown(
+                      from: last12Start,
+                      to: now,
+                      groupBy: 'hour',
+                      groups: const [],
+                    )),
       ]);
       if (seq != _reqSeq || !mounted) return;
-      final topPage = results[4] as SessionHistoryPage?;
-      final hourlyMap = <String, List<int>>{};
-      for (var i = 0; i < topMachines.length; i++) {
-        final bd = results[7 + i] as UsageBreakdown?;
-        if (bd != null) {
-          hourlyMap[topMachines[i].machineId] = _alignHourlyBuckets(
-            bd,
-            last12Start,
-            12,
-          );
-        }
+      final topSessions = reuseAux
+          ? existing.topSessions
+          : ((results[4] as SessionHistoryPage?)?.items ?? const []);
+      final hourlyMap = reuseAux
+          ? existing.machineHourly12
+          : <String, List<int>>{
+              for (var i = 0; i < topMachines.length; i++)
+                if (results[7 + i] is UsageBreakdown)
+                  topMachines[i].machineId: _alignHourlyBuckets(
+                    results[7 + i]! as UsageBreakdown,
+                    last12Start,
+                    12,
+                  ),
+            };
+      final doneAt = DateTime.now();
+      _lastLoadedAt = doneAt;
+      if (!reuseAux) {
+        _auxLoadedAt = doneAt;
+        _auxMachineSig = machineSig;
       }
-      _lastLoadedAt = DateTime.now();
-      state = AsyncValue.data(
-        TodayOverviewUsage(
-          summary: results[0]! as UsageSummary,
-          yesterdaySummary: results[5] as UsageSummary?,
-          hourlyTrend: results[1]! as UsageBreakdown,
-          hourlyByAgent: results[2]! as UsageBreakdown,
-          byAgent: results[3] as UsageBreakdown?,
-          byMachine: results[6] as UsageBreakdown?,
-          machineHourly12: hourlyMap,
-          topSessions: topPage?.items ?? const [],
-        ),
+      final nextData = TodayOverviewUsage(
+        summary: results[0]! as UsageSummary,
+        yesterdaySummary: results[5] as UsageSummary?,
+        hourlyTrend: results[1]! as UsageBreakdown,
+        hourlyByAgent: results[2]! as UsageBreakdown,
+        byAgent: results[3] as UsageBreakdown?,
+        byMachine: results[6] as UsageBreakdown?,
+        machineHourly12: hourlyMap,
+        topSessions: topSessions,
       );
+      if (silent) {
+        if (_sameTodayOverviewUsage(state.valueOrNull, nextData)) {
+          return;
+        }
+        UiInteractionGate.instance.runWhenIdle('overview_silent', () {
+          if (!mounted || seq != _reqSeq) return;
+          state = AsyncValue.data(nextData);
+        });
+      } else {
+        state = AsyncValue.data(nextData);
+      }
     } catch (_) {
       if (seq != _reqSeq || !mounted) return;
       // 静默或已有数据时保留上次有效快照，避免网络抖动把总览卡片冲成横杠。
@@ -1242,11 +1393,137 @@ class TodayOverviewRepository
         state = const AsyncValue.data(null);
       }
     } finally {
-      if (seq == _reqSeq) {
-        _inFlight = false;
+      if (acquiredSilentGate) {
+        _liveGate.markCompleted(
+          onPending: () {
+            if (!mounted || !_pageVisible) return;
+            unawaited(refresh(silent: true));
+          },
+        );
+      } else if (!silent && seq == _reqSeq) {
+        _inFlightNonSilent = false;
+        _liveGate.markExternalRefreshCompleted();
+        if (_dirtyWhileHidden && _pageVisible && mounted) {
+          _dirtyWhileHidden = false;
+          _liveGate.schedule(() {
+            if (!mounted || !_pageVisible) return;
+            unawaited(refresh(silent: true));
+          });
+        }
       }
     }
   }
+}
+
+bool _sameUsageMetrics(UsageMetrics? a, UsageMetrics? b) {
+  if (identical(a, b)) return true;
+  if (a == null || b == null) return false;
+  return a.inputTokens == b.inputTokens &&
+      a.outputTokens == b.outputTokens &&
+      a.reasoningTokens == b.reasoningTokens &&
+      a.cacheWriteTokens == b.cacheWriteTokens &&
+      a.cacheHitTokens == b.cacheHitTokens &&
+      a.realUsage == b.realUsage &&
+      a.cacheHitRate == b.cacheHitRate &&
+      a.estimatedCostUsd == b.estimatedCostUsd &&
+      a.cacheSavedUsd == b.cacheSavedUsd &&
+      a.eventCount == b.eventCount &&
+      a.priced == b.priced &&
+      a.avgTtftMs == b.avgTtftMs &&
+      a.p50TtftMs == b.p50TtftMs &&
+      a.p90TtftMs == b.p90TtftMs &&
+      a.ttftCount == b.ttftCount &&
+      a.avgTps == b.avgTps &&
+      a.peakTps == b.peakTps &&
+      a.tpsMode == b.tpsMode &&
+      a.tpsCount == b.tpsCount &&
+      a.totalDurationMs == b.totalDurationMs;
+}
+
+bool _sameUsageSummary(UsageSummary? a, UsageSummary? b) {
+  if (identical(a, b)) return true;
+  if (a == null || b == null) return false;
+  return _sameUsageMetrics(a.metrics, b.metrics);
+}
+
+bool _sameUsageBreakdown(UsageBreakdown? a, UsageBreakdown? b) {
+  if (identical(a, b)) return true;
+  if (a == null || b == null) return false;
+  if (a.groupBy != b.groupBy || a.groups.length != b.groups.length) {
+    return false;
+  }
+  for (var i = 0; i < a.groups.length; i++) {
+    final ga = a.groups[i];
+    final gb = b.groups[i];
+    if (ga.key != gb.key || !_sameUsageMetrics(ga.metrics, gb.metrics)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool _sameStringList(List<String> a, List<String> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
+bool _sameUsageSnapshotData(UsageSnapshot a, UsageSnapshot b) {
+  return a.loading == b.loading &&
+      a.fromCache == b.fromCache &&
+      a.error == b.error &&
+      _sameUsageSummary(a.summary, b.summary) &&
+      _sameUsageSummary(a.previousSummary, b.previousSummary) &&
+      _sameUsageBreakdown(a.breakdown, b.breakdown) &&
+      _sameUsageBreakdown(a.previousBreakdown, b.previousBreakdown) &&
+      _sameUsageBreakdown(a.modelBreakdown, b.modelBreakdown) &&
+      _sameUsageBreakdown(a.agentBreakdown, b.agentBreakdown) &&
+      _sameUsageBreakdown(a.projectBreakdown, b.projectBreakdown) &&
+      _sameUsageBreakdown(a.machineBreakdown, b.machineBreakdown) &&
+      _sameUsageBreakdown(a.trend, b.trend) &&
+      _sameUsageBreakdown(a.agentTrend, b.agentTrend) &&
+      _sameUsageBreakdown(a.heatmap, b.heatmap) &&
+      _sameUsageBreakdown(a.rhythmHourly, b.rhythmHourly) &&
+      _sameStringList(a.availableAgents, b.availableAgents);
+}
+
+bool _sameTodayOverviewUsage(TodayOverviewUsage? a, TodayOverviewUsage? b) {
+  if (identical(a, b)) return true;
+  if (a == null || b == null) return false;
+  if (!_sameUsageSummary(a.summary, b.summary) ||
+      !_sameUsageSummary(a.yesterdaySummary, b.yesterdaySummary) ||
+      !_sameUsageBreakdown(a.hourlyTrend, b.hourlyTrend) ||
+      !_sameUsageBreakdown(a.hourlyByAgent, b.hourlyByAgent) ||
+      !_sameUsageBreakdown(a.byAgent, b.byAgent) ||
+      !_sameUsageBreakdown(a.byMachine, b.byMachine)) {
+    return false;
+  }
+  if (a.machineHourly12.length != b.machineHourly12.length) return false;
+  for (final entry in a.machineHourly12.entries) {
+    final other = b.machineHourly12[entry.key];
+    if (other == null || other.length != entry.value.length) return false;
+    for (var i = 0; i < entry.value.length; i++) {
+      if (entry.value[i] != other[i]) return false;
+    }
+  }
+  if (a.topSessions.length != b.topSessions.length) return false;
+  for (var i = 0; i < a.topSessions.length; i++) {
+    final sa = a.topSessions[i];
+    final sb = b.topSessions[i];
+    if (sa.machineId != sb.machineId ||
+        sa.agent != sb.agent ||
+        sa.sessionId != sb.sessionId ||
+        sa.title != sb.title ||
+        sa.turnCount != sb.turnCount ||
+        sa.durationSec != sb.durationSec ||
+        !_sameUsageMetrics(sa.metrics, sb.metrics)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 final todayOverviewUsageProvider = StateNotifierProvider<

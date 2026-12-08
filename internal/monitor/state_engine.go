@@ -588,9 +588,9 @@ func (e *StateEngine) Snapshot() []apitypes.Session {
 		out = append(out, s)
 	}
 
-	// 4.5 Enrich Antigravity sessions with parent_conversation_id, title, and agent_name
-	// from conversation_summaries.db before universal subagent folding.
-	enrichAntigravitySessions(out, e.cfg.StatusDataRoots("antigravity"))
+	// 4.5 Enrich Antigravity sessions with parent_conversation_id, title, agent_name,
+	// and live background-task run state from conversation_summaries.db before universal subagent folding.
+	enrichAntigravitySessions(out, e.cfg.StatusDataRoots("antigravity"), markerByKey, now)
 
 	// 5. Universal subagent folding + deterministic sort.
 	out = FoldSubagentStates(out)
@@ -830,11 +830,14 @@ func hasExactMarkerForAgentCwd(byKey map[string]apitypes.Session, agent, cwd str
 	return false
 }
 
-// enrichAntigravitySessions attaches parent_session_id, real title, cwd, and subagent role name
-// from Antigravity's local conversation_summaries.db (hooks only carry conversation_id + cwd).
-func enrichAntigravitySessions(sessions []apitypes.Session, roots []string) {
+// enrichAntigravitySessions attaches parent_session_id, real title, cwd, subagent role name,
+// and live background-task run state from Antigravity's local conversation_summaries.db.
+func enrichAntigravitySessions(sessions []apitypes.Session, roots []string, markerByKey map[string]MarkerEntry, now time.Time) {
 	if len(sessions) == 0 || len(roots) == 0 {
 		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 	hasAgy := false
 	for i := range sessions {
@@ -887,5 +890,53 @@ func enrichAntigravitySessions(sessions []apitypes.Session, roots []string) {
 				}
 			}
 		}
+
+		// 结合本地摘要库的 not_fully_idle / status / killed 纠正后台任务运行期间的会话状态。
+		marker, hasMarker := markerByKey["antigravity\x00"+s.SessionID]
+		dbFresh := m.LastModifiedAt.IsZero() || now.Sub(m.LastModifiedAt) <= defaultExactStale.WorkingStale
+		sessFresh := s.UpdatedAt.IsZero() || now.Sub(s.UpdatedAt) <= defaultExactStale.WorkingStale
+		dbActive := !m.Killed && (m.NotFullyIdle || isAntigravityRunningStatus(m.Status))
+
+		if s.Confidence == apitypes.ConfidenceInferred {
+			if m.Killed {
+				s.State = apitypes.StateIdle
+			} else if dbActive && dbFresh {
+				s.State = apitypes.StateWorking
+				if m.LastModifiedAt.After(s.UpdatedAt) {
+					s.UpdatedAt = m.LastModifiedAt
+				}
+			}
+		} else {
+			switch s.State {
+			case apitypes.StateDone:
+				// 当 Stop 钩子未显式确认 fullyIdle=true（例如 protojson 省略默认 false）且本地摘要库仍标记存在后台任务时，保持运行态。
+				if (!hasMarker || !marker.StopFullyIdle) && dbActive && dbFresh && sessFresh {
+					s.State = apitypes.StateWorking
+					if m.LastModifiedAt.After(s.UpdatedAt) {
+						s.UpdatedAt = m.LastModifiedAt
+					}
+				}
+			case apitypes.StateWorking:
+				if m.Killed && !m.LastModifiedAt.IsZero() && m.LastModifiedAt.After(s.UpdatedAt) {
+					s.State = apitypes.StateIdle
+					s.UpdatedAt = m.LastModifiedAt
+				} else if hasMarker && marker.WaitingBackground && m.HasNotFullyIdleCol && !m.NotFullyIdle &&
+					isAntigravityIdleStatus(m.Status) && !m.LastModifiedAt.IsZero() && m.LastModifiedAt.After(s.UpdatedAt) {
+					// 后台任务静默结束且未再次唤醒模型时，按摘要库收敛为完成态。
+					s.State = apitypes.StateDone
+					s.UpdatedAt = m.LastModifiedAt
+				}
+			}
+		}
 	}
+}
+
+func isAntigravityRunningStatus(status string) bool {
+	u := strings.ToUpper(strings.TrimSpace(status))
+	return u != "" && (strings.Contains(u, "RUNNING") || strings.Contains(u, "ACTIVE") || strings.Contains(u, "EXECUTING"))
+}
+
+func isAntigravityIdleStatus(status string) bool {
+	u := strings.ToUpper(strings.TrimSpace(status))
+	return u == "" || strings.Contains(u, "IDLE") || strings.Contains(u, "COMPLETED") || strings.Contains(u, "STOPPED")
 }

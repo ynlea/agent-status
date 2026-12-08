@@ -715,10 +715,25 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
 
   @override
   Widget build(BuildContext context) {
+    return ShellFreezeConsumer(builder: _buildContent);
+  }
+
+  Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final wide = isWideLayout(context);
     final settings = ref.watch(settingsProvider);
-    final snapshot = ref.watch(statusRepositoryProvider);
+    ref.watch(
+      statusRepositoryProvider.select(
+        (s) => (
+          connected: s.connected,
+          error: s.error,
+          machineNames: s.machineNamesSignature,
+          agents: ({for (final sess in s.sessions) sess.agent}.toList()..sort())
+              .join(','),
+        ),
+      ),
+    );
+    final snapshot = ref.read(statusRepositoryProvider);
     final reportedAgents = ref.watch(
       usageRepositoryProvider.select((s) => s.availableAgents),
     );

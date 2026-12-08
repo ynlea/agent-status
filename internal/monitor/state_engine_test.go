@@ -369,6 +369,150 @@ func TestStateEngineAntigravitySubagentFoldingFromSummariesDB(t *testing.T) {
 	}
 }
 
+func TestStateEngineAntigravityBackgroundTaskReconciliation(t *testing.T) {
+	markersDir := t.TempDir()
+	agyRoot := t.TempDir()
+	now := time.Date(2026, 12, 8, 6, 30, 0, 0, time.UTC)
+
+	dbPath := filepath.Join(agyRoot, "conversation_summaries.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE conversation_summaries (
+		conversation_id TEXT PRIMARY KEY,
+		title TEXT,
+		agent_name TEXT,
+		parent_conversation_id TEXT,
+		workspace_uris TEXT,
+		status TEXT,
+		not_fully_idle NUMERIC,
+		killed NUMERIC,
+		last_modified_time TEXT
+	)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1) agy-omitted: protojson 省略了 fullyIdle=false，marker 为 done(StopFullyIdle=false)，但 DB 仍为 not_fully_idle=1。
+	if _, err = db.Exec(`INSERT INTO conversation_summaries VALUES ('agy-omitted', '前端构建与回归', '', '', '["file:///work/demo"]', 'CASCADE_RUN_STATUS_IDLE', 1, 0, '2026-12-08 06:29:55.1234567+00:00')`); err != nil {
+		t.Fatal(err)
+	}
+	// 2) agy-confirmed: Stop 显式确认 fullyIdle=true，即便 DB 尚未刷回 0 也应立即显示 done。
+	if _, err = db.Exec(`INSERT INTO conversation_summaries VALUES ('agy-confirmed', '已全部完成', '', '', '["file:///work/demo"]', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, '2026-12-08 06:29:50.000000+00:00')`); err != nil {
+		t.Fatal(err)
+	}
+	// 3) agy-silent-finish: Stop 写了 WaitingBackground=true，随后后台任务静默结束，DB 更新为 idle + not_fully_idle=0。
+	if _, err = db.Exec(`INSERT INTO conversation_summaries VALUES ('agy-silent-finish', '后台静默结束', '', '', '["file:///work/demo"]', 'CASCADE_RUN_STATUS_IDLE', 0, 0, '2026-12-08 06:29:58.000000+00:00')`); err != nil {
+		t.Fatal(err)
+	}
+	// 4) agy-killed: WaitingBackground=true 且被手动中止（killed=1）。
+	if _, err = db.Exec(`INSERT INTO conversation_summaries VALUES ('agy-killed', '被手动中止', '', '', '["file:///work/demo"]', 'CASCADE_RUN_STATUS_IDLE', 0, 1, '2026-12-08 06:29:59.000000+00:00')`); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:       "antigravity",
+		SessionID:   "agy-omitted",
+		DisplayName: "demo",
+		State:       apitypes.StateDone,
+		Cwd:         "/work/demo",
+		Source:      "antigravity-hook",
+		UpdatedAt:   now.Add(-5 * time.Second),
+	})
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:         "antigravity",
+		SessionID:     "agy-confirmed",
+		DisplayName:   "demo",
+		State:         apitypes.StateDone,
+		StopFullyIdle: true,
+		Cwd:           "/work/demo",
+		Source:        "antigravity-hook",
+		UpdatedAt:     now.Add(-3 * time.Second),
+	})
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:             "antigravity",
+		SessionID:         "agy-silent-finish",
+		DisplayName:       "demo",
+		State:             apitypes.StateWorking,
+		WaitingBackground: true,
+		Cwd:               "/work/demo",
+		Source:            "antigravity-hook",
+		UpdatedAt:         now.Add(-20 * time.Second),
+	})
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:             "antigravity",
+		SessionID:         "agy-killed",
+		DisplayName:       "demo",
+		State:             apitypes.StateWorking,
+		WaitingBackground: true,
+		Cwd:               "/work/demo",
+		Source:            "antigravity-hook",
+		UpdatedAt:         now.Add(-20 * time.Second),
+	})
+
+	// 顺带验证 Claude 后台子代理（SubagentStart）在根会话 Stop 后保持根会话为 working。
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:       "claude",
+		SessionID:   "cl-root",
+		DisplayName: "demo",
+		State:       apitypes.StateDone,
+		Cwd:         "/work/demo",
+		Source:      "claude-hook",
+		UpdatedAt:   now.Add(-4 * time.Second),
+	})
+	_, _ = WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:           "claude",
+		SessionID:       "cl-bg-sub",
+		ParentSessionID: "cl-root",
+		DisplayName:     "Explore",
+		State:           apitypes.StateWorking,
+		Cwd:             "/work/demo",
+		Source:          "claude-hook",
+		UpdatedAt:       now.Add(-6 * time.Second),
+	})
+
+	cfg := &Config{
+		MarkersDir: markersDir,
+		UsageDirs:  map[string]string{"antigravity": agyRoot},
+	}
+	eng := NewStateEngine(cfg, nil)
+	eng.isPIDAlive = func(int) bool { return true }
+	eng.nowFn = func() time.Time { return now }
+
+	snap := eng.Snapshot()
+	byID := map[string]apitypes.Session{}
+	for _, s := range snap {
+		byID[s.SessionID] = s
+	}
+	if byID["agy-omitted"].State != apitypes.StateWorking {
+		t.Fatalf("agy-omitted should remain working while DB not_fully_idle=1, got %+v", byID["agy-omitted"])
+	}
+	if byID["agy-confirmed"].State != apitypes.StateDone {
+		t.Fatalf("agy-confirmed with StopFullyIdle=true should stay done despite stale DB row, got %+v", byID["agy-confirmed"])
+	}
+	if byID["agy-silent-finish"].State != apitypes.StateDone {
+		t.Fatalf("agy-silent-finish should converge to done once DB flips idle, got %+v", byID["agy-silent-finish"])
+	}
+	if byID["agy-killed"].State != apitypes.StateIdle {
+		t.Fatalf("agy-killed should converge to idle when DB killed=1, got %+v", byID["agy-killed"])
+	}
+	if byID["cl-root"].State != apitypes.StateWorking {
+		t.Fatalf("cl-root should remain working while background subagent cl-bg-sub is working, got %+v", byID["cl-root"])
+	}
+
+	// 当 agy-omitted 的后台命令全部结束（DB not_fully_idle=0）后，立即收敛回 done。
+	if _, err = db.Exec(`UPDATE conversation_summaries SET not_fully_idle = 0, last_modified_time = '2026-12-08 06:30:01+00:00' WHERE conversation_id = 'agy-omitted'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	snap = eng.Snapshot()
+	for _, s := range snap {
+		if s.SessionID == "agy-omitted" && s.State != apitypes.StateDone {
+			t.Fatalf("agy-omitted should become done after DB not_fully_idle=0, got %+v", s)
+		}
+	}
+}
+
 func itoa64(v int64) string {
 	return time.UnixMilli(v).UTC().Format("1700000000000")[0:0] + func() string {
 		if v == 0 {

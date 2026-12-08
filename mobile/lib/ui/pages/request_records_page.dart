@@ -352,6 +352,10 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
 
   @override
   Widget build(BuildContext context) {
+    return ShellFreezeConsumer(builder: _buildContent);
+  }
+
+  Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final width = MediaQuery.sizeOf(context).width;
     final viewport = viewportOf(context);
@@ -375,8 +379,8 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
     final showTtftCol = state.items.any((e) => e.ttftMs > 0);
     final showTpsCol = state.items.any((e) => e.tps != null && e.tps! > 0);
     final useTable = width >= ((showTtftCol && showTpsCol) ? 1240 : 1120);
-    final machines =
-        ref.watch(statusRepositoryProvider.select((s) => s.machines));
+    ref.watch(statusRepositoryProvider.select((s) => s.machineNamesSignature));
+    final machines = ref.read(statusRepositoryProvider).machines;
     final wsConnected =
         ref.watch(statusRepositoryProvider.select((s) => s.connected));
     final usageAgents =

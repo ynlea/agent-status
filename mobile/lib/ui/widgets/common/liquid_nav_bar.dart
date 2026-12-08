@@ -76,6 +76,13 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
   }
 
   void _animateTo(double target) {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _controller.stop();
+      _fromPos = target;
+      _toPos = target;
+      _controller.value = 1.0;
+      return;
+    }
     _fromPos = _currentPos();
     _toPos = target;
     _controller.forward(from: 0.0);
@@ -123,12 +130,18 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
   void _handleDragEnd(DragEndDetails details) {
     if (!_dragging) return;
     final target = _dragPos.round().clamp(0, widget.items.length - 1);
+    final disableAnim = MediaQuery.disableAnimationsOf(context);
     setState(() {
       _dragging = false;
-      _fromPos = _dragPos;
+      _fromPos = disableAnim ? target.toDouble() : _dragPos;
       _toPos = target.toDouble();
     });
-    _controller.forward(from: 0.0);
+    if (disableAnim) {
+      _controller.stop();
+      _controller.value = 1.0;
+    } else {
+      _controller.forward(from: 0.0);
+    }
     if (target != widget.currentIndex) {
       widget.onTap(target);
     }
@@ -137,6 +150,7 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final disableAnim = MediaQuery.disableAnimationsOf(context);
     final bottomInset = MediaQuery.paddingOf(context).bottom;
     final count = widget.items.length;
 
@@ -219,7 +233,9 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
                             final travel = (_toPos - _fromPos).abs();
                             // 液态形变包络：切换中段轻柔拉伸宽度、微压高度，模拟液滴张力
                             final double stretch;
-                            if (_dragging) {
+                            if (disableAnim) {
+                              stretch = 0.0;
+                            } else if (_dragging) {
                               stretch = 0.12;
                             } else if (travel > 0.01) {
                               final env =
@@ -360,8 +376,9 @@ class _LiquidNavSlot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final disableAnim = MediaQuery.disableAnimationsOf(context);
     final fg = Color.lerp(c.navInactive, c.textPrimary, proximity)!;
-    final scale = 1.0 + 0.08 * proximity;
+    final scale = disableAnim ? 1.0 : 1.0 + 0.08 * proximity;
 
     return Expanded(
       child: GestureDetector(

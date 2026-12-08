@@ -86,10 +86,20 @@ class _IslandSurfaceState extends State<IslandSurface>
       vsync: this,
       duration: const Duration(milliseconds: 220),
     );
-    if (widget.standalone) {
-      _enter.forward(from: 0);
-    } else {
+    if (!widget.standalone) {
       _enter.value = 1;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (widget.standalone && _enter.value < 1 && !_enter.isAnimating) {
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _enter.value = 1;
+      } else {
+        unawaited(_enter.forward(from: 0));
+      }
     }
   }
 
@@ -102,7 +112,11 @@ class _IslandSurfaceState extends State<IslandSurface>
     if (widget.standalone &&
         !oldWidget.standalone &&
         widget.viewModel.isVisible) {
-      unawaited(_enter.forward(from: 0));
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _enter.value = 1;
+      } else {
+        unawaited(_enter.forward(from: 0));
+      }
     }
   }
 
@@ -154,7 +168,10 @@ class _IslandSurfaceState extends State<IslandSurface>
     if (!viewModel.isVisible) return const SizedBox.shrink();
 
     final size = _visualSize(viewModel);
-    final duration = _morphDuration(_lastPhase, viewModel.phase);
+    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final duration = disableAnim
+        ? Duration.zero
+        : _morphDuration(_lastPhase, viewModel.phase);
 
     return Align(
       alignment: Alignment.topCenter,
@@ -175,7 +192,9 @@ class _IslandSurfaceState extends State<IslandSurface>
               alignment: Alignment.topCenter,
               clipBehavior: Clip.none,
               child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 150),
+                duration: disableAnim
+                    ? Duration.zero
+                    : const Duration(milliseconds: 150),
                 switchInCurve: Curves.easeOutCubic,
                 switchOutCurve: Curves.easeInCubic,
                 transitionBuilder: (child, anim) =>
@@ -647,15 +666,22 @@ class _AnnouncementCardState extends State<_AnnouncementCard>
 
     _finishTimer?.cancel();
     _marquee.stop();
+    _countdown.stop();
     const totalMs = kIslandAnnounceSeconds * 1000;
+    final disableAnim = MediaQuery.disableAnimationsOf(context);
     _countdown.duration = const Duration(milliseconds: totalMs);
-    unawaited(_countdown.forward(from: 0));
+    if (disableAnim) {
+      _countdown.value = 0;
+      _marquee.value = 0;
+    } else {
+      unawaited(_countdown.forward(from: 0));
+    }
     _finishTimer = Timer(const Duration(milliseconds: totalMs), () {
       if (_finished || !mounted) return;
       _finished = true;
       widget.onFinished?.call();
     });
-    if (_needsMarquee) {
+    if (_needsMarquee && !disableAnim) {
       _marquee.duration = const Duration(milliseconds: totalMs);
       unawaited(_marquee.forward(from: 0));
     }
@@ -1397,7 +1423,9 @@ class _SegmentTab extends StatelessWidget {
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 140),
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 140),
           curve: Curves.easeOutCubic,
           padding: const EdgeInsets.symmetric(vertical: 4.5),
           decoration: BoxDecoration(
@@ -1543,7 +1571,18 @@ class _BreathingMicroDotState extends State<_BreathingMicroDot>
     _ctrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1500),
-    )..repeat(reverse: true);
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      if (_ctrl.isAnimating) _ctrl.stop();
+      _ctrl.value = 0.6;
+    } else if (!_ctrl.isAnimating) {
+      unawaited(_ctrl.repeat(reverse: true));
+    }
   }
 
   @override
@@ -1619,25 +1658,26 @@ class _ObsidianShellState extends State<_ObsidianShell>
   AnimationController? _pulse;
 
   @override
-  void initState() {
-    super.initState();
-    if (widget.pulse) {
-      _pulse = AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 1600),
-      )..repeat(reverse: true);
-    }
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncPulse();
   }
 
   @override
   void didUpdateWidget(covariant _ObsidianShell oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.pulse && _pulse == null) {
+    _syncPulse();
+  }
+
+  void _syncPulse() {
+    final shouldPulse =
+        widget.pulse && !MediaQuery.disableAnimationsOf(context);
+    if (shouldPulse && _pulse == null) {
       _pulse = AnimationController(
         vsync: this,
         duration: const Duration(milliseconds: 1600),
       )..repeat(reverse: true);
-    } else if (!widget.pulse && _pulse != null) {
+    } else if (!shouldPulse && _pulse != null) {
       _pulse!.dispose();
       _pulse = null;
     }

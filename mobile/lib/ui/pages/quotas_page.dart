@@ -39,7 +39,9 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
   void initState() {
     super.initState();
     _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted) setState(() => _now = DateTime.now());
+      if (mounted && ShellBranchScope.isVisibleNow(context)) {
+        setState(() => _now = DateTime.now());
+      }
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -63,6 +65,10 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
 
   @override
   Widget build(BuildContext context) {
+    return ShellFreezeConsumer(builder: _buildContent);
+  }
+
+  Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final wide = isWideLayout(context);
     final quotaState = ref.watch(quotaRepositoryProvider);

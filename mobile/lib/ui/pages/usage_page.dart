@@ -454,6 +454,10 @@ class _UsagePageState extends ConsumerState<UsagePage> {
 
   @override
   Widget build(BuildContext context) {
+    return ShellFreezeConsumer(builder: _buildContent);
+  }
+
+  Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final viewport = viewportOf(context);
     final wide = viewport != QingyaViewport.compact;

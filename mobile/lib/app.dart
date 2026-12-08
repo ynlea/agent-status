@@ -9,6 +9,7 @@ import 'package:go_router/go_router.dart';
 import 'data/desktop/window_controller.dart';
 import 'data/monitor/monitor_bridge.dart';
 import 'data/prefs/settings_store.dart';
+import 'data/repo/live_refresh_coordinator.dart';
 import 'data/repo/status_repository.dart';
 import 'domain/models.dart';
 import 'theme/qingya_theme.dart';
@@ -326,7 +327,13 @@ class QingyaApp extends ConsumerWidget {
                   sessionId: sessionId,
                 ),
               ),
-              child: child ?? const SizedBox.shrink(),
+              child: NotificationListener<ScrollNotification>(
+                onNotification: (notification) {
+                  UiInteractionGate.instance.onScrollNotification(notification);
+                  return false;
+                },
+                child: child ?? const SizedBox.shrink(),
+              ),
             ),
           ),
         );
@@ -411,6 +418,13 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
   int? _exitingIndex;
+  bool _transitionBusy = false;
+
+  void _endTransitionGate() {
+    if (!_transitionBusy) return;
+    _transitionBusy = false;
+    UiInteractionGate.instance.endInteraction();
+  }
 
   @override
   void initState() {
@@ -420,8 +434,12 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
       duration: const Duration(milliseconds: 200),
       value: 1.0,
     )..addStatusListener((status) {
-        if (status == AnimationStatus.completed && _exitingIndex != null) {
-          if (mounted) setState(() => _exitingIndex = null);
+        if (status == AnimationStatus.completed ||
+            status == AnimationStatus.dismissed) {
+          _endTransitionGate();
+          if (status == AnimationStatus.completed && _exitingIndex != null) {
+            if (mounted) setState(() => _exitingIndex = null);
+          }
         }
       });
   }
@@ -433,8 +451,13 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
       if (MediaQuery.disableAnimationsOf(context)) {
         _exitingIndex = null;
         _controller.value = 1.0;
+        _endTransitionGate();
       } else {
         _exitingIndex = oldWidget.currentIndex;
+        if (!_transitionBusy) {
+          _transitionBusy = true;
+          UiInteractionGate.instance.beginInteraction();
+        }
         _controller.forward(from: 0.0);
       }
     }
@@ -442,6 +465,7 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
 
   @override
   void dispose() {
+    _endTransitionGate();
     _controller.dispose();
     super.dispose();
   }
@@ -492,13 +516,16 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
 
     return Offstage(
       offstage: !visible,
-      child: ExcludeFocus(
-        excluding: !visible,
-        child: ExcludeSemantics(
+      child: ShellBranchScope(
+        visible: visible,
+        child: ExcludeFocus(
           excluding: !visible,
-          child: _FrozenConstraints(
-            frozen: !visible,
-            child: child,
+          child: ExcludeSemantics(
+            excluding: !visible,
+            child: _FrozenConstraints(
+              frozen: !visible,
+              child: child,
+            ),
           ),
         ),
       ),
