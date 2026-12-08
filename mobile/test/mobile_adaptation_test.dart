@@ -292,13 +292,24 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
-      // 主页仅展示 4 组入口（不再平铺冗长的通知与外观控件）
+      // 主页呈现 5 组入口（含统一纳入的「MCP 网关」设置，不再平铺冗长控件）
       expect(find.text('连接与服务'), findsOneWidget);
+      expect(find.text('MCP 网关'), findsOneWidget);
       expect(find.text('通知提醒'), findsOneWidget);
       expect(find.text('外观与显示'), findsOneWidget);
       expect(find.text('关于与更新'), findsOneWidget);
       expect(find.text('主题模式'), findsNothing);
       expect(find.text('接收通知'), findsNothing);
+
+      // 进入「MCP 网关」二级子页并验证统一设置项与返回
+      await tester.tap(find.text('MCP 网关'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('设备网关'), findsOneWidget);
+      expect(find.text('全局默认策略'), findsOneWidget);
+      await tester.tap(find.byTooltip('返回'));
+      await tester.pumpAndSettle();
+      expect(find.text('外观与显示'), findsOneWidget);
 
       // 进入「外观与显示」二级子页并验证返回
       await tester.tap(find.text('外观与显示'));

@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/formatters.dart';
+import '../../../domain/mcp_agent_rules.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/glass_surface.dart';
@@ -261,7 +262,7 @@ class _McpClientPreviewApplyBodyState
                 Row(
                   children: [
                     Expanded(
-                      child: SwitchListTile.adaptive(
+                      child: SwitchListTile(
                         contentPadding: EdgeInsets.zero,
                         title: const Text(
                           '归档客户端内原有直连 MCP 配置（写入快照可随时恢复）',
@@ -475,27 +476,16 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
   }
 
   Future<void> _restore(MCPClientSnapshot snap) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('确认回滚客户端配置'),
-        content: Text(
+    final ok = await showMcpConfirmDialog(
+      context,
+      title: '确认回滚客户端配置',
+      message:
           '将把 ${mcpClientDisplayName(snap.client)} 的配置恢复至该快照版本。\n'
           '恢复前监测端会自动再生成一份 pre_restore 安全备份，确保可逆。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('确认回滚'),
-          ),
-        ],
-      ),
+      confirmLabel: '确认回滚',
+      danger: false,
     );
-    if (ok != true || !mounted) return;
+    if (!ok || !mounted) return;
     setState(() => _busy = true);
     try {
       final res = await ref
@@ -681,12 +671,13 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
                                         ),
                                       ),
                                       const SizedBox(width: 6),
-                                      FilledButton.tonal(
-                                        onPressed:
-                                            (_busy || snap.matchesCurrent)
-                                                ? null
-                                                : () => _restore(snap),
-                                        child: const Text('恢复快照'),
+                                      McpSoftActionButton(
+                                        label: '恢复快照',
+                                        primary: true,
+                                        compact: true,
+                                        onTap: (_busy || snap.matchesCurrent)
+                                            ? null
+                                            : () => _restore(snap),
                                       ),
                                     ],
                                   ],
@@ -732,6 +723,105 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
                         ],
                       ],
                     ),
+        ),
+      ],
+    );
+  }
+}
+
+/// 展示可复制的客户端路由规则片段（贴入 AGENTS.md / CLAUDE.md 使用）。
+Future<void> showMcpAgentRulesSheet(BuildContext context) {
+  return showQingyaAdaptiveSheet<void>(
+    context: context,
+    desktopMaxWidth: 720,
+    mobileHeightFactor: 0.9,
+    expandMobileHeight: true,
+    builder: (ctx) => const _McpAgentRulesBody(),
+  );
+}
+
+class _McpAgentRulesBody extends StatelessWidget {
+  const _McpAgentRulesBody();
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 14, 12, 10),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '客户端路由规则片段',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    Text(
+                      '贴入客户端的 AGENTS.md 或 CLAUDE.md，供忽略 MCP 服务指令的客户端兜底',
+                      style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                onPressed: () => Navigator.of(context).pop(),
+                icon: const Icon(Icons.close_rounded, size: 18),
+              ),
+            ],
+          ),
+        ),
+        Divider(height: 1, color: c.divider),
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle,
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                border: Border.all(color: c.hairline),
+              ),
+              child: SelectableText(
+                kMCPAgentRulesBlock,
+                style: qingyaMonoStyle(
+                  size: 12,
+                  color: c.textSecondary,
+                  height: 1.6,
+                  tabular: false,
+                ),
+              ),
+            ),
+          ),
+        ),
+        Divider(height: 1, color: c.divider),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('关闭'),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: () =>
+                    copyMcpText(context, '路由规则', kMCPAgentRulesBlock),
+                icon: const Icon(Icons.copy_rounded, size: 15),
+                label: const Text('复制规则'),
+              ),
+            ],
+          ),
         ),
       ],
     );

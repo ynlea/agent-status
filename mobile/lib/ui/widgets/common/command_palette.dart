@@ -9,6 +9,7 @@ import '../../../data/api/rest_client.dart';
 import '../../../data/desktop/desktop_monitor.dart';
 import '../../../data/desktop/desktop_platform.dart';
 import '../../../data/prefs/settings_store.dart';
+import '../../../data/repo/mcp_repository.dart';
 import '../../../data/repo/status_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
@@ -16,6 +17,8 @@ import '../../../theme/qingya_theme.dart';
 import '../../pages/devices_page.dart';
 import '../../pages/session_detail_page.dart';
 import '../../shell/responsive_layout.dart';
+import '../mcp/mcp_common_widgets.dart';
+import '../mcp/mcp_settings_sheet.dart';
 import 'agent_icon.dart';
 import 'brand_mark.dart';
 import 'glass_surface.dart';
@@ -286,6 +289,30 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
           } else {
             navCtx.push('/mobile-records');
           }
+        }),
+      ),
+      _PaletteItem(
+        kind: _PaletteItemKind.action,
+        title: '打开网关实时路由',
+        icon: Icons.hub_outlined,
+        onSelect: () => closeAnd(() {
+          navigateToMcpGateway(navCtx, ref, tabIndex: kMcpTabRouting);
+        }),
+      ),
+      _PaletteItem(
+        kind: _PaletteItemKind.action,
+        title: '管理网关工具服务',
+        icon: Icons.extension_outlined,
+        onSelect: () => closeAnd(() {
+          navigateToMcpGateway(navCtx, ref, tabIndex: kMcpTabServices);
+        }),
+      ),
+      _PaletteItem(
+        kind: _PaletteItemKind.action,
+        title: '打开网关设置',
+        icon: Icons.tune_rounded,
+        onSelect: () => closeAnd(() {
+          navigateToMcpGatewaySettings(navCtx);
         }),
       ),
       if (settings.islandSproutEnabled)

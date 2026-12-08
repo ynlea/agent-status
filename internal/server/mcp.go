@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ynlea/agent-status/internal/auth"
 	"github.com/ynlea/agent-status/internal/store"
 	"github.com/ynlea/agent-status/pkg/apitypes"
 )
@@ -112,6 +113,91 @@ func (s *Server) broadcastMCPCallsUpdated(machineID string, accepted int) {
 			At:        time.Now().UTC(),
 		},
 	})
+}
+
+// notifyMonitorMCPLiveWatch 按需向指定设备的监测端开启或关闭实时路由事件推流。
+func (s *Server) notifyMonitorMCPLiveWatch(machineID string, active bool) {
+	if s.Hub == nil || strings.TrimSpace(machineID) == "" {
+		return
+	}
+	s.Hub.PushToMonitor(machineID, apitypes.WSEvent{
+		Type: apitypes.WSMCPLiveWatch,
+		Payload: apitypes.WSMCPLiveWatchPayload{
+			MachineID: machineID,
+			Active:    active,
+			At:        time.Now().UTC(),
+		},
+	})
+}
+
+// handleMonitorWSMessage 消费监测端上行推送的实时路由事件（仅当页面订阅开启时产生）。
+func (s *Server) handleMonitorWSMessage(machineID string, data []byte) {
+	if s.Hub == nil || len(data) == 0 || strings.TrimSpace(machineID) == "" {
+		return
+	}
+	var env struct {
+		Type    string          `json:"type"`
+		Payload json.RawMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(data, &env); err != nil {
+		return
+	}
+	switch env.Type {
+	case apitypes.WSMCPLiveCall:
+		var ev apitypes.MCPLiveCallEvent
+		if err := json.Unmarshal(env.Payload, &ev); err != nil {
+			return
+		}
+		ev.MachineID = machineID
+		if s.Hub.BroadcastMCPLiveCall(machineID, ev) {
+			s.notifyMonitorMCPLiveWatch(machineID, false)
+		}
+	case apitypes.WSMCPLiveSnapshot:
+		var snap apitypes.WSMCPLiveSnapshotPayload
+		if err := json.Unmarshal(env.Payload, &snap); err != nil {
+			return
+		}
+		if s.Hub.BroadcastMCPLiveSnapshot(machineID, snap.InFlight) {
+			s.notifyMonitorMCPLiveWatch(machineID, false)
+		}
+	}
+}
+
+// handleMCPLiveWS 为网关「实时路由」页面提供页面级按需实时推流连接：
+// 仅当客户端打开此页面并连接到 /api/v1/mcp/live/ws?machine_id=... 时激活监测端推流，断连即停。
+func (s *Server) handleMCPLiveWS(w http.ResponseWriter, r *http.Request) {
+	if !auth.Check(r, s.Key) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid or missing key")
+		return
+	}
+	machineID := strings.TrimSpace(r.URL.Query().Get("machine_id"))
+	if machineID == "" || strings.EqualFold(machineID, "all") {
+		machineID = mcpLiveAllKey
+	}
+	c, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	activatedMachines, snapshot := s.Hub.AddMCPLiveWatcher(machineID, c)
+	defer func() {
+		for _, mid := range s.Hub.RemoveMCPLiveWatcher(c) {
+			s.notifyMonitorMCPLiveWatch(mid, false)
+		}
+	}()
+
+	configureClientWSKeepalive(c)
+
+	s.Hub.SendMCPLiveSnapshotToConn(c, machineID, snapshot)
+	for _, mid := range activatedMachines {
+		s.notifyMonitorMCPLiveWatch(mid, true)
+	}
+
+	for {
+		if _, _, err := c.ReadMessage(); err != nil {
+			return
+		}
+		_ = c.SetReadDeadline(time.Now().Add(wsReadTimeout))
+	}
 }
 
 func mcpGatewaySummaryChanged(prev, cur *apitypes.MCPMachineSummary) bool {

@@ -16,6 +16,194 @@ bool isMcpDesktopEditMode(BuildContext context) {
   return isWideLayout(context);
 }
 
+/// 将 MCP 客户端标识映射为轻芽官方代理图标 slug（便于直接复用 `AgentIcon`）。
+String mcpClientAgentSlug(String clientKind, {String fallbackName = ''}) {
+  final raw = (clientKind.trim().isNotEmpty ? clientKind : fallbackName)
+      .trim()
+      .toLowerCase();
+  if (raw.isEmpty) return 'unknown';
+  switch (raw) {
+    case 'claude-code':
+    case 'claude code':
+    case 'claude':
+      return 'claude';
+    case 'gemini-cli':
+    case 'gemini cli':
+    case 'gemini':
+      return 'gemini';
+    case 'kiro-cli':
+    case 'kiro cli':
+    case 'kiro':
+      return 'kiro';
+    case 'kimi-cli':
+    case 'kimi cli':
+    case 'kimi':
+      return 'kimi';
+    case 'vscode':
+    case 'vs code':
+      return 'vscode';
+    default:
+      if (raw.contains('claude')) return 'claude';
+      if (raw.contains('codex')) return 'codex';
+      if (raw.contains('antigravity')) return 'antigravity';
+      if (raw.contains('opencode')) return 'opencode';
+      if (raw.contains('gemini')) return 'gemini';
+      if (raw.contains('kiro')) return 'kiro';
+      if (raw.contains('kimi')) return 'kimi';
+      if (raw.contains('copilot')) return 'copilot';
+      if (raw.contains('cursor')) return 'cursor';
+      if (raw.contains('windsurf')) return 'windsurf';
+      if (raw == 'pi' || raw.startsWith('pi-') || raw.startsWith('pi_')) {
+        return 'pi';
+      }
+      return raw;
+  }
+}
+
+/// 解析类似 `#159A6E` 的十六进制颜色字符串。
+Color? parseMcpHexColor(String raw) {
+  final s = raw.trim().replaceFirst('#', '');
+  if (s.length == 6) {
+    final v = int.tryParse('FF$s', radix: 16);
+    if (v != null) return Color(v);
+  } else if (s.length == 8) {
+    final v = int.tryParse(s, radix: 16);
+    if (v != null) return Color(v);
+  }
+  return null;
+}
+
+/// 根据服务标识、名称和传输方式返回统一的语义图标（路由拓扑、服务表与详情抽屉共用）。
+IconData mcpServiceSemanticIcon(
+  String upstreamId,
+  String title,
+  String transport,
+) {
+  final key = '$upstreamId $title'.toLowerCase();
+  if (key.contains('github') || key.contains('git')) {
+    return Icons.account_tree_outlined;
+  }
+  if (key.contains('fs') ||
+      key.contains('file') ||
+      key.contains('文件') ||
+      key.contains('目录')) {
+    return Icons.folder_outlined;
+  }
+  if (key.contains('sql') ||
+      key.contains('postgres') ||
+      key.contains('mysql') ||
+      key.contains('redis') ||
+      key.contains('db')) {
+    return Icons.storage_rounded;
+  }
+  if (key.contains('rag') ||
+      key.contains('context') ||
+      key.contains('doc') ||
+      key.contains('知识') ||
+      key.contains('文档')) {
+    return Icons.menu_book_outlined;
+  }
+  if (key.contains('fetch') ||
+      key.contains('web') ||
+      key.contains('browser') ||
+      key.contains('playwright')) {
+    return Icons.language_rounded;
+  }
+  if (normalizeMcpTransport(transport) == kMCPTransportStdio) {
+    return Icons.terminal_rounded;
+  }
+  return Icons.language_rounded;
+}
+
+/// 轻芽统一风格的二次确认弹窗（用于删除服务/项目/密钥/令牌、清空日志等不可逆操作）。
+Future<bool> showMcpConfirmDialog(
+  BuildContext context, {
+  required String title,
+  required String message,
+  String confirmLabel = '确认删除',
+  bool danger = true,
+}) async {
+  final res = await showQingyaAdaptiveSheet<bool>(
+    context: context,
+    desktopMaxWidth: 420,
+    builder: (ctx) {
+      final c = ctx.qingya;
+      return Material(
+        type: MaterialType.transparency,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 30,
+                    height: 30,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: danger ? c.confirmSoft : c.workingSoft,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Icon(
+                      danger
+                          ? Icons.delete_outline_rounded
+                          : Icons.warning_amber_rounded,
+                      size: 17,
+                      color: danger ? c.confirm : c.working,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: TextStyle(
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w700,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Text(
+                message,
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.5,
+                  color: c.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 18),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  McpSoftActionButton(
+                    label: '取消',
+                    compact: true,
+                    onTap: () => Navigator.of(ctx).pop(false),
+                  ),
+                  const SizedBox(width: 8),
+                  McpSoftActionButton(
+                    label: confirmLabel,
+                    danger: danger,
+                    primary: !danger,
+                    compact: true,
+                    onTap: () => Navigator.of(ctx).pop(true),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+  return res == true;
+}
+
 /// 统一跳转到 MCP 网关页面（桌面切入侧栏分支 `/gateway`，手机推入独立顶层路由 `/mobile-gateway`）。
 void navigateToMcpGateway(
   BuildContext context,
@@ -27,7 +215,8 @@ void navigateToMcpGateway(
     ref.read(mcpSelectedMachineIdProvider.notifier).state = machineId.trim();
   }
   if (tabIndex != null) {
-    ref.read(mcpGatewayTabProvider.notifier).state = tabIndex.clamp(0, 3);
+    ref.read(mcpGatewayTabProvider.notifier).state =
+        tabIndex.clamp(kMcpTabRouting, kMcpTabCalls);
   }
   final wide = isWideLayout(context);
   final q = (machineId != null && machineId.trim().isNotEmpty)
@@ -40,7 +229,169 @@ void navigateToMcpGateway(
   }
 }
 
-/// 手机端复杂编辑区域的优雅收口提示卡。
+/// 双端统一的 MCP 详情容器（完全对齐设备详情 / 会话详情 / 调用记录详情）：
+/// - 桌面宽屏（>=720）：从右侧滑出通透详情抽屉，支持同抽屉内面包屑叠层下钻
+/// - 手机窄屏（<720）：圆角实底底部抽屉
+Future<T?> showMcpDetailPanel<T>(
+  BuildContext context, {
+  required String title,
+  required Widget child,
+  double drawerWidth = 660,
+  double mobileHeightFactor = 0.90,
+}) {
+  if (isWideLayout(context)) {
+    return showQingyaDetailDrawer<T>(
+      context,
+      title: title,
+      width: drawerWidth,
+      child: child,
+    );
+  }
+  return showQingyaAdaptiveSheet<T>(
+    context: context,
+    mobileHeightFactor: mobileHeightFactor,
+    expandMobileHeight: true,
+    builder: (_) => child,
+  );
+}
+
+/// 网关宽屏数据表容器（1:1 对齐设备管理页与调用记录页的数据表结构）：
+/// 12px 卡片圆角 + 40px 浅灰表头栏 + 细底线 + 深色模式顶部 1px 高光线。
+class McpDataTableCard extends StatelessWidget {
+  const McpDataTableCard({
+    super.key,
+    required this.header,
+    required this.rows,
+    this.footer,
+  });
+
+  final Widget header;
+  final List<Widget> rows;
+  final Widget? footer;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          height: 40,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          decoration: BoxDecoration(
+            color: c.surfaceSubtle.withValues(alpha: 0.55),
+            border: Border(bottom: BorderSide(color: c.divider)),
+          ),
+          child: header,
+        ),
+        for (var i = 0; i < rows.length; i++) ...[
+          if (i > 0) Divider(height: 1, color: c.divider),
+          rows[i],
+        ],
+        if (footer != null) ...[
+          Divider(height: 1, color: c.divider),
+          footer!,
+        ],
+      ],
+    );
+
+    return Container(
+      decoration: BoxDecoration(
+        color: c.card,
+        borderRadius: BorderRadius.circular(QingyaRadius.md),
+        border: Border.all(color: c.hairline),
+        boxShadow: c.cardShadow,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: c.isDark
+          ? Stack(
+              children: [
+                body,
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  child: IgnorePointer(
+                    child: Container(height: 1, color: c.topHighlight),
+                  ),
+                ),
+              ],
+            )
+          : body,
+    );
+  }
+}
+
+/// 网关数据表表头文字单元格（对齐调用记录页 `_TableHeadCell`）。
+class McpTableHeadCell extends StatelessWidget {
+  const McpTableHeadCell({
+    super.key,
+    required this.label,
+    this.alignEnd = false,
+  });
+
+  final String label;
+  final bool alignEnd;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Align(
+      alignment: alignEnd ? Alignment.centerRight : Alignment.centerLeft,
+      child: Text(
+        label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w500,
+          color: c.textTertiary,
+        ),
+      ),
+    );
+  }
+}
+
+/// 网关轻量错误横幅（对齐订阅额度页与设备页告警横幅）。
+class McpInlineErrorBanner extends StatelessWidget {
+  const McpInlineErrorBanner({
+    super.key,
+    required this.message,
+  });
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    if (message.trim().isEmpty) return const SizedBox.shrink();
+    final c = context.qingya;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: c.confirmSoft,
+        borderRadius: BorderRadius.circular(QingyaRadius.md),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.error_outline_rounded, size: 16, color: c.confirm),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+                color: c.confirm,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 手机端复杂编辑区域的克制中性提示条（避免满屏蓝色厚框抢占视觉重心）。
 class McpDesktopOnlyHintCard extends StatelessWidget {
   const McpDesktopOnlyHintCard({
     super.key,
@@ -59,22 +410,25 @@ class McpDesktopOnlyHintCard extends StatelessWidget {
     return Container(
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 12 : 14,
-        vertical: compact ? 10 : 12,
+        vertical: compact ? 9 : 11,
       ),
       decoration: BoxDecoration(
-        color: c.primarySoft,
+        color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.65 : 0.85),
         borderRadius: BorderRadius.circular(QingyaRadius.md),
-        border: Border.all(color: c.primary.withValues(alpha: 0.22)),
+        border: Border.all(color: c.hairline, width: 0.85),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(
-            Icons.desktop_windows_rounded,
-            size: compact ? 16 : 18,
-            color: c.primary,
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(
+              Icons.laptop_mac_rounded,
+              size: compact ? 15 : 16,
+              color: c.textSecondary,
+            ),
           ),
-          const SizedBox(width: 10),
+          const SizedBox(width: 9),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -82,19 +436,19 @@ class McpDesktopOnlyHintCard extends StatelessWidget {
                 Text(
                   title,
                   style: TextStyle(
-                    fontSize: compact ? 12.5 : 13,
+                    fontSize: compact ? 12 : 12.5,
                     fontWeight: FontWeight.w600,
-                    color: c.primary,
+                    color: c.textPrimary,
                   ),
                 ),
                 if (subtitle.isNotEmpty) ...[
-                  const SizedBox(height: 3),
+                  const SizedBox(height: 2),
                   Text(
                     subtitle,
                     style: TextStyle(
                       fontSize: 11.5,
-                      height: 1.45,
-                      color: c.textSecondary,
+                      height: 1.4,
+                      color: c.textTertiary,
                     ),
                   ),
                 ],
@@ -248,7 +602,7 @@ class McpCallStatusPill extends StatelessWidget {
   }
 }
 
-/// 待更新提示条：活跃对话的工具列表处于缓存保护态时，提供一键立即生效入口。
+/// 待更新提示条：对齐设备页可更新横幅样式（柔和暖黄底色 + 图标 + 轻量右侧文字按钮）。
 class McpPendingSyncBanner extends StatelessWidget {
   const McpPendingSyncBanner({
     super.key,
@@ -272,29 +626,28 @@ class McpPendingSyncBanner extends StatelessWidget {
       decoration: BoxDecoration(
         color: c.workingSoft,
         borderRadius: BorderRadius.circular(QingyaRadius.md),
-        border: Border.all(color: c.working.withValues(alpha: 0.2)),
       ),
       child: Row(
         children: [
-          Container(
-            width: 8,
-            height: 8,
-            decoration: BoxDecoration(color: c.working, shape: BoxShape.circle),
-          ),
-          const SizedBox(width: 10),
+          Icon(Icons.sync_rounded, size: 16, color: c.working),
+          const SizedBox(width: 9),
           Expanded(
             child: Text(
               '配置已更新，当前有 $pendingSessions 个进行中的对话沿用旧工具列表（新对话会自动生效）',
-              style: TextStyle(fontSize: 12.5, color: c.textPrimary),
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+                color: c.working,
+              ),
             ),
           ),
-          const SizedBox(width: 10),
+          const SizedBox(width: 8),
           TextButton(
             onPressed: busy ? null : onFlush,
             style: TextButton.styleFrom(
               foregroundColor: c.working,
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              minimumSize: const Size(0, 30),
+              minimumSize: const Size(0, 32),
             ),
             child: const Text(
               '立即更新对话',
@@ -426,57 +779,54 @@ class McpStatusDot extends StatelessWidget {
   }
 }
 
-/// 顶栏全局设备下拉切换器：选定一台电脑后，下方所有页签围绕该设备联动。
+/// 顶栏右侧统一设备切换器（全网关 5 大子页共用，呈现当前设备运行状态与监听端口）。
 class McpHeaderDeviceMenu extends StatelessWidget {
   const McpHeaderDeviceMenu({
     super.key,
     required this.machines,
-    required this.selectedMachineId,
+    required this.selectedMachine,
     required this.onSelect,
     this.compact = false,
   });
 
   final List<MCPMachineOverviewItem> machines;
-  final String? selectedMachineId;
+  final MCPMachineOverviewItem selectedMachine;
   final ValueChanged<String> onSelect;
   final bool compact;
 
+  String _extractPort(String listenAddr) {
+    final trimmed = listenAddr.trim();
+    if (trimmed.isEmpty) return '';
+    final idx = trimmed.lastIndexOf(':');
+    if (idx < 0 || idx >= trimmed.length - 1) return '';
+    return trimmed.substring(idx);
+  }
+
+  Color _dotColor(QingyaPalette c, MCPMachineOverviewItem m) {
+    if (!m.online) return c.offline;
+    if (m.summary.isRunning) return c.done;
+    if (m.summary.hasPortConflict) return c.confirm;
+    return c.working;
+  }
+
   @override
   Widget build(BuildContext context) {
-    if (machines.isEmpty) return const SizedBox.shrink();
     final c = context.qingya;
-    final active = machines.firstWhere(
-      (m) => m.machineId == selectedMachineId,
-      orElse: () => machines.first,
-    );
-    final dotColor = !active.online
-        ? c.offline
-        : (active.summary.isRunning
-            ? c.done
-            : (active.summary.hasPortConflict ? c.confirm : c.working));
-    final port = active.summary.listenAddr.contains(':')
-        ? ':${active.summary.listenAddr.split(':').last}'
-        : '';
+    final portText = _extractPort(selectedMachine.summary.listenAddr);
+    final showPort = !compact && portText.isNotEmpty;
 
     return PopupMenuButton<String>(
       tooltip: '切换设备',
-      initialValue: active.machineId,
+      initialValue: selectedMachine.machineId,
       onSelected: onSelect,
+      position: PopupMenuPosition.under,
       itemBuilder: (ctx) => [
         for (final m in machines)
           PopupMenuItem<String>(
             value: m.machineId,
             child: Row(
               children: [
-                McpStatusDot(
-                  color: !m.online
-                      ? c.offline
-                      : (m.summary.isRunning
-                          ? c.done
-                          : (m.summary.hasPortConflict
-                              ? c.confirm
-                              : c.working)),
-                ),
+                McpStatusDot(color: _dotColor(c, m), size: 7),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Column(
@@ -485,74 +835,87 @@ class McpHeaderDeviceMenu extends StatelessWidget {
                     children: [
                       Text(
                         m.machineName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 13,
-                          fontWeight: m.machineId == active.machineId
+                          fontWeight: m.machineId == selectedMachine.machineId
                               ? FontWeight.w600
                               : FontWeight.w500,
                         ),
                       ),
                       Text(
                         m.online
-                            ? '${mcpGatewayStateLabel(m.summary.state)} · ${m.summary.upstreamCount} 个服务'
+                            ? [
+                                mcpGatewayStateLabel(m.summary.state),
+                                if (m.summary.listenAddr.trim().isNotEmpty)
+                                  m.summary.listenAddr.trim(),
+                              ].join(' · ')
                             : '离线',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 11, color: c.textTertiary),
                       ),
                     ],
                   ),
                 ),
-                if (m.machineId == active.machineId)
+                if (m.machineId == selectedMachine.machineId) ...[
+                  const SizedBox(width: 8),
                   Icon(Icons.check_rounded, size: 16, color: c.primary),
+                ],
               ],
             ),
           ),
       ],
       child: Container(
-        height: compact ? 32 : 34,
-        padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 11),
+        height: compact ? 34 : 34,
+        padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 12),
         decoration: BoxDecoration(
-          color: c.isDark
-              ? c.surfaceSubtle.withValues(alpha: 0.72)
-              : c.surfaceSubtle.withValues(alpha: 0.85),
-          borderRadius: BorderRadius.circular(QingyaRadius.sm),
-          border: Border.all(color: c.hairline, width: 0.85),
+          color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.78 : 0.88),
+          borderRadius: BorderRadius.circular(QingyaRadius.pill),
+          border: Border.all(
+            color: c.hairline.withValues(alpha: 0.9),
+            width: 0.9,
+          ),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            McpStatusDot(color: dotColor),
-            const SizedBox(width: 6),
+            McpStatusDot(
+              color: _dotColor(c, selectedMachine),
+              size: compact ? 6.5 : 7,
+            ),
+            SizedBox(width: compact ? 5 : 7),
             ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: compact ? 104 : 160),
+              constraints: BoxConstraints(maxWidth: compact ? 84 : 148),
               child: Text(
-                active.machineName,
+                selectedMachine.machineName,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: compact ? 12 : 13,
+                  fontSize: compact ? 11.5 : 12.5,
                   fontWeight: FontWeight.w600,
                   color: c.textPrimary,
+                  height: 1.1,
                 ),
               ),
             ),
-            if (!compact &&
-                active.online &&
-                active.summary.isRunning &&
-                port.isNotEmpty) ...[
-              const SizedBox(width: 5),
-              Text(
-                port,
-                style: qingyaMonoStyle(size: 11.5, color: c.textTertiary),
-              ),
-            ],
-            if (machines.length > 1) ...[
+            if (showPort) ...[
               const SizedBox(width: 4),
-              Icon(
-                Icons.keyboard_arrow_down_rounded,
-                size: 16,
-                color: c.textTertiary,
+              Text(
+                portText,
+                style: qingyaMonoStyle(
+                  size: 11.5,
+                  color: c.textTertiary,
+                ),
               ),
             ],
+            SizedBox(width: compact ? 2 : 3),
+            Icon(
+              Icons.keyboard_arrow_down_rounded,
+              size: compact ? 14 : 16,
+              color: c.textTertiary,
+            ),
           ],
         ),
       ),

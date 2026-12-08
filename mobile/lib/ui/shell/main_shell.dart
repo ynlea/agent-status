@@ -10,6 +10,7 @@ import 'package:go_router/go_router.dart';
 import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/prefs/settings_store.dart';
+import '../../data/repo/mcp_repository.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
 import '../../data/repo/sprout_repository.dart';
@@ -19,6 +20,7 @@ import '../../data/repo/usage_repository.dart';
 import '../../data/update/app_update_controller.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
+import '../pages/settings_page.dart';
 import '../widgets/common/app_update_banner.dart';
 import '../widgets/common/brand_mark.dart';
 import '../widgets/common/command_palette.dart';
@@ -82,10 +84,34 @@ const _secondaryDestinations = <_NavDestination>[
     icon: Icons.yard_outlined,
     activeIcon: Icons.yard_rounded,
   ),
+];
+
+/// MCP 网关桌面侧栏分组子导航（与 `kMcpTab*` 一一对应）。
+const _gatewayDestinations = <_NavDestination>[
   _NavDestination(
-    label: '网关',
+    label: '实时路由',
     icon: Icons.hub_outlined,
     activeIcon: Icons.hub_rounded,
+  ),
+  _NavDestination(
+    label: '工具服务',
+    icon: Icons.extension_outlined,
+    activeIcon: Icons.extension_rounded,
+  ),
+  _NavDestination(
+    label: '客户端',
+    icon: Icons.cable_outlined,
+    activeIcon: Icons.cable_rounded,
+  ),
+  _NavDestination(
+    label: '项目',
+    icon: Icons.folder_outlined,
+    activeIcon: Icons.folder_rounded,
+  ),
+  _NavDestination(
+    label: '调用日志',
+    icon: Icons.swap_horiz_outlined,
+    activeIcon: Icons.swap_horiz_rounded,
   ),
 ];
 
@@ -130,6 +156,10 @@ class _MainShellState extends ConsumerState<MainShell>
     final recordsVisible = idx == 5;
     final settingsVisible = idx == 6;
     final sproutVisible = idx == 7;
+    final gatewayVisible = idx == 8;
+    if (ref.read(mcpGatewayShellVisibleProvider) != gatewayVisible) {
+      ref.read(mcpGatewayShellVisibleProvider.notifier).state = gatewayVisible;
+    }
     if (overviewVisible || _overviewRepo != null) {
       _overviewRepo ??= ref.read(todayOverviewUsageProvider.notifier);
       _overviewRepo!.setPageVisible(overviewVisible);
@@ -154,10 +184,31 @@ class _MainShellState extends ConsumerState<MainShell>
   }
 
   void _onTap(int index) {
+    if (index == 6) {
+      ref.read(settingsHubResetTickProvider.notifier).state++;
+    }
     widget.navigationShell.goBranch(
       index,
-      initialLocation: index == widget.navigationShell.currentIndex,
+      initialLocation: index == widget.navigationShell.currentIndex || index == 6,
     );
+  }
+
+  void _onSelectGatewayTab(int tab) {
+    final targetTab = tab.clamp(kMcpTabRouting, kMcpTabCalls);
+    ref.read(mcpGatewayTabProvider.notifier).state = targetTab;
+    if (widget.navigationShell.currentIndex != 8) {
+      _onTap(8);
+    }
+    if (targetTab == kMcpTabCalls) {
+      final cur = ref.read(mcpGatewayRepositoryProvider);
+      final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
+      if (cur.callsPage == null) {
+        unawaited(repo.loadCalls());
+      }
+      if (cur.analytics == null) {
+        unawaited(repo.loadAnalytics(silent: true));
+      }
+    }
   }
 
   @override
@@ -383,15 +434,23 @@ class _MainShellState extends ConsumerState<MainShell>
           0,
           (sum, m) => sum + (m.mcpGateway?.pendingSyncSessions ?? 0),
         );
+        final mcpActive = snap.machines.fold<int>(
+          0,
+          (sum, m) => sum + (m.mcpGateway?.activeSessions ?? 0),
+        );
         return (
           connected: snap.connected,
           confirmCount: confirm,
           activeCount: active,
           outdatedDevicesCount: outdated,
           mcpPendingCount: mcpPending,
+          mcpActiveSessionsCount: mcpActive,
         );
       }),
     );
+    final mcpGatewayTab = ref
+        .watch(mcpGatewayTabProvider)
+        .clamp(kMcpTabRouting, kMcpTabCalls);
     final quotaAlertCount = ref.watch(
       quotaRepositoryProvider.select((q) => q.lowOrExpired().length),
     );
@@ -416,6 +475,7 @@ class _MainShellState extends ConsumerState<MainShell>
           collapsed: collapsed,
           sidebarBuilder: (context, labelOpacity) => _CollapsibleSidebar(
             index: index,
+            gatewayTab: mcpGatewayTab,
             collapsed: collapsed,
             labelOpacity: labelOpacity,
             connected: shellStats.connected,
@@ -424,10 +484,12 @@ class _MainShellState extends ConsumerState<MainShell>
             outdatedDevicesCount: outdatedDevicesCount,
             quotaAlertCount: quotaAlertCount,
             mcpPendingCount: shellStats.mcpPendingCount,
+            mcpActiveSessionsCount: shellStats.mcpActiveSessionsCount,
             showSprout: sproutEnabled,
             desktopMonitor: _desktopMonitor,
             appUpdate: appUpdate,
             onTap: _onTap,
+            onSelectGatewayTab: _onSelectGatewayTab,
             onOpenCommandPalette: _openCommandPalette,
             onRefreshServer: () => unawaited(
               ref.read(statusRepositoryProvider.notifier).refresh(),
@@ -843,6 +905,7 @@ class _SidebarFixedSlotRow extends StatelessWidget {
 class _CollapsibleSidebar extends StatelessWidget {
   const _CollapsibleSidebar({
     required this.index,
+    required this.gatewayTab,
     required this.collapsed,
     required this.labelOpacity,
     required this.connected,
@@ -851,10 +914,12 @@ class _CollapsibleSidebar extends StatelessWidget {
     required this.outdatedDevicesCount,
     required this.quotaAlertCount,
     required this.mcpPendingCount,
+    required this.mcpActiveSessionsCount,
     required this.showSprout,
     required this.desktopMonitor,
     required this.appUpdate,
     required this.onTap,
+    required this.onSelectGatewayTab,
     required this.onOpenCommandPalette,
     required this.onRefreshServer,
     required this.onTapDesktopMonitor,
@@ -862,6 +927,7 @@ class _CollapsibleSidebar extends StatelessWidget {
   });
 
   final int index;
+  final int gatewayTab;
   final bool collapsed;
   final Animation<double> labelOpacity;
   final bool connected;
@@ -870,10 +936,12 @@ class _CollapsibleSidebar extends StatelessWidget {
   final int outdatedDevicesCount;
   final int quotaAlertCount;
   final int mcpPendingCount;
+  final int mcpActiveSessionsCount;
   final bool showSprout;
   final DesktopMonitorState desktopMonitor;
   final AppUpdateState appUpdate;
   final ValueChanged<int> onTap;
+  final ValueChanged<int> onSelectGatewayTab;
   final VoidCallback onOpenCommandPalette;
   final VoidCallback onRefreshServer;
   final VoidCallback onTapDesktopMonitor;
@@ -918,7 +986,7 @@ class _CollapsibleSidebar extends StatelessWidget {
             _kSidebarOuterPad,
             0,
             _kSidebarOuterPad,
-            14,
+            10,
           ),
           child: Tooltip(
             message: '快速搜索',
@@ -959,76 +1027,121 @@ class _CollapsibleSidebar extends StatelessWidget {
             ),
           ),
         ),
-        // 4 个核心主入口 + 次级调用记录
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: _kSidebarOuterPad),
-          child: Column(
-            children: [
-              for (var i = 0; i < _primaryDestinations.length; i++)
-                _SidebarTile(
-                  destination: _primaryDestinations[i],
-                  selected: index == i,
-                  collapsed: collapsed,
+        // 分组导航区（监控 / 分析 / MCP 网关），矮屏自动平滑滚动不溢出
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(
+              _kSidebarOuterPad,
+              2,
+              _kSidebarOuterPad,
+              8,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // 分组 1：监控
+                _SidebarGroupHeader(
+                  title: '监控',
                   labelOpacity: labelOpacity,
-                  badgeCount: i == 1
-                      ? (confirmCount > 0 ? confirmCount : activeCount)
-                      : (i == 2 ? outdatedDevicesCount : 0),
-                  badgeColor: i == 1 && confirmCount > 0
-                      ? c.confirm
-                      : (i == 2 && outdatedDevicesCount > 0
-                          ? c.working
-                          : null),
-                  badgeSoft: i == 1 && confirmCount > 0
-                      ? c.confirmSoft
-                      : (i == 2 && outdatedDevicesCount > 0
-                          ? c.workingSoft
-                          : null),
-                  onTap: () => onTap(i),
+                  showCollapsedDivider: false,
                 ),
-              const SizedBox(height: 8),
-              Divider(height: 1, indent: 6, endIndent: 6, color: c.divider),
-              const SizedBox(height: 8),
-              _SidebarTile(
-                destination: _secondaryDestinations[0],
-                selected: index == 4,
-                collapsed: collapsed,
-                labelOpacity: labelOpacity,
-                badgeCount: quotaAlertCount,
-                badgeColor: quotaAlertCount > 0 ? c.confirm : null,
-                badgeSoft: quotaAlertCount > 0 ? c.confirmSoft : null,
-                onTap: () => onTap(4),
-              ),
-              _SidebarTile(
-                destination: _secondaryDestinations[1],
-                selected: index == 5,
-                collapsed: collapsed,
-                labelOpacity: labelOpacity,
-                badgeCount: 0,
-                onTap: () => onTap(5),
-              ),
-              _SidebarTile(
-                destination: _secondaryDestinations[4],
-                selected: index == 8,
-                collapsed: collapsed,
-                labelOpacity: labelOpacity,
-                badgeCount: mcpPendingCount,
-                badgeColor: mcpPendingCount > 0 ? c.working : null,
-                badgeSoft: mcpPendingCount > 0 ? c.workingSoft : null,
-                onTap: () => onTap(8),
-              ),
-              if (showSprout)
+                for (var i = 0; i < 3; i++)
+                  _SidebarTile(
+                    destination: _primaryDestinations[i],
+                    selected: index == i,
+                    collapsed: collapsed,
+                    labelOpacity: labelOpacity,
+                    badgeCount: i == 1
+                        ? (confirmCount > 0 ? confirmCount : activeCount)
+                        : (i == 2 ? outdatedDevicesCount : 0),
+                    badgeColor: i == 1 && confirmCount > 0
+                        ? c.confirm
+                        : (i == 2 && outdatedDevicesCount > 0
+                            ? c.working
+                            : null),
+                    badgeSoft: i == 1 && confirmCount > 0
+                        ? c.confirmSoft
+                        : (i == 2 && outdatedDevicesCount > 0
+                            ? c.workingSoft
+                            : null),
+                    onTap: () => onTap(i),
+                  ),
+
+                // 分组 2：分析
+                const SizedBox(height: 8),
+                _SidebarGroupHeader(
+                  title: '分析',
+                  labelOpacity: labelOpacity,
+                ),
                 _SidebarTile(
-                  destination: _secondaryDestinations[3],
-                  selected: index == 7,
+                  destination: _primaryDestinations[3],
+                  selected: index == 3,
                   collapsed: collapsed,
                   labelOpacity: labelOpacity,
                   badgeCount: 0,
-                  onTap: () => onTap(7),
+                  onTap: () => onTap(3),
                 ),
-            ],
+                _SidebarTile(
+                  destination: _secondaryDestinations[0],
+                  selected: index == 4,
+                  collapsed: collapsed,
+                  labelOpacity: labelOpacity,
+                  badgeCount: quotaAlertCount,
+                  badgeColor: quotaAlertCount > 0 ? c.confirm : null,
+                  badgeSoft: quotaAlertCount > 0 ? c.confirmSoft : null,
+                  onTap: () => onTap(4),
+                ),
+                _SidebarTile(
+                  destination: _secondaryDestinations[1],
+                  selected: index == 5,
+                  collapsed: collapsed,
+                  labelOpacity: labelOpacity,
+                  badgeCount: 0,
+                  onTap: () => onTap(5),
+                ),
+                if (showSprout)
+                  _SidebarTile(
+                    destination: _secondaryDestinations[3],
+                    selected: index == 7,
+                    collapsed: collapsed,
+                    labelOpacity: labelOpacity,
+                    badgeCount: 0,
+                    onTap: () => onTap(7),
+                  ),
+
+                // 分组 3：MCP 网关（全部子导航统一收口于此分组）
+                const SizedBox(height: 8),
+                _SidebarGroupHeader(
+                  title: 'MCP 网关',
+                  labelOpacity: labelOpacity,
+                ),
+                for (var g = 0; g < _gatewayDestinations.length; g++)
+                  _SidebarTile(
+                    destination: _gatewayDestinations[g],
+                    selected: index == 8 && gatewayTab == g,
+                    collapsed: collapsed,
+                    labelOpacity: labelOpacity,
+                    badgeCount: g == kMcpTabRouting
+                        ? (mcpPendingCount > 0
+                            ? mcpPendingCount
+                            : mcpActiveSessionsCount)
+                        : 0,
+                    badgeColor: g == kMcpTabRouting
+                        ? (mcpPendingCount > 0
+                            ? c.working
+                            : (mcpActiveSessionsCount > 0 ? c.done : null))
+                        : null,
+                    badgeSoft: g == kMcpTabRouting
+                        ? (mcpPendingCount > 0
+                            ? c.workingSoft
+                            : (mcpActiveSessionsCount > 0 ? c.doneSoft : null))
+                        : null,
+                    onTap: () => onSelectGatewayTab(g),
+                  ),
+              ],
+            ),
           ),
         ),
-        const Spacer(),
         // 底部：设置入口 + 异常态提示行
         Padding(
           padding: const EdgeInsets.fromLTRB(
@@ -1040,6 +1153,8 @@ class _CollapsibleSidebar extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Divider(height: 1, indent: 6, endIndent: 6, color: c.divider),
+              const SizedBox(height: 6),
               _SidebarTile(
                 destination: _secondaryDestinations[2],
                 selected: index == 6,
@@ -1158,6 +1273,80 @@ class _SidebarStatusNotice extends StatelessWidget {
   }
 }
 
+class _SidebarGroupHeader extends StatelessWidget {
+  const _SidebarGroupHeader({
+    required this.title,
+    required this.labelOpacity,
+    this.showCollapsedDivider = true,
+  });
+
+  final String title;
+  final Animation<double> labelOpacity;
+  final bool showCollapsedDivider;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    // 固定 22px 高度：展开展示分组标题，收起平滑交叉淡入极细分隔线，保证图标零纵向跳动
+    return SizedBox(
+      height: 22,
+      child: ClipRect(
+        child: OverflowBox(
+          alignment: Alignment.centerLeft,
+          minWidth: _kSidebarInnerExpandedWidth,
+          maxWidth: _kSidebarInnerExpandedWidth,
+          child: SizedBox(
+            width: _kSidebarInnerExpandedWidth,
+            height: 22,
+            child: AnimatedBuilder(
+              animation: labelOpacity,
+              builder: (context, _) {
+                final v = labelOpacity.value.clamp(0.0, 1.0);
+                return Stack(
+                  alignment: Alignment.centerLeft,
+                  children: [
+                    if (showCollapsedDivider && v < 0.99)
+                      Opacity(
+                        opacity: (1.0 - v).clamp(0.0, 1.0),
+                        child: SizedBox(
+                          width: _kSidebarIconSlot,
+                          child: Divider(
+                            height: 1,
+                            indent: 8,
+                            endIndent: 8,
+                            color: c.divider,
+                          ),
+                        ),
+                      ),
+                    if (v > 0.01)
+                      Opacity(
+                        opacity: v,
+                        child: Padding(
+                          padding: const EdgeInsets.only(left: 12, right: 8),
+                          child: Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: c.textTertiary,
+                              letterSpacing: 0.2,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _SidebarTile extends StatelessWidget {
   const _SidebarTile({
     required this.destination,
@@ -1185,7 +1374,7 @@ class _SidebarTile extends StatelessWidget {
     final fg = selected ? c.textPrimary : c.textSecondary;
 
     final tile = Padding(
-      padding: const EdgeInsets.only(bottom: 3),
+      padding: const EdgeInsets.only(bottom: 2),
       child: Material(
         color: selected
             ? (c.isDark
@@ -1200,7 +1389,7 @@ class _SidebarTile extends StatelessWidget {
           child: _SidebarFixedSlotRow(
             collapsed: collapsed,
             labelOpacity: labelOpacity,
-            height: 38,
+            height: 35,
             leading: Stack(
               clipBehavior: Clip.none,
               children: [

@@ -6,14 +6,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/mcp_models.dart';
+import '../../../domain/mcp_service_catalog.dart';
 import '../../../theme/qingya_theme.dart';
+import '../../shell/responsive_layout.dart';
 import '../common/dashboard_card.dart';
-import '../common/glass_surface.dart';
 import 'mcp_common_widgets.dart';
 import 'mcp_editors.dart';
 import 'mcp_tool_override_sheet.dart';
 
-/// 单个服务的综合详情抽屉：把工具列表与试跑、本机覆写、运行日志收口到一处，主列表保持清爽。
+/// 单个服务的综合详情抽屉（宽屏右侧滑出 + 支持下钻工具面包屑，手机底部弹层）。
 Future<void> showMcpServiceDetailSheet(
   BuildContext context, {
   required String machineId,
@@ -22,19 +23,20 @@ Future<void> showMcpServiceDetailSheet(
   required String upstreamId,
   required bool isLocalOnly,
   required bool machineOnline,
+  bool aggregatedView = false,
 }) {
-  return showQingyaAdaptiveSheet<void>(
-    context: context,
-    desktopMaxWidth: 680,
-    mobileHeightFactor: 0.90,
-    expandMobileHeight: true,
-    builder: (ctx) => _McpServiceDetailBody(
+  return showMcpDetailPanel<void>(
+    context,
+    title: upstreamId,
+    drawerWidth: 680,
+    child: _McpServiceDetailBody(
       machineId: machineId,
       machineName: machineName,
       serviceId: serviceId,
       upstreamId: upstreamId,
       isLocalOnly: isLocalOnly,
       machineOnline: machineOnline,
+      aggregatedView: aggregatedView,
     ),
   );
 }
@@ -47,6 +49,7 @@ class _McpServiceDetailBody extends ConsumerStatefulWidget {
     required this.upstreamId,
     required this.isLocalOnly,
     required this.machineOnline,
+    this.aggregatedView = false,
   });
 
   final String machineId;
@@ -55,6 +58,7 @@ class _McpServiceDetailBody extends ConsumerStatefulWidget {
   final String upstreamId;
   final bool isLocalOnly;
   final bool machineOnline;
+  final bool aggregatedView;
 
   @override
   ConsumerState<_McpServiceDetailBody> createState() =>
@@ -62,13 +66,48 @@ class _McpServiceDetailBody extends ConsumerStatefulWidget {
 }
 
 class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
-  int _section = 0; // 0 工具, 1 本机覆写, 2 日志
+  static const int _secTools = 0;
+  static const int _secOverride = 1;
+  static const int _secLogs = 2;
+  static const int _secDevices = 3;
+
+  late int _section;
+  late String _activeMachineId;
   String _toolQuery = '';
   bool _testing = false;
   MCPUpstreamTestResult? _testResult;
   bool _logsLoading = false;
   MCPServiceLogsResult? _logs;
   String? _logsError;
+
+  @override
+  void initState() {
+    super.initState();
+    _activeMachineId = widget.machineId;
+    _section = widget.aggregatedView ? _secDevices : _secTools;
+  }
+
+  void _selectMachine(String machineId, {int? jumpToSection}) {
+    if (machineId == _activeMachineId && jumpToSection == null) return;
+    setState(() {
+      if (machineId != _activeMachineId) {
+        _activeMachineId = machineId;
+        _testResult = null;
+        _logs = null;
+        _logsError = null;
+      }
+      if (jumpToSection != null) {
+        _section = jumpToSection;
+      }
+    });
+    final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
+    if (ref.read(mcpGatewayRepositoryProvider).detailFor(machineId) == null) {
+      unawaited(repo.loadMachineDetail(machineId, silent: true));
+    }
+    if (_section == _secLogs) {
+      unawaited(_loadLogs());
+    }
+  }
 
   Future<void> _runTest() async {
     setState(() {
@@ -77,7 +116,7 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
     });
     final res = await ref
         .read(mcpGatewayRepositoryProvider.notifier)
-        .testUpstream(widget.machineId, widget.serviceId);
+        .testUpstream(_activeMachineId, widget.serviceId);
     if (!mounted) return;
     setState(() {
       _testing = false;
@@ -93,7 +132,7 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
     try {
       final res = await ref
           .read(mcpGatewayRepositoryProvider.notifier)
-          .getServiceLogs(widget.machineId, widget.serviceId);
+          .getServiceLogs(_activeMachineId, widget.serviceId);
       if (mounted) setState(() => _logs = res);
     } catch (e) {
       if (mounted) setState(() => _logsError = '$e');
@@ -106,10 +145,97 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
     try {
       await ref
           .read(mcpGatewayRepositoryProvider.notifier)
-          .clearServiceLogs(widget.machineId, widget.serviceId);
+          .clearServiceLogs(_activeMachineId, widget.serviceId);
       await _loadLogs();
     } catch (e) {
       if (mounted) setState(() => _logsError = '$e');
+    }
+  }
+
+  String _scopeFromServiceId(String sid) {
+    final idx = sid.indexOf('/');
+    if (idx <= 0) return kMCPScopeGlobal;
+    return sid.substring(0, idx).trim();
+  }
+
+  Future<void> _saveLocalUpstreamOnMachine(
+    McpGatewayState mcpState,
+    McpGatewayRepository repo,
+    String machineId,
+    MCPUpstreamTemplate edited,
+  ) async {
+    final base = resolveMachineOverride(mcpState, machineId) ??
+        MCPDeviceOverride(machineId: machineId);
+    final found = base.localUpstreams.any((u) => u.id == edited.id);
+    final nextList = found
+        ? [
+            for (final item in base.localUpstreams)
+              item.id == edited.id ? edited : item,
+          ]
+        : [...base.localUpstreams, edited];
+    await repo.upsertDeviceOverride(base.copyWith(localUpstreams: nextList));
+  }
+
+  Future<void> _removeLocalUpstreamOnMachine(
+    McpGatewayState mcpState,
+    McpGatewayRepository repo,
+    String machineId,
+    String upstreamId,
+  ) async {
+    final base = resolveMachineOverride(mcpState, machineId) ??
+        MCPDeviceOverride(machineId: machineId);
+    final next = base.localUpstreams.where((u) => u.id != upstreamId).toList();
+    await repo.upsertDeviceOverride(base.copyWith(localUpstreams: next));
+  }
+
+  Future<void> _removeFieldOverrideOnMachine(
+    McpGatewayState mcpState,
+    McpGatewayRepository repo,
+    String machineId,
+  ) async {
+    final base = resolveMachineOverride(mcpState, machineId) ??
+        MCPDeviceOverride(machineId: machineId);
+    final nextMap = Map<String, MCPUpstreamOverride>.from(
+      base.upstreamOverrides,
+    )
+      ..remove(widget.serviceId)
+      ..remove(widget.upstreamId);
+    await repo.upsertDeviceOverride(base.copyWith(upstreamOverrides: nextMap));
+  }
+
+  Future<void> _editFieldOverrideOnMachine(
+    BuildContext context,
+    McpGatewayState mcpState,
+    McpGatewayRepository repo,
+    MCPMachineOverviewItem machine,
+  ) async {
+    final base = resolveMachineOverride(mcpState, machine.machineId) ??
+        MCPDeviceOverride(machineId: machine.machineId);
+    final res = await showMcpUpstreamOverrideEditorSheet(
+      context,
+      machineName: machine.machineName,
+      baseTemplates: mcpState.config?.upstreams ?? const [],
+      existingOverrides: base.upstreamOverrides,
+      initialServiceId: widget.serviceId,
+    );
+    if (res == null) return;
+    final nextMap = Map<String, MCPUpstreamOverride>.from(
+      base.upstreamOverrides,
+    );
+    if (res.override == null) {
+      nextMap.remove(res.serviceId);
+    } else {
+      nextMap[res.serviceId] = res.override!;
+    }
+    await repo.upsertDeviceOverride(base.copyWith(upstreamOverrides: nextMap));
+  }
+
+  void _closeDrawer(BuildContext context) {
+    final drawer = QingyaDrawerStack.maybeOf(context);
+    if (drawer != null) {
+      drawer.pop();
+    } else {
+      Navigator.of(context).pop();
     }
   }
 
@@ -119,53 +245,179 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
     final desktopEdit = isMcpDesktopEditMode(context);
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
-    final detail = mcpState.detailFor(widget.machineId);
 
-    MCPUpstreamTemplate? tpl;
-    if (widget.isLocalOnly) {
-      for (final u in detail?.override.localUpstreams ?? const <MCPUpstreamTemplate>[]) {
-        if (u.id == widget.upstreamId) {
-          tpl = u;
+    final knownMachines = collectKnownMcpMachines(mcpState);
+    final activeMachine = knownMachines
+            .cast<MCPMachineOverviewItem?>()
+            .firstWhere(
+              (m) => m?.machineId == _activeMachineId,
+              orElse: () => null,
+            ) ??
+        MCPMachineOverviewItem(
+          machineId: widget.machineId,
+          machineName: widget.machineName,
+          online: widget.machineOnline,
+        );
+    final activeDetail = mcpState.detailFor(activeMachine.machineId);
+    final activeOverride =
+        resolveMachineOverride(mcpState, activeMachine.machineId);
+
+    final serviceScope = _scopeFromServiceId(widget.serviceId);
+    final isProjectService = !isMcpDefaultScope(serviceScope);
+
+    MCPUpstreamTemplate? globalTpl;
+    MCPUpstreamTemplate? localTpl;
+    MCPUpstreamTemplate? projectTpl;
+    String? projectScopeId;
+
+    if (isProjectService) {
+      for (final p in mcpState.config?.projects ?? const <MCPProject>[]) {
+        if (p.id != serviceScope) continue;
+        for (final u in p.upstreams) {
+          if (mcpServiceId(p.id, u.id) == widget.serviceId ||
+              u.id == widget.upstreamId) {
+            projectTpl = u;
+            projectScopeId = p.id;
+            break;
+          }
+        }
+        if (projectTpl != null) break;
+      }
+    } else {
+      for (final u
+          in mcpState.config?.upstreams ?? const <MCPUpstreamTemplate>[]) {
+        if (!isMcpDefaultScope(u.scope)) continue;
+        if (u.serviceId == widget.serviceId || u.id == widget.upstreamId) {
+          globalTpl = u;
+          break;
+        }
+      }
+      for (final u
+          in activeOverride?.localUpstreams ?? const <MCPUpstreamTemplate>[]) {
+        if (!isMcpDefaultScope(u.scope)) continue;
+        if (u.serviceId == widget.serviceId || u.id == widget.upstreamId) {
+          localTpl = u;
+          break;
+        }
+      }
+    }
+
+    // 仅匹配对应作用域的运行态，避免项目级与全局/本机同名服务串台
+    MCPUpstreamRuntime? runtime;
+    if (isProjectService) {
+      for (final r in activeDetail?.upstreams ?? const <MCPUpstreamRuntime>[]) {
+        if (r.serviceId == widget.serviceId) {
+          runtime = r;
           break;
         }
       }
     } else {
-      for (final u in mcpState.config?.upstreams ?? const <MCPUpstreamTemplate>[]) {
-        if (u.id == widget.upstreamId) {
-          tpl = u;
-          break;
+      runtime = findDefaultScopeRuntime(
+        activeDetail,
+        widget.serviceId,
+        widget.upstreamId,
+      );
+    }
+
+    final existingOverride = isProjectService
+        ? null
+        : (activeOverride?.upstreamOverrides[widget.serviceId] ??
+            activeOverride?.upstreamOverrides[widget.upstreamId]);
+
+    // 收集该服务在各设备上的生效切片（仅默认作用域服务）
+    final deviceSlices = <McpServiceDeviceSlice>[];
+    if (!isProjectService) {
+      for (final m in knownMachines) {
+        final ov = resolveMachineOverride(mcpState, m.machineId);
+        MCPUpstreamTemplate? mLocal;
+        for (final u in ov?.localUpstreams ?? const <MCPUpstreamTemplate>[]) {
+          if (!isMcpDefaultScope(u.scope)) continue;
+          if (u.serviceId == widget.serviceId || u.id == widget.upstreamId) {
+            mLocal = u;
+            break;
+          }
+        }
+        final mFieldOv = ov?.upstreamOverrides[widget.serviceId] ??
+            ov?.upstreamOverrides[widget.upstreamId];
+        final mRuntime = findDefaultScopeRuntime(
+          mcpState.detailFor(m.machineId),
+          widget.serviceId,
+          widget.upstreamId,
+        );
+        if (globalTpl != null || mLocal != null || mRuntime != null) {
+          final effEnabled = mLocal?.enabled ??
+              mFieldOv?.enabled ??
+              globalTpl?.enabled ??
+              mRuntime?.enabled ??
+              true;
+          deviceSlices.add(
+            McpServiceDeviceSlice(
+              machine: m,
+              localTemplate: mLocal,
+              fieldOverride: mFieldOv,
+              runtime: mRuntime,
+              effectiveEnabled: effEnabled,
+            ),
+          );
         }
       }
-    }
-
-    MCPUpstreamRuntime? runtime;
-    for (final r in detail?.upstreams ?? const <MCPUpstreamRuntime>[]) {
-      if (r.serviceId == widget.serviceId || r.upstreamId == widget.upstreamId) {
-        runtime = r;
-        break;
+      if (deviceSlices.isEmpty) {
+        deviceSlices.add(
+          McpServiceDeviceSlice(
+            machine: activeMachine,
+            localTemplate: localTpl,
+            fieldOverride: existingOverride,
+            runtime: runtime,
+            effectiveEnabled: localTpl?.enabled ??
+                existingOverride?.enabled ??
+                globalTpl?.enabled ??
+                runtime?.enabled ??
+                true,
+          ),
+        );
       }
     }
 
-    final existingOverride = detail?.override.upstreamOverrides[widget.serviceId];
-    final title = (tpl?.title.trim().isNotEmpty == true)
-        ? tpl!.title.trim()
+    final effectiveTpl = projectTpl ?? localTpl ?? globalTpl;
+    final hasGlobalAndLocalOverlap = globalTpl != null && localTpl != null;
+    final isPureLocal =
+        !isProjectService && globalTpl == null && (localTpl != null || widget.isLocalOnly);
+
+    final title = (effectiveTpl?.title.trim().isNotEmpty == true)
+        ? effectiveTpl!.title.trim()
         : (runtime?.displayTitle ?? widget.upstreamId);
     final tools = runtime?.tools ?? const <MCPCatalogToolItem>[];
     final filteredTools = _toolQuery.trim().isEmpty
         ? tools
         : tools
-            .where((t) =>
-                t.originalName.toLowerCase().contains(_toolQuery.trim().toLowerCase()) ||
-                t.effectiveName.toLowerCase().contains(_toolQuery.trim().toLowerCase()) ||
-                t.effectiveDescription.toLowerCase().contains(_toolQuery.trim().toLowerCase()) ||
-                t.description.toLowerCase().contains(_toolQuery.trim().toLowerCase()))
+            .where(
+              (t) =>
+                  t.originalName
+                      .toLowerCase()
+                      .contains(_toolQuery.trim().toLowerCase()) ||
+                  t.effectiveName
+                      .toLowerCase()
+                      .contains(_toolQuery.trim().toLowerCase()) ||
+                  t.effectiveDescription
+                      .toLowerCase()
+                      .contains(_toolQuery.trim().toLowerCase()) ||
+                  t.description
+                      .toLowerCase()
+                      .contains(_toolQuery.trim().toLowerCase()),
+            )
             .toList();
 
+    final effectiveEnabled = projectTpl?.enabled ??
+        localTpl?.enabled ??
+        existingOverride?.enabled ??
+        globalTpl?.enabled ??
+        runtime?.enabled ??
+        true;
     final stateLabel = runtime != null
         ? mcpLifecycleStateLabel(runtime.status)
-        : ((tpl?.enabled ?? true) ? '已启用' : '已停用');
+        : (effectiveEnabled ? '已启用' : '已停用');
     final dotColor = runtime == null
-        ? ((tpl?.enabled ?? true) ? c.done : c.offline)
+        ? (effectiveEnabled ? c.done : c.offline)
         : switch (runtime.status) {
             kMCPLifecycleRunning => c.done,
             kMCPLifecycleSleeping || kMCPLifecycleStarting => c.working,
@@ -173,24 +425,41 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
             _ => c.offline,
           };
 
-    final canWake = widget.machineOnline &&
+    final canWake = activeMachine.online &&
         runtime != null &&
         runtime.supportsLifecycle &&
         (runtime.status == kMCPLifecycleSleeping ||
             runtime.status == kMCPLifecycleStopped);
-    final canSleep = widget.machineOnline &&
+    final canSleep = activeMachine.online &&
         runtime != null &&
         runtime.supportsLifecycle &&
         runtime.status == kMCPLifecycleRunning;
 
+    final showDevicesSection = !isProjectService &&
+        (deviceSlices.length > 1 ||
+            deviceSlices.any((s) => s.hasAnyOverride && globalTpl != null));
+    final showOverrideSection =
+        !isProjectService && globalTpl != null && localTpl == null;
+
     final sectionOptions = <(int, String)>[
-      (0, '工具 (${tools.length})'),
-      if (!widget.isLocalOnly) (1, '本机覆写'),
-      (2, '日志'),
+      if (showDevicesSection) (_secDevices, '各设备 (${deviceSlices.length})'),
+      (_secTools, '工具 (${tools.length})'),
+      if (showOverrideSection) (_secOverride, '本机覆写'),
+      (_secLogs, '日志'),
     ];
     final activeSection = sectionOptions.any((o) => o.$1 == _section)
         ? _section
         : sectionOptions.first.$1;
+
+    final scopeSummary = projectScopeId != null
+        ? '项目 $projectScopeId 专属'
+        : hasGlobalAndLocalOverlap
+            ? '${activeMachine.machineName} 本机覆盖全局'
+            : (isPureLocal
+                ? '仅 ${activeMachine.machineName} 本机'
+                : (existingOverride != null
+                    ? '全设备共享 · ${activeMachine.machineName} 已覆写'
+                    : '全设备共享'));
 
     return Material(
       type: MaterialType.transparency,
@@ -202,8 +471,43 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
             // 顶部标题与状态
             Row(
               children: [
-                McpStatusDot(color: dotColor, size: 9),
-                const SizedBox(width: 9),
+                Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                      ),
+                      child: Icon(
+                        mcpServiceSemanticIcon(
+                          widget.upstreamId,
+                          title,
+                          effectiveTpl?.transport ?? runtime?.transport ?? '',
+                        ),
+                        size: 17,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    Positioned(
+                      right: -2,
+                      bottom: -2,
+                      child: Container(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          color: dotColor,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: c.card, width: 1.6),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(width: 11),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -221,9 +525,7 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                       const SizedBox(height: 2),
                       Text(
                         [
-                          widget.isLocalOnly
-                              ? '仅 ${widget.machineName} 本机'
-                              : '全设备共享',
+                          scopeSummary,
                           stateLabel,
                           if (runtime != null && runtime.memoryBytes > 0)
                             formatMemoryBytes(runtime.memoryBytes),
@@ -237,7 +539,7 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                 ),
                 IconButton(
                   tooltip: '关闭',
-                  onPressed: () => Navigator.of(context).pop(),
+                  onPressed: () => _closeDrawer(context),
                   icon: const Icon(Icons.close_rounded, size: 19),
                 ),
               ],
@@ -249,7 +551,7 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
               spacing: 8,
               runSpacing: 8,
               children: [
-                if (widget.machineOnline)
+                if (activeMachine.online)
                   McpSoftActionButton(
                     label: '测试连接',
                     icon: Icons.bolt_rounded,
@@ -263,7 +565,7 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                     icon: Icons.play_arrow_rounded,
                     compact: true,
                     onTap: () => unawaited(
-                      repo.wakeService(widget.machineId, widget.serviceId),
+                      repo.wakeService(activeMachine.machineId, widget.serviceId),
                     ),
                   ),
                 if (canSleep)
@@ -272,71 +574,102 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                     icon: Icons.bedtime_outlined,
                     compact: true,
                     onTap: () => unawaited(
-                      repo.sleepService(widget.machineId, widget.serviceId),
+                      repo.sleepService(activeMachine.machineId, widget.serviceId),
                     ),
                   ),
-                if (desktopEdit && tpl != null)
+                if (desktopEdit && effectiveTpl != null)
                   McpSoftActionButton(
-                    label: '编辑配置',
+                    label: hasGlobalAndLocalOverlap
+                        ? '编辑本机版'
+                        : (globalTpl != null && localTpl == null
+                            ? '编辑全局配置'
+                            : '编辑配置'),
                     icon: Icons.edit_outlined,
                     compact: true,
                     onTap: () async {
                       final edited = await showMcpUpstreamEditorSheet(
                         context,
-                        initial: tpl,
-                        scope: widget.isLocalOnly ? '' : kMCPScopeGlobal,
+                        initial: effectiveTpl,
+                        scope: localTpl != null
+                            ? ''
+                            : (projectScopeId ?? kMCPScopeGlobal),
                         sheetTitle: '编辑服务 · $title',
                       );
                       if (edited == null) return;
-                      if (widget.isLocalOnly && detail != null) {
-                        final list = [
-                          for (final item in detail.override.localUpstreams)
-                            item.id == edited.id ? edited : item,
-                        ];
-                        await repo.upsertDeviceOverride(
-                          MCPDeviceOverride(
-                            machineId: detail.override.machineId,
-                            enabled: detail.override.enabled,
-                            listenHost: detail.override.listenHost,
-                            listenPort: detail.override.listenPort,
-                            serverKey: detail.override.serverKey,
-                            projectRoots: detail.override.projectRoots,
-                            upstreamOverrides: detail.override.upstreamOverrides,
-                            localUpstreams: list,
-                          ),
+                      if (localTpl != null) {
+                        await _saveLocalUpstreamOnMachine(
+                          mcpState,
+                          repo,
+                          activeMachine.machineId,
+                          edited,
+                        );
+                      } else if (projectScopeId != null) {
+                        await repo.upsertProjectUpstream(
+                          projectScopeId,
+                          edited,
                         );
                       } else {
                         await repo.upsertGlobalUpstream(edited);
                       }
                     },
                   ),
-                if (desktopEdit && tpl != null)
+                if (desktopEdit && hasGlobalAndLocalOverlap)
+                  McpSoftActionButton(
+                    label: '移除本机版恢复全局',
+                    icon: Icons.restore_rounded,
+                    compact: true,
+                    onTap: () async {
+                      final ok = await showMcpConfirmDialog(
+                        context,
+                        title: '移除本机版并恢复全局',
+                        message:
+                            '确定移除 ${activeMachine.machineName} 上的本机版「$title」吗？移除后该设备将自动恢复使用全局配置。',
+                        confirmLabel: '确认恢复',
+                      );
+                      if (!ok) return;
+                      await _removeLocalUpstreamOnMachine(
+                        mcpState,
+                        repo,
+                        activeMachine.machineId,
+                        localTpl!.id,
+                      );
+                    },
+                  ),
+                if (desktopEdit &&
+                    effectiveTpl != null &&
+                    !hasGlobalAndLocalOverlap)
                   McpSoftActionButton(
                     label: '删除',
                     icon: Icons.delete_outline_rounded,
                     danger: true,
                     compact: true,
                     onTap: () async {
-                      if (widget.isLocalOnly && detail != null) {
-                        final next = detail.override.localUpstreams
-                            .where((u) => u.id != tpl!.id)
-                            .toList();
-                        await repo.upsertDeviceOverride(
-                          MCPDeviceOverride(
-                            machineId: detail.override.machineId,
-                            enabled: detail.override.enabled,
-                            listenHost: detail.override.listenHost,
-                            listenPort: detail.override.listenPort,
-                            serverKey: detail.override.serverKey,
-                            projectRoots: detail.override.projectRoots,
-                            upstreamOverrides: detail.override.upstreamOverrides,
-                            localUpstreams: next,
-                          ),
+                      final confirmed = await showMcpConfirmDialog(
+                        context,
+                        title: '删除工具服务',
+                        message: localTpl != null
+                            ? '确定从 ${activeMachine.machineName} 删除本机专属服务「$title」吗？'
+                            : '确定删除服务「$title」吗？删除后将从在线设备的网关中移除该服务。',
+                      );
+                      if (!confirmed) return;
+                      if (localTpl != null) {
+                        await _removeLocalUpstreamOnMachine(
+                          mcpState,
+                          repo,
+                          activeMachine.machineId,
+                          localTpl.id,
+                        );
+                      } else if (projectScopeId != null) {
+                        await repo.deleteProjectUpstream(
+                          projectScopeId,
+                          effectiveTpl.id,
                         );
                       } else {
-                        await repo.deleteGlobalUpstream(tpl!.id);
+                        await repo.deleteGlobalUpstream(effectiveTpl.id);
                       }
-                      if (context.mounted) Navigator.of(context).pop();
+                      if (context.mounted) {
+                        _closeDrawer(context);
+                      }
                     },
                   ),
               ],
@@ -386,29 +719,46 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
               options: sectionOptions,
               onChanged: (idx) {
                 setState(() => _section = idx);
-                if (idx == 2 && _logs == null && !_logsLoading) {
+                if (idx == _secLogs && _logs == null && !_logsLoading) {
                   unawaited(_loadLogs());
                 }
               },
             ),
+            if (activeSection != _secDevices && deviceSlices.length > 1) ...[
+              const SizedBox(height: 10),
+              _buildInlineDeviceBar(c, deviceSlices, activeMachine),
+            ],
             const SizedBox(height: 12),
 
             // 内部区域内容
             Expanded(
               child: switch (activeSection) {
-                1 => _buildOverrideSection(
+                _secDevices => _buildDevicesSection(
                     context,
                     c,
                     desktopEdit,
                     mcpState,
-                    detail,
+                    repo,
+                    globalTpl,
+                    deviceSlices,
+                    activeMachine,
+                    title,
+                  ),
+                _secOverride => _buildOverrideSection(
+                    context,
+                    c,
+                    desktopEdit,
+                    mcpState,
+                    repo,
+                    activeMachine,
                     existingOverride,
                   ),
-                2 => _buildLogsSection(c),
+                _secLogs => _buildLogsSection(c, activeMachine),
                 _ => _buildToolsSection(
                     context,
                     c,
                     mcpState,
+                    activeMachine,
                     filteredTools,
                     tools.length,
                   ),
@@ -420,17 +770,397 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
     );
   }
 
+  Widget _buildInlineDeviceBar(
+    QingyaPalette c,
+    List<McpServiceDeviceSlice> slices,
+    MCPMachineOverviewItem activeMachine,
+  ) {
+    return Row(
+      children: [
+        Text(
+          '当前查看设备',
+          style: TextStyle(fontSize: 12, color: c.textTertiary),
+        ),
+        const SizedBox(width: 8),
+        PopupMenuButton<String>(
+          tooltip: '切换查看设备',
+          initialValue: activeMachine.machineId,
+          onSelected: (mid) => _selectMachine(mid),
+          itemBuilder: (ctx) => [
+            for (final s in slices)
+              PopupMenuItem<String>(
+                value: s.machine.machineId,
+                child: Row(
+                  children: [
+                    McpStatusDot(
+                      color: !s.machine.online
+                          ? c.offline
+                          : (s.isRunning
+                              ? c.done
+                              : (s.isFailed ? c.confirm : c.working)),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        s.machine.machineName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight:
+                              s.machine.machineId == activeMachine.machineId
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                        ),
+                      ),
+                    ),
+                    if (s.machine.machineId == activeMachine.machineId)
+                      Icon(Icons.check_rounded, size: 15, color: c.primary),
+                  ],
+                ),
+              ),
+          ],
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: c.surfaceSubtle.withValues(alpha: 0.78),
+              borderRadius: BorderRadius.circular(QingyaRadius.pill),
+              border: Border.all(color: c.hairline, width: 0.8),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                McpStatusDot(
+                  color: activeMachine.online ? c.done : c.offline,
+                  size: 6,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  activeMachine.machineName,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: c.textPrimary,
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Icon(
+                  Icons.keyboard_arrow_down_rounded,
+                  size: 15,
+                  color: c.textTertiary,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDevicesSection(
+    BuildContext context,
+    QingyaPalette c,
+    bool desktopEdit,
+    McpGatewayState mcpState,
+    McpGatewayRepository repo,
+    MCPUpstreamTemplate? globalTpl,
+    List<McpServiceDeviceSlice> slices,
+    MCPMachineOverviewItem activeMachine,
+    String serviceTitle,
+  ) {
+    return ListView.separated(
+      itemCount: slices.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 10),
+      itemBuilder: (ctx, i) {
+        final slice = slices[i];
+        final m = slice.machine;
+        final rt = slice.runtime;
+        final isSelected = m.machineId == activeMachine.machineId;
+        final isLocalOverride = globalTpl != null && slice.hasLocalVersion;
+        final isFieldOverride =
+            globalTpl != null && !slice.hasLocalVersion && slice.hasFieldOverride;
+
+        final String versionLabel;
+        final Color versionColor;
+        final Color versionBg;
+        if (isLocalOverride) {
+          versionLabel = '本机版 · 覆盖全局';
+          versionColor = c.device;
+          versionBg = c.deviceSoft;
+        } else if (isFieldOverride) {
+          versionLabel = '本机覆写';
+          versionColor = c.primary;
+          versionBg = c.primarySoft;
+        } else if (globalTpl != null) {
+          versionLabel = '全局版';
+          versionColor = c.textSecondary;
+          versionBg = c.surfaceSubtle;
+        } else {
+          versionLabel = '本机专属';
+          versionColor = c.device;
+          versionBg = c.deviceSoft;
+        }
+
+        final String runLabel;
+        final Color runColor;
+        if (!m.online) {
+          runLabel = '离线';
+          runColor = c.textTertiary;
+        } else if (!slice.effectiveEnabled) {
+          runLabel = '已停用';
+          runColor = c.textTertiary;
+        } else if (rt == null) {
+          runLabel = '就绪';
+          runColor = c.done;
+        } else {
+          runLabel = mcpLifecycleStateLabel(rt.status);
+          runColor = switch (rt.status) {
+            kMCPLifecycleRunning => c.done,
+            kMCPLifecycleSleeping || kMCPLifecycleStarting => c.working,
+            kMCPLifecycleFailed => c.confirm,
+            _ => c.textSecondary,
+          };
+        }
+
+        final canWake = m.online &&
+            slice.effectiveEnabled &&
+            rt != null &&
+            rt.supportsLifecycle &&
+            (rt.status == kMCPLifecycleSleeping ||
+                rt.status == kMCPLifecycleStopped);
+        final canSleep = m.online &&
+            slice.effectiveEnabled &&
+            rt != null &&
+            rt.supportsLifecycle &&
+            rt.status == kMCPLifecycleRunning;
+
+        final endpointHint = () {
+          final tpl = slice.localTemplate ?? globalTpl;
+          final ov = slice.fieldOverride;
+          final cmd = (ov?.command ?? '').trim().isNotEmpty
+              ? '${ov!.command!.trim()} ${(ov.args ?? const []).join(' ')}'.trim()
+              : (tpl?.command.trim().isNotEmpty == true
+                  ? '${tpl!.command.trim()} ${tpl.args.join(' ')}'.trim()
+                  : '');
+          final url = (ov?.url ?? '').trim().isNotEmpty
+              ? ov!.url!.trim()
+              : (tpl?.url.trim() ?? '');
+          return cmd.isNotEmpty ? cmd : url;
+        }();
+
+        return Container(
+          padding: const EdgeInsets.all(13),
+          decoration: BoxDecoration(
+            color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.52 : 0.65),
+            borderRadius: BorderRadius.circular(QingyaRadius.md),
+            border: Border.all(
+              color: isSelected
+                  ? c.primary.withValues(alpha: 0.38)
+                  : c.hairline,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  McpStatusDot(color: runColor, size: 7.5),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      m.machineName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  McpTagPill(
+                    label: versionLabel,
+                    color: versionColor,
+                    background: versionBg,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    runLabel,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: runColor,
+                    ),
+                  ),
+                ],
+              ),
+              if (endpointHint.isNotEmpty ||
+                  (rt != null &&
+                      (rt.exposedTools > 0 || rt.memoryBytes > 0))) ...[
+                const SizedBox(height: 6),
+                Text(
+                  [
+                    if (rt != null && rt.exposedTools > 0)
+                      '${rt.exposedTools} 工具',
+                    if (rt != null && rt.memoryBytes > 0)
+                      formatMemoryBytes(rt.memoryBytes),
+                    if (endpointHint.isNotEmpty) endpointHint,
+                  ].join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: qingyaMonoStyle(
+                    size: 11.5,
+                    color: c.textTertiary,
+                    tabular: false,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  if (canWake)
+                    McpSoftActionButton(
+                      label: '唤醒',
+                      icon: Icons.play_arrow_rounded,
+                      compact: true,
+                      onTap: () => unawaited(
+                        repo.wakeService(m.machineId, widget.serviceId),
+                      ),
+                    ),
+                  if (canSleep)
+                    McpSoftActionButton(
+                      label: '休眠',
+                      icon: Icons.bedtime_outlined,
+                      compact: true,
+                      onTap: () => unawaited(
+                        repo.sleepService(m.machineId, widget.serviceId),
+                      ),
+                    ),
+                  if (desktopEdit && slice.hasLocalVersion)
+                    McpSoftActionButton(
+                      label: '编辑本机版',
+                      icon: Icons.edit_outlined,
+                      compact: true,
+                      onTap: () async {
+                        final edited = await showMcpUpstreamEditorSheet(
+                          context,
+                          initial: slice.localTemplate,
+                          scope: '',
+                          machineName: m.machineName,
+                          sheetTitle: '编辑本机版 · ${m.machineName}',
+                        );
+                        if (edited == null) return;
+                        await _saveLocalUpstreamOnMachine(
+                          mcpState,
+                          repo,
+                          m.machineId,
+                          edited,
+                        );
+                      },
+                    ),
+                  if (desktopEdit && isLocalOverride)
+                    McpSoftActionButton(
+                      label: '删掉本机版恢复全局',
+                      icon: Icons.restore_rounded,
+                      danger: true,
+                      compact: true,
+                      onTap: () async {
+                        final ok = await showMcpConfirmDialog(
+                          context,
+                          title: '恢复全局版本',
+                          message:
+                              '确定移除 ${m.machineName} 上的本机版「$serviceTitle」吗？移除后将自动恢复使用全局配置。',
+                          confirmLabel: '确认恢复',
+                        );
+                        if (!ok) return;
+                        await _removeLocalUpstreamOnMachine(
+                          mcpState,
+                          repo,
+                          m.machineId,
+                          slice.localTemplate!.id,
+                        );
+                      },
+                    ),
+                  if (desktopEdit && globalTpl != null && !slice.hasLocalVersion)
+                    McpSoftActionButton(
+                      label: isFieldOverride ? '编辑覆写' : '设本机覆写',
+                      icon: Icons.tune_rounded,
+                      compact: true,
+                      onTap: () => unawaited(
+                        _editFieldOverrideOnMachine(context, mcpState, repo, m),
+                      ),
+                    ),
+                  if (desktopEdit && isFieldOverride)
+                    McpSoftActionButton(
+                      label: '恢复全局',
+                      icon: Icons.restore_rounded,
+                      compact: true,
+                      onTap: () => unawaited(
+                        _removeFieldOverrideOnMachine(
+                          mcpState,
+                          repo,
+                          m.machineId,
+                        ),
+                      ),
+                    ),
+                  if (desktopEdit && globalTpl == null && slice.hasLocalVersion)
+                    McpSoftActionButton(
+                      label: '删除',
+                      icon: Icons.delete_outline_rounded,
+                      danger: true,
+                      compact: true,
+                      onTap: () async {
+                        final ok = await showMcpConfirmDialog(
+                          context,
+                          title: '删除本机服务',
+                          message:
+                              '确定从 ${m.machineName} 移除本机专属服务「$serviceTitle」吗？',
+                        );
+                        if (!ok) return;
+                        await _removeLocalUpstreamOnMachine(
+                          mcpState,
+                          repo,
+                          m.machineId,
+                          slice.localTemplate!.id,
+                        );
+                        if (slices.length <= 1 && context.mounted) {
+                          _closeDrawer(context);
+                        }
+                      },
+                    ),
+                  McpSoftActionButton(
+                    label: '查看工具',
+                    icon: Icons.build_outlined,
+                    compact: true,
+                    onTap: () => _selectMachine(
+                      m.machineId,
+                      jumpToSection: _secTools,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildToolsSection(
     BuildContext context,
     QingyaPalette c,
     McpGatewayState mcpState,
+    MCPMachineOverviewItem activeMachine,
     List<MCPCatalogToolItem> filteredTools,
     int totalTools,
   ) {
     if (totalTools == 0) {
       return Center(
         child: Text(
-          widget.machineOnline
+          activeMachine.online
               ? '暂未加载到工具目录，可点上方「测试连接」拉取工具列表。'
               : '设备离线，上线同步后将展示该服务提供的工具。',
           textAlign: TextAlign.center,
@@ -465,7 +1195,7 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                   showMcpToolOverrideAndTestSheet(
                     context,
                     ref,
-                    machineId: widget.machineId,
+                    machineId: activeMachine.machineId,
                     serviceId: widget.serviceId,
                     upstreamId: widget.upstreamId,
                     tool: tool,
@@ -561,10 +1291,10 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
     QingyaPalette c,
     bool desktopEdit,
     McpGatewayState mcpState,
-    MCPMachineDetailResponse? detail,
+    McpGatewayRepository repo,
+    MCPMachineOverviewItem activeMachine,
     MCPUpstreamOverride? existingOverride,
   ) {
-    final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
     if (!desktopEdit) {
       return const Center(
         child: McpDesktopOnlyHintCard(
@@ -577,7 +1307,7 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
     return ListView(
       children: [
         Text(
-          '默认继承全局配置；如果 ${widget.machineName} 的安装路径、启动命令或环境变量不同，可在这里单独覆写。',
+          '默认继承全局配置；如果 ${activeMachine.machineName} 的安装路径、启动命令或环境变量不同，可在这里单独覆写。',
           style: TextStyle(fontSize: 12.5, color: c.textSecondary),
         ),
         const SizedBox(height: 12),
@@ -600,39 +1330,14 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                 McpSoftActionButton(
                   label: '设置本机覆写',
                   compact: true,
-                  onTap: detail == null
-                      ? null
-                      : () async {
-                          final res = await showMcpUpstreamOverrideEditorSheet(
-                            context,
-                            machineName: widget.machineName,
-                            baseTemplates:
-                                mcpState.config?.upstreams ?? const [],
-                            existingOverrides: detail.override.upstreamOverrides,
-                            initialServiceId: widget.serviceId,
-                          );
-                          if (res == null) return;
-                          final nextMap = Map<String, MCPUpstreamOverride>.from(
-                            detail.override.upstreamOverrides,
-                          );
-                          if (res.override == null) {
-                            nextMap.remove(res.serviceId);
-                          } else {
-                            nextMap[res.serviceId] = res.override!;
-                          }
-                          await repo.upsertDeviceOverride(
-                            MCPDeviceOverride(
-                              machineId: detail.override.machineId,
-                              enabled: detail.override.enabled,
-                              listenHost: detail.override.listenHost,
-                              listenPort: detail.override.listenPort,
-                              serverKey: detail.override.serverKey,
-                              projectRoots: detail.override.projectRoots,
-                              upstreamOverrides: nextMap,
-                              localUpstreams: detail.override.localUpstreams,
-                            ),
-                          );
-                        },
+                  onTap: () => unawaited(
+                    _editFieldOverrideOnMachine(
+                      context,
+                      mcpState,
+                      repo,
+                      activeMachine,
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -669,68 +1374,24 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                     McpSoftActionButton(
                       label: '编辑覆写',
                       compact: true,
-                      onTap: detail == null
-                          ? null
-                          : () async {
-                              final res =
-                                  await showMcpUpstreamOverrideEditorSheet(
-                                context,
-                                machineName: widget.machineName,
-                                baseTemplates:
-                                    mcpState.config?.upstreams ??
-                                        const [],
-                                existingOverrides:
-                                    detail.override.upstreamOverrides,
-                                initialServiceId: widget.serviceId,
-                              );
-                              if (res == null) return;
-                              final nextMap =
-                                  Map<String, MCPUpstreamOverride>.from(
-                                detail.override.upstreamOverrides,
-                              );
-                              if (res.override == null) {
-                                nextMap.remove(res.serviceId);
-                              } else {
-                                nextMap[res.serviceId] = res.override!;
-                              }
-                              await repo.upsertDeviceOverride(
-                                MCPDeviceOverride(
-                                  machineId: detail.override.machineId,
-                                  enabled: detail.override.enabled,
-                                  listenHost: detail.override.listenHost,
-                                  listenPort: detail.override.listenPort,
-                                  serverKey: detail.override.serverKey,
-                                  projectRoots: detail.override.projectRoots,
-                                  upstreamOverrides: nextMap,
-                                  localUpstreams:
-                                      detail.override.localUpstreams,
-                                ),
-                              );
-                            },
+                      onTap: () => unawaited(
+                        _editFieldOverrideOnMachine(
+                          context,
+                          mcpState,
+                          repo,
+                          activeMachine,
+                        ),
+                      ),
                     ),
                     const SizedBox(width: 8),
                     TextButton(
-                      onPressed: detail == null
-                          ? null
-                          : () async {
-                              final nextMap =
-                                  Map<String, MCPUpstreamOverride>.from(
-                                detail.override.upstreamOverrides,
-                              )..remove(widget.serviceId);
-                              await repo.upsertDeviceOverride(
-                                MCPDeviceOverride(
-                                  machineId: detail.override.machineId,
-                                  enabled: detail.override.enabled,
-                                  listenHost: detail.override.listenHost,
-                                  listenPort: detail.override.listenPort,
-                                  serverKey: detail.override.serverKey,
-                                  projectRoots: detail.override.projectRoots,
-                                  upstreamOverrides: nextMap,
-                                  localUpstreams:
-                                      detail.override.localUpstreams,
-                                ),
-                              );
-                            },
+                      onPressed: () => unawaited(
+                        _removeFieldOverrideOnMachine(
+                          mcpState,
+                          repo,
+                          activeMachine.machineId,
+                        ),
+                      ),
                       child:
                           const Text('恢复跟随全局', style: TextStyle(fontSize: 12)),
                     ),
@@ -766,8 +1427,11 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
     );
   }
 
-  Widget _buildLogsSection(QingyaPalette c) {
-    if (!widget.machineOnline) {
+  Widget _buildLogsSection(
+    QingyaPalette c,
+    MCPMachineOverviewItem activeMachine,
+  ) {
+    if (!activeMachine.online) {
       return Center(
         child: Text(
           '设备离线，无法拉取实时运行日志。',
@@ -790,7 +1454,17 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
               child: const Text('刷新', style: TextStyle(fontSize: 12)),
             ),
             TextButton(
-              onPressed: _logsLoading ? null : () => unawaited(_clearLogs()),
+              onPressed: _logsLoading
+                  ? null
+                  : () async {
+                      final ok = await showMcpConfirmDialog(
+                        context,
+                        title: '清空运行日志',
+                        message: '确定清空当前服务的本机运行日志吗？',
+                        confirmLabel: '确认清空',
+                      );
+                      if (ok) unawaited(_clearLogs());
+                    },
               child: const Text('清空', style: TextStyle(fontSize: 12)),
             ),
           ],

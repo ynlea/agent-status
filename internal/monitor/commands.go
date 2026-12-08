@@ -242,6 +242,24 @@ func (p *CommandController) commandWSSession(stop <-chan struct{}) error {
 	p.pullAndRun()
 
 	done := make(chan struct{})
+	outboundCh := make(chan []byte, 128)
+	if p.MCP != nil {
+		p.MCP.SetLiveSink(func(ev apitypes.WSEvent) {
+			data, err := json.Marshal(ev)
+			if err != nil {
+				return
+			}
+			select {
+			case outboundCh <- data:
+			case <-done:
+			default:
+				// 队列满时主动丢弃最旧未发送帧，绝不阻塞本地工具调用执行
+			}
+		})
+		defer p.MCP.SetLiveSink(nil)
+	}
+
+	// 单写协程统一承载心跳 ping 与按需实时路由事件，保证 websocket 写入严格串行。
 	go func() {
 		ticker := time.NewTicker(25 * time.Second)
 		defer ticker.Stop()
@@ -252,6 +270,12 @@ func (p *CommandController) commandWSSession(stop <-chan struct{}) error {
 				return
 			case <-done:
 				return
+			case msg := <-outboundCh:
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+					_ = conn.Close()
+					return
+				}
 			case <-ticker.C:
 				_ = conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(5*time.Second))
 			}
@@ -277,7 +301,8 @@ func (p *CommandController) commandWSSession(stop <-chan struct{}) error {
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		var ev struct {
-			Type string `json:"type"`
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
 		}
 		if err := json.Unmarshal(data, &ev); err != nil {
 			continue
@@ -288,6 +313,13 @@ func (p *CommandController) commandWSSession(stop <-chan struct{}) error {
 		case apitypes.WSMCPConfigUpdated:
 			if p.MCP != nil {
 				p.MCP.TriggerSync()
+			}
+		case apitypes.WSMCPLiveWatch:
+			if p.MCP != nil {
+				var payload apitypes.WSMCPLiveWatchPayload
+				if err := json.Unmarshal(ev.Payload, &payload); err == nil {
+					p.MCP.SetLiveWatch(payload.Active)
+				}
 			}
 		default:
 			// ignore unknown

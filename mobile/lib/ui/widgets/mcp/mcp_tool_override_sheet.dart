@@ -7,10 +7,10 @@ import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../theme/qingya_theme.dart';
-import '../common/glass_surface.dart';
+import '../../shell/responsive_layout.dart';
 import 'mcp_common_widgets.dart';
 
-/// Phase 2 工具别名/描述覆写（含工具名长度预算可视化）与单工具试跑弹层。
+/// 工具别名/描述覆写（含工具名长度预算可视化）与单工具试跑面板（桌面支持抽屉内叠层下钻）。
 Future<void> showMcpToolOverrideAndTestSheet(
   BuildContext context,
   WidgetRef ref, {
@@ -21,12 +21,11 @@ Future<void> showMcpToolOverrideAndTestSheet(
   required int toolNameBudget,
   List<MCPToolOverride> existingOverrides = const [],
 }) {
-  return showQingyaAdaptiveSheet<void>(
-    context: context,
-    desktopMaxWidth: 680,
-    mobileHeightFactor: 0.90,
-    expandMobileHeight: true,
-    builder: (ctx) => _McpToolOverrideAndTestBody(
+  return showMcpDetailPanel<void>(
+    context,
+    title: tool.originalName,
+    drawerWidth: 660,
+    child: _McpToolOverrideAndTestBody(
       machineId: machineId,
       serviceId: serviceId,
       upstreamId: upstreamId,
@@ -232,9 +231,11 @@ class _McpToolOverrideAndTestBodyState
     final overBudget = exposed.length > budget;
     final ratio = (exposed.length / budget).clamp(0.0, 1.0);
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
+    return Material(
+      type: MaterialType.transparency,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(20, 16, 12, 12),
           child: Row(
@@ -262,7 +263,15 @@ class _McpToolOverrideAndTestBodyState
                 ),
               ),
               IconButton(
-                onPressed: () => Navigator.of(context).pop(),
+                tooltip: '关闭',
+                onPressed: () {
+                  final drawer = QingyaDrawerStack.maybeOf(context);
+                  if (drawer != null) {
+                    drawer.pop();
+                  } else {
+                    Navigator.of(context).pop();
+                  }
+                },
                 icon: const Icon(Icons.close_rounded, size: 19),
               ),
             ],
@@ -360,11 +369,11 @@ class _McpToolOverrideAndTestBodyState
                         items: const [
                           DropdownMenuItem(
                             value: kMCPOverrideScopeDefault,
-                            child: Text('全局默认 (default)'),
+                            child: Text('全局默认'),
                           ),
                           DropdownMenuItem(
                             value: kMCPOverrideScopeClient,
-                            child: Text('按客户端专属 (client 优先)'),
+                            child: Text('指定客户端优先'),
                           ),
                         ],
                         onChanged: (v) {
@@ -423,14 +432,18 @@ class _McpToolOverrideAndTestBodyState
                 Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
-                    TextButton(
-                      onPressed: _savingOverride ? null : _resetOverride,
-                      child: const Text('恢复上游原始定义'),
+                    McpSoftActionButton(
+                      label: '恢复默认',
+                      compact: true,
+                      onTap: _savingOverride ? null : _resetOverride,
                     ),
                     const SizedBox(width: 8),
-                    FilledButton(
-                      onPressed: _savingOverride ? null : _saveOverride,
-                      child: Text(_savingOverride ? '保存中…' : '保存覆写'),
+                    McpSoftActionButton(
+                      label: _savingOverride ? '保存中…' : '保存覆写',
+                      primary: true,
+                      compact: true,
+                      loading: _savingOverride,
+                      onTap: _savingOverride ? null : _saveOverride,
                     ),
                   ],
                 ),
@@ -440,7 +453,7 @@ class _McpToolOverrideAndTestBodyState
                 Row(
                   children: [
                     Text(
-                      '单工具试跑 (mcp_test_tool)',
+                      '单工具试跑',
                       style: TextStyle(
                         fontSize: 13.5,
                         fontWeight: FontWeight.w600,
@@ -452,10 +465,10 @@ class _McpToolOverrideAndTestBodyState
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(
-                          '仅校验路由 (Dry-Run)',
+                          '仅校验路由',
                           style: TextStyle(fontSize: 12, color: c.textSecondary),
                         ),
-                        Switch.adaptive(
+                        Switch(
                           value: _dryRun,
                           onChanged: (v) => setState(() => _dryRun = v),
                         ),
@@ -476,16 +489,13 @@ class _McpToolOverrideAndTestBodyState
                 const SizedBox(height: 10),
                 Align(
                   alignment: Alignment.centerRight,
-                  child: FilledButton.icon(
-                    onPressed: _testing ? null : _runToolTest,
-                    icon: _testing
-                        ? const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.play_arrow_rounded, size: 17),
-                    label: Text(_testing ? '执行中…' : (_dryRun ? '运行 Dry-Run' : '执行试跑')),
+                  child: McpSoftActionButton(
+                    label: _testing ? '执行中…' : (_dryRun ? '校验路由' : '执行试跑'),
+                    icon: Icons.play_arrow_rounded,
+                    primary: true,
+                    compact: true,
+                    loading: _testing,
+                    onTap: _testing ? null : _runToolTest,
                   ),
                 ),
               ],
@@ -547,7 +557,8 @@ class _McpToolOverrideAndTestBodyState
             ],
           ),
         ),
-      ],
+        ],
+      ),
     );
   }
 }

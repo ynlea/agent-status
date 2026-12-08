@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -26,9 +28,12 @@ type requestMetaKey struct{}
 
 // mcpRequestMeta 由 HTTP 安全中间件注入请求上下文，供 JSON-RPC 分发层使用。
 type mcpRequestMeta struct {
-	Token     CompiledEntryToken
-	ProjectID string // 来自 ?project=<id>；空表示自动路由模式
-	AutoMode  bool
+	Token                  CompiledEntryToken
+	ProjectID              string // 来自 ?project=<id>；空表示自动路由模式
+	AutoMode               bool
+	ExplicitAgentSessionID string // 可选：来自 X-Agent-Session-ID 请求头或 ?agent_session_id= 参数
+	RemoteAddr             string
+	LocalAddr              string
 }
 
 // syncFlusherResponseWriter 对底层 ResponseWriter 加互斥锁，消除 go-mcp 心跳协程与数据写入并发竞态。
@@ -150,10 +155,22 @@ func (g *Gateway) wrapMCPSecurity(next http.Handler) http.Handler {
 			r.Header.Set("Accept", "application/json, text/event-stream")
 		}
 
+		explicitAgentSess := strings.TrimSpace(r.Header.Get("X-Agent-Session-ID"))
+		if explicitAgentSess == "" {
+			explicitAgentSess = strings.TrimSpace(r.URL.Query().Get("agent_session_id"))
+		}
+		localAddr := ""
+		if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+			localAddr = la.String()
+		}
+
 		ctx := context.WithValue(r.Context(), requestMetaKey{}, mcpRequestMeta{
-			Token:     *matchedTok,
-			ProjectID: projectID,
-			AutoMode:  autoMode,
+			Token:                  *matchedTok,
+			ProjectID:              projectID,
+			AutoMode:               autoMode,
+			ExplicitAgentSessionID: explicitAgentSess,
+			RemoteAddr:             r.RemoteAddr,
+			LocalAddr:              localAddr,
 		})
 		sw := &syncFlusherResponseWriter{w: w}
 		next.ServeHTTP(sw, r.WithContext(ctx))
@@ -174,7 +191,11 @@ func (g *Gateway) handleUnregisteredProjectRejection(w http.ResponseWriter, r *h
 		if json.Unmarshal(body, &req) == nil {
 			rpcID = req.ID
 			if req.Method == string(protocol.ToolsCall) {
-				g.recordBlockedCall(cfg, "", tok, "", projectID, req.Params.Name, fmt.Sprintf("unregistered project: %s", projectID))
+				explicitSess := strings.TrimSpace(r.Header.Get("X-Agent-Session-ID"))
+				if explicitSess == "" {
+					explicitSess = strings.TrimSpace(r.URL.Query().Get("agent_session_id"))
+				}
+				g.recordBlockedCall(cfg, "", explicitSess, tok, "", projectID, req.Params.Name, fmt.Sprintf("unregistered project: %s", projectID))
 			}
 		}
 	}
@@ -377,15 +398,58 @@ func (g *Gateway) handleInitialize(ctx context.Context, meta mcpRequestMeta, req
 		clientName = strings.TrimSpace(initReq.ClientInfo.Name)
 	}
 
+	cfg := g.EffectiveConfig()
+	visID := ResolveClientVisibilityID(meta.Token.Meta.ClientKind, meta.Token.Meta.Agent, meta.Token.Meta.Name, clientName)
+	dispClient := ResolveClientIdentity(meta.Token.Meta.Agent, meta.Token.Meta.Name, clientName)
+	var peerPID int
+	var peerAnc []int
+	if meta.RemoteAddr != "" && (g.opts.AgentSessionProvider != nil || (meta.AutoMode && cfg != nil && len(cfg.ProjectRoots) > 0)) {
+		peerPID, peerAnc = g.peerPIDs.Lookup(meta.RemoteAddr, meta.LocalAddr)
+	}
+	projRoot := ""
+	if cfg != nil && meta.ProjectID != "" {
+		projRoot = cfg.ProjectRootFor(meta.ProjectID)
+	}
+	initLink := g.resolveAgentSessionLink(SessionLinkRequest{
+		ExplicitSessionID: meta.ExplicitAgentSessionID,
+		ClientKind:        visID,
+		ClientName:        dispClient,
+		ProjectRoot:       projRoot,
+		PeerPID:           peerPID,
+		PeerAncestors:     peerAnc,
+	})
+
+	initialProjectID := meta.ProjectID
+	if meta.AutoMode && initialProjectID == "" {
+		if matchedProj := g.resolveAutoInitialProject(cfg, visID, initLink, peerPID, peerAnc); matchedProj != "" {
+			initialProjectID = matchedProj
+			if initLink.SessionID == "" && cfg != nil {
+				if autoRoot := cfg.ProjectRootFor(matchedProj); autoRoot != "" {
+					initLink = g.resolveAgentSessionLink(SessionLinkRequest{
+						ExplicitSessionID: meta.ExplicitAgentSessionID,
+						ClientKind:        visID,
+						ClientName:        dispClient,
+						ProjectRoot:       autoRoot,
+						PeerPID:           peerPID,
+						PeerAncestors:     peerAnc,
+					})
+				}
+			}
+		}
+	}
+
 	sess := g.sessions.RegisterInitializedSession(sessionInitParams{
-		ClientName:  clientName,
-		ClientKind:  meta.Token.Meta.ClientKind,
-		BoundAgent:  meta.Token.Meta.Agent,
-		TokenName:   meta.Token.Meta.Name,
-		TokenSuffix: meta.Token.Meta.TokenSuffix,
-		Color:       meta.Token.Meta.Color,
-		AutoMode:    meta.AutoMode,
-		ProjectID:   meta.ProjectID,
+		ClientName:    clientName,
+		ClientKind:    meta.Token.Meta.ClientKind,
+		BoundAgent:    meta.Token.Meta.Agent,
+		TokenName:     meta.Token.Meta.Name,
+		TokenSuffix:   meta.Token.Meta.TokenSuffix,
+		Color:         meta.Token.Meta.Color,
+		AutoMode:      meta.AutoMode,
+		ProjectID:     initialProjectID,
+		PeerPID:       peerPID,
+		PeerAncestors: peerAnc,
+		InitialLink:   initLink,
 	})
 
 	if ret, ok := ctx.Value(transport.SessionIDForReturnKey{}).(*transport.SessionIDForReturn); ok && ret != nil {
@@ -479,15 +543,260 @@ func (g *Gateway) handleToolsCall(ctx context.Context, sess *GatewaySession, met
 	if view == nil {
 		return protocol.NewJSONRPCSuccessResponse(req.ID, errorToolResult("session view not initialized"))
 	}
+	agentSessID := g.resolveAndUpdateCallSessionLink(cfg, sess, meta, activeProject, visID, displayClient, argsMap)
 	target, ok := view.Mapping[toolName]
 	if !ok {
+		if autoMode {
+			if _, isRenamed := findRenamedToolInView(view, toolName); !isRenamed {
+				if newProj, resolved, diagMsg, mounted := g.tryAutoMountForToolCall(cfg, sess, activeProject, visID, toolName, argsMap, false); mounted && resolved != nil {
+					activeProject = newProj
+					target = *resolved
+					ok = true
+					if agentSessID == "" {
+						agentSessID = g.resolveAndUpdateCallSessionLink(cfg, sess, meta, activeProject, visID, displayClient, argsMap)
+					}
+				} else if diagMsg != "" {
+					g.recordBlockedCall(cfg, sess.ID, agentSessID, meta.Token, displayClient, activeProject, toolName, diagMsg)
+					return protocol.NewJSONRPCSuccessResponse(req.ID, errorToolResult(diagMsg))
+				}
+			}
+		}
+	}
+	if !ok {
 		diag := DiagnoseBlockedTool(view, toolName)
-		g.recordBlockedCall(cfg, sess.ID, meta.Token, displayClient, activeProject, toolName, diag)
+		g.recordBlockedCall(cfg, sess.ID, agentSessID, meta.Token, displayClient, activeProject, toolName, diag)
 		return protocol.NewJSONRPCSuccessResponse(req.ID, errorToolResult(diag))
 	}
 
-	res := g.executeUpstreamToolCall(callCtx, cfg, sess.ID, meta.Token, displayClient, visID, activeProject, autoMode, target, argsMap, downstreamProgToken)
+	res := g.executeUpstreamToolCall(callCtx, cfg, sess.ID, agentSessID, meta.Token, displayClient, visID, activeProject, autoMode, target, argsMap, downstreamProgToken)
 	return protocol.NewJSONRPCSuccessResponse(req.ID, res)
+}
+
+// resolveAutoInitialProject 在自动路由握手阶段根据客户端工作目录与监控会话自动识别并挂载当前项目。
+func (g *Gateway) resolveAutoInitialProject(
+	cfg *EffectiveConfig,
+	visID string,
+	initLink SessionLinkResult,
+	peerPID int,
+	peerAnc []int,
+) string {
+	if cfg == nil || len(cfg.ProjectRoots) == 0 {
+		return ""
+	}
+	// 1. 显式指定的监控会话优先使用其工作目录
+	if initLink.Reason == "explicit" && initLink.Cwd != "" {
+		if pid, ok := cfg.MatchProjectByPath(initLink.Cwd, visID, true); ok {
+			return pid
+		}
+	}
+	// 2. 回环连接发起进程自身 cwd（对 CLI 与适配器重连尤其可靠）
+	peerCwd := ""
+	if peerPID > 1 {
+		peerCwd = g.resolvePeerCwd(peerPID)
+		if peerCwd != "" {
+			if pid, ok := cfg.MatchProjectByPath(peerCwd, visID, true); ok {
+				return pid
+			}
+		}
+	}
+	// 3. 精确 PID 关联到的监控会话工作目录（兼容 Windows 及主进程 cwd 为通用目录的 IDE 客户端）
+	if initLink.Confidence == apitypes.MCPLinkConfidenceExact && initLink.Cwd != "" {
+		if pid, ok := cfg.MatchProjectByPath(initLink.Cwd, visID, true); ok {
+			return pid
+		}
+	}
+	// 4. 沿父进程链回溯工作目录（兼容子进程适配器未继承工作目录的场景）
+	for _, ancPID := range peerAnc {
+		if ancPID <= 1 || ancPID == peerPID {
+			continue
+		}
+		if ancCwd := g.resolvePeerCwd(ancPID); ancCwd != "" {
+			if pid, ok := cfg.MatchProjectByPath(ancCwd, visID, true); ok {
+				return pid
+			}
+		}
+	}
+	// 5. 同客户端唯一运行中/活跃监控会话（仅在连接进程无独立工作目录时采用 unique_active 兜底）
+	if initLink.Cwd != "" {
+		if initLink.Reason == "working" || (initLink.Reason == "unique_active" && isGenericProcessCwd(peerCwd)) {
+			if pid, ok := cfg.MatchProjectByPath(initLink.Cwd, visID, true); ok {
+				return pid
+			}
+		}
+	}
+	return ""
+}
+
+func isGenericProcessCwd(rawCwd string) bool {
+	norm := normalizeFSPathForMatch(rawCwd)
+	if norm == "" || norm == "/" {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if normHome := normalizeFSPathForMatch(home); normHome != "" && norm == normHome {
+			return true
+		}
+	}
+	return false
+}
+
+// tryAutoMountForToolCall 在自动路由模式下调用未命中当前视图的工具时，
+// 按参数路径、会话目录和唯一归属项目依次尝试自动挂载目标项目并解析路由目标。
+func (g *Gateway) tryAutoMountForToolCall(
+	cfg *EffectiveConfig,
+	sess *GatewaySession,
+	activeProject string,
+	visID string,
+	rawTool string,
+	args map[string]any,
+	allowSuffixMatch bool,
+) (string, *ToolRouteTarget, string, bool) {
+	if cfg == nil || sess == nil || len(cfg.ProjectIDs) == 0 {
+		return "", nil, "", false
+	}
+	catalogs := g.pool.CatalogSnapshot()
+	counts := g.calls.RecentToolCallCounts()
+
+	resolveInProject := func(pid string) (*ToolRouteTarget, string, bool) {
+		candView := BuildSessionView(cfg, catalogs, counts, false, pid, visID, nil)
+		if !allowSuffixMatch {
+			if tgt, ok := candView.Mapping[rawTool]; ok {
+				cp := tgt
+				return &cp, "", true
+			}
+			return nil, "", false
+		}
+		if tgt, errMsg, ok := ResolveToolInMapping(candView, nil, rawTool); ok || errMsg != "" {
+			return tgt, errMsg, ok
+		}
+		if stripped, ok := stripServerKeyPrefix(rawTool, cfg.ServerKey); ok {
+			return ResolveToolInMapping(candView, nil, stripped)
+		}
+		return nil, "", false
+	}
+
+	mountAndReturn := func(pid string, tgt *ToolRouteTarget) (string, *ToolRouteTarget, string, bool) {
+		if _, switched := g.sessions.SwitchAutoSessionProject(sess.ID, pid); !switched {
+			return "", nil, "", false
+		}
+		return pid, tgt, "", true
+	}
+
+	// 1. 工具参数携带绝对路径且唯一命中某已注册项目
+	if pathProj, ok := cfg.MatchProjectByPaths(ExtractPathsFromToolArgs(args), visID, true); ok && pathProj != activeProject {
+		if tgt, errMsg, found := resolveInProject(pathProj); found {
+			return mountAndReturn(pathProj, tgt)
+		} else if errMsg != "" {
+			return "", nil, errMsg, false
+		}
+	}
+
+	// 2. 当前未挂载项目时，尝试按已关联监控会话的工作目录挂载
+	if activeProject == "" {
+		sess.mu.Lock()
+		sessCwd := sess.AgentSessionCwd
+		sess.mu.Unlock()
+		if cwdProj, ok := cfg.MatchProjectByPath(sessCwd, visID, true); ok {
+			if tgt, errMsg, found := resolveInProject(cwdProj); found {
+				return mountAndReturn(cwdProj, tgt)
+			} else if errMsg != "" {
+				return "", nil, errMsg, false
+			}
+		}
+	}
+
+	// 3. 扫描所有已注册项目，检查该工具是否唯一归属某个项目
+	type projHit struct {
+		projectID string
+		target    *ToolRouteTarget
+	}
+	var hits []projHit
+	for _, pid := range cfg.ProjectIDs {
+		if pid == activeProject {
+			continue
+		}
+		if len(ResolveVisibleUpstreams(cfg, false, pid, visID)) == 0 {
+			continue
+		}
+		if tgt, _, found := resolveInProject(pid); found {
+			hits = append(hits, projHit{projectID: pid, target: tgt})
+		}
+	}
+	if len(hits) == 0 {
+		return "", nil, "", false
+	}
+	if activeProject == "" {
+		if len(hits) == 1 {
+			return mountAndReturn(hits[0].projectID, hits[0].target)
+		}
+		ids := make([]string, 0, len(hits))
+		for _, h := range hits {
+			ids = append(ids, h.projectID)
+		}
+		sort.Strings(ids)
+		return "", nil, fmt.Sprintf(
+			"Tool `%s` is available in multiple projects (%s). Call `qingya__use_project` with a target project ID or pass `project` to `qingya__call_tool`.",
+			rawTool, strings.Join(ids, ", "),
+		), false
+	}
+
+	if len(hits) == 1 {
+		return "", nil, fmt.Sprintf(
+			"Tool `%s` belongs to project `%s` (current active project: `%s`). Call `qingya__use_project({\"project\": %q})` or pass `project: %q` to `qingya__call_tool`.",
+			rawTool, hits[0].projectID, activeProject, hits[0].projectID, hits[0].projectID,
+		), false
+	}
+	ids := make([]string, 0, len(hits))
+	for _, h := range hits {
+		ids = append(ids, h.projectID)
+	}
+	sort.Strings(ids)
+	return "", nil, fmt.Sprintf(
+		"Tool `%s` is available in other projects (%s; current active project: `%s`). Call `qingya__use_project` or pass `project` to `qingya__call_tool`.",
+		rawTool, strings.Join(ids, ", "), activeProject,
+	), false
+}
+
+// resolveAndUpdateCallSessionLink 在每次工具调用时实时判定归属监控会话，并同步更新当前 MCP 连接的关联指向。
+func (g *Gateway) resolveAndUpdateCallSessionLink(
+	cfg *EffectiveConfig,
+	sess *GatewaySession,
+	meta mcpRequestMeta,
+	activeProject string,
+	visID string,
+	displayClient string,
+	args map[string]any,
+) string {
+	var peerPID int
+	var peerAnc []int
+	if g.opts.AgentSessionProvider != nil && meta.RemoteAddr != "" {
+		peerPID, peerAnc = g.peerPIDs.Lookup(meta.RemoteAddr, meta.LocalAddr)
+		if peerPID > 1 && sess != nil {
+			sess.setPeerPID(peerPID, peerAnc)
+		}
+	}
+	if peerPID <= 1 && sess != nil {
+		peerPID, peerAnc = sess.peerPIDInfo()
+	}
+	projRoot := ""
+	if cfg != nil && activeProject != "" {
+		projRoot = cfg.ProjectRootFor(activeProject)
+	}
+	link := g.resolveAgentSessionLink(SessionLinkRequest{
+		ExplicitSessionID: meta.ExplicitAgentSessionID,
+		ClientKind:        visID,
+		ClientName:        displayClient,
+		ProjectRoot:       projRoot,
+		ToolArgPaths:      ExtractPathsFromToolArgs(args),
+		PeerPID:           peerPID,
+		PeerAncestors:     peerAnc,
+	})
+	if link.SessionID != "" && sess != nil {
+		if sess.setAgentSessionLink(link) {
+			g.emitStateChange()
+		}
+	}
+	return link.SessionID
 }
 
 func (g *Gateway) handleAutoUseProject(sess *GatewaySession, args map[string]any) map[string]any {
@@ -542,7 +851,8 @@ func (g *Gateway) handleAutoCallTool(
 	}
 	if rawTool == apitypes.MCPMetaToolUseProject || rawTool == apitypes.MCPMetaToolCallTool {
 		msg := fmt.Sprintf("Recursive call to built-in meta-tool `%s` is not allowed.", rawTool)
-		g.recordBlockedCall(cfg, sess.ID, meta.Token, displayClient, activeProject, rawTool, msg)
+		agentSessID := g.resolveAndUpdateCallSessionLink(cfg, sess, meta, activeProject, visID, displayClient, nil)
+		g.recordBlockedCall(cfg, sess.ID, agentSessID, meta.Token, displayClient, activeProject, rawTool, msg)
 		return errorToolResult(msg)
 	}
 
@@ -556,7 +866,9 @@ func (g *Gateway) handleAutoCallTool(
 	}
 
 	// 可选一步式项目绑定/切换/卸载
+	explicitProject := false
 	if rawProj, exists := args["project"]; exists && rawProj != nil {
+		explicitProject = true
 		projStr, isStr := rawProj.(string)
 		if !isStr {
 			return errorToolResult("Parameter `project` must be a project ID string, null, or empty string.")
@@ -578,7 +890,8 @@ func (g *Gateway) handleAutoCallTool(
 				} else {
 					msg = fmt.Sprintf("Project `%s` not found. No registered projects.", trimmed)
 				}
-				g.recordBlockedCall(cfg, sess.ID, meta.Token, displayClient, activeProject, rawTool, msg)
+				agentSessID := g.resolveAndUpdateCallSessionLink(cfg, sess, meta, activeProject, visID, displayClient, callArgs)
+				g.recordBlockedCall(cfg, sess.ID, agentSessID, meta.Token, displayClient, activeProject, rawTool, msg)
 				return errorToolResult(msg)
 			}
 			if activeProject != proj.ID {
@@ -590,24 +903,45 @@ func (g *Gateway) handleAutoCallTool(
 		}
 	}
 
+	agentSessID := g.resolveAndUpdateCallSessionLink(cfg, sess, meta, activeProject, visID, displayClient, callArgs)
 	// 即使会话视图被前缀缓存冻结，也允许 qingya__call_tool 回退到最新快照查找新启用工具
 	freshView := BuildSessionView(cfg, g.pool.CatalogSnapshot(), g.calls.RecentToolCallCounts(), true, activeProject, visID, nil)
 	target, errMsg, found := ResolveToolInMapping(view, freshView, rawTool)
+	if !found && errMsg == "" && cfg != nil {
+		if stripped, ok := stripServerKeyPrefix(rawTool, cfg.ServerKey); ok {
+			target, errMsg, found = ResolveToolInMapping(view, freshView, stripped)
+		}
+	}
+	if !found && errMsg == "" && !explicitProject {
+		if _, isRenamed := findRenamedToolInView(freshView, rawTool); !isRenamed {
+			if newProj, resolved, diagMsg, mounted := g.tryAutoMountForToolCall(cfg, sess, activeProject, visID, rawTool, callArgs, true); mounted && resolved != nil {
+				activeProject = newProj
+				target = resolved
+				found = true
+				if agentSessID == "" {
+					agentSessID = g.resolveAndUpdateCallSessionLink(cfg, sess, meta, activeProject, visID, displayClient, callArgs)
+				}
+			} else if diagMsg != "" {
+				errMsg = diagMsg
+			}
+		}
+	}
 	if !found {
 		if errMsg == "" {
 			errMsg = DiagnoseBlockedTool(freshView, rawTool)
 		}
-		g.recordBlockedCall(cfg, sess.ID, meta.Token, displayClient, activeProject, rawTool, errMsg)
+		g.recordBlockedCall(cfg, sess.ID, agentSessID, meta.Token, displayClient, activeProject, rawTool, errMsg)
 		return errorToolResult(errMsg)
 	}
 
-	return g.executeUpstreamToolCall(ctx, cfg, sess.ID, meta.Token, displayClient, visID, activeProject, true, *target, callArgs, downstreamProgToken)
+	return g.executeUpstreamToolCall(ctx, cfg, sess.ID, agentSessID, meta.Token, displayClient, visID, activeProject, true, *target, callArgs, downstreamProgToken)
 }
 
 func (g *Gateway) executeUpstreamToolCall(
 	ctx context.Context,
 	cfg *EffectiveConfig,
 	sessionID string,
+	agentSessionID string,
 	tok CompiledEntryToken,
 	displayClient string,
 	visID string,
@@ -619,32 +953,75 @@ func (g *Gateway) executeUpstreamToolCall(
 ) map[string]any {
 	start := time.Now()
 	callID := uuid.NewString()
+	effectiveProj := effectiveProjectID(target.Scope, activeProject)
 
 	// 实时安全边界校验（即使会话工具列表被冻结也立即拦截禁用/撤销权限的工具）
 	if err := ValidateToolTargetLive(cfg, target, visID, activeProject, autoMode); err != nil {
 		msg := g.redactor().TruncateError1KB(err.Error())
+		durMs := time.Since(start).Milliseconds()
+		g.trackLiveCallFinish(apitypes.MCPLiveCallEvent{
+			CallID:           callID,
+			MachineID:        g.opts.MachineID,
+			MachineName:      g.opts.MachineName,
+			SessionID:        sessionID,
+			AgentSessionID:   agentSessionID,
+			ClientName:       displayClient,
+			ClientKind:       visID,
+			TokenName:        tok.Meta.Name,
+			ProjectID:        effectiveProj,
+			UpstreamID:       target.UpstreamID,
+			ServiceID:        target.ServiceID,
+			ToolName:         target.ExposedName,
+			OriginalToolName: target.OriginalName,
+			Status:           apitypes.MCPCallStatusBlocked,
+			DurationMs:       durMs,
+			ErrorSummary:     msg,
+			StartedAt:        start.UTC(),
+			At:               time.Now().UTC(),
+		})
 		g.recordCallDetail(cfg, apitypes.MCPCallDetail{
 			MCPCallSummary: apitypes.MCPCallSummary{
 				CallID:           callID,
 				MachineID:        g.opts.MachineID,
 				MachineName:      g.opts.MachineName,
 				SessionID:        sessionID,
+				AgentSessionID:   agentSessionID,
 				ClientName:       displayClient,
 				ClientKind:       visID,
 				TokenName:        tok.Meta.Name,
-				ProjectID:        effectiveProjectID(target.Scope, activeProject),
+				ProjectID:        effectiveProj,
 				UpstreamID:       target.UpstreamID,
 				ServiceID:        target.ServiceID,
 				ToolName:         target.ExposedName,
 				OriginalToolName: target.OriginalName,
 				Status:           apitypes.MCPCallStatusBlocked,
-				DurationMs:       time.Since(start).Milliseconds(),
+				DurationMs:       durMs,
 				ErrorSummary:     msg,
 				OccurredAt:       start.UTC(),
 			},
 		}, args, nil)
 		return errorToolResult(msg)
 	}
+
+	// 通知实时路由通道：该会话已开始调用指定上游工具
+	liveBase := apitypes.MCPLiveCallEvent{
+		CallID:           callID,
+		MachineID:        g.opts.MachineID,
+		MachineName:      g.opts.MachineName,
+		SessionID:        sessionID,
+		AgentSessionID:   agentSessionID,
+		ClientName:       displayClient,
+		ClientKind:       visID,
+		TokenName:        tok.Meta.Name,
+		ProjectID:        effectiveProj,
+		UpstreamID:       target.UpstreamID,
+		ServiceID:        target.ServiceID,
+		ToolName:         target.ExposedName,
+		OriginalToolName: target.OriginalName,
+		StartedAt:        start.UTC(),
+		At:               start.UTC(),
+	}
+	g.trackLiveCallStart(liveBase)
 
 	ru := cfg.Upstreams[target.ServiceID]
 	runtimeProject := activeProject
@@ -688,16 +1065,24 @@ func (g *Gateway) executeUpstreamToolCall(
 		outResult = rawCallResultToMap(rawRes)
 	}
 
+	liveDone := liveBase
+	liveDone.Status = status
+	liveDone.DurationMs = durMs
+	liveDone.ErrorSummary = errSummary
+	liveDone.At = time.Now().UTC()
+	g.trackLiveCallFinish(liveDone)
+
 	g.recordCallDetail(cfg, apitypes.MCPCallDetail{
 		MCPCallSummary: apitypes.MCPCallSummary{
 			CallID:           callID,
 			MachineID:        g.opts.MachineID,
 			MachineName:      g.opts.MachineName,
 			SessionID:        sessionID,
+			AgentSessionID:   agentSessionID,
 			ClientName:       displayClient,
 			ClientKind:       visID,
 			TokenName:        tok.Meta.Name,
-			ProjectID:        effectiveProjectID(target.Scope, activeProject),
+			ProjectID:        effectiveProj,
 			UpstreamID:       target.UpstreamID,
 			ServiceID:        target.ServiceID,
 			ToolName:         target.ExposedName,
@@ -712,25 +1097,47 @@ func (g *Gateway) executeUpstreamToolCall(
 	return outResult
 }
 
-func (g *Gateway) recordBlockedCall(cfg *EffectiveConfig, sessionID string, tok CompiledEntryToken, clientName, projectID, toolName, reason string) {
+func (g *Gateway) recordBlockedCall(cfg *EffectiveConfig, sessionID string, agentSessionID string, tok CompiledEntryToken, clientName, projectID, toolName, reason string) {
 	now := time.Now().UTC()
+	callID := uuid.NewString()
 	visID := ResolveClientVisibilityID(tok.Meta.ClientKind, tok.Meta.Agent, tok.Meta.Name, clientName)
+	dispName := nonEmpty(clientName, ResolveClientIdentity(tok.Meta.Agent, tok.Meta.Name, ""))
+	errMsg := g.redactor().TruncateError1KB(reason)
+	g.trackLiveCallFinish(apitypes.MCPLiveCallEvent{
+		CallID:         callID,
+		MachineID:      g.opts.MachineID,
+		MachineName:    g.opts.MachineName,
+		SessionID:      sessionID,
+		AgentSessionID: agentSessionID,
+		ClientName:     dispName,
+		ClientKind:     visID,
+		TokenName:      tok.Meta.Name,
+		ProjectID:      projectID,
+		UpstreamID:     "gateway",
+		ServiceID:      "global/gateway",
+		ToolName:       toolName,
+		Status:         apitypes.MCPCallStatusBlocked,
+		ErrorSummary:   errMsg,
+		StartedAt:      now,
+		At:             now,
+	})
 	g.recordCallDetail(cfg, apitypes.MCPCallDetail{
 		MCPCallSummary: apitypes.MCPCallSummary{
-			CallID:       uuid.NewString(),
-			MachineID:    g.opts.MachineID,
-			MachineName:  g.opts.MachineName,
-			SessionID:    sessionID,
-			ClientName:   nonEmpty(clientName, ResolveClientIdentity(tok.Meta.Agent, tok.Meta.Name, "")),
-			ClientKind:   visID,
-			TokenName:    tok.Meta.Name,
-			ProjectID:    projectID,
-			UpstreamID:   "gateway",
-			ServiceID:    "global/gateway",
-			ToolName:     toolName,
-			Status:       apitypes.MCPCallStatusBlocked,
-			ErrorSummary: g.redactor().TruncateError1KB(reason),
-			OccurredAt:   now,
+			CallID:         callID,
+			MachineID:      g.opts.MachineID,
+			MachineName:    g.opts.MachineName,
+			SessionID:      sessionID,
+			AgentSessionID: agentSessionID,
+			ClientName:     dispName,
+			ClientKind:     visID,
+			TokenName:      tok.Meta.Name,
+			ProjectID:      projectID,
+			UpstreamID:     "gateway",
+			ServiceID:      "global/gateway",
+			ToolName:       toolName,
+			Status:         apitypes.MCPCallStatusBlocked,
+			ErrorSummary:   errMsg,
+			OccurredAt:     now,
 		},
 	}, nil, nil)
 }

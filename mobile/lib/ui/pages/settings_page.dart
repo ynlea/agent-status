@@ -11,6 +11,7 @@ import '../../data/desktop/desktop_platform.dart';
 import '../../data/monitor/monitor_bridge.dart';
 import '../../data/prefs/package_info_provider.dart';
 import '../../data/prefs/settings_store.dart';
+import '../../data/repo/mcp_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../data/update/app_update_controller.dart';
@@ -21,22 +22,37 @@ import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/smooth_scroll.dart';
-import '../widgets/mcp/mcp_common_widgets.dart';
+import '../widgets/mcp/mcp_settings_sheet.dart';
 import '../widgets/prototype_widgets.dart';
 
 enum _UpdateDialogAction { cancel, backgroundDownload, proceed, redownload }
 
-/// 手机端设置二级子页分组（桌面端保持单页平铺展示）。
+/// 设置页统一二级分组（桌面端与手机端共用同一套主页入口 + 二级子页收纳体系）。
 enum SettingsSection {
   connection,
+  gateway,
   notifications,
   appearance,
   about,
 }
 
+SettingsSection? parseSettingsSection(String? raw) {
+  return switch (raw?.trim().toLowerCase()) {
+    'connection' => SettingsSection.connection,
+    'gateway' || 'mcp' => SettingsSection.gateway,
+    'notifications' || 'notify' => SettingsSection.notifications,
+    'appearance' || 'theme' => SettingsSection.appearance,
+    'about' || 'update' => SettingsSection.about,
+    _ => null,
+  };
+}
+
+/// 桌面侧栏再次点击「设置」时递增，用于将二级子页平滑收回设置主页。
+final settingsHubResetTickProvider = StateProvider<int>((ref) => 0);
+
 /// 设置页：
-/// - 桌面宽屏：居中限宽单页展示全部设置项，技术诊断信息默认折叠
-/// - 手机窄屏：主页呈现 4 组带实时摘要的入口，点击进入对应二级子页，减少长列表来回滚动
+/// - 桌面宽屏与手机窄屏统一采用二级收纳：主页展示带实时摘要的分组入口，点选进入对应子页
+/// - MCP 网关全局策略、单机开关、密钥与令牌统一纳入「MCP 网关」子页管理
 class SettingsPage extends ConsumerStatefulWidget {
   const SettingsPage({super.key, this.section});
 
@@ -56,6 +72,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
   StreamSubscription<DesktopMonitorState>? _desktopMonitorSub;
   late final AppUpdateController _updateCtrl;
   bool _sendingTestNotify = false;
+  SettingsSection? _activeSection;
+  bool _notifiedAboutVisible = false;
 
   Future<void> _sendTestDesktopNotification() async {
     if (_sendingTestNotify) return;
@@ -143,6 +161,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
   @override
   void initState() {
     super.initState();
+    _activeSection = widget.section;
     WidgetsBinding.instance.addObserver(this);
     _updateCtrl = ref.read(appUpdateControllerProvider.notifier);
     _desktopMonitorSub =
@@ -151,11 +170,67 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
       setState(() => _desktopMonitor = next);
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (widget.section == SettingsSection.about) {
-        _updateCtrl.setSettingsPageVisible(true);
+      if (!mounted) return;
+      _syncAboutVisibility(_activeSection == SettingsSection.about);
+      if (ref.read(settingsProvider).isConfigured) {
+        unawaited(
+          ref.read(mcpGatewayRepositoryProvider.notifier).ensureInitialized(),
+        );
       }
       _refreshMonitorLabel();
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant SettingsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.section != oldWidget.section) {
+      _activeSection = widget.section;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _syncAboutVisibility(_activeSection == SettingsSection.about);
+      });
+    }
+  }
+
+  void _syncAboutVisibility(bool visible) {
+    if (_notifiedAboutVisible == visible) return;
+    _notifiedAboutVisible = visible;
+    _updateCtrl.setSettingsPageVisible(visible);
+  }
+
+  void _openSection(SettingsSection? next) {
+    if (_activeSection == next) return;
+    setState(() => _activeSection = next);
+    _syncAboutVisibility(next == SettingsSection.about);
+    if (next == SettingsSection.gateway &&
+        ref.read(settingsProvider).isConfigured) {
+      unawaited(
+        ref.read(mcpGatewayRepositoryProvider.notifier).ensureInitialized(),
+      );
+    }
+  }
+
+  void _handleBack(bool wide) {
+    if (_activeSection != null) {
+      if (!wide && widget.section != null && context.canPop()) {
+        context.pop();
+        return;
+      }
+      _openSection(null);
+      if (wide && widget.section != null) {
+        final router = GoRouter.maybeOf(context);
+        if (router != null) {
+          router.go('/settings');
+        }
+      }
+      return;
+    }
+    if (context.canPop()) {
+      context.pop();
+    } else {
+      context.go('/home');
+    }
   }
 
   @override
@@ -169,9 +244,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    if (widget.section == SettingsSection.about) {
-      _updateCtrl.setSettingsPageVisible(false);
-    }
+    _syncAboutVisibility(false);
     unawaited(_desktopMonitorSub?.cancel() ?? Future.value());
     super.dispose();
   }
@@ -722,7 +795,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
   Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final wide = isWideLayout(context);
+    ref.listen<int>(settingsHubResetTickProvider, (prev, next) {
+      if (prev != next && _activeSection != null && mounted) {
+        _openSection(null);
+      }
+    });
     final settings = ref.watch(settingsProvider);
+    final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     ref.watch(
       statusRepositoryProvider.select(
         (s) => (
@@ -1489,15 +1568,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
 
     final aboutCard = QingyaGroupCard(
       children: [
-        if (showIslandPreview) ...[
-          _SettingsValueRow(
-            icon: Icons.layers_outlined,
-            label: '灵动岛预览',
-            value: '查看 4 种形态',
-            onTap: () => context.push('/island-preview'),
-          ),
-          Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
-        ],
         _SettingsValueRow(
           icon: Icons.info_outline_rounded,
           label: '版本',
@@ -1587,30 +1657,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
       ],
     );
 
-    final activeSection = wide ? null : widget.section;
+    final activeSection = _activeSection;
     final pageTitle = switch (activeSection) {
       SettingsSection.connection => '连接与服务',
+      SettingsSection.gateway => 'MCP 网关',
       SettingsSection.notifications => '通知提醒',
       SettingsSection.appearance => '外观与显示',
       SettingsSection.about => '关于与更新',
       null => '设置',
     };
 
-    void openSection(SettingsSection sec) {
-      unawaited(
-        Navigator.of(context).push<void>(
-          MaterialPageRoute<void>(
-            builder: (_) => SettingsPage(section: sec),
-          ),
-        ),
-      );
-    }
-
     final connectionBrief = settings.demoMode
         ? '演示模式'
         : (settings.baseUrl.isEmpty
             ? '未配置服务地址'
-            : '${settings.baseUrl} · $_monitorStatus');
+            : '${settings.baseUrl} · ${isDesktopMonitorSupported ? _desktopMonitor.statusLabel : _monitorStatus}');
+    final gatewayBrief = buildMcpGatewaySettingsSummary(mcpState);
     final notifyBrief = !settings.notifyEnabled
         ? '已暂停全部提醒'
         : (settings.notifyDndEnabled
@@ -1618,6 +1680,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
             : (anyStateEnabled
                 ? '需确认${settings.notifyConfirmLevel.labelZh} · 工作中${settings.notifyWorkingLevel.labelZh}'
                 : '总开关已开 · 未选提醒状态'));
+    final appearanceBrief = [
+      themeLabel,
+      colorPresetLabel,
+      if (isQingyaDesktop && !settings.islandEnabled) '灵动岛已关',
+      if (!settings.islandSproutEnabled) '温室已关',
+    ].join(' · ');
     final aboutBrief = update.isDownloading
         ? (update.progressPercent != null
             ? '后台下载中 ${update.progressPercent}%'
@@ -1626,87 +1694,83 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
             ? '安装包已就绪（${update.tag}）'
             : versionLabel);
 
-    final listChildren = <Widget>[
-      if (wide) ...[
-        QingyaDisconnectBanner(
-          connected: snapshot.connected,
-          error: snapshot.error,
-          onRetry: () => ref.read(statusRepositoryProvider.notifier).refresh(),
-        ),
-        const QingyaSectionCaption('连接'),
-        connectionCard,
-        if (isDesktopMonitorSupported) ...[
-          const SizedBox(height: 20),
-          const QingyaSectionCaption('本机监测'),
-          QingyaGroupCard(
-            children: [
-              _SettingsSwitchRow(
-                label: '自动监测本机',
-                subtitle: '连接服务后自动采集本机活跃会话与用量',
-                value: settings.desktopMonitorEnabled,
-                onChanged: (value) =>
-                    save(settings.copyWith(desktopMonitorEnabled: value)),
-              ),
-              Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
-              _SettingsValueRow(
-                icon: _desktopMonitor.running
-                    ? Icons.play_circle_outline_rounded
-                    : Icons.pause_circle_outline_rounded,
-                label: '运行状态',
-                value: _desktopMonitor.statusLabel,
-                accentValue: _desktopMonitor.running,
-                onTap: settings.desktopMonitorEnabled && !settings.demoMode
-                    ? () => unawaited(DesktopMonitorController.instance.restart())
-                    : null,
-              ),
-              if ((_desktopMonitor.lastError ?? '').isNotEmpty) ...[
-                Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-                  child: Text(
-                    _desktopMonitor.lastError!,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: c.confirm,
-                      height: 1.45,
-                    ),
+    final desktopMonitorSection = <Widget>[
+      if (isDesktopMonitorSupported) ...[
+        const SizedBox(height: 20),
+        const QingyaSectionCaption('本机监测'),
+        QingyaGroupCard(
+          children: [
+            _SettingsSwitchRow(
+              label: '自动监测本机',
+              subtitle: '连接服务后自动采集本机活跃会话与用量',
+              value: settings.desktopMonitorEnabled,
+              onChanged: (value) =>
+                  save(settings.copyWith(desktopMonitorEnabled: value)),
+            ),
+            Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+            _SettingsValueRow(
+              icon: _desktopMonitor.running
+                  ? Icons.play_circle_outline_rounded
+                  : Icons.pause_circle_outline_rounded,
+              label: '运行状态',
+              value: _desktopMonitor.statusLabel,
+              accentValue: _desktopMonitor.running,
+              onTap: settings.desktopMonitorEnabled && !settings.demoMode
+                  ? () => unawaited(DesktopMonitorController.instance.restart())
+                  : null,
+            ),
+            if ((_desktopMonitor.lastError ?? '').isNotEmpty) ...[
+              Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                child: Text(
+                  _desktopMonitor.lastError!,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: c.confirm,
+                    height: 1.45,
                   ),
                 ),
-              ],
-            ],
-          ),
-          if (hasDiagnostics) ...[
-            const SizedBox(height: 10),
-            QingyaCollapsibleSection(
-              title: '诊断信息',
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (_desktopMonitor.pid != null)
-                    _DiagRow(
-                      label: '进程编号',
-                      value: '${_desktopMonitor.pid}',
-                    ),
-                  if (_desktopMonitor.binaryPath.isNotEmpty)
-                    _DiagRow(
-                      label: '监测程序',
-                      value: _desktopMonitor.binaryPath,
-                    ),
-                  if (_desktopMonitor.configPath.isNotEmpty)
-                    _DiagRow(
-                      label: '配置文件',
-                      value: _desktopMonitor.configPath,
-                    ),
-                ],
               ),
-            ),
+            ],
           ],
+        ),
+        if (hasDiagnostics) ...[
+          const SizedBox(height: 10),
+          QingyaCollapsibleSection(
+            title: '诊断信息',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_desktopMonitor.pid != null)
+                  _DiagRow(
+                    label: '进程编号',
+                    value: '${_desktopMonitor.pid}',
+                  ),
+                if (_desktopMonitor.binaryPath.isNotEmpty)
+                  _DiagRow(
+                    label: '监测程序',
+                    value: _desktopMonitor.binaryPath,
+                  ),
+                if (_desktopMonitor.configPath.isNotEmpty)
+                  _DiagRow(
+                    label: '配置文件',
+                    value: _desktopMonitor.configPath,
+                  ),
+              ],
+            ),
+          ),
         ],
-        if (isQingyaDesktop) ...[
-          const SizedBox(height: 20),
-          const QingyaSectionCaption('桌面灵动岛'),
-          QingyaGroupCard(
-            children: [
+      ],
+    ];
+
+    final desktopIslandSection = <Widget>[
+      if (isQingyaDesktop || showIslandPreview) ...[
+        const SizedBox(height: 20),
+        const QingyaSectionCaption('桌面灵动岛'),
+        QingyaGroupCard(
+          children: [
+            if (isQingyaDesktop)
               _SettingsSwitchRow(
                 label: '启用顶栏灵动岛',
                 subtitle: '关闭主窗口后收起为屏幕顶部状态胶囊，可与系统通知并存',
@@ -1714,24 +1778,28 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                 onChanged: (value) =>
                     saveLocal(settings.copyWith(islandEnabled: value)),
               ),
-            ],
-          ),
-        ],
-        const SizedBox(height: 20),
-        const QingyaSectionCaption('通知提醒'),
-        notificationsCard,
-        const SizedBox(height: 20),
-        const QingyaSectionCaption('外观'),
-        appearanceCard,
-        const SizedBox(height: 20),
-        const QingyaSectionCaption('关于与更新'),
-        aboutCard,
-      ] else if (activeSection == null) ...[
+            if (isQingyaDesktop && showIslandPreview)
+              Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+            if (showIslandPreview)
+              _SettingsValueRow(
+                icon: Icons.layers_outlined,
+                label: '灵动岛预览',
+                value: '查看 4 种形态',
+                onTap: () => context.push('/island-preview'),
+              ),
+          ],
+        ),
+      ],
+    ];
+
+    final listChildren = <Widget>[
+      if (activeSection == null) ...[
         QingyaDisconnectBanner(
           connected: snapshot.connected,
           error: snapshot.error,
           onRetry: () => ref.read(statusRepositoryProvider.notifier).refresh(),
         ),
+        const QingyaSectionCaption('服务与网关'),
         QingyaGroupCard(
           children: [
             _SettingsHubEntryRow(
@@ -1739,50 +1807,50 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
               accent: c.primary,
               title: '连接与服务',
               subtitle: connectionBrief,
-              onTap: () => openSection(SettingsSection.connection),
+              onTap: () => _openSection(SettingsSection.connection),
             ),
             Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+            _SettingsHubEntryRow(
+              icon: Icons.hub_outlined,
+              accent: c.done,
+              title: 'MCP 网关',
+              subtitle: gatewayBrief,
+              onTap: () => _openSection(SettingsSection.gateway),
+            ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        const QingyaSectionCaption('通用'),
+        QingyaGroupCard(
+          children: [
             _SettingsHubEntryRow(
               icon: Icons.notifications_none_rounded,
               accent: c.working,
               title: '通知提醒',
               subtitle: notifyBrief,
-              onTap: () => openSection(SettingsSection.notifications),
+              onTap: () => _openSection(SettingsSection.notifications),
             ),
             Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
             _SettingsHubEntryRow(
               icon: Icons.palette_outlined,
               accent: c.agentOpencode,
               title: '外观与显示',
-              subtitle:
-                  '$themeLabel · $colorPresetLabel${settings.islandSproutEnabled ? '' : ' · 温室已关'}',
-              onTap: () => openSection(SettingsSection.appearance),
+              subtitle: appearanceBrief,
+              onTap: () => _openSection(SettingsSection.appearance),
             ),
             Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
             _SettingsHubEntryRow(
               icon: Icons.info_outline_rounded,
-              accent: c.done,
+              accent: c.agentPi,
               title: '关于与更新',
               subtitle: aboutBrief,
               accentSubtitle: update.isDownloading || update.isReady,
-              onTap: () => openSection(SettingsSection.about),
-            ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        QingyaGroupCard(
-          children: [
-            _SettingsHubEntryRow(
-              icon: Icons.hub_outlined,
-              accent: c.done,
-              title: 'MCP 网关',
-              subtitle: '多设备网关状态、休眠控制与脱敏调用重放',
-              onTap: () => navigateToMcpGateway(context, ref),
+              onTap: () => _openSection(SettingsSection.about),
             ),
           ],
         ),
         if (settings.demoMode) ...[
-          const SizedBox(height: 16),
+          const SizedBox(height: 18),
           QingyaGroupCard(
             children: [
               _SettingsValueRow(
@@ -1798,68 +1866,101 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
             ],
           ),
         ],
-      ] else ...[
-        switch (activeSection) {
-          SettingsSection.connection => connectionCard,
-          SettingsSection.notifications => notificationsCard,
-          SettingsSection.appearance => appearanceCard,
-          SettingsSection.about => aboutCard,
-        },
-      ],
+      ] else ...switch (activeSection) {
+        SettingsSection.connection => [
+            const QingyaSectionCaption('中心服务'),
+            connectionCard,
+            ...desktopMonitorSection,
+          ],
+        SettingsSection.gateway => const [
+            McpGatewaySettingsSection(),
+          ],
+        SettingsSection.notifications => [
+            notificationsCard,
+          ],
+        SettingsSection.appearance => [
+            const QingyaSectionCaption('界面外观'),
+            appearanceCard,
+            ...desktopIslandSection,
+          ],
+        SettingsSection.about => [
+            aboutCard,
+          ],
+      },
     ];
 
-    final list = QingyaScrollHost(
-      builder: (context, scrollCtrl) => ListView(
-        controller: scrollCtrl,
-        physics: qingyaScrollPhysics(),
-        cacheExtent: kQingyaScrollCacheExtent,
-        padding: EdgeInsets.fromLTRB(
-          wide ? 24 : 16,
-          wide ? 18 : 14,
-          wide ? 24 : 16,
-          MediaQuery.paddingOf(context).bottom + 32,
+    final list = QingyaFadeSwitcher(
+      duration: const Duration(milliseconds: 180),
+      child: KeyedSubtree(
+        key: ValueKey('settings-view-${activeSection?.name ?? 'hub'}'),
+        child: QingyaScrollHost(
+          builder: (context, scrollCtrl) => ListView(
+            controller: scrollCtrl,
+            physics: qingyaScrollPhysics(),
+            cacheExtent: kQingyaScrollCacheExtent,
+            padding: EdgeInsets.fromLTRB(
+              wide ? 24 : 16,
+              wide ? 18 : 14,
+              wide ? 24 : 16,
+              MediaQuery.paddingOf(context).bottom + 32,
+            ),
+            children: listChildren,
+          ),
         ),
-        children: listChildren,
       ),
     );
 
-    return Scaffold(
-      backgroundColor: c.scaffold,
-      body: Column(
-        children: [
-          QingyaGlassHeader(
-            title: pageTitle,
-            maxWidth: 760,
-            leading: !wide
-                ? QingyaHeaderIconButton(
-                    icon: Icons.arrow_back_ios_new_rounded,
-                    tooltip: '返回',
-                    onTap: () {
-                      if (activeSection != null) {
-                        unawaited(Navigator.of(context).maybePop());
-                        return;
-                      }
-                      if (context.canPop()) {
-                        context.pop();
-                      } else {
-                        context.go('/home');
-                      }
-                    },
-                  )
-                : null,
-          ),
-          Expanded(
-            child: wide
-                ? Align(
-                    alignment: Alignment.topCenter,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 760),
-                      child: list,
+    final showBackButton = activeSection != null || !wide;
+    final gatewayLoading = activeSection == SettingsSection.gateway &&
+        (mcpState.loading || mcpState.busyHint != null);
+
+    return PopScope(
+      canPop: activeSection == null || (!wide && widget.section != null),
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _handleBack(wide);
+      },
+      child: Scaffold(
+        backgroundColor: c.scaffold,
+        body: Column(
+          children: [
+            QingyaGlassHeader(
+              title: pageTitle,
+              maxWidth: 760,
+              loading: gatewayLoading,
+              leading: showBackButton
+                  ? QingyaHeaderIconButton(
+                      icon: Icons.arrow_back_ios_new_rounded,
+                      tooltip: '返回',
+                      onTap: () => _handleBack(wide),
+                    )
+                  : null,
+              actions: [
+                if (activeSection == SettingsSection.gateway && wide)
+                  QingyaHeaderIconButton(
+                    icon: Icons.refresh_rounded,
+                    tooltip: '刷新网关配置',
+                    loading: gatewayLoading,
+                    onTap: () => unawaited(
+                      ref
+                          .read(mcpGatewayRepositoryProvider.notifier)
+                          .refreshAll(),
                     ),
-                  )
-                : list,
-          ),
-        ],
+                  ),
+              ],
+            ),
+            Expanded(
+              child: wide
+                  ? Align(
+                      alignment: Alignment.topCenter,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 760),
+                        child: list,
+                      ),
+                    )
+                  : list,
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -571,6 +571,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       }
     } else if (type == 'command_updated') {
       final cmd = MachineCommand.fromJson(payload);
+      RestClient.notifyCommandUpdated(cmd);
       if (cmd.isSelfUpdate) {
         _ref.read(upgradeRepositoryProvider.notifier).onCommandUpdated(cmd);
       }

@@ -38,6 +38,15 @@ type GatewaySession struct {
 	AutoMode  bool
 	ProjectID string
 
+	PeerPID           int
+	PeerAncestors     []int
+	AgentSessionID    string
+	AgentSessionName  string
+	AgentSessionState string
+	AgentSlug         string
+	AgentSessionCwd   string
+	LinkConfidence    string
+
 	View                 *SessionView
 	ViewEpoch            uint64
 	HasPendingToolUpdate bool
@@ -68,6 +77,60 @@ func (s *GatewaySession) touch() {
 	s.mu.Lock()
 	s.LastActiveAt = time.Now().UTC()
 	s.mu.Unlock()
+}
+
+func (s *GatewaySession) setPeerPID(pid int, ancestors []int) {
+	if pid <= 1 && len(ancestors) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if pid > 1 {
+		s.PeerPID = pid
+	}
+	if len(ancestors) > 0 {
+		s.PeerAncestors = append([]int(nil), ancestors...)
+	}
+	s.mu.Unlock()
+}
+
+func (s *GatewaySession) peerPIDInfo() (int, []int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.PeerPID, append([]int(nil), s.PeerAncestors...)
+}
+
+func (s *GatewaySession) setAgentSessionLink(link SessionLinkResult) bool {
+	if strings.TrimSpace(link.SessionID) == "" {
+		return false
+	}
+	s.mu.Lock()
+	changed := s.AgentSessionID != link.SessionID ||
+		s.AgentSessionName != link.Name ||
+		s.AgentSessionState != link.State ||
+		s.AgentSlug != link.Agent ||
+		s.AgentSessionCwd != link.Cwd ||
+		s.LinkConfidence != link.Confidence
+	s.AgentSessionID = link.SessionID
+	s.AgentSessionName = link.Name
+	s.AgentSessionState = link.State
+	s.AgentSlug = link.Agent
+	s.AgentSessionCwd = link.Cwd
+	s.LinkConfidence = link.Confidence
+	s.mu.Unlock()
+	return changed
+}
+
+func (s *GatewaySession) clearAgentSessionLink() bool {
+	s.mu.Lock()
+	changed := s.AgentSessionID != ""
+	s.AgentSessionID = ""
+	s.AgentSessionName = ""
+	s.AgentSessionState = ""
+	s.AgentSlug = ""
+	s.AgentSessionCwd = ""
+	s.LinkConfidence = ""
+	s.mu.Unlock()
+	return changed
 }
 
 func (s *GatewaySession) registerCancel(reqID string, cancel context.CancelFunc) {
@@ -313,14 +376,17 @@ func (m *SessionStore) CloseAllSessions() {
 // ---- 会话注册、查询与前缀缓存三阶段重算 ----
 
 type sessionInitParams struct {
-	ClientName  string
-	ClientKind  string
-	BoundAgent  string
-	TokenName   string
-	TokenSuffix string
-	Color       string
-	AutoMode    bool
-	ProjectID   string
+	ClientName    string
+	ClientKind    string
+	BoundAgent    string
+	TokenName     string
+	TokenSuffix   string
+	Color         string
+	AutoMode      bool
+	ProjectID     string
+	PeerPID       int
+	PeerAncestors []int
+	InitialLink   SessionLinkResult
 }
 
 // RegisterInitializedSession 创建并初始化一个新会话，立即使用最新配置快照生成视图（不处于 pending）。
@@ -344,6 +410,14 @@ func (m *SessionStore) RegisterInitializedSession(p sessionInitParams) *GatewayS
 		Color:                p.Color,
 		AutoMode:             p.AutoMode,
 		ProjectID:            p.ProjectID,
+		PeerPID:              p.PeerPID,
+		PeerAncestors:        append([]int(nil), p.PeerAncestors...),
+		AgentSessionID:       p.InitialLink.SessionID,
+		AgentSessionName:     p.InitialLink.Name,
+		AgentSessionState:    p.InitialLink.State,
+		AgentSlug:            p.InitialLink.Agent,
+		AgentSessionCwd:      p.InitialLink.Cwd,
+		LinkConfidence:       p.InitialLink.Confidence,
 		View:                 view,
 		ViewEpoch:            epoch,
 		HasPendingToolUpdate: false,
@@ -737,20 +811,26 @@ func (m *SessionStore) SnapshotActiveSessions() ([]apitypes.MCPActiveSession, in
 			byProject[sess.ProjectID]++
 		}
 		out = append(out, apitypes.MCPActiveSession{
-			SessionID:     sess.ID,
-			ClientName:    sess.displayIdentity(),
-			ClientKind:    sess.visibilityID(),
-			TokenName:     sess.TokenName,
-			TokenSuffix:   sess.TokenSuffix,
-			Color:         sess.Color,
-			ProjectID:     sess.ProjectID,
-			AutoMode:      sess.AutoMode,
-			PendingSync:   sess.HasPendingToolUpdate,
-			ConfigVersion: sess.ConfigVersion,
-			InFlightCalls: int(sess.InFlightCalls.Load()),
-			ToolCount:     toolCount,
-			ConnectedAt:   sess.ConnectedAt,
-			LastActiveAt:  sess.LastActiveAt,
+			SessionID:         sess.ID,
+			ClientName:        sess.displayIdentity(),
+			ClientKind:        sess.visibilityID(),
+			TokenName:         sess.TokenName,
+			TokenSuffix:       sess.TokenSuffix,
+			Color:             sess.Color,
+			ProjectID:         sess.ProjectID,
+			AutoMode:          sess.AutoMode,
+			PendingSync:       sess.HasPendingToolUpdate,
+			ConfigVersion:     sess.ConfigVersion,
+			InFlightCalls:     int(sess.InFlightCalls.Load()),
+			ToolCount:         toolCount,
+			ConnectedAt:       sess.ConnectedAt,
+			LastActiveAt:      sess.LastActiveAt,
+			AgentSessionID:    sess.AgentSessionID,
+			AgentSessionName:  sess.AgentSessionName,
+			AgentSessionState: sess.AgentSessionState,
+			AgentSlug:         sess.AgentSlug,
+			AgentSessionCwd:   sess.AgentSessionCwd,
+			LinkConfidence:    sess.LinkConfidence,
 		})
 		sess.mu.Unlock()
 	}
@@ -765,6 +845,69 @@ func (m *SessionStore) ActiveCount() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return len(m.sessions)
+}
+
+// RefreshSessionLinks 用最新监控会话快照刷新所有活跃 MCP 连接的关联标题、状态与自动补齐。
+func (m *SessionStore) RefreshSessionLinks(cfg *EffectiveConfig, candidates []AgentSessionCandidate) {
+	byID := make(map[string]AgentSessionCandidate, len(candidates))
+	for _, c := range candidates {
+		if id := strings.TrimSpace(c.SessionID); id != "" {
+			byID[id] = c
+		}
+	}
+
+	m.mu.RLock()
+	list := make([]*GatewaySession, 0, len(m.sessions))
+	for _, sess := range m.sessions {
+		list = append(list, sess)
+	}
+	m.mu.RUnlock()
+
+	for _, sess := range list {
+		sess.mu.Lock()
+		if sess.closed {
+			sess.mu.Unlock()
+			continue
+		}
+		curID := sess.AgentSessionID
+		curConf := sess.LinkConfidence
+		visID := sess.visibilityID()
+		disp := sess.displayIdentity()
+		projID := sess.ProjectID
+		peerPID := sess.PeerPID
+		peerAnc := append([]int(nil), sess.PeerAncestors...)
+		sess.mu.Unlock()
+
+		// 1. 已关联的监控会话仍在活跃快照中：刷新实时标题、状态与目录
+		if curID != "" {
+			if cand, alive := byID[curID]; alive {
+				refreshed := resultFromCandidate(cand, curConf, "refresh")
+				if refreshed.Confidence == "" {
+					refreshed.Confidence = apitypes.MCPLinkConfidenceInferred
+				}
+				sess.setAgentSessionLink(refreshed)
+				continue
+			}
+		}
+
+		// 2. 尚未关联或原关联监控会话已结束：尝试用最新快照保守重新匹配
+		projRoot := ""
+		if cfg != nil && projID != "" {
+			projRoot = cfg.ProjectRootFor(projID)
+		}
+		matched := MatchAgentSession(SessionLinkRequest{
+			ClientKind:    visID,
+			ClientName:    disp,
+			ProjectRoot:   projRoot,
+			PeerPID:       peerPID,
+			PeerAncestors: peerAnc,
+		}, candidates)
+		if matched.SessionID != "" {
+			sess.setAgentSessionLink(matched)
+		} else if curID != "" {
+			sess.clearAgentSessionLink()
+		}
+	}
 }
 
 func (m *SessionStore) notifyState() {

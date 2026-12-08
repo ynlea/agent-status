@@ -38,6 +38,7 @@ type stdioTransportConfig struct {
 	Cwd       string
 	StopGrace time.Duration
 	Logs      *ServiceLogStore
+	Proxy     ResolvedProxy
 }
 
 type stdioClientTransport struct {
@@ -85,7 +86,7 @@ func (t *stdioClientTransport) Start(_ context.Context) error {
 	if t.cfg.Cwd != "" {
 		cmd.Dir = t.cfg.Cwd
 	}
-	cmd.Env = mergeOSEnv(t.cfg.Env)
+	cmd.Env = MergeProcessEnvWithProxy(t.cfg.Proxy, t.cfg.Env)
 	configureProcAttr(cmd)
 
 	stdin, err := cmd.StdinPipe()

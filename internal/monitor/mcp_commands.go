@@ -45,7 +45,9 @@ func isMCPCommand(cmdType string) bool {
 		apitypes.CommandTypeMCPWakeService,
 		apitypes.CommandTypeMCPSleepService,
 		apitypes.CommandTypeMCPSleepAllServices,
-		apitypes.CommandTypeMCPFlushPrefixCache:
+		apitypes.CommandTypeMCPFlushPrefixCache,
+		apitypes.CommandTypeMCPDetectProxy,
+		apitypes.CommandTypeMCPTestProxy:
 		return true
 	default:
 		return false
@@ -232,31 +234,21 @@ func (c *MCPController) HandleCommand(ctx context.Context, cmd apitypes.MachineC
 		if len(buildWarnings) > 0 {
 			res.Warnings = append(res.Warnings, buildWarnings...)
 		}
-		// 导入入库成功后立即向服务端拉取新配置，并短时等待新导入服务的后台自动目录探测完成（超时后继续在后台完成并异步上报）。
+		// 导入入库成功后立即同步新配置并触发后台自动探测，不再阻塞命令等待探测结束；
+		// 探测与客户端状态刷新完成后会通过异步运行态上报与实时推送刷新界面。
 		syncCtx, syncCancel := context.WithTimeout(ctx, 20*time.Second)
 		if _, _, syncErr := c.SyncNow(syncCtx); syncErr != nil {
 			res.Warnings = append(res.Warnings, "post-import sync warning: "+c.redactError(syncErr.Error()))
 		}
 		syncCancel()
 
-		importedServiceIDs := make([]string, 0, len(commitReq.GlobalUpstreams)+len(commitReq.ProjectUpstreams)+len(commitReq.DeviceLocalUpstreams))
-		for _, u := range commitReq.GlobalUpstreams {
-			importedServiceIDs = append(importedServiceIDs, apitypes.MCPServiceID(apitypes.MCPScopeGlobal, u.ID))
-		}
-		for _, u := range commitReq.ProjectUpstreams {
-			importedServiceIDs = append(importedServiceIDs, apitypes.MCPServiceID(u.Scope, u.ID))
-		}
-		for _, u := range commitReq.DeviceLocalUpstreams {
-			importedServiceIDs = append(importedServiceIDs, apitypes.MCPServiceID(u.Scope, u.ID))
-		}
-		if len(importedServiceIDs) > 0 && c.gw != nil {
-			probeWaitCtx, probeWaitCancel := context.WithTimeout(ctx, 6*time.Second)
-			c.gw.WaitProbes(probeWaitCtx, importedServiceIDs)
-			probeWaitCancel()
-		}
-
-		c.RefreshClientStatuses()
-		c.signalImmediateReport()
+		go func() {
+			if c.isDraining() {
+				return
+			}
+			c.RefreshClientStatuses()
+			c.signalImmediateReport()
+		}()
 		return marshalCompactJSON(res)
 
 	case apitypes.CommandTypeMCPTestUpstream:
@@ -372,6 +364,20 @@ func (c *MCPController) HandleCommand(ctx context.Context, cmd apitypes.MachineC
 	case apitypes.CommandTypeMCPFlushPrefixCache:
 		res := c.gw.FlushPrefixCache(mp.SessionIDs...)
 		c.signalReport()
+		return marshalCompactJSON(res)
+
+	case apitypes.CommandTypeMCPDetectProxy:
+		info := mcp.DetectSystemProxy()
+		return marshalCompactJSON(info)
+
+	case apitypes.CommandTypeMCPTestProxy:
+		proxyCfg := mp.Proxy
+		if proxyCfg == nil {
+			if eff := c.gw.EffectiveConfig(); eff != nil {
+				proxyCfg = eff.Proxy
+			}
+		}
+		res := mcp.TestProxyConnectivity(ctx, proxyCfg, mp.TestURL)
 		return marshalCompactJSON(res)
 
 	default:

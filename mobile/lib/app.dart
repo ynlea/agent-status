@@ -10,6 +10,7 @@ import 'data/desktop/window_controller.dart';
 import 'data/monitor/monitor_bridge.dart';
 import 'data/prefs/settings_store.dart';
 import 'data/repo/live_refresh_coordinator.dart';
+import 'data/repo/mcp_repository.dart';
 import 'data/repo/status_repository.dart';
 import 'domain/models.dart';
 import 'theme/qingya_theme.dart';
@@ -98,14 +99,13 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: '/mobile-gateway',
         builder: (_, state) => McpGatewayPage(
           initialMachineId: state.uri.queryParameters['machine'],
+          initialTab: parseMcpTabParam(state.uri.queryParameters['tab']),
         ),
       ),
       GoRoute(
         path: '/mobile-settings',
         builder: (_, state) => SettingsPage(
-          section: state.uri.queryParameters['section'] == 'about'
-              ? SettingsSection.about
-              : null,
+          section: parseSettingsSection(state.uri.queryParameters['section']),
         ),
       ),
       StatefulShellRoute(
@@ -202,12 +202,15 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 6: 设置（桌面侧栏底部 / 手机由顶栏右上角图标进入）
+          // 6: 设置（桌面侧栏底部 / 手机由顶栏右上角图标进入，支持 ?section=<name> 直达二级子页）
           StatefulShellBranch(
             routes: [
               GoRoute(
                 path: '/settings',
-                builder: (_, __) => const SettingsPage(),
+                builder: (_, state) => SettingsPage(
+                  section:
+                      parseSettingsSection(state.uri.queryParameters['section']),
+                ),
               ),
             ],
           ),
@@ -221,13 +224,15 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 8: MCP 网关（桌面侧栏直达，支持 ?machine=<id> 聚焦单机）
+          // 8: MCP 网关（桌面侧栏分组直达，支持 ?machine=<id>&tab=<name> 深链）
           StatefulShellBranch(
             routes: [
               GoRoute(
                 path: '/gateway',
                 builder: (_, state) => McpGatewayPage(
                   initialMachineId: state.uri.queryParameters['machine'],
+                  initialTab:
+                      parseMcpTabParam(state.uri.queryParameters['tab']),
                   managedByShell: true,
                 ),
               ),

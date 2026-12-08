@@ -1,7 +1,5 @@
 import 'dart:convert';
 
-import 'package:http/http.dart' as http;
-
 import '../../domain/mcp_models.dart';
 import 'rest_client.dart';
 
@@ -10,19 +8,19 @@ extension McpRestApi on RestClient {
   // ---- 2.1 配置控制面 ----
 
   Future<MCPConfigSnapshot> fetchMcpConfig() async {
-    final res = await http
+    final res = await httpClient
         .get(apiUri('/api/v1/mcp/config'), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPConfigSnapshot.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<MCPMutationResponse> updateMcpSettings(
     MCPGatewaySettings settings,
   ) async {
-    final res = await http
+    final res = await httpClient
         .put(
           apiUri('/api/v1/mcp/settings'),
           headers: apiHeaders(json: true),
@@ -31,16 +29,16 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<List<MCPUpstreamTemplate>> fetchMcpUpstreams() async {
-    final res = await http
+    final res = await httpClient
         .get(apiUri('/api/v1/mcp/upstreams'), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await decodeJsonObject(res.body);
     final list = (body['items'] as List? ?? const []);
     return [
       for (final item in list)
@@ -52,7 +50,7 @@ extension McpRestApi on RestClient {
   Future<MCPMutationResponse> upsertMcpUpstream(
     MCPUpstreamTemplate upstream,
   ) async {
-    final res = await http
+    final res = await httpClient
         .put(
           apiUri('/api/v1/mcp/upstreams/${Uri.encodeComponent(upstream.id)}'),
           headers: apiHeaders(json: true),
@@ -61,12 +59,12 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<MCPMutationResponse> deleteMcpUpstream(String id) async {
-    final res = await http
+    final res = await httpClient
         .delete(
           apiUri('/api/v1/mcp/upstreams/${Uri.encodeComponent(id)}'),
           headers: apiHeaders(),
@@ -74,16 +72,16 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<List<MCPProject>> fetchMcpProjects() async {
-    final res = await http
+    final res = await httpClient
         .get(apiUri('/api/v1/mcp/projects'), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await decodeJsonObject(res.body);
     final list = (body['items'] as List? ?? const []);
     return [
       for (final item in list)
@@ -92,7 +90,7 @@ extension McpRestApi on RestClient {
   }
 
   Future<MCPMutationResponse> upsertMcpProject(MCPProject project) async {
-    final res = await http
+    final res = await httpClient
         .put(
           apiUri('/api/v1/mcp/projects/${Uri.encodeComponent(project.id)}'),
           headers: apiHeaders(json: true),
@@ -101,12 +99,12 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<MCPMutationResponse> deleteMcpProject(String id) async {
-    final res = await http
+    final res = await httpClient
         .delete(
           apiUri('/api/v1/mcp/projects/${Uri.encodeComponent(id)}'),
           headers: apiHeaders(),
@@ -114,7 +112,7 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
@@ -122,7 +120,7 @@ extension McpRestApi on RestClient {
     String projectId,
     MCPUpstreamTemplate upstream,
   ) async {
-    final res = await http
+    final res = await httpClient
         .put(
           apiUri(
             '/api/v1/mcp/projects/${Uri.encodeComponent(projectId)}/upstreams/${Uri.encodeComponent(upstream.id)}',
@@ -133,7 +131,7 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
@@ -141,7 +139,7 @@ extension McpRestApi on RestClient {
     String projectId,
     String upstreamId,
   ) async {
-    final res = await http
+    final res = await httpClient
         .delete(
           apiUri(
             '/api/v1/mcp/projects/${Uri.encodeComponent(projectId)}/upstreams/${Uri.encodeComponent(upstreamId)}',
@@ -151,24 +149,24 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<MCPMachinesOverviewResponse> fetchMcpMachines() async {
-    final res = await http
+    final res = await httpClient
         .get(apiUri('/api/v1/mcp/machines'), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMachinesOverviewResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<MCPMachineDetailResponse> fetchMcpMachineDetail(
     String machineId,
   ) async {
-    final res = await http
+    final res = await httpClient
         .get(
           apiUri('/api/v1/mcp/machines/${Uri.encodeComponent(machineId)}'),
           headers: apiHeaders(),
@@ -176,12 +174,12 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMachineDetailResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<MCPDeviceOverride> fetchMcpDeviceOverride(String machineId) async {
-    final res = await http
+    final res = await httpClient
         .get(
           apiUri(
             '/api/v1/mcp/machines/${Uri.encodeComponent(machineId)}/override',
@@ -191,14 +189,14 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPDeviceOverride.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<MCPMutationResponse> upsertMcpDeviceOverride(
     MCPDeviceOverride override,
   ) async {
-    final res = await http
+    final res = await httpClient
         .put(
           apiUri(
             '/api/v1/mcp/machines/${Uri.encodeComponent(override.machineId)}/override',
@@ -209,7 +207,7 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
@@ -217,11 +215,11 @@ extension McpRestApi on RestClient {
     final q = <String, String>{
       if (scope != null && scope.trim().isNotEmpty) 'scope': scope.trim(),
     };
-    final res = await http
+    final res = await httpClient
         .get(apiUri('/api/v1/mcp/secrets', q), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await decodeJsonObject(res.body);
     final list = (body['items'] as List? ?? const []);
     return [
       for (final item in list)
@@ -233,7 +231,7 @@ extension McpRestApi on RestClient {
     String name,
     MCPSecretUpsertRequest req,
   ) async {
-    final res = await http
+    final res = await httpClient
         .put(
           apiUri('/api/v1/mcp/secrets/${Uri.encodeComponent(name)}'),
           headers: apiHeaders(json: true),
@@ -242,7 +240,7 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
@@ -250,7 +248,7 @@ extension McpRestApi on RestClient {
     String name, {
     String scope = kMCPScopeGlobal,
   }) async {
-    final res = await http
+    final res = await httpClient
         .delete(
           apiUri(
             '/api/v1/mcp/secrets/${Uri.encodeComponent(name)}',
@@ -261,16 +259,16 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<List<MCPEntryToken>> fetchMcpEntryTokens() async {
-    final res = await http
+    final res = await httpClient
         .get(apiUri('/api/v1/mcp/tokens'), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await decodeJsonObject(res.body);
     final list = (body['items'] as List? ?? const []);
     return [
       for (final item in list)
@@ -281,7 +279,7 @@ extension McpRestApi on RestClient {
   Future<MCPMutationResponse> createMcpEntryToken(
     MCPEntryTokenUpsertRequest req,
   ) async {
-    final res = await http
+    final res = await httpClient
         .post(
           apiUri('/api/v1/mcp/tokens'),
           headers: apiHeaders(json: true),
@@ -290,7 +288,7 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
@@ -298,7 +296,7 @@ extension McpRestApi on RestClient {
     String id,
     MCPEntryTokenUpsertRequest req,
   ) async {
-    final res = await http
+    final res = await httpClient
         .patch(
           apiUri('/api/v1/mcp/tokens/${Uri.encodeComponent(id)}'),
           headers: apiHeaders(json: true),
@@ -307,12 +305,12 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<MCPMutationResponse> rotateMcpEntryToken(String id) async {
-    final res = await http
+    final res = await httpClient
         .post(
           apiUri('/api/v1/mcp/tokens/${Uri.encodeComponent(id)}/rotate'),
           headers: apiHeaders(json: true),
@@ -321,12 +319,12 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<MCPMutationResponse> revealMcpEntryToken(String id) async {
-    final res = await http
+    final res = await httpClient
         .get(
           apiUri('/api/v1/mcp/tokens/${Uri.encodeComponent(id)}/reveal'),
           headers: apiHeaders(),
@@ -334,12 +332,12 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
   Future<MCPMutationResponse> deleteMcpEntryToken(String id) async {
-    final res = await http
+    final res = await httpClient
         .delete(
           apiUri('/api/v1/mcp/tokens/${Uri.encodeComponent(id)}'),
           headers: apiHeaders(),
@@ -347,7 +345,7 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
@@ -358,11 +356,11 @@ extension McpRestApi on RestClient {
       if (serviceId != null && serviceId.trim().isNotEmpty)
         'service_id': serviceId.trim(),
     };
-    final res = await http
+    final res = await httpClient
         .get(apiUri('/api/v1/mcp/tool-overrides', q), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await decodeJsonObject(res.body);
     final list = (body['items'] as List? ?? const []);
     return [
       for (final item in list)
@@ -373,7 +371,7 @@ extension McpRestApi on RestClient {
   Future<MCPMutationResponse> upsertMcpToolOverride(
     MCPToolOverride override,
   ) async {
-    final res = await http
+    final res = await httpClient
         .put(
           apiUri('/api/v1/mcp/tool-overrides'),
           headers: apiHeaders(json: true),
@@ -382,7 +380,7 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
@@ -392,7 +390,7 @@ extension McpRestApi on RestClient {
     required String scopeType,
     String scopeId = '',
   }) async {
-    final res = await http
+    final res = await httpClient
         .delete(
           apiUri('/api/v1/mcp/tool-overrides', {
             'service_id': serviceId,
@@ -405,7 +403,7 @@ extension McpRestApi on RestClient {
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return MCPMutationResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
@@ -443,12 +441,12 @@ extension McpRestApi on RestClient {
       if (from != null) 'from': from.toUtc().toIso8601String(),
       if (to != null) 'to': to.toUtc().toIso8601String(),
     };
-    final res = await http
+    final res = await httpClient
         .get(apiUri('/api/v1/mcp/calls', q), headers: apiHeaders())
         .timeout(const Duration(seconds: 25));
     ensureOk(res);
     return MCPCallsListResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
@@ -457,11 +455,11 @@ extension McpRestApi on RestClient {
       if (machineId != null && machineId.isNotEmpty) 'machine_id': machineId,
       if (before != null) 'before': before.toUtc().toIso8601String(),
     };
-    final res = await http
+    final res = await httpClient
         .delete(apiUri('/api/v1/mcp/calls', q), headers: apiHeaders())
         .timeout(const Duration(seconds: 25));
     ensureOk(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = await decodeJsonObject(res.body);
     final d = body['deleted'];
     return d is num ? d.toInt() : 0;
   }
@@ -494,12 +492,12 @@ extension McpRestApi on RestClient {
       if (upstreamId != null && upstreamId.isNotEmpty)
         'upstream_id': upstreamId,
     };
-    final res = await http
+    final res = await httpClient
         .get(apiUri('/api/v1/mcp/analytics', q), headers: apiHeaders())
         .timeout(const Duration(seconds: 25));
     ensureOk(res);
     return MCPAnalyticsResponse.fromJson(
-      jsonDecode(res.body) as Map<String, dynamic>,
+      await decodeJsonObject(res.body),
     );
   }
 
@@ -820,5 +818,28 @@ extension McpRestApi on RestClient {
       payload: MCPCommandPayload(sessionIds: sessionIds),
     );
     return MCPFlushPrefixCacheResult.fromJson(map);
+  }
+
+  Future<MCPDetectedProxyInfo> mcpDetectProxy(String machineId) async {
+    final map = await _runMcpCommandJson(
+      machineId: machineId,
+      type: 'mcp_detect_proxy',
+      timeout: const Duration(seconds: 20),
+    );
+    return MCPDetectedProxyInfo.fromJson(map);
+  }
+
+  Future<MCPProxyTestResult> mcpTestProxy(
+    String machineId, {
+    MCPProxyConfig? proxy,
+    String testUrl = '',
+  }) async {
+    final map = await _runMcpCommandJson(
+      machineId: machineId,
+      type: 'mcp_test_proxy',
+      payload: MCPCommandPayload(proxy: proxy, testUrl: testUrl),
+      timeout: const Duration(seconds: 25),
+    );
+    return MCPProxyTestResult.fromJson(map);
   }
 }

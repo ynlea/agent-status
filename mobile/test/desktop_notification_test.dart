@@ -462,9 +462,18 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.text('启用顶栏灵动岛'), findsOneWidget);
+        // 桌面端设置页同样采用二级收纳：先展示分组入口，再按需进入子页
+        expect(find.text('连接与服务'), findsOneWidget);
+        expect(find.text('MCP 网关'), findsOneWidget);
+        expect(find.text('通知提醒'), findsOneWidget);
+        expect(find.text('外观与显示'), findsOneWidget);
+        expect(find.text('关于与更新'), findsOneWidget);
+
+        // 进入「通知提醒」二级子页验证桌面提醒方式与系统通知切换
+        await tester.tap(find.text('通知提醒'));
+        await tester.pumpAndSettle();
+
         expect(find.text('桌面提醒方式'), findsOneWidget);
-        expect(find.text('灵动岛与托盘'), findsOneWidget);
         expect(find.text('应用在前台时不弹窗'), findsNothing);
         expect(find.text('发送测试通知'), findsNothing);
 
@@ -472,13 +481,18 @@ void main() {
         await tester.tap(find.text('系统通知'));
         await tester.pumpAndSettle();
 
-        expect(find.text('灵动岛与系统通知'), findsOneWidget);
         expect(find.text('应用在前台时不弹窗'), findsOneWidget);
         expect(find.text('发送测试通知'), findsOneWidget);
 
-        // Switch back to island, then disable island to trigger inline warning.
+        // Switch back to island, then go to 外观与显示 to disable island.
         await tester.tap(find.text('灵动岛'));
         await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('返回'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('外观与显示'));
+        await tester.pumpAndSettle();
+        expect(find.text('启用顶栏灵动岛'), findsOneWidget);
         final islandSwitch = find.descendant(
           of: find.ancestor(
             of: find.text('启用顶栏灵动岛'),
@@ -489,14 +503,26 @@ void main() {
         await tester.tap(islandSwitch);
         await tester.pumpAndSettle();
 
+        // 返回主页后切回「通知提醒」验证灵动岛已关闭告警与一键切换为系统通知
+        await tester.tap(find.byTooltip('返回'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('通知提醒'));
+        await tester.pumpAndSettle();
+
         expect(find.text('顶栏灵动岛已关闭，当前不会弹出岛上播报'), findsOneWidget);
         expect(find.text('切换为系统通知'), findsOneWidget);
 
         // Quick-switch action recovers native notifications while staying tray-only.
         await tester.tap(find.text('切换为系统通知'));
         await tester.pumpAndSettle();
-        expect(find.text('托盘与系统通知'), findsOneWidget);
         expect(find.text('顶栏灵动岛已关闭，当前不会弹出岛上播报'), findsNothing);
+
+        // 返回主页进入「连接与服务」验证桌面驻留状态已变为「托盘与系统通知」
+        await tester.tap(find.byTooltip('返回'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('连接与服务'));
+        await tester.pumpAndSettle();
+        expect(find.text('托盘与系统通知'), findsOneWidget);
       },
     );
   });

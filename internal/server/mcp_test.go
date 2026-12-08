@@ -566,3 +566,274 @@ func TestMCPImportReportCallsAndSessionAnalyticsLinkage(t *testing.T) {
 		t.Fatalf("DELETE /api/v1/mcp/calls failed: status=%d body=%+v", delResp.StatusCode, delBody)
 	}
 }
+
+func TestMCPLiveRoutingWSOnDemandWatchAndRelay(t *testing.T) {
+	_, ts := newMCPTestServer(t, "secret-live-ws")
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	hdr := http.Header{"Authorization": []string{"Bearer test-api-key"}}
+
+	// 1. 建立普通应用 WS 与监测端 WS；在没有任何实时路由页订阅前，监测端不得收到开启指令。
+	appWS := dialWSRecorder(t, wsBase+"/api/v1/ws", hdr)
+	monWS := dialWSRecorder(t, wsBase+"/api/v1/monitor/ws?machine_id=m-live", hdr)
+	// 消费建连时可能触发的初始通知
+	monWS.drain(80 * time.Millisecond)
+
+	if ev, ok := monWS.next(100 * time.Millisecond); ok {
+		t.Fatalf("unexpected monitor event before live watcher connected: %+v", ev)
+	}
+
+	// 2. 打开首个实时路由页连接：应收到初始空快照，且监测端立刻收到 mcp_live_watch(active=true)。
+	liveWS1 := dialWSRecorder(t, wsBase+"/api/v1/mcp/live/ws?machine_id=m-live&key=test-api-key", nil)
+	snapEv, ok := liveWS1.next(time.Second)
+	if !ok || snapEv.Type != apitypes.WSMCPLiveSnapshot {
+		t.Fatalf("expected initial mcp_live_snapshot, got ok=%v ev=%+v", ok, snapEv)
+	}
+	watchOn, ok := monWS.next(time.Second)
+	if !ok || watchOn.Type != apitypes.WSMCPLiveWatch {
+		t.Fatalf("expected monitor to receive mcp_live_watch(true), got ok=%v ev=%+v", ok, watchOn)
+	}
+	b, _ := json.Marshal(watchOn.Payload)
+	var watchPayload apitypes.WSMCPLiveWatchPayload
+	_ = json.Unmarshal(b, &watchPayload)
+	if !watchPayload.Active || watchPayload.MachineID != "m-live" {
+		t.Fatalf("expected active=true machine=m-live, got %+v", watchPayload)
+	}
+
+	// 3. 监测端上报工具调用开始：仅实时路由页收到 mcp_live_call(started)，普通 /api/v1/ws 不收到。
+	now := time.Now().UTC()
+	startedFrame, _ := json.Marshal(apitypes.WSEvent{
+		Type: apitypes.WSMCPLiveCall,
+		Payload: apitypes.MCPLiveCallEvent{
+			CallID:     "live-c1",
+			MachineID:  "m-live",
+			SessionID:  "sess-1",
+			ClientName: "Claude Code",
+			ClientKind: "claude-code",
+			UpstreamID: "context7",
+			ServiceID:  "global/context7",
+			ToolName:   "context7__find_lib",
+			Phase:      apitypes.MCPLiveCallPhaseStarted,
+			StartedAt:  now,
+			At:         now,
+		},
+	})
+	if err := monWS.conn.WriteMessage(websocket.TextMessage, startedFrame); err != nil {
+		t.Fatalf("monitor write started frame: %v", err)
+	}
+	gotStart, ok := liveWS1.next(time.Second)
+	if !ok || gotStart.Type != apitypes.WSMCPLiveCall {
+		t.Fatalf("liveWS1 expected mcp_live_call(started), got ok=%v ev=%+v", ok, gotStart)
+	}
+	if ev, ok := appWS.next(100 * time.Millisecond); ok {
+		t.Fatalf("general /api/v1/ws should NOT receive mcp_live_call, got %+v", ev)
+	}
+
+	// 4. 第二个实时路由页在调用执行期间打开：不会重复触发 active=true，但会立即收到包含该在途调用的快照。
+	liveWS2 := dialWSRecorder(t, wsBase+"/api/v1/mcp/live/ws?machine_id=m-live&key=test-api-key", nil)
+	snap2, ok := liveWS2.next(time.Second)
+	if !ok || snap2.Type != apitypes.WSMCPLiveSnapshot {
+		t.Fatalf("liveWS2 expected mcp_live_snapshot, got ok=%v ev=%+v", ok, snap2)
+	}
+	sb, _ := json.Marshal(snap2.Payload)
+	var snapPayload apitypes.WSMCPLiveSnapshotPayload
+	_ = json.Unmarshal(sb, &snapPayload)
+	if len(snapPayload.InFlight) != 1 || snapPayload.InFlight[0].CallID != "live-c1" || snapPayload.InFlight[0].ToolName != "context7__find_lib" {
+		t.Fatalf("expected 1 in-flight call live-c1 in snapshot, got %+v", snapPayload)
+	}
+	if ev, ok := monWS.next(100 * time.Millisecond); ok {
+		t.Fatalf("second watcher should not re-emit mcp_live_watch, got %+v", ev)
+	}
+
+	// 5. 监测端上报工具调用完成：两个实时路由页均即时收到 finished 事件。
+	finishedFrame, _ := json.Marshal(apitypes.WSEvent{
+		Type: apitypes.WSMCPLiveCall,
+		Payload: apitypes.MCPLiveCallEvent{
+			CallID:     "live-c1",
+			MachineID:  "m-live",
+			SessionID:  "sess-1",
+			ClientName: "Claude Code",
+			ClientKind: "claude-code",
+			UpstreamID: "context7",
+			ServiceID:  "global/context7",
+			ToolName:   "context7__find_lib",
+			Phase:      apitypes.MCPLiveCallPhaseFinished,
+			Status:     apitypes.MCPCallStatusOK,
+			DurationMs: 128,
+			StartedAt:  now,
+			At:         now.Add(128 * time.Millisecond),
+		},
+	})
+	if err := monWS.conn.WriteMessage(websocket.TextMessage, finishedFrame); err != nil {
+		t.Fatalf("monitor write finished frame: %v", err)
+	}
+	for idx, rec := range []*wsRecorder{liveWS1, liveWS2} {
+		ev, ok := rec.next(time.Second)
+		if !ok || ev.Type != apitypes.WSMCPLiveCall {
+			t.Fatalf("watcher %d expected finished event, got ok=%v ev=%+v", idx+1, ok, ev)
+		}
+	}
+
+	// 6. 关闭第一个页面连接时仍有一个订阅者，不得停推；关闭最后一个后，监测端立刻收到 mcp_live_watch(active=false)。
+	_ = liveWS1.conn.Close()
+	if ev, ok := monWS.next(120 * time.Millisecond); ok {
+		t.Fatalf("monitor should stay active while liveWS2 is still open, got %+v", ev)
+	}
+	_ = liveWS2.conn.Close()
+	watchOff, ok := monWS.next(time.Second)
+	if !ok || watchOff.Type != apitypes.WSMCPLiveWatch {
+		t.Fatalf("expected monitor to receive mcp_live_watch(false), got ok=%v ev=%+v", ok, watchOff)
+	}
+	wb, _ := json.Marshal(watchOff.Payload)
+	var offPayload apitypes.WSMCPLiveWatchPayload
+	_ = json.Unmarshal(wb, &offPayload)
+	if offPayload.Active || offPayload.MachineID != "m-live" {
+		t.Fatalf("expected active=false machine=m-live, got %+v", offPayload)
+	}
+}
+
+func TestMCPHubBroadcastNonBlockingWithSlowClient(t *testing.T) {
+	srv, ts := newMCPTestServer(t, "secret-nonblocking")
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	hdr := http.Header{"Authorization": []string{"Bearer test-api-key"}}
+
+	healthyWS := dialWSRecorder(t, wsBase+"/api/v1/ws", hdr)
+
+	// 模拟一个建连后从不消费数据的僵死客户端连接，持续灌满其发送缓冲区。
+	stalledConn, _, err := websocket.DefaultDialer.Dial(wsBase+"/api/v1/ws", hdr)
+	if err != nil {
+		t.Fatalf("dial stalled ws: %v", err)
+	}
+	t.Cleanup(func() { _ = stalledConn.Close() })
+
+	// 分批广播超过单连接缓冲上限的消息：每批等待健康客户端确认收到（保证其队列不满），
+	// 同时僵死连接从不读取导致其发送缓冲区溢出被异步淘汰，整个广播链路保持非阻塞。
+	const (
+		batches   = 4
+		batchSize = wsPeerSendBuffer/2 + 16
+	)
+	burstStart := time.Now()
+	seq := 0
+	for b := 0; b < batches; b++ {
+		lastSeq := seq + batchSize - 1
+		for i := 0; i < batchSize; i++ {
+			srv.Hub.Broadcast(apitypes.WSEvent{
+				Type:    apitypes.WSMCPStatusUpdated,
+				Payload: map[string]int{"seq": seq},
+			})
+			seq++
+		}
+		batchDeadline := time.Now().Add(2 * time.Second)
+		for {
+			ev, ok := healthyWS.next(time.Until(batchDeadline))
+			if !ok {
+				t.Fatalf("healthy WS stalled during burst batch %d", b)
+			}
+			if ev.Type == apitypes.WSMCPStatusUpdated {
+				if m, ok := ev.Payload.(map[string]any); ok {
+					if f, ok := m["seq"].(float64); ok && int(f) >= lastSeq {
+						break
+					}
+				}
+			}
+		}
+	}
+	if elapsed := time.Since(burstStart); elapsed > 2*time.Second {
+		t.Fatalf("expected non-blocking hub broadcast, took %v", elapsed)
+	}
+	healthyWS.drain(40 * time.Millisecond)
+
+	// 在存在慢客户端的前提下，MCP 配置写入接口仍须毫秒级返回且健康客户端正常收到推送。
+	putStart := time.Now()
+	resp := doMCPReq(t, ts, http.MethodPut, "/api/v1/mcp/upstreams/fast-svc", "test-api-key", apitypes.MCPUpstreamTemplate{
+		Transport: apitypes.MCPTransportStreamableHTTP,
+		URL:       "https://fast.example.com/mcp",
+		Enabled:   true,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT upstream failed: %d", resp.StatusCode)
+	}
+	if elapsed := time.Since(putStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("expected fast PUT response with async broadcast, took %v", elapsed)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		ev, ok := healthyWS.next(time.Until(deadline))
+		if !ok {
+			t.Fatalf("expected healthy WS to receive mcp_config_updated before timeout")
+		}
+		if ev.Type == apitypes.WSMCPConfigUpdated {
+			break
+		}
+	}
+}
+
+func TestMCPLiveRoutingWSWildcardMultiMachine(t *testing.T) {
+	_, ts := newMCPTestServer(t, "secret-live-all")
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	hdr := http.Header{"Authorization": []string{"Bearer test-api-key"}}
+
+	monA := dialWSRecorder(t, wsBase+"/api/v1/monitor/ws?machine_id=m-a", hdr)
+	monB := dialWSRecorder(t, wsBase+"/api/v1/monitor/ws?machine_id=m-b", hdr)
+	monA.drain(80 * time.Millisecond)
+	monB.drain(80 * time.Millisecond)
+
+	// 订阅全设备实时路由流（machine_id=*）-> 同时激活两台在线监测端
+	liveAll := dialWSRecorder(t, wsBase+"/api/v1/mcp/live/ws?machine_id=*&key=test-api-key", nil)
+	if snap, ok := liveAll.next(time.Second); !ok || snap.Type != apitypes.WSMCPLiveSnapshot {
+		t.Fatalf("expected initial wildcard snapshot, got ok=%v ev=%+v", ok, snap)
+	}
+	for name, rec := range map[string]*wsRecorder{"m-a": monA, "m-b": monB} {
+		ev, ok := rec.next(time.Second)
+		if !ok || ev.Type != apitypes.WSMCPLiveWatch {
+			t.Fatalf("%s expected mcp_live_watch(true), got ok=%v ev=%+v", name, ok, ev)
+		}
+	}
+
+	// 两台设备分别上报调用事件 -> 均由全设备 WS 实时转发
+	now := time.Now().UTC()
+	for _, pair := range []struct {
+		mid  string
+		rec  *wsRecorder
+		call string
+	}{
+		{"m-a", monA, "c-a"},
+		{"m-b", monB, "c-b"},
+	} {
+		frame, _ := json.Marshal(apitypes.WSEvent{
+			Type: apitypes.WSMCPLiveCall,
+			Payload: apitypes.MCPLiveCallEvent{
+				CallID:     pair.call,
+				MachineID:  pair.mid,
+				ClientKind: "antigravity",
+				UpstreamID: "context7",
+				ToolName:   "context7__query_docs",
+				Phase:      apitypes.MCPLiveCallPhaseStarted,
+				StartedAt:  now,
+				At:         now,
+			},
+		})
+		if err := pair.rec.conn.WriteMessage(websocket.TextMessage, frame); err != nil {
+			t.Fatalf("write %s frame: %v", pair.mid, err)
+		}
+		ev, ok := liveAll.next(time.Second)
+		if !ok || ev.Type != apitypes.WSMCPLiveCall {
+			t.Fatalf("expected relayed call for %s, got ok=%v ev=%+v", pair.mid, ok, ev)
+		}
+	}
+
+	// 断开全设备实时路由连接 -> 两台设备同时收到停推指令
+	_ = liveAll.conn.Close()
+	for name, rec := range map[string]*wsRecorder{"m-a": monA, "m-b": monB} {
+		ev, ok := rec.next(time.Second)
+		if !ok || ev.Type != apitypes.WSMCPLiveWatch {
+			t.Fatalf("%s expected mcp_live_watch(false), got ok=%v ev=%+v", name, ok, ev)
+		}
+		b, _ := json.Marshal(ev.Payload)
+		var p apitypes.WSMCPLiveWatchPayload
+		_ = json.Unmarshal(b, &p)
+		if p.Active {
+			t.Fatalf("%s expected active=false, got %+v", name, p)
+		}
+	}
+}

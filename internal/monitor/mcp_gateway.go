@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ynlea/agent-status/internal/mcp"
@@ -68,6 +69,13 @@ type MCPController struct {
 	syncCh            chan struct{}
 	reportCh          chan struct{}
 	immediateReportCh chan struct{}
+
+	liveWatchActive atomic.Bool
+	liveSinkMu      sync.RWMutex
+	liveSink        func(apitypes.WSEvent)
+
+	stateMu     sync.RWMutex
+	stateEngine *StateEngine
 }
 
 // NewMCPController 构建嵌入式 MCP 网关控制器，并立即尝试从本地 0600 离线快照恢复上次同步的配置。
@@ -124,11 +132,66 @@ func NewMCPController(cfg *Config, rep *Reporter, logger *slog.Logger) *MCPContr
 		OnCallRecorded: func(_ apitypes.MCPCallSummary) {
 			c.signalReport()
 		},
+		OnLiveCallEvent: func(ev apitypes.MCPLiveCallEvent) {
+			if !c.liveWatchActive.Load() {
+				return
+			}
+			if ev.MachineID == "" && c.cfg != nil {
+				ev.MachineID = c.cfg.MachineID
+				ev.MachineName = c.cfg.MachineName
+			}
+			c.emitLiveEvent(apitypes.WSEvent{
+				Type:    apitypes.WSMCPLiveCall,
+				Payload: ev,
+			})
+		},
+		AgentSessionProvider: c.agentSessionCandidates,
 		Logger: func(format string, args ...any) {
 			c.log().Info(fmt.Sprintf(format, args...))
 		},
 	})
 	return c
+}
+
+// SetStateEngine 绑定同进程的监控状态引擎，供本地 MCP 网关按会话快照与宿主 PID 做实时关联。
+func (c *MCPController) SetStateEngine(engine *StateEngine) {
+	if c == nil {
+		return
+	}
+	c.stateMu.Lock()
+	c.stateEngine = engine
+	c.stateMu.Unlock()
+}
+
+func (c *MCPController) agentSessionCandidates() []mcp.AgentSessionCandidate {
+	if c == nil {
+		return nil
+	}
+	c.stateMu.RLock()
+	engine := c.stateEngine
+	c.stateMu.RUnlock()
+	if engine == nil {
+		return nil
+	}
+	raw := engine.SnapshotLinkCandidates()
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]mcp.AgentSessionCandidate, len(raw))
+	for i, item := range raw {
+		out[i] = mcp.AgentSessionCandidate{
+			SessionID:       item.Session.SessionID,
+			Agent:           item.Session.Agent,
+			DisplayName:     item.Session.DisplayName,
+			State:           item.Session.State,
+			Cwd:             item.Session.Cwd,
+			ParentSessionID: item.Session.ParentSessionID,
+			OwnerPID:        item.OwnerPID,
+			UpdatedAt:       item.Session.UpdatedAt,
+			StartedAt:       item.Session.StartedAt,
+		}
+	}
+	return out
 }
 
 func effectiveMonitorPlatform(cfg *Config) string {
@@ -154,6 +217,65 @@ func (c *MCPController) Gateway() *mcp.Gateway {
 		return nil
 	}
 	return c.gw
+}
+
+// SetLiveSink 注册或清理监测端 WebSocket 上行实时事件发送器；断连清空时自动关闭按需推流。
+func (c *MCPController) SetLiveSink(fn func(apitypes.WSEvent)) {
+	if c == nil {
+		return
+	}
+	c.liveSinkMu.Lock()
+	c.liveSink = fn
+	c.liveSinkMu.Unlock()
+	if fn == nil {
+		c.liveWatchActive.Store(false)
+	}
+}
+
+// SetLiveWatch 按需开启或关闭实时路由事件推流；开启时立即补发当前在途调用快照。
+func (c *MCPController) SetLiveWatch(active bool) {
+	if c == nil {
+		return
+	}
+	c.liveWatchActive.Store(active)
+	if !active || c.gw == nil {
+		return
+	}
+	mid := ""
+	if c.cfg != nil {
+		mid = c.cfg.MachineID
+	}
+	inFlight := c.gw.ActiveLiveCalls()
+	for i := range inFlight {
+		if inFlight[i].MachineID == "" {
+			inFlight[i].MachineID = mid
+		}
+	}
+	c.emitLiveEvent(apitypes.WSEvent{
+		Type: apitypes.WSMCPLiveSnapshot,
+		Payload: apitypes.WSMCPLiveSnapshotPayload{
+			MachineID: mid,
+			InFlight:  inFlight,
+			At:        time.Now().UTC(),
+		},
+	})
+}
+
+// IsLiveWatchActive 返回当前是否处于实时路由按需推流态。
+func (c *MCPController) IsLiveWatchActive() bool {
+	return c != nil && c.liveWatchActive.Load()
+}
+
+func (c *MCPController) emitLiveEvent(ev apitypes.WSEvent) {
+	if c == nil {
+		return
+	}
+	c.liveSinkMu.RLock()
+	sink := c.liveSink
+	c.liveSinkMu.RUnlock()
+	if sink != nil {
+		sink(ev)
+	}
 }
 
 // DataDir 返回本机 MCP 网关数据目录。

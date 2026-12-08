@@ -212,6 +212,53 @@ func ValidateAndNormalizeMCPProject(p apitypes.MCPProject) (apitypes.MCPProject,
 	return p, nil
 }
 
+// ValidateAndNormalizeMCPProxyConfig 校验并规范化设备级网关代理策略。
+func ValidateAndNormalizeMCPProxyConfig(in *apitypes.MCPProxyConfig) (*apitypes.MCPProxyConfig, error) {
+	if in == nil {
+		return nil, nil
+	}
+	mode := apitypes.NormalizeMCPProxyMode(in.Mode)
+	if !apitypes.ValidMCPProxyMode(mode) {
+		return nil, mcpInvalidErr("invalid proxy mode %q (expected system, custom, or direct)", in.Mode)
+	}
+	rawURL := strings.TrimSpace(in.URL)
+	noProxy := strings.TrimSpace(in.NoProxy)
+
+	switch mode {
+	case apitypes.MCPProxyModeCustom:
+		if rawURL == "" {
+			return nil, mcpInvalidErr("custom proxy mode requires proxy url")
+		}
+		if !strings.Contains(rawURL, "://") {
+			rawURL = "http://" + rawURL
+		}
+		parsed, err := url.Parse(rawURL)
+		if err != nil || parsed.Host == "" {
+			return nil, mcpInvalidErr("invalid proxy url %q", in.URL)
+		}
+		switch strings.ToLower(parsed.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, mcpInvalidErr("unsupported proxy scheme %q (expected http, https, socks5, or socks5h)", parsed.Scheme)
+		}
+		return &apitypes.MCPProxyConfig{
+			Mode:    mode,
+			URL:     rawURL,
+			NoProxy: noProxy,
+		}, nil
+	case apitypes.MCPProxyModeDirect:
+		return &apitypes.MCPProxyConfig{Mode: mode}, nil
+	default:
+		if noProxy == "" {
+			return nil, nil
+		}
+		return &apitypes.MCPProxyConfig{
+			Mode:    apitypes.MCPProxyModeSystem,
+			NoProxy: noProxy,
+		}, nil
+	}
+}
+
 // ValidateAndNormalizeMCPDeviceOverride 校验单机覆写配置（强制回环监听地址与合法端口）。
 func ValidateAndNormalizeMCPDeviceOverride(o apitypes.MCPDeviceOverride) (apitypes.MCPDeviceOverride, error) {
 	o.MachineID = strings.TrimSpace(o.MachineID)
@@ -239,6 +286,14 @@ func ValidateAndNormalizeMCPDeviceOverride(o apitypes.MCPDeviceOverride) (apityp
 	o.ServerKey = strings.ToLower(strings.TrimSpace(o.ServerKey))
 	if o.ServerKey != "" && !apitypes.ValidMCPSlug(o.ServerKey) {
 		return apitypes.MCPDeviceOverride{}, mcpInvalidErr("server_key must be a valid slug")
+	}
+
+	if o.Proxy != nil {
+		p, err := ValidateAndNormalizeMCPProxyConfig(o.Proxy)
+		if err != nil {
+			return apitypes.MCPDeviceOverride{}, err
+		}
+		o.Proxy = p
 	}
 
 	if len(o.ProjectRoots) > 0 {
@@ -853,6 +908,10 @@ func cloneMCPDeviceOverride(in apitypes.MCPDeviceOverride) apitypes.MCPDeviceOve
 	if in.ListenPort != nil {
 		v := *in.ListenPort
 		cp.ListenPort = &v
+	}
+	if in.Proxy != nil {
+		p := *in.Proxy
+		cp.Proxy = &p
 	}
 	if len(in.UpstreamOverrides) > 0 {
 		cp.UpstreamOverrides = make(map[string]apitypes.MCPUpstreamOverride, len(in.UpstreamOverrides))

@@ -192,7 +192,8 @@ func (p *UpstreamPool) GetOrConnect(
 	if ru.Scope != apitypes.MCPScopeGlobal || ru.Def.EffectiveShareScope() != apitypes.MCPShareScopeGlobal {
 		projectRoot = cfg.ProjectRootFor(proj)
 	}
-	runtimeFP := RuntimeFingerprint(ru.Def, projectRoot)
+	proxyFP := cfg.EffectiveProxy.Fingerprint()
+	runtimeFP := RuntimeFingerprint(ru.Def, projectRoot, proxyFP)
 	key := BuildInstanceKey(ru, proj, sessionID)
 	keyStr := key.String()
 
@@ -277,6 +278,7 @@ func (p *UpstreamPool) GetOrConnect(
 				Cwd:       ResolveStdioCwd(expanded.Cwd, projectRoot),
 				StopGrace: time.Duration(apitypes.MCPDefaultManagedStopGraceSec) * time.Second,
 				Logs:      p.logs,
+				Proxy:     cfg.EffectiveProxy,
 			})
 		}
 	case apitypes.MCPTransportStreamableHTTP:
@@ -284,12 +286,14 @@ func (p *UpstreamPool) GetOrConnect(
 			URL:            expanded.URL,
 			Headers:        expanded.Headers,
 			ConnectTimeout: connectTimeout,
+			ProxyFunc:      BuildHTTPProxyFunc(cfg.EffectiveProxy),
 		})
 	case apitypes.MCPTransportSSE:
 		tr, err = newSSEClientTransport(sseTransportConfig{
 			URL:            expanded.URL,
 			Headers:        expanded.Headers,
 			ConnectTimeout: connectTimeout,
+			ProxyFunc:      BuildHTTPProxyFunc(cfg.EffectiveProxy),
 		})
 	default:
 		err = fmt.Errorf("unsupported transport %q for upstream %s", ru.Def.Transport, ru.ServiceID)
@@ -794,7 +798,7 @@ func (p *UpstreamPool) ReconcileConfig(cfg *EffectiveConfig) {
 		if proj == "" && ru.Scope != apitypes.MCPScopeGlobal {
 			proj = ru.Scope
 		}
-		fp := RuntimeFingerprint(ru.Def, cfg.ProjectRootFor(proj))
+		fp := RuntimeFingerprint(ru.Def, cfg.ProjectRootFor(proj), cfg.EffectiveProxy.Fingerprint())
 		if inst.runtimeFP != fp {
 			victims = append(victims, inst)
 			delete(p.instances, k)
@@ -818,8 +822,21 @@ func (p *UpstreamPool) ReconcileConfig(cfg *EffectiveConfig) {
 	}
 	p.mu.Unlock()
 
-	for _, inst := range victims {
-		_ = inst.client.Close()
+	if len(victims) == 1 {
+		_ = victims[0].client.Close()
+		return
+	}
+	if len(victims) > 1 {
+		var wg sync.WaitGroup
+		for _, inst := range victims {
+			cur := inst
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = cur.client.Close()
+			}()
+		}
+		wg.Wait()
 	}
 }
 

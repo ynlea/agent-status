@@ -39,6 +39,8 @@ const (
 	CommandTypeMCPSleepService     = "mcp_sleep_service"
 	CommandTypeMCPSleepAllServices = "mcp_sleep_all_services"
 	CommandTypeMCPFlushPrefixCache = "mcp_flush_prefix_cache"
+	CommandTypeMCPDetectProxy      = "mcp_detect_proxy"
+	CommandTypeMCPTestProxy        = "mcp_test_proxy"
 
 	CommandStatusQueued     = "queued"
 	CommandStatusRunning    = "running"
@@ -76,7 +78,8 @@ func ValidMonitorCommandType(t string) bool {
 		CommandTypeMCPReplayCall, CommandTypeMCPGetCallDetail,
 		CommandTypeMCPGetServiceLogs, CommandTypeMCPClearServiceLogs,
 		CommandTypeMCPWakeService, CommandTypeMCPSleepService,
-		CommandTypeMCPSleepAllServices, CommandTypeMCPFlushPrefixCache:
+		CommandTypeMCPSleepAllServices, CommandTypeMCPFlushPrefixCache,
+		CommandTypeMCPDetectProxy, CommandTypeMCPTestProxy:
 		return true
 	default:
 		return false

@@ -1,12 +1,15 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/mcp_models.dart';
+import '../../../domain/mcp_snippet_parser.dart';
 import '../../../theme/qingya_theme.dart';
+import '../common/dashboard_card.dart';
 import '../common/glass_surface.dart';
 import 'mcp_common_widgets.dart';
 
@@ -186,13 +189,13 @@ class _McpSettingsEditorState extends State<_McpSettingsEditor> {
             ],
           ),
           const SizedBox(height: 12),
-          SwitchListTile.adaptive(
+          SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('新接入设备默认启用本地网关', style: TextStyle(fontSize: 13.5)),
             value: _defaultEnabled,
             onChanged: (v) => setState(() => _defaultEnabled = v),
           ),
-          SwitchListTile.adaptive(
+          SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('前缀缓存保护（冻结活跃会话工具列表）', style: TextStyle(fontSize: 13.5)),
             subtitle: const Text(
@@ -202,7 +205,7 @@ class _McpSettingsEditorState extends State<_McpSettingsEditor> {
             value: _freezeTools,
             onChanged: (v) => setState(() => _freezeTools = v),
           ),
-          SwitchListTile.adaptive(
+          SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('本机留存脱敏调用明细（支持按需查看与重放）', style: TextStyle(fontSize: 13.5)),
             value: _recordPayloads,
@@ -234,33 +237,56 @@ class _McpSettingsEditorState extends State<_McpSettingsEditor> {
   }
 }
 
-/// 桌面端上游服务模板编辑器（支持全局模板、项目模板与单机本地服务，含无 Docker 本地托管进程配置）。
+/// 桌面端上游服务模板编辑器（简洁无冗余嵌套表单 + 类 CC-Switch 表单/JSON 双向编辑与多格式粘贴识别）。
 Future<MCPUpstreamTemplate?> showMcpUpstreamEditorSheet(
   BuildContext context, {
   MCPUpstreamTemplate? initial,
   String scope = kMCPScopeGlobal,
-  String sheetTitle = '编辑上游服务模板',
+  String? machineName,
+  bool allowScopeToggle = false,
+  String sheetTitle = '编辑工具服务',
 }) {
   return showQingyaAdaptiveSheet<MCPUpstreamTemplate>(
     context: context,
-    desktopMaxWidth: 620,
+    desktopMaxWidth: 600,
+    mobileHeightFactor: 0.90,
     builder: (ctx) => _McpUpstreamEditor(
       initial: initial,
       scope: scope,
+      machineName: machineName,
+      allowScopeToggle: allowScopeToggle,
       sheetTitle: sheetTitle,
     ),
   );
+}
+
+class _KvEntryControllers {
+  _KvEntryControllers({String key = '', String value = ''})
+      : keyCtrl = TextEditingController(text: key),
+        valueCtrl = TextEditingController(text: value);
+
+  final TextEditingController keyCtrl;
+  final TextEditingController valueCtrl;
+
+  void dispose() {
+    keyCtrl.dispose();
+    valueCtrl.dispose();
+  }
 }
 
 class _McpUpstreamEditor extends StatefulWidget {
   const _McpUpstreamEditor({
     this.initial,
     required this.scope,
+    this.machineName,
+    this.allowScopeToggle = false,
     required this.sheetTitle,
   });
 
   final MCPUpstreamTemplate? initial;
   final String scope;
+  final String? machineName;
+  final bool allowScopeToggle;
   final String sheetTitle;
 
   @override
@@ -269,24 +295,24 @@ class _McpUpstreamEditor extends StatefulWidget {
 
 class _McpUpstreamEditorState extends State<_McpUpstreamEditor> {
   late final _idCtrl = TextEditingController(text: widget.initial?.id ?? '');
-  late final _titleCtrl = TextEditingController(text: widget.initial?.title ?? '');
-  late final _descCtrl = TextEditingController(text: widget.initial?.description ?? '');
-  late String _transport = widget.initial?.transport ?? kMCPTransportStreamableHTTP;
+  late final _titleCtrl =
+      TextEditingController(text: widget.initial?.title ?? '');
+  late final _descCtrl =
+      TextEditingController(text: widget.initial?.description ?? '');
+  late String _scope = widget.scope;
+  late String _transport =
+      widget.initial?.transport ?? kMCPTransportStreamableHTTP;
   late String _shareScope = widget.initial?.shareScope ?? '';
-  late String _sleepPolicy = widget.initial?.sleepPolicy ?? kMCPSleepPolicyOnDemand;
+  late String _sleepPolicy =
+      widget.initial?.sleepPolicy ?? kMCPSleepPolicyOnDemand;
   late bool _enabled = widget.initial?.enabled ?? true;
   late final _urlCtrl = TextEditingController(text: widget.initial?.url ?? '');
-  late final _cmdCtrl = TextEditingController(text: widget.initial?.command ?? '');
+  late final _cmdCtrl =
+      TextEditingController(text: widget.initial?.command ?? '');
   late final _argsCtrl = TextEditingController(
     text: (widget.initial?.args ?? const []).join(' '),
   );
   late final _cwdCtrl = TextEditingController(text: widget.initial?.cwd ?? '');
-  late final _envCtrl = TextEditingController(
-    text: formatKeyValueLines(widget.initial?.env ?? const {}),
-  );
-  late final _headersCtrl = TextEditingController(
-    text: formatKeyValueLines(widget.initial?.headers ?? const {}),
-  );
   late final _allowCtrl = TextEditingController(
     text: (widget.initial?.tools.allow ?? const []).join(', '),
   );
@@ -299,6 +325,16 @@ class _McpUpstreamEditorState extends State<_McpUpstreamEditor> {
   late final _idleSleepCtrl = TextEditingController(
     text: widget.initial?.idleSleepSec?.toString() ?? '',
   );
+
+  // 结构化键值对行（请求头 & 环境变量）
+  late final List<_KvEntryControllers> _headerRows = [
+    for (final e in (widget.initial?.headers ?? const <String, String>{}).entries)
+      _KvEntryControllers(key: e.key, value: e.value),
+  ];
+  late final List<_KvEntryControllers> _envRows = [
+    for (final e in (widget.initial?.env ?? const <String, String>{}).entries)
+      _KvEntryControllers(key: e.key, value: e.value),
+  ];
 
   // 本地托管进程配置（不含 Docker）
   late bool _managedEnabled = widget.initial?.managed?.enabled == true;
@@ -316,7 +352,35 @@ class _McpUpstreamEditorState extends State<_McpUpstreamEditor> {
   late final _managedReadyCtrl =
       TextEditingController(text: widget.initial?.managed?.readyUrl ?? '');
 
+  // 双模式编辑：false = 表单模式，true = JSON / 粘贴识别模式（类 CC-Switch 双向同步）
+  bool _jsonMode = false;
+  final _snippetCtrl = TextEditingController();
+  McpSnippetParseResult? _snippetParse;
+  int _selectedCandidateIndex = 0;
+  String? _quickNotice;
+
+  bool _idManuallyEdited = false;
+  late bool _showAdvanced = _hasCustomAdvancedConfig(widget.initial);
   String? _error;
+
+  static bool _hasCustomAdvancedConfig(MCPUpstreamTemplate? init) {
+    if (init == null) return false;
+    return init.description.isNotEmpty ||
+        init.shareScope.isNotEmpty ||
+        (init.sleepPolicy.isNotEmpty &&
+            init.sleepPolicy != kMCPSleepPolicyOnDemand) ||
+        init.idleSleepSec != null ||
+        init.managed?.enabled == true ||
+        init.tools.allow.isNotEmpty ||
+        init.tools.deny.isNotEmpty ||
+        init.agents.only.isNotEmpty;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _idManuallyEdited = widget.initial != null;
+  }
 
   @override
   void dispose() {
@@ -327,8 +391,6 @@ class _McpUpstreamEditorState extends State<_McpUpstreamEditor> {
     _cmdCtrl.dispose();
     _argsCtrl.dispose();
     _cwdCtrl.dispose();
-    _envCtrl.dispose();
-    _headersCtrl.dispose();
     _allowCtrl.dispose();
     _denyCtrl.dispose();
     _agentsCtrl.dispose();
@@ -337,7 +399,39 @@ class _McpUpstreamEditorState extends State<_McpUpstreamEditor> {
     _managedArgsCtrl.dispose();
     _managedCwdCtrl.dispose();
     _managedReadyCtrl.dispose();
+    _snippetCtrl.dispose();
+    for (final row in _headerRows) {
+      row.dispose();
+    }
+    for (final row in _envRows) {
+      row.dispose();
+    }
     super.dispose();
+  }
+
+  Map<String, String> _collectKv(List<_KvEntryControllers> rows) {
+    final map = <String, String>{};
+    for (final row in rows) {
+      final k = row.keyCtrl.text.trim();
+      if (k.isEmpty) continue;
+      map[k] = row.valueCtrl.text.trim();
+    }
+    return map;
+  }
+
+  void _replaceKvRows(
+    List<_KvEntryControllers> target,
+    Map<String, String> source,
+  ) {
+    for (final r in target) {
+      r.dispose();
+    }
+    target
+      ..clear()
+      ..addAll([
+        for (final e in source.entries)
+          _KvEntryControllers(key: e.key, value: e.value),
+      ]);
   }
 
   List<String> _splitCsv(String raw) => raw
@@ -346,28 +440,236 @@ class _McpUpstreamEditorState extends State<_McpUpstreamEditor> {
       .where((e) => e.isNotEmpty)
       .toList();
 
-  List<String> _splitArgs(String raw) => raw
-      .trim()
-      .split(RegExp(r'\s+'))
-      .where((e) => e.isNotEmpty)
-      .toList();
+  List<String> _splitArgs(String raw) => splitShellCommand(raw);
+
+  void _onTitleChanged(String value) {
+    if (widget.initial == null && !_idManuallyEdited) {
+      final derived = slugifyMcpId(value);
+      if (derived.isNotEmpty) {
+        _idCtrl.text = derived;
+      }
+    }
+    setState(() {});
+  }
+
+  /// 在启动命令框中直接粘贴完整命令行（如 `npx -y @upstash/context7-mcp`）时自动拆分参数。
+  void _onCommandChanged(String value) {
+    if (value.contains(' ') && _argsCtrl.text.trim().isEmpty) {
+      final parts = splitShellCommand(value);
+      if (parts.length > 1) {
+        _cmdCtrl.text = parts.first;
+        _cmdCtrl.selection =
+            TextSelection.collapsed(offset: _cmdCtrl.text.length);
+        _argsCtrl.text = parts.sublist(1).join(' ');
+        if (widget.initial == null && _idCtrl.text.trim().isEmpty) {
+          final parsed = parseMcpServiceSnippets(value);
+          if (parsed.ok && parsed.items.first.id.isNotEmpty) {
+            _idCtrl.text = parsed.items.first.id;
+            if (_titleCtrl.text.trim().isEmpty) {
+              _titleCtrl.text = parsed.items.first.title;
+            }
+          }
+        }
+      }
+    }
+    setState(() {});
+  }
+
+  bool get _hasFormDraft =>
+      _urlCtrl.text.trim().isNotEmpty || _cmdCtrl.text.trim().isNotEmpty;
+
+  void _switchMode(bool toJson) {
+    if (_jsonMode == toJson) return;
+    if (toJson) {
+      if (_hasFormDraft) {
+        final formatted = formatMcpServiceAsJson(
+          id: _idCtrl.text.trim(),
+          transport: _transport,
+          url: _urlCtrl.text.trim(),
+          headers: _collectKv(_headerRows),
+          command: _cmdCtrl.text.trim(),
+          args: _splitArgs(_argsCtrl.text),
+          cwd: _cwdCtrl.text.trim(),
+          env: _collectKv(_envRows),
+        );
+        _snippetCtrl.text = formatted;
+        _snippetParse = parseMcpServiceSnippets(formatted);
+        _selectedCandidateIndex = 0;
+      } else if (_snippetCtrl.text.trim().isNotEmpty) {
+        _snippetParse = parseMcpServiceSnippets(_snippetCtrl.text);
+      }
+      setState(() {
+        _jsonMode = true;
+        _error = null;
+      });
+    } else {
+      // 切回表单时，若粘贴区已有可识别内容则自动同步到表单
+      if (_snippetCtrl.text.trim().isNotEmpty) {
+        final res = parseMcpServiceSnippets(_snippetCtrl.text);
+        if (res.ok) {
+          final idx = _selectedCandidateIndex.clamp(0, res.items.length - 1);
+          _applyParsedCandidate(res.items[idx], switchToForm: true);
+          return;
+        }
+      }
+      setState(() {
+        _jsonMode = false;
+        _error = null;
+      });
+    }
+  }
+
+  void _onSnippetChanged(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      setState(() {
+        _snippetParse = null;
+        _selectedCandidateIndex = 0;
+        _error = null;
+      });
+      return;
+    }
+    final res = parseMcpServiceSnippets(trimmed);
+    setState(() {
+      _snippetParse = res;
+      _selectedCandidateIndex = 0;
+      _error = null;
+    });
+  }
+
+  Future<void> _pasteFromClipboard({required bool autoFillForm}) async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final raw = data?.text?.trim() ?? '';
+    if (!mounted) return;
+    if (raw.isEmpty) {
+      setState(() => _error = '剪贴板里暂时没有可识别的文本');
+      return;
+    }
+    _snippetCtrl.text = raw;
+    final res = parseMcpServiceSnippets(raw);
+    if (!res.ok) {
+      setState(() {
+        _jsonMode = true;
+        _snippetParse = res;
+        _error = res.error;
+      });
+      return;
+    }
+    if (autoFillForm && res.items.length == 1) {
+      _applyParsedCandidate(res.items.first, switchToForm: true);
+    } else {
+      setState(() {
+        _jsonMode = true;
+        _snippetParse = res;
+        _selectedCandidateIndex = 0;
+        _error = null;
+      });
+    }
+  }
+
+  void _formatSnippetJson() {
+    final res = parseMcpServiceSnippets(_snippetCtrl.text);
+    if (!res.ok) {
+      setState(() => _error = res.error);
+      return;
+    }
+    final idx = _selectedCandidateIndex.clamp(0, res.items.length - 1);
+    final item = res.items[idx];
+    final formatted = formatMcpServiceAsJson(
+      id: item.id,
+      transport: item.transport,
+      url: item.url,
+      headers: item.headers,
+      command: item.command,
+      args: item.args,
+      cwd: item.cwd,
+      env: item.env,
+    );
+    _snippetCtrl.text = formatted;
+    setState(() {
+      _snippetParse = parseMcpServiceSnippets(formatted);
+      _selectedCandidateIndex = 0;
+      _error = null;
+    });
+  }
+
+  void _applyParsedCandidate(
+    ParsedMcpServiceSnippet item, {
+    required bool switchToForm,
+  }) {
+    setState(() {
+      _error = null;
+      if (item.title.isNotEmpty) {
+        _titleCtrl.text = item.title;
+      }
+      if (widget.initial == null && item.id.isNotEmpty) {
+        _idCtrl.text = item.id;
+        _idManuallyEdited = true;
+      }
+      _transport = item.transport;
+      if (item.transport == kMCPTransportStdio) {
+        _cmdCtrl.text = item.command;
+        _argsCtrl.text = item.args.join(' ');
+        _cwdCtrl.text = item.cwd;
+        _replaceKvRows(_envRows, item.env);
+      } else {
+        _urlCtrl.text = item.url;
+        _replaceKvRows(_headerRows, item.headers);
+      }
+      if (switchToForm) {
+        _jsonMode = false;
+      }
+      _quickNotice =
+          '已从 ${item.sourceFormat} 自动填入「${item.id.isNotEmpty ? item.id : item.title}」，核对后即可保存';
+    });
+  }
 
   void _submit() {
+    // 支持在 JSON / 粘贴模式下直接点「保存服务」，免去多余切换步骤
+    if (_jsonMode) {
+      final res = parseMcpServiceSnippets(_snippetCtrl.text);
+      if (!res.ok) {
+        setState(() => _error = res.error ?? '请先粘贴有效的配置内容');
+        return;
+      }
+      final idx = _selectedCandidateIndex.clamp(0, res.items.length - 1);
+      final item = res.items[idx];
+      if (widget.initial == null && item.id.isNotEmpty) {
+        _idCtrl.text = item.id;
+      }
+      if (item.title.isNotEmpty && _titleCtrl.text.trim().isEmpty) {
+        _titleCtrl.text = item.title;
+      }
+      _transport = item.transport;
+      if (item.transport == kMCPTransportStdio) {
+        _cmdCtrl.text = item.command;
+        _argsCtrl.text = item.args.join(' ');
+        _cwdCtrl.text = item.cwd;
+        _replaceKvRows(_envRows, item.env);
+      } else {
+        _urlCtrl.text = item.url;
+        _replaceKvRows(_headerRows, item.headers);
+      }
+    }
+
     final id = _idCtrl.text.trim().toLowerCase();
     if (!validMcpSlug(id)) {
-      setState(() => _error = '服务标识需以小写字母或数字开头，仅支持 a-z、0-9、-、_');
+      setState(() {
+        _jsonMode = false;
+        _error = '服务标识需以小写字母或数字开头，仅支持 a-z、0-9、-、_';
+      });
       return;
     }
     if (_transport == kMCPTransportStdio && _cmdCtrl.text.trim().isEmpty) {
-      setState(() => _error = 'stdio 传输必须填写启动命令');
+      setState(() => _error = 'STDIO 模式必须填写启动命令');
       return;
     }
     if (_transport != kMCPTransportStdio && _urlCtrl.text.trim().isEmpty) {
-      setState(() => _error = 'HTTP / SSE 传输必须填写服务端点 URL');
+      setState(() => _error = '远程模式必须填写端点地址');
       return;
     }
     if (_managedEnabled && _managedCmdCtrl.text.trim().isEmpty) {
-      setState(() => _error = '已启用本地托管进程，请填写托管进程启动命令');
+      setState(() => _error = '已启用本机托管进程，请填写启动命令');
       return;
     }
     final idleSec = int.tryParse(_idleSleepCtrl.text.trim());
@@ -375,7 +677,7 @@ class _McpUpstreamEditorState extends State<_McpUpstreamEditor> {
     Navigator.of(context).pop(
       MCPUpstreamTemplate(
         id: id,
-        scope: widget.scope,
+        scope: _scope,
         title: _titleCtrl.text.trim(),
         description: _descCtrl.text.trim(),
         icon: widget.initial?.icon ?? '',
@@ -383,9 +685,9 @@ class _McpUpstreamEditorState extends State<_McpUpstreamEditor> {
         command: _cmdCtrl.text.trim(),
         args: _splitArgs(_argsCtrl.text),
         cwd: _cwdCtrl.text.trim(),
-        env: parseKeyValueLines(_envCtrl.text),
+        env: _collectKv(_envRows),
         url: _urlCtrl.text.trim(),
-        headers: parseKeyValueLines(_headersCtrl.text),
+        headers: _collectKv(_headerRows),
         shareScope: _shareScope,
         tools: MCPToolFilterRules(
           allow: _splitCsv(_allowCtrl.text),
@@ -414,302 +716,1235 @@ class _McpUpstreamEditorState extends State<_McpUpstreamEditor> {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final isNew = widget.initial == null;
-    final isStdio = _transport == kMCPTransportStdio;
+    final previewIcon = mcpServiceSemanticIcon(
+      _idCtrl.text.trim(),
+      _titleCtrl.text.trim(),
+      _transport,
+    );
 
     return Material(
       type: MaterialType.transparency,
-      child: SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            widget.sheetTitle,
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: c.textPrimary,
-            ),
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _idCtrl,
-                  enabled: isNew,
-                  decoration: const InputDecoration(
-                    labelText: '服务标识 (slug)',
-                    hintText: 'context7',
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: TextField(
-                  controller: _titleCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '展示名称',
-                    hintText: 'Context7 文档库',
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _descCtrl,
-            decoration: const InputDecoration(labelText: '简介说明（可选）'),
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: DropdownButtonFormField<String>(
-                  isExpanded: true,
-                  initialValue: _transport,
-                  decoration: const InputDecoration(labelText: '传输协议'),
-                  items: const [
-                    DropdownMenuItem(
-                      value: kMCPTransportStreamableHTTP,
-                      child: Text('Streamable HTTP'),
+        // 1. 精简顶栏：服务语义标 + 标题 + 表单 / JSON 双向切换 + 关闭
+          Padding(
+            padding: const EdgeInsets.fromLTRB(22, 18, 14, 14),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final narrow = constraints.maxWidth < 440;
+                return Row(
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Icon(previewIcon, size: 17, color: c.textPrimary),
                     ),
-                    DropdownMenuItem(value: kMCPTransportSSE, child: Text('SSE')),
-                    DropdownMenuItem(value: kMCPTransportStdio, child: Text('stdio 本地进程')),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            widget.sheetTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w700,
+                              color: c.textPrimary,
+                              letterSpacing: -0.2,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            isNew ? '手填或直接粘贴配置片段均可接入' : '保存后自动同步至在线设备',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    SegmentedToggle<bool>(
+                      compact: true,
+                      value: _jsonMode,
+                      options: [
+                        const (false, '表单'),
+                        (true, narrow ? 'JSON' : 'JSON / 粘贴'),
+                      ],
+                      onChanged: _switchMode,
+                    ),
+                    const SizedBox(width: 4),
+                    IconButton(
+                      tooltip: '关闭',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 19,
+                        color: c.textSecondary,
+                      ),
+                    ),
                   ],
-                  onChanged: (v) {
-                    if (v != null) setState(() => _transport = v);
-                  },
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: DropdownButtonFormField<String>(
-                  isExpanded: true,
-                  initialValue: _shareScope,
-                  decoration: const InputDecoration(labelText: '实例复用粒度'),
-                  items: const [
-                    DropdownMenuItem(value: '', child: Text('自动默认')),
-                    DropdownMenuItem(value: kMCPShareScopeGlobal, child: Text('全局复用')),
-                    DropdownMenuItem(value: kMCPShareScopeProject, child: Text('按项目复用')),
-                    DropdownMenuItem(value: kMCPShareScopeSession, child: Text('按会话隔离')),
+                );
+              },
+            ),
+          ),
+          Divider(height: 1, color: c.divider),
+
+          // 2. 主体内容：表单模式 / JSON 粘贴识别模式
+          Flexible(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(22, 16, 22, 18),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (_jsonMode)
+                    _buildJsonPasteView(c)
+                  else
+                    _buildFormView(c, isNew),
+                  if (_error != null) ...[
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 9,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.confirmSoft,
+                        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.error_outline_rounded,
+                            size: 15,
+                            color: c.confirm,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _error!,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: c.confirm,
+                                height: 1.35,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ],
-                  onChanged: (v) => setState(() => _shareScope = v ?? ''),
-                ),
+                ],
               ),
-            ],
+            ),
           ),
-          const SizedBox(height: 12),
-          if (isStdio) ...[
-            TextField(
-              controller: _cmdCtrl,
-              decoration: const InputDecoration(
-                labelText: '启动命令',
-                hintText: 'npx / uvx / python3 / 二进制路径',
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _argsCtrl,
-              decoration: const InputDecoration(
-                labelText: '命令行参数（空格分隔）',
-                hintText: '-y @modelcontextprotocol/server-filesystem \${PROJECT_ROOT}',
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _cwdCtrl,
-              decoration: const InputDecoration(
-                labelText: '工作目录（可选，支持 \${PROJECT_ROOT}）',
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _envCtrl,
-              maxLines: 3,
-              style: qingyaMonoStyle(size: 12, color: c.textPrimary),
-              decoration: const InputDecoration(
-                labelText: '环境变量（每行 KEY=VALUE，支持 \${secret:NAME}）',
-                hintText: 'API_KEY=\${secret:MY_KEY}',
-              ),
-            ),
-          ] else ...[
-            TextField(
-              controller: _urlCtrl,
-              decoration: const InputDecoration(
-                labelText: '端点 URL',
-                hintText: 'https://mcp.example.com/mcp',
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _headersCtrl,
-              maxLines: 3,
-              style: qingyaMonoStyle(size: 12, color: c.textPrimary),
-              decoration: const InputDecoration(
-                labelText: '请求头（每行 KEY=VALUE，支持 \${secret:NAME}）',
-                hintText: 'Authorization=Bearer \${secret:CONTEXT7_API_KEY}',
-              ),
-            ),
-          ],
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: DropdownButtonFormField<String>(
-                  isExpanded: true,
-                  initialValue: _sleepPolicy.isEmpty
-                      ? kMCPSleepPolicyOnDemand
-                      : _sleepPolicy,
-                  decoration: const InputDecoration(labelText: '休眠策略'),
-                  items: const [
-                    DropdownMenuItem(value: kMCPSleepPolicyOnDemand, child: Text('按需唤醒')),
-                    DropdownMenuItem(value: kMCPSleepPolicyAlwaysOn, child: Text('常驻运行')),
-                    DropdownMenuItem(value: kMCPSleepPolicyManual, child: Text('手动启停')),
-                  ],
-                  onChanged: (v) {
-                    if (v != null) setState(() => _sleepPolicy = v);
-                  },
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: TextField(
-                  controller: _idleSleepCtrl,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: '空闲休眠秒数',
-                    hintText: '默认 600，0 关闭',
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          SwitchListTile.adaptive(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('启用本机托管子进程（binary / python / node / script）', style: TextStyle(fontSize: 13)),
-            subtitle: const Text('支持按需拉起、健康探测、RSS 内存采集与一键休眠（不含 Docker）', style: TextStyle(fontSize: 11.5)),
-            value: _managedEnabled,
-            onChanged: (v) => setState(() => _managedEnabled = v),
-          ),
-          if (_managedEnabled) ...[
-            const SizedBox(height: 8),
-            Row(
+
+          // 3. 简洁底栏：启用开关 + 取消 / 保存服务
+          Divider(height: 1, color: c.divider),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 11, 20, 14),
+            child: Row(
               children: [
-                Expanded(
-                  child: DropdownButtonFormField<String>(
-                    isExpanded: true,
-                    initialValue: _managedRuntime,
-                    decoration: const InputDecoration(labelText: '托管运行时'),
-                    items: const [
-                      DropdownMenuItem(value: kMCPManagedRuntimeBinary, child: Text('binary 二进制')),
-                      DropdownMenuItem(value: kMCPManagedRuntimePython, child: Text('python')),
-                      DropdownMenuItem(value: kMCPManagedRuntimeNode, child: Text('node')),
-                      DropdownMenuItem(value: kMCPManagedRuntimeScript, child: Text('script 脚本')),
-                    ],
-                    onChanged: (v) {
-                      if (v != null) setState(() => _managedRuntime = v);
-                    },
+                Transform.scale(
+                  scale: 0.88,
+                  alignment: Alignment.centerLeft,
+                  child: Switch(
+                    value: _enabled,
+                    onChanged: (v) => setState(() => _enabled = v),
                   ),
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: TextField(
-                    controller: _managedCmdCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '托管启动命令',
-                      hintText: 'python3',
+                const SizedBox(width: 4),
+                Text(
+                  _enabled ? '保存后启用' : '先停用',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: _enabled ? c.textSecondary : c.textTertiary,
+                  ),
+                ),
+                const Spacer(),
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  style: TextButton.styleFrom(
+                    foregroundColor: c.textSecondary,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
                     ),
                   ),
+                  child: const Text('取消'),
+                ),
+                const SizedBox(width: 8),
+                McpSoftActionButton(
+                  label: '保存服务',
+                  primary: true,
+                  onTap: _submit,
                 ),
               ],
             ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _managedArgsCtrl,
-              decoration: const InputDecoration(labelText: '托管进程参数（空格分隔）'),
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _managedCwdCtrl,
-                    decoration: const InputDecoration(labelText: '托管工作目录'),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: TextField(
-                    controller: _managedReadyCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '就绪探测 URL',
-                      hintText: 'http://127.0.0.1:19801/health',
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ],
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _allowCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '工具白名单（逗号分隔）',
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: TextField(
-                  controller: _denyCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '工具黑名单（逗号分隔）',
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _agentsCtrl,
-            decoration: const InputDecoration(
-              labelText: '可见客户端限制（逗号分隔，空表示全部可见）',
-              hintText: 'claude-code, codex',
-            ),
-          ),
-          SwitchListTile.adaptive(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('启用此服务', style: TextStyle(fontSize: 13.5)),
-            value: _enabled,
-            onChanged: (v) => setState(() => _enabled = v),
-          ),
-          if (_error != null) ...[
-            const SizedBox(height: 6),
-            Text(_error!, style: TextStyle(fontSize: 12, color: c.confirm)),
-          ],
-          const SizedBox(height: 14),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('取消'),
-              ),
-              const SizedBox(width: 8),
-              FilledButton(
-                onPressed: _submit,
-                child: const Text('保存服务'),
-              ),
-            ],
           ),
         ],
       ),
+    );
+  }
+
+  /// 模式 A：无冗余嵌套边框、静态顶标签的简洁可视化表单。
+  Widget _buildFormView(QingyaPalette c, bool isNew) {
+    final isStdio = _transport == kMCPTransportStdio;
+    final advancedSummary = [
+      mcpSleepPolicyLabel(_sleepPolicy),
+      if (_shareScope.isNotEmpty) mcpShareScopeLabel(_shareScope),
+      if (_managedEnabled) '托管进程',
+      if (_allowCtrl.text.trim().isNotEmpty ||
+          _denyCtrl.text.trim().isNotEmpty ||
+          _agentsCtrl.text.trim().isNotEmpty)
+        '已设过滤',
+    ].join(' · ');
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 顶部单行快捷粘贴条（新建时展示：一键剪贴板识别或切入粘贴区）
+        if (isNew) ...[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: _quickNotice != null
+                  ? c.doneSoft
+                  : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.55 : 0.72),
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  _quickNotice != null
+                      ? Icons.check_circle_outline_rounded
+                      : Icons.content_paste_go_rounded,
+                  size: 15,
+                  color: _quickNotice != null ? c.done : c.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _quickNotice ?? '支持粘贴 JSON / TOML / npx 命令自动识别',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color:
+                          _quickNotice != null ? c.done : c.textSecondary,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                _InlineGhostPill(
+                  label: '剪贴板识别',
+                  onTap: () => unawaited(_pasteFromClipboard(autoFillForm: true)),
+                ),
+                const SizedBox(width: 6),
+                _InlineGhostPill(
+                  label: '粘贴片段',
+                  onTap: () => _switchMode(true),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+        ],
+
+        // 传输协议（HTTP / SSE / STDIO 一键直切）+ 适用范围
+        Wrap(
+          spacing: 12,
+          runSpacing: 10,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            SegmentedToggle<String>(
+              compact: true,
+              value: _transport,
+              options: const [
+                (kMCPTransportStreamableHTTP, 'HTTP'),
+                (kMCPTransportSSE, 'SSE'),
+                (kMCPTransportStdio, 'STDIO'),
+              ],
+              onChanged: (next) => setState(() {
+                _transport = next;
+                _error = null;
+              }),
+            ),
+            if (isNew && widget.allowScopeToggle)
+              SegmentedToggle<String>(
+                compact: true,
+                value: _scope.isEmpty ? '' : kMCPScopeGlobal,
+                options: [
+                  const (kMCPScopeGlobal, '全设备'),
+                  (
+                    '',
+                    widget.machineName != null &&
+                            widget.machineName!.isNotEmpty
+                        ? '仅 ${widget.machineName}'
+                        : '仅此设备',
+                  ),
+                ],
+                onChanged: (nextScope) => setState(() => _scope = nextScope),
+              ),
+          ],
+        ),
+        const SizedBox(height: 16),
+
+        // 服务名称 + 服务标识
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: _CleanFormField(
+                label: '服务名称',
+                controller: _titleCtrl,
+                hintText: '如 Context7 文档库',
+                onChanged: _onTitleChanged,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: _CleanFormField(
+                label: '服务标识',
+                trailingHint: isNew ? '自动生成' : '不可更改',
+                controller: _idCtrl,
+                enabled: isNew,
+                monospace: true,
+                hintText: 'context7',
+                onChanged: (_) {
+                  _idManuallyEdited = true;
+                  setState(() {});
+                },
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+
+        // 连接信息（直接平铺在面板上，不再嵌套灰底边框盒）
+        if (isStdio) ...[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                flex: 2,
+                child: _CleanFormField(
+                  label: '启动命令',
+                  controller: _cmdCtrl,
+                  monospace: true,
+                  hintText: 'npx / uvx / python3',
+                  onChanged: _onCommandChanged,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                flex: 3,
+                child: _CleanFormField(
+                  label: '启动参数',
+                  controller: _argsCtrl,
+                  monospace: true,
+                  hintText: '-y @upstash/context7-mcp',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          _CleanFormField(
+            label: '工作目录',
+            trailingHint: '可选，支持 \${PROJECT_ROOT}',
+            controller: _cwdCtrl,
+            monospace: true,
+            hintText: '留空默认当前目录',
+          ),
+          const SizedBox(height: 14),
+          _CleanKvRowsEditor(
+            label: '环境变量',
+            hint: '支持 \${secret:名称}',
+            keyHint: 'API_KEY',
+            valueHint: '\${secret:MY_KEY}',
+            rows: _envRows,
+            onAdd: () => setState(() => _envRows.add(_KvEntryControllers())),
+            onRemove: (idx) {
+              setState(() {
+                _envRows.removeAt(idx).dispose();
+              });
+            },
+          ),
+        ] else ...[
+          _CleanFormField(
+            label: '端点地址',
+            trailingHint:
+                _transport == kMCPTransportSSE ? 'SSE 流端点' : 'Streamable HTTP',
+            controller: _urlCtrl,
+            monospace: true,
+            hintText: 'https://mcp.example.com/mcp',
+          ),
+          const SizedBox(height: 14),
+          _CleanKvRowsEditor(
+            label: '请求头',
+            hint: '支持 \${secret:名称}',
+            keyHint: 'Authorization',
+            valueHint: 'Bearer \${secret:CONTEXT7_API_KEY}',
+            rows: _headerRows,
+            onAdd: () =>
+                setState(() => _headerRows.add(_KvEntryControllers())),
+            onRemove: (idx) {
+              setState(() {
+                _headerRows.removeAt(idx).dispose();
+              });
+            },
+          ),
+        ],
+
+        const SizedBox(height: 16),
+        Divider(height: 1, color: c.divider),
+
+        // 无外框高级选项折叠区
+        InkWell(
+          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          onTap: () => setState(() => _showAdvanced = !_showAdvanced),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Row(
+              children: [
+                Text(
+                  '高级选项',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: c.textPrimary,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    advancedSummary,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.right,
+                    style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Icon(
+                  _showAdvanced
+                      ? Icons.keyboard_arrow_up_rounded
+                      : Icons.keyboard_arrow_down_rounded,
+                  size: 18,
+                  color: c.textTertiary,
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (_showAdvanced) ...[
+          const SizedBox(height: 4),
+          _CleanFormField(
+            label: '简介说明',
+            trailingHint: '可选',
+            controller: _descCtrl,
+            hintText: '一句话描述这个工具服务的用途',
+          ),
+          const SizedBox(height: 14),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Expanded(
+                flex: 3,
+                child: _CleanOptionPills<String>(
+                  label: '休眠策略',
+                  value: _sleepPolicy.isEmpty
+                      ? kMCPSleepPolicyOnDemand
+                      : _sleepPolicy,
+                  options: const [
+                    (kMCPSleepPolicyOnDemand, '按需唤醒'),
+                    (kMCPSleepPolicyAlwaysOn, '常驻运行'),
+                    (kMCPSleepPolicyManual, '手动启停'),
+                  ],
+                  onChanged: (v) => setState(() => _sleepPolicy = v),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                flex: 2,
+                child: _CleanFormField(
+                  label: '空闲休眠（秒）',
+                  controller: _idleSleepCtrl,
+                  keyboardType: TextInputType.number,
+                  monospace: true,
+                  hintText: '默认 600',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          _CleanOptionPills<String>(
+            label: '实例复用方式',
+            value: _shareScope,
+            options: const [
+              ('', '自动默认'),
+              (kMCPShareScopeGlobal, '全局复用'),
+              (kMCPShareScopeProject, '按项目复用'),
+              (kMCPShareScopeSession, '按会话隔离'),
+            ],
+            onChanged: (v) => setState(() => _shareScope = v),
+          ),
+          if (!isStdio || _managedEnabled) ...[
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '由网关托管启动本机进程',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '按需拉起、健康探测、内存采集与空闲休眠',
+                        style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Transform.scale(
+                  scale: 0.88,
+                  alignment: Alignment.centerRight,
+                  child: Switch(
+                    value: _managedEnabled,
+                    onChanged: (v) => setState(() => _managedEnabled = v),
+                  ),
+                ),
+              ],
+            ),
+            if (_managedEnabled) ...[
+              const SizedBox(height: 12),
+              _CleanOptionPills<String>(
+                label: '运行环境',
+                value: _managedRuntime,
+                options: const [
+                  (kMCPManagedRuntimeBinary, '二进制'),
+                  (kMCPManagedRuntimePython, 'Python'),
+                  (kMCPManagedRuntimeNode, 'Node.js'),
+                  (kMCPManagedRuntimeScript, '脚本'),
+                ],
+                onChanged: (v) => setState(() => _managedRuntime = v),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    flex: 2,
+                    child: _CleanFormField(
+                      label: '托管启动命令',
+                      controller: _managedCmdCtrl,
+                      monospace: true,
+                      hintText: 'python3',
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    flex: 3,
+                    child: _CleanFormField(
+                      label: '托管参数',
+                      controller: _managedArgsCtrl,
+                      monospace: true,
+                      hintText: '-m server',
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: _CleanFormField(
+                      label: '托管工作目录',
+                      controller: _managedCwdCtrl,
+                      monospace: true,
+                      hintText: '可选',
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: _CleanFormField(
+                      label: '就绪探测地址',
+                      controller: _managedReadyCtrl,
+                      monospace: true,
+                      hintText: 'http://127.0.0.1:19801/health',
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ],
+          const SizedBox(height: 14),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: _CleanFormField(
+                  label: '工具白名单',
+                  trailingHint: '逗号分隔',
+                  controller: _allowCtrl,
+                  monospace: true,
+                  hintText: '留空全部允许',
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _CleanFormField(
+                  label: '工具黑名单',
+                  trailingHint: '逗号分隔',
+                  controller: _denyCtrl,
+                  monospace: true,
+                  hintText: '如 delete_repo',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          _CleanFormField(
+            label: '仅指定客户端可见',
+            trailingHint: '逗号分隔，留空全部可见',
+            controller: _agentsCtrl,
+            monospace: true,
+            hintText: 'claude-code, codex',
+          ),
+        ],
+      ],
+    );
+  }
+
+  /// 模式 B：类 CC-Switch 的直接配置编辑与万能粘贴识别视图。
+  Widget _buildJsonPasteView(QingyaPalette c) {
+    final res = _snippetParse;
+    final items = res?.items ?? const <ParsedMcpServiceSnippet>[];
+    final activeItem = items.isNotEmpty
+        ? items[_selectedCandidateIndex.clamp(0, items.length - 1)]
+        : null;
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '直接粘贴 JSON / JSONC、Codex TOML、npx/uvx 命令或 URL',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: c.textTertiary),
+              ),
+            ),
+            const SizedBox(width: 8),
+            _InlineGhostPill(
+              label: '粘贴剪贴板',
+              icon: Icons.content_paste_rounded,
+              onTap: () => unawaited(_pasteFromClipboard(autoFillForm: false)),
+            ),
+            const SizedBox(width: 6),
+            _InlineGhostPill(
+              label: '格式化',
+              onTap: _formatSnippetJson,
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        TextField(
+          controller: _snippetCtrl,
+          onChanged: _onSnippetChanged,
+          minLines: 8,
+          maxLines: 12,
+          style: qingyaMonoStyle(
+            size: 12,
+            color: c.textPrimary,
+            height: 1.55,
+            tabular: false,
+          ),
+          decoration: InputDecoration(
+            filled: true,
+            fillColor: c.isDark
+                ? c.scaffold
+                : c.scaffold.withValues(alpha: 0.78),
+            hintText:
+                '{\n'
+                '  "mcpServers": {\n'
+                '    "context7": {\n'
+                '      "url": "https://mcp.context7.com/mcp"\n'
+                '    }\n'
+                '  }\n'
+                '}\n'
+                '// 也支持直接粘贴 npx -y ... / [mcp_servers.xxx] / 远程 URL',
+            hintStyle: qingyaMonoStyle(
+              size: 11.5,
+              color: c.textTertiary.withValues(alpha: 0.72),
+              height: 1.55,
+              tabular: false,
+            ),
+            contentPadding: const EdgeInsets.all(14),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
+              borderSide: BorderSide(color: c.hairline, width: 0.85),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
+              borderSide: BorderSide(
+                color: c.primary.withValues(alpha: 0.75),
+                width: 1.25,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 一次粘贴多个服务时，提供简洁的服务切换胶囊
+        if (items.length > 1) ...[
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                '检测到 ${items.length} 个服务，选择其一：',
+                style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+              ),
+              for (var i = 0; i < items.length; i++)
+                InkWell(
+                  borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                  onTap: () => setState(() => _selectedCandidateIndex = i),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: i == _selectedCandidateIndex
+                          ? c.primarySoft
+                          : c.surfaceSubtle,
+                      borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                      border: Border.all(
+                        color: i == _selectedCandidateIndex
+                            ? c.primary.withValues(alpha: 0.5)
+                            : Colors.transparent,
+                      ),
+                    ),
+                    child: Text(
+                      items[i].id.isNotEmpty ? items[i].id : items[i].title,
+                      style: qingyaMonoStyle(
+                        size: 11,
+                        weight: FontWeight.w600,
+                        color: i == _selectedCandidateIndex
+                            ? c.primary
+                            : c.textSecondary,
+                        tabular: false,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+        ],
+
+        // 实时识别状态预览条
+        if (activeItem != null)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: c.doneSoft,
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.check_circle_rounded, size: 15, color: c.done),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text.rich(
+                    TextSpan(
+                      children: [
+                        TextSpan(
+                          text: '已识别 (${activeItem.sourceFormat}) · ',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: c.done,
+                          ),
+                        ),
+                        TextSpan(
+                          text:
+                              '${activeItem.id.isNotEmpty ? activeItem.id : '未命名'} · '
+                              '${mcpTransportLabel(activeItem.transport).toUpperCase()} · '
+                              '${activeItem.summaryEndpoint}',
+                          style: qingyaMonoStyle(
+                            size: 11.5,
+                            color: c.done,
+                            tabular: false,
+                          ),
+                        ),
+                      ],
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                _InlineGhostPill(
+                  label: '填入表单',
+                  accent: c.done,
+                  onTap: () => _applyParsedCandidate(
+                    activeItem,
+                    switchToForm: true,
+                  ),
+                ),
+              ],
+            ),
+          )
+        else if (res != null && res.error != null)
+          Row(
+            children: [
+              Icon(Icons.info_outline_rounded, size: 14, color: c.working),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  res.error!,
+                  style: TextStyle(fontSize: 12, color: c.working),
+                ),
+              ),
+            ],
+          )
+        else
+          Text(
+            '粘贴完成后可直接点右下角「保存服务」，或点「填入表单」微调细节。',
+            style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+          ),
+      ],
+    );
+  }
+}
+
+/// 静态顶标签 + 通透凹陷输入槽（彻底告别切框悬浮标签）。
+class _CleanFormField extends StatelessWidget {
+  const _CleanFormField({
+    required this.label,
+    required this.controller,
+    this.trailingHint,
+    this.hintText,
+    this.monospace = false,
+    this.enabled = true,
+    this.keyboardType,
+    this.onChanged,
+  });
+
+  final String label;
+  final TextEditingController controller;
+  final String? trailingHint;
+  final String? hintText;
+  final bool monospace;
+  final bool enabled;
+  final TextInputType? keyboardType;
+  final ValueChanged<String>? onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final textStyle = monospace
+        ? qingyaMonoStyle(
+            size: 12.5,
+            color: enabled ? c.textPrimary : c.textTertiary,
+            tabular: false,
+          )
+        : TextStyle(
+            fontSize: 13,
+            color: enabled ? c.textPrimary : c.textTertiary,
+          );
+
+    final hasCjkHint =
+        hintText != null && RegExp(r'[^\x00-\x7F]').hasMatch(hintText!);
+    final hintStyle = (monospace && !hasCjkHint)
+        ? qingyaMonoStyle(
+            size: 12,
+            color: c.textTertiary.withValues(alpha: 0.72),
+            tabular: false,
+          )
+        : TextStyle(
+            fontSize: 12.5,
+            color: c.textTertiary.withValues(alpha: 0.75),
+          );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          children: [
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: c.textSecondary,
+              ),
+            ),
+            if (trailingHint != null && trailingHint!.isNotEmpty) ...[
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  trailingHint!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: TextStyle(fontSize: 11, color: c.textTertiary),
+                ),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 6),
+        TextField(
+          controller: controller,
+          enabled: enabled,
+          keyboardType: keyboardType,
+          onChanged: onChanged,
+          style: textStyle,
+          decoration: InputDecoration(
+            isDense: true,
+            filled: true,
+            fillColor: enabled
+                ? (c.isDark ? c.scaffold : c.scaffold.withValues(alpha: 0.72))
+                : c.surfaceSubtle.withValues(alpha: 0.55),
+            hintText: hintText,
+            hintStyle: hintStyle,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 11,
+              vertical: 10,
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+              borderSide: BorderSide(
+                color: c.hairline.withValues(alpha: c.isDark ? 0.85 : 0.9),
+                width: 0.85,
+              ),
+            ),
+            disabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+              borderSide: BorderSide(
+                color: c.hairline.withValues(alpha: 0.45),
+                width: 0.8,
+              ),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+              borderSide: BorderSide(
+                color: c.primary.withValues(alpha: 0.78),
+                width: 1.25,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// 简洁结构化键值对行编辑器（请求头 / 环境变量）：空态极轻，按需逐行增删。
+class _CleanKvRowsEditor extends StatelessWidget {
+  const _CleanKvRowsEditor({
+    required this.label,
+    required this.hint,
+    required this.keyHint,
+    required this.valueHint,
+    required this.rows,
+    required this.onAdd,
+    required this.onRemove,
+  });
+
+  final String label;
+  final String hint;
+  final String keyHint;
+  final String valueHint;
+  final List<_KvEntryControllers> rows;
+  final VoidCallback onAdd;
+  final ValueChanged<int> onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    InputDecoration cellDecoration(String placeholder) => InputDecoration(
+          isDense: true,
+          filled: true,
+          fillColor:
+              c.isDark ? c.scaffold : c.scaffold.withValues(alpha: 0.72),
+          hintText: placeholder,
+          hintStyle: qingyaMonoStyle(
+            size: 11.5,
+            color: c.textTertiary.withValues(alpha: 0.7),
+            tabular: false,
+          ),
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            borderSide: BorderSide(
+              color: c.hairline.withValues(alpha: 0.85),
+              width: 0.85,
+            ),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            borderSide: BorderSide(
+              color: c.primary.withValues(alpha: 0.78),
+              width: 1.25,
+            ),
+          ),
+        );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          children: [
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: c.textSecondary,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                hint,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: c.textTertiary),
+              ),
+            ),
+            _InlineGhostPill(
+              label: '添加',
+              icon: Icons.add_rounded,
+              onTap: onAdd,
+            ),
+          ],
+        ),
+        if (rows.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          for (var i = 0; i < rows.length; i++) ...[
+            if (i > 0) const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  flex: 4,
+                  child: TextField(
+                    controller: rows[i].keyCtrl,
+                    style: qingyaMonoStyle(
+                      size: 12,
+                      color: c.textPrimary,
+                      tabular: false,
+                    ),
+                    decoration: cellDecoration(keyHint),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  flex: 6,
+                  child: TextField(
+                    controller: rows[i].valueCtrl,
+                    style: qingyaMonoStyle(
+                      size: 12,
+                      color: c.textPrimary,
+                      tabular: false,
+                    ),
+                    decoration: cellDecoration(valueHint),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: '移除',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 28,
+                    minHeight: 28,
+                  ),
+                  onPressed: () => onRemove(i),
+                  icon: Icon(
+                    Icons.close_rounded,
+                    size: 15,
+                    color: c.textTertiary,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ],
+    );
+  }
+}
+
+/// 轻盈单选胶囊组（取代笨重的原生下拉表单框）。
+class _CleanOptionPills<T> extends StatelessWidget {
+  const _CleanOptionPills({
+    required this.label,
+    required this.value,
+    required this.options,
+    required this.onChanged,
+  });
+
+  final String label;
+  final T value;
+  final List<(T, String)> options;
+  final ValueChanged<T> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w500,
+            color: c.textSecondary,
+          ),
+        ),
+        const SizedBox(height: 7),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final (optVal, optLabel) in options)
+              InkWell(
+                borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                onTap: () => onChanged(optVal),
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 140),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: optVal == value
+                        ? (c.isDark ? c.card : c.textPrimary)
+                        : (c.isDark
+                            ? c.scaffold
+                            : c.surfaceSubtle.withValues(alpha: 0.85)),
+                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                    border: Border.all(
+                      color: optVal == value
+                          ? (c.isDark ? c.primary.withValues(alpha: 0.65) : c.textPrimary)
+                          : c.hairline.withValues(alpha: 0.6),
+                      width: 0.85,
+                    ),
+                  ),
+                  child: Text(
+                    optLabel,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight:
+                          optVal == value ? FontWeight.w600 : FontWeight.w500,
+                      color: optVal == value
+                          ? (c.isDark ? c.textPrimary : c.card)
+                          : c.textSecondary,
+                      height: 1.1,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _InlineGhostPill extends StatelessWidget {
+  const _InlineGhostPill({
+    required this.label,
+    required this.onTap,
+    this.icon,
+    this.accent,
+  });
+
+  final String label;
+  final VoidCallback onTap;
+  final IconData? icon;
+  final Color? accent;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final fg = accent ?? c.textPrimary;
+    return Material(
+      color: c.isDark
+          ? c.card.withValues(alpha: 0.8)
+          : c.card.withValues(alpha: 0.95),
+      borderRadius: BorderRadius.circular(QingyaRadius.pill),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(QingyaRadius.pill),
+            border: Border.all(
+              color: (accent ?? c.hairline).withValues(alpha: 0.45),
+              width: 0.75,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (icon != null) ...[
+                Icon(icon, size: 13, color: fg),
+                const SizedBox(width: 4),
+              ],
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: fg,
+                  height: 1.1,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -791,95 +2026,193 @@ class _McpProjectEditorState extends State<_McpProjectEditor> {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final isNew = widget.initial == null;
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
+    const presetColors = <String>[
+      '#159A6E',
+      '#1C6BA3',
+      '#7A63D6',
+      '#C96F4E',
+      '#C47A1E',
+      '#C95A85',
+    ];
+    final currentHex = _colorCtrl.text.trim().toUpperCase();
+    return Material(
+      type: MaterialType.transparency,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            isNew ? '新建逻辑项目' : '编辑逻辑项目',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: c.textPrimary,
-            ),
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _idCtrl,
-                  enabled: isNew,
-                  decoration: const InputDecoration(
-                    labelText: '项目标识 (slug)',
-                    hintText: 'agent-status',
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 12, 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        isNew ? '新建项目' : '编辑项目',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '把指定代码仓库的专属工具收口到同一分组',
+                        style: TextStyle(fontSize: 12, color: c.textTertiary),
+                      ),
+                    ],
                   ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: TextField(
-                  controller: _nameCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '项目名称',
-                    hintText: 'Qingya 轻芽',
-                  ),
+                IconButton(
+                  tooltip: '关闭',
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close_rounded, size: 19),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _descCtrl,
-            decoration: const InputDecoration(
-              labelText: '项目描述（暴露在自动路由索引中）',
+              ],
             ),
           ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _noteCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '界面备注（不进入 MCP 协议）',
+          Divider(height: 1, color: c.divider),
+          Flexible(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _nameCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '项目名称',
+                            hintText: 'Qingya 轻芽',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: TextField(
+                          controller: _idCtrl,
+                          enabled: isNew,
+                          style: qingyaMonoStyle(
+                            size: 13,
+                            color: isNew ? c.textPrimary : c.textTertiary,
+                            tabular: false,
+                          ),
+                          decoration: const InputDecoration(
+                            labelText: '项目标识',
+                            hintText: 'agent-status',
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _descCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '项目描述（供路由识别匹配，可选）',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _noteCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '备注说明（仅界面展示，可选）',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Text(
+                        '标识色',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final hex in presetColors)
+                              InkWell(
+                                borderRadius:
+                                    BorderRadius.circular(QingyaRadius.pill),
+                                onTap: () =>
+                                    setState(() => _colorCtrl.text = hex),
+                                child: Container(
+                                  width: 24,
+                                  height: 24,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: parseMcpHexColor(hex),
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: currentHex == hex
+                                          ? c.textPrimary
+                                          : Colors.transparent,
+                                      width: 2,
+                                    ),
+                                  ),
+                                  child: currentHex == hex
+                                      ? const Icon(
+                                          Icons.check_rounded,
+                                          size: 13,
+                                          color: Colors.white,
+                                        )
+                                      : null,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _disabledCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '该项目禁用的工具（逗号分隔，可选）',
+                    ),
+                  ),
+                  if (_error != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      _error!,
+                      style: TextStyle(fontSize: 12, color: c.confirm),
+                    ),
+                  ],
+                ],
               ),
-              const SizedBox(width: 12),
-              SizedBox(
-                width: 120,
-                child: TextField(
-                  controller: _colorCtrl,
-                  decoration: const InputDecoration(labelText: '主题色 #hex'),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _disabledCtrl,
-            decoration: const InputDecoration(
-              labelText: '该项目禁用的工具（逗号分隔）',
             ),
           ),
-          if (_error != null) ...[
-            const SizedBox(height: 8),
-            Text(_error!, style: TextStyle(fontSize: 12, color: c.confirm)),
-          ],
-          const SizedBox(height: 16),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('取消'),
-              ),
-              const SizedBox(width: 8),
-              FilledButton(onPressed: _submit, child: const Text('保存项目')),
-            ],
+          Divider(height: 1, color: c.divider),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 14),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                McpSoftActionButton(
+                  label: '取消',
+                  compact: true,
+                  onTap: () => Navigator.of(context).pop(),
+                ),
+                const SizedBox(width: 8),
+                McpSoftActionButton(
+                  label: '保存项目',
+                  primary: true,
+                  compact: true,
+                  onTap: _submit,
+                ),
+              ],
+            ),
           ),
         ],
       ),
@@ -961,7 +2294,9 @@ class _McpSecretEditorState extends State<_McpSecretEditor> {
     if (!scopeItems.any((e) => e.value == _scope)) {
       scopeItems.add(DropdownMenuItem(value: _scope, child: Text(_scope)));
     }
-    return SingleChildScrollView(
+    return Material(
+      type: MaterialType.transparency,
+      child: SingleChildScrollView(
       padding: const EdgeInsets.all(20),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1034,6 +2369,7 @@ class _McpSecretEditorState extends State<_McpSecretEditor> {
             ],
           ),
         ],
+      ),
       ),
     );
   }
@@ -1299,7 +2635,9 @@ class _McpDeviceOverrideEditorState extends State<_McpDeviceOverrideEditor> {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final projectHints = widget.projects.map((p) => '${p.id}=/path/to/${p.id}').join('\n');
-    return SingleChildScrollView(
+    return Material(
+      type: MaterialType.transparency,
+      child: SingleChildScrollView(
       padding: const EdgeInsets.all(20),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1383,6 +2721,7 @@ class _McpDeviceOverrideEditorState extends State<_McpDeviceOverrideEditor> {
             ],
           ),
         ],
+      ),
       ),
     );
   }
@@ -1514,7 +2853,9 @@ class _McpUpstreamOverrideEditorState
           child: Text('${u.displayTitle} (${u.serviceId})'),
         ),
     ];
-    return SingleChildScrollView(
+    return Material(
+      type: MaterialType.transparency,
+      child: SingleChildScrollView(
       padding: const EdgeInsets.all(20),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1624,6 +2965,7 @@ class _McpUpstreamOverrideEditorState
             ],
           ),
         ],
+      ),
       ),
     );
   }

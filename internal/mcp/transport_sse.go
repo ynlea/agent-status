@@ -20,6 +20,7 @@ type sseTransportConfig struct {
 	Headers        map[string]string
 	ConnectTimeout time.Duration
 	HTTPClient     *http.Client
+	ProxyFunc      func(*http.Request) (*url.URL, error)
 }
 
 type sseClientTransport struct {
@@ -56,8 +57,13 @@ func newSSEClientTransport(cfg sseTransportConfig) (*sseClientTransport, error) 
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
+		proxyFn := cfg.ProxyFunc
+		if proxyFn == nil {
+			proxyFn = http.ProxyFromEnvironment
+		}
 		hc = &http.Client{
 			Transport: &http.Transport{
+				Proxy:               proxyFn,
 				MaxIdleConnsPerHost: 4,
 				IdleConnTimeout:     60 * time.Second,
 				TLSHandshakeTimeout: ct,

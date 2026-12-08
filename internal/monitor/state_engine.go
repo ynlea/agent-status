@@ -230,14 +230,46 @@ type StateEngine struct {
 	isPIDAlive func(int) bool
 	nowFn      func() time.Time
 
-	mu          sync.RWMutex
-	codexWatch  *CodexFileSource
-	watcher     *fsnotify.Watcher
-	watchedDirs map[string]struct{}
-	cancel      context.CancelFunc
-	changes     chan struct{}
-	lastDigest  string
-	lastPrune   time.Time
+	mu               sync.RWMutex
+	codexWatch       *CodexFileSource
+	watcher          *fsnotify.Watcher
+	watchedDirs      map[string]struct{}
+	cancel           context.CancelFunc
+	changes          chan struct{}
+	lastDigest       string
+	lastPrune        time.Time
+	lastCandidates   []SessionLinkCandidate
+	lastCandidatesAt time.Time
+}
+
+// SessionLinkCandidate 承载单条监控会话及其本机宿主 PID，供嵌入式 MCP 网关做关联匹配。
+type SessionLinkCandidate struct {
+	Session  apitypes.Session
+	OwnerPID int
+}
+
+const linkCandidatesCacheTTL = 1500 * time.Millisecond
+
+// SnapshotLinkCandidates 返回带本机宿主 PID 的活跃会话候选，优先命中近期缓存以避免高频工具调用重复扫盘。
+func (e *StateEngine) SnapshotLinkCandidates() []SessionLinkCandidate {
+	if e == nil {
+		return nil
+	}
+	now := e.nowFn()
+	e.mu.RLock()
+	if len(e.lastCandidates) > 0 && now.Sub(e.lastCandidatesAt) <= linkCandidatesCacheTTL {
+		out := append([]SessionLinkCandidate(nil), e.lastCandidates...)
+		e.mu.RUnlock()
+		return out
+	}
+	e.mu.RUnlock()
+
+	e.Snapshot()
+
+	e.mu.RLock()
+	out := append([]SessionLinkCandidate(nil), e.lastCandidates...)
+	e.mu.RUnlock()
+	return out
 }
 
 // NewStateEngine creates a unified StateEngine bound to cfg.
@@ -600,6 +632,34 @@ func (e *StateEngine) Snapshot() []apitypes.Session {
 		}
 		return out[i].SessionID < out[j].SessionID
 	})
+
+	// 同步缓存带宿主 PID 的会话候选，供同进程嵌入式 MCP 网关低开销读取。
+	ownerPIDByKey := make(map[string]int, len(markerByKey)+len(codexMarkers))
+	for key, m := range markerByKey {
+		if m.PID > 0 {
+			ownerPIDByKey[key] = m.PID
+		}
+	}
+	for _, m := range codexMarkers {
+		if m.PID > 0 {
+			key := "codex\x00" + m.SessionID
+			if ownerPIDByKey[key] == 0 {
+				ownerPIDByKey[key] = m.PID
+			}
+		}
+	}
+	candidates := make([]SessionLinkCandidate, len(out))
+	for i, s := range out {
+		candidates[i] = SessionLinkCandidate{
+			Session:  s,
+			OwnerPID: ownerPIDByKey[s.Agent+"\x00"+s.SessionID],
+		}
+	}
+	e.mu.Lock()
+	e.lastCandidates = candidates
+	e.lastCandidatesAt = now
+	e.mu.Unlock()
+
 	return out
 }
 

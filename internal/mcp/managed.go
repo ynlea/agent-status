@@ -319,7 +319,7 @@ func (m *ManagedRuntime) EnsureRunning(ctx context.Context, cfg *EffectiveConfig
 	if projectRoot == "" && ru.Scope != apitypes.MCPScopeGlobal {
 		projectRoot = cfg.ProjectRootFor(ru.Scope)
 	}
-	fp := RuntimeFingerprint(ru.Def, projectRoot)
+	fp := RuntimeFingerprint(ru.Def, projectRoot, cfg.EffectiveProxy.Fingerprint())
 
 	// 无锁快速路径：已在运行且指纹未漂移且未退出
 	m.mu.Lock()
@@ -445,7 +445,7 @@ func (m *ManagedRuntime) startLocked(ctx context.Context, cfg *EffectiveConfig, 
 
 	cmd := exec.Command(finalCmd, finalArgs...)
 	cmd.Dir = ResolveManagedCwd(mc.Cwd, projectRoot, dataDir)
-	cmd.Env = mergeOSEnv(expanded.Env, mc.Env)
+	cmd.Env = MergeProcessEnvWithProxy(cfg.EffectiveProxy, expanded.Env, mc.Env)
 	configureProcAttr(cmd)
 
 	stdinPipe, err := cmd.StdinPipe()
@@ -729,7 +729,7 @@ func (m *ManagedRuntime) handleProcessExit(serviceID string, gen uint64, waitErr
 		if latestRU.Scope != apitypes.MCPScopeGlobal {
 			projRoot = latest.ProjectRootFor(latestRU.Scope)
 		}
-		latestFP := RuntimeFingerprint(latestRU.Def, projRoot)
+		latestFP := RuntimeFingerprint(latestRU.Def, projRoot, latest.EffectiveProxy.Fingerprint())
 		if latestFP != fp {
 			m.mu.Lock()
 			if c := m.records[serviceID]; c != nil && c.generation == gen {
@@ -947,14 +947,27 @@ func (m *ManagedRuntime) ReconcileConfig(cfg *EffectiveConfig) {
 		if ru.Scope != apitypes.MCPScopeGlobal {
 			projRoot = cfg.ProjectRootFor(ru.Scope)
 		}
-		if rec.runtimeFP != "" && rec.runtimeFP != RuntimeFingerprint(ru.Def, projRoot) {
+		if rec.runtimeFP != "" && rec.runtimeFP != RuntimeFingerprint(ru.Def, projRoot, cfg.EffectiveProxy.Fingerprint()) {
 			toStop = append(toStop, sid)
 		}
 	}
 	m.mu.RUnlock()
 
-	for _, sid := range toStop {
-		m.SleepService(sid, true)
+	if len(toStop) == 1 {
+		m.SleepService(toStop[0], true)
+		return
+	}
+	if len(toStop) > 1 {
+		var wg sync.WaitGroup
+		for _, sid := range toStop {
+			id := sid
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				m.SleepService(id, true)
+			}()
+		}
+		wg.Wait()
 	}
 }
 
