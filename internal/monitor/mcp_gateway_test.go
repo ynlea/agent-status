@@ -388,6 +388,11 @@ func TestMCPControllerPortConflictDegradationAndLiveRebind(t *testing.T) {
 		t.Fatalf("expected server machine list to reflect port_conflict summary, got %+v", machines)
 	}
 
+	// 先完成一次显式同步，避免 Start 触发的异步初始同步与下方端口覆写竞态。
+	if _, _, err := ctrl.SyncNow(ctx); err != nil {
+		t.Fatalf("initial SyncNow before port change failed: %v", err)
+	}
+
 	// 服务端下发新端口覆写 -> 监测端同步后应自动重新绑定并恢复 running 状态。
 	freePort := reserveFreeLoopbackPort(t)
 	_, _, err = st.UpsertMCPDeviceOverride(apitypes.MCPDeviceOverride{
@@ -397,11 +402,11 @@ func TestMCPControllerPortConflictDegradationAndLiveRebind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertMCPDeviceOverride: %v", err)
 	}
-	sumAfter, notMod, err := ctrl.SyncNow(ctx)
-	if err != nil || notMod {
-		t.Fatalf("SyncNow after port change failed: notMod=%v err=%v", notMod, err)
+	sumAfter, _, err := ctrl.SyncNow(ctx)
+	if err != nil {
+		t.Fatalf("SyncNow after port change failed: err=%v", err)
 	}
-	if sumAfter.State != apitypes.MCPGatewayStateRunning || !strings.HasSuffix(sumAfter.ListenAddr, fmt.Sprintf(":%d", freePort)) {
+	if sumAfter == nil || sumAfter.State != apitypes.MCPGatewayStateRunning || !strings.HasSuffix(sumAfter.ListenAddr, fmt.Sprintf(":%d", freePort)) {
 		t.Fatalf("expected running on new port %d, got %+v", freePort, sumAfter)
 	}
 
