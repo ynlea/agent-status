@@ -49,10 +49,13 @@ class FlutterWindow : public Win32Window {
                                 bool prefer_cursor);
   bool CaptureMainBounds();
   bool ApplyIslandPlacement(double logical_width, double logical_height,
-                            bool lock_monitor);
+                            bool lock_monitor, bool ensure_visible);
   bool RestoreMainBounds(double default_logical_w, double default_logical_h,
                          double min_logical_w, double min_logical_h,
-                         bool* out_maximized);
+                         bool from_island, bool* out_maximized);
+  bool PresentMainWindow(bool maximize, bool preserve_state);
+  bool UnminimizeWindow();
+  bool SetMaximized(bool maximized);
   bool CenterOnActiveDisplay(double logical_width, double logical_height);
   void ApplyIslandWindowStyle(HWND hwnd);
   void RestoreMainWindowStyle(HWND hwnd);
@@ -90,6 +93,8 @@ class FlutterWindow : public Win32Window {
   // Last captured normal-mode physical bounds, Win32 style, and monitor device.
   bool has_saved_main_rect_ = false;
   bool has_saved_main_style_ = false;
+  bool has_saved_main_exstyle_ = false;
+  bool saved_had_appwindow_ = false;
   bool saved_main_maximized_ = false;
   DWORD saved_main_style_ = 0;
   RECT saved_main_rect_{};

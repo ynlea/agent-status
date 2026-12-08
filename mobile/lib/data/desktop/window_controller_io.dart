@@ -26,12 +26,17 @@ class QingyaWindowController with WindowListener {
       MethodChannel('qingya/window_geometry');
 
   DesktopWindowMode _mode = DesktopWindowMode.normal;
+  DesktopWindowMode _desiredMode = DesktopWindowMode.normal;
   bool _ready = false;
   bool _focused = false;
   bool _exitRequested = false;
   bool _transitioning = false;
+  bool _redirectingMinimize = false;
+
+  /// 每次显式请求显示主窗时递增，用于立即作废所有排队或进行中的退后台/进岛/最小化重定向。
+  int _showSeq = 0;
   final _modeController = StreamController<DesktopWindowMode>.broadcast();
-  final _closeRequested = StreamController<void>.broadcast();
+  final _closeRequested = StreamController<int>.broadcast();
 
   /// 关窗/进岛前记住的主窗几何，再打开时还原（Dart 兜底用）。
   Offset? _savedPosition;
@@ -60,17 +65,133 @@ class QingyaWindowController with WindowListener {
 
   DesktopWindowMode get mode => _mode;
   Stream<DesktopWindowMode> get modeStream => _modeController.stream;
-  Stream<void> get closeRequested => _closeRequested.stream;
+  Stream<int> get closeRequested => _closeRequested.stream;
   bool get isReady => _ready;
   bool get isBackground =>
       _mode == DesktopWindowMode.hidden || _mode == DesktopWindowMode.island;
+  bool get isBackgroundDesired => _desiredMode != DesktopWindowMode.normal;
+  int get showIntentSeq => _showSeq;
 
   /// 主窗口是否正处于可见且获得焦点的前台状态（用于原生通知前台免打扰）。
   bool get isMainWindowForeground => _mode == DesktopWindowMode.normal && _focused;
 
+  @visibleForTesting
+  void resetForTest({
+    bool ready = false,
+    DesktopWindowMode mode = DesktopWindowMode.normal,
+  }) {
+    _ready = ready;
+    _mode = mode;
+    _desiredMode = mode;
+    _focused = mode == DesktopWindowMode.normal;
+    _exitRequested = false;
+    _transitioning = false;
+    _redirectingMinimize = false;
+    _showSeq = 0;
+    _savedPosition = null;
+    _savedSize = null;
+    _savedMaximized = false;
+    _islandAnchor = null;
+  }
+
   // ---------------------------------------------------------------------------
   // Win32 原生几何通道封装（缺失或调用失败时返回 null/false，自动无缝降级）
   // ---------------------------------------------------------------------------
+
+  Future<({bool minimized, bool maximized, bool visible})?>
+      _nativeGetWindowState() async {
+    try {
+      final raw = await _geometryChannel
+          .invokeMapMethod<String, dynamic>('getWindowState');
+      if (raw == null) return null;
+      return (
+        minimized: raw['minimized'] == true,
+        maximized: raw['maximized'] == true,
+        visible: raw['visible'] == true,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> _isWindowMinimized() async {
+    final native = await _nativeGetWindowState();
+    if (native != null) return native.minimized;
+    try {
+      return await windowManager.isMinimized();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _isWindowMaximized() async {
+    final native = await _nativeGetWindowState();
+    if (native != null) return native.maximized;
+    try {
+      return await windowManager.isMaximized();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> isMaximized() async {
+    if (!isQingyaDesktop) return false;
+    return _isWindowMaximized();
+  }
+
+  Future<void> toggleMaximize() async {
+    if (!isQingyaDesktop || !_ready) return;
+    final currentlyMaximized = await _isWindowMaximized();
+    final nativeOk = await _nativeSetMaximized(!currentlyMaximized);
+    if (nativeOk) return;
+    try {
+      if (currentlyMaximized) {
+        await windowManager.unmaximize();
+      } else {
+        await windowManager.maximize();
+      }
+    } catch (_) {}
+  }
+
+  Future<bool> _nativeUnminimizeWindow() async {
+    try {
+      final res =
+          await _geometryChannel.invokeMethod<bool>('unminimizeWindow');
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _nativeSetMaximized(bool maximized) async {
+    try {
+      final res = await _geometryChannel.invokeMethod<bool>(
+        'setMaximized',
+        <String, Object>{'maximized': maximized},
+      );
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _nativePresentMainWindow({
+    required bool maximize,
+    required bool preserveState,
+  }) async {
+    try {
+      final res = await _geometryChannel.invokeMethod<bool>(
+        'presentMainWindow',
+        <String, Object>{
+          'maximize': maximize,
+          'preserveState': preserveState,
+        },
+      );
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
 
   Future<bool> _nativeCaptureMainBounds() async {
     try {
@@ -86,6 +207,7 @@ class QingyaWindowController with WindowListener {
     required double width,
     required double height,
     required bool lockMonitor,
+    bool ensureVisible = false,
   }) async {
     try {
       final res = await _geometryChannel.invokeMethod<bool>(
@@ -94,6 +216,7 @@ class QingyaWindowController with WindowListener {
           'width': width,
           'height': height,
           'lockMonitor': lockMonitor,
+          'ensureVisible': ensureVisible,
         },
       );
       return res == true;
@@ -102,16 +225,21 @@ class QingyaWindowController with WindowListener {
     }
   }
 
-  Future<void> _nativeSetIslandMode(bool enabled) async {
+  Future<bool> _nativeSetIslandMode(bool enabled) async {
     try {
-      await _geometryChannel.invokeMethod<bool>(
+      final res = await _geometryChannel.invokeMethod<bool>(
         'setIslandMode',
         <String, Object>{'enabled': enabled},
       );
-    } catch (_) {}
+      return res == true;
+    } catch (_) {
+      return false;
+    }
   }
 
-  Future<({bool restored, bool maximized})?> _nativeRestoreMainBounds() async {
+  Future<({bool restored, bool maximized})?> _nativeRestoreMainBounds({
+    required bool fromIsland,
+  }) async {
     try {
       final raw = await _geometryChannel.invokeMapMethod<String, dynamic>(
         'restoreMainBounds',
@@ -120,6 +248,7 @@ class QingyaWindowController with WindowListener {
           'defaultHeight': kDesktopDefaultHeight,
           'minWidth': kDesktopMinWidth,
           'minHeight': kDesktopMinHeight,
+          'fromIsland': fromIsland,
         },
       );
       if (raw == null) return null;
@@ -207,7 +336,7 @@ class QingyaWindowController with WindowListener {
           size.height < kDesktopMinHeight * 0.5) {
         return;
       }
-      final maximized = await windowManager.isMaximized();
+      final maximized = await _isWindowMaximized();
       if (_mode == DesktopWindowMode.island) return;
       _savedMaximized = maximized;
       if (!maximized) {
@@ -224,73 +353,85 @@ class QingyaWindowController with WindowListener {
   /// 从托盘/岛恢复主窗（瞬时切换，无几何动画）。
   Future<void> showMain() async {
     if (!isQingyaDesktop || !_ready) return;
+    // 立刻声明显示主窗意图并推进代次，作废所有排队或进行中的隐藏/进岛/最小化重定向。
+    _desiredMode = DesktopWindowMode.normal;
+    _showSeq++;
+    _redirectingMinimize = false;
+
     var wait = 0;
-    while (_transitioning && wait < 40) {
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+    while (_transitioning && wait < 80) {
+      await Future<void>.delayed(const Duration(milliseconds: 25));
       wait++;
     }
     if (_transitioning) return;
+    if (_desiredMode != DesktopWindowMode.normal) return;
     _transitioning = true;
     try {
-      final wasMinimized = await windowManager.isMinimized();
-
-      // 已处于主窗模式（例如最小化到任务栏或被其他窗口遮挡）：避免重设边界触发最大化闪烁。
+      // 已处于主窗模式（例如最小化到任务栏或被其他窗口遮挡）：直接原样拉起，避免闪烁。
       if (_mode == DesktopWindowMode.normal) {
-        if (wasMinimized) {
-          await windowManager.restore();
-        }
         await windowManager.setSkipTaskbar(false);
-        await windowManager.show();
-        await windowManager.focus();
+        final presented = await _nativePresentMainWindow(
+          maximize: false,
+          preserveState: true,
+        );
+        if (!presented) {
+          if (await _isWindowMinimized()) {
+            await windowManager.restore();
+          }
+          await windowManager.show();
+          await windowManager.focus();
+        }
         _focused = true;
         return;
       }
 
+      final fromIsland = _mode == DesktopWindowMode.island;
       _islandAnchor = null;
       await _nativeSetIslandMode(false);
-      if (wasMinimized) {
-        await windowManager.restore();
-      }
       await windowManager.setBackgroundColor(_windowBg);
-      await _restoreNormalChromeProps();
+      await _restoreNormalChromeProps(restoreTaskbar: false);
 
-      // 托盘隐藏期间若窗口原本仍保持最大化，直接展示聚焦，避免先还原再最大化的抖动。
-      final alreadyMaximized = await windowManager.isMaximized();
-      if (!alreadyMaximized) {
-        final nativeResult = await _nativeRestoreMainBounds();
-        final shouldMaximize =
-            nativeResult != null ? nativeResult.maximized : _savedMaximized;
-        if (nativeResult == null || !nativeResult.restored) {
-          final target = await _targetMainRect();
-          try {
-            await windowManager.setBounds(target);
-          } catch (_) {}
+      final nativeResult =
+          await _nativeRestoreMainBounds(fromIsland: fromIsland);
+      final shouldMaximize =
+          nativeResult != null ? nativeResult.maximized : _savedMaximized;
+      if (nativeResult == null || !nativeResult.restored) {
+        if (await _isWindowMinimized()) {
+          await windowManager.restore();
         }
+        final target = await _targetMainRect();
+        try {
+          await windowManager.setBounds(target);
+        } catch (_) {}
+      }
 
-        if (shouldMaximize && !(await windowManager.isMaximized())) {
+      _setMode(DesktopWindowMode.normal);
+      await windowManager.setSkipTaskbar(false);
+      await windowManager.setBackgroundColor(_windowBg);
+
+      final presented = await _nativePresentMainWindow(
+        maximize: shouldMaximize,
+        preserveState: false,
+      );
+      if (!presented) {
+        if (shouldMaximize && !(await _isWindowMaximized())) {
           try {
             await windowManager.maximize();
           } catch (_) {}
         }
+        if (await _isWindowMinimized()) {
+          await windowManager.restore();
+        }
+        await windowManager.show();
+        await windowManager.focus();
       }
-      _setMode(DesktopWindowMode.normal);
-      await windowManager.setSkipTaskbar(false);
-      await windowManager.setBackgroundColor(_windowBg);
-      if (await windowManager.isMinimized()) {
-        await windowManager.restore();
-      }
-      await windowManager.show();
-      await windowManager.focus();
       _focused = true;
     } catch (e, st) {
       debugPrint('[QingyaWindow] showMain failed: $e\n$st');
       _setMode(DesktopWindowMode.normal);
       await _nativeSetIslandMode(false);
       try {
-        if (await windowManager.isMinimized()) {
-          await windowManager.restore();
-        }
-        await _restoreNormalChromeProps();
+        await _restoreNormalChromeProps(restoreTaskbar: true);
         await windowManager.setBackgroundColor(_windowBg);
         await windowManager.setMinimumSize(
           const Size(kDesktopMinWidth, kDesktopMinHeight),
@@ -300,8 +441,17 @@ class QingyaWindowController with WindowListener {
           width: kDesktopDefaultWidth,
           height: kDesktopDefaultHeight,
         );
-        await windowManager.show();
-        await windowManager.focus();
+        final presented = await _nativePresentMainWindow(
+          maximize: false,
+          preserveState: false,
+        );
+        if (!presented) {
+          if (await _isWindowMinimized()) {
+            await windowManager.restore();
+          }
+          await windowManager.show();
+          await windowManager.focus();
+        }
       } catch (e2) {
         debugPrint('[QingyaWindow] showMain fallback: $e2');
       }
@@ -310,32 +460,59 @@ class QingyaWindowController with WindowListener {
     }
   }
 
-  Future<void> hideToBackground({required bool preferIsland}) async {
+  Future<void> hideToBackground({
+    required bool preferIsland,
+    int? expectedShowSeq,
+  }) async {
     if (!isQingyaDesktop || !_ready) return;
+    if (expectedShowSeq != null && expectedShowSeq != _showSeq) return;
+    final showSeq = expectedShowSeq ?? _showSeq;
+
     var wait = 0;
-    while (_transitioning && wait < 40) {
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+    while (_transitioning && wait < 80) {
+      if (_showSeq != showSeq) return;
+      await Future<void>.delayed(const Duration(milliseconds: 25));
       wait++;
     }
-    if (_transitioning) return;
+    if (_transitioning || _showSeq != showSeq) return;
+
+    _desiredMode =
+        preferIsland ? DesktopWindowMode.island : DesktopWindowMode.hidden;
+
     // 已在岛模式：仍要落到目标尺寸，避免细条停留在错误 HWND 上被压扁。
     if (_mode == DesktopWindowMode.island) {
       if (preferIsland) {
-        await enterIslandMode();
+        await _enterIslandModeInternal(expectedShowSeq: showSeq);
       }
       return;
     }
-    if (_mode == DesktopWindowMode.normal) {
-      await _rememberMainBounds();
-    }
     if (preferIsland) {
-      await enterIslandMode();
+      await _enterIslandModeInternal(expectedShowSeq: showSeq);
     } else {
-      _islandAnchor = null;
-      _focused = false;
-      await _nativeSetIslandMode(false);
-      await windowManager.hide();
-      _setMode(DesktopWindowMode.hidden);
+      if (_transitioning ||
+          _showSeq != showSeq ||
+          _desiredMode != DesktopWindowMode.hidden) {
+        return;
+      }
+      _transitioning = true;
+      try {
+        if (_showSeq != showSeq || _desiredMode != DesktopWindowMode.hidden) {
+          return;
+        }
+        if (_mode == DesktopWindowMode.normal) {
+          await _rememberMainBounds();
+          if (_showSeq != showSeq || _desiredMode != DesktopWindowMode.hidden) {
+            return;
+          }
+        }
+        _islandAnchor = null;
+        _focused = false;
+        await _nativeSetIslandMode(false);
+        await windowManager.hide();
+        _setMode(DesktopWindowMode.hidden);
+      } finally {
+        _transitioning = false;
+      }
     }
   }
 
@@ -344,12 +521,35 @@ class QingyaWindowController with WindowListener {
     double height = kIslandWindowHeight,
   }) async {
     if (!isQingyaDesktop || !_ready) return;
+    // 外部（如灵动岛形态同步）不得把已要求展示的主窗口重新拉回岛模式。
+    if (_desiredMode == DesktopWindowMode.normal) return;
+    await _enterIslandModeInternal(
+      width: width,
+      height: height,
+      expectedShowSeq: _showSeq,
+    );
+  }
+
+  Future<void> _enterIslandModeInternal({
+    double width = kIslandWindowWidth,
+    double height = kIslandWindowHeight,
+    required int expectedShowSeq,
+  }) async {
+    if (!isQingyaDesktop || !_ready) return;
     var wait = 0;
-    while (_transitioning && wait < 40) {
+    while (_transitioning && wait < 80) {
+      if (_showSeq != expectedShowSeq ||
+          _desiredMode == DesktopWindowMode.normal) {
+        return;
+      }
       await Future<void>.delayed(const Duration(milliseconds: 25));
       wait++;
     }
-    if (_transitioning) return;
+    if (_transitioning ||
+        _showSeq != expectedShowSeq ||
+        _desiredMode == DesktopWindowMode.normal) {
+      return;
+    }
     if (_mode == DesktopWindowMode.island) {
       await resizeIsland(width: width, height: height);
       return;
@@ -357,18 +557,32 @@ class QingyaWindowController with WindowListener {
     final previousMode = _mode;
     _transitioning = true;
     try {
+      if (_showSeq != expectedShowSeq ||
+          _desiredMode == DesktopWindowMode.normal) {
+        return;
+      }
       if (_mode == DesktopWindowMode.normal) {
         await _rememberMainBounds();
+        if (_showSeq != expectedShowSeq ||
+            _desiredMode == DesktopWindowMode.normal) {
+          return;
+        }
       }
       final w = width.roundToDouble().clamp(1.0, 10000.0);
       final h = height.roundToDouble().clamp(1.0, 10000.0);
-      try {
-        if (await windowManager.isMaximized()) {
-          await windowManager.unmaximize();
-        }
-      } catch (_) {}
-      // 先切原生 WS_POPUP 样式，彻底去掉 WS_CAPTION 导致的系统最小宽度钳制。
-      await _nativeSetIslandMode(true);
+      // 先切原生 WS_POPUP + WS_EX_TOOLWINDOW 样式并同步解除最大化/最小化态，
+      // 彻底去掉 WS_CAPTION 导致的系统最小宽度钳制与任务栏图标残留。
+      final nativeStyleOk = await _nativeSetIslandMode(true);
+      if (!nativeStyleOk) {
+        try {
+          if (await _isWindowMaximized()) {
+            await windowManager.unmaximize();
+          }
+          if (await _isWindowMinimized()) {
+            await windowManager.restore();
+          }
+        } catch (_) {}
+      }
       // 最小尺寸明显小于细条目标（同时原生 WM_GETMINMAXINFO 解除系统下限）。
       await windowManager.setMinimumSize(
         Size((w * 0.4).clamp(1.0, 40.0), (h * 0.4).clamp(1.0, 8.0)),
@@ -378,17 +592,34 @@ class QingyaWindowController with WindowListener {
       await windowManager.setHasShadow(false);
       await windowManager.setBackgroundColor(const Color(0x00000000));
       await windowManager.setAlwaysOnTop(true);
-      await windowManager.setSkipTaskbar(true);
       await windowManager.setResizable(false);
       // 先落到目标 HWND 并锁定当前显示器锚点，再切 island UI，避免视觉压缩。
-      await _applyIslandBounds(width: w, height: h, lockMonitor: true);
+      final usedNativeBounds = await _applyIslandBounds(
+        width: w,
+        height: h,
+        lockMonitor: true,
+        ensureVisible: true,
+      );
       _focused = false;
       _setMode(DesktopWindowMode.island);
-      await windowManager.show();
-      // Windows 偶发丢掉首帧尺寸，show 后用同一锁定锚点再校准一次（零漂移）。
-      try {
-        await _applyIslandBounds(width: w, height: h, lockMonitor: false);
-      } catch (_) {}
+      if (!usedNativeBounds) {
+        await windowManager.show();
+      }
+      // 放在落位/显示之后再隐藏任务栏按钮，避免 ShowWindow 重新把岛挂回任务栏。
+      await windowManager.setSkipTaskbar(true);
+      // 若进岛收尾期间用户已请求恢复主窗，跳过二次校准让 showMain 立刻接管。
+      if (_showSeq == expectedShowSeq &&
+          _desiredMode == DesktopWindowMode.island) {
+        // Windows 偶发丢掉首帧尺寸，落位后用同一锁定锚点再校准一次（零漂移）。
+        try {
+          await _applyIslandBounds(
+            width: w,
+            height: h,
+            lockMonitor: false,
+            ensureVisible: false,
+          );
+        } catch (_) {}
+      }
     } catch (e, st) {
       debugPrint('[QingyaWindow] enterIslandMode: $e\n$st');
       _islandAnchor = null;
@@ -413,39 +644,54 @@ class QingyaWindowController with WindowListener {
     required double height,
   }) async {
     if (!isQingyaDesktop || !_ready) return;
+    if (_desiredMode != DesktopWindowMode.island) return;
     // 进岛过渡中稍等，避免播报 HWND 仍卡在细条高度被压扁
     var wait = 0;
     while (_transitioning && wait < 40) {
+      if (_desiredMode != DesktopWindowMode.island) return;
       await Future<void>.delayed(const Duration(milliseconds: 25));
       wait++;
     }
-    if (_mode != DesktopWindowMode.island) return;
+    if (_mode != DesktopWindowMode.island ||
+        _desiredMode != DesktopWindowMode.island) {
+      return;
+    }
     if (_transitioning) return;
     _transitioning = true;
     try {
-      if (_mode != DesktopWindowMode.island) return;
+      if (_mode != DesktopWindowMode.island ||
+          _desiredMode != DesktopWindowMode.island) {
+        return;
+      }
       final w = width.roundToDouble().clamp(1.0, 10000.0);
       final h = height.roundToDouble().clamp(1.0, 10000.0);
       // 严格按锁定显示器的绝对锚点重算位置，绝不反读 getBounds() 避免累积右漂。
-      await _applyIslandBounds(width: w, height: h, lockMonitor: false);
+      await _applyIslandBounds(
+        width: w,
+        height: h,
+        lockMonitor: false,
+        ensureVisible: false,
+      );
     } finally {
       _transitioning = false;
     }
   }
 
   /// 统一应用灵动岛几何位置：优先 Win32 原生按目标屏物理工作区 + 独立 DPI 一步落位，
-  /// 失败时回退至固定绝对锚点纯 Dart 定位并钳制在工作区内。
-  Future<void> _applyIslandBounds({
+  /// 失败时回退至固定绝对锚点纯 Dart 定位并钳制在工作区内。返回是否走原生路径。
+  Future<bool> _applyIslandBounds({
     required double width,
     required double height,
     required bool lockMonitor,
+    bool ensureVisible = false,
   }) async {
     final nativeOk = await _nativePositionIsland(
       width: width,
       height: height,
       lockMonitor: lockMonitor,
+      ensureVisible: ensureVisible,
     );
-    if (nativeOk) return;
+    if (nativeOk) return true;
 
     final anchor = await _resolveIslandAnchor(lockMonitor: lockMonitor);
     final rect = computeIslandRect(
@@ -454,6 +700,7 @@ class QingyaWindowController with WindowListener {
       height: height,
     );
     await windowManager.setBounds(rect, animate: false);
+    return false;
   }
 
   Future<IslandAnchor> _resolveIslandAnchor({required bool lockMonitor}) async {
@@ -472,15 +719,25 @@ class QingyaWindowController with WindowListener {
 
   Future<void> hideCompletely() async {
     if (!isQingyaDesktop || !_ready) return;
+    if (_desiredMode == DesktopWindowMode.normal) return;
     var wait = 0;
     while (_transitioning && wait < 40) {
+      if (_desiredMode == DesktopWindowMode.normal) return;
       await Future<void>.delayed(const Duration(milliseconds: 25));
       wait++;
     }
-    if (_transitioning || _mode == DesktopWindowMode.normal) return;
+    if (_transitioning ||
+        _mode == DesktopWindowMode.normal ||
+        _desiredMode == DesktopWindowMode.normal) {
+      return;
+    }
     _transitioning = true;
     try {
-      if (_mode == DesktopWindowMode.normal) return;
+      if (_mode == DesktopWindowMode.normal ||
+          _desiredMode == DesktopWindowMode.normal) {
+        return;
+      }
+      _desiredMode = DesktopWindowMode.hidden;
       _islandAnchor = null;
       _focused = false;
       await _nativeSetIslandMode(false);
@@ -504,11 +761,13 @@ class QingyaWindowController with WindowListener {
   }
 
   /// 恢复边框/阴影/最小尺寸，用于从岛/背景返回主窗。
-  Future<void> _restoreNormalChromeProps() async {
+  Future<void> _restoreNormalChromeProps({bool restoreTaskbar = true}) async {
     await windowManager.setAlwaysOnTop(false);
     await windowManager.setResizable(true);
     await windowManager.setHasShadow(true);
-    await windowManager.setSkipTaskbar(false);
+    if (restoreTaskbar) {
+      await windowManager.setSkipTaskbar(false);
+    }
     await windowManager.setTitleBarStyle(
       TitleBarStyle.hidden,
       windowButtonVisibility: false,
@@ -702,37 +961,70 @@ class QingyaWindowController with WindowListener {
   @override
   void onWindowClose() {
     if (_exitRequested) return;
+    if (_mode != DesktopWindowMode.normal ||
+        _desiredMode != DesktopWindowMode.normal) {
+      return;
+    }
     if (!_closeRequested.isClosed) {
-      _closeRequested.add(null);
+      _closeRequested.add(_showSeq);
     }
   }
 
   /// 系统/任务栏最小化：立刻还原并走关到托盘/岛同一路径。
   @override
   void onWindowMinimize() {
-    if (_exitRequested) return;
-    if (_mode != DesktopWindowMode.normal) return;
-    unawaited(_redirectMinimizeToBackground());
+    if (_exitRequested || _transitioning || _redirectingMinimize) return;
+    if (_mode != DesktopWindowMode.normal ||
+        _desiredMode != DesktopWindowMode.normal) {
+      return;
+    }
+    unawaited(_redirectMinimizeToBackground(_showSeq));
   }
 
-  Future<void> _redirectMinimizeToBackground() async {
+  Future<void> _redirectMinimizeToBackground(int showSeq) async {
+    if (_redirectingMinimize) return;
+    _redirectingMinimize = true;
     try {
-      // 先退出系统最小化，再变成岛/托盘，避免卡在任务栏最小化态
-      if (await windowManager.isMinimized()) {
+      // 确认窗口此刻确实处于系统最小化态，过滤 showMain 后延迟到达的过期事件。
+      final minimized = await _isWindowMinimized();
+      if (!minimized) return;
+      if (_exitRequested ||
+          _transitioning ||
+          _showSeq != showSeq ||
+          _mode != DesktopWindowMode.normal ||
+          _desiredMode != DesktopWindowMode.normal) {
+        return;
+      }
+      // 先同步退出系统最小化，再变成岛/托盘，避免卡在任务栏最小化态。
+      final unminimized = await _nativeUnminimizeWindow();
+      if (!unminimized) {
         await windowManager.restore();
       }
-    } catch (_) {}
-    if (_exitRequested || _mode != DesktopWindowMode.normal) return;
-    if (!_closeRequested.isClosed) {
-      _closeRequested.add(null);
+      if (_exitRequested ||
+          _transitioning ||
+          _showSeq != showSeq ||
+          _mode != DesktopWindowMode.normal ||
+          _desiredMode != DesktopWindowMode.normal) {
+        return;
+      }
+      if (!_closeRequested.isClosed) {
+        _closeRequested.add(showSeq);
+      }
+    } catch (_) {
+    } finally {
+      _redirectingMinimize = false;
     }
   }
 
   /// 标题栏最小化按钮：与关闭一样收进背景（岛/托盘）。
   void requestHideToBackground() {
     if (_exitRequested) return;
+    if (_mode != DesktopWindowMode.normal ||
+        _desiredMode != DesktopWindowMode.normal) {
+      return;
+    }
     if (!_closeRequested.isClosed) {
-      _closeRequested.add(null);
+      _closeRequested.add(_showSeq);
     }
   }
 

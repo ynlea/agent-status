@@ -36,7 +36,7 @@ class DesktopHost extends ConsumerStatefulWidget {
 }
 
 class _DesktopHostState extends ConsumerState<DesktopHost> {
-  StreamSubscription<void>? _closeSub;
+  StreamSubscription<int>? _closeSub;
   StreamSubscription<DesktopWindowMode>? _modeSub;
   StreamSubscription<DesktopNotificationActivation>? _notifyActivationSub;
   DesktopWindowMode _mode = DesktopWindowMode.normal;
@@ -46,8 +46,8 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
     super.initState();
     if (!isQingyaDesktop) return;
     _mode = QingyaWindowController.instance.mode;
-    _closeSub = QingyaWindowController.instance.closeRequested.listen((_) {
-      unawaited(_onClose());
+    _closeSub = QingyaWindowController.instance.closeRequested.listen((seq) {
+      unawaited(_onClose(expectedShowSeq: seq));
     });
     _modeSub = QingyaWindowController.instance.modeStream.listen((m) {
       if (mounted) setState(() => _mode = m);
@@ -72,8 +72,10 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
     unawaited(QingyaWindowController.instance.showMain());
   }
 
-  Future<void> _onClose() async {
-    await ref.read(islandControllerProvider.notifier).onMainCloseRequested();
+  Future<void> _onClose({int? expectedShowSeq}) async {
+    await ref
+        .read(islandControllerProvider.notifier)
+        .onMainCloseRequested(expectedShowSeq: expectedShowSeq);
   }
 
   @override
@@ -99,26 +101,29 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
 
     // 仅主窗隐藏（岛形态）时在屏幕上显示灵动岛
     if (_mode == DesktopWindowMode.island) {
-      // 不用全透明 MaterialType，减少缩回主窗时表面残留全黑
+      // DesktopHost 位于 MaterialApp.builder 内（Navigator/Overlay 之上），
+      // 必须为独立岛宿主提供局部 Overlay，防止 Tooltip 等依赖 Overlay 的组件在 Release 下渲染灰块。
       return Material(
         color: const Color(0x00000000),
-        child: Align(
-          alignment: Alignment.topCenter,
-          child: Padding(
-            padding: EdgeInsets.only(
-              top: island.phase == IslandPhase.strip ? 3 : 4,
-            ),
-            child: IslandSurface(
-              viewModel: island,
-              standalone: true,
-              onOpenSession: widget.onOpenSession,
-              onOpenMain: () =>
-                  unawaited(QingyaWindowController.instance.showMain()),
-              onHoverEnter: ctrl.onHoverEnter,
-              onHoverExit: ctrl.onHoverExit,
-              onTap: ctrl.onTap,
-              onCollapse: ctrl.collapse,
-              onAnnouncementFinished: ctrl.onAnnouncementFinished,
+        child: _IslandOverlayHost(
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: Padding(
+              padding: EdgeInsets.only(
+                top: island.phase == IslandPhase.strip ? 3 : 4,
+              ),
+              child: IslandSurface(
+                viewModel: island,
+                standalone: true,
+                onOpenSession: widget.onOpenSession,
+                onOpenMain: () =>
+                    unawaited(QingyaWindowController.instance.showMain()),
+                onHoverEnter: ctrl.onHoverEnter,
+                onHoverExit: ctrl.onHoverExit,
+                onTap: ctrl.onTap,
+                onCollapse: ctrl.collapse,
+                onAnnouncementFinished: ctrl.onAnnouncementFinished,
+              ),
             ),
           ),
         ),
@@ -135,6 +140,46 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
         ],
       ),
     );
+  }
+}
+
+class _IslandOverlayHost extends StatefulWidget {
+  const _IslandOverlayHost({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_IslandOverlayHost> createState() => _IslandOverlayHostState();
+}
+
+class _IslandOverlayHostState extends State<_IslandOverlayHost> {
+  late final OverlayEntry _entry;
+
+  @override
+  void initState() {
+    super.initState();
+    _entry = OverlayEntry(builder: (_) => widget.child);
+  }
+
+  @override
+  void didUpdateWidget(covariant _IslandOverlayHost oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.child != widget.child) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _entry.markNeedsBuild();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _entry.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Overlay(initialEntries: [_entry]);
   }
 }
 

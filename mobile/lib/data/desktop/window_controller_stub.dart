@@ -14,15 +14,20 @@ class QingyaWindowController {
 
   DesktopWindowMode get mode => DesktopWindowMode.normal;
   Stream<DesktopWindowMode> get modeStream => const Stream.empty();
-  Stream<void> get closeRequested => const Stream.empty();
+  Stream<int> get closeRequested => const Stream.empty();
   bool get isReady => false;
   bool get isBackground => false;
+  bool get isBackgroundDesired => false;
+  int get showIntentSeq => 0;
   bool get isMainWindowForeground => false;
 
   Future<void> syncThemeBrightness(Brightness brightness) async {}
   Future<void> init() async {}
   Future<void> showMain() async {}
-  Future<void> hideToBackground({required bool preferIsland}) async {}
+  Future<void> hideToBackground({
+    required bool preferIsland,
+    int? expectedShowSeq,
+  }) async {}
   Future<void> enterIslandMode({
     double width = kIslandWindowWidth,
     double height = kIslandWindowHeight,
@@ -32,6 +37,8 @@ class QingyaWindowController {
     required double height,
   }) async {}
   Future<void> hideCompletely() async {}
+  Future<bool> isMaximized() async => false;
+  Future<void> toggleMaximize() async {}
   Future<void> quitApp() async {}
   void requestHideToBackground() {}
   Future<void> dispose() async {}

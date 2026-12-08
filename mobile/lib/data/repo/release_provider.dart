@@ -188,8 +188,12 @@ List<int>? _parseSemver(String raw) {
 
 /// 缓存服务端最新监测端版本信息，供侧栏、总览和设备运维台共享。
 final latestReleaseProvider = FutureProvider<ReleaseInfo?>((ref) async {
-  final settings = ref.watch(settingsProvider);
-  if (settings.demoMode) {
+  final conn = ref.watch(
+    settingsProvider.select(
+      (s) => (baseUrl: s.baseUrl, apiKey: s.apiKey, demoMode: s.demoMode),
+    ),
+  );
+  if (conn.demoMode) {
     return ReleaseInfo(
       version: '0.5.0',
       tag: 'v0.5.0',
@@ -211,13 +215,13 @@ final latestReleaseProvider = FutureProvider<ReleaseInfo?>((ref) async {
       ],
     );
   }
-  if (settings.baseUrl.trim().isEmpty || settings.apiKey.trim().isEmpty) {
+  if (conn.baseUrl.trim().isEmpty || conn.apiKey.trim().isEmpty) {
     return null;
   }
   try {
     final client = RestClient(
-      baseUrl: settings.baseUrl,
-      apiKey: settings.apiKey,
+      baseUrl: conn.baseUrl,
+      apiKey: conn.apiKey,
     );
     return await client.fetchLatestRelease();
   } catch (_) {

@@ -144,6 +144,8 @@ class IslandViewModel {
     this.todayCostUsd,
     this.todayEvents = 0,
     this.sproutEnabled = true,
+    this.sproutVariety,
+    this.sproutPot = SproutPot.terracotta,
     this.sproutOverride,
   });
 
@@ -165,6 +167,8 @@ class IslandViewModel {
   final double? todayCostUsd;
   final int todayEvents;
   final bool sproutEnabled;
+  final SproutVariety? sproutVariety;
+  final SproutPot sproutPot;
   final SproutGrowthState? sproutOverride;
 
   /// 轻芽嫩芽实时成长快照（支持预览覆盖，默认由当日用量与活跃状态实时推导）。
@@ -178,6 +182,8 @@ class IslandViewModel {
         doneCount: doneCount,
         todayTokens: todayTokens,
         todayEvents: todayEvents,
+        variety: sproutVariety,
+        equippedPot: sproutPot,
       );
 
   int get confirmCount =>
@@ -244,6 +250,8 @@ class IslandViewModel {
     double? todayCostUsd,
     int? todayEvents,
     bool? sproutEnabled,
+    SproutVariety? sproutVariety,
+    SproutPot? sproutPot,
     SproutGrowthState? sproutOverride,
     bool clearPrimary = false,
     bool clearAnnouncement = false,
@@ -270,6 +278,8 @@ class IslandViewModel {
           clearTodayTokens ? null : (todayCostUsd ?? this.todayCostUsd),
       todayEvents: clearTodayTokens ? 0 : (todayEvents ?? this.todayEvents),
       sproutEnabled: sproutEnabled ?? this.sproutEnabled,
+      sproutVariety: sproutVariety ?? this.sproutVariety,
+      sproutPot: sproutPot ?? this.sproutPot,
       sproutOverride: clearSproutOverride
           ? null
           : (sproutOverride ?? this.sproutOverride),
@@ -310,6 +320,8 @@ class IslandViewModel {
     double? todayCostUsd,
     int todayEvents = 0,
     bool sproutEnabled = true,
+    SproutVariety? sproutVariety,
+    SproutPot sproutPot = SproutPot.terracotta,
     SproutGrowthState? sproutOverride,
   }) {
     if (!enabled) {
@@ -330,6 +342,8 @@ class IslandViewModel {
         todayCostUsd: todayCostUsd,
         todayEvents: todayEvents,
         sproutEnabled: sproutEnabled,
+        sproutVariety: sproutVariety,
+        sproutPot: sproutPot,
         sproutOverride: sproutOverride,
       );
     }
@@ -361,6 +375,8 @@ class IslandViewModel {
       todayCostUsd: todayCostUsd,
       todayEvents: todayEvents,
       sproutEnabled: sproutEnabled,
+      sproutVariety: sproutVariety,
+      sproutPot: sproutPot,
       sproutOverride: sproutOverride,
     );
   }

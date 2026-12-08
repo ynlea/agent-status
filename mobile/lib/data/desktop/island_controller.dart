@@ -4,8 +4,11 @@ import 'dart:collection';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models.dart';
+import '../../domain/sprout_garden.dart';
+import '../../domain/sprout_growth.dart';
 import '../api/rest_client.dart';
 import '../prefs/settings_store.dart';
+import '../repo/sprout_repository.dart';
 import '../repo/status_repository.dart';
 import 'desktop_platform.dart';
 import 'island_models.dart';
@@ -27,15 +30,75 @@ class IslandController extends StateNotifier<IslandViewModel> {
         unawaited(_refreshTodayTokens());
       }
     });
-    _ref.listen<AppSettings>(settingsProvider, (_, next) {
+    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
       if (_disposed) return;
       if (_lastNotifyChannel != next.desktopNotifyChannel) {
         _lastNotifyChannel = next.desktopNotifyChannel;
         // 切换桌面提醒方式时清空岛上播报并重记基线，避免切回灵动岛时补发旧状态。
         _suppressAnnouncements(seedBaseline: true);
       }
-      _recompute(previousSessions: _lastAllSessions, nudge: false);
-      unawaited(_refreshTodayTokens());
+      final connChanged = prev?.baseUrl != next.baseUrl ||
+          prev?.apiKey != next.apiKey ||
+          prev?.demoMode != next.demoMode;
+      final islandToggledOn = prev?.islandEnabled == false && next.islandEnabled;
+      final islandRelevant = prev == null ||
+          connChanged ||
+          prev.islandEnabled != next.islandEnabled ||
+          prev.islandSproutEnabled != next.islandSproutEnabled ||
+          prev.desktopNotifyChannel != next.desktopNotifyChannel ||
+          prev.notifyEnabled != next.notifyEnabled ||
+          prev.notifyConfirm != next.notifyConfirm ||
+          prev.notifyWorking != next.notifyWorking ||
+          prev.notifyDone != next.notifyDone ||
+          prev.notifyConfirmLevel != next.notifyConfirmLevel ||
+          prev.notifyWorkingLevel != next.notifyWorkingLevel ||
+          prev.notifyDoneLevel != next.notifyDoneLevel ||
+          prev.notifyMutedMachines != next.notifyMutedMachines ||
+          prev.notifyMutedAgents != next.notifyMutedAgents;
+      if (islandRelevant) {
+        _recompute(previousSessions: _lastAllSessions, nudge: false);
+      }
+      if (connChanged || islandToggledOn) {
+        unawaited(_refreshTodayTokens());
+      }
+    });
+    _ref.listen<AsyncValue<SproutGardenSnapshot>>(sproutGardenProvider,
+        (_, next) {
+      if (_disposed) return;
+      final garden = next.valueOrNull;
+      if (garden == null) return;
+      final nextPot = garden.profile.equippedPot;
+      final nextVariety = garden.todaySpecimen?.variety;
+      if (_sproutPot != nextPot || _sproutVariety != nextVariety) {
+        _sproutPot = nextPot;
+        _sproutVariety = nextVariety;
+        _recompute(previousSessions: _lastAllSessions, nudge: false);
+      }
+    });
+    _ref.listen<SproutCelebrationEvent?>(sproutCelebrationProvider, (_, next) {
+      if (_disposed || next == null) return;
+      final settings = _ref.read(settingsProvider);
+      if (!settings.islandEnabled ||
+          !settings.islandSproutEnabled ||
+          settings.desktopNotifyChannel != DesktopNotifyChannel.island) {
+        return;
+      }
+      if (!QingyaWindowController.instance.isBackground) return;
+      _announceQueue.add(
+        IslandAnnouncement(
+          sessionKey: 'sprout:${next.id}',
+          state: SessionState.done,
+          machineName: '轻芽温室',
+          agentLabel: '成长里程碑',
+          projectLabel: next.title,
+          prompt: next.subtitle,
+          line: '${next.title} · ${next.subtitle}',
+        ),
+      );
+      if (!_playingAnnouncement) {
+        final snap = _ref.read(statusRepositoryProvider);
+        _playNextAnnouncement(_filteredNow(), snap.connected);
+      }
     });
     _modeSub = QingyaWindowController.instance.modeStream.listen((mode) {
       if (_disposed) return;
@@ -78,6 +141,8 @@ class IslandController extends StateNotifier<IslandViewModel> {
   int? _todayTokens;
   double? _todayCostUsd;
   int _todayEvents = 0;
+  SproutVariety? _sproutVariety;
+  SproutPot _sproutPot = SproutPot.terracotta;
   StreamSubscription<DesktopWindowMode>? _modeSub;
 
   /// 每次 morph 请求递增，旧 delayed shrink 看到过期值直接丢弃。
@@ -176,6 +241,8 @@ class IslandController extends StateNotifier<IslandViewModel> {
       todayCostUsd: _todayCostUsd,
       todayEvents: _todayEvents,
       sproutEnabled: settings.islandSproutEnabled,
+      sproutVariety: _sproutVariety,
+      sproutPot: _sproutPot,
     );
   }
 
@@ -510,15 +577,22 @@ class IslandController extends StateNotifier<IslandViewModel> {
 
     if (expanding) {
       // 先放大 HWND，再切 phase，避免裁切
-      if (wc.isReady && wc.mode == DesktopWindowMode.island) {
+      if (wc.isReady &&
+          wc.isBackgroundDesired &&
+          wc.mode == DesktopWindowMode.island) {
         final applied = await _runWindowOperation(
           () => wc.resizeIsland(width: targetWinW, height: targetWinH),
           isCurrent: () =>
               _isFormCurrent(gen, shapeGen) &&
+              wc.isBackgroundDesired &&
               wc.mode == DesktopWindowMode.island,
         );
         if (!_isFormCurrent(gen, shapeGen)) return;
-        if (!applied || wc.mode != DesktopWindowMode.island) return;
+        if (!applied ||
+            !wc.isBackgroundDesired ||
+            wc.mode != DesktopWindowMode.island) {
+          return;
+        }
         _appliedWinW = targetWinW;
         _appliedWinH = targetWinH;
       }
@@ -531,7 +605,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
         announcement:
             clearAnnouncement ? null : (announcement ?? state.announcement),
       );
-      if (wc.mode != DesktopWindowMode.island) {
+      if (wc.mode != DesktopWindowMode.island && wc.isBackgroundDesired) {
         unawaited(_syncWindowShape());
       }
     } else {
@@ -553,18 +627,25 @@ class IslandController extends StateNotifier<IslandViewModel> {
       await Future<void>.delayed(Duration(milliseconds: ms));
       if (!_isFormCurrent(gen, shapeGen)) return;
       if (_hovering || state.pinned || _playingAnnouncement) return;
-      if (wc.isReady && wc.mode == DesktopWindowMode.island) {
+      if (wc.isReady &&
+          wc.isBackgroundDesired &&
+          wc.mode == DesktopWindowMode.island) {
         final applied = await _runWindowOperation(
           () => wc.resizeIsland(width: targetWinW, height: targetWinH),
           isCurrent: () =>
               _isFormCurrent(gen, shapeGen) &&
+              wc.isBackgroundDesired &&
               wc.mode == DesktopWindowMode.island,
         );
         if (!_isFormCurrent(gen, shapeGen)) return;
-        if (!applied || wc.mode != DesktopWindowMode.island) return;
+        if (!applied ||
+            !wc.isBackgroundDesired ||
+            wc.mode != DesktopWindowMode.island) {
+          return;
+        }
         _appliedWinW = targetWinW;
         _appliedWinH = targetWinH;
-      } else {
+      } else if (wc.isBackgroundDesired) {
         unawaited(_syncWindowShape());
       }
     }
@@ -696,21 +777,31 @@ class IslandController extends StateNotifier<IslandViewModel> {
 
   void expand() => onTap();
 
-  Future<void> onMainCloseRequested() async {
+  Future<void> onMainCloseRequested({int? expectedShowSeq}) async {
     if (_disposed) return;
+    final wc = QingyaWindowController.instance;
+    final closeShowSeq = expectedShowSeq ?? wc.showIntentSeq;
+    if (wc.showIntentSeq != closeShowSeq) return;
     final settings = _ref.read(settingsProvider);
     final preferIsland = settings.islandEnabled;
     // 从主窗进岛前复位，避免上次展开态导致错位
     if (preferIsland) {
       _resetIslandPresentation();
     }
-    await _runWindowOperation(
-      () => QingyaWindowController.instance.hideToBackground(
+    final ran = await _runWindowOperation(
+      () => wc.hideToBackground(
         preferIsland: preferIsland,
+        expectedShowSeq: closeShowSeq,
       ),
-      isCurrent: () => !_disposed,
+      isCurrent: () => !_disposed && wc.showIntentSeq == closeShowSeq,
     );
-    if (_disposed || !preferIsland) return;
+    if (!ran ||
+        _disposed ||
+        !preferIsland ||
+        wc.showIntentSeq != closeShowSeq ||
+        wc.mode != DesktopWindowMode.island) {
+      return;
+    }
     // 关窗进岛后再用控制器目标尺寸校准一次，避免细条 HWND 残留错误高度。
     _appliedWinW = null;
     _appliedWinH = null;
@@ -748,8 +839,8 @@ class IslandController extends StateNotifier<IslandViewModel> {
       _islandEntryBlocked = false;
     }
 
-    // 主窗打开：不显示岛。
-    if (wc.mode == DesktopWindowMode.normal) {
+    // 主窗打开或已请求打开主窗：不显示岛，也不触发任何进岛或尺寸同步。
+    if (wc.mode == DesktopWindowMode.normal || !wc.isBackgroundDesired) {
       if (_isShapeCurrent(request)) {
         _appliedWinW = null;
         _appliedWinH = null;
@@ -761,7 +852,10 @@ class IslandController extends StateNotifier<IslandViewModel> {
       if (wc.mode != DesktopWindowMode.hidden) {
         final hidden = await _runWindowOperation(
           wc.hideCompletely,
-          isCurrent: () => _isShapeCurrent(request),
+          isCurrent: () =>
+              _isShapeCurrent(request) &&
+              wc.isBackgroundDesired &&
+              wc.mode != DesktopWindowMode.normal,
         );
         if (!hidden || !_isShapeCurrent(request)) return;
       }
@@ -777,6 +871,8 @@ class IslandController extends StateNotifier<IslandViewModel> {
     final h = target.$2;
     bool targetStillCurrent() {
       return _isShapeCurrent(request) &&
+          wc.isBackgroundDesired &&
+          wc.mode != DesktopWindowMode.normal &&
           state.isVisible &&
           _targetWindowSize() == (w, h);
     }

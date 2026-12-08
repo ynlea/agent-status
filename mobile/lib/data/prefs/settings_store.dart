@@ -127,6 +127,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
   }
 
   Future<void> save(AppSettings next) async {
+    final prev = state;
     final cleanedMachines = next.notifyMutedMachines
         .map((e) => e.trim())
         .where((e) => e.isNotEmpty)
@@ -138,33 +139,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
         .toSet()
         .toList();
 
-    await _prefs.setString(_kUrl, next.baseUrl.trim());
-    await _prefs.setString(_kKey, next.apiKey.trim());
-    await _prefs.setBool(_kNotifyEnabled, next.notifyEnabled);
-    await _prefs.setBool(_kConfirm, next.notifyConfirm);
-    await _prefs.setBool(_kWorking, next.notifyWorking);
-    await _prefs.setBool(_kDone, next.notifyDone);
-    await _prefs.setString(_kConfirmLevel, next.notifyConfirmLevel.storageValue);
-    await _prefs.setString(_kWorkingLevel, next.notifyWorkingLevel.storageValue);
-    await _prefs.setString(_kDoneLevel, next.notifyDoneLevel.storageValue);
-    await _prefs.setStringList(_kMutedMachines, cleanedMachines);
-    await _prefs.setStringList(_kMutedAgents, cleanedAgents);
-    await _prefs.setBool(_kMuteInForeground, next.notifyMuteInForeground);
-    await _prefs.setBool(_kDndEnabled, next.notifyDndEnabled);
-    await _prefs.setInt(_kDndStart, next.notifyDndStartMinute.clamp(0, 1439));
-    await _prefs.setInt(_kDndEnd, next.notifyDndEndMinute.clamp(0, 1439));
-    await _prefs.setBool(_kDndAllowConfirm, next.notifyDndAllowConfirm);
-    await _prefs.setBool(_kDemo, next.demoMode);
-    await _prefs.setString(_kThemeMode, next.themeMode.storageValue);
-    await _prefs.setString(_kColorPreset, next.colorPreset.storageValue);
-    await _prefs.setBool(_kIsland, next.islandEnabled);
-    await _prefs.setBool(_kIslandSprout, next.islandSproutEnabled);
-    await _prefs.setString(
-      _kDesktopNotifyChannel,
-      next.desktopNotifyChannel.storageValue,
-    );
-    await _prefs.setBool(_kDesktopMonitor, next.desktopMonitorEnabled);
-    state = next.copyWith(
+    final sanitized = next.copyWith(
       baseUrl: next.baseUrl.trim(),
       apiKey: next.apiKey.trim(),
       notifyMutedMachines: cleanedMachines,
@@ -172,8 +147,137 @@ class SettingsStore extends StateNotifier<AppSettings> {
       notifyDndStartMinute: next.notifyDndStartMinute.clamp(0, 1439),
       notifyDndEndMinute: next.notifyDndEndMinute.clamp(0, 1439),
     );
-    await MonitorBridge.apply(state);
-    await DesktopMonitorController.instance.apply(state);
+
+    // 优先即时更新内存状态，让开关动画首帧响应无卡顿，再按差异增量落盘。
+    state = sanitized;
+
+    final writes = <Future<bool>>[];
+    if (prev.baseUrl != sanitized.baseUrl) {
+      writes.add(_prefs.setString(_kUrl, sanitized.baseUrl));
+    }
+    if (prev.apiKey != sanitized.apiKey) {
+      writes.add(_prefs.setString(_kKey, sanitized.apiKey));
+    }
+    if (prev.notifyEnabled != sanitized.notifyEnabled) {
+      writes.add(_prefs.setBool(_kNotifyEnabled, sanitized.notifyEnabled));
+    }
+    if (prev.notifyConfirm != sanitized.notifyConfirm) {
+      writes.add(_prefs.setBool(_kConfirm, sanitized.notifyConfirm));
+    }
+    if (prev.notifyWorking != sanitized.notifyWorking) {
+      writes.add(_prefs.setBool(_kWorking, sanitized.notifyWorking));
+    }
+    if (prev.notifyDone != sanitized.notifyDone) {
+      writes.add(_prefs.setBool(_kDone, sanitized.notifyDone));
+    }
+    if (prev.notifyConfirmLevel != sanitized.notifyConfirmLevel) {
+      writes.add(
+        _prefs.setString(_kConfirmLevel, sanitized.notifyConfirmLevel.storageValue),
+      );
+    }
+    if (prev.notifyWorkingLevel != sanitized.notifyWorkingLevel) {
+      writes.add(
+        _prefs.setString(_kWorkingLevel, sanitized.notifyWorkingLevel.storageValue),
+      );
+    }
+    if (prev.notifyDoneLevel != sanitized.notifyDoneLevel) {
+      writes.add(
+        _prefs.setString(_kDoneLevel, sanitized.notifyDoneLevel.storageValue),
+      );
+    }
+    if (!_listEquals(prev.notifyMutedMachines, sanitized.notifyMutedMachines)) {
+      writes.add(_prefs.setStringList(_kMutedMachines, sanitized.notifyMutedMachines));
+    }
+    if (!_listEquals(prev.notifyMutedAgents, sanitized.notifyMutedAgents)) {
+      writes.add(_prefs.setStringList(_kMutedAgents, sanitized.notifyMutedAgents));
+    }
+    if (prev.notifyMuteInForeground != sanitized.notifyMuteInForeground) {
+      writes.add(
+        _prefs.setBool(_kMuteInForeground, sanitized.notifyMuteInForeground),
+      );
+    }
+    if (prev.notifyDndEnabled != sanitized.notifyDndEnabled) {
+      writes.add(_prefs.setBool(_kDndEnabled, sanitized.notifyDndEnabled));
+    }
+    if (prev.notifyDndStartMinute != sanitized.notifyDndStartMinute) {
+      writes.add(_prefs.setInt(_kDndStart, sanitized.notifyDndStartMinute));
+    }
+    if (prev.notifyDndEndMinute != sanitized.notifyDndEndMinute) {
+      writes.add(_prefs.setInt(_kDndEnd, sanitized.notifyDndEndMinute));
+    }
+    if (prev.notifyDndAllowConfirm != sanitized.notifyDndAllowConfirm) {
+      writes.add(
+        _prefs.setBool(_kDndAllowConfirm, sanitized.notifyDndAllowConfirm),
+      );
+    }
+    if (prev.demoMode != sanitized.demoMode) {
+      writes.add(_prefs.setBool(_kDemo, sanitized.demoMode));
+    }
+    if (prev.themeMode != sanitized.themeMode) {
+      writes.add(_prefs.setString(_kThemeMode, sanitized.themeMode.storageValue));
+    }
+    if (prev.colorPreset != sanitized.colorPreset) {
+      writes.add(
+        _prefs.setString(_kColorPreset, sanitized.colorPreset.storageValue),
+      );
+    }
+    if (prev.islandEnabled != sanitized.islandEnabled) {
+      writes.add(_prefs.setBool(_kIsland, sanitized.islandEnabled));
+    }
+    if (prev.islandSproutEnabled != sanitized.islandSproutEnabled) {
+      writes.add(_prefs.setBool(_kIslandSprout, sanitized.islandSproutEnabled));
+    }
+    if (prev.desktopNotifyChannel != sanitized.desktopNotifyChannel) {
+      writes.add(
+        _prefs.setString(
+          _kDesktopNotifyChannel,
+          sanitized.desktopNotifyChannel.storageValue,
+        ),
+      );
+    }
+    if (prev.desktopMonitorEnabled != sanitized.desktopMonitorEnabled) {
+      writes.add(
+        _prefs.setBool(_kDesktopMonitor, sanitized.desktopMonitorEnabled),
+      );
+    }
+    if (writes.isNotEmpty) {
+      await Future.wait(writes);
+    }
+
+    final connectionChanged = prev.baseUrl != sanitized.baseUrl ||
+        prev.apiKey != sanitized.apiKey ||
+        prev.demoMode != sanitized.demoMode;
+    final notifyChanged = prev.notifyEnabled != sanitized.notifyEnabled ||
+        prev.notifyConfirm != sanitized.notifyConfirm ||
+        prev.notifyWorking != sanitized.notifyWorking ||
+        prev.notifyDone != sanitized.notifyDone ||
+        prev.notifyConfirmLevel != sanitized.notifyConfirmLevel ||
+        prev.notifyWorkingLevel != sanitized.notifyWorkingLevel ||
+        prev.notifyDoneLevel != sanitized.notifyDoneLevel ||
+        prev.notifyMuteInForeground != sanitized.notifyMuteInForeground ||
+        prev.notifyDndEnabled != sanitized.notifyDndEnabled ||
+        prev.notifyDndStartMinute != sanitized.notifyDndStartMinute ||
+        prev.notifyDndEndMinute != sanitized.notifyDndEndMinute ||
+        prev.notifyDndAllowConfirm != sanitized.notifyDndAllowConfirm ||
+        !_listEquals(prev.notifyMutedMachines, sanitized.notifyMutedMachines) ||
+        !_listEquals(prev.notifyMutedAgents, sanitized.notifyMutedAgents);
+    final desktopMonitorChanged =
+        connectionChanged || prev.desktopMonitorEnabled != sanitized.desktopMonitorEnabled;
+
+    if (connectionChanged || notifyChanged) {
+      await MonitorBridge.apply(sanitized);
+    }
+    if (desktopMonitorChanged) {
+      await DesktopMonitorController.instance.apply(sanitized);
+    }
+  }
+
+  static bool _listEquals(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   Future<void> enableDemo() async {

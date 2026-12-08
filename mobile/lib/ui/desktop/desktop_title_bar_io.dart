@@ -39,7 +39,7 @@ class _DesktopTitleBarState extends State<DesktopTitleBar> with WindowListener {
 
   Future<void> _syncMax() async {
     try {
-      final m = await windowManager.isMaximized();
+      final m = await QingyaWindowController.instance.isMaximized();
       if (mounted) setState(() => _maximized = m);
     } catch (_) {}
   }
@@ -76,13 +76,8 @@ class _DesktopTitleBarState extends State<DesktopTitleBar> with WindowListener {
                   unawaited(windowManager.startDragging());
                 },
                 onDoubleTap: () async {
-                  try {
-                    if (await windowManager.isMaximized()) {
-                      await windowManager.unmaximize();
-                    } else {
-                      await windowManager.maximize();
-                    }
-                  } catch (_) {}
+                  await QingyaWindowController.instance.toggleMaximize();
+                  await _syncMax();
                 },
                 child: const SizedBox.expand(),
               ),
@@ -97,13 +92,8 @@ class _DesktopTitleBarState extends State<DesktopTitleBar> with WindowListener {
                   ? Icons.fullscreen_exit_rounded
                   : Icons.crop_square_rounded,
               onTap: () async {
-                try {
-                  if (await windowManager.isMaximized()) {
-                    await windowManager.unmaximize();
-                  } else {
-                    await windowManager.maximize();
-                  }
-                } catch (_) {}
+                await QingyaWindowController.instance.toggleMaximize();
+                await _syncMax();
               },
             ),
             _CaptionButton(

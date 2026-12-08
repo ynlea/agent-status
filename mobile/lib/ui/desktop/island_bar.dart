@@ -479,13 +479,10 @@ class _HoverCapsule extends StatelessWidget {
         child: Row(
           children: [
             if (viewModel.sproutEnabled)
-              Tooltip(
-                message: viewModel.sproutGrowth.hintText,
-                child: QingyaSproutBadge(
-                  growth: viewModel.sproutGrowth,
-                  size: 24,
-                  dotColor: viewModel.connected ? c.online : c.offline,
-                ),
+              QingyaSproutBadge(
+                growth: viewModel.sproutGrowth,
+                size: 24,
+                dotColor: viewModel.connected ? c.online : c.offline,
               )
             else
               _BrandEmblem(
@@ -936,7 +933,7 @@ class _CommandPanelState extends State<_CommandPanel> {
               child: Row(
                 children: [
                   if (vm.sproutEnabled)
-                    Tooltip(
+                    _OptionalOverlayTooltip(
                       message:
                           '${growth.hintText}\n${growth.stage.descriptionZh}',
                       child: QingyaSproutBadge(
@@ -969,7 +966,7 @@ class _CommandPanelState extends State<_CommandPanel> {
                             if (vm.sproutEnabled) ...[
                               const SizedBox(width: 6),
                               Flexible(
-                                child: Tooltip(
+                                child: _OptionalOverlayTooltip(
                                   message:
                                       '${growth.hintText}\n${growth.stage.descriptionZh}',
                                   child: Container(
@@ -987,7 +984,10 @@ class _CommandPanelState extends State<_CommandPanel> {
                                       ),
                                     ),
                                     child: Text(
-                                      growth.stage.shortTag,
+                                      growth.isMaxStage &&
+                                              growth.variety != null
+                                          ? 'Lv.${growth.stage.level} ${growth.variety!.labelZh}'
+                                          : growth.stage.shortTag,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
@@ -1435,6 +1435,27 @@ class _SegmentTab extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 仅在祖先存在 Overlay 时启用 Tooltip，防止独立悬浮窗场景下触发 No Overlay 报错灰块。
+class _OptionalOverlayTooltip extends StatelessWidget {
+  const _OptionalOverlayTooltip({
+    required this.message,
+    required this.child,
+  });
+
+  final String message;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (Overlay.maybeOf(context) == null) return child;
+    return Tooltip(
+      message: message,
+      preferBelow: true,
+      child: child,
     );
   }
 }

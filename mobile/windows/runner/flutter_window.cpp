@@ -359,6 +359,45 @@ void FlutterWindow::HandleGeometryMethodCall(
   const auto& method = call.method_name();
   const auto* args = TryAs<flutter::EncodableMap>(call.arguments());
 
+  if (method == "getWindowState") {
+    HWND hwnd = GetHandle();
+    flutter::EncodableMap resp;
+    resp[flutter::EncodableValue("minimized")] =
+        flutter::EncodableValue(hwnd != nullptr && IsIconic(hwnd) != FALSE);
+    resp[flutter::EncodableValue("maximized")] =
+        flutter::EncodableValue(hwnd != nullptr && IsZoomed(hwnd) != FALSE);
+    resp[flutter::EncodableValue("visible")] = flutter::EncodableValue(
+        hwnd != nullptr && IsWindowVisible(hwnd) != FALSE);
+    result->Success(flutter::EncodableValue(resp));
+    return;
+  }
+
+  if (method == "unminimizeWindow") {
+    result->Success(flutter::EncodableValue(UnminimizeWindow()));
+    return;
+  }
+
+  if (method == "setMaximized") {
+    bool maximized = false;
+    if (args) {
+      TryGetBool(*args, "maximized", &maximized);
+    }
+    result->Success(flutter::EncodableValue(SetMaximized(maximized)));
+    return;
+  }
+
+  if (method == "presentMainWindow") {
+    bool maximize = false;
+    bool preserve_state = false;
+    if (args) {
+      TryGetBool(*args, "maximize", &maximize);
+      TryGetBool(*args, "preserveState", &preserve_state);
+    }
+    result->Success(
+        flutter::EncodableValue(PresentMainWindow(maximize, preserve_state)));
+    return;
+  }
+
   if (method == "captureMainBounds") {
     result->Success(flutter::EncodableValue(CaptureMainBounds()));
     return;
@@ -368,14 +407,16 @@ void FlutterWindow::HandleGeometryMethodCall(
     double width = 0.0;
     double height = 0.0;
     bool lock_monitor = false;
+    bool ensure_visible = false;
     if (!args || !TryGetDouble(*args, "width", &width) ||
         !TryGetDouble(*args, "height", &height)) {
       result->Error("invalid_args", "width and height are required");
       return;
     }
     TryGetBool(*args, "lockMonitor", &lock_monitor);
+    TryGetBool(*args, "ensureVisible", &ensure_visible);
     result->Success(flutter::EncodableValue(
-        ApplyIslandPlacement(width, height, lock_monitor)));
+        ApplyIslandPlacement(width, height, lock_monitor, ensure_visible)));
     return;
   }
 
@@ -402,15 +443,17 @@ void FlutterWindow::HandleGeometryMethodCall(
     double default_h = 760.0;
     double min_w = 920.0;
     double min_h = 620.0;
+    bool from_island = false;
     if (args) {
       TryGetDouble(*args, "defaultWidth", &default_w);
       TryGetDouble(*args, "defaultHeight", &default_h);
       TryGetDouble(*args, "minWidth", &min_w);
       TryGetDouble(*args, "minHeight", &min_h);
+      TryGetBool(*args, "fromIsland", &from_island);
     }
     bool maximized = false;
-    const bool ok =
-        RestoreMainBounds(default_w, default_h, min_w, min_h, &maximized);
+    const bool ok = RestoreMainBounds(default_w, default_h, min_w, min_h,
+                                      from_island, &maximized);
     flutter::EncodableMap resp;
     resp[flutter::EncodableValue("restored")] = flutter::EncodableValue(ok);
     resp[flutter::EncodableValue("maximized")] =
@@ -476,20 +519,29 @@ HMONITOR FlutterWindow::ResolveTargetMonitor(
 
 bool FlutterWindow::CaptureMainBounds() {
   HWND hwnd = GetHandle();
-  if (!hwnd || island_mode_) {
+  if (!hwnd || island_mode_ || island_style_applied_) {
     return false;
   }
   if (IsIconic(hwnd)) {
     return false;
   }
-  if (!island_style_applied_) {
+  {
     const DWORD style =
         static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
     constexpr DWORD kPopupStyle = static_cast<DWORD>(WS_POPUP);
     constexpr DWORD kOverlappedStyle = static_cast<DWORD>(WS_OVERLAPPEDWINDOW);
+    constexpr DWORD kTransientStateMask =
+        static_cast<DWORD>(WS_MINIMIZE | WS_MAXIMIZE | WS_VISIBLE);
     if ((style & kPopupStyle) == 0) {
-      saved_main_style_ = style | kOverlappedStyle;
+      saved_main_style_ = (style & ~kTransientStateMask) | kOverlappedStyle;
       has_saved_main_style_ = true;
+    }
+    const DWORD exstyle =
+        static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    if ((exstyle & static_cast<DWORD>(WS_EX_TOOLWINDOW)) == 0) {
+      saved_had_appwindow_ =
+          (exstyle & static_cast<DWORD>(WS_EX_APPWINDOW)) != 0;
+      has_saved_main_exstyle_ = true;
     }
   }
   HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -513,27 +565,49 @@ void FlutterWindow::ApplyIslandWindowStyle(HWND hwnd) {
   if (!hwnd) {
     return;
   }
-  if (IsZoomed(hwnd)) {
+  if (IsIconic(hwnd) || IsZoomed(hwnd)) {
+    applying_native_bounds_ = true;
     ShowWindow(hwnd, SW_RESTORE);
+    applying_native_bounds_ = false;
   }
   constexpr DWORD kPopupStyle = static_cast<DWORD>(WS_POPUP);
   constexpr DWORD kOverlappedStyle = static_cast<DWORD>(WS_OVERLAPPEDWINDOW);
+  constexpr DWORD kTransientStateMask =
+      static_cast<DWORD>(WS_MINIMIZE | WS_MAXIMIZE | WS_VISIBLE);
   constexpr DWORD kChromeMask = static_cast<DWORD>(
       WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
-      WS_SYSMENU | WS_DLGFRAME | WS_BORDER);
+      WS_SYSMENU | WS_DLGFRAME | WS_BORDER | WS_MINIMIZE | WS_MAXIMIZE);
   const DWORD current =
       static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
   if (!has_saved_main_style_ && !island_style_applied_) {
-    saved_main_style_ = (current & ~kPopupStyle) | kOverlappedStyle;
+    saved_main_style_ =
+        ((current & ~kPopupStyle & ~kTransientStateMask) | kOverlappedStyle);
     has_saved_main_style_ = true;
+  }
+  const DWORD current_ex =
+      static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+  if (!has_saved_main_exstyle_ && !island_style_applied_) {
+    saved_had_appwindow_ =
+        (current_ex & static_cast<DWORD>(WS_EX_APPWINDOW)) != 0;
+    has_saved_main_exstyle_ = true;
   }
   // Remove WS_CAPTION/WS_SYSMENU and switch to WS_POPUP so Windows win32k
   // never clamps the narrow strip (108px) up to SM_CXMIN (~136-160px).
+  // Also apply WS_EX_TOOLWINDOW so Taskbar / Alt-Tab never treat the island as
+  // a normal app window (preventing stray minimize / ghost taskbar icons).
   const DWORD popup_style = (current & ~kChromeMask) | kPopupStyle;
+  const DWORD tool_exstyle =
+      (current_ex & ~static_cast<DWORD>(WS_EX_APPWINDOW)) |
+      static_cast<DWORD>(WS_EX_TOOLWINDOW);
   island_style_applied_ = true;
-  if (popup_style != current) {
+  if (popup_style != current || tool_exstyle != current_ex) {
     applying_native_bounds_ = true;
-    SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(popup_style));
+    if (popup_style != current) {
+      SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(popup_style));
+    }
+    if (tool_exstyle != current_ex) {
+      SetWindowLongPtrW(hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(tool_exstyle));
+    }
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                  SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
                      SWP_FRAMECHANGED);
@@ -542,23 +616,46 @@ void FlutterWindow::ApplyIslandWindowStyle(HWND hwnd) {
 }
 
 void FlutterWindow::RestoreMainWindowStyle(HWND hwnd) {
-  if (!hwnd || !island_style_applied_) {
+  if (!hwnd) {
+    return;
+  }
+  if (IsIconic(hwnd)) {
+    applying_native_bounds_ = true;
+    ShowWindow(hwnd, SW_RESTORE);
+    applying_native_bounds_ = false;
+  }
+  if (!island_style_applied_) {
     return;
   }
   constexpr DWORD kPopupStyle = static_cast<DWORD>(WS_POPUP);
   constexpr DWORD kOverlappedStyle = static_cast<DWORD>(WS_OVERLAPPEDWINDOW);
   constexpr DWORD kVisibleStyle = static_cast<DWORD>(WS_VISIBLE);
+  constexpr DWORD kTransientStateMask =
+      static_cast<DWORD>(WS_MINIMIZE | WS_MAXIMIZE | WS_VISIBLE);
   const DWORD current =
       static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
   const DWORD visible_bit = current & kVisibleStyle;
   const DWORD base = has_saved_main_style_
                          ? saved_main_style_
-                         : ((current & ~kPopupStyle) | kOverlappedStyle);
-  const DWORD restored = (base & ~kVisibleStyle) | visible_bit;
+                         : ((current & ~kPopupStyle & ~kTransientStateMask) |
+                            kOverlappedStyle);
+  const DWORD restored = (base & ~kTransientStateMask) | visible_bit;
+
+  const DWORD current_ex =
+      static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+  DWORD restored_ex = current_ex & ~static_cast<DWORD>(WS_EX_TOOLWINDOW);
+  if (has_saved_main_exstyle_ && saved_had_appwindow_) {
+    restored_ex |= static_cast<DWORD>(WS_EX_APPWINDOW);
+  }
   island_style_applied_ = false;
-  if (restored != current) {
+  if (restored != current || restored_ex != current_ex) {
     applying_native_bounds_ = true;
-    SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(restored));
+    if (restored != current) {
+      SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(restored));
+    }
+    if (restored_ex != current_ex) {
+      SetWindowLongPtrW(hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(restored_ex));
+    }
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                  SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
                      SWP_FRAMECHANGED);
@@ -636,7 +733,8 @@ void FlutterWindow::ApplyPhysicalBounds(HWND hwnd, HWND insert_after,
 
 bool FlutterWindow::ApplyIslandPlacement(double logical_width,
                                          double logical_height,
-                                         bool lock_monitor) {
+                                         bool lock_monitor,
+                                         bool ensure_visible) {
   HWND hwnd = GetHandle();
   if (!hwnd) {
     return false;
@@ -686,6 +784,12 @@ bool FlutterWindow::ApplyIslandPlacement(double logical_width,
 
   const RECT target{phys_x, phys_y, phys_x + phys_w, phys_y + phys_h};
   ApplyPhysicalBounds(hwnd, HWND_TOPMOST, target, SWP_FRAMECHANGED);
+  if (ensure_visible && !IsWindowVisible(hwnd)) {
+    applying_native_bounds_ = true;
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    applying_native_bounds_ = false;
+    ApplyPhysicalBounds(hwnd, HWND_TOPMOST, target, 0U);
+  }
   CenterIslandClientArea(hwnd, work, phys_y);
   return true;
 }
@@ -694,11 +798,13 @@ bool FlutterWindow::RestoreMainBounds(double default_logical_w,
                                       double default_logical_h,
                                       double min_logical_w,
                                       double min_logical_h,
+                                      bool from_island,
                                       bool* out_maximized) {
   HWND hwnd = GetHandle();
   if (!hwnd) {
     return false;
   }
+  const bool was_island_style = island_style_applied_;
   island_mode_ = false;
   island_monitor_device_.clear();
   island_logical_width_ = 0.0;
@@ -707,6 +813,28 @@ bool FlutterWindow::RestoreMainBounds(double default_logical_w,
 
   if (out_maximized) {
     *out_maximized = saved_main_maximized_;
+  }
+
+  // Tray-hidden window that remained maximized needs no bounds reset; never
+  // skip restoration when returning from island mode or an undersized rect.
+  if (!from_island && !was_island_style && IsZoomed(hwnd) && !IsIconic(hwnd)) {
+    RECT cur{};
+    const double cur_scale =
+        GetMonitorScale(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+    if (GetWindowRect(hwnd, &cur) &&
+        (cur.right - cur.left) >= ScaleToPhysical(min_logical_w, cur_scale) &&
+        (cur.bottom - cur.top) >= ScaleToPhysical(min_logical_h, cur_scale)) {
+      if (out_maximized) {
+        *out_maximized = true;
+      }
+      return true;
+    }
+  }
+
+  if (IsIconic(hwnd) || IsZoomed(hwnd)) {
+    applying_native_bounds_ = true;
+    ShowWindow(hwnd, SW_RESTORE);
+    applying_native_bounds_ = false;
   }
 
   HMONITOR monitor = ResolveTargetMonitor(saved_main_monitor_device_,
@@ -744,6 +872,66 @@ bool FlutterWindow::RestoreMainBounds(double default_logical_w,
   }
 
   ApplyPhysicalBounds(hwnd, HWND_NOTOPMOST, target, SWP_FRAMECHANGED);
+  return true;
+}
+
+bool FlutterWindow::PresentMainWindow(bool maximize, bool preserve_state) {
+  HWND hwnd = GetHandle();
+  if (!hwnd) {
+    return false;
+  }
+  applying_native_bounds_ = true;
+  if (preserve_state) {
+    if (IsIconic(hwnd)) {
+      ShowWindow(hwnd, SW_RESTORE);
+    } else if (!IsWindowVisible(hwnd)) {
+      ShowWindow(hwnd, IsZoomed(hwnd) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+    }
+  } else {
+    if (IsIconic(hwnd)) {
+      ShowWindow(hwnd, SW_RESTORE);
+    }
+    ShowWindow(hwnd, maximize ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+  }
+  applying_native_bounds_ = false;
+
+  SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+  BringWindowToTop(hwnd);
+  const BOOL focused = SetForegroundWindow(hwnd);
+  if (!focused || GetForegroundWindow() != hwnd) {
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+  }
+  if (GetForegroundWindow() == hwnd && flutter_controller_ &&
+      flutter_controller_->view()) {
+    if (HWND child = flutter_controller_->view()->GetNativeWindow()) {
+      SetFocus(child);
+    }
+  }
+  return true;
+}
+
+bool FlutterWindow::UnminimizeWindow() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) {
+    return false;
+  }
+  if (IsIconic(hwnd)) {
+    applying_native_bounds_ = true;
+    ShowWindow(hwnd, SW_RESTORE);
+    applying_native_bounds_ = false;
+  }
+  return true;
+}
+
+bool FlutterWindow::SetMaximized(bool maximized) {
+  HWND hwnd = GetHandle();
+  if (!hwnd) {
+    return false;
+  }
+  ShowWindow(hwnd, maximized ? SW_MAXIMIZE : SW_RESTORE);
   return true;
 }
 
@@ -825,7 +1013,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         // Re-anchor cleanly on live DPI change while floating in island mode.
         if (island_logical_width_ > 0.0 && island_logical_height_ > 0.0) {
           ApplyIslandPlacement(island_logical_width_, island_logical_height_,
-                               /*lock_monitor=*/false);
+                               /*lock_monitor=*/false,
+                               /*ensure_visible=*/false);
         }
         return 0;
       }
@@ -835,7 +1024,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       if (island_mode_ && !applying_native_bounds_ &&
           island_logical_width_ > 0.0 && island_logical_height_ > 0.0) {
         ApplyIslandPlacement(island_logical_width_, island_logical_height_,
-                             /*lock_monitor=*/false);
+                             /*lock_monitor=*/false,
+                             /*ensure_visible=*/false);
       }
       break;
 
@@ -844,7 +1034,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
           wparam == SPI_SETWORKAREA && island_logical_width_ > 0.0 &&
           island_logical_height_ > 0.0) {
         ApplyIslandPlacement(island_logical_width_, island_logical_height_,
-                             /*lock_monitor=*/false);
+                             /*lock_monitor=*/false,
+                             /*ensure_visible=*/false);
       }
       break;
   }

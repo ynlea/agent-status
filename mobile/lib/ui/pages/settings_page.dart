@@ -729,10 +729,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
     Future<void> saveLocal(AppSettings next) async {
       await ref.read(settingsProvider.notifier).save(next);
       if (!mounted) return;
-      setState(() {
-        _monitorStatus = MonitorBridge.lastStatus;
-        _desktopMonitor = DesktopMonitorController.instance.state;
-      });
+      final nextMonitorStatus = MonitorBridge.lastStatus;
+      final nextDesktopMonitor = DesktopMonitorController.instance.state;
+      if (_monitorStatus != nextMonitorStatus ||
+          _desktopMonitor != nextDesktopMonitor) {
+        setState(() {
+          _monitorStatus = nextMonitorStatus;
+          _desktopMonitor = nextDesktopMonitor;
+        });
+      }
     }
 
     Future<void> save(AppSettings next) async {
@@ -1266,7 +1271,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                         (AppThemeMode.dark, '深色'),
                       ],
                       onChanged: (mode) =>
-                          save(settings.copyWith(themeMode: mode)),
+                          saveLocal(settings.copyWith(themeMode: mode)),
                     ),
                   ],
                 )
@@ -1292,7 +1297,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                           (AppThemeMode.dark, '深色'),
                         ],
                         onChanged: (mode) =>
-                            save(settings.copyWith(themeMode: mode)),
+                            saveLocal(settings.copyWith(themeMode: mode)),
                       ),
                     ),
                   ],
@@ -1322,7 +1327,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                         (AppColorPreset.warm, '森墨暖砂'),
                       ],
                       onChanged: (preset) =>
-                          save(settings.copyWith(colorPreset: preset)),
+                          saveLocal(settings.copyWith(colorPreset: preset)),
                     ),
                   ],
                 )
@@ -1348,7 +1353,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                           (AppColorPreset.warm, '森墨暖砂'),
                         ],
                         onChanged: (preset) =>
-                            save(settings.copyWith(colorPreset: preset)),
+                            saveLocal(settings.copyWith(colorPreset: preset)),
                       ),
                     ),
                   ],
@@ -1361,7 +1366,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
             subtitle: '在总览顶栏展示随今日产出动态成长的嫩芽，次日自动重置',
             value: settings.islandSproutEnabled,
             onChanged: (value) =>
-                save(settings.copyWith(islandSproutEnabled: value)),
+                saveLocal(settings.copyWith(islandSproutEnabled: value)),
           ),
         ],
       ],
@@ -1690,7 +1695,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                 subtitle: '关闭主窗口后收起为屏幕顶部状态胶囊，可与系统通知并存',
                 value: settings.islandEnabled,
                 onChanged: (value) =>
-                    save(settings.copyWith(islandEnabled: value)),
+                    saveLocal(settings.copyWith(islandEnabled: value)),
               ),
               Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
               _SettingsSwitchRow(
@@ -1698,7 +1703,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                 subtitle: '嫩芽图标随实时会话状态与今日产出动态成长，次日自动重置',
                 value: settings.islandSproutEnabled,
                 onChanged: (value) =>
-                    save(settings.copyWith(islandSproutEnabled: value)),
+                    saveLocal(settings.copyWith(islandSproutEnabled: value)),
               ),
             ],
           ),

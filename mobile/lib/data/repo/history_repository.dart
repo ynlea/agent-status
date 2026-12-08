@@ -141,7 +141,16 @@ class SessionUsageKey {
 final sessionUsageProvider =
     FutureProvider.autoDispose.family<SessionUsageData, SessionUsageKey>(
   (ref, key) async {
-    final s = ref.watch(settingsProvider);
+    final s = ref.watch(
+      settingsProvider.select(
+        (v) => (
+          baseUrl: v.baseUrl,
+          apiKey: v.apiKey,
+          demoMode: v.demoMode,
+          isConfigured: v.isConfigured,
+        ),
+      ),
+    );
     if (!s.isConfigured) {
       return SessionUsageData(
         machineId: key.machineId,
@@ -174,7 +183,16 @@ final sessionUsageProvider =
 final sessionHistoryProvider =
     FutureProvider.autoDispose.family<List<HistoryEntry>, SessionUsageKey>(
   (ref, key) async {
-    final s = ref.watch(settingsProvider);
+    final s = ref.watch(
+      settingsProvider.select(
+        (v) => (
+          baseUrl: v.baseUrl,
+          apiKey: v.apiKey,
+          demoMode: v.demoMode,
+          isConfigured: v.isConfigured,
+        ),
+      ),
+    );
     // 订阅当前会话状态，流转时自动重新拉取该会话的状态记录。
     ref.watch(
       statusRepositoryProvider.select((snap) {
@@ -225,7 +243,16 @@ class DeviceUsageSummary {
 final deviceUsageProvider =
     FutureProvider.autoDispose.family<DeviceUsageSummary, String>(
   (ref, machineId) async {
-    final s = ref.watch(settingsProvider);
+    final s = ref.watch(
+      settingsProvider.select(
+        (v) => (
+          baseUrl: v.baseUrl,
+          apiKey: v.apiKey,
+          demoMode: v.demoMode,
+          isConfigured: v.isConfigured,
+        ),
+      ),
+    );
     final now = DateTime.now();
     final dayStart = DateTime(now.year, now.month, now.day);
     final weekStart = dayStart.subtract(const Duration(days: 6));
@@ -260,7 +287,16 @@ final deviceUsageProvider =
 /// 所有设备的今日用量映射（设备列表卡微进度条用）。
 final machinesTodayUsageProvider =
     FutureProvider.autoDispose<Map<String, UsageMetrics>>((ref) async {
-  final s = ref.watch(settingsProvider);
+  final s = ref.watch(
+    settingsProvider.select(
+      (v) => (
+        baseUrl: v.baseUrl,
+        apiKey: v.apiKey,
+        demoMode: v.demoMode,
+        isConfigured: v.isConfigured,
+      ),
+    ),
+  );
   ref.watch(statusRepositoryProvider.select((st) => st.machineDeletedSeq));
   if (!s.isConfigured) return const {};
   if (s.demoMode) {
