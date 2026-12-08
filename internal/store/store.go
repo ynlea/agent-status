@@ -92,5 +92,38 @@ type Store interface {
 	// UpsertSproutDayNote saves a short daily journal note or harvest timestamp for one local day.
 	UpsertSproutDayNote(day string, req apitypes.SproutDayNoteUpdateRequest) (apitypes.SproutDayNote, error)
 
+	// MCP 网关控制面配置、AES-256-GCM 密钥库、多设备运行态与调用可观测性接口。
+	SetMCPSecretKey(ikm string)
+	GetMCPConfigSnapshot() (apitypes.MCPConfigSnapshot, error)
+	GetMCPConfigVersion() int64
+	UpdateMCPSettings(s apitypes.MCPGatewaySettings) (apitypes.MCPGatewaySettings, int64, error)
+	UpsertMCPUpstream(u apitypes.MCPUpstreamTemplate) (apitypes.MCPUpstreamTemplate, int64, error)
+	DeleteMCPUpstream(scope, upstreamID string) (int64, error)
+	UpsertMCPProject(p apitypes.MCPProject) (apitypes.MCPProject, int64, error)
+	DeleteMCPProject(projectID string) (int64, error)
+	GetMCPDeviceOverride(machineID string) (apitypes.MCPDeviceOverride, error)
+	UpsertMCPDeviceOverride(o apitypes.MCPDeviceOverride) (apitypes.MCPDeviceOverride, int64, error)
+	ListMCPSecrets(scope string) ([]apitypes.MCPSecretMeta, error)
+	UpsertMCPSecret(scope, name, description, plaintext string) (apitypes.MCPSecretMeta, int64, error)
+	DeleteMCPSecret(scope, name string) (int64, error)
+	ListMCPEntryTokens() ([]apitypes.MCPEntryToken, error)
+	CreateMCPEntryToken(req apitypes.MCPEntryTokenUpsertRequest, isDefault bool) (apitypes.MCPEntryToken, int64, error)
+	UpdateMCPEntryToken(id string, req apitypes.MCPEntryTokenUpsertRequest) (apitypes.MCPEntryToken, int64, error)
+	RotateMCPEntryToken(id string) (apitypes.MCPEntryToken, int64, error)
+	RevealMCPEntryToken(id string) (apitypes.MCPEntryToken, error)
+	DeleteMCPEntryToken(id string) (int64, error)
+	EnsureDefaultMCPEntryToken() (apitypes.MCPEntryToken, int64, bool, error)
+	ListMCPToolOverrides(serviceID string) ([]apitypes.MCPToolOverride, error)
+	UpsertMCPToolOverride(o apitypes.MCPToolOverride) (apitypes.MCPToolOverride, int64, error)
+	DeleteMCPToolOverride(serviceID, originalToolName, scopeType, scopeID string) (int64, error)
+	BuildMCPSyncEnvelope(machineID string) (apitypes.MCPConfigSyncEnvelope, error)
+	CommitMCPImport(req apitypes.MCPImportCommitRequest) (apitypes.MCPClientImportResult, error)
+	ApplyMCPGatewayReport(req apitypes.MCPGatewayReportRequest) (callsAccepted int, configVersion int64, err error)
+	ListMCPMachines() (apitypes.MCPMachinesOverviewResponse, error)
+	GetMCPMachineDetail(machineID string) (apitypes.MCPMachineDetailResponse, error)
+	ListMCPCalls(q apitypes.MCPCallsQuery) (apitypes.MCPCallsListResponse, error)
+	DeleteMCPCalls(machineID string, before *time.Time) (int64, error)
+	MCPAnalytics(q apitypes.MCPAnalyticsQuery) (apitypes.MCPAnalyticsResponse, error)
+
 	Close() error
 }

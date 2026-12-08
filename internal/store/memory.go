@@ -49,6 +49,7 @@ type Memory struct {
 	sproutProfile    apitypes.SproutProfile
 	sproutNotes      map[string]apitypes.SproutDayNote
 	sproutDraws      map[string]apitypes.SproutDayDraw
+	mcp              *memoryMCPState
 }
 
 func NewMemory(maxHistory int) *Memory {
@@ -72,6 +73,7 @@ func NewMemory(maxHistory int) *Memory {
 		sproutProfile:    apitypes.SproutProfile{EquippedPot: "terracotta"},
 		sproutNotes:      make(map[string]apitypes.SproutDayNote),
 		sproutDraws:      make(map[string]apitypes.SproutDayDraw),
+		mcp:              newMemoryMCPState(),
 	}
 	for _, p := range bundledPublicPrices {
 		m.prices.upsert(p, SourceBundled)
@@ -142,6 +144,9 @@ func (m *Memory) ApplyReport(req apitypes.ReportRequest) (changed []apitypes.Ses
 		BinarySHA256: binSHA,
 		Online:       true,
 		LastSeenAt:   now,
+	}
+	if req.MCPGateway != nil {
+		m.mergeMCPMachineSummaryLocked(req.MachineID, *req.MCPGateway, now)
 	}
 
 	keep := make(map[sessionKey]struct{}, len(req.Sessions))
@@ -296,6 +301,9 @@ func (m *Memory) RenameMachine(machineID, name string) (apitypes.Machine, error)
 	prev.MachineName = name
 	m.machines[machineID] = prev
 	m.nameLocked[machineID] = true
+	if st, exists := m.mcp.machineStatus[machineID]; exists && st.HasSummary {
+		prev.MCPGateway = cloneMCPMachineSummaryPtr(&st.Summary)
+	}
 	for k, s := range m.sessions {
 		if k.MachineID == machineID {
 			s.MachineName = name
@@ -364,6 +372,7 @@ func (m *Memory) DeleteMachine(machineID string) error {
 		}
 	}
 	delete(m.quotaDiags, machineID)
+	m.deleteMCPMachineDataLocked(machineID)
 	return nil
 }
 
@@ -372,6 +381,9 @@ func (m *Memory) ListMachines() []apitypes.Machine {
 	defer m.mu.RUnlock()
 	out := make([]apitypes.Machine, 0, len(m.machines))
 	for _, v := range m.machines {
+		if st, ok := m.mcp.machineStatus[v.MachineID]; ok && st.HasSummary {
+			v.MCPGateway = cloneMCPMachineSummaryPtr(&st.Summary)
+		}
 		out = append(out, v)
 	}
 	return out
@@ -1114,5 +1126,6 @@ func (m *Memory) Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineAfter 
 			}
 		}
 	}
+	m.pruneExpiredMCPCallsLocked(now)
 	return historyDeleted, machinesOffline
 }

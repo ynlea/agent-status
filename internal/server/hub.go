@@ -76,6 +76,15 @@ func (h *Hub) DisconnectMonitor(machineID string) {
 	}
 }
 
+func (h *Hub) removeMonitorLocked(c *websocket.Conn) {
+	if mid, ok := h.monitorOwner[c]; ok {
+		if h.monitors[mid] == c {
+			delete(h.monitors, mid)
+		}
+		delete(h.monitorOwner, c)
+	}
+}
+
 // PushToMonitor sends an event to the monitor for machineID.
 // Returns false if no live monitor connection.
 func (h *Hub) PushToMonitor(machineID string, ev apitypes.WSEvent) bool {
@@ -85,15 +94,47 @@ func (h *Hub) PushToMonitor(machineID string, ev apitypes.WSEvent) bool {
 	}
 	h.mu.Lock()
 	c, ok := h.monitors[machineID]
-	h.mu.Unlock()
 	if !ok || c == nil {
+		h.mu.Unlock()
 		return false
 	}
-	if err := c.WriteMessage(websocket.TextMessage, data); err != nil {
-		h.Remove(c)
+	writeErr := c.WriteMessage(websocket.TextMessage, data)
+	if writeErr != nil {
+		h.removeMonitorLocked(c)
+	}
+	h.mu.Unlock()
+	if writeErr != nil {
+		_ = c.Close()
 		return false
 	}
 	return true
+}
+
+// BroadcastMonitors 向所有当前在线的监测端 WebSocket 推送事件（如全局 MCP 配置版本变更）。
+func (h *Hub) BroadcastMonitors(ev apitypes.WSEvent) int {
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return 0
+	}
+	var failed []*websocket.Conn
+	sent := 0
+	h.mu.Lock()
+	for _, c := range h.monitors {
+		if c == nil {
+			continue
+		}
+		if err := c.WriteMessage(websocket.TextMessage, data); err != nil {
+			h.removeMonitorLocked(c)
+			failed = append(failed, c)
+			continue
+		}
+		sent++
+	}
+	h.mu.Unlock()
+	for _, c := range failed {
+		_ = c.Close()
+	}
+	return sent
 }
 
 func (h *Hub) Broadcast(ev apitypes.WSEvent) {

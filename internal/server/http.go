@@ -20,6 +20,7 @@ import (
 
 type Server struct {
 	Key             string
+	SecretKey       string
 	Store           store.Store
 	Hub             *Hub
 	Logger          *slog.Logger
@@ -30,6 +31,7 @@ type Server struct {
 
 	releaseOnce sync.Once
 	releases    *releaseProxy
+	mcpKeyOnce  sync.Once
 }
 
 var upgrader = websocket.Upgrader{
@@ -44,6 +46,7 @@ func (s *Server) log() *slog.Logger {
 }
 
 func (s *Server) Routes() http.Handler {
+	s.ensureMCPSecretKey()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/report", s.requireAuth(s.handleReport))
 	mux.HandleFunc("/api/v1/usage/report", s.requireAuth(s.handleUsageReport))
@@ -74,6 +77,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/sprout/reset", s.requireAuth(s.handleSproutReset))
 	mux.HandleFunc("/api/v1/sprout/profile", s.requireAuth(s.handleSproutProfile))
 	mux.HandleFunc("/api/v1/sprout/notes/", s.requireAuth(s.handleSproutDayNote))
+	mux.HandleFunc("/api/v1/mcp/", s.requireAuth(s.handleMCP))
 	mux.HandleFunc("/api/v1/ws", s.handleWS)
 	mux.HandleFunc("/api/v1/monitor/ws", s.handleMonitorWS)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -197,10 +201,12 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var prevVersion, prevBinarySHA string
+	var prevMCPGateway *apitypes.MCPMachineSummary
 	for _, mac := range s.Store.ListMachines() {
 		if mac.MachineID == req.MachineID {
 			prevVersion = mac.Version
 			prevBinarySHA = mac.BinarySHA256
+			prevMCPGateway = mac.MCPGateway
 			break
 		}
 	}
@@ -212,6 +218,7 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	arch := req.Arch
 	version := req.Version
 	binarySHA := req.BinarySHA256
+	var curMCPGateway *apitypes.MCPMachineSummary
 	for _, mac := range s.Store.ListMachines() {
 		if mac.MachineID == req.MachineID {
 			if mac.MachineName != "" {
@@ -229,6 +236,7 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 			if mac.BinarySHA256 != "" {
 				binarySHA = mac.BinarySHA256
 			}
+			curMCPGateway = mac.MCPGateway
 			break
 		}
 	}
@@ -270,8 +278,12 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 				BinarySHA256: binarySHA,
 				Online:       true,
 				LastSeenAt:   time.Now().UTC(),
+				MCPGateway:   curMCPGateway,
 			},
 		})
+	}
+	if req.MCPGateway != nil && curMCPGateway != nil && mcpGatewaySummaryChanged(prevMCPGateway, curMCPGateway) {
+		s.broadcastMCPStatusUpdated(req.MachineID, *curMCPGateway)
 	}
 	for _, sess := range changed {
 		// Only log real session changes (new or state transition); quiet heartbeats stay silent.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -20,6 +21,8 @@ type SQLiteStore struct {
 	ftsEnabled                bool
 	hourlyRollupsNeedRebuild  bool
 	sessionRollupsNeedRebuild bool
+	mcpKeyMu                  sync.RWMutex
+	mcpMasterKey              []byte
 }
 
 func (s *SQLiteStore) rdb() *sql.DB {
@@ -316,6 +319,9 @@ ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
 		return err
 	}
 	if err := s.initSproutSchema(); err != nil {
+		return err
+	}
+	if err := s.migrateMCP(); err != nil {
 		return err
 	}
 	if err := s.normalizeLegacyTimestamps(); err != nil {
@@ -968,13 +974,13 @@ SELECT
 FROM usage_events` + clause + `
 GROUP BY machine_id, agent, COALESCE(session_id,''), COALESCE(parent_session_id,''), model, prompt_tier, has_rep`
 
+	machineNames, projMeta, liveMeta := s.loadProjectAndSessionMetaMaps()
+
 	rows, err := s.rdb().Query(sqlStr, args...)
 	if err != nil {
 		return finalizeBreakdownFromCostMap(s.LookupModelPrice, q, "session", map[string]map[usageCostKey]usageCostBucket{}, nil)
 	}
 	defer rows.Close()
-
-	machineNames, projMeta, liveMeta := s.loadProjectAndSessionMetaMaps()
 
 	type sessAgg struct {
 		meta     apitypes.UsageSessionMeta
@@ -1112,12 +1118,12 @@ SELECT machine_id, model, prompt_tier,
  COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cache_hit_tokens),0), COALESCE(COUNT(*),0)
 FROM usage_events` + clause + `
 GROUP BY machine_id, model, prompt_tier, has_rep`
+	machineNames := s.loadMachineNameMap()
 	rows, err := s.rdb().Query(sqlStr, args...)
 	if err != nil {
 		return finalizeBreakdownFromCostMap(s.LookupModelPrice, q, "machine", map[string]map[usageCostKey]usageCostBucket{}, nil)
 	}
 	defer rows.Close()
-	machineNames := s.loadMachineNameMap()
 	groups := map[string]map[usageCostKey]usageCostBucket{}
 	for rows.Next() {
 		var mid, model string
@@ -1155,12 +1161,12 @@ SELECT
 FROM usage_events` + clause + `
 GROUP BY machine_id, agent, COALESCE(session_id,''), model, prompt_tier, has_rep`
 
+	machineNames, projMeta, liveMeta := s.loadProjectAndSessionMetaMaps()
 	rows, err := s.rdb().Query(sqlStr, args...)
 	if err != nil {
 		return finalizeBreakdownFromCostMap(s.LookupModelPrice, q, "project", map[string]map[usageCostKey]usageCostBucket{}, nil)
 	}
 	defer rows.Close()
-	machineNames, projMeta, liveMeta := s.loadProjectAndSessionMetaMaps()
 	groups := map[string]map[usageCostKey]usageCostBucket{}
 	for rows.Next() {
 		var mid, agent, sid, model string
@@ -1269,6 +1275,11 @@ ON CONFLICT(machine_id) DO UPDATE SET
 `, req.MachineID, req.MachineName, req.Platform, arch, req.Version, binSHA, 1, formatSQLiteTime(now))
 	if err != nil {
 		return nil, false
+	}
+	if req.MCPGateway != nil {
+		if err := upsertMCPMachineSummaryTx(tx, req.MachineID, *req.MCPGateway, now); err != nil {
+			return nil, false
+		}
 	}
 
 	// Prefer locked/custom display name for sessions, history, and notifications.
@@ -1482,15 +1493,24 @@ UPDATE machines SET machine_name=?, name_locked=1 WHERE machine_id=?
 	var m apitypes.Machine
 	var online int
 	var last string
+	var mcpSummaryJSON string
 	err = s.db.QueryRow(`
-SELECT machine_id, machine_name, platform, COALESCE(arch,''), COALESCE(version,''), COALESCE(binary_sha256,''), online, last_seen_at
-FROM machines WHERE machine_id=?
-`, machineID).Scan(&m.MachineID, &m.MachineName, &m.Platform, &m.Arch, &m.Version, &m.BinarySHA256, &online, &last)
+SELECT m.machine_id, m.machine_name, m.platform, COALESCE(m.arch,''), COALESCE(m.version,''), COALESCE(m.binary_sha256,''), m.online, m.last_seen_at, COALESCE(ms.summary_json,'')
+FROM machines m
+LEFT JOIN mcp_machine_status ms ON ms.machine_id = m.machine_id
+WHERE m.machine_id=?
+`, machineID).Scan(&m.MachineID, &m.MachineName, &m.Platform, &m.Arch, &m.Version, &m.BinarySHA256, &online, &last, &mcpSummaryJSON)
 	if err != nil {
 		return apitypes.Machine{}, err
 	}
 	m.Online = online == 1
 	m.LastSeenAt, _ = time.Parse(time.RFC3339Nano, last)
+	if strings.TrimSpace(mcpSummaryJSON) != "" {
+		var summary apitypes.MCPMachineSummary
+		if json.Unmarshal([]byte(mcpSummaryJSON), &summary) == nil {
+			m.MCPGateway = &summary
+		}
+	}
 	return m, nil
 }
 
@@ -1532,6 +1552,9 @@ func (s *SQLiteStore) DeleteMachine(machineID string) error {
 			return err
 		}
 	}
+	if err := deleteMCPMachineDataTx(tx, machineID); err != nil {
+		return err
+	}
 	if s.ftsEnabled {
 		if _, err := tx.Exec(`INSERT INTO session_rollups_fts(session_rollups_fts) VALUES('rebuild')`); err != nil {
 			return err
@@ -1541,7 +1564,10 @@ func (s *SQLiteStore) DeleteMachine(machineID string) error {
 }
 
 func (s *SQLiteStore) ListMachines() []apitypes.Machine {
-	rows, err := s.rdb().Query(`SELECT machine_id, machine_name, platform, COALESCE(arch,''), COALESCE(version,''), COALESCE(binary_sha256,''), online, last_seen_at FROM machines`)
+	rows, err := s.rdb().Query(`
+SELECT m.machine_id, m.machine_name, m.platform, COALESCE(m.arch,''), COALESCE(m.version,''), COALESCE(m.binary_sha256,''), m.online, m.last_seen_at, COALESCE(ms.summary_json,'')
+FROM machines m
+LEFT JOIN mcp_machine_status ms ON ms.machine_id = m.machine_id`)
 	if err != nil {
 		return nil
 	}
@@ -1551,11 +1577,18 @@ func (s *SQLiteStore) ListMachines() []apitypes.Machine {
 		var m apitypes.Machine
 		var online int
 		var last string
-		if err := rows.Scan(&m.MachineID, &m.MachineName, &m.Platform, &m.Arch, &m.Version, &m.BinarySHA256, &online, &last); err != nil {
+		var mcpSummaryJSON string
+		if err := rows.Scan(&m.MachineID, &m.MachineName, &m.Platform, &m.Arch, &m.Version, &m.BinarySHA256, &online, &last, &mcpSummaryJSON); err != nil {
 			continue
 		}
 		m.Online = online == 1
 		m.LastSeenAt, _ = time.Parse(time.RFC3339Nano, last)
+		if strings.TrimSpace(mcpSummaryJSON) != "" {
+			var summary apitypes.MCPMachineSummary
+			if json.Unmarshal([]byte(mcpSummaryJSON), &summary) == nil {
+				m.MCPGateway = &summary
+			}
+		}
 		out = append(out, m)
 	}
 	if out == nil {
@@ -1869,6 +1902,7 @@ func (s *SQLiteStore) Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineA
 			machinesOffline = int(n)
 		}
 	}
+	s.pruneExpiredMCPCalls(now)
 	return historyDeleted, machinesOffline
 }
 

@@ -481,8 +481,8 @@ func TestUTF8SafeTruncationAndRecentSecOverflow(t *testing.T) {
 	if !utf8.ValidString(errMsg) || len(errMsg) > 500 {
 		t.Fatalf("truncateErrorMessage broke UTF-8 or length: valid=%v len=%d", utf8.ValidString(errMsg), len(errMsg))
 	}
-	resJSON := truncateResultJSON(`{"msg":"` + strings.Repeat("中文日志内容", 5000) + `"}`)
-	if !utf8.ValidString(resJSON) || len(resJSON) > 65536 {
+	resJSON := truncateResultJSON(`{"msg":"` + strings.Repeat("中文日志内容", 20000) + `"}`)
+	if !utf8.ValidString(resJSON) || len(resJSON) > 262144 {
 		t.Fatalf("truncateResultJSON broke UTF-8 or length: valid=%v len=%d", utf8.ValidString(resJSON), len(resJSON))
 	}
 

@@ -113,7 +113,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 
 func truncateResultJSON(raw string) string {
 	raw = strings.TrimSpace(raw)
-	const maxLen = 65536
+	const maxLen = 262144
 	return truncateUTF8Bytes(raw, maxLen)
 }
 

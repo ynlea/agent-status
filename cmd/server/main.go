@@ -23,6 +23,7 @@ import (
 func main() {
 	addr := flag.String("addr", envOr("AGENT_STATUS_ADDR", ":8080"), "listen address")
 	key := flag.String("key", envOr("AGENT_STATUS_KEY", ""), "pre-shared key (required)")
+	secretKey := flag.String("secret-key", envOr("AGENT_STATUS_SECRET_KEY", ""), "optional master key for MCP secret encryption (defaults to -key)")
 	dbPath := flag.String("db", envOr("AGENT_STATUS_DB", "agent-status.db"), "sqlite path")
 	histTTL := flag.Int64("history-ttl-sec", envInt64("AGENT_STATUS_HISTORY_TTL_SEC", 86400), "history TTL seconds")
 	histMax := flag.Int("history-max", int(envInt64("AGENT_STATUS_HISTORY_MAX", 50)), "max history rows")
@@ -58,6 +59,11 @@ func main() {
 		os.Exit(1)
 	}
 	defer st.Close()
+	mcpSecretIKM := strings.TrimSpace(*secretKey)
+	if mcpSecretIKM == "" {
+		mcpSecretIKM = *key
+	}
+	st.SetMCPSecretKey(mcpSecretIKM)
 
 	cacheDir := strings.TrimSpace(*releaseCacheDir)
 	if cacheDir == "" {
@@ -66,6 +72,7 @@ func main() {
 
 	srv := &server.Server{
 		Key:             *key,
+		SecretKey:       *secretKey,
 		Store:           st,
 		Hub:             server.NewHub(),
 		Logger:          logger,
