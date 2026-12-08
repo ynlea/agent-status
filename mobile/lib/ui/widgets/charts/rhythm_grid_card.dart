@@ -2,16 +2,16 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../../data/repo/live_refresh_coordinator.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 import '../common/dashboard_card.dart';
 
-/// 7×24 工作节律热力矩阵卡（借鉴 oh-my-cpa RhythmGrid）：
-/// 按本地「星期一至日 × 00–23 时」聚合近 14 天小时数据，直观看清高频协作时段。
-/// - 桌面宽屏：悬停预览读数，单击格子/星期/小时直接打开洞察抽屉
-/// - 手机窄屏：固定左侧星期列 + 舒适触控尺寸横向滚动，首次轻点预览并显示「查看详情 ›」，再次轻点进入抽屉
+/// 7×24 工作节律热力矩阵卡：
+/// - 桌面宽屏采用整块 CustomPaint 绘制 168 格矩阵 + 单个坐标悬停监听，滚动时零组件重建
+/// - 手机窄屏保留固定左侧星期列与触控预览-再下钻交互，兼容窄屏横向流畅滑动
 class RhythmGridCard extends StatefulWidget {
   const RhythmGridCard({
     super.key,
@@ -34,10 +34,43 @@ class RhythmGridCard extends StatefulWidget {
   State<RhythmGridCard> createState() => _RhythmGridCardState();
 }
 
+typedef _RhythmCoord = ({int? day, int? hour});
+
 class _RhythmGridCardState extends State<RhythmGridCard> {
   static const _dayNames = ['一', '二', '三', '四', '五', '六', '日'];
+
+  // 手机端点击选中态；桌面端悬停走 ValueNotifier 局部重绘，不触发整卡 setState。
   int? _activeDay;
   int? _activeHour;
+  final ValueNotifier<_RhythmCoord> _hover =
+      ValueNotifier<_RhythmCoord>((day: null, hour: null));
+
+  UsageBreakdown? _cachedData;
+  late List<List<int>> _usageGrid;
+  late List<List<int>> _eventsGrid;
+  int _peakVal = 0;
+  int _peakDay = -1;
+  int _peakHour = -1;
+
+  @override
+  void initState() {
+    super.initState();
+    _rebuildGrid(force: true);
+  }
+
+  @override
+  void didUpdateWidget(covariant RhythmGridCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.hourlyData, widget.hourlyData)) {
+      _rebuildGrid(force: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _hover.dispose();
+    super.dispose();
+  }
 
   DateTime? _parseHourKey(String raw) {
     final s = raw.trim().replaceFirst(' ', 'T');
@@ -50,18 +83,14 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
     return DateTime(y, m, d, h);
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final c = context.qingya;
-    final desktop = widget.isDesktop ?? isWideLayout(context);
+  void _rebuildGrid({bool force = false}) {
+    if (!force && identical(_cachedData, widget.hourlyData)) return;
+    _cachedData = widget.hourlyData;
     final usageGrid = List.generate(7, (_) => List<int>.filled(24, 0));
     final eventsGrid = List.generate(7, (_) => List<int>.filled(24, 0));
 
-    var peakVal = 0;
-    var peakDay = -1;
-    var peakHour = -1;
-
-    for (final g in widget.hourlyData?.groups ?? const <UsageBreakdownGroup>[]) {
+    for (final g
+        in widget.hourlyData?.groups ?? const <UsageBreakdownGroup>[]) {
       final dt = _parseHourKey(g.key);
       if (dt == null) continue;
       final d = (dt.weekday - 1).clamp(0, 6);
@@ -70,6 +99,9 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
       eventsGrid[d][h] += g.metrics.eventCount;
     }
 
+    var peakVal = 0;
+    var peakDay = -1;
+    var peakHour = -1;
     for (var d = 0; d < 7; d++) {
       for (var h = 0; h < 24; h++) {
         if (usageGrid[d][h] > peakVal) {
@@ -80,112 +112,140 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
       }
     }
 
-    Color cellColorFor(int v) {
-      if (v <= 0 || peakVal <= 0) return c.heatmapUnrecorded;
-      final norm = math.sqrt((v / peakVal).clamp(0.0, 1.0));
-      return c.heatmapValueColor(norm);
-    }
+    _usageGrid = usageGrid;
+    _eventsGrid = eventsGrid;
+    _peakVal = peakVal;
+    _peakDay = peakDay;
+    _peakHour = peakHour;
+  }
 
-    String buildSelectionSummary() {
-      if (_activeDay != null && _activeHour != null) {
-        final v = usageGrid[_activeDay!][_activeHour!];
-        final ev = eventsGrid[_activeDay!][_activeHour!];
-        return '周${_dayNames[_activeDay!]} ${_activeHour!.toString().padLeft(2, '0')}:00 · '
-            '${v > 0 ? '${formatTokens(v, empty: '0')} · $ev 次' : '无记录'}';
-      }
-      if (_activeDay != null) {
-        final d = _activeDay!;
-        var sumV = 0;
-        var sumE = 0;
-        for (var h = 0; h < 24; h++) {
-          sumV += usageGrid[d][h];
-          sumE += eventsGrid[d][h];
-        }
-        return '每周${_dayNames[d]} · '
-            '${sumV > 0 ? '${formatTokens(sumV, empty: '0')} · $sumE 次' : '无记录'}';
-      }
-      if (_activeHour != null) {
-        final h = _activeHour!;
-        var sumV = 0;
-        var sumE = 0;
-        for (var d = 0; d < 7; d++) {
-          sumV += usageGrid[d][h];
-          sumE += eventsGrid[d][h];
-        }
-        return '每日 ${h.toString().padLeft(2, '0')}:00 · '
-            '${sumV > 0 ? '${formatTokens(sumV, empty: '0')} · $sumE 次' : '无记录'}';
-      }
-      return '';
-    }
+  Color _cellColorFor(QingyaPalette c, int v) {
+    if (v <= 0 || _peakVal <= 0) return c.heatmapUnrecorded;
+    final norm = math.sqrt((v / _peakVal).clamp(0.0, 1.0));
+    return c.heatmapValueColor(norm);
+  }
 
-    VoidCallback? buildDrillAction() {
-      if (_activeDay != null && _activeHour != null) {
-        if (widget.onSelectCell == null) return null;
-        final d = _activeDay!;
-        final h = _activeHour!;
-        return () => widget.onSelectCell!(d, h);
-      }
-      if (_activeDay != null) {
-        if (widget.onSelectWeekday == null) return null;
-        final d = _activeDay!;
-        return () => widget.onSelectWeekday!(d);
-      }
-      if (_activeHour != null) {
-        if (widget.onSelectHour == null) return null;
-        final h = _activeHour!;
-        return () => widget.onSelectHour!(h);
-      }
-      return null;
+  String _summaryFor(int? day, int? hour) {
+    if (day != null && hour != null) {
+      final v = _usageGrid[day][hour];
+      final ev = _eventsGrid[day][hour];
+      return '周${_dayNames[day]} ${hour.toString().padLeft(2, '0')}:00 · '
+          '${v > 0 ? '${formatTokens(v, empty: '0')} · $ev 次' : '无记录'}';
     }
-
-    void handleMobileCellTap(int d, int h) {
-      if (_activeDay == d && _activeHour == h) {
-        widget.onSelectCell?.call(d, h);
-        return;
+    if (day != null) {
+      var sumV = 0;
+      var sumE = 0;
+      for (var h = 0; h < 24; h++) {
+        sumV += _usageGrid[day][h];
+        sumE += _eventsGrid[day][h];
       }
-      setState(() {
-        _activeDay = d;
-        _activeHour = h;
-      });
+      return '每周${_dayNames[day]} · '
+          '${sumV > 0 ? '${formatTokens(sumV, empty: '0')} · $sumE 次' : '无记录'}';
     }
-
-    void handleMobileWeekdayTap(int d) {
-      if (_activeDay == d && _activeHour == null) {
-        widget.onSelectWeekday?.call(d);
-        return;
+    if (hour != null) {
+      var sumV = 0;
+      var sumE = 0;
+      for (var d = 0; d < 7; d++) {
+        sumV += _usageGrid[d][hour];
+        sumE += _eventsGrid[d][hour];
       }
-      setState(() {
-        _activeDay = d;
-        _activeHour = null;
-      });
+      return '每日 ${hour.toString().padLeft(2, '0')}:00 · '
+          '${sumV > 0 ? '${formatTokens(sumV, empty: '0')} · $sumE 次' : '无记录'}';
     }
+    return '';
+  }
 
-    void handleMobileHourTap(int h) {
-      if (_activeDay == null && _activeHour == h) {
-        widget.onSelectHour?.call(h);
-        return;
-      }
-      setState(() {
-        _activeDay = null;
-        _activeHour = h;
-      });
+  VoidCallback? _buildMobileDrillAction() {
+    if (_activeDay != null && _activeHour != null) {
+      if (widget.onSelectCell == null) return null;
+      final d = _activeDay!;
+      final h = _activeHour!;
+      return () => widget.onSelectCell!(d, h);
     }
-
-    bool isCellSelected(int d, int h) {
-      if (_activeDay != null && _activeHour != null) {
-        return _activeDay == d && _activeHour == h;
-      }
-      if (_activeDay != null) return _activeDay == d;
-      if (_activeHour != null) return _activeHour == h;
-      return false;
+    if (_activeDay != null) {
+      if (widget.onSelectWeekday == null) return null;
+      final d = _activeDay!;
+      return () => widget.onSelectWeekday!(d);
     }
+    if (_activeHour != null) {
+      if (widget.onSelectHour == null) return null;
+      final h = _activeHour!;
+      return () => widget.onSelectHour!(h);
+    }
+    return null;
+  }
 
-    final peakLabel = peakVal > 0 && peakDay >= 0
-        ? '高峰 周${_dayNames[peakDay]} ${peakHour.toString().padLeft(2, '0')}:00'
+  void _handleMobileCellTap(int d, int h) {
+    if (_activeDay == d && _activeHour == h) {
+      widget.onSelectCell?.call(d, h);
+      return;
+    }
+    setState(() {
+      _activeDay = d;
+      _activeHour = h;
+    });
+  }
+
+  void _handleMobileWeekdayTap(int d) {
+    if (_activeDay == d && _activeHour == null) {
+      widget.onSelectWeekday?.call(d);
+      return;
+    }
+    setState(() {
+      _activeDay = d;
+      _activeHour = null;
+    });
+  }
+
+  void _handleMobileHourTap(int h) {
+    if (_activeDay == null && _activeHour == h) {
+      widget.onSelectHour?.call(h);
+      return;
+    }
+    setState(() {
+      _activeDay = null;
+      _activeHour = h;
+    });
+  }
+
+  bool _isMobileCellSelected(int d, int h) {
+    if (_activeDay != null && _activeHour != null) {
+      return _activeDay == d && _activeHour == h;
+    }
+    if (_activeDay != null) return _activeDay == d;
+    if (_activeHour != null) return _activeHour == h;
+    return false;
+  }
+
+  void _setHover(_RhythmCoord next) {
+    final cur = _hover.value;
+    if (cur.day == next.day && cur.hour == next.hour) return;
+    _hover.value = next;
+  }
+
+  int? _hitAxisIndex(double pos, {required int count, required double cell, required double gap}) {
+    final step = cell + gap;
+    if (step <= 0 || pos < 0) return null;
+    final idx = (pos / step).floor();
+    if (idx < 0 || idx >= count) return null;
+    if (pos - idx * step > cell) return null;
+    return idx;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _rebuildGrid();
+    final c = context.qingya;
+    final desktop = widget.isDesktop ?? isWideLayout(context);
+
+    final peakLabel = _peakVal > 0 && _peakDay >= 0
+        ? '高峰 周${_dayNames[_peakDay]} ${_peakHour.toString().padLeft(2, '0')}:00'
         : '近 14 天';
-    final hasSelection = _activeDay != null || _activeHour != null;
-    final selectionSummary = hasSelection ? buildSelectionSummary() : '';
-    final drillAction = hasSelection ? buildDrillAction() : null;
+    final hasMobileSelection = _activeDay != null || _activeHour != null;
+    final mobileSummary =
+        hasMobileSelection ? _summaryFor(_activeDay, _activeHour) : '';
+    final mobileDrillAction =
+        hasMobileSelection ? _buildMobileDrillAction() : null;
 
     Widget buildMobileGrid() {
       const labelW = 28.0;
@@ -198,7 +258,6 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
       return Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // 左侧固定星期列，保证横向滑动查看 24 小时时始终对齐行标签。
           SizedBox(
             width: labelW,
             child: Column(
@@ -209,7 +268,7 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
                   if (d > 0) const SizedBox(height: gap),
                   GestureDetector(
                     behavior: HitTestBehavior.opaque,
-                    onTap: () => handleMobileWeekdayTap(d),
+                    onTap: () => _handleMobileWeekdayTap(d),
                     child: SizedBox(
                       width: labelW,
                       height: cell,
@@ -252,31 +311,26 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
                             if (h > 0) const SizedBox(width: gap),
                             GestureDetector(
                               behavior: HitTestBehavior.opaque,
-                              onTap: () => handleMobileHourTap(h),
+                              onTap: () => _handleMobileHourTap(h),
                               child: SizedBox(
                                 width: cell,
                                 height: headerH,
                                 child: Center(
-                                  child: (h % 2 == 0 ||
-                                          h == 23 ||
-                                          (_activeDay == null &&
-                                              _activeHour == h))
-                                      ? Text(
-                                          h.toString().padLeft(2, '0'),
-                                          style: TextStyle(
-                                            fontSize: 10.5,
-                                            fontWeight: (_activeDay == null &&
-                                                    _activeHour == h)
-                                                ? FontWeight.w700
-                                                : FontWeight.w500,
-                                            color: (_activeDay == null &&
-                                                    _activeHour == h)
-                                                ? c.primary
-                                                : c.textTertiary,
-                                            fontFeatures: kTabularFigures,
-                                          ),
-                                        )
-                                      : const SizedBox.shrink(),
+                                  child: Text(
+                                    h.toString().padLeft(2, '0'),
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight:
+                                          _activeDay == null && _activeHour == h
+                                              ? FontWeight.w700
+                                              : FontWeight.w500,
+                                      color:
+                                          _activeDay == null && _activeHour == h
+                                              ? c.primary
+                                              : c.textTertiary,
+                                      fontFeatures: kTabularFigures,
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
@@ -294,14 +348,14 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
                             GestureDetector(
                               key: ValueKey('rhythm_cell_${d}_$h'),
                               behavior: HitTestBehavior.opaque,
-                              onTap: () => handleMobileCellTap(d, h),
+                              onTap: () => _handleMobileCellTap(d, h),
                               child: Container(
                                 width: cell,
                                 height: cell,
                                 decoration: BoxDecoration(
-                                  color: cellColorFor(usageGrid[d][h]),
+                                  color: _cellColorFor(c, _usageGrid[d][h]),
                                   borderRadius: BorderRadius.circular(4),
-                                  border: isCellSelected(d, h)
+                                  border: _isMobileCellSelected(d, h)
                                       ? Border.all(
                                           color: c.textPrimary,
                                           width: 1.5,
@@ -323,6 +377,227 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
       );
     }
 
+    Widget buildDesktopGrid() {
+      final flatColors = <Color>[
+        for (var d = 0; d < 7; d++)
+          for (var h = 0; h < 24; h++) _cellColorFor(c, _usageGrid[d][h]),
+      ];
+
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          const labelW = 20.0;
+          const gap = 3.0;
+          const headerH = 16.0;
+          const headerGap = 6.0;
+          final availW = (constraints.maxWidth - labelW).clamp(120.0, 1200.0);
+          final cell = ((availW - gap * 23) / 24).clamp(7.0, 20.0);
+          final gridW = cell * 24 + gap * 23;
+          final gridH = cell * 7 + gap * 6;
+
+          return Center(
+            child: SizedBox(
+              width: labelW + gridW,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // 顶部 24 小时刻度条：单监听按坐标反算小时列。
+                  Padding(
+                    padding: const EdgeInsets.only(
+                      left: labelW,
+                      bottom: headerGap,
+                    ),
+                    child: MouseRegion(
+                      cursor: widget.onSelectHour != null
+                          ? SystemMouseCursors.click
+                          : SystemMouseCursors.basic,
+                      onHover: (event) {
+                        if (UiInteractionGate.instance.isBusy) return;
+                        final h = _hitAxisIndex(
+                          event.localPosition.dx,
+                          count: 24,
+                          cell: cell,
+                          gap: gap,
+                        );
+                        _setHover((day: null, hour: h));
+                      },
+                      onExit: (_) => _setHover((day: null, hour: null)),
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTapUp: (details) {
+                          if (widget.onSelectHour == null) return;
+                          final h = _hitAxisIndex(
+                            details.localPosition.dx,
+                            count: 24,
+                            cell: cell,
+                            gap: gap,
+                          );
+                          if (h != null) widget.onSelectHour!(h);
+                        },
+                        child: SizedBox(
+                          height: headerH,
+                          width: gridW,
+                          child: Row(
+                            children: [
+                              for (var h = 0; h < 24; h++) ...[
+                                if (h > 0) const SizedBox(width: gap),
+                                SizedBox(
+                                  width: cell,
+                                  height: headerH,
+                                  child: (h == 0 ||
+                                          h == 6 ||
+                                          h == 12 ||
+                                          h == 18 ||
+                                          h == 23)
+                                      ? OverflowBox(
+                                          alignment: Alignment.centerLeft,
+                                          maxWidth: 26,
+                                          child: Text(
+                                            h.toString().padLeft(2, '0'),
+                                            style: TextStyle(
+                                              fontSize: 10,
+                                              color: c.textTertiary,
+                                              fontFeatures: kTabularFigures,
+                                            ),
+                                          ),
+                                        )
+                                      : const SizedBox.shrink(),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    height: gridH,
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        // 左侧 7 行星期标签：单监听按坐标反算星期行。
+                        MouseRegion(
+                          cursor: widget.onSelectWeekday != null
+                              ? SystemMouseCursors.click
+                              : SystemMouseCursors.basic,
+                          onHover: (event) {
+                            if (UiInteractionGate.instance.isBusy) return;
+                            final d = _hitAxisIndex(
+                              event.localPosition.dy,
+                              count: 7,
+                              cell: cell,
+                              gap: gap,
+                            );
+                            _setHover((day: d, hour: null));
+                          },
+                          onExit: (_) => _setHover((day: null, hour: null)),
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTapUp: (details) {
+                              if (widget.onSelectWeekday == null) return;
+                              final d = _hitAxisIndex(
+                                details.localPosition.dy,
+                                count: 7,
+                                cell: cell,
+                                gap: gap,
+                              );
+                              if (d != null) widget.onSelectWeekday!(d);
+                            },
+                            child: SizedBox(
+                              width: labelW,
+                              height: gridH,
+                              child: Column(
+                                children: [
+                                  for (var d = 0; d < 7; d++) ...[
+                                    if (d > 0) const SizedBox(height: gap),
+                                    SizedBox(
+                                      height: cell,
+                                      child: Align(
+                                        alignment: Alignment.centerLeft,
+                                        child: Text(
+                                          _dayNames[d],
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            color: c.textTertiary,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        // 7×24 主矩阵：整块 CustomPaint 一次绘制，单监听按坐标反算格子。
+                        MouseRegion(
+                          cursor: widget.onSelectCell != null
+                              ? SystemMouseCursors.click
+                              : SystemMouseCursors.basic,
+                          onHover: (event) {
+                            if (UiInteractionGate.instance.isBusy) return;
+                            final h = _hitAxisIndex(
+                              event.localPosition.dx,
+                              count: 24,
+                              cell: cell,
+                              gap: gap,
+                            );
+                            final d = _hitAxisIndex(
+                              event.localPosition.dy,
+                              count: 7,
+                              cell: cell,
+                              gap: gap,
+                            );
+                            if (d != null && h != null) {
+                              _setHover((day: d, hour: h));
+                            } else {
+                              _setHover((day: null, hour: null));
+                            }
+                          },
+                          onExit: (_) => _setHover((day: null, hour: null)),
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTapUp: (details) {
+                              final h = _hitAxisIndex(
+                                details.localPosition.dx,
+                                count: 24,
+                                cell: cell,
+                                gap: gap,
+                              );
+                              final d = _hitAxisIndex(
+                                details.localPosition.dy,
+                                count: 7,
+                                cell: cell,
+                                gap: gap,
+                              );
+                              if (d != null && h != null) {
+                                widget.onSelectCell?.call(d, h);
+                              }
+                            },
+                            child: RepaintBoundary(
+                              child: CustomPaint(
+                                size: Size(gridW, gridH),
+                                painter: _RhythmGridPainter(
+                                  cell: cell,
+                                  gap: gap,
+                                  colors: flatColors,
+                                  hover: _hover,
+                                  highlightBorderColor: c.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      );
+    }
+
     return DashboardCard(
       title: '工作节律',
       expandChild: widget.expandHeight,
@@ -340,185 +615,8 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
             ? MainAxisAlignment.spaceBetween
             : MainAxisAlignment.start,
         children: [
-          if (!desktop)
-            buildMobileGrid()
-          else
-            LayoutBuilder(
-              builder: (context, constraints) {
-                const labelW = 20.0;
-                const gap = 3.0;
-                final availW =
-                    (constraints.maxWidth - labelW).clamp(120.0, 1200.0);
-                final cell = ((availW - gap * 23) / 24).clamp(7.0, 20.0);
-                final gridW = cell * 24 + gap * 23;
-
-                return Center(
-                  child: SizedBox(
-                    width: labelW + gridW,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        // 顶部小时刻度（点击任意小时列可查看该时刻周一至周日对比）
-                        Padding(
-                          padding:
-                              const EdgeInsets.only(left: labelW, bottom: 6),
-                          child: SizedBox(
-                            height: 16,
-                            width: gridW,
-                            child: Row(
-                              children: [
-                                for (var h = 0; h < 24; h++) ...[
-                                  if (h > 0) const SizedBox(width: gap),
-                                  SizedBox(
-                                    width: cell,
-                                    height: 16,
-                                    child: MouseRegion(
-                                      cursor: widget.onSelectHour != null
-                                          ? SystemMouseCursors.click
-                                          : SystemMouseCursors.basic,
-                                      child: GestureDetector(
-                                        behavior: HitTestBehavior.opaque,
-                                        onTap: widget.onSelectHour != null
-                                            ? () => widget.onSelectHour!(h)
-                                            : null,
-                                        child: Tooltip(
-                                          message:
-                                              '查看每日 ${h.toString().padLeft(2, '0')}:00 汇总',
-                                          waitDuration:
-                                              const Duration(milliseconds: 120),
-                                          child: (h == 0 ||
-                                                  h == 6 ||
-                                                  h == 12 ||
-                                                  h == 18 ||
-                                                  h == 23)
-                                              ? OverflowBox(
-                                                  alignment:
-                                                      Alignment.centerLeft,
-                                                  maxWidth: 26,
-                                                  child: Text(
-                                                    h
-                                                        .toString()
-                                                        .padLeft(2, '0'),
-                                                    style: TextStyle(
-                                                      fontSize: 10,
-                                                      color: c.textTertiary,
-                                                      fontFeatures:
-                                                          kTabularFigures,
-                                                    ),
-                                                  ),
-                                                )
-                                              : const SizedBox.shrink(),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                        ),
-                        for (var d = 0; d < 7; d++) ...[
-                          if (d > 0) const SizedBox(height: gap),
-                          Row(
-                            children: [
-                              SizedBox(
-                                width: labelW,
-                                height: cell,
-                                child: MouseRegion(
-                                  cursor: widget.onSelectWeekday != null
-                                      ? SystemMouseCursors.click
-                                      : SystemMouseCursors.basic,
-                                  child: GestureDetector(
-                                    behavior: HitTestBehavior.opaque,
-                                    onTap: widget.onSelectWeekday != null
-                                        ? () => widget.onSelectWeekday!(d)
-                                        : null,
-                                    child: Tooltip(
-                                      message: '查看每周${_dayNames[d]} 24 小时汇总',
-                                      waitDuration:
-                                          const Duration(milliseconds: 120),
-                                      child: Align(
-                                        alignment: Alignment.centerLeft,
-                                        child: Text(
-                                          _dayNames[d],
-                                          style: TextStyle(
-                                            fontSize: 10.5,
-                                            color: c.textTertiary,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              for (var h = 0; h < 24; h++) ...[
-                                if (h > 0) const SizedBox(width: gap),
-                                Builder(
-                                  builder: (_) {
-                                    final v = usageGrid[d][h];
-                                    final ev = eventsGrid[d][h];
-                                    final selected = isCellSelected(d, h);
-                                    final tip =
-                                        '周${_dayNames[d]} ${h.toString().padLeft(2, '0')}:00 · ${v > 0 ? '${formatTokens(v, empty: '0')} · $ev 次' : '无记录'}';
-                                    return MouseRegion(
-                                      cursor: widget.onSelectCell != null
-                                          ? SystemMouseCursors.click
-                                          : SystemMouseCursors.basic,
-                                      onEnter: (_) => setState(() {
-                                        _activeDay = d;
-                                        _activeHour = h;
-                                      }),
-                                      onExit: (_) => setState(() {
-                                        if (_activeDay == d &&
-                                            _activeHour == h) {
-                                          _activeDay = null;
-                                          _activeHour = null;
-                                        }
-                                      }),
-                                      child: GestureDetector(
-                                        onTap: () {
-                                          setState(() {
-                                            _activeDay = d;
-                                            _activeHour = h;
-                                          });
-                                          widget.onSelectCell?.call(d, h);
-                                        },
-                                        child: Tooltip(
-                                          message: tip,
-                                          waitDuration:
-                                              const Duration(milliseconds: 80),
-                                          child: Container(
-                                            width: cell,
-                                            height: cell,
-                                            decoration: BoxDecoration(
-                                              color: cellColorFor(v),
-                                              borderRadius:
-                                                  BorderRadius.circular(2.5),
-                                              border: selected
-                                                  ? Border.all(
-                                                      color: c.textPrimary,
-                                                      width: 1.3,
-                                                    )
-                                                  : null,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    );
-                                  },
-                                ),
-                              ],
-                            ],
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                );
-              },
-            ),
-          // 手机端选中格子/星期/小时后展开摘要预览条与明确的下钻入口，避免误触直接弹抽屉。
-          if (!desktop && hasSelection) ...[
+          if (!desktop) buildMobileGrid() else buildDesktopGrid(),
+          if (!desktop && hasMobileSelection) ...[
             const SizedBox(height: 12),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
@@ -530,7 +628,7 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
                 children: [
                   Expanded(
                     child: Text(
-                      selectionSummary,
+                      mobileSummary,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -541,10 +639,10 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
                       ),
                     ),
                   ),
-                  if (drillAction != null) ...[
+                  if (mobileDrillAction != null) ...[
                     const SizedBox(width: 8),
                     TextButton(
-                      onPressed: drillAction,
+                      onPressed: mobileDrillAction,
                       style: TextButton.styleFrom(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 8,
@@ -564,22 +662,37 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
           Row(
             children: [
               Expanded(
-                child: Text(
-                  desktop && hasSelection
-                      ? selectionSummary
-                      : (desktop
-                          ? '按星期 × 小时分布（近 14 天）'
-                          : '左右滑动查看全天 · 点选格子预览'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: (desktop && hasSelection)
-                        ? c.textPrimary
-                        : c.textTertiary,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
+                child: desktop
+                    ? ValueListenableBuilder<_RhythmCoord>(
+                        valueListenable: _hover,
+                        builder: (_, coord, __) {
+                          final active =
+                              coord.day != null || coord.hour != null;
+                          final text = active
+                              ? _summaryFor(coord.day, coord.hour)
+                              : '按星期 × 小时分布（近 14 天）';
+                          return Text(
+                            text,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: active ? c.textPrimary : c.textTertiary,
+                              fontFeatures: kTabularFigures,
+                            ),
+                          );
+                        },
+                      )
+                    : Text(
+                        '左右滑动查看全天 · 点选格子预览',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: c.textTertiary,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
               ),
               const SizedBox(width: 8),
               Text(
@@ -612,5 +725,70 @@ class _RhythmGridCardState extends State<RhythmGridCard> {
         ],
       ),
     );
+  }
+}
+
+class _RhythmGridPainter extends CustomPainter {
+  _RhythmGridPainter({
+    required this.cell,
+    required this.gap,
+    required this.colors,
+    required this.hover,
+    required this.highlightBorderColor,
+  }) : super(repaint: hover);
+
+  final double cell;
+  final double gap;
+  final List<Color> colors;
+  final ValueNotifier<_RhythmCoord> hover;
+  final Color highlightBorderColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final step = cell + gap;
+    final fillPaint = Paint()..style = PaintingStyle.fill;
+    final borderPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.3
+      ..color = highlightBorderColor;
+    const radius = Radius.circular(2.5);
+    final coord = hover.value;
+
+    for (var d = 0; d < 7; d++) {
+      final top = d * step;
+      for (var h = 0; h < 24; h++) {
+        final idx = d * 24 + h;
+        final left = h * step;
+        final rect = Rect.fromLTWH(left, top, cell, cell);
+        fillPaint.color = colors[idx];
+        canvas.drawRRect(RRect.fromRectAndRadius(rect, radius), fillPaint);
+
+        final selected = (coord.day != null && coord.hour != null)
+            ? (coord.day == d && coord.hour == h)
+            : (coord.day != null
+                ? coord.day == d
+                : (coord.hour != null && coord.hour == h));
+        if (selected) {
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(rect.deflate(0.65), radius),
+            borderPaint,
+          );
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _RhythmGridPainter oldDelegate) {
+    if (oldDelegate.cell != cell ||
+        oldDelegate.gap != gap ||
+        oldDelegate.highlightBorderColor != highlightBorderColor ||
+        oldDelegate.colors.length != colors.length) {
+      return true;
+    }
+    for (var i = 0; i < colors.length; i++) {
+      if (oldDelegate.colors[i] != colors[i]) return true;
+    }
+    return false;
   }
 }

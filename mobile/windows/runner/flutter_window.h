@@ -62,6 +62,13 @@ class FlutterWindow : public Win32Window {
   void CenterIslandClientArea(HWND hwnd, const RECT& work, LONG phys_y);
   void ApplyPhysicalBounds(HWND hwnd, HWND insert_after, const RECT& target,
                            UINT extra_flags);
+  bool EnsureTaskbarProxyWindow();
+  bool SetTaskbarProxyVisible(bool visible);
+  void DestroyTaskbarProxyWindow();
+  void TriggerTaskbarProxyRestore();
+  static LRESULT CALLBACK TaskbarProxyWndProc(HWND hwnd, UINT message,
+                                              WPARAM wparam,
+                                              LPARAM lparam) noexcept;
 
   // The project to run.
   flutter::DartProject project_;
@@ -99,6 +106,14 @@ class FlutterWindow : public Win32Window {
   DWORD saved_main_style_ = 0;
   RECT saved_main_rect_{};
   std::wstring saved_main_monitor_device_;
+
+  // Minimized top-level Win32 proxy HWND that keeps Qingya's taskbar button
+  // alive when the main HWND morphs into the WS_EX_TOOLWINDOW Dynamic Island.
+  HWND taskbar_proxy_hwnd_ = nullptr;
+  bool taskbar_proxy_class_registered_ = false;
+  bool taskbar_proxy_visible_ = false;
+  bool updating_taskbar_proxy_ = false;
+  ULONGLONG taskbar_proxy_restore_tick_ = 0;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

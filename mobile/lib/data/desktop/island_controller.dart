@@ -8,6 +8,7 @@ import '../../domain/sprout_garden.dart';
 import '../../domain/sprout_growth.dart';
 import '../api/rest_client.dart';
 import '../prefs/settings_store.dart';
+import '../repo/live_refresh_coordinator.dart';
 import '../repo/sprout_repository.dart';
 import '../repo/status_repository.dart';
 import 'desktop_platform.dart';
@@ -25,9 +26,11 @@ class IslandController extends StateNotifier<IslandViewModel> {
         previousSessions: prev?.sessions ?? _lastAllSessions,
         nudge: true,
       );
-      if (prev?.usageUpdateSignal.seq != next.usageUpdateSignal.seq &&
-          next.usageUpdateSignal.seq > 0) {
-        unawaited(_refreshTodayTokens());
+    });
+    _ref.listen<UsageUpdateSignal>(usageUpdateSignalProvider, (prev, next) {
+      if (_disposed) return;
+      if (prev?.seq != next.seq && next.seq > 0) {
+        _scheduleTokensRefresh();
       }
     });
     _ref.listen<AppSettings>(settingsProvider, (prev, next) {
@@ -106,6 +109,9 @@ class IslandController extends StateNotifier<IslandViewModel> {
         _islandEntryBlocked = false;
         // 主窗打开：丢掉排队播报，避免关窗后把积压既有状态一口气上岛
         _suppressAnnouncements(seedBaseline: true);
+      } else if (mode == DesktopWindowMode.island && _tokensDirtyWhileMainOpen) {
+        _tokensDirtyWhileMainOpen = false;
+        unawaited(_refreshTodayTokens());
       }
       unawaited(_syncWindowShape());
       // 进岛后若仍有合法排队，确保 HWND 已是播报尺寸再播
@@ -119,16 +125,24 @@ class IslandController extends StateNotifier<IslandViewModel> {
     _recompute(previousSessions: const [], nudge: false);
     unawaited(_refreshTodayTokens());
     _usageTimer = Timer.periodic(
-      const Duration(seconds: 45),
-      (_) => unawaited(_refreshTodayTokens()),
+      const Duration(seconds: 60),
+      (_) {
+        if (!QingyaWindowController.instance.isBackground) return;
+        unawaited(_refreshTodayTokens());
+      },
     );
   }
 
   final Ref _ref;
   List<Session> _lastAllSessions = const [];
   final Queue<IslandAnnouncement> _announceQueue = Queue();
+  final LiveRefreshGate _tokensGate = LiveRefreshGate(
+    debounce: const Duration(seconds: 2),
+    minInterval: const Duration(seconds: 8),
+  );
   Timer? _collapseTimer;
   Timer? _usageTimer;
+  bool _tokensDirtyWhileMainOpen = false;
   bool _hovering = false;
   bool _playingAnnouncement = false;
 
@@ -284,10 +298,17 @@ class IslandController extends StateNotifier<IslandViewModel> {
     );
   }
 
+  void _scheduleTokensRefresh() {
+    if (_disposed || !isQingyaDesktop) return;
+    // 主窗打开时不展示灵动岛；进岛时若脏则拉一次，进岛期间仅靠 60 秒定时同步，避免实时推送高频打接口。
+    _tokensDirtyWhileMainOpen = true;
+  }
+
   Future<void> _refreshTodayTokens() async {
     if (_disposed || !isQingyaDesktop) return;
     final s = _ref.read(settingsProvider);
     if (!s.isConfigured || s.demoMode) return;
+    if (!_tokensGate.tryBegin()) return;
     try {
       final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
       final now = DateTime.now();
@@ -310,6 +331,13 @@ class IslandController extends StateNotifier<IslandViewModel> {
       }
     } catch (_) {
       // 忽略用量失败，悬停仍可用会话兜底
+    } finally {
+      _tokensGate.markCompleted(
+        onPending: () {
+          if (_disposed || !QingyaWindowController.instance.isBackground) return;
+          unawaited(_refreshTodayTokens());
+        },
+      );
     }
   }
 
@@ -777,7 +805,10 @@ class IslandController extends StateNotifier<IslandViewModel> {
 
   void expand() => onTap();
 
-  Future<void> onMainCloseRequested({int? expectedShowSeq}) async {
+  Future<void> onMainCloseRequested({
+    int? expectedShowSeq,
+    bool keepTaskbar = false,
+  }) async {
     if (_disposed) return;
     final wc = QingyaWindowController.instance;
     final closeShowSeq = expectedShowSeq ?? wc.showIntentSeq;
@@ -792,6 +823,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       () => wc.hideToBackground(
         preferIsland: preferIsland,
         expectedShowSeq: closeShowSeq,
+        keepTaskbar: keepTaskbar,
       ),
       isCurrent: () => !_disposed && wc.showIntentSeq == closeShowSeq,
     );
@@ -954,6 +986,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
   @override
   void dispose() {
     _disposed = true;
+    _tokensGate.dispose();
     _invalidateAsyncWork();
     _announceQueue.clear();
     _playingAnnouncement = false;

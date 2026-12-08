@@ -316,6 +316,10 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
 
   @override
   Widget build(BuildContext context) {
+    return ShellFreezeConsumer(builder: _buildContent);
+  }
+
+  Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final wide = isWideLayout(context);
 
@@ -526,7 +530,21 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                 ),
               ),
             ),
-            if (filtered.isEmpty)
+            if (status.loading &&
+                status.sessions.isEmpty &&
+                status.machines.isEmpty)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(
+                  listPadding.left,
+                  0,
+                  listPadding.right,
+                  listPadding.bottom,
+                ),
+                sliver: SliverToBoxAdapter(
+                  child: QingyaSessionsSkeleton(columns: cols),
+                ),
+              )
+            else if (filtered.isEmpty)
               SliverPadding(
                 padding: EdgeInsets.fromLTRB(
                   listPadding.left,

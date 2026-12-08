@@ -25,6 +25,7 @@ import '../widgets/common/brand_mark.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/liquid_nav_bar.dart';
+import '../widgets/common/skeleton.dart';
 import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/mcp/mcp_common_widgets.dart';
@@ -348,6 +349,10 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
 
   @override
   Widget build(BuildContext context) {
+    return ShellFreezeConsumer(builder: _buildContent);
+  }
+
+  Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final width = MediaQuery.sizeOf(context).width;
     final wide = isWideLayout(context);
@@ -498,21 +503,33 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
           ),
           const SizedBox(height: 14),
         ],
-        if (machines.isEmpty)
-          DashboardCard(
-            child: EmptyState(
-              icon: Icons.dns_outlined,
-              title: '还没有已接入的设备',
-              subtitle: '生成配对命令并在目标电脑运行即可接入',
-              action: FilledButton.icon(
-                onPressed: () => showAddDevicePairingDialog(context, ref),
-                icon: const Icon(Icons.add_link_rounded, size: 17),
-                label: const Text('添加设备'),
-              ),
-            ),
-          )
-        else if (useTable)
-          LayoutBuilder(
+        QingyaFadeSwitcher(
+          child: (status.loading && machines.isEmpty)
+              ? KeyedSubtree(
+                  key: ValueKey('devices-skeleton-$useTable'),
+                  child: QingyaDevicesSkeleton(useTable: useTable),
+                )
+              : machines.isEmpty
+                  ? KeyedSubtree(
+                      key: const ValueKey('devices-empty'),
+                      child: DashboardCard(
+                        child: EmptyState(
+                          icon: Icons.dns_outlined,
+                          title: '还没有已接入的设备',
+                          subtitle: '生成配对命令并在目标电脑运行即可接入',
+                          action: FilledButton.icon(
+                            onPressed: () =>
+                                showAddDevicePairingDialog(context, ref),
+                            icon: const Icon(Icons.add_link_rounded, size: 17),
+                            label: const Text('添加设备'),
+                          ),
+                        ),
+                      ),
+                    )
+                  : KeyedSubtree(
+                      key: ValueKey('devices-list-$useTable'),
+                      child: useTable
+                          ? LayoutBuilder(
             builder: (context, constraints) {
               final showActivityCol = constraints.maxWidth >= 820;
               return Container(
@@ -639,8 +656,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
               );
             },
           )
-        else
-          Column(
+                          : Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (!wide)
@@ -714,6 +730,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
               ],
             ],
           ),
+                    ),
+        ),
       ],
     );
 

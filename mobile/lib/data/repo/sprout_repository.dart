@@ -10,6 +10,7 @@ import '../../domain/sprout_garden.dart';
 import '../../domain/sprout_growth.dart';
 import '../api/rest_client.dart';
 import '../prefs/settings_store.dart';
+import 'live_refresh_coordinator.dart';
 import 'status_repository.dart';
 import 'usage_repository.dart';
 
@@ -63,11 +64,10 @@ final sproutGardenProvider = StateNotifierProvider<SproutGardenNotifier,
       unawaited(notifier.refresh(silent: false));
     }
   });
-  ref.listen<StatusSnapshot>(statusRepositoryProvider, (prev, next) {
+  ref.listen<UsageUpdateSignal>(usageUpdateSignalProvider, (prev, next) {
     if (!ref.read(settingsProvider).islandSproutEnabled) return;
-    if (prev?.usageUpdateSignal.seq != next.usageUpdateSignal.seq &&
-        next.usageUpdateSignal.seq > 0) {
-      unawaited(notifier.refresh(silent: true));
+    if (prev?.seq != next.seq && next.seq > 0) {
+      notifier.onUsageUpdated();
     }
   });
   return notifier;
@@ -75,11 +75,41 @@ final sproutGardenProvider = StateNotifierProvider<SproutGardenNotifier,
 
 class SproutGardenNotifier
     extends StateNotifier<AsyncValue<SproutGardenSnapshot>> {
-  SproutGardenNotifier(this._ref) : super(const AsyncValue.loading()) {
+  SproutGardenNotifier(
+    this._ref, {
+    RestClient Function(String baseUrl, String apiKey)? clientFactory,
+    Duration liveDebounce = const Duration(milliseconds: 2500),
+    Duration? visibleMinInterval,
+    Duration? hiddenMinInterval,
+  })  : _clientFactory = clientFactory ?? _defaultRestClient,
+        _visibleMinInterval = visibleMinInterval ??
+            (liveDebounce < const Duration(milliseconds: 250)
+                ? liveDebounce
+                : const Duration(seconds: 20)),
+        _hiddenMinInterval = hiddenMinInterval ??
+            (liveDebounce < const Duration(milliseconds: 250)
+                ? liveDebounce
+                : const Duration(seconds: 45)),
+        _liveGate = LiveRefreshGate(
+          debounce: liveDebounce,
+          minInterval: visibleMinInterval ??
+              (liveDebounce < const Duration(milliseconds: 250)
+                  ? liveDebounce
+                  : const Duration(seconds: 20)),
+        ),
+        super(const AsyncValue.loading()) {
     unawaited(refresh(silent: false));
   }
 
+  static RestClient _defaultRestClient(String baseUrl, String apiKey) =>
+      RestClient(baseUrl: baseUrl, apiKey: apiKey);
+
   final Ref _ref;
+  final RestClient Function(String baseUrl, String apiKey) _clientFactory;
+  final Duration _visibleMinInterval;
+  final Duration _hiddenMinInterval;
+  final LiveRefreshGate _liveGate;
+
   static const _kWatermarkDay = 'sprout_celebrated_day_v2';
   static const _kWatermarkStage = 'sprout_celebrated_stage_v2';
   static const _kKnownVarieties = 'sprout_known_varieties_v2';
@@ -89,9 +119,45 @@ class SproutGardenNotifier
   static const _kLocalDrawsV2 = 'sprout_local_draws_v2';
 
   bool _fetching = false;
+  bool _pageVisible = false;
+  bool _dirtyWhileHidden = false;
   SproutGardenSnapshot? _demoCache;
   SproutGardenSnapshot? _rawV1Base;
   final Map<String, SproutDayDraw> _demoDraws = {};
+
+  Duration get _currentCooldown =>
+      _pageVisible ? _visibleMinInterval : _hiddenMinInterval;
+
+  @override
+  void dispose() {
+    _liveGate.dispose();
+    UiInteractionGate.instance.cancelPending('sprout_silent');
+    super.dispose();
+  }
+
+  /// 同步温室页可见状态：仅进入温室页且期间有新用量时按需补刷一次，平时不因实时推送频繁重拉 90 天快照。
+  void setPageVisible(bool visible) {
+    if (_pageVisible == visible) return;
+    _pageVisible = visible;
+    if (!visible) {
+      _liveGate.cancelPending();
+      return;
+    }
+    if (_dirtyWhileHidden && !_fetching) {
+      _dirtyWhileHidden = false;
+      _liveGate.cancelPending();
+      unawaited(refresh(silent: true));
+    }
+  }
+
+  /// 接收用量推送：仅记脏待进入温室或手动刷新时同步，避免高频用量推送在后台持续拉取 90 天温室数据。
+  void onUsageUpdated() {
+    final settings = _ref.read(settingsProvider);
+    if (!settings.islandSproutEnabled || !settings.isConfigured || settings.demoMode) {
+      return;
+    }
+    _dirtyWhileHidden = true;
+  }
 
   int? _currentLiveTodayScore() {
     final status = _ref.read(statusRepositoryProvider);
@@ -169,7 +235,6 @@ class SproutGardenNotifier
   }
 
   Future<void> refresh({bool silent = false}) async {
-    if (_fetching) return;
     final settings = _ref.read(settingsProvider);
     if (settings.demoMode || !settings.isConfigured) {
       final base = _demoCache ?? buildDemoSproutGarden();
@@ -185,15 +250,25 @@ class SproutGardenNotifier
       return;
     }
 
+    var acquiredSilentGate = false;
+    if (silent) {
+      if (_fetching || !_liveGate.tryBegin()) {
+        return;
+      }
+      acquiredSilentGate = true;
+    } else {
+      if (_fetching) return;
+      _liveGate.cancelPending();
+      UiInteractionGate.instance.cancelPending('sprout_silent');
+    }
+
     _fetching = true;
+    _dirtyWhileHidden = false;
     if (!silent && !state.hasValue) {
       state = const AsyncValue.loading();
     }
     try {
-      final client = RestClient(
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
-      );
+      final client = _clientFactory(settings.baseUrl, settings.apiKey);
       var snap = await client.fetchSproutGarden(days: 90);
       if (snap.lottery.version < 2) {
         snap = await _adaptLegacyServerSnapshot(snap);
@@ -201,7 +276,16 @@ class SproutGardenNotifier
         _rawV1Base = null;
       }
       if (!mounted) return;
-      state = AsyncValue.data(snap);
+      if (silent) {
+        if (!_sameSproutGardenSnapshot(state.valueOrNull, snap)) {
+          UiInteractionGate.instance.runWhenIdle('sprout_silent', () {
+            if (!mounted) return;
+            state = AsyncValue.data(snap);
+          });
+        }
+      } else {
+        state = AsyncValue.data(snap);
+      }
       if (settings.islandSproutEnabled) {
         unawaited(_detectCelebrations(snap));
       }
@@ -212,6 +296,17 @@ class SproutGardenNotifier
       }
     } finally {
       _fetching = false;
+      if (acquiredSilentGate) {
+        _liveGate.markCompleted(
+          onPending: () {
+            if (!mounted) return;
+            unawaited(refresh(silent: true));
+          },
+          minIntervalOverride: _currentCooldown,
+        );
+      } else {
+        _liveGate.markExternalRefreshCompleted();
+      }
     }
   }
 
@@ -609,10 +704,21 @@ class SproutGardenNotifier
         }
       }
 
-      await prefs.setString(_kWatermarkDay, snap.today);
-      await prefs.setInt(_kWatermarkStage, todayStageIdx);
-      await prefs.setStringList(_kKnownVarieties, unlockedVarieties.toList());
-      await prefs.setStringList(_kKnownBadges, unlockedBadges.toList());
+      // 仅在水位线或已解锁集合实际变化时落盘，避免每次静默刷新重复写入 4 条本地偏好。
+      if (prevDay != snap.today) {
+        await prefs.setString(_kWatermarkDay, snap.today);
+      }
+      if (prevStage != todayStageIdx || prevDay != snap.today) {
+        await prefs.setInt(_kWatermarkStage, todayStageIdx);
+      }
+      if (unlockedVarieties.length != prevVarieties.length ||
+          !unlockedVarieties.containsAll(prevVarieties)) {
+        await prefs.setStringList(_kKnownVarieties, unlockedVarieties.toList());
+      }
+      if (unlockedBadges.length != prevBadges.length ||
+          !unlockedBadges.containsAll(prevBadges)) {
+        await prefs.setStringList(_kKnownBadges, unlockedBadges.toList());
+      }
 
       if (event != null && mounted) {
         _ref.read(sproutCelebrationProvider.notifier).state = event;
@@ -621,4 +727,47 @@ class SproutGardenNotifier
       // 忽略本地水位读取异常，不影响核心温室展示。
     }
   }
+}
+
+bool _sameSproutGardenSnapshot(
+  SproutGardenSnapshot? a,
+  SproutGardenSnapshot? b,
+) {
+  if (identical(a, b)) return true;
+  if (a == null || b == null) return false;
+  if (a.today != b.today ||
+      a.windowDays != b.windowDays ||
+      a.summary.totalBlooms != b.summary.totalBlooms ||
+      a.summary.totalActiveDays != b.summary.totalActiveDays ||
+      a.summary.totalScore != b.summary.totalScore ||
+      a.summary.currentStreak != b.summary.currentStreak ||
+      a.summary.longestStreak != b.summary.longestStreak ||
+      a.summary.bestDayScore != b.summary.bestDayScore ||
+      a.summary.treeLevel != b.summary.treeLevel ||
+      a.profile.equippedPot != b.profile.equippedPot ||
+      a.profile.featuredBadge != b.profile.featuredBadge ||
+      a.profile.sinceDay != b.profile.sinceDay ||
+      a.lottery.pityCount != b.lottery.pityCount ||
+      a.lottery.canDrawToday != b.lottery.canDrawToday ||
+      a.lottery.drawnToday != b.lottery.drawnToday ||
+      a.lottery.todayVariety != b.lottery.todayVariety ||
+      a.unlockedVarietyCount != b.unlockedVarietyCount ||
+      a.unlockedBadgeCount != b.unlockedBadgeCount ||
+      a.days.length != b.days.length) {
+    return false;
+  }
+  final ta = a.todaySpecimen;
+  final tb = b.todaySpecimen;
+  if (ta?.day != tb?.day ||
+      ta?.score != tb?.score ||
+      ta?.stage != tb?.stage ||
+      ta?.variety != tb?.variety ||
+      ta?.realUsage != tb?.realUsage ||
+      ta?.eventCount != tb?.eventCount ||
+      ta?.note != tb?.note ||
+      ta?.harvestedAt != tb?.harvestedAt ||
+      ta?.isPinned != tb?.isPinned) {
+    return false;
+  }
+  return true;
 }

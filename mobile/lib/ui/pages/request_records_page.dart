@@ -13,6 +13,7 @@ import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/charts/token_composition_bar.dart';
+import '../widgets/common/auto_refresh_control.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/model_icon.dart';
@@ -352,6 +353,10 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
 
   @override
   Widget build(BuildContext context) {
+    return ShellFreezeConsumer(builder: _buildContent);
+  }
+
+  Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final width = MediaQuery.sizeOf(context).width;
     final viewport = viewportOf(context);
@@ -375,8 +380,8 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
     final showTtftCol = state.items.any((e) => e.ttftMs > 0);
     final showTpsCol = state.items.any((e) => e.tps != null && e.tps! > 0);
     final useTable = width >= ((showTtftCol && showTpsCol) ? 1240 : 1120);
-    final machines =
-        ref.watch(statusRepositoryProvider.select((s) => s.machines));
+    ref.watch(statusRepositoryProvider.select((s) => s.machineNamesSignature));
+    final machines = ref.read(statusRepositoryProvider).machines;
     final wsConnected =
         ref.watch(statusRepositoryProvider.select((s) => s.connected));
     final usageAgents =
@@ -715,39 +720,46 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                   const SizedBox(height: 14),
                   buildMetricsStrip(),
                 ],
-                if (state.pendingNewCount > 0) ...[
-                  const SizedBox(height: 12),
-                  Center(
-                    child: ActionChip(
-                      avatar: Icon(
-                        Icons.arrow_upward_rounded,
-                        size: 14,
-                        color: c.primary,
-                      ),
-                      label: Text(
-                        '${state.pendingNewCount} 条新记录，点击刷新',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: c.primary,
+                Consumer(
+                  builder: (_, pendingRef, __) {
+                    final pending =
+                        pendingRef.watch(recordsPendingNewCountProvider);
+                    if (pending <= 0) return const SizedBox.shrink();
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Center(
+                        child: ActionChip(
+                          avatar: Icon(
+                            Icons.arrow_upward_rounded,
+                            size: 14,
+                            color: c.primary,
+                          ),
+                          label: Text(
+                            '$pending 条新记录，点击刷新',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: c.primary,
+                            ),
+                          ),
+                          onPressed: () {
+                            if (_scrollCtrl.hasClients) {
+                              unawaited(
+                                _scrollCtrl.animateTo(
+                                  0,
+                                  duration: const Duration(milliseconds: 220),
+                                  curve: Curves.easeOut,
+                                ),
+                              );
+                            }
+                            _eventsRepo.setNearTop(true);
+                            unawaited(_eventsRepo.refresh());
+                          },
                         ),
                       ),
-                      onPressed: () {
-                        if (_scrollCtrl.hasClients) {
-                          unawaited(
-                            _scrollCtrl.animateTo(
-                              0,
-                              duration: const Duration(milliseconds: 220),
-                              curve: Curves.easeOut,
-                            ),
-                          );
-                        }
-                        _eventsRepo.setNearTop(true);
-                        unawaited(_eventsRepo.refresh());
-                      },
-                    ),
-                  ),
-                ],
+                    );
+                  },
+                ),
                 const SizedBox(height: 14),
               ],
             ),
@@ -992,6 +1004,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
         children: [
           QingyaGlassHeader(
             title: '调用记录',
+            loading: wide && state.loading,
             leading: !wide
                 ? QingyaHeaderIconButton(
                     icon: Icons.arrow_back_ios_new_rounded,
@@ -1063,11 +1076,14 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                   ),
                 ),
               if (wide)
-                QingyaHeaderIconButton(
-                  icon: Icons.refresh_rounded,
-                  tooltip: '刷新',
+                QingyaAutoRefreshControl(
+                  intervalProvider: recordsAutoRefreshProvider,
+                  pendingCountProvider: recordsPendingNewCountProvider,
                   loading: state.loading,
-                  onTap: () => ref
+                  onSelectInterval: (interval) => ref
+                      .read(usageEventsRepositoryProvider.notifier)
+                      .setAutoRefresh(interval),
+                  onRefresh: () => ref
                       .read(usageEventsRepositoryProvider.notifier)
                       .refresh(forceFacets: true),
                 ),

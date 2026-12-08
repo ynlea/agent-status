@@ -1,8 +1,12 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../domain/models.dart';
+
+String _encodeUsageCachePayload(Map<String, dynamic> payload) =>
+    jsonEncode(payload);
 
 /// Disk cache for usage API payloads (per query fingerprint).
 class UsageDiskCache {
@@ -104,7 +108,14 @@ class UsageDiskCache {
       if (data.availableAgents.isNotEmpty)
         'available_agents': data.availableAgents,
     };
-    await _prefs.setString(key, jsonEncode(payload));
+    final totalGroups = data.breakdown.groups.length +
+        data.trend.groups.length +
+        (data.heatmap?.groups.length ?? 0) +
+        (data.rhythmHourly?.groups.length ?? 0);
+    final encoded = (!kIsWeb && totalGroups >= 60)
+        ? await compute(_encodeUsageCachePayload, payload)
+        : jsonEncode(payload);
+    await _prefs.setString(key, encoded);
   }
 
   /// 清除全部用量磁盘缓存，确保设备删除后不会残留旧统计数据。

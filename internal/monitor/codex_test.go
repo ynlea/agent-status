@@ -537,3 +537,25 @@ func TestScanCodexLegacyWithoutMetaStaysRoot(t *testing.T) {
 		t.Fatalf("state=%s", sessions[0].State)
 	}
 }
+
+func TestScanCodexBackgroundEventKeepsLongCommandWorking(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "2026", "07", "18")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now().UTC().Add(-8 * time.Minute).Format(time.RFC3339Nano)
+	recent := time.Now().UTC().Add(-10 * time.Second).Format(time.RFC3339Nano)
+	writeRollout(t, dir, "rollout-long-cmd.jsonl",
+		`{"timestamp":"`+started+`","type":"event_msg","payload":{"type":"task_started"}}`+"\n"+
+			`{"timestamp":"`+started+`","type":"turn_context","payload":{"cwd":"/tmp/long-cmd"}}`+"\n"+
+			`{"timestamp":"`+recent+`","type":"event_msg","payload":{"type":"exec_command_output_delta"}}`+"\n",
+	)
+	sessions, err := ScanCodex(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 || sessions[0].State != apitypes.StateWorking {
+		t.Fatalf("expected long streaming command to stay working, got %+v", sessions)
+	}
+}

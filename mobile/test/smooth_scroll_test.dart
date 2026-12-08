@@ -8,7 +8,7 @@ import 'package:qingya/ui/widgets/common/smooth_scroll.dart';
 
 void main() {
   testWidgets(
-    'QingyaScrollController smoothly interpolates discrete mouse wheel ticks on Windows/Linux',
+    'QingyaScrollController passes mouse wheel ticks directly with instant response on Windows/Linux',
     (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
       try {
@@ -38,15 +38,14 @@ void main() {
         await tester.sendEventToBinding(pointer.hover(center));
         await tester.sendEventToBinding(pointer.scroll(const Offset(0, 120)));
 
-        // 首帧微推进，应处于渐进平滑过程而非一步跳死到 120。
-        await tester.pump(const Duration(milliseconds: 16));
-        expect(ctrl.offset, greaterThan(0.0));
-        expect(ctrl.offset, lessThan(120.0));
+        // 原生直出：滚轮触发当帧即到位 120，无缓动拖尾。
+        await tester.pump();
+        expect(ctrl.offset, closeTo(120.0, 0.5));
 
-        // 连续叠滚第二次，应无缝累加目标到 240 并最终平稳落位。
+        // 连续再滚一格，立即到达 240。
         await tester.sendEventToBinding(pointer.scroll(const Offset(0, 120)));
-        await tester.pumpAndSettle();
-        expect(ctrl.offset, closeTo(240.0, 1.0));
+        await tester.pump();
+        expect(ctrl.offset, closeTo(240.0, 0.5));
       } finally {
         debugDefaultTargetPlatformOverride = null;
       }

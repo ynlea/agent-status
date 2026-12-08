@@ -31,6 +31,10 @@ type MarkerEntry struct {
 	Source               string                `json:"source,omitempty"`
 	UpdatedAt            time.Time             `json:"updated_at"`
 	PendingApprovals     int                   `json:"pending_approvals,omitempty"`
+	// StopFullyIdle 标记最近一次结束钩子是否明确确认后台任务已全部空闲（如 Antigravity Stop 的 fullyIdle: true）。
+	StopFullyIdle bool `json:"stop_fully_idle,omitempty"`
+	// WaitingBackground 标记本轮模型回复已结束，但仍有后台命令或后台任务在运行。
+	WaitingBackground bool `json:"waiting_background,omitempty"`
 
 	// CrossBoundary marks markers read from a WSL home on Windows; OS PID checks are skipped for these.
 	CrossBoundary bool   `json:"-"`

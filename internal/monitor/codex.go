@@ -241,6 +241,11 @@ func (s *codexRolloutState) applyLine(line string, fallback time.Time) {
 			}
 		}
 		s.lastEvent = ts
+	case "exec_command_output_delta", "background_event", "terminal_interaction":
+		// 长耗时/后台命令持续输出期间刷新活跃时间，避免 5 分钟后误判为空闲。
+		if s.state == apitypes.StateWorking {
+			s.lastEvent = ts
+		}
 	case "task_complete":
 		s.state = apitypes.StateDone
 		s.attentionReason = ""

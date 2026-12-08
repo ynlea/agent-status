@@ -276,3 +276,77 @@ func TestWalkOwnerPIDSkipsShellWrappersAndMatchProcessAgentOrdering(t *testing.T
 		t.Fatalf("opencode matched %q want opencode", slug)
 	}
 }
+
+func TestHookEngineBackgroundTasksAndSubagentIsolation(t *testing.T) {
+	markersDir := t.TempDir()
+
+	// 1. Antigravity Stop 携带 fullyIdle: false -> 仍有后台命令在运行，保持 working。
+	var out1 bytes.Buffer
+	e1, err := ProcessHookCommand("antigravity", "Stop", markersDir, strings.NewReader(
+		`{"conversationId":"agy-bg-1","cwd":"/work/app","lastUserInput":"跑全量回归","terminationReason":"NO_TOOL_CALL","fullyIdle":false}`,
+	), &out1, 1234)
+	if err != nil {
+		t.Fatalf("antigravity fullyIdle=false err: %v", err)
+	}
+	if out1.String() != "{}\n" || e1.State != apitypes.StateWorking || !e1.WaitingBackground || e1.StopFullyIdle {
+		t.Fatalf("expected working+waiting_background, got %+v stdout=%q", e1, out1.String())
+	}
+	if e1.Message != "跑全量回归" {
+		t.Fatalf("expected lastUserInput captured, got %q", e1.Message)
+	}
+
+	// 2. Antigravity Stop 携带 fullyIdle: true -> 确认后台任务全部完成，进入 done + StopFullyIdle。
+	var out2 bytes.Buffer
+	e2, err := ProcessHookCommand("antigravity", "Stop", markersDir, strings.NewReader(
+		`{"conversationId":"agy-bg-1","cwd":"/work/app","terminationReason":"NO_TOOL_CALL","fullyIdle":true}`,
+	), &out2, 1234)
+	if err != nil {
+		t.Fatalf("antigravity fullyIdle=true err: %v", err)
+	}
+	if out2.String() != "{}\n" || e2.State != apitypes.StateDone || e2.WaitingBackground || !e2.StopFullyIdle {
+		t.Fatalf("expected done+stop_fully_idle, got %+v stdout=%q", e2, out2.String())
+	}
+
+	// 3. Antigravity Stop 用户取消 -> 即使 fullyIdle=false 也切回 idle。
+	e3, err := ProcessHookCommand("antigravity", "Stop", markersDir, strings.NewReader(
+		`{"conversationId":"agy-bg-2","cwd":"/work/app","terminationReason":"USER_CANCELED","fullyIdle":false}`,
+	), &bytes.Buffer{}, 1234)
+	if err != nil {
+		t.Fatalf("antigravity USER_CANCELED err: %v", err)
+	}
+	if e3.State != apitypes.StateIdle || e3.WaitingBackground || !e3.StopFullyIdle {
+		t.Fatalf("expected idle on USER_CANCELED, got %+v", e3)
+	}
+
+	// 4. Antigravity Stop 省略 fullyIdle（proto3 默认 false）-> StopFullyIdle 保持 false，交由状态引擎结合摘要库复核。
+	e4, err := ProcessHookCommand("antigravity", "Stop", markersDir, strings.NewReader(
+		`{"conversationId":"agy-bg-3","cwd":"/work/app","terminationReason":"NO_TOOL_CALL"}`,
+	), &bytes.Buffer{}, 1234)
+	if err != nil {
+		t.Fatalf("antigravity omitted fullyIdle err: %v", err)
+	}
+	if e4.State != apitypes.StateDone || e4.StopFullyIdle || e4.WaitingBackground {
+		t.Fatalf("expected done with unconfirmed StopFullyIdle=false, got %+v", e4)
+	}
+
+	// 5. Claude SubagentStart 与带 agent_id 的工具/审批钩子正确绑定到子会话并保留角色名。
+	subStart, err := ProcessHookCommand("claude", "", markersDir, strings.NewReader(
+		`{"hook_event_name":"SubagentStart","session_id":"claude-root","agent_id":"claude-sub-1","agent_type":"Explore","cwd":"/work/app"}`,
+	), nil, 2345)
+	if err != nil {
+		t.Fatalf("claude SubagentStart err: %v", err)
+	}
+	if subStart.SessionID != "claude-sub-1" || subStart.ParentSessionID != "claude-root" || subStart.State != apitypes.StateWorking || subStart.DisplayName != "Explore" {
+		t.Fatalf("unexpected subagent start marker: %+v", subStart)
+	}
+
+	subPerm, err := ProcessHookCommand("claude", "", markersDir, strings.NewReader(
+		`{"hook_event_name":"PermissionRequest","session_id":"claude-root","agent_id":"claude-sub-1","tool_name":"Bash","cwd":"/work/app"}`,
+	), nil, 2345)
+	if err != nil {
+		t.Fatalf("claude subagent PermissionRequest err: %v", err)
+	}
+	if subPerm.SessionID != "claude-sub-1" || subPerm.ParentSessionID != "claude-root" || subPerm.State != apitypes.StateConfirm {
+		t.Fatalf("expected subagent PermissionRequest isolated to child, got %+v", subPerm)
+	}
+}

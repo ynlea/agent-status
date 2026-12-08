@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/mcp_models.dart';
@@ -8,6 +9,7 @@ import '../api/rest_client.dart';
 import '../api/ws_client.dart';
 import '../desktop/desktop_monitor.dart';
 import '../prefs/settings_store.dart';
+import 'live_refresh_coordinator.dart';
 import 'mcp_repository.dart';
 import 'quota_repository.dart';
 import 'session_history_repository.dart';
@@ -40,6 +42,10 @@ class UsageUpdateSignal {
   final int accepted;
 }
 
+/// 独立的用量变更信号流，与设备/会话主状态解耦，避免用量广播引发全站页面误重建。
+final usageUpdateSignalProvider =
+    StateProvider<UsageUpdateSignal>((ref) => const UsageUpdateSignal());
+
 class StatusSnapshot {
   const StatusSnapshot({
     this.machines = const [],
@@ -50,7 +56,6 @@ class StatusSnapshot {
     this.historyTriggerSeq = 0,
     this.machineDeletedSeq = 0,
     this.lastDeletedMachineId = '',
-    this.usageUpdateSignal = const UsageUpdateSignal(),
   });
 
   final List<Machine> machines;
@@ -63,8 +68,6 @@ class StatusSnapshot {
   /// 每次有设备被永久删除时递增，通知下游统计与历史缓存同步刷新。
   final int machineDeletedSeq;
   final String lastDeletedMachineId;
-  /// 每次收到服务端 usage_updated 广播时递增，驱动总览、用量与灵动岛实时同步。
-  final UsageUpdateSignal usageUpdateSignal;
 
   /// 稳定的设备标识签名，避免轮询生成新列表实例时误触发下游重载。
   String get machineIdsSignature {
@@ -110,7 +113,6 @@ class StatusSnapshot {
     int? historyTriggerSeq,
     int? machineDeletedSeq,
     String? lastDeletedMachineId,
-    UsageUpdateSignal? usageUpdateSignal,
   }) {
     return StatusSnapshot(
       machines: machines ?? this.machines,
@@ -121,7 +123,6 @@ class StatusSnapshot {
       historyTriggerSeq: historyTriggerSeq ?? this.historyTriggerSeq,
       machineDeletedSeq: machineDeletedSeq ?? this.machineDeletedSeq,
       lastDeletedMachineId: lastDeletedMachineId ?? this.lastDeletedMachineId,
-      usageUpdateSignal: usageUpdateSignal ?? this.usageUpdateSignal,
     );
   }
 }
@@ -142,6 +143,13 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
   WsClient? _ws;
   Timer? _poll;
   bool _backgrounded = false;
+  bool _wsConnected = false;
+  bool _wsEverConnected = false;
+  bool _softRefreshing = false;
+  int _stateMutationSeq = 0;
+
+  static const _wsHealthyPollInterval = Duration(seconds: 30);
+  static const _wsFallbackPollInterval = Duration(seconds: 8);
 
   AppSettings get _settings => _ref.read(settingsProvider);
 
@@ -151,8 +159,10 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     if (_backgrounded) return;
     final s = _settings;
     if (!s.isConfigured || s.demoMode) return;
-    // WS 为主；兜底轮询仅在前台活跃时运行，避免移动端退后台空转耗电。
-    _poll = Timer.periodic(const Duration(seconds: 5), (_) => softRefresh());
+    // WS 在线时由长连接实时推送，兜底轮询降至 30 秒；WS 断连期间自动加密至 8 秒兜底。
+    final interval =
+        _wsConnected ? _wsHealthyPollInterval : _wsFallbackPollInterval;
+    _poll = Timer.periodic(interval, (_) => softRefresh());
   }
 
   /// 移动端切到后台时暂停前台 5 秒兜底轮询，回前台时自动恢复（桌面端常驻灵动岛不受影响）。
@@ -171,7 +181,10 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     final s = _settings;
     await _ws?.dispose();
     _ws = null;
+    _wsConnected = false;
+    _wsEverConnected = false;
     _poll?.cancel();
+    UiInteractionGate.instance.cancelPending('status_soft_refresh');
 
     if (!s.isConfigured) {
       state = const StatusSnapshot();
@@ -203,6 +216,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       final sessions = <Session>[
         for (final list in sessionLists) ...list,
       ];
+      _stateMutationSeq++;
       state = StatusSnapshot(
         machines: machines,
         sessions: sessions,
@@ -210,7 +224,6 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
         historyTriggerSeq: state.historyTriggerSeq + 1,
         machineDeletedSeq: state.machineDeletedSeq,
         lastDeletedMachineId: state.lastDeletedMachineId,
-        usageUpdateSignal: state.usageUpdateSignal,
       );
       _bindWs(s);
       unawaited(_ref.read(upgradeRepositoryProvider.notifier).syncFromServer());
@@ -250,6 +263,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
           else
             sess,
       ];
+      _stateMutationSeq++;
       state = state.copyWith(machines: machines, sessions: sessions);
       return;
     }
@@ -269,6 +283,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
         else
           sess,
     ];
+    _stateMutationSeq++;
     state = state.copyWith(machines: machines, sessions: sessions);
   }
 
@@ -324,6 +339,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     }
     final machines = state.machines.where((m) => m.machineId != mid).toList();
     final sessions = state.sessions.where((s) => s.machineId != mid).toList();
+    _stateMutationSeq++;
     state = state.copyWith(
       machines: machines,
       sessions: sessions,
@@ -352,7 +368,9 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
   /// 轻量全量刷新（不打断 WS）。供轮询与回前台调用。
   Future<void> softRefresh() async {
     final s = _settings;
-    if (!s.isConfigured || s.demoMode) return;
+    if (!s.isConfigured || s.demoMode || _softRefreshing) return;
+    _softRefreshing = true;
+    final startMutationSeq = _stateMutationSeq;
     try {
       final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
       final machines = await client.fetchMachines();
@@ -367,7 +385,10 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       final sessions = <Session>[
         for (final list in sessionLists) ...list,
       ];
-      // 轮询数据完全未变且连接状态正常时跳过写入，避免每 5 秒触发整棵页面树与图表无意义重建。
+      if (!mounted) return;
+      // 若在途期间已有更新鲜的 WS 或主动刷新写入，放弃覆盖，避免旧快照回退实时状态。
+      if (_stateMutationSeq != startMutationSeq) return;
+      // 轮询数据未变且连接状态正常时跳过写入，避免无意义重建。
       if (state.connected &&
           state.error == null &&
           !state.loading &&
@@ -381,16 +402,34 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       }
       final changed =
           sessionStateSignature(state.sessions) != sessionStateSignature(sessions);
-      state = state.copyWith(
-        machines: machines,
-        sessions: sessions,
-        connected: true,
-        clearError: true,
-        loading: false,
-        historyTriggerSeq:
-            changed ? state.historyTriggerSeq + 1 : state.historyTriggerSeq,
-      );
-    } catch (_) {}
+      UiInteractionGate.instance.runWhenIdle('status_soft_refresh', () {
+        if (!mounted || _stateMutationSeq != startMutationSeq) return;
+        if (state.connected &&
+            state.error == null &&
+            !state.loading &&
+            _sameStatusSnapshotData(
+              state.machines,
+              state.sessions,
+              machines,
+              sessions,
+            )) {
+          return;
+        }
+        _stateMutationSeq++;
+        state = state.copyWith(
+          machines: machines,
+          sessions: sessions,
+          connected: true,
+          clearError: true,
+          loading: false,
+          historyTriggerSeq:
+              changed ? state.historyTriggerSeq + 1 : state.historyTriggerSeq,
+        );
+      });
+    } catch (_) {
+    } finally {
+      _softRefreshing = false;
+    }
   }
 
   void _upsertSession(Session session, {bool bumpHistory = false}) {
@@ -402,6 +441,25 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       }
     }
     final next = session.copyWith(machineName: name);
+    Session? existing;
+    for (final e in state.sessions) {
+      if (e.machineId == next.machineId &&
+          e.sessionId == next.sessionId &&
+          e.agent == next.agent) {
+        existing = e;
+        break;
+      }
+    }
+    // 服务端会连续广播 session_upsert 与 notification；若字段完全一致则跳过二次写入。
+    if (existing != null &&
+        _sameSessionData(existing, next, allowSmallTimeDrift: true)) {
+      if (!state.connected) {
+        _stateMutationSeq++;
+        state = state.copyWith(connected: true);
+      }
+      return;
+    }
+    final stateTransitioned = existing == null || existing.state != next.state;
     final list = [
       ...state.sessions.where(
         (e) => !(e.machineId == next.machineId &&
@@ -410,201 +468,317 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       ),
       next,
     ];
+    _stateMutationSeq++;
     state = state.copyWith(
       sessions: list,
       connected: true,
-      historyTriggerSeq:
-          bumpHistory ? state.historyTriggerSeq + 1 : state.historyTriggerSeq,
+      historyTriggerSeq: (bumpHistory && stateTransitioned)
+          ? state.historyTriggerSeq + 1
+          : state.historyTriggerSeq,
     );
+  }
+
+  /// 处理单条 WebSocket 事件（公开给单元测试验证去重与解耦行为）。
+  @visibleForTesting
+  void handleWsEvent(String type, Map<String, dynamic> payload) {
+    if (type == 'session_upsert') {
+      _upsertSession(Session.fromJson(payload), bumpHistory: true);
+    } else if (type == 'session_remove') {
+      final machineId = '${payload['machine_id'] ?? ''}';
+      final sessionId = '${payload['session_id'] ?? ''}';
+      final agent = '${payload['agent'] ?? ''}';
+      final list = state.sessions
+          .where(
+            (e) => !(e.machineId == machineId &&
+                e.sessionId == sessionId &&
+                (agent.isEmpty || e.agent == agent)),
+          )
+          .toList();
+      if (list.length == state.sessions.length) {
+        if (!state.connected) {
+          _stateMutationSeq++;
+          state = state.copyWith(connected: true);
+        }
+        return;
+      }
+      _stateMutationSeq++;
+      state = state.copyWith(
+        sessions: list,
+        connected: true,
+        historyTriggerSeq: state.historyTriggerSeq + 1,
+      );
+    } else if (type == 'machine_online' || type == 'machine_offline') {
+      final m = Machine.fromJson(payload);
+      Machine? existing;
+      for (final e in state.machines) {
+        if (e.machineId == m.machineId) {
+          existing = e;
+          break;
+        }
+      }
+      if (existing != null && _sameMachineData(existing, m)) {
+        if (!state.connected) {
+          _stateMutationSeq++;
+          state = state.copyWith(connected: true);
+        }
+        return;
+      }
+      final machines = [
+        ...state.machines.where((e) => e.machineId != m.machineId),
+        m,
+      ];
+      _stateMutationSeq++;
+      state = state.copyWith(machines: machines, connected: true);
+    } else if (type == 'machine_deleted') {
+      final machineId = '${payload['machine_id'] ?? ''}'.trim();
+      _applyMachineDeleted(machineId);
+      if (!state.connected) {
+        _stateMutationSeq++;
+        state = state.copyWith(connected: true);
+      }
+    } else if (type == 'usage_updated') {
+      final machineId = '${payload['machine_id'] ?? ''}'.trim();
+      final rawAccepted = payload['accepted'];
+      final accepted = rawAccepted is num ? rawAccepted.toInt() : 1;
+      final rawAgents = payload['agents'];
+      final agents = rawAgents is List
+          ? rawAgents
+              .map((e) => '$e'.trim().toLowerCase())
+              .where((e) => e.isNotEmpty)
+              .toList()
+          : const <String>[];
+      _ref.read(usageEventsRepositoryProvider.notifier).onUsageUpdated(
+            machineId: machineId,
+            agents: agents,
+            accepted: accepted,
+          );
+      final prevSignal = _ref.read(usageUpdateSignalProvider);
+      _ref.read(usageUpdateSignalProvider.notifier).state = UsageUpdateSignal(
+        seq: prevSignal.seq + 1,
+        machineId: machineId,
+        agents: agents,
+        accepted: accepted,
+      );
+      if (!state.connected) {
+        _stateMutationSeq++;
+        state = state.copyWith(connected: true);
+      }
+    } else if (type == 'quota_updated') {
+      _ref.read(quotaRepositoryProvider.notifier).onQuotaUpdated();
+      if (!state.connected) {
+        _stateMutationSeq++;
+        state = state.copyWith(connected: true);
+      }
+    } else if (type == 'command_updated') {
+      final cmd = MachineCommand.fromJson(payload);
+      if (cmd.isSelfUpdate) {
+        _ref.read(upgradeRepositoryProvider.notifier).onCommandUpdated(cmd);
+      }
+      if (!state.connected) {
+        _stateMutationSeq++;
+        state = state.copyWith(connected: true);
+      }
+    } else if (type == kWsEventMcpConfigUpdated) {
+      final rawVer = payload['version'];
+      final ver = rawVer is num ? rawVer.toInt() : 0;
+      final machineId = '${payload['machine_id'] ?? ''}'.trim();
+      _ref
+          .read(mcpGatewayRepositoryProvider.notifier)
+          .onConfigUpdated(version: ver, machineId: machineId);
+      if (!state.connected) {
+        _stateMutationSeq++;
+        state = state.copyWith(connected: true);
+      }
+    } else if (type == kWsEventMcpStatusUpdated) {
+      final machineId = '${payload['machine_id'] ?? ''}'.trim();
+      final rawSum = payload['summary'];
+      if (machineId.isNotEmpty && rawSum is Map) {
+        final summary =
+            MCPMachineSummary.fromJson(rawSum.cast<String, dynamic>());
+        final nextMachines = [
+          for (final m in state.machines)
+            if (m.machineId == machineId) m.copyWith(mcpGateway: summary) else m,
+        ];
+        _stateMutationSeq++;
+        state = state.copyWith(machines: nextMachines, connected: true);
+        _ref
+            .read(mcpGatewayRepositoryProvider.notifier)
+            .onStatusUpdated(machineId, summary);
+      } else if (!state.connected) {
+        _stateMutationSeq++;
+        state = state.copyWith(connected: true);
+      }
+    } else if (type == kWsEventMcpCallsUpdated) {
+      final machineId = '${payload['machine_id'] ?? ''}'.trim();
+      final rawAcc = payload['accepted'];
+      final accepted = rawAcc is num ? rawAcc.toInt() : 0;
+      _ref
+          .read(mcpGatewayRepositoryProvider.notifier)
+          .onCallsUpdated(machineId: machineId, accepted: accepted);
+      if (!state.connected) {
+        _stateMutationSeq++;
+        state = state.copyWith(connected: true);
+      }
+    } else if (type == 'notification') {
+      // 状态推送也写进列表，避免只靠兜底轮询才看到变化。
+      // 必须保留 parent / cwd 等字段，否则会把 subagent 冲成“假主会话”。
+      final machineId = '${payload['machine_id'] ?? ''}';
+      final sessionId = '${payload['session_id'] ?? ''}';
+      final agent = '${payload['agent'] ?? 'unknown'}';
+      if (machineId.isNotEmpty && sessionId.isNotEmpty) {
+        DateTime? at;
+        final rawAt = payload['at'];
+        if (rawAt is String && rawAt.isNotEmpty) {
+          at = DateTime.tryParse(rawAt);
+        }
+        Session? existing;
+        for (final e in state.sessions) {
+          if (e.machineId == machineId &&
+              e.sessionId == sessionId &&
+              e.agent == agent) {
+            existing = e;
+            break;
+          }
+        }
+        final parentFromPayload =
+            '${payload['parent_session_id'] ?? ''}'.trim();
+        final displayFromPayload = '${payload['display_name'] ?? ''}'.trim();
+        final nextState = sessionStateFrom('${payload['state'] ?? ''}');
+        final confFromPayload = '${payload['confidence'] ?? ''}'.trim();
+        final reasonFromPayload =
+            '${payload['attention_reason'] ?? ''}'.trim();
+        _upsertSession(
+          Session(
+            machineId: machineId,
+            agent: agent,
+            sessionId: sessionId,
+            displayName: displayFromPayload.isNotEmpty
+                ? displayFromPayload
+                : (existing?.displayName.isNotEmpty == true
+                    ? existing!.displayName
+                    : sessionId),
+            state: nextState,
+            confidence: confFromPayload.isNotEmpty
+                ? confFromPayload
+                : (existing?.confidence ?? ''),
+            attentionReason: nextState == SessionState.confirm
+                ? (reasonFromPayload.isNotEmpty
+                    ? reasonFromPayload
+                    : (existing?.attentionReason ?? ''))
+                : '',
+            // 状态通知可能不带 message（如 pi 的 done）；保留已有提示词，
+            // 避免播报/卡片把 working 的提示词冲成空。
+            message: '${payload['message'] ?? ''}'.isNotEmpty
+                ? '${payload['message'] ?? ''}'
+                : (existing?.message ?? ''),
+            updatedAt: at ?? existing?.updatedAt ?? DateTime.now(),
+            startedAt: existing?.startedAt,
+            realUsage: existing?.realUsage,
+            machineName: payload['machine_name'] == null
+                ? existing?.machineName
+                : '${payload['machine_name']}',
+            cwd: existing?.cwd ?? '',
+            lastAssistantMessage: existing?.lastAssistantMessage ?? '',
+            parentSessionId: parentFromPayload.isNotEmpty
+                ? parentFromPayload
+                : (existing?.parentSessionId ?? ''),
+            source: existing?.source ?? '',
+          ),
+          bumpHistory: true,
+        );
+      } else {
+        _stateMutationSeq++;
+        state = state.copyWith(
+          connected: true,
+          historyTriggerSeq: state.historyTriggerSeq + 1,
+        );
+      }
+    }
   }
 
   void _bindWs(AppSettings s) {
     final ws = WsClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
     _ws = ws;
-    ws.onEvent = (type, payload) {
-      if (type == 'session_upsert') {
-        _upsertSession(Session.fromJson(payload), bumpHistory: true);
-      } else if (type == 'session_remove') {
-        final machineId = '${payload['machine_id'] ?? ''}';
-        final sessionId = '${payload['session_id'] ?? ''}';
-        final agent = '${payload['agent'] ?? ''}';
-        final list = state.sessions
-            .where(
-              (e) => !(e.machineId == machineId &&
-                  e.sessionId == sessionId &&
-                  (agent.isEmpty || e.agent == agent)),
-            )
-            .toList();
-        state = state.copyWith(
-          sessions: list,
-          connected: true,
-          historyTriggerSeq: state.historyTriggerSeq + 1,
-        );
-      } else if (type == 'machine_online' || type == 'machine_offline') {
-        final m = Machine.fromJson(payload);
-        final machines = [
-          ...state.machines.where((e) => e.machineId != m.machineId),
-          m,
-        ];
-        state = state.copyWith(machines: machines, connected: true);
-      } else if (type == 'machine_deleted') {
-        final machineId = '${payload['machine_id'] ?? ''}'.trim();
-        _applyMachineDeleted(machineId);
-        state = state.copyWith(connected: true);
-      } else if (type == 'usage_updated') {
-        final machineId = '${payload['machine_id'] ?? ''}'.trim();
-        final rawAccepted = payload['accepted'];
-        final accepted = rawAccepted is num ? rawAccepted.toInt() : 1;
-        final rawAgents = payload['agents'];
-        final agents = rawAgents is List
-            ? rawAgents
-                .map((e) => '$e'.trim().toLowerCase())
-                .where((e) => e.isNotEmpty)
-                .toList()
-            : const <String>[];
-        _ref.read(usageEventsRepositoryProvider.notifier).onUsageUpdated(
-              machineId: machineId,
-              agents: agents,
-              accepted: accepted,
-            );
-        state = state.copyWith(
-          connected: true,
-          usageUpdateSignal: UsageUpdateSignal(
-            seq: state.usageUpdateSignal.seq + 1,
-            machineId: machineId,
-            agents: agents,
-            accepted: accepted,
-          ),
-        );
-      } else if (type == 'quota_updated') {
-        _ref.read(quotaRepositoryProvider.notifier).onQuotaUpdated();
-        state = state.copyWith(connected: true);
-      } else if (type == 'command_updated') {
-        final cmd = MachineCommand.fromJson(payload);
-        if (cmd.isSelfUpdate) {
-          _ref.read(upgradeRepositoryProvider.notifier).onCommandUpdated(cmd);
+    ws.onConnectionChanged = (connected) {
+      if (!mounted || _ws != ws) return;
+      final wasConnected = _wsConnected;
+      _wsConnected = connected;
+      if (connected) {
+        final isReconnect = _wsEverConnected && !wasConnected;
+        _wsEverConnected = true;
+        _startPollingIfNeeded();
+        if (isReconnect && !_backgrounded) {
+          unawaited(softRefresh());
         }
-        state = state.copyWith(connected: true);
-      } else if (type == kWsEventMcpConfigUpdated) {
-        final rawVer = payload['version'];
-        final ver = rawVer is num ? rawVer.toInt() : 0;
-        final machineId = '${payload['machine_id'] ?? ''}'.trim();
-        _ref
-            .read(mcpGatewayRepositoryProvider.notifier)
-            .onConfigUpdated(version: ver, machineId: machineId);
-        state = state.copyWith(connected: true);
-      } else if (type == kWsEventMcpStatusUpdated) {
-        final machineId = '${payload['machine_id'] ?? ''}'.trim();
-        final rawSum = payload['summary'];
-        if (machineId.isNotEmpty && rawSum is Map) {
-          final summary =
-              MCPMachineSummary.fromJson(rawSum.cast<String, dynamic>());
-          final nextMachines = [
-            for (final m in state.machines)
-              if (m.machineId == machineId)
-                m.copyWith(mcpGateway: summary)
-              else
-                m,
-          ];
-          state = state.copyWith(machines: nextMachines, connected: true);
-          _ref
-              .read(mcpGatewayRepositoryProvider.notifier)
-              .onStatusUpdated(machineId, summary);
-        } else {
-          state = state.copyWith(connected: true);
-        }
-      } else if (type == kWsEventMcpCallsUpdated) {
-        final machineId = '${payload['machine_id'] ?? ''}'.trim();
-        final rawAcc = payload['accepted'];
-        final accepted = rawAcc is num ? rawAcc.toInt() : 0;
-        _ref
-            .read(mcpGatewayRepositoryProvider.notifier)
-            .onCallsUpdated(machineId: machineId, accepted: accepted);
-        state = state.copyWith(connected: true);
-      } else if (type == 'notification') {
-        // 状态推送也写进列表，避免只靠 20s 轮询才看到变化。
-        // 必须保留 parent / cwd 等字段，否则会把 subagent 冲成“假主会话”。
-        final machineId = '${payload['machine_id'] ?? ''}';
-        final sessionId = '${payload['session_id'] ?? ''}';
-        final agent = '${payload['agent'] ?? 'unknown'}';
-        if (machineId.isNotEmpty && sessionId.isNotEmpty) {
-          DateTime? at;
-          final rawAt = payload['at'];
-          if (rawAt is String && rawAt.isNotEmpty) {
-            at = DateTime.tryParse(rawAt);
-          }
-          Session? existing;
-          for (final e in state.sessions) {
-            if (e.machineId == machineId &&
-                e.sessionId == sessionId &&
-                e.agent == agent) {
-              existing = e;
-              break;
-            }
-          }
-          final parentFromPayload =
-              '${payload['parent_session_id'] ?? ''}'.trim();
-          final displayFromPayload = '${payload['display_name'] ?? ''}'.trim();
-          final nextState = sessionStateFrom('${payload['state'] ?? ''}');
-          final confFromPayload = '${payload['confidence'] ?? ''}'.trim();
-          final reasonFromPayload =
-              '${payload['attention_reason'] ?? ''}'.trim();
-          _upsertSession(
-            Session(
-              machineId: machineId,
-              agent: agent,
-              sessionId: sessionId,
-              displayName: displayFromPayload.isNotEmpty
-                  ? displayFromPayload
-                  : (existing?.displayName.isNotEmpty == true
-                      ? existing!.displayName
-                      : sessionId),
-              state: nextState,
-              confidence: confFromPayload.isNotEmpty
-                  ? confFromPayload
-                  : (existing?.confidence ?? ''),
-              attentionReason: nextState == SessionState.confirm
-                  ? (reasonFromPayload.isNotEmpty
-                      ? reasonFromPayload
-                      : (existing?.attentionReason ?? ''))
-                  : '',
-              // 状态通知可能不带 message（如 pi 的 done）；保留已有提示词，
-              // 避免播报/卡片把 working 的提示词冲成空。
-              message: '${payload['message'] ?? ''}'.isNotEmpty
-                  ? '${payload['message'] ?? ''}'
-                  : (existing?.message ?? ''),
-              updatedAt: at ?? existing?.updatedAt ?? DateTime.now(),
-              startedAt: existing?.startedAt,
-              realUsage: existing?.realUsage,
-              machineName: payload['machine_name'] == null
-                  ? existing?.machineName
-                  : '${payload['machine_name']}',
-              cwd: existing?.cwd ?? '',
-              lastAssistantMessage: existing?.lastAssistantMessage ?? '',
-              parentSessionId: parentFromPayload.isNotEmpty
-                  ? parentFromPayload
-                  : (existing?.parentSessionId ?? ''),
-              source: existing?.source ?? '',
-            ),
-            bumpHistory: true,
-          );
-        } else {
-          state = state.copyWith(
-            connected: true,
-            historyTriggerSeq: state.historyTriggerSeq + 1,
-          );
-        }
+      } else {
+        _startPollingIfNeeded();
       }
     };
+    ws.onEvent = handleWsEvent;
     ws.connect();
   }
 
   @override
   void dispose() {
     _poll?.cancel();
+    UiInteractionGate.instance.cancelPending('status_soft_refresh');
     unawaited(_ws?.dispose() ?? Future.value());
     super.dispose();
   }
+}
+
+bool _sameMachineData(Machine p, Machine n) {
+  if (p.machineName != n.machineName ||
+      p.platform != n.platform ||
+      p.online != n.online ||
+      p.version != n.version ||
+      p.arch != n.arch ||
+      p.binarySha256 != n.binarySha256 ||
+      p.mcpGateway != n.mcpGateway) {
+    return false;
+  }
+  // 在线设备的常规心跳仅刷新 lastSeenAt（相对时间 45 秒内均展示为「刚刚」），
+  // 忽略 45 秒内的细微心跳时间漂移，避免单纯心跳引发整棵页面树重建。
+  if (p.lastSeenAt == n.lastSeenAt) return true;
+  if (p.online &&
+      n.online &&
+      p.lastSeenAt != null &&
+      n.lastSeenAt != null &&
+      p.lastSeenAt!.difference(n.lastSeenAt!).abs() <
+          const Duration(seconds: 45)) {
+    return true;
+  }
+  return false;
+}
+
+bool _sameSessionData(
+  Session p,
+  Session n, {
+  bool allowSmallTimeDrift = false,
+}) {
+  if (p.displayName != n.displayName ||
+      p.state != n.state ||
+      p.message != n.message ||
+      p.confidence != n.confidence ||
+      p.attentionReason != n.attentionReason ||
+      p.startedAt != n.startedAt ||
+      p.realUsage != n.realUsage ||
+      p.machineName != n.machineName ||
+      p.cwd != n.cwd ||
+      p.lastAssistantMessage != n.lastAssistantMessage ||
+      p.parentSessionId != n.parentSessionId ||
+      p.source != n.source) {
+    return false;
+  }
+  if (p.updatedAt == n.updatedAt) return true;
+  if (allowSmallTimeDrift &&
+      p.updatedAt != null &&
+      n.updatedAt != null &&
+      p.updatedAt!.difference(n.updatedAt!).abs() <=
+          const Duration(seconds: 2)) {
+    return true;
+  }
+  return false;
 }
 
 bool _sameStatusSnapshotData(
@@ -623,15 +797,7 @@ bool _sameStatusSnapshotData(
   if (mMap.length != nextMachines.length) return false;
   for (final n in nextMachines) {
     final p = mMap[n.machineId];
-    if (p == null ||
-        p.machineName != n.machineName ||
-        p.platform != n.platform ||
-        p.online != n.online ||
-        p.lastSeenAt != n.lastSeenAt ||
-        p.version != n.version ||
-        p.arch != n.arch ||
-        p.binarySha256 != n.binarySha256 ||
-        p.mcpGateway != n.mcpGateway) {
+    if (p == null || !_sameMachineData(p, n)) {
       return false;
     }
   }
@@ -642,20 +808,7 @@ bool _sameStatusSnapshotData(
   if (sMap.length != nextSessions.length) return false;
   for (final n in nextSessions) {
     final p = sMap['${n.machineId}|${n.agent}|${n.sessionId}'];
-    if (p == null ||
-        p.displayName != n.displayName ||
-        p.state != n.state ||
-        p.message != n.message ||
-        p.confidence != n.confidence ||
-        p.attentionReason != n.attentionReason ||
-        p.updatedAt != n.updatedAt ||
-        p.startedAt != n.startedAt ||
-        p.realUsage != n.realUsage ||
-        p.machineName != n.machineName ||
-        p.cwd != n.cwd ||
-        p.lastAssistantMessage != n.lastAssistantMessage ||
-        p.parentSessionId != n.parentSessionId ||
-        p.source != n.source) {
+    if (p == null || !_sameSessionData(p, n, allowSmallTimeDrift: true)) {
       return false;
     }
   }

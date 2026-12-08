@@ -11,6 +11,7 @@
 #include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
 #include "toast_notifier.h"
 
 namespace {
@@ -18,6 +19,9 @@ namespace {
 constexpr const char kGeometryChannelName[] = "qingya/window_geometry";
 constexpr const char kUpdaterChannelName[] = "qingya/updater";
 constexpr const char kNotificationChannelName[] = "qingya/notifications";
+constexpr const wchar_t kTaskbarProxyClassName[] = L"QINGYA_TASKBAR_PROXY";
+constexpr UINT kWmQingyaTaskbarRestore = WM_APP + 0x42;
+constexpr UINT kWmQingyaTaskbarProxyClosed = WM_APP + 0x43;
 
 struct MonitorSearchContext {
   const std::wstring* target_device = nullptr;
@@ -195,6 +199,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  DestroyTaskbarProxyWindow();
   if (toast_notifier_) {
     toast_notifier_->Shutdown();
     toast_notifier_.reset();
@@ -422,19 +427,39 @@ void FlutterWindow::HandleGeometryMethodCall(
 
   if (method == "setIslandMode") {
     bool enabled = false;
+    bool keep_taskbar = false;
+    bool has_keep_taskbar = false;
     if (args) {
       TryGetBool(*args, "enabled", &enabled);
+      has_keep_taskbar = TryGetBool(*args, "keepTaskbar", &keep_taskbar);
     }
     island_mode_ = enabled;
     if (enabled) {
+      // Show the minimized taskbar proxy BEFORE stripping the main HWND's
+      // taskbar entry so the Windows taskbar button stays continuously present.
+      if (has_keep_taskbar) {
+        SetTaskbarProxyVisible(keep_taskbar);
+      }
       ApplyIslandWindowStyle(GetHandle());
     } else {
       island_monitor_device_.clear();
       island_logical_width_ = 0.0;
       island_logical_height_ = 0.0;
       RestoreMainWindowStyle(GetHandle());
+      if (has_keep_taskbar && keep_taskbar) {
+        SetTaskbarProxyVisible(true);
+      }
     }
     result->Success(flutter::EncodableValue(true));
+    return;
+  }
+
+  if (method == "setTaskbarProxy") {
+    bool visible = false;
+    if (args) {
+      TryGetBool(*args, "visible", &visible);
+    }
+    result->Success(flutter::EncodableValue(SetTaskbarProxyVisible(visible)));
     return;
   }
 
@@ -910,7 +935,176 @@ bool FlutterWindow::PresentMainWindow(bool maximize, bool preserve_state) {
       SetFocus(child);
     }
   }
+  // Main HWND is now visible on the taskbar; hide the temporary proxy cleanly.
+  SetTaskbarProxyVisible(false);
   return true;
+}
+
+bool FlutterWindow::EnsureTaskbarProxyWindow() {
+  if (taskbar_proxy_hwnd_ && IsWindow(taskbar_proxy_hwnd_)) {
+    return true;
+  }
+  HINSTANCE instance = GetModuleHandleW(nullptr);
+  if (!taskbar_proxy_class_registered_) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = FlutterWindow::TaskbarProxyWndProc;
+    wc.hInstance = instance;
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP_ICON));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(
+        instance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR | LR_SHARED));
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kTaskbarProxyClassName;
+    if (RegisterClassExW(&wc) == 0 &&
+        GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+      return false;
+    }
+    taskbar_proxy_class_registered_ = true;
+  }
+
+  std::wstring title = L"\u8F7B\u82BD";
+  if (HWND main_hwnd = GetHandle()) {
+    wchar_t buf[128]{};
+    if (GetWindowTextW(main_hwnd, buf, 128) > 0) {
+      title = buf;
+    }
+  }
+
+  updating_taskbar_proxy_ = true;
+  taskbar_proxy_hwnd_ = CreateWindowExW(
+      static_cast<DWORD>(WS_EX_APPWINDOW), kTaskbarProxyClassName,
+      title.c_str(),
+      static_cast<DWORD>(WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
+                         WS_MINIMIZEBOX),
+      -32000, -32000, 1, 1, nullptr, nullptr, instance, this);
+  updating_taskbar_proxy_ = false;
+  return taskbar_proxy_hwnd_ != nullptr;
+}
+
+bool FlutterWindow::SetTaskbarProxyVisible(bool visible) {
+  if (!visible) {
+    taskbar_proxy_visible_ = false;
+    taskbar_proxy_restore_tick_ = 0;
+    if (taskbar_proxy_hwnd_ && IsWindow(taskbar_proxy_hwnd_)) {
+      updating_taskbar_proxy_ = true;
+      ShowWindow(taskbar_proxy_hwnd_, SW_HIDE);
+      updating_taskbar_proxy_ = false;
+    }
+    return true;
+  }
+
+  if (!EnsureTaskbarProxyWindow()) {
+    return false;
+  }
+  if (HWND main_hwnd = GetHandle()) {
+    wchar_t buf[128]{};
+    if (GetWindowTextW(main_hwnd, buf, 128) > 0) {
+      SetWindowTextW(taskbar_proxy_hwnd_, buf);
+    }
+  }
+  taskbar_proxy_visible_ = true;
+  taskbar_proxy_restore_tick_ = 0;
+  updating_taskbar_proxy_ = true;
+  // Show strictly minimized without activating: invisible on screen, while
+  // keeping Qingya's normal taskbar button and Alt+Tab entry alive.
+  ShowWindow(taskbar_proxy_hwnd_, SW_SHOWMINNOACTIVE);
+  updating_taskbar_proxy_ = false;
+  return true;
+}
+
+void FlutterWindow::DestroyTaskbarProxyWindow() {
+  taskbar_proxy_visible_ = false;
+  taskbar_proxy_restore_tick_ = 0;
+  if (taskbar_proxy_hwnd_) {
+    HWND proxy = taskbar_proxy_hwnd_;
+    taskbar_proxy_hwnd_ = nullptr;
+    if (IsWindow(proxy)) {
+      updating_taskbar_proxy_ = true;
+      DestroyWindow(proxy);
+      updating_taskbar_proxy_ = false;
+    }
+  }
+  if (taskbar_proxy_class_registered_) {
+    UnregisterClassW(kTaskbarProxyClassName, GetModuleHandleW(nullptr));
+    taskbar_proxy_class_registered_ = false;
+  }
+}
+
+void FlutterWindow::TriggerTaskbarProxyRestore() {
+  const ULONGLONG now = GetTickCount64();
+  if (taskbar_proxy_restore_tick_ != 0 &&
+      (now - taskbar_proxy_restore_tick_) < 250) {
+    return;
+  }
+  taskbar_proxy_restore_tick_ = now;
+  if (HWND main_hwnd = GetHandle()) {
+    PostMessageW(main_hwnd, kWmQingyaTaskbarRestore, 0, 0);
+  }
+}
+
+LRESULT CALLBACK FlutterWindow::TaskbarProxyWndProc(
+    HWND hwnd, UINT const message, WPARAM const wparam,
+    LPARAM const lparam) noexcept {
+  if (message == WM_NCCREATE) {
+    auto* cs = reinterpret_cast<CREATESTRUCTW*>(lparam);
+    if (cs) {
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+                        reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+    }
+    return DefWindowProcW(hwnd, message, wparam, lparam);
+  }
+
+  auto* self = reinterpret_cast<FlutterWindow*>(
+      GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  if (!self) {
+    return DefWindowProcW(hwnd, message, wparam, lparam);
+  }
+
+  switch (message) {
+    case WM_QUERYOPEN:
+      if (!self->updating_taskbar_proxy_ && self->taskbar_proxy_visible_) {
+        self->TriggerTaskbarProxyRestore();
+      }
+      return 0;
+
+    case WM_SYSCOMMAND: {
+      const UINT cmd = static_cast<UINT>(wparam & 0xFFF0);
+      if (cmd == SC_RESTORE || cmd == SC_MAXIMIZE) {
+        if (!self->updating_taskbar_proxy_ && self->taskbar_proxy_visible_) {
+          self->TriggerTaskbarProxyRestore();
+        }
+        return 0;
+      }
+      break;
+    }
+
+    case WM_ACTIVATE:
+      if (LOWORD(wparam) != WA_INACTIVE && !self->updating_taskbar_proxy_ &&
+          self->taskbar_proxy_visible_) {
+        self->TriggerTaskbarProxyRestore();
+        return 0;
+      }
+      break;
+
+    case WM_CLOSE:
+      self->SetTaskbarProxyVisible(false);
+      if (HWND main_hwnd = self->GetHandle()) {
+        PostMessageW(main_hwnd, kWmQingyaTaskbarProxyClosed, 0, 0);
+      }
+      return 0;
+
+    case WM_NCDESTROY:
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+      if (self->taskbar_proxy_hwnd_ == hwnd) {
+        self->taskbar_proxy_hwnd_ = nullptr;
+        self->taskbar_proxy_visible_ = false;
+      }
+      break;
+  }
+
+  return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
 bool FlutterWindow::UnminimizeWindow() {
@@ -969,6 +1163,18 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               LPARAM const lparam) noexcept {
   if (message == kWmQingyaToastActivated) {
     DrainToastActivations();
+    return 0;
+  }
+  if (message == kWmQingyaTaskbarRestore) {
+    if (geometry_channel_) {
+      geometry_channel_->InvokeMethod("onTaskbarRestoreRequested", nullptr);
+    }
+    return 0;
+  }
+  if (message == kWmQingyaTaskbarProxyClosed) {
+    if (geometry_channel_) {
+      geometry_channel_->InvokeMethod("onTaskbarProxyClosed", nullptr);
+    }
     return 0;
   }
 

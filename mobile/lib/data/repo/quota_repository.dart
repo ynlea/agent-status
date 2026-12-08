@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
 import '../prefs/settings_store.dart';
+import 'live_refresh_coordinator.dart';
 
 class QuotaState {
   const QuotaState({
@@ -67,22 +68,26 @@ class QuotaRepository extends StateNotifier<QuotaState> {
   }
 
   final Ref _ref;
-  Timer? _wsDebounce;
+  final LiveRefreshGate _liveGate = LiveRefreshGate(
+    debounce: const Duration(milliseconds: 1200),
+    minInterval: const Duration(seconds: 5),
+  );
+  bool _inFlightNonSilent = false;
 
   AppSettings get _settings => _ref.read(settingsProvider);
 
   @override
   void dispose() {
-    _wsDebounce?.cancel();
+    _liveGate.dispose();
+    UiInteractionGate.instance.cancelPending('quota_silent');
     super.dispose();
   }
 
-  /// 收到服务端 WebSocket quota_updated 广播后防抖静默刷新。
+  /// 收到服务端 WebSocket quota_updated 广播后按防抖与冷却静默刷新。
   void onQuotaUpdated() {
     final s = _settings;
     if (!s.isConfigured || s.demoMode) return;
-    _wsDebounce?.cancel();
-    _wsDebounce = Timer(const Duration(milliseconds: 800), () {
+    _liveGate.schedule(() {
       if (!mounted) return;
       unawaited(refresh(silent: true));
     });
@@ -108,19 +113,35 @@ class QuotaRepository extends StateNotifier<QuotaState> {
       state = const QuotaState(initialized: true);
       return;
     }
-    if (!silent) {
+    if (silent && _inFlightNonSilent) return;
+    var acquiredSilentGate = false;
+    if (silent) {
+      if (!_liveGate.tryBegin()) return;
+      acquiredSilentGate = true;
+    } else {
+      _liveGate.cancelPending();
+      UiInteractionGate.instance.cancelPending('quota_silent');
+      _inFlightNonSilent = true;
       state = state.copyWith(loading: true, clearError: true);
     }
     try {
       final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
       final data = await client.fetchQuotas();
       if (!mounted) return;
-      state = QuotaState(
+      final nextState = QuotaState(
         quotas: data.quotas,
         diagnostics: data.diagnostics,
         loading: false,
         initialized: true,
       );
+      if (silent) {
+        UiInteractionGate.instance.runWhenIdle('quota_silent', () {
+          if (!mounted) return;
+          state = nextState;
+        });
+      } else {
+        state = nextState;
+      }
     } catch (e) {
       if (!mounted) return;
       state = state.copyWith(
@@ -128,6 +149,18 @@ class QuotaRepository extends StateNotifier<QuotaState> {
         error: silent ? state.error : '$e',
         initialized: true,
       );
+    } finally {
+      if (acquiredSilentGate) {
+        _liveGate.markCompleted(
+          onPending: () {
+            if (!mounted) return;
+            unawaited(refresh(silent: true));
+          },
+        );
+      } else if (!silent) {
+        _inFlightNonSilent = false;
+        _liveGate.markExternalRefreshCompleted();
+      }
     }
   }
 

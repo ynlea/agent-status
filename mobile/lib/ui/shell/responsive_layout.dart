@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../theme/qingya_theme.dart';
 
@@ -43,6 +44,66 @@ class QingyaSidebarScope extends InheritedWidget {
   @override
   bool updateShouldNotify(covariant QingyaSidebarScope oldWidget) {
     return collapsed != oldWidget.collapsed;
+  }
+}
+
+/// 主导航分支可见状态作用域：由壳层分支容器注入，隐藏页签借此暂停 Riverpod 订阅与后台重排。
+class ShellBranchScope extends InheritedWidget {
+  const ShellBranchScope({
+    super.key,
+    required this.visible,
+    required super.child,
+  });
+
+  final bool visible;
+
+  /// 未处于壳层内（如独立路由或单页测试）时默认返回 true。
+  static bool isVisibleOf(BuildContext context) {
+    final scope =
+        context.dependOnInheritedWidgetOfExactType<ShellBranchScope>();
+    return scope?.visible ?? true;
+  }
+
+  /// 非 build 回调（如定时器）查询当前分支是否可见，不建立依赖订阅。
+  static bool isVisibleNow(BuildContext context) {
+    final scope =
+        context.getInheritedWidgetOfExactType<ShellBranchScope>();
+    return scope?.visible ?? true;
+  }
+
+  @override
+  bool updateShouldNotify(covariant ShellBranchScope oldWidget) {
+    return visible != oldWidget.visible;
+  }
+}
+
+/// 隐藏页签自动冻结容器：
+/// - 分支隐藏时跳过 builder 并返回上次构建的同一 Widget 引用，让 Flutter 命中同引用短路，
+///   既完整保留滚动位置与内部状态，又主动退订高频 Provider 避免后台页签跟着全量重建。
+/// - 切回可见时立刻重新构建并同步最新状态。
+class ShellFreezeConsumer extends ConsumerStatefulWidget {
+  const ShellFreezeConsumer({
+    super.key,
+    required this.builder,
+  });
+
+  final Widget Function(BuildContext context, WidgetRef ref) builder;
+
+  @override
+  ConsumerState<ShellFreezeConsumer> createState() =>
+      _ShellFreezeConsumerState();
+}
+
+class _ShellFreezeConsumerState extends ConsumerState<ShellFreezeConsumer> {
+  Widget? _cached;
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = ShellBranchScope.isVisibleOf(context);
+    if (!visible && _cached != null) {
+      return _cached!;
+    }
+    return _cached = widget.builder(context, ref);
   }
 }
 
@@ -106,13 +167,16 @@ Future<T?> showQingyaDetailDrawer<T>(
     return Future<T?>.value(null);
   }
 
+  final disableAnim = MediaQuery.disableAnimationsOf(context);
+
   return showGeneralDialog<T>(
     context: context,
     useRootNavigator: true,
     barrierDismissible: true,
     barrierLabel: '关闭详情',
     barrierColor: Colors.black.withValues(alpha: 0.28),
-    transitionDuration: const Duration(milliseconds: 220),
+    transitionDuration:
+        disableAnim ? Duration.zero : const Duration(milliseconds: 220),
     pageBuilder: (ctx, _, __) {
       final maxW = MediaQuery.sizeOf(ctx).width;
       final effectiveWidth = width.clamp(420.0, maxW * 0.88).toDouble();
@@ -126,6 +190,7 @@ Future<T?> showQingyaDetailDrawer<T>(
       );
     },
     transitionBuilder: (_, animation, __, dialogChild) {
+      if (disableAnim) return dialogChild;
       final curved = CurvedAnimation(
         parent: animation,
         curve: Curves.easeOutCubic,
@@ -310,7 +375,9 @@ class _StackedDrawerHostState extends State<_StackedDrawerHost> {
                     ),
                   Expanded(
                     child: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 160),
+                      duration: MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero
+                          : const Duration(milliseconds: 160),
                       child: KeyedSubtree(
                         key: ValueKey(
                           'drawer-layer-${_stack.length}-${_stack.last.title}',

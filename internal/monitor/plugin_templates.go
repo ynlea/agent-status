@@ -222,6 +222,7 @@ import crypto from "node:crypto";
 const AGENT = %q;
 const MARKERS_DIR = path.join(os.homedir(), ".agent-status", "markers", AGENT);
 const ownedSessions = new Map();
+const sessionMetaCache = new Map();
 
 function sessionHash(id) {
   return crypto.createHash("sha256").update(String(id || "unknown")).digest("hex").slice(0, 16);
@@ -257,8 +258,10 @@ export const AgentStatusPlugin = async (ctx) => {
 
   const sessionMeta = (input) => {
     const sid = String((input && (input.sessionID || input.sessionId || input.id)) || (AGENT + "-pid-" + process.pid));
-    const parent = String((input && (input.parentID || input.parentId || input.parent_session_id)) || "");
-    const title = String((input && input.title) || "");
+    const cached = sessionMetaCache.get(sid) || {};
+    const parent = String((input && (input.parentID || input.parentId || input.parent_session_id)) || cached.parent_session_id || "");
+    const title = String((input && input.title) || cached.title || "");
+    sessionMetaCache.set(sid, { parent_session_id: parent, title });
     return {
       session_id: sid,
       parent_session_id: parent,
@@ -285,13 +288,16 @@ export const AgentStatusPlugin = async (ctx) => {
       if (!event || !event.type) return;
       const props = event.properties || {};
       const info = props.info || props;
-      if (event.type === "session.idle") {
+      if (event.type === "session.created" || event.type === "session.updated") {
+        // 缓存父子会话关系与标题，供后续不含 parentID 的 session.status / session.idle 复用。
+        sessionMeta(info);
+      } else if (event.type === "session.idle") {
         writeMarker({ ...sessionMeta(info), state: "done", attention_reason: "" });
       } else if (event.type === "session.error") {
         writeMarker({ ...sessionMeta(info), state: "idle", attention_reason: "" });
       } else if (event.type === "session.status" && props.status) {
         const st = String(props.status.type || props.status);
-        if (st === "busy" || st === "running") {
+        if (st === "busy" || st === "running" || st === "retry") {
           writeMarker({ ...sessionMeta(info), state: "working", attention_reason: "" });
         } else if (st === "idle") {
           writeMarker({ ...sessionMeta(info), state: "done", attention_reason: "" });

@@ -74,9 +74,12 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
   }
 
   Future<void> _onClose({int? expectedShowSeq}) async {
-    await ref
-        .read(islandControllerProvider.notifier)
-        .onMainCloseRequested(expectedShowSeq: expectedShowSeq);
+    final keepTaskbar =
+        QingyaWindowController.instance.takePendingKeepTaskbar();
+    await ref.read(islandControllerProvider.notifier).onMainCloseRequested(
+          expectedShowSeq: expectedShowSeq,
+          keepTaskbar: keepTaskbar,
+        );
   }
 
   @override
