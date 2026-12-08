@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'mcp_models.dart';
+
 enum SessionState { confirm, working, done, idle }
 
 SessionState sessionStateFrom(String? raw) {
@@ -57,6 +59,7 @@ class Machine {
     this.version = '',
     this.arch = '',
     this.binarySha256 = '',
+    this.mcpGateway,
   });
 
   final String machineId;
@@ -70,8 +73,11 @@ class Machine {
   final String arch;
   /// 监测端当前运行二进制文件的 SHA256（小写 64 位十六进制）
   final String binarySha256;
+  /// 本机 MCP 网关运行态轻量摘要（用于设备卡状态展示与升级排空提醒）
+  final MCPMachineSummary? mcpGateway;
 
   factory Machine.fromJson(Map<String, dynamic> json) {
+    final rawMcp = json['mcp_gateway'];
     return Machine(
       machineId: '${json['machine_id'] ?? ''}',
       machineName: '${json['machine_name'] ?? json['machine_id'] ?? ''}',
@@ -81,6 +87,9 @@ class Machine {
       version: '${json['version'] ?? ''}'.trim(),
       arch: '${json['arch'] ?? ''}'.trim().toLowerCase(),
       binarySha256: '${json['binary_sha256'] ?? ''}'.trim().toLowerCase(),
+      mcpGateway: rawMcp is Map
+          ? MCPMachineSummary.fromJson(rawMcp.cast<String, dynamic>())
+          : null,
     );
   }
 
@@ -90,6 +99,8 @@ class Machine {
     String? arch,
     String? binarySha256,
     String? machineName,
+    MCPMachineSummary? mcpGateway,
+    bool clearMcpGateway = false,
   }) =>
       Machine(
         machineId: machineId,
@@ -100,6 +111,7 @@ class Machine {
         version: version ?? this.version,
         arch: arch ?? this.arch,
         binarySha256: binarySha256 ?? this.binarySha256,
+        mcpGateway: clearMcpGateway ? null : (mcpGateway ?? this.mcpGateway),
       );
 }
 

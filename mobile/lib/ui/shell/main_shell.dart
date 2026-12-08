@@ -82,6 +82,11 @@ const _secondaryDestinations = <_NavDestination>[
     icon: Icons.yard_outlined,
     activeIcon: Icons.yard_rounded,
   ),
+  _NavDestination(
+    label: '网关',
+    icon: Icons.hub_outlined,
+    activeIcon: Icons.hub_rounded,
+  ),
 ];
 
 class _OpenPaletteIntent extends Intent {
@@ -371,11 +376,16 @@ class _MainShellState extends ConsumerState<MainShell>
             : snap.machines
                 .where((m) => isMachineUpgradeAvailable(m, latestRel))
                 .length;
+        final mcpPending = snap.machines.fold<int>(
+          0,
+          (sum, m) => sum + (m.mcpGateway?.pendingSyncSessions ?? 0),
+        );
         return (
           connected: snap.connected,
           confirmCount: confirm,
           activeCount: active,
           outdatedDevicesCount: outdated,
+          mcpPendingCount: mcpPending,
         );
       }),
     );
@@ -410,6 +420,7 @@ class _MainShellState extends ConsumerState<MainShell>
             activeCount: activeCount,
             outdatedDevicesCount: outdatedDevicesCount,
             quotaAlertCount: quotaAlertCount,
+            mcpPendingCount: shellStats.mcpPendingCount,
             showSprout: sproutEnabled,
             desktopMonitor: _desktopMonitor,
             appUpdate: appUpdate,
@@ -827,6 +838,7 @@ class _CollapsibleSidebar extends StatelessWidget {
     required this.activeCount,
     required this.outdatedDevicesCount,
     required this.quotaAlertCount,
+    required this.mcpPendingCount,
     required this.showSprout,
     required this.desktopMonitor,
     required this.appUpdate,
@@ -845,6 +857,7 @@ class _CollapsibleSidebar extends StatelessWidget {
   final int activeCount;
   final int outdatedDevicesCount;
   final int quotaAlertCount;
+  final int mcpPendingCount;
   final bool showSprout;
   final DesktopMonitorState desktopMonitor;
   final AppUpdateState appUpdate;
@@ -980,6 +993,16 @@ class _CollapsibleSidebar extends StatelessWidget {
                 labelOpacity: labelOpacity,
                 badgeCount: 0,
                 onTap: () => onTap(5),
+              ),
+              _SidebarTile(
+                destination: _secondaryDestinations[4],
+                selected: index == 8,
+                collapsed: collapsed,
+                labelOpacity: labelOpacity,
+                badgeCount: mcpPendingCount,
+                badgeColor: mcpPendingCount > 0 ? c.working : null,
+                badgeSoft: mcpPendingCount > 0 ? c.workingSoft : null,
+                onTap: () => onTap(8),
               ),
               if (showSprout)
                 _SidebarTile(

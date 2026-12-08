@@ -2,11 +2,13 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../domain/mcp_models.dart';
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
 import '../api/ws_client.dart';
 import '../desktop/desktop_monitor.dart';
 import '../prefs/settings_store.dart';
+import 'mcp_repository.dart';
 import 'quota_repository.dart';
 import 'session_history_repository.dart';
 import 'upgrade_repository.dart';
@@ -178,7 +180,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
 
     if (s.demoMode) {
       state = StatusSnapshot(
-        machines: _demoMachines,
+        machines: _buildDemoMachines(),
         sessions: _demoSessions,
         connected: true,
       );
@@ -344,6 +346,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     _ref.read(sessionHistoryRepositoryProvider.notifier).onMachineDeleted(mid);
     _ref.read(quotaRepositoryProvider.notifier).onMachineDeleted(mid);
     _ref.read(upgradeRepositoryProvider.notifier).onMachineDeleted(mid);
+    _ref.read(mcpGatewayRepositoryProvider.notifier).onMachineDeleted(mid);
   }
 
   /// 轻量全量刷新（不打断 WS）。供轮询与回前台调用。
@@ -482,6 +485,42 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
           _ref.read(upgradeRepositoryProvider.notifier).onCommandUpdated(cmd);
         }
         state = state.copyWith(connected: true);
+      } else if (type == kWsEventMcpConfigUpdated) {
+        final rawVer = payload['version'];
+        final ver = rawVer is num ? rawVer.toInt() : 0;
+        final machineId = '${payload['machine_id'] ?? ''}'.trim();
+        _ref
+            .read(mcpGatewayRepositoryProvider.notifier)
+            .onConfigUpdated(version: ver, machineId: machineId);
+        state = state.copyWith(connected: true);
+      } else if (type == kWsEventMcpStatusUpdated) {
+        final machineId = '${payload['machine_id'] ?? ''}'.trim();
+        final rawSum = payload['summary'];
+        if (machineId.isNotEmpty && rawSum is Map) {
+          final summary =
+              MCPMachineSummary.fromJson(rawSum.cast<String, dynamic>());
+          final nextMachines = [
+            for (final m in state.machines)
+              if (m.machineId == machineId)
+                m.copyWith(mcpGateway: summary)
+              else
+                m,
+          ];
+          state = state.copyWith(machines: nextMachines, connected: true);
+          _ref
+              .read(mcpGatewayRepositoryProvider.notifier)
+              .onStatusUpdated(machineId, summary);
+        } else {
+          state = state.copyWith(connected: true);
+        }
+      } else if (type == kWsEventMcpCallsUpdated) {
+        final machineId = '${payload['machine_id'] ?? ''}'.trim();
+        final rawAcc = payload['accepted'];
+        final accepted = rawAcc is num ? rawAcc.toInt() : 0;
+        _ref
+            .read(mcpGatewayRepositoryProvider.notifier)
+            .onCallsUpdated(machineId: machineId, accepted: accepted);
+        state = state.copyWith(connected: true);
       } else if (type == 'notification') {
         // 状态推送也写进列表，避免只靠 20s 轮询才看到变化。
         // 必须保留 parent / cwd 等字段，否则会把 subagent 冲成“假主会话”。
@@ -591,7 +630,8 @@ bool _sameStatusSnapshotData(
         p.lastSeenAt != n.lastSeenAt ||
         p.version != n.version ||
         p.arch != n.arch ||
-        p.binarySha256 != n.binarySha256) {
+        p.binarySha256 != n.binarySha256 ||
+        p.mcpGateway != n.mcpGateway) {
       return false;
     }
   }
@@ -628,6 +668,11 @@ final statusRepositoryProvider =
 });
 
 // —— 演示数据：对齐原型文案气质 ——
+List<Machine> _buildDemoMachines() => [
+      for (final m in _demoMachines)
+        m.copyWith(mcpGateway: demoMcpSummaryFor(m.machineId)),
+    ];
+
 const _demoMachines = [
   Machine(
     machineId: 'm-thinkbook',

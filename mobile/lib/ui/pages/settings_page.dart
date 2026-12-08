@@ -21,6 +21,7 @@ import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/smooth_scroll.dart';
+import '../widgets/mcp/mcp_common_widgets.dart';
 import '../widgets/prototype_widgets.dart';
 
 enum _UpdateDialogAction { cancel, backgroundDownload, proceed, redownload }
@@ -1750,6 +1751,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
               subtitle: aboutBrief,
               accentSubtitle: update.isDownloading || update.isReady,
               onTap: () => openSection(SettingsSection.about),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+        QingyaGroupCard(
+          children: [
+            _SettingsHubEntryRow(
+              icon: Icons.hub_outlined,
+              accent: c.done,
+              title: 'MCP 网关',
+              subtitle: '多设备网关状态、休眠控制与脱敏调用重放',
+              onTap: () => navigateToMcpGateway(context, ref),
             ),
           ],
         ),

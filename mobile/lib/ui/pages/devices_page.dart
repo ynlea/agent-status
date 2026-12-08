@@ -27,6 +27,8 @@ import '../widgets/common/glass_surface.dart';
 import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
+import '../widgets/mcp/mcp_common_widgets.dart';
+import '../widgets/mcp/mcp_linkage_cards.dart';
 import '../widgets/quota_section.dart';
 import '../widgets/session_card.dart';
 import '../widgets/status_dot.dart';
@@ -95,13 +97,14 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       return;
     }
     final targetTag = latest.tag.isNotEmpty ? latest.tag : latest.version;
+    final drainWarning = mcpUpgradeDrainWarningText(targets);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text('升级 ${targets.length} 台设备至 $targetTag'),
         content: Text(
           '将由后端托管分步升级（下载 → 预检 → 替换重启 → 上线确认），离开页面不会中断：\n\n'
-          '${targets.map((m) => '· ${m.machineName}').join('\n')}',
+          '${targets.map((m) => '· ${m.machineName}').join('\n')}$drainWarning',
         ),
         actions: [
           TextButton(
@@ -150,11 +153,12 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       );
       return;
     }
+    final drainWarning = mcpUpgradeDrainWarningText([machine]);
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(confirmTitle),
-        content: Text(confirmDesc),
+        content: Text('$confirmDesc$drainWarning'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -277,11 +281,14 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       );
       return;
     }
+    final drainWarning = type == 'self_update'
+        ? mcpUpgradeDrainWarningText([machine])
+        : '';
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(confirmTitle),
-        content: Text(confirmDesc),
+        content: Text('$confirmDesc$drainWarning'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -652,6 +659,37 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                           color: c.textSecondary,
                         ),
                       ),
+                      const Spacer(),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                        onTap: () => navigateToMcpGateway(context, ref),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: c.primarySoft,
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.pill),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.hub_outlined, size: 13, color: c.primary),
+                              const SizedBox(width: 4),
+                              Text(
+                                'MCP 网关 ›',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.primary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -846,14 +884,27 @@ class _DeviceFleetRow extends StatelessWidget {
                             ),
                           ),
                           const SizedBox(height: 2),
-                          Text(
-                            platformDisplayName(machine.platform),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: c.textTertiary,
-                            ),
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  platformDisplayName(machine.platform),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: c.textTertiary,
+                                  ),
+                                ),
+                              ),
+                              if (machine.mcpGateway != null) ...[
+                                const SizedBox(width: 8),
+                                DeviceMcpGatewayBadge(
+                                  machine: machine,
+                                  compact: true,
+                                ),
+                              ],
+                            ],
                           ),
                         ],
                       ),
@@ -1196,18 +1247,35 @@ class _DeviceCard extends StatelessWidget {
                   const SizedBox(height: 14),
                   Row(
                     children: [
-                      _DeviceBadge(
-                        label: active.isEmpty ? '无活跃会话' : '${active.length} 个活跃',
-                        color: confirmCount > 0
-                            ? c.confirm
-                            : (workingCount > 0 ? c.working : c.textSecondary),
-                        bg: confirmCount > 0
-                            ? c.confirmSoft
-                            : (workingCount > 0
-                                ? c.workingSoft
-                                : c.surfaceSubtle),
+                      Expanded(
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            _DeviceBadge(
+                              label: active.isEmpty
+                                  ? '无活跃会话'
+                                  : '${active.length} 个活跃',
+                              color: confirmCount > 0
+                                  ? c.confirm
+                                  : (workingCount > 0
+                                      ? c.working
+                                      : c.textSecondary),
+                              bg: confirmCount > 0
+                                  ? c.confirmSoft
+                                  : (workingCount > 0
+                                      ? c.workingSoft
+                                      : c.surfaceSubtle),
+                            ),
+                            DeviceMcpGatewayBadge(
+                              machine: machine,
+                              compact: true,
+                            ),
+                          ],
+                        ),
                       ),
-                      const Spacer(),
+                      const SizedBox(width: 8),
                       Text(
                         formatRelativeTime(machine.lastSeenAt, empty: '—'),
                         style: TextStyle(
@@ -1487,12 +1555,13 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
         _ => '立即升级',
       };
 
+      final drainWarning = mcpUpgradeDrainWarningText([freshMachine]);
       final confirm = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: Text(dialogTitle),
           content: Text(
-            '$dialogContent\n\n升级任务将托管至后端分步执行（下载 → 预检 → 重启 → 上线确认），失败会自动回滚，关闭页面不会丢失进度。',
+            '$dialogContent\n\n升级任务将托管至后端分步执行（下载 → 预检 → 重启 → 上线确认），失败会自动回滚，关闭页面不会丢失进度。$drainWarning',
           ),
           actions: [
             TextButton(
@@ -1963,6 +2032,10 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                   ),
                 ],
                 const SizedBox(height: 14),
+                if (machine != null) ...[
+                  DeviceMcpGatewayCard(machine: machine),
+                  const SizedBox(height: 14),
+                ],
                 DeviceQuotaCard(
                   machineId: widget.machineId,
                   machineOnline: online,

@@ -21,6 +21,7 @@ import '../widgets/charts/usage_trend_chart.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/smooth_scroll.dart';
+import '../widgets/mcp/mcp_linkage_cards.dart';
 import '../widgets/status_dot.dart';
 
 /// 会话详情（手机全屏 / 桌面毛玻璃抽屉）：
@@ -671,6 +672,10 @@ class SessionDetailPage extends ConsumerWidget {
                     ),
                   ),
                 ],
+                SessionMcpCallsCard(
+                  machineId: machineId,
+                  sessionId: sessionId,
+                ),
                 if (!isHistoricalOnly || body.isNotEmpty) ...[
                   const SizedBox(height: 14),
                   DashboardCard(

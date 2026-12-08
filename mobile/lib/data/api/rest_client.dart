@@ -28,10 +28,23 @@ class RestClient {
 
   Uri _u(String path) => Uri.parse('$_root$path');
 
+  /// 构造带可选查询参数的完整接口地址（供 MCP 等扩展客户端复用）。
+  Uri apiUri(String path, [Map<String, String>? query]) {
+    final uri = _u(path);
+    if (query == null || query.isEmpty) return uri;
+    return uri.replace(queryParameters: query);
+  }
+
   Map<String, String> get _headers => {
         'Authorization': 'Bearer ${apiKey.trim()}',
         'X-Agent-Status-Key': apiKey.trim(),
         'Accept': 'application/json',
+      };
+
+  /// 返回鉴权请求头，可选附带 JSON 内容类型。
+  Map<String, String> apiHeaders({bool json = false}) => {
+        ..._headers,
+        if (json) 'Content-Type': 'application/json',
       };
 
   Future<List<Machine>> fetchMachines() async {
@@ -723,6 +736,8 @@ class RestClient {
       jsonDecode(res.body) as Map<String, dynamic>,
     );
   }
+
+  void ensureOk(http.Response res) => _ensureOk(res);
 
   void _ensureOk(http.Response res) {
     if (res.statusCode >= 200 && res.statusCode < 300) return;

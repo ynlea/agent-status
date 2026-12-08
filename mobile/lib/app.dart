@@ -16,6 +16,7 @@ import 'ui/desktop/desktop_host.dart';
 import 'ui/pages/devices_page.dart';
 import 'ui/pages/home_page.dart';
 import 'ui/pages/island_preview_page.dart';
+import 'ui/pages/mcp_gateway_page.dart';
 import 'ui/pages/quotas_page.dart';
 import 'ui/pages/request_records_page.dart';
 import 'ui/pages/session_detail_page.dart';
@@ -91,6 +92,12 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/mobile-sprout',
         builder: (_, __) => const SproutGardenPage(),
+      ),
+      GoRoute(
+        path: '/mobile-gateway',
+        builder: (_, state) => McpGatewayPage(
+          initialMachineId: state.uri.queryParameters['machine'],
+        ),
       ),
       GoRoute(
         path: '/mobile-settings',
@@ -210,6 +217,18 @@ final routerProvider = Provider<GoRouter>((ref) {
                 path: '/sprout',
                 builder: (_, __) =>
                     const SproutGardenPage(managedByShell: true),
+              ),
+            ],
+          ),
+          // 8: MCP 网关（桌面侧栏直达，支持 ?machine=<id> 聚焦单机）
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/gateway',
+                builder: (_, state) => McpGatewayPage(
+                  initialMachineId: state.uri.queryParameters['machine'],
+                  managedByShell: true,
+                ),
               ),
             ],
           ),

@@ -5,6 +5,11 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 typedef WsHandler = void Function(String type, Map<String, dynamic> payload);
 
+/// MCP 网关相关实时 WebSocket 事件名常量。
+const kWsEventMcpConfigUpdated = 'mcp_config_updated';
+const kWsEventMcpStatusUpdated = 'mcp_status_updated';
+const kWsEventMcpCallsUpdated = 'mcp_calls_updated';
+
 class WsClient {
   WsClient({required this.baseUrl, required this.apiKey});
 

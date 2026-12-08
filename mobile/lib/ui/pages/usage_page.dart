@@ -24,6 +24,7 @@ import '../widgets/common/liquid_nav_bar.dart';
 import '../widgets/common/skeleton.dart';
 import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
+import '../widgets/mcp/mcp_linkage_cards.dart';
 import '../widgets/quota_section.dart';
 import '../widgets/usage_insight/usage_insight_drawer.dart';
 
@@ -845,6 +846,8 @@ class _UsagePageState extends ConsumerState<UsagePage> {
           ],
           SizedBox(height: wide ? 18 : 14),
           RepaintBoundary(child: moversCard),
+          SizedBox(height: wide ? 18 : 14),
+          RepaintBoundary(child: UsageMcpSummaryCard(query: q)),
         ],
       );
     }
