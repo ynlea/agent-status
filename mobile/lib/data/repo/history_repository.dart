@@ -4,7 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
-import '../prefs/settings_store.dart';
+import '../prefs/active_connection.dart';
 import 'status_repository.dart';
 
 class HistorySnapshot {
@@ -34,10 +34,11 @@ class HistorySnapshot {
 
 class HistoryRepository extends StateNotifier<HistorySnapshot> {
   HistoryRepository(this._ref) : super(const HistorySnapshot()) {
-    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
-      if (prev?.baseUrl != next.baseUrl ||
-          prev?.apiKey != next.apiKey ||
-          prev?.demoMode != next.demoMode) {
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (prev?.endpointKey != next.endpointKey) {
+        _reqSeq++;
+        _debounce?.cancel();
+        state = const HistorySnapshot();
         unawaited(refresh());
       }
     });
@@ -53,6 +54,7 @@ class HistoryRepository extends StateNotifier<HistorySnapshot> {
 
   final Ref _ref;
   Timer? _debounce;
+  int _reqSeq = 0;
 
   /// 防抖静默刷新，合并连续到达的 session_upsert 与 notification 推送。
   void scheduleRefresh({
@@ -66,12 +68,10 @@ class HistoryRepository extends StateNotifier<HistorySnapshot> {
   }
 
   Future<void> refresh({bool silent = false}) async {
-    final s = _ref.read(settingsProvider);
-    if (!s.isConfigured) {
-      state = const HistorySnapshot();
-      return;
-    }
-    if (s.demoMode) {
+    final c = _ref.read(activeConnectionProvider);
+    final seq = ++_reqSeq;
+    final endpointKey = c.endpointKey;
+    if (c.demoMode) {
       final status = _ref.read(statusRepositoryProvider);
       if (status.machines.isNotEmpty || status.machineDeletedSeq > 0) {
         final aliveIds = status.machines.map((m) => m.machineId).toSet();
@@ -85,16 +85,27 @@ class HistoryRepository extends StateNotifier<HistorySnapshot> {
       }
       return;
     }
+    if (!c.canRequestApi) {
+      state = HistorySnapshot(
+        loading: c.isLocalMode && c.isStarting,
+        error: c.isLocalMode ? c.error : null,
+      );
+      return;
+    }
     if (!silent) {
       state = state.copyWith(loading: true, clearError: true);
     }
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
       final entries = await client.fetchHistory(limit: 80);
-      if (!mounted) return;
+      if (!mounted ||
+          seq != _reqSeq ||
+          _ref.read(activeConnectionProvider).endpointKey != endpointKey) {
+        return;
+      }
       state = HistorySnapshot(entries: entries);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _reqSeq) return;
       state = state.copyWith(
         loading: false,
         error: state.entries.isEmpty ? e.toString() : null,
@@ -141,27 +152,18 @@ class SessionUsageKey {
 final sessionUsageProvider =
     FutureProvider.autoDispose.family<SessionUsageData, SessionUsageKey>(
   (ref, key) async {
-    final s = ref.watch(
-      settingsProvider.select(
-        (v) => (
-          baseUrl: v.baseUrl,
-          apiKey: v.apiKey,
-          demoMode: v.demoMode,
-          isConfigured: v.isConfigured,
-        ),
-      ),
-    );
-    if (!s.isConfigured) {
+    final c = ref.watch(activeConnectionProvider);
+    if (c.demoMode) {
+      return _demoSessionUsage(key);
+    }
+    if (!c.canRequestApi) {
       return SessionUsageData(
         machineId: key.machineId,
         agent: key.agent,
         sessionId: key.sessionId,
       );
     }
-    if (s.demoMode) {
-      return _demoSessionUsage(key);
-    }
-    final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+    final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
     try {
       return await client.fetchSessionUsage(
         machineId: key.machineId,
@@ -183,16 +185,7 @@ final sessionUsageProvider =
 final sessionHistoryProvider =
     FutureProvider.autoDispose.family<List<HistoryEntry>, SessionUsageKey>(
   (ref, key) async {
-    final s = ref.watch(
-      settingsProvider.select(
-        (v) => (
-          baseUrl: v.baseUrl,
-          apiKey: v.apiKey,
-          demoMode: v.demoMode,
-          isConfigured: v.isConfigured,
-        ),
-      ),
-    );
+    final c = ref.watch(activeConnectionProvider);
     // 订阅当前会话状态，流转时自动重新拉取该会话的状态记录。
     ref.watch(
       statusRepositoryProvider.select((snap) {
@@ -206,14 +199,14 @@ final sessionHistoryProvider =
         return null;
       }),
     );
-    if (!s.isConfigured) return const [];
-    if (s.demoMode) {
+    if (c.demoMode) {
       return _demoHistory()
           .where((e) =>
               e.machineId == key.machineId && e.sessionId == key.sessionId)
           .toList();
     }
-    final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+    if (!c.canRequestApi) return const [];
+    final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
     try {
       return await client.fetchHistory(
         limit: 20,
@@ -243,24 +236,36 @@ class DeviceUsageSummary {
 final deviceUsageProvider =
     FutureProvider.autoDispose.family<DeviceUsageSummary, String>(
   (ref, machineId) async {
-    final s = ref.watch(
-      settingsProvider.select(
-        (v) => (
-          baseUrl: v.baseUrl,
-          apiKey: v.apiKey,
-          demoMode: v.demoMode,
-          isConfigured: v.isConfigured,
-        ),
-      ),
-    );
+    final c = ref.watch(activeConnectionProvider);
     final now = DateTime.now();
     final dayStart = DateTime(now.year, now.month, now.day);
     final weekStart = dayStart.subtract(const Duration(days: 6));
 
-    if (!s.isConfigured || s.demoMode) {
+    if (c.demoMode) {
       return _demoDeviceUsage(machineId, dayStart, weekStart, now);
     }
-    final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+    if (!c.canRequestApi) {
+      return DeviceUsageSummary(
+        today: UsageSummary(
+          from: dayStart,
+          to: now,
+          metrics: const UsageMetrics(),
+        ),
+        weekTrend: UsageBreakdown(
+          from: weekStart,
+          to: now,
+          groupBy: 'day',
+          groups: const [],
+        ),
+        byAgent: UsageBreakdown(
+          from: weekStart,
+          to: now,
+          groupBy: 'agent',
+          groups: const [],
+        ),
+      );
+    }
+    final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
     final results = await Future.wait([
       client.fetchUsageSummary(from: dayStart, to: now, machineId: machineId),
       client.fetchUsageBreakdown(
@@ -287,19 +292,9 @@ final deviceUsageProvider =
 /// 所有设备的今日用量映射（设备列表卡微进度条用）。
 final machinesTodayUsageProvider =
     FutureProvider.autoDispose<Map<String, UsageMetrics>>((ref) async {
-  final s = ref.watch(
-    settingsProvider.select(
-      (v) => (
-        baseUrl: v.baseUrl,
-        apiKey: v.apiKey,
-        demoMode: v.demoMode,
-        isConfigured: v.isConfigured,
-      ),
-    ),
-  );
+  final c = ref.watch(activeConnectionProvider);
   ref.watch(statusRepositoryProvider.select((st) => st.machineDeletedSeq));
-  if (!s.isConfigured) return const {};
-  if (s.demoMode) {
+  if (c.demoMode) {
     return const {
       'ThinkPad-X1': UsageMetrics(
         inputTokens: 820000,
@@ -343,9 +338,10 @@ final machinesTodayUsageProvider =
       ),
     };
   }
+  if (!c.canRequestApi) return const {};
   final now = DateTime.now();
   final from = DateTime(now.year, now.month, now.day);
-  final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+  final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
   try {
     final bd = await client.fetchUsageBreakdown(
       from: from,

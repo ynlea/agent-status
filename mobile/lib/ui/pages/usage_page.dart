@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../data/prefs/active_connection.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_events_repository.dart';
 import '../../data/repo/usage_insight_repository.dart';
@@ -795,6 +796,7 @@ class _UsagePageState extends ConsumerState<UsagePage> {
       return [
         QingyaDisconnectBanner(
           connected: connected,
+          connection: ref.watch(activeConnectionProvider),
           onRetry: () => ref
               .read(usageRepositoryProvider.notifier)
               .refresh(forceNetwork: true),

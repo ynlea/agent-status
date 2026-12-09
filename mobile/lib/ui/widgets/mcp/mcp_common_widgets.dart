@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/mcp_models.dart';
+import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 import '../common/desktop_only_hint_card.dart';
@@ -220,15 +221,74 @@ void navigateToMcpGateway(
     ref.read(mcpGatewayTabProvider.notifier).state =
         tabIndex.clamp(kMcpTabRouting, kMcpTabCalls);
   }
+  final router = GoRouter.maybeOf(context);
+  if (router == null) return;
   final wide = isWideLayout(context);
   final q = (machineId != null && machineId.trim().isNotEmpty)
       ? '?machine=${Uri.encodeQueryComponent(machineId.trim())}'
       : '';
   if (wide) {
-    context.go('/gateway$q');
+    router.go('/gateway$q');
   } else {
-    context.push('/mobile-gateway$q');
+    router.push('/mobile-gateway$q');
   }
+}
+
+/// 本地单机 / 联机服务端热切换后，如检测到已有客户端接入原模式 MCP 网关，提示用户前往网关页重写配置。
+Future<bool> showGatewayModeSwitchReminderDialog(
+  BuildContext context, {
+  required List<MCPClientSetupStatus> clients,
+  required ConnectionMode targetMode,
+}) async {
+  final names = clients
+      .map(
+        (c) => c.displayName.trim().isNotEmpty
+            ? c.displayName.trim()
+            : c.client.trim(),
+      )
+      .where((e) => e.isNotEmpty)
+      .toSet()
+      .join('、');
+  final targetLabel = targetMode == ConnectionMode.local ? '本地单机' : '联机服务端';
+  final res = await showDialog<bool>(
+    context: context,
+    builder: (ctx) {
+      final c = ctx.qingya;
+      return AlertDialog(
+        title: Row(
+          children: [
+            Icon(Icons.hub_outlined, size: 20, color: c.working),
+            const SizedBox(width: 8),
+            const Expanded(child: Text('建议重写 MCP 网关配置')),
+          ],
+        ),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Text(
+            '已切换为$targetLabel模式。检测到本机有 ${clients.length} 个客户端已接入原模式的 MCP 网关'
+            '${names.isNotEmpty ? '（$names）' : ''}。\n\n'
+            '本地单机与联机服务端使用相互独立的网关配置和入口令牌，建议前往 MCP 网关页重新写入客户端配置，避免代理调用鉴权失效。',
+            style: TextStyle(
+              fontSize: 13.5,
+              height: 1.55,
+              color: c.textSecondary,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('稍后处理'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('前往网关页重写配置'),
+          ),
+        ],
+      );
+    },
+  );
+  return res == true;
 }
 
 /// 双端统一的 MCP 详情容器（完全对齐设备详情 / 会话详情 / 调用记录详情）：

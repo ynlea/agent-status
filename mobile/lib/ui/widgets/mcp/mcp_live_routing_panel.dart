@@ -5,12 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../data/api/mcp_live_ws_client.dart';
-import '../../../data/prefs/settings_store.dart';
+import '../../../data/prefs/active_connection.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../domain/mcp_service_catalog.dart';
-import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/agent_icon.dart';
 import '../common/brand_mark.dart';
@@ -62,7 +61,7 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _syncLiveConnection(ref.read(settingsProvider), notify: false);
+    _syncLiveConnection(ref.read(activeConnectionProvider), notify: false);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _ensureDeviceDetailLoaded();
     });
@@ -74,13 +73,13 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
         state == AppLifecycleState.inactive;
     if (_appForeground == nextFg) return;
     _appForeground = nextFg;
-    _syncLiveConnection(ref.read(settingsProvider));
+    _syncLiveConnection(ref.read(activeConnectionProvider));
   }
 
   @override
   void didUpdateWidget(covariant McpLiveRoutingTab oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _syncLiveConnection(ref.read(settingsProvider));
+    _syncLiveConnection(ref.read(activeConnectionProvider));
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _ensureDeviceDetailLoaded();
     });
@@ -129,12 +128,11 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
     return list;
   }
 
-  void _syncLiveConnection(AppSettings settings, {bool notify = true}) {
+  void _syncLiveConnection(ActiveConnection conn, {bool notify = true}) {
     final active = _activeMachine();
     final shouldConnect = widget.liveActive &&
         _appForeground &&
-        !settings.demoMode &&
-        settings.isConfigured &&
+        conn.canRequestApi &&
         active != null &&
         active.online;
 
@@ -144,8 +142,7 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
     }
 
     final targetMachineParam = active.machineId.trim();
-    final desiredKey =
-        '${settings.baseUrl.trim()}|${settings.apiKey.trim()}|$targetMachineParam';
+    final desiredKey = '${conn.endpointKey}|$targetMachineParam';
     if (_liveClient != null && _liveClientKey == desiredKey) {
       return;
     }
@@ -153,8 +150,8 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
     _disconnectLiveClient(notify: false);
     final factory = ref.read(mcpLiveWsClientFactoryProvider);
     final client = factory(
-      baseUrl: settings.baseUrl,
-      apiKey: settings.apiKey,
+      baseUrl: conn.baseUrl,
+      apiKey: conn.apiKey,
       machineId: targetMachineParam,
     );
     _liveClient = client;
@@ -270,10 +267,8 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
 
   @override
   Widget build(BuildContext context) {
-    ref.listen<AppSettings>(settingsProvider, (prev, next) {
-      if (prev?.baseUrl != next.baseUrl ||
-          prev?.apiKey != next.apiKey ||
-          prev?.demoMode != next.demoMode) {
+    ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (prev?.endpointKey != next.endpointKey) {
         _syncLiveConnection(next);
       }
     });

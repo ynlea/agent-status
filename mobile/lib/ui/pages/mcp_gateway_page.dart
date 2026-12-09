@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../data/prefs/active_connection.dart';
 import '../../data/repo/mcp_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../domain/formatters.dart';
@@ -63,9 +64,19 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
 
   MCPMachineOverviewItem? _resolveSelectedMachine(
     List<MCPMachineOverviewItem> machines,
-    String? selectedId,
-  ) {
+    String? selectedId, {
+    required ActiveConnection connection,
+  }) {
     if (machines.isEmpty) return null;
+    if (connection.isLocalMode) {
+      final localId = connection.localMachineId.trim();
+      if (localId.isNotEmpty) {
+        for (final m in machines) {
+          if (m.machineId == localId) return m;
+        }
+      }
+      return machines.where((m) => m.online).firstOrNull ?? machines.first;
+    }
     final trimmed = (selectedId ?? '').trim();
     if (trimmed.isNotEmpty) {
       for (final m in machines) {
@@ -97,9 +108,11 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
         final selected = _resolveSelectedMachine(
           machines,
           ref.read(mcpSelectedMachineIdProvider),
+          connection: ref.read(activeConnectionProvider),
         );
         if (selected != null) {
-          if ((ref.read(mcpSelectedMachineIdProvider) ?? '').trim().isEmpty) {
+          if (ref.read(activeConnectionProvider).isLocalMode ||
+              (ref.read(mcpSelectedMachineIdProvider) ?? '').trim().isEmpty) {
             ref.read(mcpSelectedMachineIdProvider.notifier).state =
                 selected.machineId;
           }
@@ -177,6 +190,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
     final selected = _resolveSelectedMachine(
       _orderedMachines(cur),
       ref.read(mcpSelectedMachineIdProvider),
+      connection: ref.read(activeConnectionProvider),
     );
     if (next != kMcpTabCalls && selected != null) {
       if (!cur.machineDetails.containsKey(selected.machineId)) {
@@ -236,14 +250,15 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
 
   Future<void> _openCreateService(
     McpGatewayState mcpState,
-    MCPMachineOverviewItem? selectedMachine,
-  ) async {
+    MCPMachineOverviewItem? selectedMachine, {
+    required bool isLocalMode,
+  }) async {
     final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
     final tpl = await showMcpUpstreamEditorSheet(
       context,
       sheetTitle: '添加工具服务',
       machineName: selectedMachine?.machineName,
-      allowScopeToggle: selectedMachine != null,
+      allowScopeToggle: !isLocalMode && selectedMachine != null,
     );
     if (tpl == null) return;
     if (tpl.scope.isEmpty && selectedMachine != null) {
@@ -293,6 +308,8 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
     final viewport = viewportOf(context);
     final wide = viewport != QingyaViewport.compact;
     final expanded = viewport == QingyaViewport.expanded;
+    final conn = ref.watch(activeConnectionProvider);
+    final isLocalMode = conn.isLocalMode;
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     final connected =
         ref.watch(statusRepositoryProvider.select((s) => s.connected));
@@ -308,6 +325,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
       final selected = _resolveSelectedMachine(
         _orderedMachines(cur),
         ref.read(mcpSelectedMachineIdProvider),
+        connection: ref.read(activeConnectionProvider),
       );
       if (next != kMcpTabCalls && selected != null) {
         if (!cur.machineDetails.containsKey(selected.machineId)) {
@@ -331,10 +349,23 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
     });
 
     final machines = _orderedMachines(mcpState);
+    final currentSelectedId = ref.watch(mcpSelectedMachineIdProvider);
     final selectedMachine = _resolveSelectedMachine(
       machines,
-      ref.watch(mcpSelectedMachineIdProvider),
+      currentSelectedId,
+      connection: conn,
     );
+
+    // 本地单机模式自动锁定选中本机，保持子页与设置抽屉一致。
+    if (isLocalMode &&
+        selectedMachine != null &&
+        (currentSelectedId ?? '').trim() != selectedMachine.machineId) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ref.read(mcpSelectedMachineIdProvider.notifier).state =
+            selectedMachine.machineId;
+      });
+    }
 
     // 首次聚焦某设备时自动静默补齐该设备运行态详情。
     if (selectedMachine != null &&
@@ -453,7 +484,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
       ),
     );
 
-    final deviceMenu = selectedMachine != null
+    final deviceMenu = (!isLocalMode && selectedMachine != null)
         ? McpHeaderDeviceMenu(
             machines: machines,
             selectedMachine: selectedMachine,
@@ -477,6 +508,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
           QingyaDisconnectBanner(
             connected: connected,
             error: mcpState.error,
+            connection: conn,
             onRetry: () => unawaited(_refreshCurrentDevice(selectedMachine)),
           ),
           // 手机端：页签分段条自然下沉至内容区顶部
@@ -652,7 +684,11 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
                   onTap: busy
                       ? null
                       : () => unawaited(
-                            _openCreateService(mcpState, selectedMachine),
+                            _openCreateService(
+                              mcpState,
+                              selectedMachine,
+                              isLocalMode: isLocalMode,
+                            ),
                           ),
                 ),
               if (wide &&

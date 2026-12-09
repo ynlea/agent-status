@@ -1,69 +1,40 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
 import '../../domain/models.dart';
 import '../update/app_update_service.dart';
+import 'desktop_monitor_state.dart';
 
-/// 桌面端内置监测进程状态快照（Windows / Linux）。
-class DesktopMonitorState {
-  const DesktopMonitorState({
-    this.supported = true,
-    this.running = false,
-    this.statusLabel = '未启动',
-    this.machineId = '',
-    this.binaryPath = '',
-    this.configPath = '',
-    this.pid,
-    this.legacyCleaned = false,
-    this.lastError,
-  });
-
-  final bool supported;
-  final bool running;
-  final String statusLabel;
-  final String machineId;
-  final String binaryPath;
-  final String configPath;
-  final int? pid;
-  final bool legacyCleaned;
-  final String? lastError;
-
-  DesktopMonitorState copyWith({
-    bool? supported,
-    bool? running,
-    String? statusLabel,
-    String? machineId,
-    String? binaryPath,
-    String? configPath,
-    int? pid,
-    bool clearPid = false,
-    bool? legacyCleaned,
-    String? lastError,
-    bool clearError = false,
-  }) {
-    return DesktopMonitorState(
-      supported: supported ?? this.supported,
-      running: running ?? this.running,
-      statusLabel: statusLabel ?? this.statusLabel,
-      machineId: machineId ?? this.machineId,
-      binaryPath: binaryPath ?? this.binaryPath,
-      configPath: configPath ?? this.configPath,
-      pid: clearPid ? null : (pid ?? this.pid),
-      legacyCleaned: legacyCleaned ?? this.legacyCleaned,
-      lastError: clearError ? null : (lastError ?? this.lastError),
-    );
-  }
-}
+export 'desktop_monitor_state.dart';
 
 /// 负责在 Windows / Linux 桌面端自动托管内置 agent-status-monitor 进程，
-/// 同步 App 连接配置，并在首次启用时自动停用旧的独立采集器服务。
+/// 支持「在线模式监测托管」与「本地模式单进程内置服务端」双态切换与数据隔离，
+/// 并在首次启用时自动停用旧的独立采集器服务。
 class DesktopMonitorController {
-  DesktopMonitorController._();
+  DesktopMonitorController._() {
+    final localDir = _supported ? _resolveLocalDataDir() : '';
+    final dbPath = _supported && localDir.isNotEmpty
+        ? '$localDir${Platform.pathSeparator}$_localDbFileName'
+        : '';
+    _state = DesktopMonitorState(
+      supported: _supported,
+      statusLabel: _supported ? '等待配置服务' : '当前平台不支持内置监测端',
+      localDataDir: localDir,
+      localDbPath: dbPath,
+    );
+  }
 
   static final DesktopMonitorController instance = DesktopMonitorController._();
+
+  static const String defaultLocalListenAddr = '127.0.0.1:29135';
+  static const String _localDbFileName = 'agent-status-local.db';
+  static const String _localReadyFileName = 'local-server.ready.json';
+  static const String _localMonitorConfigFileName = 'local-monitor.json';
+  static const String _localSecretFileName = 'local-secret.key';
 
   static bool get _supported =>
       !kIsWeb && (Platform.isWindows || Platform.isLinux);
@@ -71,13 +42,20 @@ class DesktopMonitorController {
   final StreamController<DesktopMonitorState> _controller =
       StreamController<DesktopMonitorState>.broadcast();
 
-  DesktopMonitorState _state = DesktopMonitorState(
-    supported: _supported,
-    statusLabel: _supported ? '等待配置服务' : '当前平台不支持内置监测端',
-  );
+  late DesktopMonitorState _state;
 
   DesktopMonitorState get state => _state;
   Stream<DesktopMonitorState> get stateStream => _controller.stream;
+
+  /// 本地模式独立数据目录路径（即使尚未切入本地模式也可供设置页展示与打开）。
+  String get localDataDirPath => _supported ? _resolveLocalDataDir() : '';
+
+  /// 本地模式 SQLite 数据库文件路径。
+  String get localDbPath {
+    final dir = localDataDirPath;
+    if (dir.isEmpty) return '';
+    return '$dir${Platform.pathSeparator}$_localDbFileName';
+  }
 
   /// 判断指定 machineId 是否对应当前桌面端托管的本机内置监测设备。
   bool isLocalMachine(String machineId) {
@@ -103,77 +81,230 @@ class DesktopMonitorController {
   int _upgradeFastCrashes = 0;
   int _consecutiveExit43 = 0;
   String _activeBinPath = '';
+  int _opSeq = 0;
+  Future<void>? _activeOp;
 
   @visibleForTesting
   static const int maxConsecutiveExit43 = 2;
 
   void _emit(DesktopMonitorState next) {
+    if (_state == next) return;
     _state = next;
     if (!_controller.isClosed) {
       _controller.add(next);
     }
   }
 
-  /// 根据最新设置启动、重载或停止内置监测端。
-  Future<void> apply(AppSettings settings) async {
+  @visibleForTesting
+  void debugSetStateForTest(DesktopMonitorState next) {
+    _emit(next);
+  }
+
+  /// 串行化启停与模式切换操作，避免并发 apply 导致进程竞态或 MCP 端口冲突；
+  /// 空闲时清空句柄，避免跨 Zone（如测试 FakeAsync 与真实 Zone 混用）残留旧 Future。
+  Future<void> _enqueue(Future<void> Function(int opSeq) task) async {
+    final seq = ++_opSeq;
+    _restartTimer?.cancel();
+    _restartTimer = null;
+
+    final prev = _activeOp;
+    final completer = Completer<void>();
+    _activeOp = completer.future;
+
+    try {
+      if (prev != null) {
+        await prev.catchError((_) {});
+      }
+      if (seq == _opSeq) {
+        await task(seq);
+      }
+    } finally {
+      if (identical(_activeOp, completer.future)) {
+        _activeOp = null;
+      }
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
+  }
+
+  /// 计算当前配置对应的托管签名，确保 online <-> local 或凭据变化时必然触发干净切换。
+  @visibleForTesting
+  static String computeModeSignature(
+    AppSettings settings, {
+    String localDataDir = '',
+  }) {
+    if (settings.demoMode) return 'demo';
+    if (settings.isLocalMode) {
+      return 'local|${localDataDir.trim()}';
+    }
+    if (!settings.desktopMonitorEnabled) return 'online:disabled';
+    final baseUrl = settings.baseUrl.trim();
+    final apiKey = settings.apiKey.trim();
+    if (baseUrl.isEmpty || apiKey.isEmpty) return 'online:unconfigured';
+    return 'online|$baseUrl|$apiKey';
+  }
+
+  /// 根据最新设置启动、重载或停止内置监测端（兼容在线模式与桌面本地模式）。
+  Future<void> apply(AppSettings settings) {
     _lastSettings = settings;
-    if (!_supported) return;
+    if (!_supported) return Future<void>.value();
+    return _enqueue((opSeq) => _applyInternal(settings, opSeq));
+  }
+
+  Future<void> _applyInternal(AppSettings settings, int opSeq) async {
+    if (opSeq != _opSeq) return;
 
     if (settings.demoMode) {
-      await _stopChild(statusLabel: '演示模式已暂停');
+      _activeSignature = '';
+      await _stopChild(
+        statusLabel: '演示模式已暂停',
+        localServerMode: false,
+        clearError: true,
+      );
       return;
     }
+
+    // 本地模式始终运行内置单进程服务端+监测端，不受在线模式的 desktopMonitorEnabled 开关限制。
+    if (settings.isLocalMode) {
+      final localDir = _resolveLocalDataDir();
+      final sig = computeModeSignature(settings, localDataDir: localDir);
+      if (_proc != null &&
+          _activeSignature == sig &&
+          _state.localServerMode &&
+          _state.localServerReady) {
+        return;
+      }
+      await _startOrReloadLocal(
+        localDir: localDir,
+        signature: sig,
+        opSeq: opSeq,
+      );
+      return;
+    }
+
     if (!settings.desktopMonitorEnabled) {
-      await _stopChild(statusLabel: '已在设置中关闭');
+      _activeSignature = '';
+      await _stopChild(
+        statusLabel: '已在设置中关闭',
+        localServerMode: false,
+        clearError: true,
+      );
       return;
     }
     final baseUrl = settings.baseUrl.trim();
     final apiKey = settings.apiKey.trim();
     if (baseUrl.isEmpty || apiKey.isEmpty) {
-      await _stopChild(statusLabel: '等待配置服务');
+      _activeSignature = '';
+      await _stopChild(
+        statusLabel: '等待配置服务',
+        localServerMode: false,
+        clearError: true,
+      );
       return;
     }
 
-    final sig = '$baseUrl|$apiKey';
-    if (_proc != null && _activeSignature == sig) {
+    final sig = computeModeSignature(settings);
+    if (_proc != null &&
+        _activeSignature == sig &&
+        !_state.localServerMode) {
       return;
     }
 
-    await _startOrReload(baseUrl: baseUrl, apiKey: apiKey, signature: sig);
+    await _startOrReloadOnline(
+      baseUrl: baseUrl,
+      apiKey: apiKey,
+      signature: sig,
+      opSeq: opSeq,
+    );
   }
 
-  /// 手动重启本机内置监测端。
-  Future<void> restart() async {
-    if (!_supported) return;
-    final s = _lastSettings;
-    if (s == null) return;
-    _activeSignature = '';
-    _consecutiveExit43 = 0;
-    await _stopChild(statusLabel: '正在重启…');
-    await apply(s);
+  /// 手动重启本机内置监测端 / 本地服务。
+  Future<void> restart() {
+    if (!_supported) return Future<void>.value();
+    return _enqueue((opSeq) async {
+      final s = _lastSettings;
+      if (s == null || opSeq != _opSeq) return;
+      _activeSignature = '';
+      _consecutiveExit43 = 0;
+      await _stopChild(
+        statusLabel: s.isLocalMode ? '正在重启本地服务…' : '正在重启…',
+        localServerMode: s.isLocalMode,
+        clearError: true,
+      );
+      if (opSeq != _opSeq) return;
+      await _applyInternal(s, opSeq);
+    });
   }
 
   /// 退出应用时调用，确保子进程干净退出。
-  Future<void> stop() async {
-    if (!_supported) return;
-    await _stopChild(statusLabel: '已停止');
+  Future<void> stop() {
+    if (!_supported) return Future<void>.value();
+    return _enqueue((opSeq) async {
+      _activeSignature = '';
+      await _stopChild(statusLabel: '已停止', localServerMode: false);
+    });
   }
 
-  Future<void> _startOrReload({
+  /// 在系统文件管理器中打开本地模式独立数据目录（若不存在则先创建）。
+  Future<bool> openLocalDataDir() async {
+    if (!_supported) return false;
+    final dirPath = localDataDirPath;
+    if (dirPath.isEmpty) return false;
+    try {
+      final dir = Directory(dirPath);
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      if (Platform.isWindows) {
+        await Process.start(
+          'explorer',
+          [dirPath],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+      if (Platform.isLinux) {
+        await Process.start(
+          'xdg-open',
+          [dirPath],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+      return false;
+    } catch (e) {
+      debugPrint('[DesktopMonitor] openLocalDataDir failed: $e');
+      return false;
+    }
+  }
+
+  Future<void> _startOrReloadOnline({
     required String baseUrl,
     required String apiKey,
     required String signature,
+    required int opSeq,
   }) async {
-    await _stopChild(statusLabel: '启动中…');
+    await _stopChild(
+      statusLabel: '启动中…',
+      localServerMode: false,
+      clearError: true,
+    );
+    if (opSeq != _opSeq) return;
 
     final bundledPath = await _resolveBundledBinary();
     final binPath = await _prepareRunnableBinary(bundledPath);
+    if (opSeq != _opSeq) return;
     if (binPath == null) {
       _emit(
         _state.copyWith(
           running: false,
           clearPid: true,
           binaryPath: '',
+          localServerMode: false,
+          localServerReady: false,
+          localBaseUrl: '',
+          localApiKey: '',
           statusLabel: '未找到内置监测端二进制',
           lastError: '安装包目录中未包含 agent-status-monitor 可执行文件',
         ),
@@ -185,11 +316,13 @@ class DesktopMonitorController {
       await _cleanupLegacyStandaloneMonitor();
       _legacyCleaned = true;
     }
+    if (opSeq != _opSeq) return;
 
     final synced = await _syncManagedConfig(
       baseUrl: baseUrl,
       apiKey: apiKey,
     );
+    if (opSeq != _opSeq) return;
     final cfgPath = synced.path;
     final machineId = synced.machineId;
 
@@ -231,12 +364,16 @@ class DesktopMonitorController {
           binaryPath: binPath,
           configPath: cfgPath,
           legacyCleaned: _legacyCleaned,
+          localServerMode: false,
+          localServerReady: false,
+          localBaseUrl: '',
+          localApiKey: '',
           statusLabel: '运行中 · PID ${proc.pid}',
           clearError: true,
         ),
       );
 
-      unawaited(_watchExit(proc, signature));
+      unawaited(_watchExit(proc, signature, isLocalMode: false));
     } catch (e) {
       _proc = null;
       if (await _tryRollbackAfterUpgradeFailure(binPath, '启动新版本失败: $e')) {
@@ -247,6 +384,10 @@ class DesktopMonitorController {
             machineId: machineId,
             binaryPath: binPath,
             configPath: cfgPath,
+            localServerMode: false,
+            localServerReady: false,
+            localBaseUrl: '',
+            localApiKey: '',
             statusLabel: '新版本启动失败，已自动回滚旧版',
             lastError: '$e',
           ),
@@ -268,6 +409,10 @@ class DesktopMonitorController {
           machineId: machineId,
           binaryPath: binPath,
           configPath: cfgPath,
+          localServerMode: false,
+          localServerReady: false,
+          localBaseUrl: '',
+          localApiKey: '',
           statusLabel: '启动失败',
           lastError: '$e',
         ),
@@ -276,12 +421,282 @@ class DesktopMonitorController {
     }
   }
 
-  Future<void> _watchExit(Process proc, String signature) async {
+  /// 本地模式启动流程：完全隔离数据目录、生成稳定本地密钥、拉起 `-local-server` 并轮询就绪文件。
+  Future<void> _startOrReloadLocal({
+    required String localDir,
+    required String signature,
+    required int opSeq,
+  }) async {
+    final sep = Platform.pathSeparator;
+    final defaultDbPath = '$localDir$sep$_localDbFileName';
+    await _stopChild(
+      statusLabel: '本地服务启动中…',
+      localServerMode: true,
+      localDataDir: localDir,
+      localDbPath: defaultDbPath,
+      clearError: true,
+    );
+    if (opSeq != _opSeq) return;
+
+    final bundledPath = await _resolveBundledBinary();
+    final binPath = await _prepareRunnableBinary(bundledPath);
+    if (opSeq != _opSeq) return;
+    if (binPath == null) {
+      _emit(
+        _state.copyWith(
+          running: false,
+          clearPid: true,
+          binaryPath: '',
+          localServerMode: true,
+          localServerReady: false,
+          localBaseUrl: '',
+          localApiKey: '',
+          localDataDir: localDir,
+          localDbPath: defaultDbPath,
+          statusLabel: '未找到内置本地服务组件',
+          lastError: '安装包目录中未包含 agent-status-monitor 可执行文件',
+        ),
+      );
+      return;
+    }
+
+    if (!_legacyCleaned) {
+      await _cleanupLegacyStandaloneMonitor();
+      _legacyCleaned = true;
+    }
+    if (opSeq != _opSeq) return;
+
+    final String localSecret;
+    final ({String path, String machineId, String dbPath, String readyFilePath})
+        synced;
+    try {
+      localSecret = await ensureLocalSecretAt(localDir);
+      final legacyIdentity = await _readLegacyStandaloneIdentity();
+      synced = await syncLocalConfigAt(
+        localDir: localDir,
+        localSecret: localSecret,
+        platform: Platform.isWindows ? 'windows' : 'linux',
+        defaultHostName: _defaultDesktopHostName(),
+        legacyMachineId: legacyIdentity.machineId,
+        legacyMachineName: legacyIdentity.machineName,
+      );
+    } catch (e) {
+      _emit(
+        _state.copyWith(
+          running: false,
+          clearPid: true,
+          binaryPath: binPath,
+          localServerMode: true,
+          localServerReady: false,
+          localBaseUrl: '',
+          localApiKey: '',
+          localDataDir: localDir,
+          localDbPath: defaultDbPath,
+          statusLabel: '初始化本地服务配置失败',
+          lastError: '$e',
+        ),
+      );
+      return;
+    }
+    if (opSeq != _opSeq) return;
+
+    final cfgPath = synced.path;
+    final machineId = synced.machineId;
+    final dbPath = synced.dbPath;
+    final readyFilePath = synced.readyFilePath;
+
+    // 启动前先清除遗留的就绪文件，防止读到旧进程信息。
+    try {
+      final staleReady = File(readyFilePath);
+      if (await staleReady.exists()) {
+        await staleReady.delete();
+      }
+    } catch (_) {}
+
+    final args = buildLocalServerArgs(
+      dbPath: dbPath,
+      readyFilePath: readyFilePath,
+      configPath: cfgPath,
+    );
+
+    _stopping = false;
+    _activeSignature = signature;
+
+    try {
+      final proc = await Process.start(
+        binPath,
+        args,
+        workingDirectory: File(binPath).parent.path,
+        environment: const {
+          'AGENT_STATUS_SUPERVISED': '1',
+        },
+        runInShell: false,
+      );
+      _proc = proc;
+      _activeBinPath = binPath;
+      _lastStartedAt = DateTime.now();
+
+      var exitedBeforeReady = false;
+      int? earlyExitCode;
+      unawaited(
+        proc.exitCode.then((code) {
+          exitedBeforeReady = true;
+          earlyExitCode = code;
+        }),
+      );
+
+      unawaited(
+        proc.stdout.transform(utf8.decoder).listen((line) {
+          debugPrint('[DesktopLocalServer stdout] ${line.trimRight()}');
+        }).asFuture<void>().catchError((_) {}),
+      );
+      unawaited(
+        proc.stderr.transform(utf8.decoder).listen((line) {
+          debugPrint('[DesktopLocalServer stderr] ${line.trimRight()}');
+        }).asFuture<void>().catchError((_) {}),
+      );
+
+      _emit(
+        _state.copyWith(
+          running: true,
+          pid: proc.pid,
+          machineId: machineId,
+          binaryPath: binPath,
+          configPath: cfgPath,
+          legacyCleaned: _legacyCleaned,
+          localServerMode: true,
+          localServerReady: false,
+          localBaseUrl: '',
+          localApiKey: '',
+          localDataDir: localDir,
+          localDbPath: dbPath,
+          statusLabel: '本地服务启动中…',
+          clearError: true,
+        ),
+      );
+
+      final ready = await waitForLocalServerReady(
+        readyFilePath: readyFilePath,
+        expectedPid: proc.pid,
+        hasChildExited: () => exitedBeforeReady,
+        isCancelled: () => _stopping || _opSeq != opSeq,
+      );
+
+      if (_stopping || _opSeq != opSeq) {
+        if (_proc == proc) {
+          _proc = null;
+          await _terminateProcess(proc);
+        }
+        return;
+      }
+
+      if (ready == null) {
+        if (_proc == proc) {
+          _proc = null;
+          if (!exitedBeforeReady) {
+            await _terminateProcess(proc);
+          }
+        }
+        _consecutiveFailures++;
+        final err = exitedBeforeReady
+            ? '本地服务进程提前退出（退出码 ${earlyExitCode ?? -1}）'
+            : '等待本地服务就绪超时（12 秒），请检查端口权限或安全软件拦截';
+        _emit(
+          _state.copyWith(
+            running: false,
+            clearPid: true,
+            machineId: machineId,
+            binaryPath: binPath,
+            configPath: cfgPath,
+            localServerMode: true,
+            localServerReady: false,
+            localBaseUrl: '',
+            localApiKey: '',
+            localDataDir: localDir,
+            localDbPath: dbPath,
+            statusLabel: '本地服务启动失败',
+            lastError: err,
+          ),
+        );
+        _scheduleRetry(signature);
+        return;
+      }
+
+      _consecutiveFailures = 0;
+      _emit(
+        _state.copyWith(
+          running: true,
+          pid: proc.pid,
+          machineId:
+              ready.machineId.isNotEmpty ? ready.machineId : machineId,
+          binaryPath: binPath,
+          configPath: cfgPath,
+          legacyCleaned: _legacyCleaned,
+          localServerMode: true,
+          localServerReady: true,
+          localBaseUrl: ready.baseUrl,
+          localApiKey: localSecret,
+          localDataDir: localDir,
+          localDbPath: ready.dbPath.isNotEmpty ? ready.dbPath : dbPath,
+          statusLabel: '本地服务运行中 · PID ${proc.pid}',
+          clearError: true,
+        ),
+      );
+
+      unawaited(_watchExit(proc, signature, isLocalMode: true));
+    } catch (e) {
+      _proc = null;
+      _consecutiveFailures++;
+      _emit(
+        _state.copyWith(
+          running: false,
+          clearPid: true,
+          machineId: machineId,
+          binaryPath: binPath,
+          configPath: cfgPath,
+          localServerMode: true,
+          localServerReady: false,
+          localBaseUrl: '',
+          localApiKey: '',
+          localDataDir: localDir,
+          localDbPath: dbPath,
+          statusLabel: '本地服务启动失败',
+          lastError: '$e',
+        ),
+      );
+      _scheduleRetry(signature);
+    }
+  }
+
+  Future<void> _watchExit(
+    Process proc,
+    String signature, {
+    required bool isLocalMode,
+  }) async {
     final code = await proc.exitCode;
     if (_proc != proc) return;
     _proc = null;
 
     if (_stopping || _activeSignature != signature) {
+      return;
+    }
+
+    if (isLocalMode) {
+      _consecutiveFailures++;
+      _emit(
+        _state.copyWith(
+          running: false,
+          clearPid: true,
+          localServerMode: true,
+          localServerReady: false,
+          localBaseUrl: '',
+          localApiKey: '',
+          statusLabel: code == 0 ? '本地服务已退出，正在重启…' : '本地服务异常退出（$code），准备自动重启',
+          lastError: code == 0 ? null : '本地服务进程退出码 $code',
+          clearError: code == 0,
+        ),
+      );
+      _scheduleRetry(signature);
       return;
     }
 
@@ -546,33 +961,67 @@ class DesktopMonitorController {
     });
   }
 
-  Future<void> _stopChild({required String statusLabel}) async {
+  Future<void> _terminateProcess(Process proc) async {
+    try {
+      proc.kill(ProcessSignal.sigterm);
+      // 给予充足排空窗口（最多 5 秒），确保内置 MCP 网关优雅退出并释放本地 18790 端口。
+      await proc.exitCode.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () {
+          proc.kill(ProcessSignal.sigkill);
+          return -1;
+        },
+      );
+    } catch (_) {
+      try {
+        proc.kill();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _stopChild({
+    required String statusLabel,
+    bool? localServerMode,
+    String? localDataDir,
+    String? localDbPath,
+    bool clearError = false,
+  }) async {
     _stopping = true;
     _restartTimer?.cancel();
     _restartTimer = null;
+    final wasLocalMode = _state.localServerMode;
     final proc = _proc;
     _proc = null;
     if (proc != null) {
+      await _terminateProcess(proc);
+    }
+    if (wasLocalMode) {
+      // 若子进程被强制结束，尽力清理遗留的就绪文件，避免误读旧端口。
       try {
-        proc.kill(ProcessSignal.sigterm);
-        await proc.exitCode.timeout(
-          const Duration(seconds: 3),
-          onTimeout: () {
-            proc.kill(ProcessSignal.sigkill);
-            return -1;
-          },
-        );
-      } catch (_) {
-        try {
-          proc.kill();
-        } catch (_) {}
-      }
+        final dir = _state.localDataDir.isNotEmpty
+            ? _state.localDataDir
+            : _resolveLocalDataDir();
+        if (dir.isNotEmpty) {
+          final readyFile =
+              File('$dir${Platform.pathSeparator}$_localReadyFileName');
+          if (await readyFile.exists()) {
+            await readyFile.delete();
+          }
+        }
+      } catch (_) {}
     }
     _emit(
       _state.copyWith(
         running: false,
         clearPid: true,
+        localServerMode: localServerMode ?? false,
+        localServerReady: false,
+        localBaseUrl: '',
+        localApiKey: '',
+        localDataDir: localDataDir,
+        localDbPath: localDbPath,
         statusLabel: statusLabel,
+        clearError: clearError,
       ),
     );
   }
@@ -706,6 +1155,262 @@ class DesktopMonitorController {
     final xdgData = Platform.environment['XDG_DATA_HOME'] ??
         '${Platform.environment['HOME'] ?? ''}$sep.local${sep}share';
     return '$xdgData${sep}qingya${sep}bin';
+  }
+
+  /// 解析本地模式独立数据目录：
+  /// - Windows: `%LOCALAPPDATA%\Qingya\local`
+  /// - Linux: `${XDG_DATA_HOME:-$HOME/.local/share}/qingya/local`
+  String _resolveLocalDataDir() => resolveLocalDataDirFor(
+        isWindows: Platform.isWindows,
+        environment: Platform.environment,
+        pathSeparator: Platform.pathSeparator,
+      );
+
+  @visibleForTesting
+  static String resolveLocalDataDirFor({
+    required bool isWindows,
+    required Map<String, String> environment,
+    String? pathSeparator,
+  }) {
+    final sep = pathSeparator ?? (isWindows ? '\\' : '/');
+    if (isWindows) {
+      final localAppRaw = (environment['LOCALAPPDATA'] ?? '').trim();
+      final userProfile = (environment['USERPROFILE'] ?? '').trim();
+      final localApp = localAppRaw.isNotEmpty
+          ? localAppRaw
+          : (userProfile.isNotEmpty
+              ? '$userProfile${sep}AppData${sep}Local'
+              : '');
+      if (localApp.isEmpty) return '';
+      return '$localApp${sep}Qingya${sep}local';
+    }
+    final xdgDataRaw = (environment['XDG_DATA_HOME'] ?? '').trim();
+    final home = (environment['HOME'] ?? '').trim();
+    final dataHome = xdgDataRaw.isNotEmpty
+        ? xdgDataRaw
+        : (home.isNotEmpty ? '$home$sep.local${sep}share' : '');
+    if (dataHome.isEmpty) return '';
+    return '$dataHome${sep}qingya${sep}local';
+  }
+
+  /// 生成 48 位小写十六进制安全随机本地密钥（24 字节）。
+  @visibleForTesting
+  static String generateLocalSecretHex([Random? random]) {
+    final rng = random ?? Random.secure();
+    final buf = StringBuffer();
+    for (var i = 0; i < 24; i++) {
+      buf.write(rng.nextInt(256).toRadixString(16).padLeft(2, '0'));
+    }
+    return buf.toString();
+  }
+
+  /// 首次生成并持久化本地模式稳定密钥（`<localDir>/local-secret.key`，非 Windows chmod 0600），
+  /// 保障跨重启后本地 SQLite 中的 MCP 加密凭据可持续加解密。
+  @visibleForTesting
+  static Future<String> ensureLocalSecretAt(
+    String localDir, {
+    bool? isWindows,
+    Random? random,
+  }) async {
+    final win = isWindows ?? Platform.isWindows;
+    final dir = Directory(localDir);
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+      if (!win) {
+        await _runQuietStatic('chmod', ['0700', localDir]);
+      }
+    }
+    final sep = Platform.pathSeparator;
+    final secretFile = File('$localDir$sep$_localSecretFileName');
+    if (await secretFile.exists()) {
+      try {
+        final existing = (await secretFile.readAsString()).trim();
+        if (existing.length >= 16 && !RegExp(r'\s').hasMatch(existing)) {
+          return existing;
+        }
+      } catch (_) {}
+    }
+    final secret = generateLocalSecretHex(random);
+    final tmpFile = File('${secretFile.path}.tmp');
+    await tmpFile.writeAsString('$secret\n', flush: true);
+    if (!win) {
+      await _runQuietStatic('chmod', ['0600', tmpFile.path]);
+    }
+    await tmpFile.rename(secretFile.path);
+    if (!win) {
+      await _runQuietStatic('chmod', ['0600', secretFile.path]);
+    }
+    return secret;
+  }
+
+  /// 生成本地模式完全隔离的 `local-monitor.json` 配置（绝不触碰 `~/.agent-status/`）。
+  @visibleForTesting
+  static Future<
+      ({
+        String path,
+        String machineId,
+        String dbPath,
+        String readyFilePath,
+      })> syncLocalConfigAt({
+    required String localDir,
+    required String localSecret,
+    required String platform,
+    required String defaultHostName,
+    String legacyMachineId = '',
+    String legacyMachineName = '',
+    bool? isWindows,
+  }) async {
+    final win = isWindows ?? Platform.isWindows;
+    final dir = Directory(localDir);
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+      if (!win) {
+        await _runQuietStatic('chmod', ['0700', localDir]);
+      }
+    }
+    final sep = Platform.pathSeparator;
+    final cfgFile = File('$localDir$sep$_localMonitorConfigFileName');
+    final dbPath = '$localDir$sep$_localDbFileName';
+    final readyFilePath = '$localDir$sep$_localReadyFileName';
+
+    final doc = <String, dynamic>{};
+    if (await cfgFile.exists()) {
+      try {
+        final raw = await cfgFile.readAsString();
+        final parsed = jsonDecode(raw);
+        if (parsed is Map) {
+          doc.addAll(parsed.cast<String, dynamic>());
+        }
+      } catch (_) {}
+    }
+
+    // server_url 留空，由 Go 端 `-local-server` 绑定回环监听端口后在内存中回填。
+    doc['server_url'] = '';
+    doc['key'] = localSecret.trim();
+    if ((doc['machine_name'] ?? '').toString().trim().isEmpty) {
+      doc['machine_name'] = legacyMachineName.trim().isNotEmpty
+          ? legacyMachineName.trim()
+          : defaultHostName;
+    }
+    if ((doc['machine_id'] ?? '').toString().trim().isEmpty) {
+      doc['machine_id'] = legacyMachineId.trim().isNotEmpty
+          ? legacyMachineId.trim()
+          : doc['machine_name'];
+    }
+    doc['platform'] = platform;
+    doc['usage_state_file'] = '$localDir${sep}usage-cursors.json';
+    doc['quota_state_file'] = '$localDir${sep}quota-cache.json';
+    doc['mcp_data_dir'] = '$localDir${sep}mcp';
+
+    final encoded = const JsonEncoder.withIndent('  ').convert(doc);
+    final tmpFile = File('${cfgFile.path}.tmp');
+    await tmpFile.writeAsString('$encoded\n', flush: true);
+    if (!win) {
+      await _runQuietStatic('chmod', ['0600', tmpFile.path]);
+    }
+    await tmpFile.rename(cfgFile.path);
+    if (!win) {
+      await _runQuietStatic('chmod', ['0600', cfgFile.path]);
+    }
+    return (
+      path: cfgFile.path,
+      machineId: (doc['machine_id'] ?? '').toString().trim(),
+      dbPath: dbPath,
+      readyFilePath: readyFilePath,
+    );
+  }
+
+  /// 构造本地模式单进程命令行参数（与 Go `cmd/monitor` 约定严格一致）。
+  @visibleForTesting
+  static List<String> buildLocalServerArgs({
+    required String dbPath,
+    required String readyFilePath,
+    required String configPath,
+    String listenAddr = defaultLocalListenAddr,
+  }) {
+    return <String>[
+      '-local-server',
+      '-local-addr',
+      listenAddr,
+      '-local-db',
+      dbPath,
+      '-local-ready-file',
+      readyFilePath,
+      '-config',
+      configPath,
+    ];
+  }
+
+  /// 解析并校验 `local-server.ready.json`：必须匹配子进程 PID 且指向合法回环 HTTP 地址。
+  @visibleForTesting
+  static LocalServerReadyInfo? parseReadyFileContent(
+    String raw, {
+    required int expectedPid,
+  }) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final map = decoded.cast<String, dynamic>();
+      final pidRaw = map['pid'];
+      final pid = pidRaw is int
+          ? pidRaw
+          : (pidRaw is num ? pidRaw.toInt() : int.tryParse('$pidRaw'));
+      if (pid == null || pid <= 0 || pid != expectedPid) return null;
+
+      var baseUrl = '${map['base_url'] ?? ''}'.trim();
+      while (baseUrl.endsWith('/')) {
+        baseUrl = baseUrl.substring(0, baseUrl.length - 1);
+      }
+      if (baseUrl.isEmpty) return null;
+      final uri = Uri.tryParse(baseUrl);
+      if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+        return null;
+      }
+      final host = uri.host.trim().toLowerCase();
+      final isLoopback =
+          host == '127.0.0.1' || host == 'localhost' || host == '::1';
+      if (!isLoopback) return null;
+
+      return LocalServerReadyInfo(
+        pid: pid,
+        baseUrl: baseUrl,
+        listenAddr: '${map['listen_addr'] ?? ''}'.trim(),
+        dbPath: '${map['db_path'] ?? ''}'.trim(),
+        machineId: '${map['machine_id'] ?? ''}'.trim(),
+        version: '${map['version'] ?? ''}'.trim(),
+        startedAt: '${map['started_at'] ?? ''}'.trim(),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 轮询等待本地服务端写入就绪文件（默认每 80ms 检查一次，最长 12 秒），子进程提前退出或取消时立即中止。
+  @visibleForTesting
+  static Future<LocalServerReadyInfo?> waitForLocalServerReady({
+    required String readyFilePath,
+    required int expectedPid,
+    required bool Function() hasChildExited,
+    bool Function()? isCancelled,
+    Duration timeout = const Duration(seconds: 12),
+    Duration pollInterval = const Duration(milliseconds: 80),
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    final file = File(readyFilePath);
+    while (true) {
+      if (isCancelled?.call() == true) return null;
+      if (await file.exists()) {
+        try {
+          final raw = await file.readAsString();
+          final parsed =
+              parseReadyFileContent(raw, expectedPid: expectedPid);
+          if (parsed != null) return parsed;
+        } catch (_) {}
+      }
+      if (hasChildExited()) return null;
+      if (!DateTime.now().isBefore(deadline)) return null;
+      await Future<void>.delayed(pollInterval);
+    }
   }
 
   @visibleForTesting

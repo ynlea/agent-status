@@ -8,6 +8,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/api/rest_client.dart';
 import '../../data/desktop/desktop_monitor.dart';
+import '../../data/prefs/active_connection.dart';
 import '../../data/prefs/settings_store.dart';
 import '../../data/repo/history_repository.dart';
 import '../../data/repo/release_provider.dart';
@@ -59,13 +60,17 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
   }
 
   Future<void> _refresh() async {
+    final isLocalMode = ref.read(activeConnectionProvider).isLocalMode;
     await Future.wait([
       ref.read(statusRepositoryProvider.notifier).refresh(),
       ref.read(todayOverviewUsageProvider.notifier).refresh(),
-      ref.read(upgradeRepositoryProvider.notifier).syncFromServer(),
+      if (!isLocalMode)
+        ref.read(upgradeRepositoryProvider.notifier).syncFromServer(),
     ]);
     ref.invalidate(machinesTodayUsageProvider);
-    ref.invalidate(latestReleaseProvider);
+    if (!isLocalMode) {
+      ref.invalidate(latestReleaseProvider);
+    }
   }
 
   void _openDevice(BuildContext context, Machine machine) {
@@ -89,10 +94,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     List<Machine> targets,
     ReleaseInfo latest,
   ) async {
-    final settings = ref.read(settingsProvider);
-    if (settings.demoMode ||
-        settings.baseUrl.trim().isEmpty ||
-        settings.apiKey.trim().isEmpty) {
+    final conn = ref.read(activeConnectionProvider);
+    if (!conn.canRequestApi || conn.isLocalMode) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('当前无法执行远程升级')),
       );
@@ -146,10 +149,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     required String confirmDesc,
     required String okLabel,
   }) async {
-    final settings = ref.read(settingsProvider);
-    if (settings.demoMode ||
-        settings.baseUrl.trim().isEmpty ||
-        settings.apiKey.trim().isEmpty) {
+    final conn = ref.read(activeConnectionProvider);
+    if (!conn.canRequestApi || conn.isLocalMode) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('当前无法执行远程升级')),
       );
@@ -274,12 +275,12 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     required String okLabel,
     required String successMsg,
   }) async {
-    final settings = ref.read(settingsProvider);
-    if (settings.demoMode ||
-        settings.baseUrl.trim().isEmpty ||
-        settings.apiKey.trim().isEmpty) {
+    final conn = ref.read(activeConnectionProvider);
+    if (!conn.canRequestApi) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('当前无法发送远程指令')),
+        SnackBar(
+          content: Text(conn.isLocalMode ? '本机服务尚未就绪' : '当前无法发送远程指令'),
+        ),
       );
       return;
     }
@@ -310,8 +311,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     });
     try {
       final client = RestClient(
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
+        baseUrl: conn.baseUrl,
+        apiKey: conn.apiKey,
       );
       final cmd = await client.runMonitorCommand(
         machineId: machine.machineId,
@@ -359,9 +360,147 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     final wide = isWideLayout(context);
     final useTable = width >= 1040;
 
+    final conn = ref.watch(activeConnectionProvider);
     final status = ref.watch(statusRepositoryProvider);
     final upgradeState = ref.watch(upgradeRepositoryProvider);
-    final latestRel = ref.watch(latestReleaseProvider).valueOrNull;
+    final latestRel =
+        conn.isLocalMode ? null : ref.watch(latestReleaseProvider).valueOrNull;
+
+    if (conn.isLocalMode) {
+      Machine? localMachine;
+      final localId = conn.localMachineId.trim();
+      if (localId.isNotEmpty) {
+        for (final m in status.machines) {
+          if (m.machineId == localId) {
+            localMachine = m;
+            break;
+          }
+        }
+      }
+      localMachine ??= status.machines.firstOrNull;
+      if (localMachine != null) {
+        return DeviceDetailPage(
+          machineId: localMachine.machineId,
+          singleMachineMode: true,
+        );
+      }
+
+      final localError = (conn.error ?? '').trim();
+      final waitingList = ListView(
+        controller: _scrollCtrl,
+        physics: qingyaScrollPhysics(alwaysScrollable: true),
+        padding: EdgeInsets.fromLTRB(
+          wide ? 24 : 16,
+          16,
+          wide ? 24 : 16,
+          wide ? 32 : kFloatingDockClearance,
+        ),
+        children: [
+          QingyaDisconnectBanner(
+            connected: status.connected,
+            error: status.error,
+            connection: conn,
+            onRetry: _refresh,
+          ),
+          DashboardCard(
+            child: localError.isNotEmpty
+                ? EmptyState(
+                    icon: Icons.error_outline_rounded,
+                    title: '本机服务启动失败',
+                    subtitle: localError,
+                    action: FilledButton.icon(
+                      onPressed: () =>
+                          unawaited(DesktopMonitorController.instance.restart()),
+                      icon: const Icon(Icons.restart_alt_rounded, size: 17),
+                      label: const Text('重试启动'),
+                    ),
+                  )
+                : Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 34,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.4,
+                            color: c.primary,
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        Text(
+                          conn.isStarting
+                              ? '正在启动本机服务…'
+                              : '正在等待本机首次心跳…',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            color: c.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          conn.isStarting
+                              ? '本机服务就绪后会自动展示会话、用量、状态接入与采集设置'
+                              : '本机服务已就绪，首次心跳到达后会自动展示本机详情',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: c.textSecondary,
+                            height: 1.5,
+                          ),
+                        ),
+                        if (!conn.isStarting) ...[
+                          const SizedBox(height: 16),
+                          OutlinedButton.icon(
+                            onPressed: _refresh,
+                            icon: const Icon(Icons.refresh_rounded, size: 16),
+                            label: const Text('立即刷新'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+          ),
+        ],
+      );
+
+      final waitingBody = wide
+          ? Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 1120),
+                child: waitingList,
+              ),
+            )
+          : QingyaRefreshIndicator(onRefresh: _refresh, child: waitingList);
+
+      return Scaffold(
+        backgroundColor: c.scaffold,
+        body: Column(
+          children: [
+            QingyaGlassHeader(
+              title: '本机',
+              showMobileSettings: true,
+              actions: [
+                if (wide)
+                  QingyaHeaderIconButton(
+                    icon: Icons.refresh_rounded,
+                    tooltip: '刷新',
+                    loading: status.loading || conn.isStarting,
+                    onTap: _refresh,
+                  ),
+              ],
+            ),
+            Expanded(child: waitingBody),
+          ],
+        ),
+      );
+    }
     final machines = [...status.machines]..sort((a, b) {
         if (a.online != b.online) return a.online ? -1 : 1;
         return a.machineName.compareTo(b.machineName);
@@ -405,6 +544,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
         QingyaDisconnectBanner(
           connected: status.connected,
           error: status.error,
+          connection: conn,
           onRetry: _refresh,
         ),
         if (_opHint != null) ...[
@@ -1515,16 +1655,18 @@ class _DeviceBadge extends StatelessWidget {
   }
 }
 
-/// 设备详情页（手机端全屏 / 桌面端毛玻璃抽屉嵌入）。
+/// 设备详情页（手机端全屏 / 桌面端毛玻璃抽屉嵌入 / 本地单机模式主视图）。
 class DeviceDetailPage extends ConsumerStatefulWidget {
   const DeviceDetailPage({
     super.key,
     required this.machineId,
     this.embedded = false,
+    this.singleMachineMode = false,
   });
 
   final String machineId;
   final bool embedded;
+  final bool singleMachineMode;
 
   @override
   ConsumerState<DeviceDetailPage> createState() => _DeviceDetailPageState();
@@ -1536,13 +1678,19 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
   String? _remoteHint;
 
   RestClient? _restClient() {
-    final settings = ref.read(settingsProvider);
-    if (settings.demoMode ||
-        settings.baseUrl.trim().isEmpty ||
-        settings.apiKey.trim().isEmpty) {
+    final conn = ref.read(activeConnectionProvider);
+    if (!conn.canRequestApi) {
       return null;
     }
-    return RestClient(baseUrl: settings.baseUrl, apiKey: settings.apiKey);
+    return RestClient(baseUrl: conn.baseUrl, apiKey: conn.apiKey);
+  }
+
+  Future<void> _refreshLocalDetail() async {
+    await Future.wait([
+      ref.read(statusRepositoryProvider.notifier).refresh(),
+      ref.read(todayOverviewUsageProvider.notifier).refresh(),
+    ]);
+    ref.invalidate(deviceUsageProvider(widget.machineId));
   }
 
   void _showSnack(String msg) {
@@ -1551,6 +1699,11 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
   }
 
   Future<void> _handleRemoteUpgrade(Machine? machine) async {
+    final conn = ref.read(activeConnectionProvider);
+    if (conn.isLocalMode) {
+      _showSnack('本地单机模式不支持远程升级');
+      return;
+    }
     final client = _restClient();
     if (client == null) {
       _showSnack('当前无法执行远程升级');
@@ -1655,9 +1808,10 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
   }
 
   Future<void> _handleRemoteConfig(Machine? machine) async {
+    final conn = ref.read(activeConnectionProvider);
     final client = _restClient();
     if (client == null) {
-      _showSnack('当前无法调整远程配置');
+      _showSnack(conn.isLocalMode ? '本机服务尚未就绪' : '当前无法调整远程配置');
       return;
     }
     setState(() {
@@ -1821,16 +1975,21 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
   }
 
   Future<void> _handleRemoteRescan() async {
+    final conn = ref.read(activeConnectionProvider);
     final client = _restClient();
     if (client == null) {
-      _showSnack('当前无法触发远程扫描');
+      _showSnack(conn.isLocalMode ? '本机服务尚未就绪' : '当前无法触发远程扫描');
       return;
     }
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('重新扫描历史日志'),
-        content: const Text('将重新扫描这台设备上的代理日志并补齐统计，不会产生重复数据。'),
+        content: Text(
+          conn.isLocalMode
+              ? '将重新扫描本机的代理日志并补齐统计，不会产生重复数据。'
+              : '将重新扫描这台设备上的代理日志并补齐统计，不会产生重复数据。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -1879,7 +2038,8 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
   }
 
   void _openSession(BuildContext context, Session s) {
-    if (widget.embedded) {
+    if (widget.embedded ||
+        (widget.singleMachineMode && isWideLayout(context))) {
       unawaited(
         showQingyaDetailDrawer(
           context,
@@ -1902,11 +2062,16 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final wide = isWideLayout(context);
+    final conn = ref.watch(activeConnectionProvider);
+    final isLocalSingle = widget.singleMachineMode || conn.isLocalMode;
     final status = ref.watch(statusRepositoryProvider);
     final upgradeState = ref.watch(upgradeRepositoryProvider);
-    final machineUpgrade = upgradeState.visibleForMachine(widget.machineId);
+    final machineUpgrade =
+        isLocalSingle ? null : upgradeState.visibleForMachine(widget.machineId);
     final isUpgrading = machineUpgrade?.isActive == true;
-    final latestRel = ref.watch(latestReleaseProvider).valueOrNull;
+    final latestRelRaw = ref.watch(latestReleaseProvider).valueOrNull;
+    final latestRel = isLocalSingle ? null : latestRelRaw;
     final deviceUsageAsync = ref.watch(deviceUsageProvider(widget.machineId));
 
     Machine? machine;
@@ -1942,153 +2107,99 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
         g.key: g.metrics.realUsage,
     };
 
-    return Scaffold(
-      backgroundColor: c.scaffold,
-      body: Column(
+    final detailList = QingyaScrollHost(
+      builder: (context, scrollCtrl) => ListView(
+        controller: scrollCtrl,
+        physics: qingyaScrollPhysics(alwaysScrollable: widget.singleMachineMode),
+        cacheExtent: kQingyaScrollCacheExtent,
+        padding: EdgeInsets.fromLTRB(
+          widget.singleMachineMode && wide ? 24 : 16,
+          16,
+          widget.singleMachineMode && wide ? 24 : 16,
+          widget.singleMachineMode && !wide ? kFloatingDockClearance : 36,
+        ),
         children: [
-          QingyaGlassHeader(
-            title: title,
-            leading: !widget.embedded
-                ? QingyaHeaderIconButton(
-                    icon: Icons.arrow_back_ios_new_rounded,
-                    tooltip: '返回',
-                    onTap: () {
-                      if (context.canPop()) {
-                        context.pop();
-                      } else {
-                        context.go('/devices');
-                      }
-                    },
-                  )
-                : null,
-            titleTrailing: OnlineDot(online: online, size: 8),
-            actions: [
-              if (machine != null)
-                QingyaHeaderIconButton(
-                  icon: Icons.edit_outlined,
-                  tooltip: '重命名',
-                  onTap: () => showRenameMachineDialog(context, ref, machine!),
-                ),
-              if (machine != null)
-                QingyaHeaderIconButton(
-                  icon: Icons.delete_outline_rounded,
-                  tooltip: '删除设备',
-                  onTap: () async {
-                    final deleted = await showDeleteMachineDialog(
-                      context,
-                      ref,
-                      machine!,
-                    );
-                    if (!deleted || !context.mounted) return;
-                    if (widget.embedded) {
-                      final stack = QingyaDrawerStack.maybeOf(context);
-                      if (stack != null) {
-                        stack.closeAll();
-                      } else {
-                        Navigator.of(context).pop();
-                      }
-                    } else if (context.canPop()) {
-                      context.pop();
-                    } else {
-                      context.go('/devices');
-                    }
-                  },
-                ),
-              if (widget.embedded)
-                QingyaHeaderIconButton(
-                  icon: Icons.close_rounded,
-                  tooltip: '关闭',
-                  onTap: () {
-                    final stack = QingyaDrawerStack.maybeOf(context);
-                    if (stack != null) {
-                      stack.closeAll();
-                    } else {
-                      Navigator.of(context).pop();
-                    }
-                  },
-                ),
-            ],
-          ),
-          Expanded(
-            child: QingyaScrollHost(
-              builder: (context, scrollCtrl) => ListView(
-                controller: scrollCtrl,
-                physics: qingyaScrollPhysics(),
-                cacheExtent: kQingyaScrollCacheExtent,
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 36),
-                children: [
-                // 远程管理操作卡（4 格紧凑横排操作条，避免手机端 2×2 换行浪费空间）
-                DashboardCard(
-                  title: '远程管理',
-                  subtitle: _remoteHint ??
-                      (online
-                          ? (isOutdated && upgradeEval != null
-                              ? (upgradeEval.status ==
+          if (widget.singleMachineMode)
+            QingyaDisconnectBanner(
+              connected: status.connected,
+              error: status.error,
+              connection: conn,
+              onRetry: _refreshLocalDetail,
+            ),
+          // 管理操作卡：本地单机模式仅保留采集设置、状态接入与重新扫描，隐藏远程升级
+          DashboardCard(
+            title: isLocalSingle ? '本机管理' : '远程管理',
+            subtitle: _remoteHint ??
+                (online
+                    ? (!isLocalSingle && isOutdated && upgradeEval != null
+                        ? (upgradeEval.status ==
+                                MonitorUpgradeStatus.digestMismatch
+                            ? '版本号同为 ${upgradeEval.targetTag}，检测到构建差异'
+                            : '发现可更新版本 ${upgradeEval.targetTag}')
+                        : '${platformDisplayName(machine?.platform)}${(machine?.arch ?? '').isNotEmpty ? ' · ${machine!.arch}' : ''} · ${(machine?.version ?? '').isNotEmpty ? machine!.version : '在线'}')
+                    : (isLocalSingle ? '本机服务未连接' : '设备当前离线')),
+            child: Row(
+              children: [
+                if (!isLocalSingle) ...[
+                  Expanded(
+                    child: _DeviceQuickActionTile(
+                      icon: Icons.system_update_alt_rounded,
+                      label: isUpgrading
+                          ? machineUpgrade!.shortStageLabel
+                          : (isOutdated
+                              ? (upgradeEval?.status ==
                                       MonitorUpgradeStatus.digestMismatch
-                                  ? '版本号同为 ${upgradeEval.targetTag}，检测到构建差异'
-                                  : '发现可更新版本 ${upgradeEval.targetTag}')
-                              : '${platformDisplayName(machine?.platform)}${(machine?.arch ?? '').isNotEmpty ? ' · ${machine!.arch}' : ''} · ${(machine?.version ?? '').isNotEmpty ? machine!.version : '在线'}')
-                          : '设备当前离线'),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: _DeviceQuickActionTile(
-                          icon: Icons.system_update_alt_rounded,
-                          label: isUpgrading
-                              ? machineUpgrade!.shortStageLabel
-                              : (isOutdated
-                                  ? (upgradeEval?.status ==
-                                          MonitorUpgradeStatus.digestMismatch
-                                      ? '同步构建'
-                                      : '立即升级')
-                                  : '检查升级'),
-                          highlighted: isOutdated || isUpgrading,
-                          badgeDot: isOutdated && !isUpgrading,
-                          enabled: online && !_remoteBusy && !isUpgrading,
-                          onTap: () => _handleRemoteUpgrade(machine),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: _DeviceQuickActionTile(
-                          icon: Icons.tune_rounded,
-                          label: '采集设置',
-                          enabled: online && !_remoteBusy,
-                          onTap: () => _handleRemoteConfig(machine),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: _DeviceQuickActionTile(
-                          icon: Icons.hub_outlined,
-                          label: '状态接入',
-                          enabled: online && !_remoteBusy,
-                          onTap: () => _handleRemoteStatusConfig(machine),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: _DeviceQuickActionTile(
-                          icon: Icons.refresh_rounded,
-                          label: '重新扫描',
-                          enabled: online && !_remoteBusy,
-                          onTap: _handleRemoteRescan,
-                        ),
-                      ),
-                    ],
+                                  ? '同步构建'
+                                  : '立即升级')
+                              : '检查升级'),
+                      highlighted: isOutdated || isUpgrading,
+                      badgeDot: isOutdated && !isUpgrading,
+                      enabled: online && !_remoteBusy && !isUpgrading,
+                      onTap: () => _handleRemoteUpgrade(machine),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                Expanded(
+                  child: _DeviceQuickActionTile(
+                    icon: Icons.tune_rounded,
+                    label: '采集设置',
+                    enabled: online && !_remoteBusy,
+                    onTap: () => _handleRemoteConfig(machine),
                   ),
                 ),
-                if (machineUpgrade != null) ...[
-                  const SizedBox(height: 12),
-                  UpgradeDeviceProgressCard(
-                    command: machineUpgrade,
-                    onDismiss: machineUpgrade.isTerminal
-                        ? () => ref
-                            .read(upgradeRepositoryProvider.notifier)
-                            .dismissCommand(machineUpgrade.id)
-                        : null,
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _DeviceQuickActionTile(
+                    icon: Icons.hub_outlined,
+                    label: '状态接入',
+                    enabled: online && !_remoteBusy,
+                    onTap: () => _handleRemoteStatusConfig(machine),
                   ),
-                ],
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _DeviceQuickActionTile(
+                    icon: Icons.refresh_rounded,
+                    label: '重新扫描',
+                    enabled: online && !_remoteBusy,
+                    onTap: _handleRemoteRescan,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (!isLocalSingle && machineUpgrade != null) ...[
+            const SizedBox(height: 12),
+            UpgradeDeviceProgressCard(
+              command: machineUpgrade,
+              onDismiss: machineUpgrade.isTerminal
+                  ? () => ref
+                      .read(upgradeRepositoryProvider.notifier)
+                      .dismissCommand(machineUpgrade.id)
+                  : null,
+            ),
+          ],
                 const SizedBox(height: 14),
                 if (machine != null) ...[
                   DeviceMcpGatewayCard(machine: machine),
@@ -2237,8 +2348,128 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                 ),
               ],
             ),
-            ),
+            );
+
+    final scrollBody = widget.singleMachineMode
+        ? (wide
+            ? Align(
+                alignment: Alignment.topCenter,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 1120),
+                  child: detailList,
+                ),
+              )
+            : QingyaRefreshIndicator(
+                onRefresh: _refreshLocalDetail,
+                child: detailList,
+              ))
+        : detailList;
+
+    return Scaffold(
+      backgroundColor: c.scaffold,
+      body: Column(
+        children: [
+          QingyaGlassHeader(
+            title: widget.singleMachineMode ? '本机' : title,
+            leading: (!widget.embedded && !widget.singleMachineMode)
+                ? QingyaHeaderIconButton(
+                    icon: Icons.arrow_back_ios_new_rounded,
+                    tooltip: '返回',
+                    onTap: () {
+                      if (context.canPop()) {
+                        context.pop();
+                      } else {
+                        context.go('/devices');
+                      }
+                    },
+                  )
+                : null,
+            showMobileSettings: widget.singleMachineMode && !wide,
+            titleTrailing: widget.singleMachineMode && machine != null
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      OnlineDot(online: online, size: 8),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.surfaceSubtle,
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.pill),
+                        ),
+                        child: Text(
+                          machine.machineName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : OnlineDot(online: online, size: 8),
+            actions: [
+              if (machine != null)
+                QingyaHeaderIconButton(
+                  icon: Icons.edit_outlined,
+                  tooltip: '重命名',
+                  onTap: () => showRenameMachineDialog(context, ref, machine!),
+                ),
+              if (machine != null && !isLocalSingle)
+                QingyaHeaderIconButton(
+                  icon: Icons.delete_outline_rounded,
+                  tooltip: '删除设备',
+                  onTap: () async {
+                    final deleted = await showDeleteMachineDialog(
+                      context,
+                      ref,
+                      machine!,
+                    );
+                    if (!deleted || !context.mounted) return;
+                    if (widget.embedded) {
+                      final stack = QingyaDrawerStack.maybeOf(context);
+                      if (stack != null) {
+                        stack.closeAll();
+                      } else {
+                        Navigator.of(context).pop();
+                      }
+                    } else if (context.canPop()) {
+                      context.pop();
+                    } else {
+                      context.go('/devices');
+                    }
+                  },
+                ),
+              if (widget.singleMachineMode && wide)
+                QingyaHeaderIconButton(
+                  icon: Icons.refresh_rounded,
+                  tooltip: '刷新',
+                  loading: status.loading || _remoteBusy,
+                  onTap: _refreshLocalDetail,
+                ),
+              if (widget.embedded)
+                QingyaHeaderIconButton(
+                  icon: Icons.close_rounded,
+                  tooltip: '关闭',
+                  onTap: () {
+                    final stack = QingyaDrawerStack.maybeOf(context);
+                    if (stack != null) {
+                      stack.closeAll();
+                    } else {
+                      Navigator.of(context).pop();
+                    }
+                  },
+                ),
+            ],
           ),
+          Expanded(child: scrollBody),
         ],
       ),
     );
@@ -2457,8 +2688,12 @@ Future<bool> showDeleteMachineDialog(
   WidgetRef ref,
   Machine machine,
 ) async {
+  final conn = ref.read(activeConnectionProvider);
+  if (conn.isLocalMode) {
+    return false;
+  }
   final settings = ref.read(settingsProvider);
-  final isLocalMonitor = !settings.demoMode &&
+  final isLocalMonitor = !conn.demoMode &&
       settings.desktopMonitorEnabled &&
       DesktopMonitorController.instance.isLocalMachine(machine.machineId);
 
@@ -2655,8 +2890,8 @@ class _AddDevicePairingSheetState
       _error = null;
       _detectedNewMachine = null;
     });
-    final settings = ref.read(settingsProvider);
-    if (settings.demoMode) {
+    final conn = ref.read(activeConnectionProvider);
+    if (conn.demoMode) {
       final exp = DateTime.now().add(const Duration(minutes: 10));
       setState(() {
         _loading = false;
@@ -2675,7 +2910,14 @@ class _AddDevicePairingSheetState
       _startTimer(exp);
       return;
     }
-    if (settings.baseUrl.trim().isEmpty || settings.apiKey.trim().isEmpty) {
+    if (conn.isLocalMode) {
+      setState(() {
+        _loading = false;
+        _error = '本地单机模式暂不支持配对其他设备，如需多设备同步请在设置中切换联机服务端';
+      });
+      return;
+    }
+    if (!conn.canRequestApi) {
       setState(() {
         _loading = false;
         _error = '请先在设置中配置服务地址和密钥';
@@ -2684,8 +2926,8 @@ class _AddDevicePairingSheetState
     }
     try {
       final client = RestClient(
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
+        baseUrl: conn.baseUrl,
+        apiKey: conn.apiKey,
       );
       final info = await client.createPairingToken(ttlSeconds: 600);
       if (!mounted) return;

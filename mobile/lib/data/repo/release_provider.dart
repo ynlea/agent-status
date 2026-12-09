@@ -2,7 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
-import '../prefs/settings_store.dart';
+import '../prefs/active_connection.dart';
 
 /// 设备监测端升级评估状态（结合语义版本号 + 二进制 SHA256 双重比对）。
 enum MonitorUpgradeStatus {
@@ -188,11 +188,7 @@ List<int>? _parseSemver(String raw) {
 
 /// 缓存服务端最新监测端版本信息，供侧栏、总览和设备运维台共享。
 final latestReleaseProvider = FutureProvider<ReleaseInfo?>((ref) async {
-  final conn = ref.watch(
-    settingsProvider.select(
-      (s) => (baseUrl: s.baseUrl, apiKey: s.apiKey, demoMode: s.demoMode),
-    ),
-  );
+  final conn = ref.watch(activeConnectionProvider);
   if (conn.demoMode) {
     return ReleaseInfo(
       version: '0.5.0',
@@ -215,7 +211,8 @@ final latestReleaseProvider = FutureProvider<ReleaseInfo?>((ref) async {
       ],
     );
   }
-  if (conn.baseUrl.trim().isEmpty || conn.apiKey.trim().isEmpty) {
+  // 本地模式监测端随桌面端安装包一起升级，跳过远端服务端发版检查。
+  if (conn.isLocalMode || !conn.canRequestApi) {
     return null;
   }
   try {

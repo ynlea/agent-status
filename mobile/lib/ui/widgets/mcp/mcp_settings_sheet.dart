@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../data/prefs/active_connection.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../theme/qingya_theme.dart';
@@ -201,17 +202,30 @@ class _McpGatewaySettingsSectionState
     final c = context.qingya;
     final wide = isWideLayout(context);
     final desktopEdit = isMcpDesktopEditMode(context);
+    final conn = ref.watch(activeConnectionProvider);
+    final isLocalMode = conn.isLocalMode;
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
     final selectedId = ref.watch(mcpSelectedMachineIdProvider);
     final machines = mcpState.machines;
 
+    final localId = conn.localMachineId.trim();
     final MCPMachineOverviewItem? activeMachine = machines.isEmpty
         ? null
-        : machines.firstWhere(
-            (m) => m.machineId == selectedId,
-            orElse: () => machines.first,
-          );
+        : isLocalMode
+            ? (localId.isNotEmpty
+                ? machines.firstWhere(
+                    (m) => m.machineId == localId,
+                    orElse: () =>
+                        machines.where((m) => m.online).firstOrNull ??
+                        machines.first,
+                  )
+                : (machines.where((m) => m.online).firstOrNull ??
+                    machines.first))
+            : machines.firstWhere(
+                (m) => m.machineId == selectedId,
+                orElse: () => machines.first,
+              );
     final activeDetail = activeMachine == null
         ? null
         : mcpState.detailFor(activeMachine.machineId);
@@ -358,7 +372,7 @@ class _McpGatewaySettingsSectionState
                 ),
               )
             else ...[
-              if (machines.length > 1) ...[
+              if (!isLocalMode && machines.length > 1) ...[
                 _GatewaySettingRow(
                   icon: Icons.devices_outlined,
                   label: '当前设备',
@@ -737,8 +751,8 @@ class _McpGatewaySettingsSectionState
           ],
         ),
 
-        // 5. 全部设备同步状态（默认折叠，保持页面简洁）
-        if (machines.isNotEmpty) ...[
+        // 5. 全部设备同步状态（仅联机多设备模式展示，默认折叠保持页面简洁）
+        if (!isLocalMode && machines.isNotEmpty) ...[
           const SizedBox(height: 16),
           QingyaCollapsibleSection(
             title: '全部设备同步状态（${machines.length} 台）',

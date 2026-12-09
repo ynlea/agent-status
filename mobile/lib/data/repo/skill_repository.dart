@@ -3,12 +3,11 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../domain/models.dart';
 import '../api/rest_client.dart';
 import '../api/skill_api.dart';
 import '../api/skill_file_reader.dart';
 import '../models/skill_models.dart';
-import '../prefs/settings_store.dart';
+import '../prefs/active_connection.dart';
 
 /// 技能管理子页索引常量（桌面侧栏「技能管理」分组与手机端分段切换共用）。
 const int kSkillTabLibrary = 0;
@@ -205,10 +204,9 @@ class SkillState {
 
 class SkillRepository extends StateNotifier<SkillState> {
   SkillRepository(this._ref) : super(const SkillState()) {
-    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
-      if (prev?.baseUrl != next.baseUrl ||
-          prev?.apiKey != next.apiKey ||
-          prev?.demoMode != next.demoMode) {
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (prev?.endpointKey != next.endpointKey) {
+        _resetForConnectionChange();
         unawaited(refreshAll());
       }
     });
@@ -216,13 +214,24 @@ class SkillRepository extends StateNotifier<SkillState> {
 
   final Ref _ref;
   Timer? _wsConfigDebounce;
+  int _connectionEpoch = 0;
 
-  AppSettings get _settings => _ref.read(settingsProvider);
+  ActiveConnection get _conn => _ref.read(activeConnectionProvider);
+
+  void _resetForConnectionChange() {
+    _connectionEpoch++;
+    _wsConfigDebounce?.cancel();
+    // 切换本地/在线模式或服务端地址时清空旧技能缓存，防止跨环境串数据。
+    try {
+      _ref.read(skillSelectedMachineIdProvider.notifier).state = null;
+    } catch (_) {}
+    state = const SkillState();
+  }
 
   RestClient? _client() {
-    final s = _settings;
-    if (s.demoMode || !s.isConfigured) return null;
-    return createRestClient(s.baseUrl, s.apiKey);
+    final c = _conn;
+    if (!c.canRequestApi) return null;
+    return createRestClient(c.baseUrl, c.apiKey);
   }
 
   /// 供测试注入自定义 RestClient 校验线协议载荷。
@@ -239,8 +248,8 @@ class SkillRepository extends StateNotifier<SkillState> {
   // ---- WebSocket 增量联动 ----
 
   void onConfigUpdated({int version = 0, String machineId = ''}) {
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode || !state.initialized) return;
+    final c = _conn;
+    if (!c.canRequestApi || !state.initialized) return;
     final currentVer = state.config?.version ?? 0;
     if (version > 0 && currentVer >= version) return;
     _wsConfigDebounce?.cancel();
@@ -286,8 +295,8 @@ class SkillRepository extends StateNotifier<SkillState> {
   }
 
   Future<void> refreshAll({bool silent = false}) async {
-    final s = _settings;
-    if (s.demoMode) {
+    final c = _conn;
+    if (c.demoMode) {
       if (!state.initialized || state.config == null) {
         state = _buildDemoSkillState();
       }
@@ -298,6 +307,7 @@ class SkillRepository extends StateNotifier<SkillState> {
       state = state.copyWith(loading: false, initialized: true);
       return;
     }
+    final epoch = _connectionEpoch;
     if (!silent) {
       state = state.copyWith(loading: true, clearError: true);
     }
@@ -306,7 +316,7 @@ class SkillRepository extends StateNotifier<SkillState> {
         client.fetchSkillConfig(),
         client.fetchSkillMachines(),
       ]);
-      if (!mounted) return;
+      if (!mounted || epoch != _connectionEpoch) return;
       final cfg = results[0] as SkillConfigSnapshot;
       final overview = results[1] as SkillMachinesOverviewResponse;
       final machines =
@@ -319,7 +329,7 @@ class SkillRepository extends StateNotifier<SkillState> {
         clearError: true,
       );
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || epoch != _connectionEpoch) return;
       state = state.copyWith(
         loading: false,
         initialized: true,
@@ -331,7 +341,7 @@ class SkillRepository extends StateNotifier<SkillState> {
   // ---- 设置、技能记录、分配矩阵、私有源 ----
 
   Future<bool> updateSettings(SkillSettings nextSettings) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cfg = state.config ?? const SkillConfigSnapshot();
       final nextVer = cfg.version + 1;
       state = state.copyWith(
@@ -375,7 +385,7 @@ class SkillRepository extends StateNotifier<SkillState> {
     final ok = await updateSettings(
       state.settings.copyWith(agentDeployModes: nextMap),
     );
-    if (ok && _settings.demoMode) {
+    if (ok && _conn.demoMode) {
       final nextMachines = [
         for (final m in state.machines)
           m.copyWith(
@@ -431,7 +441,7 @@ class SkillRepository extends StateNotifier<SkillState> {
   }
 
   Future<bool> updateSkillRecord(SkillRecord record) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cfg = state.config ?? const SkillConfigSnapshot();
       state = state.copyWith(
         config: cfg.copyWith(
@@ -472,7 +482,7 @@ class SkillRepository extends StateNotifier<SkillState> {
   }
 
   Future<bool> deleteSkill(String skillId) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cfg = state.config ?? const SkillConfigSnapshot();
       state = state.copyWith(
         config: cfg.copyWith(
@@ -530,7 +540,7 @@ class SkillRepository extends StateNotifier<SkillState> {
       projectId: effectiveProjectId,
       enabled: enabled,
     );
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cfg = state.config ?? const SkillConfigSnapshot();
       final nextAssign = <SkillAssignment>[];
       var replaced = false;
@@ -600,7 +610,7 @@ class SkillRepository extends StateNotifier<SkillState> {
     SkillSource source, {
     String? writeOnlyToken,
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cfg = state.config ?? const SkillConfigSnapshot();
       final id = source.id.isNotEmpty
           ? source.id
@@ -662,7 +672,7 @@ class SkillRepository extends StateNotifier<SkillState> {
   }
 
   Future<bool> deleteSource(String id) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cfg = state.config ?? const SkillConfigSnapshot();
       state = state.copyWith(
         config: cfg.copyWith(
@@ -698,7 +708,7 @@ class SkillRepository extends StateNotifier<SkillState> {
   // ---- 同步、扫描、导入、拉取、审计预览、安装、文件读取、冲突与快照 ----
 
   Future<bool> triggerSync({String machineId = ''}) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final targetVer = state.config?.version ?? 1;
       state = state.copyWith(
         machines: [
@@ -735,7 +745,7 @@ class SkillRepository extends StateNotifier<SkillState> {
   }
 
   Future<SkillScanResult?> scanMachine(String machineId) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final existing = state.scanResults[machineId] ?? _buildDemoScan(machineId);
       final nextScans = Map<String, SkillScanResult>.from(state.scanResults)
         ..[machineId] = existing;
@@ -764,7 +774,7 @@ class SkillRepository extends StateNotifier<SkillState> {
     String machineId,
     List<SkillImportSelection> imports,
   ) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cfg = state.config ?? const SkillConfigSnapshot();
       final nextSkills = List<SkillRecord>.from(cfg.skills);
       final nextAssign = List<SkillAssignment>.from(cfg.assignments);
@@ -837,7 +847,7 @@ class SkillRepository extends StateNotifier<SkillState> {
   }
 
   Future<SkillFetchPreviewResponse?> previewFetch(SkillFetchRequest req) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       return _buildDemoPreview(req.sourceInput, subpath: req.subpath);
     }
     final client = _client();
@@ -871,7 +881,7 @@ class SkillRepository extends StateNotifier<SkillState> {
   Future<SkillFetchPreviewResponse?> uploadArchivePreviewFromPath(
     String path,
   ) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       return _buildDemoPreview(path);
     }
     final client = _client();
@@ -894,7 +904,7 @@ class SkillRepository extends StateNotifier<SkillState> {
     Uint8List bytes, {
     String label = 'local-archive',
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       return _buildDemoPreview(label);
     }
     final client = _client();
@@ -924,7 +934,7 @@ class SkillRepository extends StateNotifier<SkillState> {
     String markdownPreview = '',
     List<SkillFileEntry> files = const [],
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       if (req.audit.isHighRisk && !req.allowHighRisk) {
         state = state.copyWith(error: '高危审计项默认拦截，请先勾选风险放行确认后再安装');
         return false;
@@ -1018,7 +1028,7 @@ class SkillRepository extends StateNotifier<SkillState> {
     if (!forceRefresh && state.fileCache.containsKey(key)) {
       return state.fileCache[key];
     }
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final fallback = SkillReadFileResult(
         ok: true,
         skillId: skill.id,
@@ -1065,7 +1075,7 @@ class SkillRepository extends StateNotifier<SkillState> {
     required SkillConflict conflict,
     required String action,
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final nextMachines = [
         for (final m in state.machines)
           if (m.machineId == machineId)
@@ -1128,7 +1138,7 @@ class SkillRepository extends StateNotifier<SkillState> {
   Future<SkillCheckUpdatesResponse?> checkUpdates({
     List<String> skillIds = const [],
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final updates = state.skills.where((s) => s.updateAvailable).length;
       return SkillCheckUpdatesResponse(
         ok: true,
@@ -1157,7 +1167,7 @@ class SkillRepository extends StateNotifier<SkillState> {
     String machineId, {
     String skillSlug = '',
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final list = state.snapshots[machineId] ?? _buildDemoSnapshots();
       final next = Map<String, List<SkillSnapshotMeta>>.from(state.snapshots)
         ..[machineId] = list;
@@ -1185,7 +1195,7 @@ class SkillRepository extends StateNotifier<SkillState> {
     String machineId, {
     required SkillSnapshotMeta snapshot,
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       return SkillRestoreSnapshotResult(
         ok: true,
         restoredId: snapshot.id,
@@ -1227,7 +1237,7 @@ class SkillRepository extends StateNotifier<SkillState> {
       state = state.copyWith(discoverResponse: resp, discoverLoading: false);
       return resp;
     }
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final q = query.trim().toLowerCase();
       final filtered = _demoMarketCatalog.where((item) {
         if (source != 'all' && item.market != source) return false;

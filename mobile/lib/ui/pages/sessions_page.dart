@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../data/prefs/active_connection.dart';
 import '../../data/repo/session_history_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_repository.dart';
@@ -471,6 +472,7 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                     QingyaDisconnectBanner(
                       connected: status.connected,
                       error: status.error,
+                      connection: ref.watch(activeConnectionProvider),
                       onRetry: () => unawaited(
                         ref.read(statusRepositoryProvider.notifier).refresh(),
                       ),

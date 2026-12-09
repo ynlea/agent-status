@@ -5,10 +5,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/mcp_models.dart';
-import '../../domain/models.dart';
 import '../api/mcp_api.dart';
 import '../api/rest_client.dart';
-import '../prefs/settings_store.dart';
+import '../desktop/desktop_monitor.dart';
+import '../prefs/active_connection.dart';
 
 /// 网关子页索引常量（桌面端分组放在侧边栏「MCP 网关」下，手机端在网关页顶栏切换）。
 const int kMcpTabRouting = 0;
@@ -192,6 +192,57 @@ class McpGatewayState {
   MCPMachineDetailResponse? detailFor(String machineId) =>
       machineDetails[machineId];
 
+  /// 获取指定设备的客户端接入状态（优先返回最新扫描结果，其次取设备详情快照）。
+  List<MCPClientSetupStatus> gatewayClientsForMachine(String machineId) {
+    final mid = machineId.trim();
+    if (mid.isEmpty) return const [];
+    final scan = scanResults[mid];
+    if (scan != null && scan.clients.isNotEmpty) {
+      return scan.clients;
+    }
+    return machineDetails[mid]?.clientStatuses ?? const [];
+  }
+
+  /// 返回已写入网关配置的客户端列表（`configured == true` 或任一候选路径已配置）。
+  /// 传入 `machineId` 时仅检查该设备；不传时聚合全部已加载设备并按客户端标识去重。
+  List<MCPClientSetupStatus> connectedGatewayClientsFor({String? machineId}) {
+    final target = (machineId ?? '').trim();
+    final result = <MCPClientSetupStatus>[];
+    final seen = <String>{};
+
+    void collect(List<MCPClientSetupStatus> items) {
+      for (final item in items) {
+        final configured =
+            item.configured || item.pathStates.any((p) => p.configured);
+        if (!configured) continue;
+        final key = item.client.trim().toLowerCase();
+        if (key.isNotEmpty && !seen.add(key)) continue;
+        result.add(item);
+      }
+    }
+
+    if (target.isNotEmpty) {
+      collect(gatewayClientsForMachine(target));
+      return result;
+    }
+
+    final machineIds = <String>{
+      ...scanResults.keys,
+      ...machineDetails.keys,
+    };
+    for (final mid in machineIds) {
+      collect(gatewayClientsForMachine(mid));
+    }
+    return result;
+  }
+
+  /// 当前已加载快照中所有已写入网关配置的客户端列表。
+  List<MCPClientSetupStatus> get connectedGatewayClients =>
+      connectedGatewayClientsFor();
+
+  /// 是否检测到已有客户端写入了网关配置（供模式切换前后提示重新写入）。
+  bool get hasConnectedGatewayClients => connectedGatewayClients.isNotEmpty;
+
   McpGatewayState copyWith({
     MCPConfigSnapshot? config,
     MCPMachinesOverviewResponse? overview,
@@ -229,10 +280,9 @@ class McpGatewayState {
 
 class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   McpGatewayRepository(this._ref) : super(const McpGatewayState()) {
-    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
-      if (prev?.baseUrl != next.baseUrl ||
-          prev?.apiKey != next.apiKey ||
-          prev?.demoMode != next.demoMode) {
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (prev?.endpointKey != next.endpointKey) {
+        _resetForConnectionChange();
         unawaited(refreshAll());
       }
     });
@@ -244,19 +294,93 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   Timer? _wsDetailDebounce;
   String _wsPendingDetailMachineId = '';
   final Set<String> _inFlightDetailLoads = <String>{};
+  int _refreshSeq = 0;
+  int _connectionEpoch = 0;
 
-  AppSettings get _settings => _ref.read(settingsProvider);
+  ActiveConnection get _conn => _ref.read(activeConnectionProvider);
+
+  void _resetForConnectionChange() {
+    _connectionEpoch++;
+    _refreshSeq++;
+    _wsConfigDebounce?.cancel();
+    _wsCallsDebounce?.cancel();
+    _wsDetailDebounce?.cancel();
+    _wsPendingDetailMachineId = '';
+    _inFlightDetailLoads.clear();
+    // 切换本地/在线模式或服务端地址时清空全部旧网关缓存，防止跨环境串数据。
+    try {
+      _ref.read(mcpSelectedMachineIdProvider.notifier).state = null;
+      _ref.read(mcpServicesDeviceFilterProvider.notifier).state = null;
+    } catch (_) {}
+    state = const McpGatewayState();
+  }
 
   RestClient? _client() {
-    final s = _settings;
-    if (s.demoMode || !s.isConfigured) return null;
-    return createRestClient(s.baseUrl, s.apiKey);
+    final c = _conn;
+    if (!c.canRequestApi) return null;
+    return createRestClient(c.baseUrl, c.apiKey);
   }
 
   /// 供测试注入自定义 RestClient 校验线协议载荷。
   @visibleForTesting
   RestClient createRestClient(String baseUrl, String apiKey) =>
       RestClient(baseUrl: baseUrl, apiKey: apiKey);
+
+  /// 检测本机（或当前连接环境下）已写入 MCP 网关配置的客户端列表。
+  /// 供桌面端切换本地/在线模式前后判断是否需要提醒用户前往 MCP 网关页重新写入配置。
+  Future<List<MCPClientSetupStatus>> detectConnectedLocalGatewayClients({
+    String? machineId,
+  }) async {
+    final monitorState = _ref.read(desktopMonitorStateProvider);
+    final localMid = (machineId ?? '').trim().isNotEmpty
+        ? machineId!.trim()
+        : monitorState.machineId.trim();
+
+    if (localMid.isNotEmpty) {
+      final hasLocalSnapshot = state.scanResults.containsKey(localMid) ||
+          state.machineDetails.containsKey(localMid);
+      if (hasLocalSnapshot) {
+        return state.connectedGatewayClientsFor(machineId: localMid);
+      }
+    } else if (state.connectedGatewayClients.isNotEmpty) {
+      return state.connectedGatewayClients;
+    }
+
+    final client = _client();
+    if (client == null) {
+      return state.connectedGatewayClients;
+    }
+
+    final epoch = _connectionEpoch;
+    try {
+      var targetId = localMid;
+      if (targetId.isEmpty) {
+        final overview = state.overview ?? await client.fetchMcpMachines();
+        for (final m in overview.machines) {
+          if (DesktopMonitorController.instance.isLocalMachine(m.machineId)) {
+            targetId = m.machineId;
+            break;
+          }
+        }
+        if (targetId.isEmpty && overview.machines.length == 1) {
+          targetId = overview.machines.first.machineId;
+        }
+      }
+      if (targetId.isEmpty) return state.connectedGatewayClients;
+      final detail = await client.fetchMcpMachineDetail(targetId);
+      if (mounted && epoch == _connectionEpoch) {
+        final nextDetails =
+            Map<String, MCPMachineDetailResponse>.from(state.machineDetails)
+              ..[targetId] = detail;
+        state = state.copyWith(machineDetails: nextDetails);
+      }
+      return detail.clientStatuses
+          .where((c) => c.configured || c.pathStates.any((p) => p.configured))
+          .toList();
+    } catch (_) {
+      return state.connectedGatewayClients;
+    }
+  }
 
   @override
   void dispose() {
@@ -269,8 +393,8 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   // ---- WebSocket 增量联动 ----
 
   void onConfigUpdated({int version = 0, String machineId = ''}) {
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode || !state.initialized) return;
+    final c = _conn;
+    if (!c.canRequestApi || !state.initialized) return;
     final currentVer = state.config?.version ?? 0;
     // 本地已通过写接口响应或前次同步追平至该版本，跳过自身触发的推送回声。
     if (version > 0 && currentVer >= version) return;
@@ -319,8 +443,8 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
           Map<String, MCPMachineDetailResponse>.from(state.machineDetails)
             ..[machineId] = detail.copyWith(summary: summary);
       state = state.copyWith(machineDetails: nextDetails);
-      final s = _settings;
-      if (runtimeChanged && s.isConfigured && !s.demoMode && state.initialized) {
+      final c = _conn;
+      if (runtimeChanged && c.canRequestApi && state.initialized) {
         _scheduleDetailRefresh(machineId);
       }
     }
@@ -339,8 +463,8 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }
 
   void onCallsUpdated({String machineId = '', int accepted = 0}) {
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode || !state.initialized) return;
+    final c = _conn;
+    if (!c.canRequestApi || !state.initialized) return;
     _wsCallsDebounce?.cancel();
     _wsCallsDebounce = Timer(const Duration(milliseconds: 900), () {
       if (!mounted) return;
@@ -391,28 +515,36 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     bool silent = false,
     bool includeObservability = true,
   }) async {
-    final s = _settings;
-    if (s.demoMode) {
+    final c = _conn;
+    final seq = ++_refreshSeq;
+    if (c.demoMode) {
       if (!state.initialized || state.config == null) {
         state = _buildDemoMcpState();
       }
       return;
     }
-    if (!s.isConfigured) {
-      state = const McpGatewayState(initialized: true);
+    if (!c.canRequestApi) {
+      if (c.isLocalMode && c.isStarting) {
+        state = const McpGatewayState(loading: true, initialized: false);
+      } else {
+        state = McpGatewayState(
+          initialized: true,
+          error: c.isLocalMode ? c.error : null,
+        );
+      }
       return;
     }
     if (!silent) {
       state = state.copyWith(loading: true, clearError: true);
     }
     try {
-      final client = createRestClient(s.baseUrl, s.apiKey);
+      final client = createRestClient(c.baseUrl, c.apiKey);
       // 仅等待配置与设备总览两个轻量接口即可结束首屏加载；日志与 7 天统计按需后台补齐。
       final results = await Future.wait<dynamic>([
         client.fetchMcpConfig(),
         client.fetchMcpMachines(),
       ]);
-      if (!mounted) return;
+      if (!mounted || seq != _refreshSeq) return;
       final config = results[0] as MCPConfigSnapshot;
       final overview = results[1] as MCPMachinesOverviewResponse;
       state = state.copyWith(
@@ -443,7 +575,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         }
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _refreshSeq) return;
       state = state.copyWith(
         loading: false,
         initialized: true,
@@ -457,13 +589,14 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     bool silent = true,
     String machineId = '',
   }) async {
-    final s = _settings;
-    if (s.demoMode || !s.isConfigured) return;
+    final c = _conn;
+    if (!c.canRequestApi) return;
     final client = _client();
     if (client == null) return;
+    final epoch = _connectionEpoch;
     try {
       final config = await client.fetchMcpConfig();
-      if (!mounted) return;
+      if (!mounted || epoch != _connectionEpoch) return;
       final nextDetails =
           Map<String, MCPMachineDetailResponse>.from(state.machineDetails);
       for (final ov in config.deviceOverrides) {
@@ -492,7 +625,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         unawaited(loadMachineDetail(mid, silent: true));
       }
     } catch (e) {
-      if (!silent && mounted) {
+      if (!silent && mounted && epoch == _connectionEpoch) {
         state = state.copyWith(error: _friendlyError(e));
       }
     }
@@ -503,7 +636,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     McpCallsFilter? filter,
   }) async {
     final activeFilter = filter ?? state.callsFilter;
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       if (!state.initialized) state = _buildDemoMcpState();
       state = state.copyWith(
         analytics: _demoAnalytics(machineId: activeFilter.machineId),
@@ -512,6 +645,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     }
     final client = _client();
     if (client == null) return;
+    final epoch = _connectionEpoch;
     final (from, to) = activeFilter.resolveTimeBounds();
     try {
       final analytics = await client.fetchMcpAnalytics(
@@ -524,10 +658,10 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         groupBy: 'tool',
         limit: 12,
       );
-      if (!mounted) return;
+      if (!mounted || epoch != _connectionEpoch) return;
       state = state.copyWith(analytics: analytics);
     } catch (e) {
-      if (!silent && mounted) {
+      if (!silent && mounted && epoch == _connectionEpoch) {
         state = state.copyWith(error: _friendlyError(e));
       }
     }
@@ -539,22 +673,23 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }) async {
     final mid = machineId.trim();
     if (mid.isEmpty) return null;
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       if (!state.initialized) state = _buildDemoMcpState();
       return state.machineDetails[mid];
     }
     final client = _client();
     if (client == null) return null;
+    final epoch = _connectionEpoch;
     try {
       final detail = await client.fetchMcpMachineDetail(mid);
-      if (!mounted) return detail;
+      if (!mounted || epoch != _connectionEpoch) return detail;
       final nextDetails =
           Map<String, MCPMachineDetailResponse>.from(state.machineDetails)
             ..[mid] = detail;
       state = state.copyWith(machineDetails: nextDetails);
       return detail;
     } catch (e) {
-      if (!silent && mounted) {
+      if (!silent && mounted && epoch == _connectionEpoch) {
         state = state.copyWith(error: _friendlyError(e));
       }
       return null;
@@ -566,12 +701,13 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     bool silent = true,
     bool onlyMissing = false,
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       if (!state.initialized) state = _buildDemoMcpState();
       return;
     }
     final client = _client();
     if (client == null) return;
+    final epoch = _connectionEpoch;
     final targetIds = <String>[
       for (final m in state.machines)
         if (m.machineId.trim().isNotEmpty &&
@@ -588,14 +724,14 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
           try {
             return await client.fetchMcpMachineDetail(mid);
           } catch (e) {
-            if (!silent && mounted) {
+            if (!silent && mounted && epoch == _connectionEpoch) {
               state = state.copyWith(error: _friendlyError(e));
             }
             return null;
           }
         }),
       );
-      if (!mounted) return;
+      if (!mounted || epoch != _connectionEpoch) return;
       final nextDetails =
           Map<String, MCPMachineDetailResponse>.from(state.machineDetails);
       var changed = false;
@@ -610,7 +746,9 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         state = state.copyWith(machineDetails: nextDetails);
       }
     } finally {
-      _inFlightDetailLoads.removeAll(targetIds);
+      if (epoch == _connectionEpoch) {
+        _inFlightDetailLoads.removeAll(targetIds);
+      }
     }
   }
 
@@ -624,7 +762,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     if (filterChanged) {
       state = state.copyWith(callsFilter: nextFilter);
     }
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       if (!state.initialized) state = _buildDemoMcpState();
       state = state.copyWith(
         callsPage: _filterDemoCalls(nextFilter),
@@ -635,6 +773,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     }
     final client = _client();
     if (client == null) return;
+    final epoch = _connectionEpoch;
     if (!silent) {
       state = state.copyWith(callsLoading: true);
     }
@@ -654,10 +793,10 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         to: to,
         limit: 50,
       );
-      if (!mounted) return;
+      if (!mounted || epoch != _connectionEpoch) return;
       state = state.copyWith(callsPage: page, callsLoading: false);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || epoch != _connectionEpoch) return;
       state = state.copyWith(
         callsLoading: false,
         error: silent ? state.error : _friendlyError(e),
@@ -668,9 +807,10 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   Future<void> loadMoreCalls() async {
     final cur = state.callsPage;
     if (cur == null || !cur.hasMore || state.callsLoading) return;
-    if (_settings.demoMode) return;
+    if (_conn.demoMode) return;
     final client = _client();
     if (client == null) return;
+    final epoch = _connectionEpoch;
     final f = state.callsFilter;
     final (from, to) = f.resolveTimeBounds();
     state = state.copyWith(callsLoading: true);
@@ -687,7 +827,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         limit: 50,
         offset: cur.items.length,
       );
-      if (!mounted) return;
+      if (!mounted || epoch != _connectionEpoch) return;
       final seen = <String>{for (final it in cur.items) it.callId};
       final merged = <MCPCallSummary>[
         ...cur.items,
@@ -706,7 +846,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         callsLoading: false,
       );
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || epoch != _connectionEpoch) return;
       state = state.copyWith(
         callsLoading: false,
         error: _friendlyError(e),
@@ -715,7 +855,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }
 
   Future<int> clearCalls({String? machineId}) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final mid = (machineId ?? '').trim();
       final cur = state.callsPage?.items ?? const <MCPCallSummary>[];
       final remaining = mid.isEmpty
@@ -863,7 +1003,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     MCPGatewaySettings settings, {
     bool optimistic = false,
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       state = state.copyWith(
         config: cur.copyWith(
@@ -912,7 +1052,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
       scope: kMCPScopeGlobal,
       updatedAt: DateTime.now(),
     );
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       state = state.copyWith(
         config: cur.copyWith(
@@ -954,7 +1094,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
       enabled: enabled,
       updatedAt: DateTime.now(),
     );
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       await upsertGlobalUpstream(toggled);
       return;
     }
@@ -995,7 +1135,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }
 
   Future<void> deleteGlobalUpstream(String id) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       state = state.copyWith(
         config: cur.copyWith(
@@ -1027,7 +1167,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
 
   Future<void> upsertProject(MCPProject project) async {
     final next = project.copyWith(updatedAt: DateTime.now());
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       state = state.copyWith(
         config: cur.copyWith(
@@ -1053,7 +1193,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }
 
   Future<void> deleteProject(String projectId) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       state = state.copyWith(
         config: cur.copyWith(
@@ -1090,7 +1230,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   ) async {
     final normalized =
         upstream.copyWith(scope: projectId, updatedAt: DateTime.now());
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       final nextProjects = [
         for (final p in cur.projects)
@@ -1147,7 +1287,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
       enabled: enabled,
       updatedAt: DateTime.now(),
     );
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       await upsertProjectUpstream(projectId, toggled);
       return;
     }
@@ -1237,7 +1377,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
       upstreams: mergedUpstreams,
       updatedAt: now,
     );
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       state = state.copyWith(
         config: cur.copyWith(
@@ -1270,7 +1410,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String projectId,
     String upstreamId,
   ) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       final nextProjects = [
         for (final p in cur.projects)
@@ -1319,7 +1459,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     bool optimistic = false,
   }) async {
     final nextOv = override.copyWith(updatedAt: DateTime.now());
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       final list = _upsertList(
         cur.deviceOverrides,
@@ -1439,7 +1579,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
       hasValue: true,
       updatedAt: DateTime.now(),
     );
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       state = state.copyWith(
         config: cur.copyWith(
@@ -1473,7 +1613,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }
 
   Future<void> deleteSecret(String name, {String scope = kMCPScopeGlobal}) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       state = state.copyWith(
         config: cur.copyWith(
@@ -1502,7 +1642,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }
 
   Future<MCPEntryToken?> createEntryToken(MCPEntryTokenUpsertRequest req) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       final ts = DateTime.now().millisecondsSinceEpoch;
       final suffix = '${ts % 10000}'.padLeft(4, '0');
@@ -1553,7 +1693,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }
 
   Future<MCPEntryToken?> rotateEntryToken(String id) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       final ts = DateTime.now().millisecondsSinceEpoch;
       final suffix = '${ts % 10000}'.padLeft(4, '0');
@@ -1611,7 +1751,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }
 
   Future<MCPEntryToken?> revealEntryToken(String id) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       for (final t in cur.entryTokens) {
         if (t.id == id) {
@@ -1641,7 +1781,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }
 
   Future<void> deleteEntryToken(String id) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       state = state.copyWith(
         config: cur.copyWith(
@@ -1680,7 +1820,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         o.originalToolName == target.originalToolName &&
         o.scopeType == target.scopeType &&
         o.scopeId == target.scopeId;
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       state = state.copyWith(
         config: cur.copyWith(
@@ -1723,7 +1863,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         o.originalToolName == override.originalToolName &&
         o.scopeType == override.scopeType &&
         o.scopeId == override.scopeId;
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;
       state = state.copyWith(
         config: cur.copyWith(
@@ -1760,7 +1900,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   // ---- 远程命令操作 ----
 
   Future<MCPMachineSummary?> syncMachineConfig(String machineId) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final detail = state.detailFor(machineId);
       final latestVer = state.config?.version ?? 1;
       if (detail != null) {
@@ -1788,7 +1928,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String machineId, {
     List<String> sessionIds = const [],
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final detail = state.detailFor(machineId);
       if (detail != null) {
         final synced = detail.activeSessions.where((s) => s.pendingSync).length;
@@ -1852,7 +1992,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String machineId,
     String serviceId,
   ) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       _updateDemoServiceLifecycle(machineId, serviceId, kMCPLifecycleRunning);
       return MCPLifecycleActionResult(
         ok: true,
@@ -1876,7 +2016,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String machineId,
     String serviceId,
   ) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       _updateDemoServiceLifecycle(machineId, serviceId, kMCPLifecycleSleeping);
       return MCPLifecycleActionResult(
         ok: true,
@@ -1900,7 +2040,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String machineId, {
     bool includeAlwaysOn = false,
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final detail = state.detailFor(machineId);
       var slept = 0;
       if (detail != null) {
@@ -1961,7 +2101,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String machineId,
     String serviceId,
   ) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final detail = state.detailFor(machineId);
       final target = detail?.upstreams.where((u) => u.serviceId == serviceId);
       final u = target != null && target.isNotEmpty ? target.first : null;
@@ -1988,7 +2128,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }
 
   Future<MCPDetectedProxyInfo?> detectMachineProxy(String machineId) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       return const MCPDetectedProxyInfo(
         detected: true,
         source: 'windows_registry',
@@ -2013,7 +2153,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String testUrl = '',
   }) async {
     final target = testUrl.trim().isEmpty ? kMCPDefaultProxyTestUrl : testUrl.trim();
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final mode = proxy?.normalizedMode ?? kMCPProxyModeSystem;
       final eff = mode == kMCPProxyModeDirect
           ? ''
@@ -2072,7 +2212,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String clientKind = '',
     bool dryRun = false,
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final reqStr = const JsonEncoder.withIndent('  ')
           .convert(arguments ?? const <String, dynamic>{});
       return MCPToolTestResult(
@@ -2114,7 +2254,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String machineId,
     String callId,
   ) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final found = _demoCalls.where((c) => c.callId == callId).toList();
       final summary = found.isNotEmpty ? found.first : _demoCalls.first;
       return MCPCallDetail(
@@ -2150,7 +2290,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String callId, {
     dynamic arguments,
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       return MCPToolTestResult(
         ok: true,
         durationMs: 164,
@@ -2180,7 +2320,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String machineId,
     String serviceId,
   ) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final now = DateTime.now();
       return MCPServiceLogsResult(
         serviceId: serviceId,
@@ -2216,7 +2356,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }
 
   Future<bool> clearServiceLogs(String machineId, String serviceId) async {
-    if (_settings.demoMode) return true;
+    if (_conn.demoMode) return true;
     final client = _client();
     if (client == null) return false;
     return client.mcpClearServiceLogs(machineId, serviceId: serviceId);
@@ -2225,7 +2365,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   // ---- 客户端扫描、导入、差异预览、一键接入与快照回滚 ----
 
   Future<MCPClientScanResult?> scanClients(String machineId) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final res = _demoScanResult(machineId);
       final nextScans = Map<String, MCPClientScanResult>.from(state.scanResults)
         ..[machineId] = res;
@@ -2256,7 +2396,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String tokenId = '',
     bool archiveOldMcps = false,
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final key = serverKey.trim().isEmpty ? kMCPDefaultServerKey : serverKey.trim();
       final isToml = clientId == 'codex';
       final path = targetPath.isNotEmpty
@@ -2308,7 +2448,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String tokenId = '',
     bool archiveOldMcps = false,
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final key = serverKey.trim().isEmpty ? kMCPDefaultServerKey : serverKey.trim();
       final snap = MCPClientSnapshot(
         id: 'snap-${DateTime.now().millisecondsSinceEpoch}',
@@ -2362,7 +2502,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String machineId,
     List<MCPImportSelection> selections,
   ) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final demoInit = _buildDemoMcpState();
       final cfg = state.config ?? demoInit.config!;
       final scan = state.scanResults[machineId] ?? _demoScanResult(machineId);
@@ -2685,7 +2825,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String machineId, {
     String clientId = '',
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final list = state.snapshots[machineId] ?? _demoSnapshots();
       final next = Map<String, List<MCPClientSnapshot>>.from(state.snapshots)
         ..[machineId] = list;
@@ -2709,7 +2849,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String machineId,
     String snapshotId,
   ) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final all = state.snapshots[machineId] ?? _demoSnapshots();
       final snap = all.firstWhere(
         (s) => s.id == snapshotId,
@@ -2734,7 +2874,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     MCPClientSnapshot snapshot, {
     String expectedSha256 = '',
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       return MCPClientRestoreResult(
         ok: true,
         restoredId: snapshot.id,
@@ -2769,7 +2909,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String clientId = '',
     int keepLatest = 0,
   }) async {
-    if (_settings.demoMode) {
+    if (_conn.demoMode) {
       final list = List<MCPClientSnapshot>.from(
         state.snapshots[machineId] ?? _demoSnapshots(),
       );
@@ -2895,7 +3035,9 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   String _friendlyError(Object e) {
     final raw = '$e';
     if (raw.contains('SocketException') || raw.contains('Failed host lookup')) {
-      return '无法连接服务端，请检查网络与服务地址';
+      return _conn.isLocalMode
+          ? '无法连接本机内置服务，请稍候重试或在设置中重启本地服务'
+          : '无法连接服务端，请检查网络与服务地址';
     }
     return raw;
   }
@@ -2911,6 +3053,34 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
 final mcpGatewayRepositoryProvider =
     StateNotifierProvider<McpGatewayRepository, McpGatewayState>((ref) {
   return McpGatewayRepository(ref);
+});
+
+/// 本机已接入 MCP 网关的客户端列表（供本地/在线模式切换前后检测配置失配并提醒重新写入）。
+final connectedGatewayClientsProvider =
+    Provider<List<MCPClientSetupStatus>>((ref) {
+  final mcpState = ref.watch(mcpGatewayRepositoryProvider);
+  final monitorState = ref.watch(desktopMonitorStateProvider);
+  final localMid = monitorState.machineId.trim();
+  if (localMid.isNotEmpty &&
+      (mcpState.scanResults.containsKey(localMid) ||
+          mcpState.machineDetails.containsKey(localMid))) {
+    return mcpState.connectedGatewayClientsFor(machineId: localMid);
+  }
+  final knownIds = <String>{
+    ...mcpState.scanResults.keys,
+    ...mcpState.machineDetails.keys,
+  };
+  for (final mid in knownIds) {
+    if (DesktopMonitorController.instance.isLocalMachine(mid)) {
+      return mcpState.connectedGatewayClientsFor(machineId: mid);
+    }
+  }
+  return mcpState.connectedGatewayClients;
+});
+
+/// 是否检测到已有客户端写入过 MCP 网关配置（模式切换后需提醒前往 MCP 网关页重新写入）。
+final hasConnectedGatewayClientsProvider = Provider<bool>((ref) {
+  return ref.watch(connectedGatewayClientsProvider).isNotEmpty;
 });
 
 // ---- 会话详情与用量页联动 Provider ----
@@ -2955,13 +3125,13 @@ class SessionMcpLinkageData {
 
 final sessionMcpLinkageProvider = FutureProvider.autoDispose
     .family<SessionMcpLinkageData?, SessionMcpLinkageKey>((ref, key) async {
-  final settings = ref.watch(settingsProvider);
-  if (settings.demoMode) {
+  final conn = ref.watch(activeConnectionProvider);
+  if (conn.demoMode) {
     return _demoSessionLinkage(key.machineId, key.sessionId);
   }
-  if (!settings.isConfigured || key.sessionId.trim().isEmpty) return null;
+  if (!conn.canRequestApi || key.sessionId.trim().isEmpty) return null;
   try {
-    final client = RestClient(baseUrl: settings.baseUrl, apiKey: settings.apiKey);
+    final client = RestClient(baseUrl: conn.baseUrl, apiKey: conn.apiKey);
     final futures = <Future<dynamic>>[
       client.fetchMcpAnalytics(
         machineId: key.machineId,
@@ -3025,13 +3195,13 @@ class UsageMcpAnalyticsKey {
 
 final usageMcpAnalyticsProvider = FutureProvider.autoDispose
     .family<MCPAnalyticsResponse?, UsageMcpAnalyticsKey>((ref, key) async {
-  final settings = ref.watch(settingsProvider);
-  if (settings.demoMode) {
+  final conn = ref.watch(activeConnectionProvider);
+  if (conn.demoMode) {
     return _demoAnalytics(machineId: key.machineId);
   }
-  if (!settings.isConfigured) return null;
+  if (!conn.canRequestApi) return null;
   try {
-    final client = RestClient(baseUrl: settings.baseUrl, apiKey: settings.apiKey);
+    final client = RestClient(baseUrl: conn.baseUrl, apiKey: conn.apiKey);
     return await client.fetchMcpAnalytics(
       from: DateTime.tryParse(key.fromIso),
       to: DateTime.tryParse(key.toIso),

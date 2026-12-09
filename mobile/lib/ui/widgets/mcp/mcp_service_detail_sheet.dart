@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../data/prefs/active_connection.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/mcp_models.dart';
@@ -435,7 +436,11 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
         runtime.supportsLifecycle &&
         runtime.status == kMCPLifecycleRunning;
 
-    final showDevicesSection = !isProjectService &&
+    final isLocalMode = ref.watch(
+      activeConnectionProvider.select((c) => c.isLocalMode),
+    );
+    final showDevicesSection = !isLocalMode &&
+        !isProjectService &&
         (deviceSlices.length > 1 ||
             deviceSlices.any((s) => s.hasAnyOverride && globalTpl != null));
     final showOverrideSection =
@@ -724,7 +729,9 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
                 }
               },
             ),
-            if (activeSection != _secDevices && deviceSlices.length > 1) ...[
+            if (!isLocalMode &&
+                activeSection != _secDevices &&
+                deviceSlices.length > 1) ...[
               const SizedBox(height: 10),
               _buildInlineDeviceBar(c, deviceSlices, activeMachine),
             ],

@@ -98,6 +98,10 @@ func main() {
 	pairName := flag.String("name", "", "optional machine display name used with -pair")
 	pairMachineID := flag.String("machine-id", "", "optional machine id used with -pair")
 	pairStart := flag.Bool("start", false, "keep running monitor after -pair completes")
+	localServer := flag.Bool("local-server", false, "run embedded local server and monitor in a single process")
+	localAddr := flag.String("local-addr", defaultLocalListenAddr, "preferred loopback listen address for -local-server")
+	localDB := flag.String("local-db", "", "SQLite database path for -local-server (defaults next to -config)")
+	localReadyFile := flag.String("local-ready-file", "", "optional atomic readiness JSON file path for -local-server")
 	flag.Parse()
 
 	if *showVersion {
@@ -142,11 +146,22 @@ func main() {
 	}
 
 	startupExePath := monitor.ResolveStartupExecutable()
-	// 诊断/单次执行标志（-print-sessions / -once）绝不参与升级启动计数或触发回滚。
-	trackUpgradeBoot := !*printOnly && !*once && strings.TrimSpace(os.Getenv(monitor.EnvUpgradeReadyFile)) == ""
-	upgradeGuard := monitor.NewManagedUpgradeGuard(startupExePath, trackUpgradeBoot, logger)
+	// 诊断/单次执行标志（-print-sessions / -once）及本地单进程模式（-local-server）绝不参与升级启动计数或触发回滚。
+	trackUpgradeBoot := !*printOnly && !*once && !*localServer && strings.TrimSpace(os.Getenv(monitor.EnvUpgradeReadyFile)) == ""
+	var upgradeGuard *monitor.ManagedUpgradeGuard
+	if !*localServer {
+		upgradeGuard = monitor.NewManagedUpgradeGuard(startupExePath, trackUpgradeBoot, logger)
+	}
 
-	cfg, err := monitor.LoadConfig(*cfgPath)
+	var (
+		cfg *monitor.Config
+		err error
+	)
+	if *localServer {
+		cfg, err = monitor.LoadConfigForLocalServer(*cfgPath)
+	} else {
+		cfg, err = monitor.LoadConfig(*cfgPath)
+	}
 	if err != nil {
 		logger.Error("加载监控配置失败", "错误", err, "路径", *cfgPath)
 		upgradeGuard.HandleConfigLoadFailure(err)
@@ -159,7 +174,41 @@ func main() {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+
+	var (
+		embeddedSrv      *embeddedLocalServer
+		stopEmbeddedOnce sync.Once
+		stopEngine       func()
+		stopMCP          func()
+		stopSkills       func()
+	)
+	stopEmbeddedServer := func() {
+		stopEmbeddedOnce.Do(func() {
+			if embeddedSrv == nil {
+				return
+			}
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), defaultLocalHTTPShutdownTimeout)
+			defer shutCancel()
+			if err := embeddedSrv.Shutdown(shutCtx); err != nil {
+				logger.Warn("关闭内嵌本地服务出现警告", "错误", err)
+			}
+		})
+	}
+	// 优雅退出严格按顺序收口：停监测循环 -> 停状态引擎 -> 停技能控制器 -> 排空并关闭 MCP 网关 -> 关闭内嵌本地服务与 SQLite 并移除就绪文件。
+	shutdownGracefully := func() {
+		cancel()
+		if stopEngine != nil {
+			stopEngine()
+		}
+		if stopSkills != nil {
+			stopSkills()
+		}
+		if stopMCP != nil {
+			stopMCP()
+		}
+		stopEmbeddedServer()
+	}
+	defer shutdownGracefully()
 
 	engine := monitor.NewStateEngine(cfg, logger)
 
@@ -171,6 +220,27 @@ func main() {
 		return
 	}
 
+	if *localServer {
+		embeddedSrv, err = startEmbeddedLocalServer(localServerOptions{
+			PreferredAddr: *localAddr,
+			DBPath:        *localDB,
+			ConfigPath:    cfg.ConfigPath,
+			ReadyFile:     *localReadyFile,
+			Key:           cfg.Key,
+			MachineID:     cfg.MachineID,
+			Logger:        logger,
+			OnServeError: func(_ error) {
+				cancel()
+			},
+		})
+		if err != nil {
+			logger.Error("启动内嵌本地服务失败", "错误", err)
+			os.Exit(1)
+		}
+		// 仅在内存中回填实际绑定的本机回环地址，不回写配置文件，确保所有上报与命令通道直连内嵌服务端。
+		cfg.ServerURL = embeddedSrv.BaseURL
+	}
+
 	rep := monitor.NewReporter(cfg)
 	upgradeGuard.SetReporter(rep)
 	upgradeGuard.RecordBootOrRollback()
@@ -179,8 +249,7 @@ func main() {
 		logger.Warn("状态引擎监听初始化部分降级", "错误", err)
 	}
 	var stopEngineOnce sync.Once
-	stopEngine := func() { stopEngineOnce.Do(engine.Stop) }
-	defer stopEngine()
+	stopEngine = func() { stopEngineOnce.Do(engine.Stop) }
 
 	prev := map[string]sessionSnap{}
 	var reportMu sync.Mutex
@@ -230,6 +299,7 @@ func main() {
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(stop)
 
 	var us *monitor.UsageSyncer
 	if cfg.UsageScanEnabled() {
@@ -251,7 +321,7 @@ func main() {
 		logger.Warn("本地 MCP 网关初始化降级", "错误", err)
 	}
 	var stopMCPOnce sync.Once
-	stopMCP := func() {
+	stopMCP = func() {
 		stopMCPOnce.Do(func() {
 			if mcpCtrl == nil {
 				return
@@ -264,7 +334,6 @@ func main() {
 			}
 		})
 	}
-	defer stopMCP()
 
 	// 本地技能管理控制器（仅在常驻监测模式下启动，负责同步环、归档下载与多代理 Fail-Closed 分发收敛）。
 	skillCtrl := monitor.NewSkillController(cfg, rep, logger)
@@ -272,7 +341,7 @@ func main() {
 		logger.Warn("本地技能控制器初始化降级", "错误", err)
 	}
 	var stopSkillsOnce sync.Once
-	stopSkills := func() {
+	stopSkills = func() {
 		stopSkillsOnce.Do(func() {
 			if skillCtrl == nil {
 				return
@@ -284,7 +353,6 @@ func main() {
 			}
 		})
 	}
-	defer stopSkills()
 
 	// 监测端远程运维命令通道（self_update / usage config / status config & hooks / quota / mcp_* / skill_*）。
 	var restartRequested atomic.Bool
@@ -300,17 +368,20 @@ func main() {
 		Skills:             skillCtrl,
 		Logger:             logger,
 		SelfUpdateExecPath: startupExePath,
-		OnSelfUpdateRestart: func(cmdID string) {
+		DisableSelfUpdate:  *localServer,
+	}
+	if !*localServer {
+		cc.OnSelfUpdateRestart = func(cmdID string) {
 			restartCmdIDMu.Lock()
 			restartCmdID = cmdID
 			restartCmdIDMu.Unlock()
 			restartRequested.Store(true)
 			cancel()
-		},
-		OnRequestRestart: func() {
+		}
+		cc.OnRequestRestart = func() {
 			restartRequested.Store(true)
 			cancel()
-		},
+		}
 	}
 	go cc.RunLoop(ctx.Done())
 	logger.Info("已启用远程运维命令通道",
@@ -328,15 +399,14 @@ func main() {
 	for {
 		select {
 		case <-stop:
-			stopSkills()
-			stopMCP()
+			shutdownGracefully()
 			logger.Info("监控端已停止")
 			return
 		case <-ctx.Done():
-			stopSkills()
-			stopMCP()
-			stopEngine()
-			if restartRequested.Load() {
+			if !*localServer && restartRequested.Load() {
+				stopSkills()
+				stopMCP()
+				stopEngine()
 				if monitor.IsSupervised() {
 					// 兼容早期安装脚本写入 Restart=on-failure 的旧 systemd 服务，用非零退出码可靠触发重启。
 					if monitor.NeedsNonZeroExitForRestart() {
@@ -434,6 +504,7 @@ func main() {
 				logger.Info("自更新已拉起并确认新版本上线，当前旧进程退出", "新进程号", pid, "路径", startupExePath)
 				return
 			}
+			shutdownGracefully()
 			logger.Info("监控端收到重启/退出指令，正在优雅退出")
 			return
 		case <-changes:

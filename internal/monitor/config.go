@@ -290,7 +290,24 @@ func (c *Config) ApplyQuotaUpdate(disabled *[]string, intervalSec *int) apitypes
 	return c.QuotaConfigSnapshot(nil)
 }
 
+// LoadConfigOptions 控制加载监控配置时的校验策略。
+type LoadConfigOptions struct {
+	// AllowEmptyServerURL 允许配置省略 server_url（仅用于 -local-server 内嵌本地服务模式）。
+	AllowEmptyServerURL bool
+}
+
+// LoadConfig 加载独立监控端配置，要求 server_url 与 key 均非空。
 func LoadConfig(path string) (*Config, error) {
+	return LoadConfigWithOptions(path, LoadConfigOptions{})
+}
+
+// LoadConfigForLocalServer 加载内嵌本地服务模式配置：允许省略 server_url，但仍要求非空 key。
+func LoadConfigForLocalServer(path string) (*Config, error) {
+	return LoadConfigWithOptions(path, LoadConfigOptions{AllowEmptyServerURL: true})
+}
+
+// LoadConfigWithOptions 按指定校验策略加载监控配置文件并填充默认值。
+func LoadConfigWithOptions(path string, opts LoadConfigOptions) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -301,8 +318,16 @@ func LoadConfig(path string) (*Config, error) {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	if c.ServerURL == "" || c.Key == "" {
-		return nil, fmt.Errorf("server_url and key are required")
+	c.ServerURL = strings.TrimSpace(c.ServerURL)
+	c.Key = strings.TrimSpace(c.Key)
+	if opts.AllowEmptyServerURL {
+		if c.Key == "" {
+			return nil, fmt.Errorf("key is required")
+		}
+	} else {
+		if c.ServerURL == "" || c.Key == "" {
+			return nil, fmt.Errorf("server_url and key are required")
+		}
 	}
 	if c.MachineName == "" {
 		host, _ := os.Hostname()

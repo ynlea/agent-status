@@ -18,13 +18,14 @@ class UsageDiskCache {
 
   String key({
     required String baseUrl,
+    String mode = 'online',
     required String from,
     required String to,
     String? machineId,
     String? agent,
     required String groupBy,
   }) {
-    return '$_prefix$baseUrl|$machineId|$agent|$from|$to|$groupBy';
+    return '$_prefix$mode|$baseUrl|$machineId|$agent|$from|$to|$groupBy';
   }
 
   CachedUsage? read(String key) {

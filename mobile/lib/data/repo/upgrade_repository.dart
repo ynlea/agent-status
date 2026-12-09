@@ -4,7 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
-import '../prefs/settings_store.dart';
+import '../prefs/active_connection.dart';
 import 'release_provider.dart';
 import 'status_repository.dart';
 
@@ -77,10 +77,8 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
         _pollInterval = pollInterval,
         _statusSyncDelay = statusSyncDelay,
         super(const UpgradeState()) {
-    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
-      if (prev?.baseUrl != next.baseUrl ||
-          prev?.apiKey != next.apiKey ||
-          prev?.demoMode != next.demoMode) {
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (prev?.endpointKey != next.endpointKey) {
         _epoch++;
         _mutationSeq++;
         _lastLocalTouchSeq.clear();
@@ -110,12 +108,13 @@ class UpgradeRepository extends StateNotifier<UpgradeState> {
   Timer? _activePoll;
   Timer? _refreshStatusDebounce;
 
-  AppSettings get _settings => _ref.read(settingsProvider);
+  ActiveConnection get _conn => _ref.read(activeConnectionProvider);
 
   RestClient? _client() {
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode) return null;
-    return _clientFactory(s.baseUrl, s.apiKey);
+    final c = _conn;
+    // 本地模式禁用远端 self_update 指令同步与升级触发。
+    if (!c.canRequestApi || c.isLocalMode) return null;
+    return _clientFactory(c.baseUrl, c.apiKey);
   }
 
   /// 从后端同步所有进行中及最近 15 分钟内的升级任务，确保页面离开后状态不丢失。

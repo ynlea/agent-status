@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models.dart';
+import '../prefs/active_connection.dart';
 import '../prefs/settings_store.dart';
 import '../repo/status_repository.dart';
 import 'desktop_notification_models.dart';
@@ -38,6 +39,15 @@ class DesktopNotifierController {
     _lastChannel = initialSettings.desktopNotifyChannel;
     _lastNotifyEnabled = initialSettings.notifyEnabled;
     _seedBaselineFrom(initialSnap);
+
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (_disposed) return;
+      if (prev?.endpointKey != next.endpointKey) {
+        // 切换模式或连接端点时重置通知基线，防止将新环境的存量会话误报为状态变更。
+        _hasBaseline = false;
+        _lastSessions = const [];
+      }
+    });
 
     _ref.listen<AppSettings>(settingsProvider, (_, next) {
       if (_disposed) return;

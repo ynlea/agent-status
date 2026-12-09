@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/models/skill_models.dart';
+import '../../data/prefs/active_connection.dart';
 import '../../data/repo/skill_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../theme/qingya_theme.dart';
@@ -46,8 +47,15 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
   SkillMachineStatus? _resolveSelectedMachine(
     List<SkillMachineStatus> machines,
     String? selectedId,
+    ActiveConnection conn,
   ) {
     if (machines.isEmpty) return null;
+    if (conn.isLocalMode && conn.localMachineId.trim().isNotEmpty) {
+      final localId = conn.localMachineId.trim();
+      for (final m in machines) {
+        if (m.machineId == localId) return m;
+      }
+    }
     final trimmed = (selectedId ?? '').trim();
     if (trimmed.isNotEmpty) {
       for (final m in machines) {
@@ -177,11 +185,15 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
         ref.watch(skillTabProvider).clamp(kSkillTabLibrary, kSkillTabAgents);
     final selectedId = ref.watch(skillSelectedMachineIdProvider);
 
+    final conn = ref.watch(activeConnectionProvider);
+    final isLocalMode = conn.isLocalMode;
     final machines = collectKnownSkillMachines(skillState, statusSnap.machines);
-    final selectedMachine = _resolveSelectedMachine(machines, selectedId);
+    final selectedMachine = _resolveSelectedMachine(machines, selectedId, conn);
     final busy = skillState.busyHint != null;
 
-    final deviceMenu = (selectedMachine != null && machines.isNotEmpty)
+    final deviceMenu = (!isLocalMode &&
+            selectedMachine != null &&
+            machines.isNotEmpty)
         ? QingyaHeaderDeviceMenu(
             items: [
               for (final m in machines)
