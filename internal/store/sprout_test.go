@@ -10,16 +10,24 @@ import (
 )
 
 func TestSproutLotteryTenDrawPityAntiRepeatAndReset(t *testing.T) {
-	// 1. 直接单元测试 10 抽硬保底与近 2 抽防连重：连续 9 抽未中鎏金时，第 10 抽必须 100% 出鎏金繁花。
+	// 1. 直接单元测试 10 抽双传说硬保底（优先补齐未解锁传说）与近 2 抽防连重。
 	unlocked := map[string]bool{}
 	variety10, isPity10 := drawSproutVariety(12345, 9, unlocked, []string{"sunny", "dew"}, nil)
 	if variety10 != "golden" || !isPity10 {
-		t.Fatalf("expected 10th draw hard pity golden, got variety=%q isPity=%v", variety10, isPity10)
+		t.Fatalf("expected 10th draw hard pity golden when neither legendary unlocked, got variety=%q isPity=%v", variety10, isPity10)
+	}
+	varietyAurora, isPityAurora := drawSproutVariety(12345, 9, map[string]bool{"golden": true}, []string{"sunny", "dew"}, nil)
+	if varietyAurora != "aurora" || !isPityAurora {
+		t.Fatalf("expected 10th draw hard pity aurora when golden already unlocked, got variety=%q isPity=%v", varietyAurora, isPityAurora)
+	}
+	varietyGoldenBack, isPityGoldenBack := drawSproutVariety(12345, 9, map[string]bool{"aurora": true}, []string{"sunny", "dew"}, nil)
+	if varietyGoldenBack != "golden" || !isPityGoldenBack {
+		t.Fatalf("expected 10th draw hard pity golden when aurora already unlocked, got variety=%q isPity=%v", varietyGoldenBack, isPityGoldenBack)
 	}
 	for seed := uint64(0); seed < 60; seed++ {
 		v, _ := drawSproutVariety(seed*7919, 2, unlocked, []string{"sunny", "dew"}, nil)
 		if v == "sunny" || v == "dew" {
-			t.Fatalf("expected recent 2 non-golden varieties excluded, got %q", v)
+			t.Fatalf("expected recent 2 non-legendary varieties excluded, got %q", v)
 		}
 	}
 

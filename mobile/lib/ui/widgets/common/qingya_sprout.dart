@@ -92,16 +92,24 @@ class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
 
   Color _backdropTopForPot(SproutPot pot) => switch (pot) {
         SproutPot.terracotta => const Color(0xFF23252C),
+        SproutPot.wicker => const Color(0xFF28231D),
         SproutPot.obsidian => const Color(0xFF181B22),
+        SproutPot.porcelain => const Color(0xFF25282E),
         SproutPot.celadon => const Color(0xFF1B2B2A),
+        SproutPot.glass => const Color(0xFF1B2A30),
         SproutPot.astral => const Color(0xFF1F2238),
+        SproutPot.mossStone => const Color(0xFF212622),
       };
 
   Color _backdropBottomForPot(SproutPot pot) => switch (pot) {
         SproutPot.terracotta => const Color(0xFF121419),
+        SproutPot.wicker => const Color(0xFF16130F),
         SproutPot.obsidian => const Color(0xFF0A0B0F),
+        SproutPot.porcelain => const Color(0xFF14161A),
         SproutPot.celadon => const Color(0xFF101919),
+        SproutPot.glass => const Color(0xFF0F181C),
         SproutPot.astral => const Color(0xFF101220),
+        SproutPot.mossStone => const Color(0xFF121513),
       };
 
   @override
@@ -113,11 +121,15 @@ class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
 
     final Color bloomAccent = switch (variety) {
       SproutVariety.moonlight => const Color(0xFF93C5FD),
+      SproutVariety.sakura => const Color(0xFFFBCFE8),
       SproutVariety.frost => const Color(0xFF7DD3FC),
       SproutVariety.twin => const Color(0xFFF9A8D4),
       SproutVariety.cloud => const Color(0xFFBAE6FD),
       SproutVariety.amber => const Color(0xFFF59E0B),
+      SproutVariety.lotus => const Color(0xFFFCE7F3),
+      SproutVariety.wisteria => const Color(0xFFD8B4FE),
       SproutVariety.golden => const Color(0xFFFBBF24),
+      SproutVariety.aurora => const Color(0xFFC4B5FD),
       SproutVariety.dew => const Color(0xFFFED7AA),
       _ => const Color(0xFFFDE68A),
     };

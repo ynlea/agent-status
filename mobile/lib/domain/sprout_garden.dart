@@ -2,8 +2,13 @@ import 'dart:math' as math;
 
 import 'sprout_growth.dart';
 
-/// 传说典藏「鎏金繁花」保底抽数。
+/// 传说典藏（鎏金繁花 / 极光星兰）保底抽数。
 const int kSproutLotteryPityTarget = 10;
+
+const List<SproutVariety> kSproutLegendaryPool = [
+  SproutVariety.golden,
+  SproutVariety.aurora,
+];
 
 /// 温室长期汇总与树龄等级。
 class SproutGardenSummary {
@@ -683,7 +688,7 @@ class LocalLotteryEvaluation {
   final List<SproutVariety> recentBeforeToday;
 }
 
-/// 按抽花权重 + 10 抽典藏保底 + 新品种加成 + 防连续重复抽取一株花朵。
+/// 按抽花权重 + 10 抽双传说硬保底（优先补齐未解锁传说）+ 新品种加成 + 防连续重复抽取一株花朵。
 ({SproutVariety variety, bool isPity}) drawLotteryVariety({
   required int pityCount,
   required Set<SproutVariety> unlocked,
@@ -692,18 +697,30 @@ class LocalLotteryEvaluation {
   required double Function() nextUnitRandom,
 }) {
   if (pityCount + 1 >= kSproutLotteryPityTarget) {
-    return (variety: SproutVariety.golden, isPity: true);
+    final missing = [
+      for (final leg in kSproutLegendaryPool)
+        if (!unlocked.contains(leg)) leg,
+    ];
+    if (missing.isNotEmpty) {
+      return (variety: missing.first, isPity: true);
+    }
+    final pickIdx = nextUnitRandom().clamp(0.0, 0.9999999) < 0.5 ? 0 : 1;
+    return (variety: kSproutLegendaryPool[pickIdx], isPity: true);
   }
 
   const baseWeights = <SproutVariety, double>{
-    SproutVariety.sunny: 260,
-    SproutVariety.dew: 170,
-    SproutVariety.moonlight: 170,
-    SproutVariety.twin: 110,
-    SproutVariety.cloud: 100,
-    SproutVariety.frost: 95,
-    SproutVariety.amber: 95,
-    SproutVariety.golden: 45,
+    SproutVariety.sunny: 220,
+    SproutVariety.dew: 115,
+    SproutVariety.moonlight: 115,
+    SproutVariety.sakura: 115,
+    SproutVariety.twin: 70,
+    SproutVariety.cloud: 70,
+    SproutVariety.frost: 70,
+    SproutVariety.amber: 70,
+    SproutVariety.lotus: 70,
+    SproutVariety.wisteria: 70,
+    SproutVariety.golden: 28,
+    SproutVariety.aurora: 28,
   };
 
   final recentBlocked = <SproutVariety>{};
@@ -711,7 +728,7 @@ class LocalLotteryEvaluation {
       i >= 0 && recentBlocked.length < 2;
       i--) {
     final v = recentVarieties[i];
-    if (v != SproutVariety.golden) {
+    if (!v.isLegendary) {
       recentBlocked.add(v);
     }
   }
@@ -720,24 +737,26 @@ class LocalLotteryEvaluation {
   List<({SproutVariety v, double w})> buildPool({required bool ignoreBlock}) {
     final pool = <({SproutVariety v, double w})>[];
     for (final v in SproutVariety.values) {
-      if (!ignoreBlock &&
-          v != SproutVariety.golden &&
-          recentBlocked.contains(v)) {
+      if (!ignoreBlock && !v.isLegendary && recentBlocked.contains(v)) {
         continue;
       }
-      var w = baseWeights[v] ?? 100.0;
-      if (v == SproutVariety.golden) {
+      var w = baseWeights[v] ?? 70.0;
+      if (v.isLegendary) {
         if (pityCount == 7) {
-          w = 95;
+          w = 65;
         } else if (pityCount >= 8) {
-          w = 180;
+          w = 125;
         }
-      }
-      if (!unlocked.contains(v)) {
-        w *= 1.85;
-      }
-      if (affinitySet.contains(v)) {
-        w *= 1.25;
+        if (!unlocked.contains(v)) {
+          w *= 1.65;
+        }
+      } else {
+        if (!unlocked.contains(v)) {
+          w *= 1.85;
+        }
+        if (affinitySet.contains(v)) {
+          w *= 1.25;
+        }
       }
       pool.add((v: v, w: w));
     }
@@ -905,7 +924,7 @@ LocalLotteryEvaluation evaluateLocalLotteryEpoch(
         if (harvestedAt.isEmpty) {
           harvestedAt = draw.drawnAt;
         }
-        if (variety == SproutVariety.golden) {
+        if (variety.isLegendary) {
           pityCount = 0;
           if (goldenBloomDay.isEmpty) goldenBloomDay = sp.day;
         } else {
@@ -950,7 +969,7 @@ LocalLotteryEvaluation evaluateLocalLotteryEpoch(
         agentCount: sp.agentCount,
         topAgent: sp.topAgent,
         topProject: sp.topProject,
-        isRecord: variety == SproutVariety.golden,
+        isRecord: variety?.isLegendary == true,
         note: sp.note,
         harvestedAt: harvestedAt,
         pinned: variety != null && sp.pinned,
@@ -1067,9 +1086,22 @@ LocalLotteryEvaluation evaluateLocalLotteryEpoch(
     todayIsPity: todayDraw?.isPity ?? false,
   );
 
+  final missingLegendaries = [
+    for (final leg in kSproutLegendaryPool)
+      if (!unlockedBeforeToday.contains(leg)) leg,
+  ];
+  final nextPityTarget = missingLegendaries.isNotEmpty
+      ? missingLegendaries.first
+      : SproutVariety.aurora;
+  final pityGuaranteedLabel = missingLegendaries.length == 1
+      ? '「${missingLegendaries.first.labelZh}」'
+      : (missingLegendaries.length == 2
+          ? '「${missingLegendaries.first.labelZh}」'
+          : '传说典藏品种（鎏金繁花 / 极光星兰）');
+
   final hintZh = canDrawToday
       ? (remToPity <= 1
-          ? '今日养分已满，本次触发典藏保底，必出「鎏金繁花」'
+          ? '今日养分已满，本次触发典藏保底，必出$pityGuaranteedLabel'
           : '今日已满 260 分，可抽取今日花朵（距典藏保底还差 $remToPity 抽）')
       : (todayDraw != null
           ? ''
@@ -1100,8 +1132,7 @@ LocalLotteryEvaluation evaluateLocalLotteryEpoch(
     ),
     lottery: lottery,
     todayForecast: SproutTodayForecast(
-      candidateVariety:
-          canDrawToday && remToPity <= 1 ? SproutVariety.golden : null,
+      candidateVariety: canDrawToday && remToPity <= 1 ? nextPityTarget : null,
       hintZh: hintZh,
     ),
     days: nextDays,

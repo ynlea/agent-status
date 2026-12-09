@@ -17,40 +17,57 @@ import (
 // ErrSproutInvalidInput 表示轻芽温室接口入参不合法、未满抽花条件或目标外观尚未解锁。
 var ErrSproutInvalidInput = errors.New("invalid sprout request")
 
-// 品种展示顺序（从常规到传说典藏）。
+// 品种展示顺序（从常规到双传说典藏，共 12 种）。
 var (
 	sproutVarietyDisplayOrder = []string{
 		"sunny",
 		"dew",
 		"moonlight",
+		"sakura",
 		"twin",
 		"cloud",
 		"frost",
 		"amber",
+		"lotus",
+		"wisteria",
 		"golden",
+		"aurora",
 	}
 	sproutVarietyLabels = map[string]string{
 		"sunny":     "晴日青芽",
 		"dew":       "晨露早芽",
 		"moonlight": "月光夜芽",
+		"sakura":    "绯樱轻芽",
 		"twin":      "双生连理芽",
 		"cloud":     "云端双栖芽",
 		"frost":     "霜晶灵芽",
 		"amber":     "沉思琥珀芽",
+		"lotus":     "青莲静芽",
+		"wisteria":  "紫藤垂芽",
 		"golden":    "鎏金繁花",
+		"aurora":    "极光星兰",
 	}
-	// 每日抽花基础权重（总和 1000：常规 32%，进阶 30%，稀有 32.8%，典藏传说 5.2% + 10 抽硬保底）。
+	// 每日抽花基础权重（常规约 21%，进阶约 33%，稀有约 40%，双传说典藏约 5.4% + 10 抽硬保底）。
 	sproutLotteryBaseWeights = map[string]int{
-		"sunny":     320,
-		"dew":       150,
-		"moonlight": 150,
-		"twin":      82,
-		"cloud":     82,
-		"frost":     82,
-		"amber":     82,
-		"golden":    52,
+		"sunny":     220,
+		"dew":       115,
+		"moonlight": 115,
+		"sakura":    115,
+		"twin":      70,
+		"cloud":     70,
+		"frost":     70,
+		"amber":     70,
+		"lotus":     70,
+		"wisteria":  70,
+		"golden":    28,
+		"aurora":    28,
 	}
+	sproutLegendaryOrder = []string{"golden", "aurora"}
 )
+
+func isLegendarySproutVariety(id string) bool {
+	return id == "golden" || id == "aurora"
+}
 
 type sproutPotSpec struct {
 	ID             string
@@ -59,9 +76,13 @@ type sproutPotSpec struct {
 
 var sproutPotSpecs = []sproutPotSpec{
 	{ID: "terracotta", RequiredBlooms: 0},
+	{ID: "wicker", RequiredBlooms: 2},
 	{ID: "obsidian", RequiredBlooms: 5},
+	{ID: "porcelain", RequiredBlooms: 10},
 	{ID: "celadon", RequiredBlooms: 15},
+	{ID: "glass", RequiredBlooms: 22},
 	{ID: "astral", RequiredBlooms: 30},
+	{ID: "moss_stone", RequiredBlooms: 45},
 }
 
 type sproutTreeTier struct {
@@ -254,7 +275,7 @@ func computeDayTimeRatios(raw *sproutDayRaw, realUsage int64) (nightRatio, morni
 func qualifyDayAffinity(
 	raw *sproutDayRaw,
 	m apitypes.UsageMetrics,
-	machineCount, agentCount int,
+	machineCount, agentCount, streakDays int,
 ) []string {
 	var traits []string
 	if m.CacheHitRate != nil && *m.CacheHitRate >= 0.75 && m.RealUsage >= 10000000 {
@@ -270,6 +291,15 @@ func qualifyDayAffinity(
 	if agentCount >= 2 {
 		traits = append(traits, "twin")
 	}
+	if isSingleProjectDeepFocus(raw.ProjectUsage, m.RealUsage) {
+		traits = append(traits, "lotus")
+	}
+	if streakDays >= 3 {
+		traits = append(traits, "wisteria")
+	}
+	if raw.SessionCount >= 4 {
+		traits = append(traits, "sakura")
+	}
 	nightRatio, morningRatio := computeDayTimeRatios(raw, m.RealUsage)
 	if nightRatio >= 0.35 {
 		traits = append(traits, "moonlight")
@@ -278,6 +308,23 @@ func qualifyDayAffinity(
 		traits = append(traits, "dew")
 	}
 	return traits
+}
+
+func isSingleProjectDeepFocus(projectUsage map[string]int64, realUsage int64) bool {
+	if realUsage < 12000000 || len(projectUsage) == 0 {
+		return false
+	}
+	var total, top int64
+	for _, u := range projectUsage {
+		if u <= 0 {
+			continue
+		}
+		total += u
+		if u > top {
+			top = u
+		}
+	}
+	return total > 0 && top*100 >= total*85
 }
 
 func deterministicDaySeed(day string, ordinal int) uint64 {
@@ -297,7 +344,24 @@ func cryptoRandSeed() uint64 {
 	return uint64(time.Now().UnixNano())
 }
 
-// drawSproutVariety 执行带 10 抽传说硬保底、未解锁加权与近 2 次防连重的抽花算法。
+// pickPityLegendary 在双传说保底池中优先选出尚未解锁的传说品种（鎏金繁花 / 极光星兰）。
+func pickPityLegendary(seed uint64, unlocked map[string]bool) string {
+	var missing []string
+	for _, id := range sproutLegendaryOrder {
+		if !unlocked[id] {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) == 1 {
+		return missing[0]
+	}
+	if len(missing) > 1 {
+		return missing[0]
+	}
+	return sproutLegendaryOrder[int(seed%uint64(len(sproutLegendaryOrder)))]
+}
+
+// drawSproutVariety 执行带 10 抽双传说硬保底、未解锁加权与近 2 次防连重的抽花算法。
 func drawSproutVariety(
 	seed uint64,
 	pityCount int,
@@ -306,7 +370,7 @@ func drawSproutVariety(
 	affinityTraits []string,
 ) (variety string, isPity bool) {
 	if pityCount+1 >= apitypes.SproutLotteryPityTarget {
-		return "golden", true
+		return pickPityLegendary(seed, unlocked), true
 	}
 
 	affinitySet := make(map[string]bool, len(affinityTraits))
@@ -315,7 +379,7 @@ func drawSproutVariety(
 	}
 	recentSet := make(map[string]bool, len(recent))
 	for _, r := range recent {
-		if r != "" && r != "golden" {
+		if r != "" && !isLegendarySproutVariety(r) {
 			recentSet[r] = true
 		}
 	}
@@ -324,13 +388,16 @@ func drawSproutVariety(
 	totalWeight := 0
 	for i, id := range sproutVarietyDisplayOrder {
 		w := sproutLotteryBaseWeights[id]
-		if id == "golden" {
-			// 第 8、9 抽软保底温和抬升概率，第 10 抽在上方 100% 硬保底。
+		if isLegendarySproutVariety(id) {
+			// 第 8、9 抽软保底温和抬升双传说概率，第 10 抽在上方 100% 硬保底优先补齐未解锁传说。
 			switch pityCount {
 			case 7:
-				w = 120
+				w = 65
 			case 8:
-				w = 240
+				w = 125
+			}
+			if !unlocked[id] {
+				w = w * 165 / 100
 			}
 		} else {
 			if !unlocked[id] {
@@ -543,7 +610,7 @@ func evaluateSproutGarden(
 			forest100Day = day
 		}
 		unlockedVarieties[variety] = true
-		if variety == "golden" {
+		if isLegendarySproutVariety(variety) {
 			pityCount = 0
 			if goldenBloomDay == "" {
 				goldenBloomDay = day
@@ -585,7 +652,18 @@ func evaluateSproutGarden(
 		agentCount := countActiveEntities(raw.AgentUsage, raw.AgentEvents)
 		topAgent := topMapKey(raw.AgentUsage, raw.AgentEvents)
 		topProject := topMapKey(raw.ProjectUsage, nil)
-		affinity := qualifyDayAffinity(raw, m, machineCount, agentCount)
+		// 先预推当日连击天数，供紫藤垂芽的连续活跃亲和判断使用。
+		projectedStreak := 0
+		if score >= 1 {
+			if parsed, err := time.Parse("2006-01-02", day); err == nil {
+				if !prevActiveDate.IsZero() && parsed.Sub(prevActiveDate) == 24*time.Hour {
+					projectedStreak = runningStreak + 1
+				} else {
+					projectedStreak = 1
+				}
+			}
+		}
+		affinity := qualifyDayAffinity(raw, m, machineCount, agentCount, projectedStreak)
 
 		if day == todayStr {
 			todayScore = score
@@ -700,7 +778,7 @@ func evaluateSproutGarden(
 			AgentCount:      agentCount,
 			TopAgent:        topAgent,
 			TopProject:      topProject,
-			IsRecord:        variety == "golden",
+			IsRecord:        isLegendarySproutVariety(variety),
 			Note:            noteEntry.Note,
 			HarvestedAt:     harvestedAt,
 			Pinned:          noteEntry.Pinned,
@@ -819,7 +897,7 @@ func evaluateSproutGarden(
 	}
 
 	todaySpec := specimensByDay[todayStr]
-	forecast := buildLotteryTodayForecast(todaySpec, lottery)
+	forecast := buildLotteryTodayForecast(todaySpec, lottery, unlockedBeforeNow)
 
 	resp := apitypes.SproutGardenResponse{
 		Today:      todayStr,
@@ -864,12 +942,31 @@ func evaluateSproutGarden(
 func buildLotteryTodayForecast(
 	today apitypes.SproutDaySpecimen,
 	lottery apitypes.SproutLotteryStatus,
+	unlocked map[string]bool,
 ) apitypes.SproutTodayForecast {
 	if lottery.CanDrawToday {
 		if lottery.RemainingToPity <= 1 {
+			if !unlocked["golden"] && unlocked["aurora"] {
+				return apitypes.SproutTodayForecast{
+					CandidateVariety: "golden",
+					HintZh:           "今日养分已满，本次触发典藏保底，必出传说「鎏金繁花」",
+				}
+			}
+			if unlocked["golden"] && !unlocked["aurora"] {
+				return apitypes.SproutTodayForecast{
+					CandidateVariety: "aurora",
+					HintZh:           "今日养分已满，本次触发典藏保底，必出传说「极光星兰」",
+				}
+			}
+			if !unlocked["golden"] && !unlocked["aurora"] {
+				return apitypes.SproutTodayForecast{
+					CandidateVariety: "golden",
+					HintZh:           "今日养分已满，本次触发典藏保底，必出传说「鎏金繁花」",
+				}
+			}
 			return apitypes.SproutTodayForecast{
-				CandidateVariety: "golden",
-				HintZh:           "今日养分已满，本次触发典藏保底，必出「鎏金繁花」",
+				CandidateVariety: "aurora",
+				HintZh:           "今日养分已满，本次触发典藏保底，必出传说典藏品种（鎏金繁花 / 极光星兰）",
 			}
 		}
 		return apitypes.SproutTodayForecast{

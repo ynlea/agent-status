@@ -2,7 +2,7 @@ package apitypes
 
 import "time"
 
-// SproutLotteryPityTarget 是必出传说典藏「鎏金繁花」的保底抽数。
+// SproutLotteryPityTarget 是必出传说典藏品种（鎏金繁花 / 极光星兰）的保底抽数。
 const SproutLotteryPityTarget = 10
 
 // SproutGardenQuery 是 GET /api/v1/sprout/garden 的查询参数。
@@ -79,7 +79,7 @@ type SproutDaySpecimen struct {
 	Day             string   `json:"day"`
 	Score           int64    `json:"score"`
 	Stage           string   `json:"stage"`             // seed | germinate | sprout | flourish | bloom
-	Variety         string   `json:"variety,omitempty"` // 抽花揭晓品种：sunny | dew | moonlight | twin | cloud | frost | amber | golden
+	Variety         string   `json:"variety,omitempty"` // 抽花揭晓品种：sunny | dew | moonlight | sakura | twin | cloud | frost | amber | lotus | wisteria | golden | aurora
 	Traits          []string `json:"traits,omitempty"`  // 当日达标的习惯标签
 	DrawPending     bool     `json:"draw_pending,omitempty"`
 	IsPity          bool     `json:"is_pity,omitempty"`

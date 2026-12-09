@@ -1,90 +1,69 @@
 {
   "theme": "qingya-sprout",
-  "version": "2.0.0",
-  "defaults": {
-    "preset": "illustration",
-    "boardSize": 2048,
-    "masterSize": 512,
-    "contentRatio": 0.86
-  },
-  "boards": [
-    {
-      "id": "01-base-stages",
-      "file": "01-base-stages.png",
-      "category": "decoration",
-      "icons": [
-        "stage_seed.png",
-        "stage_germinate.png",
-        "stage_sprout.png",
-        "stage_flourish.png"
-      ]
-    },
-    {
-      "id": "02-blooms-a",
-      "file": "02-blooms-a.png",
-      "category": "decoration",
-      "icons": [
-        "bloom_sunny.png",
-        "bloom_moonlight.png",
-        "bloom_dew.png",
-        "bloom_twin.png"
-      ]
-    },
-    {
-      "id": "03-blooms-b",
-      "file": "03-blooms-b.png",
-      "category": "decoration",
-      "preset": "soft-deco",
-      "icons": [
-        "bloom_cloud.png",
-        "bloom_frost.png",
-        "bloom_amber.png",
-        "bloom_golden.png"
-      ]
-    },
-    {
-      "id": "04-pots",
-      "file": "04-pots.png",
-      "category": "decoration",
-      "icons": [
-        "pot_terracotta.png",
-        "pot_obsidian.png",
-        "pot_celadon.png",
-        "pot_astral.png"
-      ]
-    },
-    {
-      "id": "05-badges-a",
-      "file": "05-badges-a.png",
-      "category": "decoration",
-      "icons": [
-        "badge_first_bloom.png",
-        "badge_streak_7.png",
-        "badge_garden_30.png",
-        "badge_forest_100.png"
-      ]
-    },
-    {
-      "id": "06-badges-b",
-      "file": "06-badges-b.png",
-      "category": "decoration",
-      "icons": [
-        "badge_cache_master.png",
-        "badge_multi_device.png",
-        "badge_multi_agent.png",
-        "badge_record_breaker.png"
-      ]
-    },
-    {
-      "id": "07-ui-props",
-      "file": "07-ui-props.png",
-      "category": "decoration",
-      "icons": [
-        "prop_greenhouse.png",
-        "prop_almanac.png",
-        "prop_harvest_seal.png",
-        "prop_mystery_seed.png"
-      ]
-    }
-  ]
+  "version": "3.0.0",
+  "style": "Refined botanical museum watercolor with fine colored-ink linework, translucent petals, and ceramic/glass/brass material luster (512px plants & pots, 3-layer true-planting front-rim splits).",
+  "assets": {
+    "stages": [
+      "stage_seed.png",
+      "stage_germinate.png",
+      "stage_sprout.png",
+      "stage_flourish.png"
+    ],
+    "blooms": [
+      "bloom_sunny.png",
+      "bloom_dew.png",
+      "bloom_moonlight.png",
+      "bloom_sakura.png",
+      "bloom_twin.png",
+      "bloom_cloud.png",
+      "bloom_frost.png",
+      "bloom_amber.png",
+      "bloom_lotus.png",
+      "bloom_wisteria.png",
+      "bloom_golden.png",
+      "bloom_aurora.png"
+    ],
+    "pots": [
+      "pot_terracotta.png",
+      "pot_wicker.png",
+      "pot_obsidian.png",
+      "pot_porcelain.png",
+      "pot_celadon.png",
+      "pot_glass.png",
+      "pot_astral.png",
+      "pot_moss_stone.png"
+    ],
+    "potFrontRims": [
+      "pot_terracotta_front.png",
+      "pot_wicker_front.png",
+      "pot_obsidian_front.png",
+      "pot_porcelain_front.png",
+      "pot_celadon_front.png",
+      "pot_glass_front.png",
+      "pot_astral_front.png",
+      "pot_moss_stone_front.png"
+    ],
+    "badges": [
+      "badge_first_bloom.png",
+      "badge_streak_7.png",
+      "badge_garden_30.png",
+      "badge_forest_100.png",
+      "badge_cache_master.png",
+      "badge_multi_device.png",
+      "badge_multi_agent.png",
+      "badge_record_breaker.png"
+    ],
+    "props": [
+      "prop_greenhouse.png",
+      "prop_almanac.png",
+      "prop_harvest_seal.png",
+      "prop_mystery_seed.png"
+    ],
+    "critters": [
+      "critter_butterfly.png",
+      "critter_firefly.png",
+      "critter_ladybug.png",
+      "critter_bee.png"
+    ]
+  }
 }

@@ -15,7 +15,133 @@ enum SproutPropKind {
   final String fileName;
 }
 
+/// 轻芽温室小生灵枚举（水彩手绘活物访客：粉蝶 / 流萤 / 瓢虫 / 绒蜂）。
+enum SproutCritterKind {
+  butterfly('critter_butterfly.png', '晨光粉蝶'),
+  firefly('critter_firefly.png', '温室流萤'),
+  ladybug('critter_ladybug.png', '暖陶瓢虫'),
+  bee('critter_bee.png', '采蜜绒蜂');
+
+  const SproutCritterKind(this.fileName, this.labelZh);
+  final String fileName;
+  final String labelZh;
+}
+
 const String _kSproutAssetPrefix = 'assets/sprout/';
+
+/// 每款花盆的三层真栽种标定参数（与 512px 素材及前盆沿遮挡层严格对应）。
+class PotPlantingSpec {
+  const PotPlantingSpec({
+    required this.potRatio,
+    required this.plantRatio,
+    required this.soilX,
+    required this.soilY,
+    required this.plunge,
+    required this.shadowWidthRatio,
+  });
+
+  final double potRatio;
+  final double plantRatio;
+  final double soilX;
+  final double soilY;
+  final double plunge;
+  final double shadowWidthRatio;
+
+  static PotPlantingSpec of(SproutPot pot) => switch (pot) {
+        SproutPot.terracotta => const PotPlantingSpec(
+            potRatio: 0.50,
+            plantRatio: 0.68,
+            soilX: 0.50,
+            soilY: 0.278,
+            plunge: 0.050,
+            shadowWidthRatio: 0.28,
+          ),
+        SproutPot.wicker => const PotPlantingSpec(
+            potRatio: 0.52,
+            plantRatio: 0.68,
+            soilX: 0.50,
+            soilY: 0.312,
+            plunge: 0.054,
+            shadowWidthRatio: 0.30,
+          ),
+        SproutPot.obsidian => const PotPlantingSpec(
+            potRatio: 0.52,
+            plantRatio: 0.68,
+            soilX: 0.50,
+            soilY: 0.255,
+            plunge: 0.050,
+            shadowWidthRatio: 0.28,
+          ),
+        SproutPot.porcelain => const PotPlantingSpec(
+            potRatio: 0.52,
+            plantRatio: 0.68,
+            soilX: 0.50,
+            soilY: 0.265,
+            plunge: 0.048,
+            shadowWidthRatio: 0.26,
+          ),
+        SproutPot.celadon => const PotPlantingSpec(
+            potRatio: 0.52,
+            plantRatio: 0.68,
+            soilX: 0.50,
+            soilY: 0.252,
+            plunge: 0.046,
+            shadowWidthRatio: 0.26,
+          ),
+        SproutPot.glass => const PotPlantingSpec(
+            potRatio: 0.54,
+            plantRatio: 0.72,
+            soilX: 0.50,
+            soilY: 0.538,
+            plunge: 0.056,
+            shadowWidthRatio: 0.24,
+          ),
+        SproutPot.astral => const PotPlantingSpec(
+            potRatio: 0.52,
+            plantRatio: 0.68,
+            soilX: 0.50,
+            soilY: 0.254,
+            plunge: 0.050,
+            shadowWidthRatio: 0.24,
+          ),
+        SproutPot.mossStone => const PotPlantingSpec(
+            potRatio: 0.56,
+            plantRatio: 0.68,
+            soilX: 0.52,
+            soilY: 0.484,
+            plunge: 0.044,
+            shadowWidthRatio: 0.26,
+          ),
+      };
+}
+
+/// 温室小生灵水彩图标组件。
+class QingyaCritterArt extends StatelessWidget {
+  const QingyaCritterArt({
+    super.key,
+    required this.critter,
+    this.size = 24,
+  });
+
+  final SproutCritterKind critter;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return Image.asset(
+      '$_kSproutAssetPrefix${critter.fileName}',
+      width: size,
+      height: size,
+      fit: BoxFit.contain,
+      filterQuality: FilterQuality.medium,
+      errorBuilder: (_, __, ___) => Icon(
+        Icons.flutter_dash_rounded,
+        size: size * 0.7,
+        color: const Color(0xFFF6D277),
+      ),
+    );
+  }
+}
 
 /// 轻芽手绘水彩界面小标组件（玻璃温室 / 品种图鉴 / 采撷印章 / 未知种子袋）。
 class QingyaPropArt extends StatelessWidget {
@@ -224,8 +350,12 @@ class QingyaMilestoneBadgeArt extends StatelessWidget {
   }
 }
 
-/// 盆栽组合组件：把植物与已装备花盆自然叠合成完整盆栽，适合温室主舞台与详情卡。
-class QingyaPottedSprout extends StatelessWidget {
+/// 三层真栽种盆栽组合组件：
+/// 1. 后盆壁与湿润盆土层（`pot_<slug>.png`）
+/// 2. 盆土接触柔影（紧贴花茎入土点）
+/// 3. 无土丘净株植物（以盆土入土点为旋转轴，自带柔和微风摇曳与呼吸律动）
+/// 4. 前盆沿 / 透光玻璃遮挡层（`pot_<slug>_front.png`，自然包覆花茎底部）
+class QingyaPottedSprout extends StatefulWidget {
   const QingyaPottedSprout({
     super.key,
     required this.stage,
@@ -234,6 +364,10 @@ class QingyaPottedSprout extends StatelessWidget {
     this.mood = SproutMood.idle,
     this.size = 104,
     this.glowStrength = 0.42,
+    this.animate = true,
+    this.swayPhaseOffset = 0.0,
+    this.extraTilt = 0.0,
+    this.extraScale = 1.0,
   });
 
   final SproutStage stage;
@@ -242,30 +376,204 @@ class QingyaPottedSprout extends StatelessWidget {
   final SproutMood mood;
   final double size;
   final double glowStrength;
+  final bool animate;
+  final double swayPhaseOffset;
+  final double extraTilt;
+  final double extraScale;
+
+  @override
+  State<QingyaPottedSprout> createState() => _QingyaPottedSproutState();
+}
+
+class _QingyaPottedSproutState extends State<QingyaPottedSprout>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _swayCtrl;
+
+  Duration get _period => switch (widget.mood) {
+        SproutMood.confirm => const Duration(milliseconds: 2200),
+        SproutMood.working => const Duration(milliseconds: 3600),
+        SproutMood.done => const Duration(milliseconds: 4400),
+        _ => const Duration(milliseconds: 5200),
+      };
+
+  bool get _shouldAnimate =>
+      widget.animate && widget.mood != SproutMood.offline;
+
+  @override
+  void initState() {
+    super.initState();
+    _swayCtrl = AnimationController(vsync: this, duration: _period);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncTicker();
+  }
+
+  @override
+  void didUpdateWidget(covariant QingyaPottedSprout oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.mood != widget.mood || oldWidget.animate != widget.animate) {
+      _swayCtrl.duration = _period;
+      _syncTicker();
+    }
+  }
+
+  void _syncTicker() {
+    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    if (_shouldAnimate && !disableAnim) {
+      if (!_swayCtrl.isAnimating) {
+        _swayCtrl.repeat();
+      }
+    } else {
+      if (_swayCtrl.isAnimating) {
+        _swayCtrl.stop();
+      }
+      _swayCtrl.value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _swayCtrl.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    final plantSize = size * 0.78;
-    final potSize = size * 0.54;
+    final size = widget.size;
+    final spec = PotPlantingSpec.of(widget.pot);
+    final isSeed = widget.stage == SproutStage.seed;
+
+    final potSize = size * spec.potRatio;
+    final plantSize = size * spec.plantRatio * (isSeed ? 0.68 : 1.0);
+    final potLeft = (size - potSize) / 2;
+    final potTop = size * 0.94 - potSize * 0.93;
+
+    final soilAbsX = potLeft + potSize * spec.soilX;
+    final soilAbsY = potTop + potSize * spec.soilY;
+
+    // 所有净株植物已在 512px 管线中将茎底精确校准到 (0.50, 0.928)，入土深度由 plunge 控制。
+    final plunge = isSeed ? (spec.plunge + 0.045) : spec.plunge;
+    final plantLeft = soilAbsX - plantSize * 0.50;
+    final plantTop = soilAbsY - plantSize * (0.928 - plunge);
+
+    final shadowW = potSize * spec.shadowWidthRatio * (isSeed ? 0.85 : 1.0);
+    final shadowH = (potSize * 0.072).clamp(2.5, 9.0);
+
+    final plantCore = QingyaPlantArt(
+      stage: widget.stage,
+      variety: widget.variety,
+      mood: widget.mood,
+      size: plantSize,
+      glowStrength: widget.glowStrength,
+    );
+
+    final animatedPlant = AnimatedBuilder(
+      animation: _swayCtrl,
+      child: plantCore,
+      builder: (context, child) {
+        final phase = _swayCtrl.value * 2 * math.pi + widget.swayPhaseOffset;
+        double swayAngle = 0;
+        double breatheY = 0;
+        double breatheScale = 1.0;
+
+        if (_swayCtrl.isAnimating) {
+          final wave = math.sin(phase);
+          final secondary = math.sin(phase * 2 + 0.6);
+          if (widget.mood == SproutMood.confirm) {
+            swayAngle = wave * 0.068 + secondary * 0.018;
+            breatheScale = 1.0 + 0.018 * (0.5 + 0.5 * wave);
+          } else if (widget.mood == SproutMood.working) {
+            swayAngle = wave * 0.042 + secondary * 0.008;
+            breatheY = -size * 0.006 * (0.5 + 0.5 * math.cos(phase));
+            breatheScale = 1.0 + 0.014 * (0.5 + 0.5 * wave);
+          } else if (widget.mood == SproutMood.done) {
+            swayAngle = wave * 0.032 + secondary * 0.006;
+            breatheY = -size * 0.005 * (0.5 + 0.5 * math.cos(phase));
+            breatheScale = 1.0 + 0.010 * (0.5 + 0.5 * wave);
+          } else {
+            swayAngle = wave * 0.024 + secondary * 0.004;
+            breatheY = -size * 0.004 * (0.5 + 0.5 * math.cos(phase));
+          }
+          if (isSeed) {
+            swayAngle *= 0.45;
+          }
+        }
+
+        return Transform.translate(
+          offset: Offset(0, breatheY),
+          child: Transform.scale(
+            scale: breatheScale * widget.extraScale,
+            alignment: const Alignment(0, 0.85),
+            child: Transform.rotate(
+              angle: swayAngle + widget.extraTilt,
+              alignment: const Alignment(0, 0.86),
+              child: child,
+            ),
+          ),
+        );
+      },
+    );
+
     return SizedBox(
       width: size,
       height: size,
       child: Stack(
-        alignment: Alignment.center,
         clipBehavior: Clip.none,
         children: [
+          // 第 1 层：后盆壁与湿润盆土
           Positioned(
-            bottom: 0,
-            child: QingyaPotArt(pot: pot, size: potSize),
+            left: potLeft,
+            top: potTop,
+            width: potSize,
+            height: potSize,
+            child: QingyaPotArt(pot: widget.pot, size: potSize),
           ),
+          // 第 2 层：花茎入土接触柔影
           Positioned(
-            top: size * 0.02,
-            child: QingyaPlantArt(
-              stage: stage,
-              variety: variety,
-              mood: mood,
-              size: plantSize,
-              glowStrength: glowStrength,
+            left: soilAbsX - shadowW / 2,
+            top: soilAbsY - shadowH * 0.35,
+            width: shadowW,
+            height: shadowH,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(shadowH),
+                  gradient: RadialGradient(
+                    colors: [
+                      const Color(0xFF1A100A).withValues(alpha: 0.42),
+                      const Color(0xFF1A100A).withValues(alpha: 0.0),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          // 第 3 层：无土丘净株植物（以盆土为轴自然微风摇曳）
+          Positioned(
+            left: plantLeft,
+            top: plantTop,
+            width: plantSize,
+            height: plantSize,
+            child: animatedPlant,
+          ),
+          // 第 4 层：前盆沿 / 透光玻璃遮挡层（自然包覆花茎入土处）
+          Positioned(
+            left: potLeft,
+            top: potTop,
+            width: potSize,
+            height: potSize,
+            child: IgnorePointer(
+              child: Image.asset(
+                '$_kSproutAssetPrefix${widget.pot.frontAssetFileName}',
+                width: potSize,
+                height: potSize,
+                fit: BoxFit.contain,
+                filterQuality: FilterQuality.medium,
+                errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+              ),
             ),
           ),
         ],
@@ -448,6 +756,11 @@ class _WatercolorBotanicalPainter extends CustomPainter {
           leftLeafBottom = const Color(0xFF6D8EB5);
           glowColor = const Color(0xFF93C5FD);
           break;
+        case SproutVariety.sakura:
+          leafBottom = const Color(0xFF5A7F68);
+          leafTop = const Color(0xFFA8C7A8);
+          glowColor = const Color(0xFFFBCFE8);
+          break;
         case SproutVariety.twin:
           leafBottom = const Color(0xFF3A7B6D);
           leafTop = const Color(0xFF86C5B2);
@@ -469,11 +782,27 @@ class _WatercolorBotanicalPainter extends CustomPainter {
           leafTop = const Color(0xFFC2B778);
           glowColor = const Color(0xFFF59E0B);
           break;
+        case SproutVariety.lotus:
+          leafBottom = const Color(0xFF467F76);
+          leafTop = const Color(0xFF98C9BF);
+          glowColor = const Color(0xFFFCE7F3);
+          break;
+        case SproutVariety.wisteria:
+          leafBottom = const Color(0xFF567A63);
+          leafTop = const Color(0xFFA4BF9F);
+          glowColor = const Color(0xFFD8B4FE);
+          break;
         case SproutVariety.golden:
           leafBottom = const Color(0xFF457A5E);
           leafTop = const Color(0xFFD6BE6C);
           leftLeafBottom = const Color(0xFFEBD694);
           glowColor = const Color(0xFFFBBF24);
+          break;
+        case SproutVariety.aurora:
+          leafBottom = const Color(0xFF2F6478);
+          leafTop = const Color(0xFF88D4E6);
+          leftLeafBottom = const Color(0xFFC4B5FD);
+          glowColor = const Color(0xFFA78BFA);
           break;
       }
     }
@@ -962,20 +1291,40 @@ class _WatercolorPotPainter extends CustomPainter {
           const Color(0xFFB36C4C),
           const Color(0xFFE7B294),
         ),
+      SproutPot.wicker => (
+          const Color(0xFFDFBA85),
+          const Color(0xFFA67948),
+          const Color(0xFFEDD0A6),
+        ),
       SproutPot.obsidian => (
           const Color(0xFF3A4150),
           const Color(0xFF1A1E27),
           const Color(0xFF4F596B),
+        ),
+      SproutPot.porcelain => (
+          const Color(0xFFFAF8F3),
+          const Color(0xFFDFDBD2),
+          const Color(0xFFE5CE92),
         ),
       SproutPot.celadon => (
           const Color(0xFFA7CFC3),
           const Color(0xFF6B9E92),
           const Color(0xFFCDE6DD),
         ),
+      SproutPot.glass => (
+          const Color(0xFFD5EEF3),
+          const Color(0xFF8ABAC4),
+          const Color(0xFFD7B56D),
+        ),
       SproutPot.astral => (
           const Color(0xFF434C70),
           const Color(0xFF1E243B),
           const Color(0xFFFDE68A),
+        ),
+      SproutPot.mossStone => (
+          const Color(0xFF9B9E9B),
+          const Color(0xFF5E615E),
+          const Color(0xFF8A9A78),
         ),
     };
 
