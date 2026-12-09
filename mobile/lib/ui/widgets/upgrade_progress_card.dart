@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../domain/models.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 
 /// 列表行/设备卡片内的紧凑升级状态徽章。
@@ -118,17 +119,21 @@ class UpgradeStepBar extends StatelessWidget {
         ),
         if (command.isActive && command.stage == UpgradeStage.downloading) ...[
           SizedBox(height: compact ? 6 : 8),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(QingyaRadius.pill),
-            child: LinearProgressIndicator(
-              value: command.progress > 0
-                  ? (command.progress / 100.0).clamp(0.02, 1.0)
-                  : null,
-              minHeight: compact ? 3.5 : 4.5,
-              backgroundColor: c.surfaceSubtle,
-              valueColor: AlwaysStoppedAnimation<Color>(c.primary),
+          if (command.progress > 0)
+            QingyaProgressBar(
+              value: (command.progress / 100.0).clamp(0.02, 1.0),
+              color: c.primary,
+              height: compact ? 3.5 : 4.5,
+            )
+          else
+            ClipRRect(
+              borderRadius: BorderRadius.circular(QingyaRadius.pill),
+              child: LinearProgressIndicator(
+                minHeight: compact ? 3.5 : 4.5,
+                backgroundColor: c.surfaceSubtle,
+                valueColor: AlwaysStoppedAnimation<Color>(c.primary),
+              ),
             ),
-          ),
         ] else if (command.isActive &&
             (command.stage == UpgradeStage.verifying ||
                 command.stage == UpgradeStage.restarting ||

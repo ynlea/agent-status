@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/dashboard_card.dart';
 
@@ -194,7 +195,7 @@ class _CacheEfficiencyGaugeCardState extends State<CacheEfficiencyGaugeCard> {
               borderRadius: BorderRadius.circular(QingyaRadius.xs),
               onTap: () => _toggleSelect(i),
               child: AnimatedContainer(
-                duration: const Duration(milliseconds: 130),
+                duration: QingyaMotion.duration(context, QingyaMotion.fast),
                 padding: const EdgeInsets.symmetric(
                   horizontal: 6,
                   vertical: 10,

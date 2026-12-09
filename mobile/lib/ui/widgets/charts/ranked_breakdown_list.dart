@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 import '../common/agent_icon.dart';
@@ -317,7 +318,7 @@ class _VercelRankedRowState extends State<_VercelRankedRow> {
             onTap: widget.onToggle,
             hoverColor: Colors.transparent,
             child: AnimatedContainer(
-              duration: const Duration(milliseconds: 110),
+              duration: QingyaMotion.duration(context, QingyaMotion.micro),
               color: _hovered
                   ? c.surfaceSubtle.withValues(alpha: 0.72)
                   : Colors.transparent,
@@ -698,14 +699,11 @@ class _VercelRankedRowState extends State<_VercelRankedRow> {
           ],
         ),
         const SizedBox(height: 6),
-        ClipRRect(
+        QingyaProgressBar(
+          value: ratio,
+          color: widget.color,
+          height: 3,
           borderRadius: BorderRadius.circular(2),
-          child: LinearProgressIndicator(
-            value: ratio,
-            minHeight: 3,
-            backgroundColor: c.surfaceSubtle,
-            valueColor: AlwaysStoppedAnimation<Color>(widget.color),
-          ),
         ),
       ],
     );

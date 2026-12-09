@@ -52,6 +52,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
   static const _kColorPreset = 'color_preset';
   static const _kIsland = 'island_enabled';
   static const _kIslandSprout = 'island_sprout_enabled';
+  static const _kReducedMotion = 'reduced_motion';
   static const _kDesktopNotifyChannel = 'desktop_notify_channel';
   static const _kDesktopMonitor = 'desktop_monitor_enabled';
 
@@ -149,6 +150,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
       colorPreset: AppColorPreset.fromStorage(_prefs.getString(_kColorPreset)),
       islandEnabled: islandEnabled,
       islandSproutEnabled: _prefs.getBool(_kIslandSprout) ?? true,
+      reducedMotion: _prefs.getBool(_kReducedMotion) ?? false,
       desktopNotifyChannel: desktopNotifyChannel,
       desktopMonitorEnabled: _prefs.getBool(_kDesktopMonitor) ?? true,
     );
@@ -265,6 +267,9 @@ class SettingsStore extends StateNotifier<AppSettings> {
     }
     if (prev.islandSproutEnabled != sanitized.islandSproutEnabled) {
       writes.add(_prefs.setBool(_kIslandSprout, sanitized.islandSproutEnabled));
+    }
+    if (prev.reducedMotion != sanitized.reducedMotion) {
+      writes.add(_prefs.setBool(_kReducedMotion, sanitized.reducedMotion));
     }
     if (prev.desktopNotifyChannel != sanitized.desktopNotifyChannel) {
       writes.add(

@@ -26,6 +26,9 @@ dependencies:
   syncfusion_flutter_charts: ^35.2.15
   syncfusion_flutter_gauges: ^35.2.15
   flutter_svg: ^2.0.17
+  motor: ^1.1.0
+  animations: ^3.0.0
+  flutter_animate: ^4.5.2
 
 dev_dependencies:
   flutter_test:

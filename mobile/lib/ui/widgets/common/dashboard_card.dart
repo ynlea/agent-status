@@ -1,15 +1,18 @@
 import 'package:flutter/material.dart';
+import 'package:motor/motor.dart';
 
 import '../../../domain/agent_meta.dart';
 import '../../../domain/models.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 import 'agent_icon.dart';
 import 'glass_surface.dart';
+import 'interactive_stat_tiles.dart';
 import 'model_icon.dart';
 
-/// 现代通透数据卡片：16px 柔和圆角 + 环境阴影 + 极淡发丝边。
-class DashboardCard extends StatelessWidget {
+/// 现代通透数据卡片：12px 柔和圆角 + 悬停层次精修（深色提亮顶部 1px 高光与发丝边，浅色轻抬接触阴影）。
+class DashboardCard extends StatefulWidget {
   const DashboardCard({
     super.key,
     required this.child,
@@ -21,6 +24,7 @@ class DashboardCard extends StatelessWidget {
     this.borderColor,
     this.expandChild = false,
     this.headerDivider = false,
+    this.onTap,
   });
 
   final Widget child;
@@ -32,31 +36,56 @@ class DashboardCard extends StatelessWidget {
   final Color? borderColor;
   final bool expandChild;
   final bool headerDivider;
+  final VoidCallback? onTap;
+
+  @override
+  State<DashboardCard> createState() => _DashboardCardState();
+}
+
+class _DashboardCardState extends State<DashboardCard> {
+  final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
+
+  @override
+  void dispose() {
+    _hovered.dispose();
+    super.dispose();
+  }
+
+  void _setHovered(bool next) {
+    if (_hovered.value == next) return;
+    if (next) {
+      final scrollable = Scrollable.maybeOf(context);
+      if (scrollable != null &&
+          scrollable.position.isScrollingNotifier.value) {
+        return;
+      }
+    }
+    _hovered.value = next;
+  }
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
     final wide = isWideLayout(context);
-    final effectivePadding =
-        padding ?? EdgeInsets.all(wide ? 18 : 16);
+    final effectivePadding = widget.padding ?? EdgeInsets.all(wide ? 18 : 16);
 
     final cardBody = Padding(
       padding: effectivePadding,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: expandChild ? MainAxisSize.max : MainAxisSize.min,
+        mainAxisSize: widget.expandChild ? MainAxisSize.max : MainAxisSize.min,
         children: [
-          if (title != null || trailing != null) ...[
+          if (widget.title != null || widget.trailing != null) ...[
             Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                if (title != null)
+                if (widget.title != null)
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          title!,
+                          widget.title!,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -66,10 +95,11 @@ class DashboardCard extends StatelessWidget {
                             letterSpacing: -0.15,
                           ),
                         ),
-                        if (subtitle != null && subtitle!.isNotEmpty) ...[
+                        if (widget.subtitle != null &&
+                            widget.subtitle!.isNotEmpty) ...[
                           const SizedBox(height: 2),
                           Text(
-                            subtitle!,
+                            widget.subtitle!,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -81,49 +111,107 @@ class DashboardCard extends StatelessWidget {
                       ],
                     ),
                   ),
-                if (trailing != null) ...[
+                if (widget.trailing != null) ...[
                   const SizedBox(width: 10),
-                  trailing!,
+                  widget.trailing!,
                 ],
               ],
             ),
-            if (headerDivider) ...[
+            if (widget.headerDivider) ...[
               const SizedBox(height: 12),
               Divider(height: 1, color: c.divider),
               const SizedBox(height: 12),
             ] else
               const SizedBox(height: 14),
           ],
-          if (expandChild) Expanded(child: child) else child,
+          if (widget.expandChild) Expanded(child: widget.child) else widget.child,
         ],
       ),
     );
 
-    return Container(
-      decoration: BoxDecoration(
-        color: backgroundColor ?? c.card,
-        borderRadius: BorderRadius.circular(QingyaRadius.md),
-        border: Border.all(color: borderColor ?? c.hairline),
-        boxShadow: c.cardShadow,
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: c.isDark
-          ? Stack(
-              fit: expandChild ? StackFit.expand : StackFit.loose,
-              children: [
-                cardBody,
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  top: 0,
-                  child: IgnorePointer(
-                    child: Container(height: 1, color: c.topHighlight),
-                  ),
-                ),
-              ],
-            )
-          : cardBody,
+    final interactiveBody = widget.onTap == null
+        ? cardBody
+        : Material(
+            color: Colors.transparent,
+            child: InkWell(
+              onTap: widget.onTap,
+              hoverColor: c.surfaceHover.withValues(alpha: 0.32),
+              child: cardBody,
+            ),
+          );
+
+    final cardShell = ValueListenableBuilder<bool>(
+      valueListenable: _hovered,
+      child: interactiveBody,
+      builder: (context, hovered, child) {
+        final hoverActive = hovered && wide;
+        final reduced = QingyaMotion.isReduced(context);
+        final baseBorder = widget.borderColor ?? c.hairline;
+        final hoverBorder = widget.borderColor ?? c.cardHoverBorder;
+
+        Widget buildDecorated(double t) {
+          final border = Color.lerp(baseBorder, hoverBorder, t) ?? baseBorder;
+          final shadow = BoxShadow.lerpList(c.cardShadow, c.cardHoverShadow, t);
+          final highlight = Color.lerp(c.topHighlight, c.topHighlightHover, t);
+          return Container(
+            decoration: BoxDecoration(
+              color: widget.backgroundColor ?? c.card,
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
+              border: Border.all(color: border),
+              boxShadow: shadow,
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: c.isDark
+                ? Stack(
+                    fit: widget.expandChild ? StackFit.expand : StackFit.loose,
+                    children: [
+                      child!,
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        top: 0,
+                        child: IgnorePointer(
+                          child: SizedBox(
+                            height: 1,
+                            child: ColoredBox(
+                              color: highlight ?? c.topHighlight,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : child,
+          );
+        }
+
+        if (reduced || !wide) {
+          return buildDecorated(0.0);
+        }
+
+        return SingleMotionBuilder(
+          motion: QingyaMotion.springSnappy,
+          value: hoverActive ? 1.0 : 0.0,
+          active: !reduced,
+          child: child,
+          builder: (context, t, _) => buildDecorated(t.clamp(0.0, 1.0)),
+        );
+      },
     );
+
+    final wrapped = MouseRegion(
+      onEnter: (_) => _setHovered(true),
+      onExit: (_) => _setHovered(false),
+      child: cardShell,
+    );
+
+    return widget.onTap == null
+        ? wrapped
+        : QingyaTapScale(
+            onTap: widget.onTap,
+            pressedScale: 0.988,
+            child: wrapped,
+          );
   }
 }
 
@@ -237,9 +325,8 @@ class MetricStrip extends StatelessWidget {
                 FittedBox(
                   fit: BoxFit.scaleDown,
                   alignment: Alignment.centerLeft,
-                  child: Text(
-                    item.value,
-                    maxLines: 1,
+                  child: QingyaRollingText(
+                    text: item.value,
                     style: TextStyle(
                       fontSize: spacious ? 25 : 22,
                       fontWeight: FontWeight.w700,
@@ -252,25 +339,10 @@ class MetricStrip extends StatelessWidget {
                 ),
                 const SizedBox(height: 8),
                 if (item.progress != null) ...[
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(QingyaRadius.pill),
-                    child: TweenAnimationBuilder<double>(
-                      tween: Tween<double>(
-                        end: item.progress!.clamp(0.0, 1.0),
-                      ),
-                      duration: const Duration(milliseconds: 320),
-                      curve: Curves.easeOutCubic,
-                      builder: (context, animatedValue, _) {
-                        return LinearProgressIndicator(
-                          value: animatedValue,
-                          minHeight: 3,
-                          backgroundColor: c.surfaceSubtle,
-                          valueColor: AlwaysStoppedAnimation<Color>(
-                            item.accent ?? c.textPrimary,
-                          ),
-                        );
-                      },
-                    ),
+                  QingyaProgressBar(
+                    value: item.progress!,
+                    color: item.accent ?? c.textPrimary,
+                    height: 3,
                   ),
                   const SizedBox(height: 6),
                 ],
@@ -290,12 +362,16 @@ class MetricStrip extends StatelessWidget {
           );
 
           if (item.onTap == null) return inner;
-          return Material(
-            color: Colors.transparent,
-            child: InkWell(
-              hoverColor: c.surfaceSubtle.withValues(alpha: 0.6),
-              onTap: item.onTap,
-              child: inner,
+          return QingyaTapScale(
+            onTap: item.onTap,
+            pressedScale: 0.98,
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                hoverColor: c.surfaceSubtle.withValues(alpha: 0.6),
+                onTap: item.onTap,
+                child: inner,
+              ),
             ),
           );
         }
@@ -390,10 +466,11 @@ class StateBadge extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            width: compact ? 5.5 : 6,
-            height: compact ? 5.5 : 6,
-            decoration: BoxDecoration(color: fg, shape: BoxShape.circle),
+          QingyaBreathingDot(
+            color: fg,
+            size: compact ? 5.5 : 6,
+            breathing: state == SessionState.working ||
+                state == SessionState.confirm,
           ),
           const SizedBox(width: 5),
           Text(
@@ -571,10 +648,7 @@ class _SegmentedToggleState<T> extends State<SegmentedToggle<T>> {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final hasMeasured = _pillLeft != null && _pillWidth != null;
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
-    final slideDuration = (disableAnim || !_hasAnimatedOnce)
-        ? Duration.zero
-        : const Duration(milliseconds: 220);
+    final disableAnim = QingyaMotion.isReduced(context);
 
     final thumbColor = c.isDark
         ? Color.lerp(c.cardElevated, Colors.white, 0.08)!
@@ -596,29 +670,35 @@ class _SegmentedToggleState<T> extends State<SegmentedToggle<T>> {
         key: _trackKey,
         children: [
           if (hasMeasured)
-            AnimatedPositioned(
-              duration: slideDuration,
-              curve: Curves.easeOutCubic,
-              left: _pillLeft!,
-              top: 0,
-              bottom: 0,
-              width: _pillWidth!,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: thumbColor,
-                    borderRadius: BorderRadius.circular(7),
-                    border: Border.all(color: thumbBorder, width: 0.8),
-                    boxShadow: [
-                      BoxShadow(
-                        color: c.shadow,
-                        blurRadius: 6,
-                        offset: const Offset(0, 1.5),
+            MotionBuilder<Offset>(
+              motion: QingyaMotion.springSnappy,
+              value: Offset(_pillLeft!, _pillWidth!),
+              converter: const OffsetMotionConverter(),
+              active: !disableAnim && _hasAnimatedOnce,
+              builder: (context, metrics, _) {
+                return Positioned(
+                  left: metrics.dx,
+                  top: 0,
+                  bottom: 0,
+                  width: metrics.dy.clamp(0.0, double.infinity),
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: thumbColor,
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(color: thumbBorder, width: 0.8),
+                        boxShadow: [
+                          BoxShadow(
+                            color: c.shadow,
+                            blurRadius: 6,
+                            offset: const Offset(0, 1.5),
+                          ),
+                        ],
                       ),
-                    ],
+                    ),
                   ),
-                ),
-              ),
+                );
+              },
             ),
           Row(
             mainAxisSize: MainAxisSize.min,
@@ -655,8 +735,11 @@ class _SegmentedToggleState<T> extends State<SegmentedToggle<T>> {
                           )
                         : null,
                     child: AnimatedDefaultTextStyle(
-                      duration: const Duration(milliseconds: 180),
-                      curve: Curves.easeOutCubic,
+                      duration: QingyaMotion.duration(
+                        context,
+                        QingyaMotion.fast,
+                      ),
+                      curve: QingyaMotion.enterCurve,
                       style: TextStyle(
                         fontSize: widget.compact ? 12 : 12.5,
                         fontWeight: widget.options[i].$1 == widget.value
@@ -739,11 +822,11 @@ class FilterPill extends StatelessWidget {
       onTap: handleTap,
       pressedScale: 0.96,
       child: AnimatedOpacity(
-        duration: const Duration(milliseconds: 160),
+        duration: QingyaMotion.duration(context, QingyaMotion.fast),
         opacity: isMutedZero ? 0.62 : 1.0,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          curve: Curves.easeOutCubic,
+          duration: QingyaMotion.duration(context, QingyaMotion.fast),
+          curve: QingyaMotion.enterCurve,
           decoration: BoxDecoration(
             color: bgColor,
             borderRadius: BorderRadius.circular(QingyaRadius.sm),
@@ -902,9 +985,8 @@ class CompactPerfStrip extends StatelessWidget {
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
                       alignment: Alignment.centerLeft,
-                      child: Text(
-                        item.value,
-                        maxLines: 1,
+                      child: QingyaRollingText(
+                        text: item.value,
                         style: TextStyle(
                           fontSize: 14.5,
                           fontWeight: FontWeight.w700,
@@ -971,9 +1053,9 @@ class CompactPerfStrip extends StatelessWidget {
                       child: FittedBox(
                         fit: BoxFit.scaleDown,
                         alignment: Alignment.centerRight,
-                        child: Text(
-                          item.value,
-                          maxLines: 1,
+                        child: QingyaRollingText(
+                          text: item.value,
+                          textAlign: TextAlign.right,
                           style: TextStyle(
                             fontSize: 13.5,
                             fontWeight: FontWeight.w700,
@@ -991,12 +1073,16 @@ class CompactPerfStrip extends StatelessWidget {
           );
 
           if (item.onTap != null) {
-            content = Material(
-              color: bg,
-              child: InkWell(
-                hoverColor: c.surfaceSubtle.withValues(alpha: 0.6),
-                onTap: item.onTap,
-                child: content,
+            content = QingyaTapScale(
+              onTap: item.onTap,
+              pressedScale: 0.98,
+              child: Material(
+                color: bg,
+                child: InkWell(
+                  hoverColor: c.surfaceSubtle.withValues(alpha: 0.6),
+                  onTap: item.onTap,
+                  child: content,
+                ),
               ),
             );
           } else if (item.active) {

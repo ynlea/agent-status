@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/agent_icon.dart';
 import '../common/dashboard_card.dart';
@@ -490,7 +491,10 @@ class _TokenCompositionCardState extends State<TokenCompositionCard> {
                   child: GestureDetector(
                     onTap: () => _toggleSelect(i),
                     child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 130),
+                      duration: QingyaMotion.duration(
+                        context,
+                        QingyaMotion.fast,
+                      ),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 10,
                         vertical: 5.5,

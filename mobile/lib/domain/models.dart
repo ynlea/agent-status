@@ -396,6 +396,7 @@ class AppSettings {
     this.colorPreset = AppColorPreset.neutral,
     this.islandEnabled = true,
     this.islandSproutEnabled = true,
+    this.reducedMotion = false,
     this.desktopNotifyChannel = DesktopNotifyChannel.island,
     this.desktopMonitorEnabled = true,
   });
@@ -441,6 +442,9 @@ class AppSettings {
 
   /// 灵动岛轻芽动态生长态开关（按实时会话状态与今日产出变化嫩芽形态）。
   final bool islandSproutEnabled;
+
+  /// 应用内「精简动效」开关（与系统“减弱动态效果”联动生效，开启后收敛位移、弹性与循环动效）。
+  final bool reducedMotion;
 
   /// Windows 桌面端状态提醒通道：灵动岛播报 / 系统原生通知（二选一）。
   final DesktopNotifyChannel desktopNotifyChannel;
@@ -533,6 +537,7 @@ class AppSettings {
     AppColorPreset? colorPreset,
     bool? islandEnabled,
     bool? islandSproutEnabled,
+    bool? reducedMotion,
     DesktopNotifyChannel? desktopNotifyChannel,
     bool? desktopMonitorEnabled,
   }) {
@@ -587,6 +592,7 @@ class AppSettings {
       colorPreset: colorPreset ?? this.colorPreset,
       islandEnabled: islandEnabled ?? this.islandEnabled,
       islandSproutEnabled: islandSproutEnabled ?? this.islandSproutEnabled,
+      reducedMotion: reducedMotion ?? this.reducedMotion,
       desktopNotifyChannel: desktopNotifyChannel ?? this.desktopNotifyChannel,
       desktopMonitorEnabled:
           desktopMonitorEnabled ?? this.desktopMonitorEnabled,

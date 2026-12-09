@@ -1,13 +1,16 @@
 import 'dart:async';
 import 'dart:ui';
 
+import 'package:animations/animations.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
+import 'package:motor/motor.dart';
 
 import '../../../data/desktop/desktop_monitor.dart';
 import '../../../data/prefs/active_connection.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 
@@ -57,12 +60,12 @@ class QingyaRefreshIndicator extends StatelessWidget {
   }
 }
 
-/// 顶部对齐的轻淡入淡出切换容器（避免内容高度变化时的居中跳动）。
+/// 顶部对齐的轻淡穿切换容器（基于官方 `animations` 淡穿转场，避免内容高度变化时的居中跳动）。
 class QingyaFadeSwitcher extends StatelessWidget {
   const QingyaFadeSwitcher({
     super.key,
     required this.child,
-    this.duration = const Duration(milliseconds: 220),
+    this.duration = QingyaMotion.standard,
   });
 
   final Widget child;
@@ -70,20 +73,9 @@ class QingyaFadeSwitcher extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
-    return AnimatedSwitcher(
-      duration: disableAnim ? Duration.zero : duration,
-      switchInCurve: Curves.easeOutCubic,
-      switchOutCurve: Curves.easeInCubic,
-      layoutBuilder: (currentChild, previousChildren) {
-        return Stack(
-          alignment: Alignment.topCenter,
-          children: [
-            ...previousChildren,
-            if (currentChild != null) currentChild,
-          ],
-        );
-      },
+    return QingyaFadeThroughSwitcher(
+      duration: duration,
+      alignment: Alignment.topCenter,
       child: child,
     );
   }
@@ -206,8 +198,8 @@ class _QingyaTapScaleState extends State<QingyaTapScale> {
 
   @override
   Widget build(BuildContext context) {
-    if ((widget.onTap == null && widget.onLongPress == null) ||
-        MediaQuery.disableAnimationsOf(context)) {
+    final reduced = QingyaMotion.isReduced(context);
+    if ((widget.onTap == null && widget.onLongPress == null) || reduced) {
       return widget.child;
     }
     return Listener(
@@ -236,11 +228,17 @@ class _QingyaTapScaleState extends State<QingyaTapScale> {
       },
       onPointerUp: (_) => _releasePress(),
       onPointerCancel: (_) => _releasePress(),
-      child: AnimatedScale(
-        scale: _pressed ? widget.pressedScale : 1.0,
-        duration: const Duration(milliseconds: 110),
-        curve: Curves.easeOutCubic,
+      child: SingleMotionBuilder(
+        motion: QingyaMotion.springTap,
+        value: _pressed ? widget.pressedScale : 1.0,
+        active: !reduced,
         child: widget.child,
+        builder: (context, scale, child) {
+          return Transform.scale(
+            scale: scale,
+            child: child,
+          );
+        },
       ),
     );
   }
@@ -338,8 +336,8 @@ class QingyaHeaderIconButton extends StatelessWidget {
   }
 }
 
-/// 顶栏胶囊式文字操作按钮（如「历史」「记录」「添加」）。
-class QingyaHeaderActionPill extends StatelessWidget {
+/// 顶栏胶囊式文字操作按钮（如「历史」「记录」「添加」），接入弹簧按压与轻悬停反馈。
+class QingyaHeaderActionPill extends StatefulWidget {
   const QingyaHeaderActionPill({
     super.key,
     required this.label,
@@ -354,41 +352,81 @@ class QingyaHeaderActionPill extends StatelessWidget {
   final bool primary;
 
   @override
+  State<QingyaHeaderActionPill> createState() => _QingyaHeaderActionPillState();
+}
+
+class _QingyaHeaderActionPillState extends State<QingyaHeaderActionPill> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
     final c = context.qingya;
     final compact = !isWideLayout(context);
-    final bg = primary
-        ? c.textPrimary
-        : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.78 : 0.85);
-    final fg = primary ? c.card : c.textPrimary;
+    final disabled = widget.onTap == null;
+    final bg = widget.primary
+        ? (_hovered && !disabled
+            ? c.textPrimary.withValues(alpha: 0.90)
+            : c.textPrimary)
+        : (_hovered && !disabled
+            ? c.surfaceHover
+            : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.78 : 0.85));
+    final fg = widget.primary ? c.card : c.textPrimary;
+    final border = widget.primary
+        ? Colors.transparent
+        : (_hovered && !disabled ? c.cardHoverBorder : c.hairline);
 
-    return Material(
-      color: bg,
-      borderRadius: BorderRadius.circular(QingyaRadius.pill),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(QingyaRadius.pill),
-        onTap: onTap,
-        child: Container(
-          height: compact ? 38 : 34,
-          padding: EdgeInsets.symmetric(horizontal: compact ? 13 : 12),
-          alignment: Alignment.center,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (icon != null) ...[
-                Icon(icon, size: 15, color: fg),
-                const SizedBox(width: 5),
-              ],
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: fg,
-                  height: 1.1,
+    final VoidCallback? handleTap = disabled
+        ? null
+        : () {
+            if (compact) qingyaHapticSelection();
+            widget.onTap!();
+          };
+
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: QingyaTapScale(
+        onTap: handleTap,
+        pressedScale: 0.96,
+        child: AnimatedContainer(
+          duration: QingyaMotion.duration(context, QingyaMotion.micro),
+          curve: QingyaMotion.enterCurve,
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(QingyaRadius.pill),
+            border: Border.all(color: border, width: 0.8),
+          ),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(QingyaRadius.pill),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(QingyaRadius.pill),
+              hoverColor: Colors.transparent,
+              onTap: handleTap,
+              child: Container(
+                height: compact ? 38 : 34,
+                padding: EdgeInsets.symmetric(horizontal: compact ? 13 : 12),
+                alignment: Alignment.center,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (widget.icon != null) ...[
+                      Icon(widget.icon, size: 15, color: fg),
+                      const SizedBox(width: 5),
+                    ],
+                    Text(
+                      widget.label,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: fg,
+                        height: 1.1,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -409,7 +447,7 @@ class QingyaGlassHeader extends StatelessWidget {
     this.bottom,
     this.showMobileSettings = false,
     this.loading = false,
-    this.maxWidth = 1360,
+    this.maxWidth = kQingyaFluidMaxWidth,
   });
 
   final String title;
@@ -440,11 +478,19 @@ class QingyaGlassHeader extends StatelessWidget {
         ),
     ];
 
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final headerRightPad = screenWidth >= 2100
+        ? 32.0
+        : (screenWidth >= 1680 ? 28.0 : (wide ? 22.0 : 16.0));
+    final headerLeftPad = showSidebarToggle
+        ? (screenWidth >= 2100 ? 24.0 : 16.0)
+        : (wide ? qingyaHorizontalPadding(context) : 18.0);
+
     final headerBody = Padding(
       padding: EdgeInsets.fromLTRB(
-        showSidebarToggle ? 16 : (wide ? 24 : 18),
+        headerLeftPad,
         wide ? 11 : 10,
-        wide ? 22 : 16,
+        headerRightPad,
         bottom != null ? 10 : (wide ? 11 : 10),
       ),
       child: Column(
@@ -517,20 +563,50 @@ class QingyaGlassHeader extends StatelessWidget {
 
     final isHeaderLoading = loading ||
         actions.any((w) => w is QingyaHeaderIconButton && w.loading);
+    final reducedMotion = QingyaMotion.isReduced(context);
 
-    final headerContainer = Container(
+    final innerContent = showSidebarToggle
+        ? headerBody
+        : Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxWidth),
+              child: headerBody,
+            ),
+          );
+
+    // 真实吸顶毛玻璃：适度高斯模糊 + 顶部 1px 微柔光边 + 绘制边界隔离滚动开销；
+    // 精简动效模式下自动退回轻盈半透明实底。
+    final headerSurface = Container(
       decoration: BoxDecoration(
-        color: c.glassSubtle,
-        border: Border(bottom: BorderSide(color: c.hairline)),
+        color: reducedMotion
+            ? c.glassSubtle
+            : c.scaffold.withValues(alpha: c.isDark ? 0.78 : 0.82),
+        border: Border(
+          top: BorderSide(
+            color: c.isDark
+                ? Colors.white.withValues(alpha: 0.05)
+                : Colors.white.withValues(alpha: 0.65),
+            width: 0.6,
+          ),
+          bottom: BorderSide(color: c.hairline),
+        ),
       ),
       padding: EdgeInsets.only(top: topPad),
-      child: showSidebarToggle
-          ? headerBody
-          : Align(
-              alignment: Alignment.topCenter,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: maxWidth),
-                child: headerBody,
+      child: innerContent,
+    );
+
+    final headerContainer = RepaintBoundary(
+      child: reducedMotion
+          ? headerSurface
+          : ClipRect(
+              child: BackdropFilter(
+                filter: ImageFilter.blur(
+                  sigmaX: 14,
+                  sigmaY: 14,
+                  tileMode: TileMode.clamp,
+                ),
+                child: headerSurface,
               ),
             ),
     );
@@ -595,7 +671,7 @@ class _QingyaHeaderProgressLineState extends State<_QingyaHeaderProgressLine>
   }
 
   void _syncTicker() {
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final disableAnim = QingyaMotion.isReduced(context);
     if (widget.active && !disableAnim) {
       if (!_controller.isAnimating) {
         _controller.repeat();
@@ -614,7 +690,7 @@ class _QingyaHeaderProgressLineState extends State<_QingyaHeaderProgressLine>
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final disableAnim = QingyaMotion.isReduced(context);
 
     return AnimatedOpacity(
       opacity: widget.active ? 1.0 : 0.0,
@@ -765,7 +841,7 @@ class QingyaDisconnectBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final disableAnim = QingyaMotion.isReduced(context);
     final conn = connection;
 
     Widget banner;
@@ -992,7 +1068,7 @@ class _QingyaCollapsibleSectionState extends State<QingyaCollapsibleSection> {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final disableAnim = QingyaMotion.isReduced(context);
     final toggleDuration =
         disableAnim ? Duration.zero : const Duration(milliseconds: 180);
     return Container(
@@ -1086,7 +1162,7 @@ Future<T?> showQingyaAdaptiveSheet<T>({
   bool expandMobileHeight = false,
 }) {
   final wide = isWideLayout(context);
-  final disableAnim = MediaQuery.disableAnimationsOf(context);
+  final disableAnim = QingyaMotion.isReduced(context);
   if (wide) {
     final barrierLabel =
         MaterialLocalizations.of(context).modalBarrierDismissLabel;
@@ -1096,8 +1172,7 @@ Future<T?> showQingyaAdaptiveSheet<T>({
       barrierDismissible: true,
       barrierLabel: barrierLabel,
       barrierColor: Colors.black.withValues(alpha: 0.34),
-      transitionDuration:
-          disableAnim ? Duration.zero : const Duration(milliseconds: 190),
+      transitionDuration: disableAnim ? Duration.zero : QingyaMotion.fast,
       pageBuilder: (ctx, _, __) {
         final c = ctx.qingya;
         return Dialog(
@@ -1127,22 +1202,9 @@ Future<T?> showQingyaAdaptiveSheet<T>({
       },
       transitionBuilder: (_, animation, __, child) {
         if (disableAnim) return child;
-        final curved = CurvedAnimation(
-          parent: animation,
-          curve: Curves.easeOutCubic,
-          reverseCurve: Curves.easeInCubic,
-        );
-        final scale = Tween<double>(begin: 0.965, end: 1.0).animate(curved);
-        final slide = Tween<Offset>(
-          begin: const Offset(0, 0.015),
-          end: Offset.zero,
-        ).animate(curved);
-        return FadeTransition(
-          opacity: curved,
-          child: SlideTransition(
-            position: slide,
-            child: ScaleTransition(scale: scale, child: child),
-          ),
+        return FadeScaleTransition(
+          animation: animation,
+          child: child,
         );
       },
     );

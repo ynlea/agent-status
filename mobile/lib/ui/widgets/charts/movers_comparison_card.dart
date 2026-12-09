@@ -4,9 +4,11 @@ import 'package:flutter/material.dart';
 
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/agent_icon.dart';
 import '../common/dashboard_card.dart';
+import '../common/glass_surface.dart';
 import '../common/model_icon.dart';
 
 /// 周期异动对比卡（借鉴 oh-my-cpa Trends MoversPanel）：
@@ -262,32 +264,21 @@ class _MoverRow extends StatelessWidget {
             height: 1.3,
           );
 
-    final progressBar = SizedBox(
+    final progressBar = QingyaProgressBar(
+      value: barRatio,
+      color: toneColor,
+      trackColor: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.85 : 1.0),
       height: 2.5,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(2),
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: ColoredBox(
-                color: c.surfaceSubtle.withValues(
-                  alpha: c.isDark ? 0.85 : 1.0,
-                ),
-              ),
-            ),
-            FractionallySizedBox(
-              widthFactor: barRatio,
-              child: ColoredBox(color: toneColor),
-            ),
-          ],
-        ),
-      ),
+      borderRadius: BorderRadius.circular(2),
     );
 
-    return Material(
-      color: Colors.transparent,
-      borderRadius: BorderRadius.circular(QingyaRadius.sm),
-      child: InkWell(
+    return QingyaTapScale(
+      onTap: onTap,
+      pressedScale: 0.985,
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+        child: InkWell(
         borderRadius: BorderRadius.circular(QingyaRadius.sm),
         hoverColor: c.surfaceSubtle.withValues(alpha: 0.7),
         onTap: onTap,
@@ -427,6 +418,7 @@ class _MoverRow extends StatelessWidget {
                 ),
         ),
       ),
+    ),
     );
   }
 }

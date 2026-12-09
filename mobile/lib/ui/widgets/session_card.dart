@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import 'common/dashboard_card.dart';
 import 'common/glass_surface.dart';
@@ -281,12 +282,22 @@ class _SessionCardState extends State<SessionCard> {
                           if (widget.onTap != null)
                             ValueListenableBuilder<bool>(
                               valueListenable: _hovered,
-                              builder: (_, hovered, __) => Icon(
-                                Icons.chevron_right_rounded,
-                                size: 16,
-                                color: hovered
-                                    ? c.textSecondary
-                                    : c.textTertiary,
+                              builder: (context, hovered, __) => AnimatedSlide(
+                                offset: hovered
+                                    ? const Offset(0.14, 0)
+                                    : Offset.zero,
+                                duration: QingyaMotion.duration(
+                                  context,
+                                  QingyaMotion.micro,
+                                ),
+                                curve: QingyaMotion.enterCurve,
+                                child: Icon(
+                                  Icons.chevron_right_rounded,
+                                  size: 16,
+                                  color: hovered
+                                      ? c.textSecondary
+                                      : c.textTertiary,
+                                ),
                               ),
                             ),
                         ],
@@ -309,7 +320,9 @@ class _SessionCardState extends State<SessionCard> {
         child: ValueListenableBuilder<bool>(
           valueListenable: _hovered,
           child: cardContent,
-          builder: (_, hovered, child) => Container(
+          builder: (context, hovered, child) => AnimatedContainer(
+            duration: QingyaMotion.duration(context, QingyaMotion.micro),
+            curve: QingyaMotion.enterCurve,
             decoration: BoxDecoration(
               color: baseBg,
               gradient: gradient,
@@ -318,10 +331,33 @@ class _SessionCardState extends State<SessionCard> {
                 color: hovered ? hoverBorderColor : idleBorderColor,
                 width: widget.selected ? 1.4 : 1.0,
               ),
-              boxShadow: c.cardShadow,
+              boxShadow: hovered ? c.cardHoverShadow : c.cardShadow,
             ),
             clipBehavior: Clip.antiAlias,
-            child: child,
+            child: c.isDark
+                ? Stack(
+                    children: [
+                      child!,
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        top: 0,
+                        child: IgnorePointer(
+                          child: AnimatedContainer(
+                            duration: QingyaMotion.duration(
+                              context,
+                              QingyaMotion.micro,
+                            ),
+                            height: 1,
+                            color: hovered
+                                ? c.topHighlightHover
+                                : c.topHighlight,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : child,
           ),
         ),
       ),
@@ -345,22 +381,10 @@ class _SessionStateDotLabel extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Container(
-          width: 6.5,
-          height: 6.5,
-          decoration: BoxDecoration(
-            color: color.withValues(alpha: animate ? 0.96 : 0.88),
-            shape: BoxShape.circle,
-            boxShadow: animate
-                ? [
-                    BoxShadow(
-                      color: color.withValues(alpha: 0.42),
-                      blurRadius: 5,
-                      spreadRadius: 0.5,
-                    ),
-                  ]
-                : null,
-          ),
+        QingyaBreathingDot(
+          color: color,
+          size: 6.5,
+          breathing: animate,
         ),
         const SizedBox(width: 5.5),
         Text(

@@ -1,7 +1,9 @@
+import 'package:animations/animations.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../domain/models.dart';
+import 'qingya_motion.dart';
 
 /// 统一同心圆角阶梯（借鉴 oh-my-cpa 秩序：卡片 12px → 控件 8px → 标签/滑块 4px）。
 class QingyaRadius {
@@ -199,6 +201,39 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
   Color get topHighlight =>
       isDark ? Colors.white.withValues(alpha: 0.055) : Colors.transparent;
 
+  /// 桌面悬停时深色模式微提亮的顶部 1px 受光高光线。
+  Color get topHighlightHover =>
+      isDark ? Colors.white.withValues(alpha: 0.13) : Colors.transparent;
+
+  /// 卡片悬停态发丝边微提亮。
+  Color get cardHoverBorder => isDark
+      ? Color.lerp(hairline, Colors.white, 0.14)!
+      : Color.lerp(hairline, textPrimary, 0.14)!;
+
+  /// 卡片悬停态轻抬接触阴影（浅色模式柔和抬起，深色模式微加深收底）。
+  List<BoxShadow> get cardHoverShadow => isDark
+      ? const [
+          BoxShadow(
+            color: Color(0x4A000000),
+            blurRadius: 14,
+            spreadRadius: -2,
+            offset: Offset(0, 4),
+          ),
+        ]
+      : const [
+          BoxShadow(
+            color: Color(0x0B0E0E0F),
+            blurRadius: 4,
+            offset: Offset(0, 2),
+          ),
+          BoxShadow(
+            color: Color(0x130E0E0F),
+            blurRadius: 16,
+            spreadRadius: -4,
+            offset: Offset(0, 7),
+          ),
+        ];
+
   /// 选中态微提亮底色与抬起边线。
   Color get selectSurface => cardElevated;
   Color get selectBorder => isDark
@@ -252,6 +287,50 @@ class QingyaPalette extends ThemeExtension<QingyaPalette> {
     final t = sqrtRatio.clamp(0.0, 1.0);
     return Color.lerp(heatmapZero, primary, 0.24 + 0.76 * t)!;
   }
+
+  /// 轻芽活跃日历五阶生长色板（随三套主题预设与深浅模式自然联动）。
+  Color get sproutDormant => isDark
+      ? Color.lerp(card, textTertiary, 0.36)!
+      : Color.lerp(surfaceSubtle, border, 0.74)!;
+
+  Color get sproutGerminate => isDark
+      ? Color.lerp(card, done, 0.44)!
+      : Color.lerp(card, done, 0.42)!;
+
+  Color get sproutLeaf => isDark
+      ? Color.lerp(card, done, 0.74)!
+      : Color.lerp(card, done, 0.72)!;
+
+  Color get sproutTwinLeft => done;
+
+  Color get sproutTwinRight => isDark
+      ? Color.lerp(done, const Color(0xFF6EF5BA), 0.38)!
+      : Color.lerp(done, const Color(0xFF0A6648), 0.22)!;
+
+  Color get sproutStem => isDark
+      ? Color.lerp(card, done, 0.62)!
+      : Color.lerp(done, const Color(0xFF0F6B4E), 0.18)!;
+
+  Color get sproutBloomPetal =>
+      isDark ? const Color(0xFFFCD34D) : const Color(0xFFE08A0B);
+
+  Color get sproutBloomCore =>
+      isDark ? const Color(0xFFFFFBEB) : const Color(0xFFFFF7D6);
+
+  Color get sproutStreakBg => done.withValues(alpha: isDark ? 0.14 : 0.10);
+
+  Color get sproutStreakFg => isDark ? sproutTwinRight : done;
+
+  /// 工作节律昼夜四时段光色（月光 00–05 / 晨露 06–11 / 晴午 12–17 / 暮色 18–23）。
+  Color get circadianNight => agentPi;
+  Color get circadianMorning => done;
+  Color get circadianNoon => working;
+  Color get circadianEvening =>
+      isDark ? const Color(0xFF38BDF8) : agentOpencode;
+
+  Color get circadianTrack => isDark
+      ? Colors.white.withValues(alpha: 0.055)
+      : textPrimary.withValues(alpha: 0.065);
 
   /// 悬浮导航胶囊与抽屉浮层阴影。
   List<BoxShadow> get floatingShadow => isDark
@@ -1136,7 +1215,7 @@ class QingyaTheme {
   }
 }
 
-/// 轻柔侧滑淡入路由转场（避免生硬弹出，同时兼顾移动端跟手观感与桌面端干脆节奏）。
+/// 共享轴横向路由转场（基于官方 `animations` 库，清晰表达页面层级进退并尊重精简动效）。
 class _QingyaPageTransitionsBuilder extends PageTransitionsBuilder {
   const _QingyaPageTransitionsBuilder();
 
@@ -1148,22 +1227,13 @@ class _QingyaPageTransitionsBuilder extends PageTransitionsBuilder {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
-    if (route.isFirst || MediaQuery.disableAnimationsOf(context)) return child;
-    final curved = CurvedAnimation(
-      parent: animation,
-      curve: Curves.easeOutCubic,
-      reverseCurve: Curves.easeInCubic,
-    );
-    final slide = Tween<Offset>(
-      begin: const Offset(0.055, 0),
-      end: Offset.zero,
-    ).animate(curved);
-    return FadeTransition(
-      opacity: curved,
-      child: SlideTransition(
-        position: slide,
-        child: child,
-      ),
+    if (route.isFirst || QingyaMotion.isReduced(context)) return child;
+    return SharedAxisTransition(
+      animation: animation,
+      secondaryAnimation: secondaryAnimation,
+      transitionType: SharedAxisTransitionType.horizontal,
+      fillColor: Colors.transparent,
+      child: child,
     );
   }
 }

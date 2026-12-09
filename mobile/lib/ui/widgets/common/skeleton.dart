@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 
@@ -34,7 +35,7 @@ class _QingyaShimmerState extends State<QingyaShimmer>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final disableAnim = QingyaMotion.isReduced(context);
     if (disableAnim) {
       if (_controller.isAnimating) _controller.stop();
     } else if (!_controller.isAnimating) {
@@ -51,7 +52,7 @@ class _QingyaShimmerState extends State<QingyaShimmer>
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final disableAnim = QingyaMotion.isReduced(context);
     if (disableAnim) return widget.child;
 
     final base = c.surfaceSubtle;
@@ -506,8 +507,8 @@ class QingyaHomeSkeleton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final viewport = viewportOf(context);
-    final wide = viewport != QingyaViewport.compact;
-    final expanded = viewport == QingyaViewport.expanded;
+    final wide = viewport.isWide;
+    final expanded = viewport.isExpanded;
     final gap = wide ? 18.0 : 14.0;
 
     Widget statTile() => const _SkeletonCard(
@@ -1055,13 +1056,14 @@ class QingyaSproutGardenSkeleton extends StatelessWidget {
     return Align(
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 1200),
+        constraints: const BoxConstraints(maxWidth: kQingyaFluidMaxWidth),
         child: LayoutBuilder(
           builder: (context, constraints) {
             final availW = constraints.maxWidth;
             final splitDesktop = availW >= 880;
-            final horizontalPad =
-                splitDesktop ? 24.0 : (availW >= 600 ? 20.0 : 16.0);
+            final horizontalPad = availW >= 1800
+                ? 36.0
+                : (splitDesktop ? 28.0 : (availW >= 600 ? 20.0 : 16.0));
             return ListView(
               physics: const NeverScrollableScrollPhysics(),
               padding: EdgeInsets.fromLTRB(

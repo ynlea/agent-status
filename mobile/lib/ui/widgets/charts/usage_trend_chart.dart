@@ -5,6 +5,7 @@ import 'package:syncfusion_flutter_charts/charts.dart';
 
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 import '../common/dashboard_card.dart';
@@ -700,8 +701,7 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
     final showAvgBand =
         !isStacked && stats.avg > 0 && stats.peak > stats.avg * 1.08;
 
-    final disableAnim =
-        !_animateNext || MediaQuery.disableAnimationsOf(context);
+    final disableAnim = !_animateNext || QingyaMotion.isReduced(context);
     final areaAnimMs = disableAnim ? 0.0 : 360.0;
     final barAnimMs = disableAnim ? 0.0 : 340.0;
 
@@ -937,7 +937,7 @@ class _ChartStyleIconToggle extends StatelessWidget {
                   if (style != value) onChanged(style);
                 },
                 child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 160),
+                  duration: QingyaMotion.duration(context, QingyaMotion.fast),
                   width: 28,
                   height: 26,
                   decoration: BoxDecoration(
@@ -1279,8 +1279,7 @@ class _MiniTrendChartState extends State<MiniTrendChart> {
       },
     );
 
-    final disableAnim =
-        !_animateNext || MediaQuery.disableAnimationsOf(context);
+    final disableAnim = !_animateNext || QingyaMotion.isReduced(context);
     return SizedBox(
       height: widget.height,
       child: SfCartesianChart(

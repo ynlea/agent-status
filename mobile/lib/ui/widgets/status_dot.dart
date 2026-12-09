@@ -1,13 +1,20 @@
 import 'package:flutter/material.dart';
 
 import '../../domain/models.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 
 class StatusDot extends StatelessWidget {
-  const StatusDot({super.key, required this.state, this.size = 10});
+  const StatusDot({
+    super.key,
+    required this.state,
+    this.size = 10,
+    this.animate = true,
+  });
 
   final SessionState state;
   final double size;
+  final bool animate;
 
   @override
   Widget build(BuildContext context) {
@@ -18,10 +25,12 @@ class StatusDot extends StatelessWidget {
       SessionState.done => c.done,
       SessionState.idle => c.idle,
     };
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+    final shouldBreathe = animate &&
+        (state == SessionState.confirm || state == SessionState.working);
+    return QingyaBreathingDot(
+      color: color,
+      size: size,
+      breathing: shouldBreathe,
     );
   }
 }

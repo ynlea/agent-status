@@ -10,6 +10,7 @@ import '../../../data/repo/usage_insight_repository.dart';
 import '../../../data/repo/usage_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../pages/session_detail_page.dart';
 import '../../shell/responsive_layout.dart';
@@ -95,6 +96,7 @@ class UsageInsightDrawerContent extends ConsumerStatefulWidget {
 class _UsageInsightDrawerContentState
     extends ConsumerState<UsageInsightDrawerContent> {
   late UsageInsightRequest _req = widget.initialRequest;
+  bool _reverseDay = false;
 
   @override
   void didUpdateWidget(covariant UsageInsightDrawerContent oldWidget) {
@@ -149,6 +151,7 @@ class _UsageInsightDrawerContentState
     final today = DateTime(now.year, now.month, now.day);
     if (next.isAfter(today)) return;
     setState(() {
+      _reverseDay = deltaDays < 0;
       _req = _req.copyWith(key: _fmtLocalDay(next));
     });
   }
@@ -330,48 +333,57 @@ class _UsageInsightDrawerContentState
 
         // 主内容区
         Expanded(
-          child: asyncData.when(
-            loading: () => const _InsightLoadingBody(),
-            error: (err, _) => Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.cloud_off_rounded,
-                      size: 32,
-                      color: c.textTertiary,
+          child: QingyaSharedAxisSwitcher(
+            reverse: _reverseDay,
+            fillAvailableSpace: true,
+            child: KeyedSubtree(
+              key: ValueKey(
+                'insight-${_req.kind}-${_req.key}-${asyncData.isLoading ? 'loading' : (asyncData.hasError ? 'error' : 'data')}',
+              ),
+              child: asyncData.when(
+                loading: () => const _InsightLoadingBody(),
+                error: (err, _) => Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.cloud_off_rounded,
+                          size: 32,
+                          color: c.textTertiary,
+                        ),
+                        const SizedBox(height: 10),
+                        Text(
+                          '加载详情失败',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: c.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '$err',
+                          textAlign: TextAlign.center,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12, color: c.textTertiary),
+                        ),
+                        const SizedBox(height: 14),
+                        OutlinedButton.icon(
+                          onPressed: () =>
+                              ref.invalidate(usageInsightProvider(_req)),
+                          icon: const Icon(Icons.refresh_rounded, size: 16),
+                          label: const Text('重试'),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 10),
-                    Text(
-                      '加载详情失败',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: c.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      '$err',
-                      textAlign: TextAlign.center,
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, color: c.textTertiary),
-                    ),
-                    const SizedBox(height: 14),
-                    OutlinedButton.icon(
-                      onPressed: () =>
-                          ref.invalidate(usageInsightProvider(_req)),
-                      icon: const Icon(Icons.refresh_rounded, size: 16),
-                      label: const Text('重试'),
-                    ),
-                  ],
+                  ),
                 ),
+                data: (d) => _buildBody(context, d),
               ),
             ),
-            data: (d) => _buildBody(context, d),
           ),
         ),
 

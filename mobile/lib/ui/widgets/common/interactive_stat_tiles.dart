@@ -1,13 +1,15 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:motor/motor.dart';
 
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../empty_state.dart';
 import 'glass_surface.dart';
 import 'skeleton.dart';
 
-/// 同步微滚动数字：数值变化时轻盈竖向滑动过渡，避免生硬闪烁。
+/// 同步微滚动数字：数值变化时轻盈竖向滑动过渡，严格保持等宽数字对齐不抖动。
 class QingyaRollingText extends StatelessWidget {
   const QingyaRollingText({
     super.key,
@@ -22,43 +24,57 @@ class QingyaRollingText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (MediaQuery.disableAnimationsOf(context)) {
+    final tabularStyle = style.fontFeatures == null
+        ? style.copyWith(fontFeatures: kTabularFigures)
+        : style;
+
+    if (QingyaMotion.isReduced(context)) {
       return Text(
         text,
         maxLines: 1,
         textAlign: textAlign,
-        style: style,
+        style: tabularStyle,
       );
     }
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 220),
-      switchInCurve: Curves.easeOutCubic,
-      switchOutCurve: Curves.easeInCubic,
-      layoutBuilder: (currentChild, previousChildren) {
-        return Stack(
-          alignment: Alignment.centerLeft,
-          children: [
-            ...previousChildren,
-            if (currentChild != null) currentChild,
-          ],
-        );
-      },
-      transitionBuilder: (child, animation) {
-        final offset = Tween<Offset>(
-          begin: const Offset(0, 0.22),
-          end: Offset.zero,
-        ).animate(animation);
-        return FadeTransition(
-          opacity: animation,
-          child: SlideTransition(position: offset, child: child),
-        );
-      },
-      child: Text(
-        text,
-        key: ValueKey(text),
-        maxLines: 1,
-        textAlign: textAlign,
-        style: style,
+
+    final align = switch (textAlign) {
+      TextAlign.right || TextAlign.end => Alignment.centerRight,
+      TextAlign.center => Alignment.center,
+      _ => Alignment.centerLeft,
+    };
+
+    return ClipRect(
+      child: AnimatedSwitcher(
+        duration: QingyaMotion.standard,
+        switchInCurve: QingyaMotion.enterCurve,
+        switchOutCurve: QingyaMotion.exitCurve,
+        layoutBuilder: (currentChild, previousChildren) {
+          return Stack(
+            alignment: align,
+            children: [
+              ...previousChildren,
+              if (currentChild != null) currentChild,
+            ],
+          );
+        },
+        transitionBuilder: (child, animation) {
+          final isIncoming = child.key == ValueKey(text);
+          final offset = Tween<Offset>(
+            begin: Offset(0, isIncoming ? 0.30 : -0.30),
+            end: Offset.zero,
+          ).animate(animation);
+          return FadeTransition(
+            opacity: animation,
+            child: SlideTransition(position: offset, child: child),
+          );
+        },
+        child: Text(
+          text,
+          key: ValueKey(text),
+          maxLines: 1,
+          textAlign: textAlign,
+          style: tabularStyle,
+        ),
       ),
     );
   }
@@ -104,6 +120,7 @@ class _QingyaSparklineState extends State<QingyaSparkline> {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final reducedMotion = QingyaMotion.isReduced(context);
     final strokeColor = widget.color ?? c.primary;
     final hasData =
         widget.values.isNotEmpty && widget.values.any((v) => v > 0);
@@ -147,15 +164,35 @@ class _QingyaSparklineState extends State<QingyaSparkline> {
                       clipBehavior: Clip.none,
                       children: [
                         Positioned.fill(
-                          child: CustomPaint(
-                            painter: _SparklinePainter(
-                              values: widget.values,
-                              color: strokeColor,
-                              trackColor: c.divider,
-                              activeIndex: idx,
-                              dotRingColor: c.card,
-                            ),
-                          ),
+                          child: reducedMotion
+                              ? CustomPaint(
+                                  painter: _SparklinePainter(
+                                    values: widget.values,
+                                    color: strokeColor,
+                                    trackColor: c.divider,
+                                    activeIndex: idx,
+                                    dotRingColor: c.card,
+                                    reveal: 1.0,
+                                  ),
+                                )
+                              : SingleMotionBuilder(
+                                  motion: QingyaMotion.springSmooth,
+                                  from: 0.0,
+                                  value: 1.0,
+                                  active: !reducedMotion,
+                                  builder: (context, reveal, _) {
+                                    return CustomPaint(
+                                      painter: _SparklinePainter(
+                                        values: widget.values,
+                                        color: strokeColor,
+                                        trackColor: c.divider,
+                                        activeIndex: idx,
+                                        dotRingColor: c.card,
+                                        reveal: reveal.clamp(0.0, 1.0),
+                                      ),
+                                    );
+                                  },
+                                ),
                         ),
                         if (idx != null && activeVal != null)
                           Positioned(
@@ -217,6 +254,7 @@ class _SparklinePainter extends CustomPainter {
     required this.trackColor,
     required this.activeIndex,
     required this.dotRingColor,
+    required this.reveal,
   });
 
   final List<double> values;
@@ -224,6 +262,7 @@ class _SparklinePainter extends CustomPainter {
   final Color trackColor;
   final int? activeIndex;
   final Color dotRingColor;
+  final double reveal;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -262,6 +301,14 @@ class _SparklinePainter extends CustomPainter {
       ..lineTo(pts.first.dx, size.height)
       ..close();
 
+    final clippedReveal = reveal < 0.999;
+    if (clippedReveal) {
+      canvas.save();
+      canvas.clipRect(
+        Rect.fromLTWH(0, 0, size.width * reveal.clamp(0.0, 1.0), size.height),
+      );
+    }
+
     final fillPaint = Paint()
       ..shader = LinearGradient(
         begin: Alignment.topCenter,
@@ -280,6 +327,10 @@ class _SparklinePainter extends CustomPainter {
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
     canvas.drawPath(linePath, strokePaint);
+
+    if (clippedReveal) {
+      canvas.restore();
+    }
 
     if (activeIndex != null && activeIndex! < pts.length) {
       final pt = pts[activeIndex!];
@@ -300,7 +351,8 @@ class _SparklinePainter extends CustomPainter {
   bool shouldRepaint(covariant _SparklinePainter oldDelegate) {
     return oldDelegate.values != values ||
         oldDelegate.color != color ||
-        oldDelegate.activeIndex != activeIndex;
+        oldDelegate.activeIndex != activeIndex ||
+        oldDelegate.reveal != reveal;
   }
 }
 
@@ -369,11 +421,12 @@ class InteractiveStatTiles<T> extends StatelessWidget {
       builder: (context, constraints) {
         final availW = constraints.maxWidth;
         final horizontal = availW >= 620 || tiles.length <= 2;
+        final spacious = availW >= 1500;
         final rowHeight = hasAnySparkline
-            ? (horizontal ? 148.0 : 138.0)
+            ? (spacious ? 158.0 : (horizontal ? 148.0 : 138.0))
             : (hasAnySubtext
-                ? (horizontal ? 114.0 : 106.0)
-                : (horizontal ? 96.0 : 92.0));
+                ? (spacious ? 122.0 : (horizontal ? 114.0 : 106.0))
+                : (spacious ? 104.0 : (horizontal ? 96.0 : 92.0)));
 
         Widget buildTile(InteractiveStatTileData<T> tile) {
           final isSelectable = onSelect != null || tile.onTap != null;
@@ -388,6 +441,7 @@ class InteractiveStatTiles<T> extends StatelessWidget {
             reserveSubtext: hasAnySubtext,
             reserveSparkline: hasAnySparkline,
             compact: !horizontal || availW < 760,
+            spacious: spacious,
             onTap: () {
               tile.onTap?.call();
               onSelect?.call(tile.id);
@@ -402,7 +456,7 @@ class InteractiveStatTiles<T> extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 for (var i = 0; i < tiles.length; i++) ...[
-                  if (i > 0) const SizedBox(width: 12),
+                  if (i > 0) SizedBox(width: spacious ? 16 : 12),
                   Expanded(child: buildTile(tiles[i])),
                 ],
               ],
@@ -437,7 +491,7 @@ class InteractiveStatTiles<T> extends StatelessWidget {
   }
 }
 
-class _StatTileCard<T> extends StatelessWidget {
+class _StatTileCard<T> extends StatefulWidget {
   const _StatTileCard({
     required this.tile,
     required this.selectable,
@@ -446,6 +500,7 @@ class _StatTileCard<T> extends StatelessWidget {
     required this.reserveSubtext,
     required this.reserveSparkline,
     required this.compact,
+    required this.spacious,
     required this.onTap,
   });
 
@@ -456,11 +511,42 @@ class _StatTileCard<T> extends StatelessWidget {
   final bool reserveSubtext;
   final bool reserveSparkline;
   final bool compact;
+  final bool spacious;
   final VoidCallback onTap;
+
+  @override
+  State<_StatTileCard<T>> createState() => _StatTileCardState<T>();
+}
+
+class _StatTileCardState<T> extends State<_StatTileCard<T>> {
+  final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
+
+  @override
+  void dispose() {
+    _hovered.dispose();
+    super.dispose();
+  }
+
+  void _setHovered(bool next) {
+    if (_hovered.value == next) return;
+    if (next) {
+      final scrollable = Scrollable.maybeOf(context);
+      if (scrollable != null &&
+          scrollable.position.isScrollingNotifier.value) {
+        return;
+      }
+    }
+    _hovered.value = next;
+  }
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final tile = widget.tile;
+    final selected = widget.selected;
+    final dimmed = widget.dimmed;
+    final compact = widget.compact;
+    final spacious = widget.spacious;
     final accent = tile.accent ?? c.primary;
     final deltaColor = tile.deltaTrend > 0
         ? c.trendUp
@@ -519,7 +605,7 @@ class _StatTileCard<T> extends StatelessWidget {
           ),
           // 锁定基线的大数字 + 内联环比
           SizedBox(
-            height: compact ? 30 : 34,
+            height: compact ? 30 : (spacious ? 36 : 34),
             child: Align(
               alignment: Alignment.centerLeft,
               child: FittedBox(
@@ -533,7 +619,7 @@ class _StatTileCard<T> extends StatelessWidget {
                     QingyaRollingText(
                       text: tile.value,
                       style: TextStyle(
-                        fontSize: compact ? 22 : 26,
+                        fontSize: compact ? 22 : (spacious ? 28 : 26),
                         fontWeight: FontWeight.w700,
                         color: tile.valueColor ?? c.textPrimary,
                         height: 1.08,
@@ -560,7 +646,7 @@ class _StatTileCard<T> extends StatelessWidget {
             ),
           ),
           // 固定高度副说明槽（保证下方迷你折线同一基线起步）
-          if (reserveSubtext)
+          if (widget.reserveSubtext)
             SizedBox(
               height: 17,
               child: Align(
@@ -580,7 +666,7 @@ class _StatTileCard<T> extends StatelessWidget {
               ),
             ),
           // 迷你折线微图
-          if (reserveSparkline)
+          if (widget.reserveSparkline)
             Padding(
               padding: const EdgeInsets.only(top: 4),
               child: tile.sparkline != null
@@ -588,81 +674,103 @@ class _StatTileCard<T> extends StatelessWidget {
                       values: tile.sparkline!,
                       labels: tile.sparklineLabels,
                       color: accent,
-                      height: 30,
+                      height: spacious ? 38 : 30,
                       valueFormatter: tile.sparklineFormatter,
                     )
-                  : const SizedBox(height: 30),
+                  : SizedBox(height: spacious ? 38 : 30),
             ),
         ],
       ),
     );
 
-    final card = AnimatedContainer(
-      duration: const Duration(milliseconds: 180),
-      curve: Curves.easeOutCubic,
-      decoration: BoxDecoration(
-        color: selected ? c.selectSurface : c.card,
-        borderRadius: BorderRadius.circular(QingyaRadius.md),
-        border: Border.all(
-          color: selected ? c.selectBorder : c.hairline,
-          width: 1.0,
-        ),
-        boxShadow: selected ? c.selectedShadow : c.cardShadow,
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          AnimatedOpacity(
-            duration: const Duration(milliseconds: 160),
-            opacity: dimmed ? 0.76 : 1.0,
-            child: selectable
-                ? Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      hoverColor: c.surfaceSubtle.withValues(alpha: 0.45),
-                      onTap: onTap,
-                      child: inner,
-                    ),
-                  )
-                : inner,
-          ),
-          if (c.isDark)
-            Positioned(
-              left: 0,
-              right: 0,
-              top: 0,
-              child: IgnorePointer(
-                child: Container(
-                  height: 1,
-                  color: selected
-                      ? Colors.white.withValues(alpha: 0.10)
-                      : c.topHighlight,
-                ),
+    final contentChild = AnimatedOpacity(
+      duration: QingyaMotion.duration(context, QingyaMotion.fast),
+      opacity: dimmed ? 0.76 : 1.0,
+      child: widget.selectable
+          ? Material(
+              color: Colors.transparent,
+              child: InkWell(
+                hoverColor: c.surfaceSubtle.withValues(alpha: 0.35),
+                onTap: widget.onTap,
+                child: inner,
               ),
+            )
+          : inner,
+    );
+
+    final card = MouseRegion(
+      onEnter: (_) => _setHovered(true),
+      onExit: (_) => _setHovered(false),
+      child: ValueListenableBuilder<bool>(
+        valueListenable: _hovered,
+        child: contentChild,
+        builder: (context, hovered, child) {
+          final borderColor = selected
+              ? c.selectBorder
+              : (hovered ? c.cardHoverBorder : c.hairline);
+          final shadow = selected
+              ? c.selectedShadow
+              : (hovered ? c.cardHoverShadow : c.cardShadow);
+          return AnimatedContainer(
+            duration: QingyaMotion.duration(context, QingyaMotion.fast),
+            curve: QingyaMotion.enterCurve,
+            decoration: BoxDecoration(
+              color: selected ? c.selectSurface : c.card,
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
+              border: Border.all(
+                color: borderColor,
+                width: 1.0,
+              ),
+              boxShadow: shadow,
             ),
-          if (selected)
-            Positioned(
-              left: 14,
-              right: 14,
-              bottom: 0,
-              child: IgnorePointer(
-                child: Container(
-                  height: 2,
-                  decoration: BoxDecoration(
-                    color: accent,
-                    borderRadius: const BorderRadius.vertical(
-                      top: Radius.circular(2),
+            clipBehavior: Clip.antiAlias,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                child!,
+                if (c.isDark)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    top: 0,
+                    child: IgnorePointer(
+                      child: AnimatedContainer(
+                        duration:
+                            QingyaMotion.duration(context, QingyaMotion.micro),
+                        height: 1,
+                        color: selected || hovered
+                            ? c.topHighlightHover
+                            : c.topHighlight,
+                      ),
                     ),
                   ),
-                ),
-              ),
+                if (selected)
+                  Positioned(
+                    left: 14,
+                    right: 14,
+                    bottom: 0,
+                    child: IgnorePointer(
+                      child: Container(
+                        height: 2,
+                        decoration: BoxDecoration(
+                          color: accent,
+                          borderRadius: const BorderRadius.vertical(
+                            top: Radius.circular(2),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
-        ],
+          );
+        },
       ),
     );
 
-    return selectable ? QingyaTapScale(onTap: onTap, child: card) : card;
+    return widget.selectable
+        ? QingyaTapScale(onTap: widget.onTap, child: card)
+        : card;
   }
 }
 
@@ -715,10 +823,9 @@ class ChartSurface extends StatelessWidget {
     return SizedBox(
       height: height,
       width: double.infinity,
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 220),
-        switchInCurve: Curves.easeOutCubic,
-        switchOutCurve: Curves.easeInCubic,
+      child: QingyaFadeThroughSwitcher(
+        duration: QingyaMotion.standard,
+        alignment: Alignment.center,
         child: content,
       ),
     );
@@ -756,8 +863,8 @@ class ActiveFilterStrip extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.qingya;
     return AnimatedSize(
-      duration: const Duration(milliseconds: 180),
-      curve: Curves.easeOutCubic,
+      duration: QingyaMotion.duration(context, QingyaMotion.fast),
+      curve: QingyaMotion.enterCurve,
       child: chips.isEmpty
           ? const SizedBox.shrink()
           : Padding(

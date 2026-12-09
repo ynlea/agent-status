@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:motor/motor.dart';
 
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/desktop/island_controller.dart';
@@ -10,9 +11,11 @@ import '../../data/desktop/island_models.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
 import '../../domain/sprout_growth.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../widgets/common/agent_icon.dart';
 import '../widgets/common/brand_mark.dart';
+import '../widgets/common/glass_surface.dart';
 import '../widgets/common/qingya_sprout.dart';
 
 const _islandBg = Color(0xF50B0C0F);
@@ -95,7 +98,7 @@ class _IslandSurfaceState extends State<IslandSurface>
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (widget.standalone && _enter.value < 1 && !_enter.isAnimating) {
-      if (MediaQuery.disableAnimationsOf(context)) {
+      if (QingyaMotion.isReduced(context)) {
         _enter.value = 1;
       } else {
         unawaited(_enter.forward(from: 0));
@@ -112,7 +115,7 @@ class _IslandSurfaceState extends State<IslandSurface>
     if (widget.standalone &&
         !oldWidget.standalone &&
         widget.viewModel.isVisible) {
-      if (MediaQuery.disableAnimationsOf(context)) {
+      if (QingyaMotion.isReduced(context)) {
         _enter.value = 1;
       } else {
         unawaited(_enter.forward(from: 0));
@@ -162,16 +165,22 @@ class _IslandSurfaceState extends State<IslandSurface>
     };
   }
 
+  Motion _morphMotion(IslandPhase from, IslandPhase to) {
+    final expanding = _isExpanding(from, to);
+    final duration = _morphDuration(from, to);
+    return expanding
+        ? CupertinoMotion.smooth(duration: duration, snapToEnd: true)
+        : CupertinoMotion.snappy(duration: duration, snapToEnd: true);
+  }
+
   @override
   Widget build(BuildContext context) {
     final viewModel = widget.viewModel;
     if (!viewModel.isVisible) return const SizedBox.shrink();
 
     final size = _visualSize(viewModel);
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
-    final duration = disableAnim
-        ? Duration.zero
-        : _morphDuration(_lastPhase, viewModel.phase);
+    final disableAnim = QingyaMotion.isReduced(context);
+    final morphMotion = _morphMotion(_lastPhase, viewModel.phase);
 
     return Align(
       alignment: Alignment.topCenter,
@@ -184,21 +193,14 @@ class _IslandSurfaceState extends State<IslandSurface>
           child: GestureDetector(
             behavior: HitTestBehavior.deferToChild,
             onTap: widget.onTap,
-            child: AnimatedContainer(
-              duration: duration,
-              curve: Curves.easeOutCubic,
-              width: widget.fillHost ? double.infinity : size.$1,
-              height: size.$2,
-              alignment: Alignment.topCenter,
-              clipBehavior: Clip.none,
-              child: AnimatedSwitcher(
-                duration: disableAnim
-                    ? Duration.zero
-                    : const Duration(milliseconds: 150),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
-                transitionBuilder: (child, anim) =>
-                    FadeTransition(opacity: anim, child: child),
+            child: MotionBuilder<Size>(
+              motion: morphMotion,
+              value: Size(size.$1, size.$2),
+              converter: const SizeMotionConverter(),
+              active: !disableAnim,
+              child: QingyaFadeThroughSwitcher(
+                duration: QingyaMotion.fast,
+                alignment: Alignment.topCenter,
                 child: KeyedSubtree(
                   key: ValueKey(
                     '${viewModel.phase.name}_'
@@ -215,6 +217,17 @@ class _IslandSurfaceState extends State<IslandSurface>
                   ),
                 ),
               ),
+              builder: (context, animatedSize, child) {
+                return Container(
+                  width: widget.fillHost
+                      ? double.infinity
+                      : math.max(kIslandStripWidth, animatedSize.width),
+                  height: math.max(kIslandStripHeight, animatedSize.height),
+                  alignment: Alignment.topCenter,
+                  clipBehavior: Clip.none,
+                  child: child,
+                );
+              },
             ),
           ),
         ),
@@ -668,7 +681,7 @@ class _AnnouncementCardState extends State<_AnnouncementCard>
     _marquee.stop();
     _countdown.stop();
     const totalMs = kIslandAnnounceSeconds * 1000;
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final disableAnim = QingyaMotion.isReduced(context);
     _countdown.duration = const Duration(milliseconds: totalMs);
     if (disableAnim) {
       _countdown.value = 0;
@@ -1419,14 +1432,15 @@ class _SegmentTab extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Expanded(
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
+      child: QingyaTapScale(
         onTap: onTap,
-        child: AnimatedContainer(
-          duration: MediaQuery.disableAnimationsOf(context)
-              ? Duration.zero
-              : const Duration(milliseconds: 140),
-          curve: Curves.easeOutCubic,
+        pressedScale: 0.96,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: QingyaMotion.duration(context, QingyaMotion.fast),
+            curve: QingyaMotion.enterCurve,
           padding: const EdgeInsets.symmetric(vertical: 4.5),
           decoration: BoxDecoration(
             color: selected ? _islandHighlight : Colors.transparent,
@@ -1460,6 +1474,7 @@ class _SegmentTab extends StatelessWidget {
                 ),
               ),
             ],
+          ),
           ),
         ),
       ),
@@ -1577,7 +1592,7 @@ class _BreathingMicroDotState extends State<_BreathingMicroDot>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (MediaQuery.disableAnimationsOf(context)) {
+    if (QingyaMotion.isReduced(context)) {
       if (_ctrl.isAnimating) _ctrl.stop();
       _ctrl.value = 0.6;
     } else if (!_ctrl.isAnimating) {
@@ -1671,7 +1686,7 @@ class _ObsidianShellState extends State<_ObsidianShell>
 
   void _syncPulse() {
     final shouldPulse =
-        widget.pulse && !MediaQuery.disableAnimationsOf(context);
+        widget.pulse && !QingyaMotion.isReduced(context);
     if (shouldPulse && _pulse == null) {
       _pulse = AnimationController(
         vsync: this,

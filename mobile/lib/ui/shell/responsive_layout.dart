@@ -1,7 +1,17 @@
+import 'dart:math' as math;
+
+import 'package:animations/animations.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
+
+/// 桌面宽屏/超宽屏统一流式最大版心宽度（2560×1440 下几乎铺满主内容区并保持精致边距）。
+const double kQingyaFluidMaxWidth = 2240.0;
+
+/// 超宽屏桌面双栏设置工作区最大宽度。
+const double kQingyaSettingsSplitMaxWidth = 1680.0;
 
 /// 响应式视口形态（按宽度断点自动适配）。
 enum QingyaViewport {
@@ -11,12 +21,24 @@ enum QingyaViewport {
   /// `720 ~ 1079`：窄窗桌面 / 平板（紧凑图标轨 + 卡片列表优先，杜绝挤压）
   medium,
 
-  /// `>= 1080`：标准桌面宽屏（可折叠侧栏 + 宽裕数据表 + 毛玻璃右侧抽屉）
+  /// `1080 ~ 1679`：标准桌面宽屏（可折叠侧栏 + 宽裕数据表 + 毛玻璃右侧抽屉）
   expanded,
+
+  /// `>= 1680`：大屏 / 2K / 超宽屏（流式全景版心 + 高密度多列矩阵 + 宽幅抽屉）
+  ultraWide,
+}
+
+extension QingyaViewportX on QingyaViewport {
+  bool get isCompact => this == QingyaViewport.compact;
+  bool get isWide => this != QingyaViewport.compact;
+  bool get isExpanded =>
+      this == QingyaViewport.expanded || this == QingyaViewport.ultraWide;
+  bool get isUltraWide => this == QingyaViewport.ultraWide;
 }
 
 QingyaViewport viewportOf(BuildContext context) {
   final width = MediaQuery.sizeOf(context).width;
+  if (width >= 1680) return QingyaViewport.ultraWide;
   if (width >= 1080) return QingyaViewport.expanded;
   if (width >= 720) return QingyaViewport.medium;
   return QingyaViewport.compact;
@@ -24,6 +46,34 @@ QingyaViewport viewportOf(BuildContext context) {
 
 bool isWideLayout(BuildContext context) =>
     MediaQuery.sizeOf(context).width >= 720;
+
+bool isExpandedLayout(BuildContext context) =>
+    MediaQuery.sizeOf(context).width >= 1080;
+
+bool isUltraWideLayout(BuildContext context) =>
+    MediaQuery.sizeOf(context).width >= 1680;
+
+/// 按屏幕宽度自适应页面左右留白：手机 16、标准桌面 24、1080p/2K 大屏 30~36。
+double qingyaHorizontalPadding(BuildContext context) {
+  final width = MediaQuery.sizeOf(context).width;
+  if (width >= 2100) return 36.0;
+  if (width >= 1680) return 30.0;
+  if (width >= 720) return 24.0;
+  return 16.0;
+}
+
+/// 根据可用宽度动态计算等宽卡片列数，避免大屏下卡片被硬截断在 3 列造成过宽拉伸。
+int qingyaGridColumns(
+  double availableWidth, {
+  double minCardWidth = 340,
+  int maxColumns = 5,
+  double gap = 12,
+}) {
+  if (availableWidth <= 0) return 1;
+  return ((availableWidth + gap) / (minCardWidth + gap))
+      .floor()
+      .clamp(1, maxColumns);
+}
 
 /// 桌面端侧栏折叠状态作用域：由 MainShell 注入，供页面顶栏渲染收起/展开面包屑按钮。
 class QingyaSidebarScope extends InheritedWidget {
@@ -167,7 +217,7 @@ Future<T?> showQingyaDetailDrawer<T>(
     return Future<T?>.value(null);
   }
 
-  final disableAnim = MediaQuery.disableAnimationsOf(context);
+  final disableAnim = QingyaMotion.isReduced(context);
 
   return showGeneralDialog<T>(
     context: context,
@@ -176,10 +226,15 @@ Future<T?> showQingyaDetailDrawer<T>(
     barrierLabel: '关闭详情',
     barrierColor: Colors.black.withValues(alpha: 0.28),
     transitionDuration:
-        disableAnim ? Duration.zero : const Duration(milliseconds: 220),
+        disableAnim ? Duration.zero : QingyaMotion.standard,
     pageBuilder: (ctx, _, __) {
       final maxW = MediaQuery.sizeOf(ctx).width;
-      final effectiveWidth = width.clamp(420.0, maxW * 0.88).toDouble();
+      final scaledWidth = maxW >= 2200
+          ? math.max(width, math.min(width * 1.32, 1080.0))
+          : (maxW >= 1760
+              ? math.max(width, math.min(width * 1.18, 960.0))
+              : width);
+      final effectiveWidth = scaledWidth.clamp(420.0, maxW * 0.88).toDouble();
       return Align(
         alignment: Alignment.centerRight,
         child: _StackedDrawerHost(
@@ -224,9 +279,11 @@ class _StackedDrawerHost extends StatefulWidget {
 
 class _StackedDrawerHostState extends State<_StackedDrawerHost> {
   late final List<QingyaDrawerEntry> _stack = [widget.initialEntry];
+  bool _reversing = false;
 
   void _push({required String title, required Widget child}) {
     setState(() {
+      _reversing = false;
       _stack.add(QingyaDrawerEntry(title: title, child: child));
     });
   }
@@ -236,12 +293,16 @@ class _StackedDrawerHostState extends State<_StackedDrawerHost> {
       widget.onClose();
       return;
     }
-    setState(() => _stack.removeLast());
+    setState(() {
+      _reversing = true;
+      _stack.removeLast();
+    });
   }
 
   void _popToIndex(int index) {
     if (index < 0 || index >= _stack.length - 1) return;
     setState(() {
+      _reversing = true;
       _stack.removeRange(index + 1, _stack.length);
     });
   }
@@ -374,10 +435,11 @@ class _StackedDrawerHostState extends State<_StackedDrawerHost> {
                       ),
                     ),
                   Expanded(
-                    child: AnimatedSwitcher(
-                      duration: MediaQuery.disableAnimationsOf(context)
-                          ? Duration.zero
-                          : const Duration(milliseconds: 160),
+                    child: QingyaSharedAxisSwitcher(
+                      transitionType: SharedAxisTransitionType.horizontal,
+                      reverse: _reversing,
+                      duration: QingyaMotion.standard,
+                      fillAvailableSpace: true,
                       child: KeyedSubtree(
                         key: ValueKey(
                           'drawer-layer-${_stack.length}-${_stack.last.title}',

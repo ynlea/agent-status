@@ -7,11 +7,13 @@ import 'package:go_router/go_router.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../domain/agent_meta.dart';
 import '../../domain/models.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import 'common/agent_icon.dart';
 import 'common/dashboard_card.dart';
 import 'common/glass_surface.dart';
+import 'common/interactive_stat_tiles.dart';
 
 /// 跳转到独立的订阅额度页（桌面端走侧栏分支，手机端推入顶层页）。
 void navigateToQuotas(BuildContext context) {
@@ -250,6 +252,7 @@ class AgentQuotaTile extends StatefulWidget {
 
 class _AgentQuotaTileState extends State<AgentQuotaTile> {
   bool _showIdle = false;
+  bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
@@ -262,23 +265,31 @@ class _AgentQuotaTileState extends State<AgentQuotaTile> {
     final shownBuckets = _showIdle ? snap.buckets : activeBuckets;
     final machines = widget.merged.machineNames;
 
-    return Material(
-      color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.55 : 0.7),
-      borderRadius: BorderRadius.circular(QingyaRadius.sm),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: QingyaTapScale(
         onTap: widget.onTap,
-        child: Container(
-          padding: const EdgeInsets.all(13),
-          decoration: BoxDecoration(
+        pressedScale: 0.985,
+        child: Material(
+          color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.55 : 0.7),
+          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          child: InkWell(
             borderRadius: BorderRadius.circular(QingyaRadius.sm),
-            border: Border.all(
-              color: snap.isAuthExpired
-                  ? c.confirm.withValues(alpha: 0.45)
-                  : c.hairline,
-            ),
-          ),
-          child: Column(
+            onTap: widget.onTap,
+            child: AnimatedContainer(
+              duration: QingyaMotion.duration(context, QingyaMotion.micro),
+              curve: QingyaMotion.enterCurve,
+              padding: const EdgeInsets.all(13),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                border: Border.all(
+                  color: snap.isAuthExpired
+                      ? c.confirm.withValues(alpha: 0.45)
+                      : (_hovered ? c.cardHoverBorder : c.hairline),
+                ),
+              ),
+              child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(
@@ -434,6 +445,8 @@ class _AgentQuotaTileState extends State<AgentQuotaTile> {
           ),
         ),
       ),
+    ),
+      ),
     );
   }
 }
@@ -494,8 +507,11 @@ class _QuotaBucketBar extends StatelessWidget {
                 ),
               ],
               const SizedBox(width: 8),
-              Text(
-                rem != null ? '${rem.toStringAsFixed(rem % 1 == 0 ? 0 : 1)}%' : '—',
+              QingyaRollingText(
+                text: rem != null
+                    ? '${rem.toStringAsFixed(rem % 1 == 0 ? 0 : 1)}%'
+                    : '—',
+                textAlign: TextAlign.right,
                 style: qingyaMonoStyle(
                   size: 12,
                   weight: FontWeight.w700,
@@ -508,28 +524,18 @@ class _QuotaBucketBar extends StatelessWidget {
           LayoutBuilder(
             builder: (context, constraints) {
               final w = constraints.maxWidth;
-              final fillW = rem != null ? (w * (rem / 100)).clamp(0.0, w) : 0.0;
+              final fraction = rem != null ? (rem / 100.0).clamp(0.0, 1.0) : 0.0;
               return SizedBox(
                 height: 6,
                 child: Stack(
                   clipBehavior: Clip.none,
                   children: [
-                    Container(
-                      width: w,
-                      height: 6,
-                      decoration: BoxDecoration(
-                        color: c.divider,
-                        borderRadius: BorderRadius.circular(QingyaRadius.pill),
-                      ),
-                    ),
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 360),
-                      curve: Curves.easeOutCubic,
-                      width: fillW,
-                      height: 6,
-                      decoration: BoxDecoration(
+                    Positioned.fill(
+                      child: QingyaProgressBar(
+                        value: fraction,
                         color: barColor,
-                        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                        trackColor: c.divider,
+                        height: 6,
                       ),
                     ),
                     // 匀速消耗参考刻度线：当前剩余低于该刻度线意味着消耗偏快。

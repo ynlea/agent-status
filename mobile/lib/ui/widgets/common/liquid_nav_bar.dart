@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:motor/motor.dart';
 
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 
 /// 手机端滚动页底部安全留白（确保最后一项能完整滚出悬浮毛玻璃底栏上方）。
@@ -46,9 +49,7 @@ class LiquidGlassNavBar extends StatefulWidget {
 
 class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-  double _fromPos = 0;
-  double _toPos = 0;
+  late final SingleMotionController _controller;
   bool _dragging = false;
   double _dragPos = 0;
   int _lastHapticIdx = 0;
@@ -56,14 +57,13 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
   @override
   void initState() {
     super.initState();
-    _fromPos = widget.currentIndex.toDouble();
-    _toPos = widget.currentIndex.toDouble();
-    _dragPos = _toPos;
+    final initial = widget.currentIndex.toDouble();
+    _dragPos = initial;
     _lastHapticIdx = widget.currentIndex;
-    _controller = AnimationController(
+    _controller = SingleMotionController(
+      motion: QingyaMotion.springSnappy,
       vsync: this,
-      duration: const Duration(milliseconds: 420),
-      value: 1.0,
+      initialValue: initial,
     );
   }
 
@@ -76,22 +76,18 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
   }
 
   void _animateTo(double target) {
-    if (MediaQuery.disableAnimationsOf(context)) {
-      _controller.stop();
-      _fromPos = target;
-      _toPos = target;
-      _controller.value = 1.0;
+    if (QingyaMotion.isReduced(context)) {
+      _controller
+        ..stop()
+        ..value = target;
       return;
     }
-    _fromPos = _currentPos();
-    _toPos = target;
-    _controller.forward(from: 0.0);
+    unawaited(_controller.animateTo(target));
   }
 
   double _currentPos() {
     if (_dragging) return _dragPos;
-    final t = Curves.easeOutBack.transform(_controller.value.clamp(0.0, 1.0));
-    return lerpDouble(_fromPos, _toPos, t) ?? _toPos;
+    return _controller.value;
   }
 
   @override
@@ -106,6 +102,9 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
     final slotW = trackWidth / count;
     final raw = (details.localPosition.dx / slotW - 0.5)
         .clamp(0.0, (count - 1).toDouble());
+    _controller
+      ..stop()
+      ..value = raw;
     setState(() {
       _dragging = true;
       _dragPos = raw;
@@ -124,23 +123,21 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
       _lastHapticIdx = nearest;
       HapticFeedback.selectionClick();
     }
+    _controller.value = raw;
     setState(() => _dragPos = raw);
   }
 
   void _handleDragEnd(DragEndDetails details) {
     if (!_dragging) return;
     final target = _dragPos.round().clamp(0, widget.items.length - 1);
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
-    setState(() {
-      _dragging = false;
-      _fromPos = disableAnim ? target.toDouble() : _dragPos;
-      _toPos = target.toDouble();
-    });
+    final disableAnim = QingyaMotion.isReduced(context);
+    setState(() => _dragging = false);
     if (disableAnim) {
-      _controller.stop();
-      _controller.value = 1.0;
+      _controller
+        ..stop()
+        ..value = target.toDouble();
     } else {
-      _controller.forward(from: 0.0);
+      unawaited(_controller.animateTo(target.toDouble()));
     }
     if (target != widget.currentIndex) {
       widget.onTap(target);
@@ -150,7 +147,7 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final disableAnim = QingyaMotion.isReduced(context);
     final bottomInset = MediaQuery.paddingOf(context).bottom;
     final count = widget.items.length;
 
@@ -229,22 +226,17 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
                         child: AnimatedBuilder(
                           animation: _controller,
                           builder: (context, _) {
-                            final pos = _currentPos();
-                            final travel = (_toPos - _fromPos).abs();
-                            // 液态形变包络：切换中段轻柔拉伸宽度、微压高度，模拟液滴张力
+                            final pos = _currentPos()
+                                .clamp(0.0, math.max(0.0, count - 1.0));
+                            // 液态形变包络：按物理弹簧速度自然微拉伸宽度，松手回弹收敛
                             final double stretch;
                             if (disableAnim) {
                               stretch = 0.0;
                             } else if (_dragging) {
                               stretch = 0.12;
-                            } else if (travel > 0.01) {
-                              final env =
-                                  math.sin(_controller.value * math.pi);
-                              stretch =
-                                  (env * (0.16 + 0.08 * travel.clamp(1.0, 3.0)))
-                                      .clamp(0.0, 0.34);
                             } else {
-                              stretch = 0.0;
+                              stretch = (_controller.velocity.abs() / 18.0)
+                                  .clamp(0.0, 0.28);
                             }
 
                             final pillW = (slotW * (1.0 + stretch))
@@ -376,7 +368,7 @@ class _LiquidNavSlot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final disableAnim = QingyaMotion.isReduced(context);
     final fg = Color.lerp(c.navInactive, c.textPrimary, proximity)!;
     final scale = disableAnim ? 1.0 : 1.0 + 0.08 * proximity;
 

@@ -4,9 +4,11 @@ import 'package:flutter/material.dart';
 
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/agent_icon.dart';
 import '../common/dashboard_card.dart';
+import '../common/glass_surface.dart';
 import '../common/model_icon.dart';
 import '../empty_state.dart';
 import 'usage_trend_chart.dart';
@@ -77,8 +79,8 @@ class MultiDimRankingGrid extends StatelessWidget {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final twoCol = constraints.maxWidth >= 780;
-        if (!twoCol) {
+        final maxW = constraints.maxWidth;
+        if (maxW < 780) {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -90,6 +92,64 @@ class MultiDimRankingGrid extends StatelessWidget {
               const SizedBox(height: 14),
               machineCard,
             ],
+          );
+        }
+
+        // 超宽屏（2K / 1080p 全屏）一字排开 4 列全景排行，一览四维数据
+        if (maxW >= 1520) {
+          const ultraRowHeight = 368.0;
+          return SizedBox(
+            height: ultraRowHeight,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  child: RankingSlotCard(
+                    title: '模型排行',
+                    dimension: 'model',
+                    metric: metric,
+                    groups: modelGroups,
+                    expandChild: true,
+                    onTapGroup: onTapModel,
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: RankingSlotCard(
+                    title: '渠道排行',
+                    dimension: 'agent',
+                    metric: metric,
+                    groups: agentGroups,
+                    selectedKey: selectedAgent,
+                    expandChild: true,
+                    onTapGroup: onTapAgent,
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: RankingSlotCard(
+                    title: '项目排行',
+                    dimension: 'project',
+                    metric: metric,
+                    groups: projectGroups,
+                    expandChild: true,
+                    onTapGroup: onTapProject,
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: RankingSlotCard(
+                    title: '设备排行',
+                    dimension: 'machine',
+                    metric: metric,
+                    groups: machineGroups,
+                    selectedKey: selectedMachineLabel,
+                    expandChild: true,
+                    onTapGroup: onTapMachine,
+                  ),
+                ),
+              ],
+            ),
           );
         }
 
@@ -378,68 +438,61 @@ class _RankingRowItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    return AnimatedOpacity(
-      duration: const Duration(milliseconds: 150),
-      opacity: dimmed ? 0.45 : 1.0,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 150),
-        decoration: BoxDecoration(
-          color: selected ? c.selectSurface : Colors.transparent,
-          borderRadius: BorderRadius.circular(QingyaRadius.sm),
-          border: selected ? Border.all(color: c.selectBorder) : null,
-          boxShadow: selected ? c.selectedShadow : null,
-        ),
-        child: Material(
-          color: Colors.transparent,
-          borderRadius: BorderRadius.circular(QingyaRadius.sm),
-          child: InkWell(
+    return QingyaTapScale(
+      onTap: onTap,
+      pressedScale: 0.985,
+      child: AnimatedOpacity(
+        duration: QingyaMotion.duration(context, QingyaMotion.fast),
+        opacity: dimmed ? 0.45 : 1.0,
+        child: AnimatedContainer(
+          duration: QingyaMotion.duration(context, QingyaMotion.fast),
+          decoration: BoxDecoration(
+            color: selected ? c.selectSurface : Colors.transparent,
             borderRadius: BorderRadius.circular(QingyaRadius.sm),
-            hoverColor: c.surfaceSubtle.withValues(alpha: 0.72),
-            onTap: onTap,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final compact = constraints.maxWidth < 420;
-                  final barColor = dotColor ??
-                      (selected ? c.primary : c.textSecondary.withValues(alpha: 0.72));
-                  final nameStyle = monoName
-                      ? qingyaMonoStyle(
-                          size: 12,
-                          weight: selected ? FontWeight.w600 : FontWeight.w500,
-                          color: c.textPrimary,
-                          tabular: false,
-                          height: 1.3,
-                        )
-                      : TextStyle(
-                          fontSize: 12.5,
-                          fontWeight:
-                              selected ? FontWeight.w600 : FontWeight.w500,
-                          color: c.textPrimary,
-                          height: 1.3,
-                        );
+            border: selected ? Border.all(color: c.selectBorder) : null,
+            boxShadow: selected ? c.selectedShadow : null,
+          ),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+              hoverColor: c.surfaceSubtle.withValues(alpha: 0.72),
+              onTap: onTap,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final compact = constraints.maxWidth < 420;
+                    final barColor = dotColor ??
+                        (selected
+                            ? c.primary
+                            : c.textSecondary.withValues(alpha: 0.72));
+                    final nameStyle = monoName
+                        ? qingyaMonoStyle(
+                            size: 12,
+                            weight: selected ? FontWeight.w600 : FontWeight.w500,
+                            color: c.textPrimary,
+                            tabular: false,
+                            height: 1.3,
+                          )
+                        : TextStyle(
+                            fontSize: 12.5,
+                            fontWeight:
+                                selected ? FontWeight.w600 : FontWeight.w500,
+                            color: c.textPrimary,
+                            height: 1.3,
+                          );
 
-                  final progressBar = SizedBox(
-                    height: 3,
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(2),
-                      child: Stack(
-                        children: [
-                          Positioned.fill(
-                            child: ColoredBox(
-                              color: c.surfaceSubtle.withValues(
-                                alpha: c.isDark ? 0.85 : 1.0,
-                              ),
-                            ),
-                          ),
-                          FractionallySizedBox(
-                            widthFactor: barRatio,
-                            child: ColoredBox(color: barColor),
-                          ),
-                        ],
+                    final progressBar = QingyaProgressBar(
+                      value: barRatio,
+                      color: barColor,
+                      trackColor: c.surfaceSubtle.withValues(
+                        alpha: c.isDark ? 0.85 : 1.0,
                       ),
-                    ),
-                  );
+                      height: 3,
+                      borderRadius: BorderRadius.circular(2),
+                    );
 
                   if (compact) {
                     return Column(
@@ -622,6 +675,7 @@ class _RankingRowItem extends StatelessWidget {
             ),
           ),
         ),
+      ),
       ),
     );
   }
