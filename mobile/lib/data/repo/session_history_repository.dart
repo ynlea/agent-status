@@ -6,7 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
-import '../prefs/settings_store.dart';
+import '../prefs/active_connection.dart';
 
 enum SessionHistoryRange { all, today, day7, day30 }
 
@@ -128,20 +128,46 @@ class SessionHistoryState {
 }
 
 class SessionHistoryRepository extends StateNotifier<SessionHistoryState> {
-  SessionHistoryRepository(this._ref) : super(const SessionHistoryState());
+  SessionHistoryRepository(
+    this._ref, {
+    RestClient Function(String baseUrl, String apiKey)? clientFactory,
+  })  : _clientFactory = clientFactory ?? _defaultRestClient,
+        super(const SessionHistoryState()) {
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (prev?.endpointKey != next.endpointKey) {
+        final shouldReload =
+            _hasLoadIntent || state.initialized || state.loading;
+        _seq++;
+        // 切换模式或连接端点时立即清空旧环境历史记录，并在曾加载过该页时跨 starting/error 自动补刷。
+        state = SessionHistoryState(
+          query: state.query.copyWith(machineId: ''),
+        );
+        if (shouldReload) {
+          unawaited(refresh());
+        }
+      }
+    });
+  }
+
+  static RestClient _defaultRestClient(String baseUrl, String apiKey) =>
+      RestClient(baseUrl: baseUrl, apiKey: apiKey);
 
   final Ref _ref;
+  final RestClient Function(String baseUrl, String apiKey) _clientFactory;
   static const int _pageSize = 30;
   int _seq = 0;
+  bool _hasLoadIntent = false;
 
-  AppSettings get _settings => _ref.read(settingsProvider);
+  ActiveConnection get _conn => _ref.read(activeConnectionProvider);
 
   Future<void> ensureLoaded() async {
+    _hasLoadIntent = true;
     if (state.initialized || state.loading) return;
     await refresh();
   }
 
   Future<void> setQuery(SessionHistoryQueryState next) async {
+    _hasLoadIntent = true;
     state = state.copyWith(query: next);
     await refresh();
   }
@@ -163,23 +189,20 @@ class SessionHistoryRepository extends StateNotifier<SessionHistoryState> {
           ? (state.total - removed).clamp(0, state.total)
           : state.total,
     );
-    if (state.initialized && !_settings.demoMode) {
+    if (state.initialized && _conn.canRequestApi) {
       unawaited(refresh());
     }
   }
 
   Future<void> refresh() async {
-    final s = _settings;
-    if (!s.isConfigured) {
-      state = SessionHistoryState(query: state.query, initialized: true);
-      return;
-    }
+    _hasLoadIntent = true;
+    final c = _conn;
     final seq = ++_seq;
-    state = state.copyWith(loading: true, clearError: true);
-
-    if (s.demoMode) {
+    final endpointKey = c.endpointKey;
+    if (c.demoMode) {
+      state = state.copyWith(loading: true, clearError: true);
       await Future<void>.delayed(const Duration(milliseconds: 40));
-      if (seq != _seq) return;
+      if (!mounted || seq != _seq) return;
       final page = demoSessionHistoryPage(state.query);
       state = state.copyWith(
         items: page.items,
@@ -192,9 +215,26 @@ class SessionHistoryRepository extends StateNotifier<SessionHistoryState> {
       );
       return;
     }
+    if (!c.canRequestApi) {
+      if (c.isLocalMode && c.isStarting) {
+        state = SessionHistoryState(
+          query: state.query,
+          loading: true,
+          initialized: false,
+        );
+      } else {
+        state = SessionHistoryState(
+          query: state.query,
+          initialized: true,
+          error: c.isLocalMode ? c.error : null,
+        );
+      }
+      return;
+    }
+    state = state.copyWith(loading: true, clearError: true);
 
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final client = _clientFactory(c.baseUrl, c.apiKey);
       final q = state.query;
       final (from, to) = q.window();
       final page = await client.fetchSessionHistory(
@@ -208,7 +248,11 @@ class SessionHistoryRepository extends StateNotifier<SessionHistoryState> {
         limit: _pageSize,
         offset: 0,
       );
-      if (seq != _seq) return;
+      if (!mounted ||
+          seq != _seq ||
+          _ref.read(activeConnectionProvider).endpointKey != endpointKey) {
+        return;
+      }
       state = state.copyWith(
         items: page.items,
         total: page.total,
@@ -219,7 +263,7 @@ class SessionHistoryRepository extends StateNotifier<SessionHistoryState> {
         clearError: true,
       );
     } catch (e) {
-      if (seq != _seq) return;
+      if (!mounted || seq != _seq) return;
       state = state.copyWith(
         loading: false,
         loadingMore: false,
@@ -231,12 +275,12 @@ class SessionHistoryRepository extends StateNotifier<SessionHistoryState> {
 
   Future<void> loadMore() async {
     if (state.loading || state.loadingMore || !state.hasMore) return;
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode) return;
+    final c = _conn;
+    if (!c.canRequestApi) return;
     final seq = _seq;
     state = state.copyWith(loadingMore: true, clearError: true);
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final client = _clientFactory(c.baseUrl, c.apiKey);
       final q = state.query;
       final (from, to) = q.window();
       final page = await client.fetchSessionHistory(

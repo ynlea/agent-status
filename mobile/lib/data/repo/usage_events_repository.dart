@@ -6,7 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
-import '../prefs/settings_store.dart';
+import '../prefs/active_connection.dart';
 import 'live_refresh_coordinator.dart';
 
 enum UsageEventsRange { today, day1, day7, day30, all, custom }
@@ -190,10 +190,8 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
                   : const Duration(seconds: 4)),
         ),
         super(const UsageEventsState()) {
-    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
-      if (prev?.baseUrl != next.baseUrl ||
-          prev?.apiKey != next.apiKey ||
-          prev?.demoMode != next.demoMode) {
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (prev?.endpointKey != next.endpointKey) {
         _handleSettingsChanged();
       }
     });
@@ -219,7 +217,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
   bool get isPageVisible => _pageVisible;
   PageAutoRefreshInterval get autoRefreshInterval => _autoRefreshInterval;
 
-  AppSettings get _settings => _ref.read(settingsProvider);
+  ActiveConnection get _conn => _ref.read(activeConnectionProvider);
 
   void _setPendingCount(int value) {
     if (!mounted) return;
@@ -254,8 +252,8 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     if (!_pageVisible || !interval.isEnabled || period == null) return;
     _pollTimer = Timer.periodic(period, (_) {
       if (!mounted || !_pageVisible || !_autoRefreshInterval.isEnabled) return;
-      final s = _settings;
-      if (!s.isConfigured || s.demoMode) return;
+      final c = _conn;
+      if (!c.canRequestApi) return;
       if (state.query.range == UsageEventsRange.custom) return;
       if (!_nearTop) return;
       unawaited(refresh(silent: true));
@@ -273,6 +271,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
 
   void _handleSettingsChanged() {
     _seq++;
+    _inFlightNonSilent = false;
     _liveGate.cancelPending();
     _pollTimer?.cancel();
     _pollTimer = null;
@@ -342,8 +341,8 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     List<String> agents = const [],
     int accepted = 1,
   }) {
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode) return;
+    final c = _conn;
+    if (!c.canRequestApi) return;
     final q = state.query;
     // 自定义历史区间属于静态时间窗，不提示刷新。
     if (q.range == UsageEventsRange.custom) return;
@@ -383,7 +382,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
       items: nextItems,
       pendingNewCount: 0,
     );
-    if (!state.initialized || _settings.demoMode) return;
+    if (!state.initialized || !_conn.canRequestApi) return;
     if (!_pageVisible) {
       _dirtyWhileHidden = true;
       return;
@@ -410,9 +409,23 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
   }
 
   Future<void> refresh({bool forceFacets = false, bool silent = false}) async {
-    final s = _settings;
-    if (!s.isConfigured) {
-      state = UsageEventsState(query: state.query, initialized: true);
+    final c = _conn;
+    if (!c.demoMode && !c.canRequestApi) {
+      _seq++;
+      _inFlightNonSilent = false;
+      if (c.isLocalMode && c.isStarting) {
+        state = UsageEventsState(
+          query: state.query,
+          loading: true,
+          initialized: false,
+        );
+      } else {
+        state = UsageEventsState(
+          query: state.query,
+          initialized: true,
+          error: c.isLocalMode ? c.error : null,
+        );
+      }
       return;
     }
     if (silent && _inFlightNonSilent) {
@@ -438,7 +451,7 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
     }
 
     try {
-      if (s.demoMode) {
+      if (c.demoMode) {
         await Future<void>.delayed(const Duration(milliseconds: 40));
         if (!mounted || seq != _seq) return;
         _setPendingCount(0);
@@ -471,11 +484,11 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
         return;
       }
 
-      final client = _clientFactory(s.baseUrl, s.apiKey);
+      final client = _clientFactory(c.baseUrl, c.apiKey);
       final q = state.query;
       final (from, to) = q.window();
       final facetScope =
-          '${s.baseUrl.trim()}|${q.range.name}|${q.customFrom?.toIso8601String() ?? ''}|${q.customTo?.toIso8601String() ?? ''}|${q.machineId}|${q.agent}';
+          '${c.cacheScope}|${q.range.name}|${q.customFrom?.toIso8601String() ?? ''}|${q.customTo?.toIso8601String() ?? ''}|${q.machineId}|${q.agent}';
       final needFacets = forceFacets ||
           _lastFacetScope != facetScope ||
           _facetLoadedAt == null ||
@@ -607,13 +620,13 @@ class UsageEventsRepository extends StateNotifier<UsageEventsState> {
         state.nextCursor.isEmpty) {
       return;
     }
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode) return;
+    final c = _conn;
+    if (!c.canRequestApi) return;
 
     final seq = _seq;
     state = state.copyWith(loadingMore: true, clearError: true);
     try {
-      final client = _clientFactory(s.baseUrl, s.apiKey);
+      final client = _clientFactory(c.baseUrl, c.apiKey);
       final q = state.query;
       final (from, to) = q.window();
       final page = await client.fetchUsageEvents(

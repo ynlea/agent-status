@@ -8,6 +8,7 @@ import 'package:go_router/go_router.dart';
 import '../../../data/api/rest_client.dart';
 import '../../../data/desktop/desktop_monitor.dart';
 import '../../../data/desktop/desktop_platform.dart';
+import '../../../data/prefs/active_connection.dart';
 import '../../../data/prefs/settings_store.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../data/repo/status_repository.dart';
@@ -107,8 +108,8 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
   }
 
   Future<void> _searchSessions(String raw) async {
-    final settings = widget.ref.read(settingsProvider);
-    if (settings.demoMode) {
+    final conn = widget.ref.read(activeConnectionProvider);
+    if (conn.demoMode) {
       final q = raw.trim().toLowerCase();
       final status = widget.ref.read(statusRepositoryProvider);
       final demo = status.sessions.where((s) {
@@ -137,14 +138,14 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       return;
     }
 
-    if (settings.baseUrl.trim().isEmpty || settings.apiKey.trim().isEmpty) {
+    if (!conn.canRequestApi) {
       return;
     }
     if (mounted) setState(() => _searching = true);
     try {
       final client = RestClient(
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
+        baseUrl: conn.baseUrl,
+        apiKey: conn.apiKey,
       );
       final page = await client.fetchSessionHistory(
         query: raw.trim(),
@@ -174,6 +175,8 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
     final navCtx = widget.parentContext;
     final ref = widget.ref;
     final settings = ref.read(settingsProvider);
+    final conn = ref.read(activeConnectionProvider);
+    final isLocalMode = conn.isLocalMode;
     final machines = ref.read(statusRepositoryProvider).machines;
     final wide = isWideLayout(navCtx);
     final out = <_PaletteItem>[];
@@ -220,14 +223,20 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
     final machineItems = <_PaletteItem>[
       for (final m in machines)
         if (q.isEmpty ||
-            '${m.machineName} ${m.platform}'.toLowerCase().contains(q))
+            '${m.machineName} ${m.platform} ${isLocalMode ? '本机' : ''}'
+                .toLowerCase()
+                .contains(q))
           _PaletteItem(
             kind: _PaletteItemKind.machine,
-            title: m.machineName,
+            title: isLocalMode ? '${m.machineName}（本机）' : m.machineName,
             subtitle: platformDisplayName(m.platform),
             trailing: m.online ? '在线' : '离线',
             online: m.online,
             onSelect: () => closeAnd(() {
+              if (isLocalMode) {
+                navCtx.go('/devices');
+                return;
+              }
               if (wide) {
                 unawaited(
                   showQingyaDetailDrawer(
@@ -247,14 +256,22 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
     ];
 
     final allActions = <_PaletteItem>[
-      _PaletteItem(
-        kind: _PaletteItemKind.action,
-        title: '添加新设备',
-        icon: Icons.add_link_rounded,
-        onSelect: () => closeAnd(() {
-          unawaited(showAddDevicePairingDialog(navCtx, ref));
-        }),
-      ),
+      if (isLocalMode)
+        _PaletteItem(
+          kind: _PaletteItemKind.action,
+          title: '查看本机',
+          icon: Icons.computer_outlined,
+          onSelect: () => closeAnd(() => navCtx.go('/devices')),
+        )
+      else
+        _PaletteItem(
+          kind: _PaletteItemKind.action,
+          title: '添加新设备',
+          icon: Icons.add_link_rounded,
+          onSelect: () => closeAnd(() {
+            unawaited(showAddDevicePairingDialog(navCtx, ref));
+          }),
+        ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
         title: '查看历史会话',
@@ -358,7 +375,7 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       if (isDesktopMonitorSupported)
         _PaletteItem(
           kind: _PaletteItemKind.action,
-          title: '重启本机采集服务',
+          title: isLocalMode ? '重启本机服务' : '重启本机采集服务',
           icon: Icons.restart_alt_rounded,
           onSelect: () => closeAnd(() {
             unawaited(DesktopMonitorController.instance.restart());
@@ -387,6 +404,7 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final wide = isWideLayout(context);
+    final isLocalMode = widget.ref.read(activeConnectionProvider).isLocalMode;
     final items = _buildItems();
     final safeIdx =
         items.isEmpty ? 0 : _selectedIdx.clamp(0, items.length - 1);
@@ -432,7 +450,9 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
                     onChanged: _onQueryChanged,
                     style: TextStyle(fontSize: 15, color: c.textPrimary),
                     decoration: InputDecoration(
-                      hintText: '搜索会话、设备或快捷操作',
+                      hintText: isLocalMode
+                          ? '搜索会话、本机或快捷操作'
+                          : '搜索会话、设备或快捷操作',
                       hintStyle: TextStyle(fontSize: 14, color: c.textTertiary),
                       filled: false,
                       isDense: true,

@@ -110,6 +110,8 @@ type CommandController struct {
 	OnRequestRestart func()
 	// OnSelfUpdateRestart 在 self_update 替换完成后触发并透传 commandID，用于独立模式回滚时回报服务端。
 	OnSelfUpdateRestart func(commandID string)
+	// DisableSelfUpdate 在 -local-server 内嵌本地模式下禁用远程 self_update（本地模式随桌面安装包更新）。
+	DisableSelfUpdate bool
 	// SelfUpdateExecPath 仅测试用：覆盖 os.Executable() 目标路径。
 	SelfUpdateExecPath string
 	// SelfUpdatePrecheckForTest 仅测试用：覆盖新二进制试跑预检逻辑。
@@ -358,6 +360,14 @@ func (p *CommandController) runOne(cmd apitypes.MachineCommand) {
 }
 
 func (p *CommandController) runSelfUpdateCommand(cmd apitypes.MachineCommand) {
+	if p.DisableSelfUpdate {
+		errMsg := "self_update is disabled in local-server mode"
+		p.log().Warn("本地服务模式已禁用远程自更新命令", "命令标识", cmd.ID)
+		if err := p.Rep.CompleteCommandWithDetails(cmd.ID, apitypes.CommandStatusFailed, apitypes.CommandStageDownloading, errMsg, errMsg, ""); err != nil {
+			p.log().Warn("回报升级失败结果失败", "命令标识", cmd.ID, "错误", err)
+		}
+		return
+	}
 	resJSON, failedStage, awaitingOnline, execErr := p.executeSelfUpdate(cmd)
 	if execErr != nil {
 		errMsg := execErr.Error()

@@ -5,17 +5,34 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../domain/models.dart';
 import '../desktop/desktop_monitor.dart';
+import '../desktop/desktop_platform.dart';
 import '../monitor/monitor_bridge.dart';
 
 class SettingsStore extends StateNotifier<AppSettings> {
-  SettingsStore(this._prefs) : super(const AppSettings()) {
+  SettingsStore(
+    this._prefs, {
+    bool? localModeSupported,
+    Future<void> Function(AppSettings settings)? applyDesktopMonitor,
+    Future<void> Function(AppSettings settings)? applyMobileMonitor,
+  })  : _localModeSupportedOverride = localModeSupported,
+        _applyDesktopMonitor =
+            applyDesktopMonitor ?? DesktopMonitorController.instance.apply,
+        _applyMobileMonitor = applyMobileMonitor ?? MonitorBridge.apply,
+        super(const AppSettings()) {
     _load();
   }
 
   final SharedPreferences _prefs;
+  final bool? _localModeSupportedOverride;
+  final Future<void> Function(AppSettings settings) _applyDesktopMonitor;
+  final Future<void> Function(AppSettings settings) _applyMobileMonitor;
+
+  bool get _localModeSupported =>
+      _localModeSupportedOverride ?? isLocalModeSupported;
 
   static const _kUrl = 'base_url';
   static const _kKey = 'api_key';
+  static const _kConnectionMode = 'connection_mode';
   static const _kNotifyEnabled = 'notify_enabled';
   static const _kConfirm = 'notify_confirm';
   static const _kWorking = 'notify_working';
@@ -50,6 +67,14 @@ class SettingsStore extends StateNotifier<AppSettings> {
     final legacy = _prefs.getBool(legacyBoolKey);
     if (legacy == null) return defaultOn;
     return legacy ? defaultOn : NotificationLevel.off;
+  }
+
+  ConnectionMode _coerceConnectionMode(ConnectionMode mode) {
+    // 非桌面平台（Android / Web / macOS 等）禁止激活本地模式，强制收敛为在线模式。
+    if (mode == ConnectionMode.local && !_localModeSupported) {
+      return ConnectionMode.online;
+    }
+    return mode;
   }
 
   void _load() {
@@ -99,9 +124,14 @@ class SettingsStore extends StateNotifier<AppSettings> {
                 ? DesktopNotifyChannel.island
                 : DesktopNotifyChannel.native);
 
+    final connectionMode = _coerceConnectionMode(
+      ConnectionMode.fromStorage(_prefs.getString(_kConnectionMode)),
+    );
+
     state = AppSettings(
       baseUrl: _prefs.getString(_kUrl) ?? '',
       apiKey: _prefs.getString(_kKey) ?? '',
+      connectionMode: connectionMode,
       notifyEnabled: notifyEnabled,
       notifyConfirmLevel: confirmLevel,
       notifyWorkingLevel: workingLevel,
@@ -122,8 +152,8 @@ class SettingsStore extends StateNotifier<AppSettings> {
       desktopNotifyChannel: desktopNotifyChannel,
       desktopMonitorEnabled: _prefs.getBool(_kDesktopMonitor) ?? true,
     );
-    unawaited(MonitorBridge.apply(state));
-    unawaited(DesktopMonitorController.instance.apply(state));
+    unawaited(_applyMobileMonitor(state));
+    unawaited(_applyDesktopMonitor(state));
   }
 
   Future<void> save(AppSettings next) async {
@@ -142,6 +172,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
     final sanitized = next.copyWith(
       baseUrl: next.baseUrl.trim(),
       apiKey: next.apiKey.trim(),
+      connectionMode: _coerceConnectionMode(next.connectionMode),
       notifyMutedMachines: cleanedMachines,
       notifyMutedAgents: cleanedAgents,
       notifyDndStartMinute: next.notifyDndStartMinute.clamp(0, 1439),
@@ -157,6 +188,14 @@ class SettingsStore extends StateNotifier<AppSettings> {
     }
     if (prev.apiKey != sanitized.apiKey) {
       writes.add(_prefs.setString(_kKey, sanitized.apiKey));
+    }
+    if (prev.connectionMode != sanitized.connectionMode) {
+      writes.add(
+        _prefs.setString(
+          _kConnectionMode,
+          sanitized.connectionMode.storageValue,
+        ),
+      );
     }
     if (prev.notifyEnabled != sanitized.notifyEnabled) {
       writes.add(_prefs.setBool(_kNotifyEnabled, sanitized.notifyEnabled));
@@ -246,7 +285,8 @@ class SettingsStore extends StateNotifier<AppSettings> {
 
     final connectionChanged = prev.baseUrl != sanitized.baseUrl ||
         prev.apiKey != sanitized.apiKey ||
-        prev.demoMode != sanitized.demoMode;
+        prev.demoMode != sanitized.demoMode ||
+        prev.connectionMode != sanitized.connectionMode;
     final notifyChanged = prev.notifyEnabled != sanitized.notifyEnabled ||
         prev.notifyConfirm != sanitized.notifyConfirm ||
         prev.notifyWorking != sanitized.notifyWorking ||
@@ -265,10 +305,10 @@ class SettingsStore extends StateNotifier<AppSettings> {
         connectionChanged || prev.desktopMonitorEnabled != sanitized.desktopMonitorEnabled;
 
     if (connectionChanged || notifyChanged) {
-      await MonitorBridge.apply(sanitized);
+      await _applyMobileMonitor(sanitized);
     }
     if (desktopMonitorChanged) {
-      await DesktopMonitorController.instance.apply(sanitized);
+      await _applyDesktopMonitor(sanitized);
     }
   }
 
@@ -278,6 +318,32 @@ class SettingsStore extends StateNotifier<AppSettings> {
       if (a[i] != b[i]) return false;
     }
     return true;
+  }
+
+  /// 切换到桌面单进程本地模式（完整保留已保存的在线服务器地址与密钥）。
+  Future<void> enableLocalMode() async {
+    if (!_localModeSupported) return;
+    await save(
+      state.copyWith(
+        connectionMode: ConnectionMode.local,
+        demoMode: false,
+      ),
+    );
+  }
+
+  /// 切换到在线模式；未传入地址或密钥时沿用此前保存的在线凭据。
+  Future<void> switchToOnlineMode({
+    String? baseUrl,
+    String? apiKey,
+  }) async {
+    await save(
+      state.copyWith(
+        connectionMode: ConnectionMode.online,
+        demoMode: false,
+        baseUrl: baseUrl,
+        apiKey: apiKey,
+      ),
+    );
   }
 
   Future<void> enableDemo() async {

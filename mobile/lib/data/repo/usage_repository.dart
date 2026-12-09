@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
+import '../prefs/active_connection.dart';
 import '../prefs/settings_store.dart';
 import 'live_refresh_coordinator.dart';
 import 'session_history_repository.dart';
@@ -313,16 +314,22 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
                   : const Duration(seconds: 8)),
         ),
         super(const UsageSnapshot()) {
-    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
-      if (prev?.baseUrl != next.baseUrl ||
-          prev?.apiKey != next.apiKey ||
-          prev?.demoMode != next.demoMode) {
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (prev?.endpointKey != next.endpointKey) {
+        final hadData = state.summary != null || state.breakdown != null;
+        final wasLoading = state.loading;
+        _reqSeq++;
+        _inFlightNonSilent = false;
         _resetScopes();
         _liveGate.cancelPending();
         _cancelPendingCacheWrite();
         _setPendingUpdates(false);
         UiInteractionGate.instance.cancelPending('usage_silent');
-        if (_pageVisible || state.summary != null) {
+        // 切换模式或端点时立即清空旧环境统计数据与设备筛选，避免跨模式串数。
+        state = UsageSnapshot(
+          query: state.query.copyWith(clearMachine: true),
+        );
+        if (_pageVisible || hadData || wasLoading) {
           unawaited(refresh(forceNetwork: true));
         } else {
           _dirtyWhileHidden = true;
@@ -386,7 +393,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
   String? _lastAgentsScope;
   DateTime? _agentsLoadedAt;
 
-  AppSettings get _settings => _ref.read(settingsProvider);
+  ActiveConnection get _conn => _ref.read(activeConnectionProvider);
   PageAutoRefreshInterval get autoRefreshInterval => _autoRefreshInterval;
 
   UsageDiskCache get _cache =>
@@ -463,8 +470,8 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     if (!_pageVisible || !interval.isEnabled || period == null) return;
     _pollTimer = Timer.periodic(period, (_) {
       if (!mounted || !_pageVisible || !_autoRefreshInterval.isEnabled) return;
-      final s = _settings;
-      if (!s.isConfigured || s.demoMode) return;
+      final c = _conn;
+      if (!c.canRequestApi) return;
       if (state.query.preset == UsageRangePreset.custom) return;
       unawaited(refresh(silent: true));
     });
@@ -494,8 +501,8 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
       _flushPendingCacheWrite();
       return;
     }
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode) return;
+    final c = _conn;
+    if (!c.canRequestApi) return;
     final hasPending = _ref.read(usageHasPendingUpdatesProvider);
     final needLoad = state.summary == null || _dirtyWhileHidden || hasPending;
     if (!_inFlightNonSilent && !_liveGate.isInFlight && needLoad) {
@@ -506,8 +513,8 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
 
   /// 应用从后台回到前台时：若已开启定时刷新或期间有待更新，按需刷新一次。
   void onAppResumed() {
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode) return;
+    final c = _conn;
+    if (!c.canRequestApi) return;
     if (state.query.preset == UsageRangePreset.custom) return;
     if (!_pageVisible) {
       _dirtyWhileHidden = true;
@@ -527,8 +534,8 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     List<String> agents = const [],
     int accepted = 1,
   }) {
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode) return;
+    final c = _conn;
+    if (!c.canRequestApi) return;
     final q = state.query;
     // 自定义历史区间属于静态时间窗，不提示刷新。
     if (q.preset == UsageRangePreset.custom) return;
@@ -567,7 +574,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         : state.query;
     final hadData = state.summary != null || state.breakdown != null;
     state = state.copyWith(query: nextQuery, clearData: true);
-    if (hadData || _settings.isConfigured) {
+    if (hadData || _conn.canRequestApi || _conn.demoMode) {
       await refresh(forceNetwork: true);
     }
   }
@@ -576,9 +583,15 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     bool forceNetwork = false,
     bool silent = false,
   }) async {
-    final s = _settings;
-    if (!s.isConfigured) {
-      state = UsageSnapshot(query: state.query);
+    final c = _conn;
+    if (!c.demoMode && !c.canRequestApi) {
+      _reqSeq++;
+      _inFlightNonSilent = false;
+      state = UsageSnapshot(
+        query: state.query,
+        loading: c.isLocalMode && c.isStarting,
+        error: c.isLocalMode ? c.error : null,
+      );
       return;
     }
     // 主动切换筛选或手动刷新进行中时，暂缓静默自动刷新并记脏，避免打断当前请求。
@@ -605,15 +618,16 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     final q = state.query;
     final (from, to) = q.window(nowStart);
     final (trendFrom, trendTo) = q.trendWindow(nowStart);
-    final baseUrl = s.baseUrl.trim();
+    final cacheScope = c.cacheScope;
     final rangeKey = q.cacheRangeKeyAt(nowStart);
     final rangeScope =
-        '$baseUrl|$rangeKey|${q.machineId ?? ''}|${q.agent ?? ''}|${q.trendGroupBy}';
-    final heatmapScope = '$baseUrl|${q.machineId ?? ''}|${q.agent ?? ''}';
-    final agentsScope = '$baseUrl|${q.machineId ?? ''}';
+        '$cacheScope|$rangeKey|${q.machineId ?? ''}|${q.agent ?? ''}|${q.trendGroupBy}';
+    final heatmapScope = '$cacheScope|${q.machineId ?? ''}|${q.agent ?? ''}';
+    final agentsScope = '$cacheScope|${q.machineId ?? ''}';
 
     final cacheKey = _cache.key(
-      baseUrl: baseUrl,
+      baseUrl: cacheScope,
+      mode: c.mode.storageValue,
       from: rangeKey,
       to: '',
       machineId: q.machineId,
@@ -628,7 +642,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     try {
       // 仅在切换查询范围或内存尚无数据时才读取磁盘缓存；
       // 同范围下（例如仅切换周期异动维度）绝不用旧缓存回退覆盖内存中更新的总用量。
-      if (!bypassCache && !s.demoMode && !sameLiveScope) {
+      if (!bypassCache && !c.demoMode && !sameLiveScope) {
         final cached = _cache.read(cacheKey);
         if (cached != null) {
           final age = nowStart.difference(cached.savedAt);
@@ -683,7 +697,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         state = state.copyWith(loading: true, clearError: true);
       }
 
-      if (s.demoMode) {
+      if (c.demoMode) {
         await Future<void>.delayed(const Duration(milliseconds: 40));
         if (seq != _reqSeq || !mounted) return;
         final prevWin = q.previousWindow(nowStart);
@@ -724,7 +738,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         return;
       }
 
-      final client = _clientFactory(s.baseUrl, s.apiKey);
+      final client = _clientFactory(c.baseUrl, c.apiKey);
       final n = DateTime.now();
       final prevWin = q.previousWindow(n);
 
@@ -1132,15 +1146,18 @@ class TodayOverviewRepository
                   : const Duration(seconds: 6)),
         ),
         super(const AsyncValue.loading()) {
-    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
-      if (prev?.baseUrl != next.baseUrl ||
-          prev?.apiKey != next.apiKey ||
-          prev?.demoMode != next.demoMode) {
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (prev?.endpointKey != next.endpointKey) {
+        _reqSeq++;
+        _inFlightNonSilent = false;
         _liveGate.cancelPending();
         _auxLoadedAt = null;
         _auxMachineSig = null;
         _setPendingUpdates(false);
         UiInteractionGate.instance.cancelPending('overview_silent');
+        state = (next.demoMode || next.canRequestApi || next.isStarting)
+            ? const AsyncValue.loading()
+            : const AsyncValue.data(null);
         unawaited(refresh());
       }
     });
@@ -1196,7 +1213,7 @@ class TodayOverviewRepository
   String? _auxMachineSig;
   Timer? _pollTimer;
 
-  AppSettings get _settings => _ref.read(settingsProvider);
+  ActiveConnection get _conn => _ref.read(activeConnectionProvider);
   PageAutoRefreshInterval get autoRefreshInterval => _autoRefreshInterval;
 
   void _setPendingUpdates(bool value) {
@@ -1232,8 +1249,8 @@ class TodayOverviewRepository
     if (!_pageVisible || !interval.isEnabled || period == null) return;
     _pollTimer = Timer.periodic(period, (_) {
       if (!mounted || !_pageVisible || !_autoRefreshInterval.isEnabled) return;
-      final s = _settings;
-      if (!s.isConfigured || s.demoMode) return;
+      final c = _conn;
+      if (!c.canRequestApi) return;
       unawaited(refresh(silent: true));
     });
   }
@@ -1260,8 +1277,8 @@ class TodayOverviewRepository
       }
       return;
     }
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode) return;
+    final c = _conn;
+    if (!c.canRequestApi) return;
     final hasPending = _ref.read(overviewHasPendingUpdatesProvider);
     final needLoad = state.valueOrNull == null || _dirtyWhileHidden || hasPending;
     if (!_inFlightNonSilent && !_liveGate.isInFlight && needLoad) {
@@ -1272,8 +1289,8 @@ class TodayOverviewRepository
 
   /// 应用回前台时：若已开启定时自动刷新或期间收到新用量，则静默补刷一次。
   void onAppResumed() {
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode) return;
+    final c = _conn;
+    if (!c.canRequestApi) return;
     if (!_pageVisible) {
       _dirtyWhileHidden = true;
       return;
@@ -1288,8 +1305,8 @@ class TodayOverviewRepository
 
   /// 收到 WebSocket usage_updated 广播后不自动触发整页重拉，仅在当前可见时亮起刷新提示点。
   void onUsageUpdated() {
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode) return;
+    final c = _conn;
+    if (!c.canRequestApi) return;
     if (!_pageVisible) {
       _dirtyWhileHidden = true;
       return;
@@ -1298,9 +1315,13 @@ class TodayOverviewRepository
   }
 
   Future<void> refresh({bool silent = false}) async {
-    final s = _settings;
-    if (!s.isConfigured) {
-      state = const AsyncValue.data(null);
+    final c = _conn;
+    if (!c.demoMode && !c.canRequestApi) {
+      _reqSeq++;
+      _inFlightNonSilent = false;
+      state = (c.isLocalMode && c.isStarting)
+          ? const AsyncValue.loading()
+          : const AsyncValue.data(null);
       return;
     }
     if (silent && _inFlightNonSilent) {
@@ -1335,7 +1356,7 @@ class TodayOverviewRepository
     final last12Start = last12End.subtract(const Duration(hours: 11));
 
     try {
-      if (s.demoMode) {
+      if (c.demoMode) {
         final demoTop = demoSessionHistoryPage(
           const SessionHistoryQueryState(sort: 'real_usage'),
         ).items.take(6).toList();
@@ -1356,7 +1377,7 @@ class TodayOverviewRepository
         return;
       }
 
-      final client = _clientFactory(s.baseUrl, s.apiKey);
+      final client = _clientFactory(c.baseUrl, c.apiKey);
       final topMachines = machines.take(6).toList();
       final existing = state.valueOrNull;
       // 静默增量刷新时复用 60 秒内的昨日基线、高耗会话与逐台 12h 活跃条带，将并发请求从最多 13 条压至 5 条。

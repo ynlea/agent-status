@@ -7,6 +7,7 @@ import '../../domain/models.dart';
 import '../../domain/sprout_garden.dart';
 import '../../domain/sprout_growth.dart';
 import '../api/rest_client.dart';
+import '../prefs/active_connection.dart';
 import '../prefs/settings_store.dart';
 import '../repo/live_refresh_coordinator.dart';
 import '../repo/sprout_repository.dart';
@@ -33,6 +34,18 @@ class IslandController extends StateNotifier<IslandViewModel> {
         _scheduleTokensRefresh();
       }
     });
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (_disposed) return;
+      if (prev?.endpointKey != next.endpointKey) {
+        // 切换本地/在线模式或服务端连接时清空旧统计与播报基线，避免跨环境残留数据。
+        _todayTokens = 0;
+        _todayCostUsd = null;
+        _todayEvents = 0;
+        _suppressAnnouncements(seedBaseline: true);
+        _recompute(previousSessions: const [], nudge: false);
+        unawaited(_refreshTodayTokens());
+      }
+    });
     _ref.listen<AppSettings>(settingsProvider, (prev, next) {
       if (_disposed) return;
       if (_lastNotifyChannel != next.desktopNotifyChannel) {
@@ -40,12 +53,8 @@ class IslandController extends StateNotifier<IslandViewModel> {
         // 切换桌面提醒方式时清空岛上播报并重记基线，避免切回灵动岛时补发旧状态。
         _suppressAnnouncements(seedBaseline: true);
       }
-      final connChanged = prev?.baseUrl != next.baseUrl ||
-          prev?.apiKey != next.apiKey ||
-          prev?.demoMode != next.demoMode;
       final islandToggledOn = prev?.islandEnabled == false && next.islandEnabled;
       final islandRelevant = prev == null ||
-          connChanged ||
           prev.islandEnabled != next.islandEnabled ||
           prev.islandSproutEnabled != next.islandSproutEnabled ||
           prev.desktopNotifyChannel != next.desktopNotifyChannel ||
@@ -61,7 +70,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       if (islandRelevant) {
         _recompute(previousSessions: _lastAllSessions, nudge: false);
       }
-      if (connChanged || islandToggledOn) {
+      if (islandToggledOn) {
         unawaited(_refreshTodayTokens());
       }
     });
@@ -306,15 +315,19 @@ class IslandController extends StateNotifier<IslandViewModel> {
 
   Future<void> _refreshTodayTokens() async {
     if (_disposed || !isQingyaDesktop) return;
-    final s = _ref.read(settingsProvider);
-    if (!s.isConfigured || s.demoMode) return;
+    final c = _ref.read(activeConnectionProvider);
+    if (!c.canRequestApi) return;
+    final endpointKey = c.endpointKey;
     if (!_tokensGate.tryBegin()) return;
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
       final now = DateTime.now();
       final from = DateTime(now.year, now.month, now.day);
       final summary = await client.fetchUsageSummary(from: from, to: now);
-      if (_disposed) return;
+      if (_disposed ||
+          _ref.read(activeConnectionProvider).endpointKey != endpointKey) {
+        return;
+      }
       final next = summary.metrics.realUsage;
       final nextCost = summary.metrics.estimatedCostUsd;
       final nextEvents = summary.metrics.eventCount;

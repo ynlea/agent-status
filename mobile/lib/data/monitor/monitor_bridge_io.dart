@@ -82,12 +82,13 @@ class MonitorBridge {
       return;
     }
     try {
-      // Demo: pause service but keep last real config for later restore / reboot.
-      if (settings.demoMode) {
+      // 演示模式或桌面本地模式下暂停移动端后台服务，但保留已保存的在线凭据。
+      if (settings.demoMode || settings.isLocalMode) {
         await _channel.invokeMethod('stop');
         lastError = null;
-        lastStatus = '演示模式（后台已暂停）';
-        debugPrint('[MonitorBridge] stop for demo');
+        lastStatus =
+            settings.demoMode ? '演示模式（后台已暂停）' : '本地模式（仅桌面端支持）';
+        debugPrint('[MonitorBridge] stop for ${settings.demoMode ? 'demo' : 'local'}');
         return;
       }
       final url = settings.baseUrl.trim();

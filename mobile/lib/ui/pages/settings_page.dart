@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -9,6 +10,7 @@ import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_notifier_controller.dart';
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/monitor/monitor_bridge.dart';
+import '../../data/prefs/active_connection.dart';
 import '../../data/prefs/package_info_provider.dart';
 import '../../data/prefs/settings_store.dart';
 import '../../data/repo/mcp_repository.dart';
@@ -16,14 +18,17 @@ import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../data/update/app_update_controller.dart';
 import '../../domain/formatters.dart';
+import '../../domain/mcp_models.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/smooth_scroll.dart';
+import '../widgets/mcp/mcp_common_widgets.dart';
 import '../widgets/mcp/mcp_settings_sheet.dart';
 import '../widgets/prototype_widgets.dart';
+import 'welcome_page.dart';
 
 enum _UpdateDialogAction { cancel, backgroundDownload, proceed, redownload }
 
@@ -54,9 +59,18 @@ final settingsHubResetTickProvider = StateProvider<int>((ref) => 0);
 /// - 桌面宽屏与手机窄屏统一采用二级收纳：主页展示带实时摘要的分组入口，点选进入对应子页
 /// - MCP 网关全局策略、单机开关、密钥与令牌统一纳入「MCP 网关」子页管理
 class SettingsPage extends ConsumerStatefulWidget {
-  const SettingsPage({super.key, this.section});
+  const SettingsPage({
+    super.key,
+    this.section,
+    this.onOpenLocalDataDir,
+    this.onRestartDesktopMonitor,
+    this.onOpenGatewayAfterSwitch,
+  });
 
   final SettingsSection? section;
+  final Future<bool> Function()? onOpenLocalDataDir;
+  final Future<void> Function()? onRestartDesktopMonitor;
+  final VoidCallback? onOpenGatewayAfterSwitch;
 
   @override
   ConsumerState<SettingsPage> createState() => _SettingsPageState();
@@ -68,10 +82,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
   bool? _notificationPermission = MonitorBridge.notificationPermissionGranted;
   bool? _ignoringBatteryOptimizations =
       MonitorBridge.ignoringBatteryOptimizations;
-  DesktopMonitorState _desktopMonitor = DesktopMonitorController.instance.state;
-  StreamSubscription<DesktopMonitorState>? _desktopMonitorSub;
   late final AppUpdateController _updateCtrl;
   bool _sendingTestNotify = false;
+  bool _switchingMode = false;
   SettingsSection? _activeSection;
   bool _notifiedAboutVisible = false;
 
@@ -149,12 +162,88 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
       _ignoringBatteryOptimizations =
           MonitorBridge.ignoringBatteryOptimizations;
     });
-    if (isDesktopMonitorSupported) {
-      await DesktopMonitorController.instance.apply(s);
+  }
+
+  Future<void> _openLocalDataDir() async {
+    final opener =
+        widget.onOpenLocalDataDir ?? DesktopMonitorController.instance.openLocalDataDir;
+    final ok = await opener();
+    if (!mounted) return;
+    if (!ok) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('无法打开本地数据库目录，可复制路径手动查看')),
+      );
+    }
+  }
+
+  Future<void> _restartDesktopMonitor() async {
+    final restarter =
+        widget.onRestartDesktopMonitor ?? DesktopMonitorController.instance.restart;
+    await restarter();
+  }
+
+  void _openOnlineSetup() {
+    final router = GoRouter.maybeOf(context);
+    if (router != null) {
+      unawaited(router.push('/setup'));
+    } else {
+      unawaited(
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(builder: (_) => const SetupPage()),
+        ),
+      );
+    }
+  }
+
+  Future<void> _handleSwitchConnectionMode(ConnectionMode target) async {
+    if (_switchingMode) return;
+    final settings = ref.read(settingsProvider);
+    if (!settings.demoMode && settings.connectionMode == target) return;
+
+    if (target == ConnectionMode.online && !settings.hasOnlineCredentials) {
+      _openOnlineSetup();
+      return;
+    }
+
+    setState(() => _switchingMode = true);
+    try {
+      final activeConn = ref.read(activeConnectionProvider);
+      final connectedClients = activeConn.demoMode
+          ? const <MCPClientSetupStatus>[]
+          : await ref
+              .read(mcpGatewayRepositoryProvider.notifier)
+              .detectConnectedLocalGatewayClients(
+                machineId:
+                    activeConn.isLocalMode ? activeConn.localMachineId : null,
+              );
+
+      if (target == ConnectionMode.local) {
+        await ref.read(settingsProvider.notifier).enableLocalMode();
+      } else {
+        await ref.read(settingsProvider.notifier).switchToOnlineMode();
+      }
+
       if (!mounted) return;
-      setState(() {
-        _desktopMonitor = DesktopMonitorController.instance.state;
-      });
+      setState(() => _switchingMode = false);
+
+      if (connectedClients.isNotEmpty) {
+        final goGateway = await showGatewayModeSwitchReminderDialog(
+          context,
+          clients: connectedClients,
+          targetMode: target,
+        );
+        if (!mounted || !goGateway) return;
+        final customNav = widget.onOpenGatewayAfterSwitch;
+        if (customNav != null) {
+          customNav();
+        } else {
+          navigateToMcpGateway(context, ref, tabIndex: kMcpTabClients);
+        }
+      }
+    } finally {
+      if (mounted && _switchingMode) {
+        setState(() => _switchingMode = false);
+      }
     }
   }
 
@@ -164,15 +253,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
     _activeSection = widget.section;
     WidgetsBinding.instance.addObserver(this);
     _updateCtrl = ref.read(appUpdateControllerProvider.notifier);
-    _desktopMonitorSub =
-        DesktopMonitorController.instance.stateStream.listen((next) {
-      if (!mounted) return;
-      setState(() => _desktopMonitor = next);
-    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _syncAboutVisibility(_activeSection == SettingsSection.about);
-      if (ref.read(settingsProvider).isConfigured) {
+      if (ref.read(activeConnectionProvider).isConfigured) {
         unawaited(
           ref.read(mcpGatewayRepositoryProvider.notifier).ensureInitialized(),
         );
@@ -204,7 +288,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
     setState(() => _activeSection = next);
     _syncAboutVisibility(next == SettingsSection.about);
     if (next == SettingsSection.gateway &&
-        ref.read(settingsProvider).isConfigured) {
+        ref.read(activeConnectionProvider).isConfigured) {
       unawaited(
         ref.read(mcpGatewayRepositoryProvider.notifier).ensureInitialized(),
       );
@@ -245,7 +329,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _syncAboutVisibility(false);
-    unawaited(_desktopMonitorSub?.cancel() ?? Future.value());
     super.dispose();
   }
 
@@ -253,11 +336,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
     final cur = ref.read(appUpdateControllerProvider);
     if (cur.isChecking || cur.isDownloading || cur.isInstalling) return;
     final info = await ref.read(packageInfoProvider.future);
-    final settings = ref.read(settingsProvider);
+    final conn = ref.read(activeConnectionProvider);
+    final useOnlineServer = conn.isOnlineMode && conn.canRequestApi;
     final outcome = await _updateCtrl.checkForUpdate(
       currentVersion: info.version,
-      serverBaseUrl: settings.demoMode ? null : settings.baseUrl,
-      apiKey: settings.demoMode ? null : settings.apiKey,
+      serverBaseUrl: useOnlineServer ? conn.baseUrl : null,
+      apiKey: useOnlineServer ? conn.apiKey : null,
     );
     if (!mounted || outcome == null) return;
     final result = outcome.result;
@@ -801,6 +885,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
       }
     });
     final settings = ref.watch(settingsProvider);
+    final activeConn = ref.watch(activeConnectionProvider);
+    final desktopMonitor = ref.watch(desktopMonitorStateProvider);
+    final isLocalMode = activeConn.isLocalMode;
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     ref.watch(
       statusRepositoryProvider.select(
@@ -826,12 +913,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
       await ref.read(settingsProvider.notifier).save(next);
       if (!mounted) return;
       final nextMonitorStatus = MonitorBridge.lastStatus;
-      final nextDesktopMonitor = DesktopMonitorController.instance.state;
-      if (_monitorStatus != nextMonitorStatus ||
-          _desktopMonitor != nextDesktopMonitor) {
+      if (_monitorStatus != nextMonitorStatus) {
         setState(() {
           _monitorStatus = nextMonitorStatus;
-          _desktopMonitor = nextDesktopMonitor;
         });
       }
     }
@@ -867,9 +951,26 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
       (false, DesktopNotifyChannel.island) => '仅系统托盘',
     };
 
-    final hasDiagnostics = _desktopMonitor.pid != null ||
-        _desktopMonitor.binaryPath.isNotEmpty ||
-        _desktopMonitor.configPath.isNotEmpty;
+    final effectiveLocalBaseUrl = activeConn.baseUrl.isNotEmpty
+        ? activeConn.baseUrl
+        : desktopMonitor.localBaseUrl;
+    final effectiveLocalDataDir = activeConn.localDataDir.isNotEmpty
+        ? activeConn.localDataDir
+        : (desktopMonitor.localDataDir.isNotEmpty
+            ? desktopMonitor.localDataDir
+            : DesktopMonitorController.instance.localDataDirPath);
+    final effectiveLocalDbPath = activeConn.localDbPath.isNotEmpty
+        ? activeConn.localDbPath
+        : (desktopMonitor.localDbPath.isNotEmpty
+            ? desktopMonitor.localDbPath
+            : DesktopMonitorController.instance.localDbPath);
+    final effectiveLocalError =
+        (activeConn.error ?? desktopMonitor.lastError ?? '').trim();
+
+    final hasDiagnostics = desktopMonitor.pid != null ||
+        desktopMonitor.binaryPath.isNotEmpty ||
+        desktopMonitor.configPath.isNotEmpty ||
+        (isLocalMode && effectiveLocalDataDir.isNotEmpty);
 
     final versionLabel = ref.watch(packageInfoProvider).when(
           data: (info) => info.versionWithBuild,
@@ -894,14 +995,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
           icon: Icons.dns_outlined,
           label: '服务地址',
           value: settings.baseUrl.isEmpty ? '未配置' : settings.baseUrl,
-          onTap: () => context.push('/setup'),
+          onTap: _openOnlineSetup,
         ),
         Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
         _SettingsValueRow(
           icon: Icons.key_outlined,
           label: '访问密钥',
           value: settings.apiKey.isEmpty ? '未配置' : '••••••••••••',
-          onTap: () => context.push('/setup'),
+          onTap: _openOnlineSetup,
         ),
         Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
         _SettingsValueRow(
@@ -1669,9 +1770,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
 
     final connectionBrief = settings.demoMode
         ? '演示模式'
-        : (settings.baseUrl.isEmpty
-            ? '未配置服务地址'
-            : '${settings.baseUrl} · ${isDesktopMonitorSupported ? _desktopMonitor.statusLabel : _monitorStatus}');
+        : (isLocalMode
+            ? '本地单机 · ${activeConn.isStarting ? '正在启动本机服务…' : (effectiveLocalError.isNotEmpty ? '启动失败' : desktopMonitor.statusLabel)}'
+            : (settings.baseUrl.isEmpty
+                ? '未配置服务地址'
+                : '${settings.baseUrl} · ${isDesktopMonitorSupported ? desktopMonitor.statusLabel : _monitorStatus}'));
     final gatewayBrief = buildMcpGatewaySettingsSummary(mcpState);
     final notifyBrief = !settings.notifyEnabled
         ? '已暂停全部提醒'
@@ -1694,6 +1797,251 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
             ? '安装包已就绪（${update.tag}）'
             : versionLabel);
 
+    final modeSwitchSection = <Widget>[
+      if (isLocalModeSupported) ...[
+        const QingyaSectionCaption('运行模式'),
+        QingyaGroupCard(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '运行模式',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                            color: c.textPrimary,
+                          ),
+                        ),
+                      ),
+                      if (_switchingMode) ...[
+                        SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: c.primary,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                      ],
+                      IgnorePointer(
+                        ignoring: _switchingMode,
+                        child: SegmentedToggle<ConnectionMode>(
+                          compact: true,
+                          value: settings.connectionMode,
+                          options: const [
+                            (ConnectionMode.local, '本地单机'),
+                            (ConnectionMode.online, '联机服务端'),
+                          ],
+                          onChanged: (next) =>
+                              unawaited(_handleSwitchConnectionMode(next)),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    isLocalMode
+                        ? '当前直接在本机运行内置服务，支持随时热切换至联机服务端，无需重启应用。'
+                        : '当前连接远端服务端进行多设备同步，可随时热切换回本地单机模式，已保存的联机凭据会完整保留。',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: c.textTertiary,
+                      height: 1.45,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 20),
+      ],
+    ];
+
+    void copyValue(String label, String text) {
+      final trimmed = text.trim();
+      if (trimmed.isEmpty) return;
+      unawaited(Clipboard.setData(ClipboardData(text: trimmed)));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已复制$label')),
+      );
+    }
+
+    final localServiceSection = <Widget>[
+      const QingyaSectionCaption('本地服务'),
+      QingyaGroupCard(
+        children: [
+          _SettingsValueRow(
+            icon: activeConn.isStarting
+                ? Icons.sync_rounded
+                : (desktopMonitor.running
+                    ? Icons.play_circle_outline_rounded
+                    : Icons.pause_circle_outline_rounded),
+            label: '运行状态',
+            value: activeConn.isStarting
+                ? '正在启动本机服务…'
+                : (effectiveLocalError.isNotEmpty
+                    ? '启动失败'
+                    : desktopMonitor.statusLabel),
+            accentValue: activeConn.isReady && desktopMonitor.running,
+          ),
+          Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+          _SettingsValueRow(
+            icon: Icons.lan_outlined,
+            label: '回环地址',
+            value: effectiveLocalBaseUrl.isNotEmpty
+                ? effectiveLocalBaseUrl
+                : '等待分配',
+            onTap: effectiveLocalBaseUrl.isNotEmpty
+                ? () => copyValue('回环地址', effectiveLocalBaseUrl)
+                : null,
+          ),
+          Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+          _SettingsValueRow(
+            icon: Icons.storage_outlined,
+            label: '本地数据库',
+            value: effectiveLocalDbPath.isNotEmpty
+                ? effectiveLocalDbPath
+                : '默认数据目录',
+            onTap: effectiveLocalDbPath.isNotEmpty
+                ? () => copyValue('本地数据库路径', effectiveLocalDbPath)
+                : null,
+          ),
+          if (effectiveLocalError.isNotEmpty) ...[
+            Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+              child: Text(
+                effectiveLocalError,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: c.confirm,
+                  height: 1.45,
+                ),
+              ),
+            ),
+          ],
+          Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+            child: Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => unawaited(_openLocalDataDir()),
+                  icon: const Icon(Icons.folder_open_outlined, size: 16),
+                  label: const Text('打开本地数据库目录'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => unawaited(_restartDesktopMonitor()),
+                  icon: const Icon(Icons.restart_alt_rounded, size: 16),
+                  label: const Text('重启本机服务'),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: 10),
+      Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        decoration: BoxDecoration(
+          color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.55 : 0.8),
+          borderRadius: BorderRadius.circular(QingyaRadius.md),
+          border: Border.all(color: c.hairline),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: Icon(
+                Icons.info_outline_rounded,
+                size: 15,
+                color: c.textSecondary,
+              ),
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Text(
+                '本地数据库与联机数据相互隔离。后续切换至联机服务端时，本机用量会从代理日志自动回填，也可打开上方目录手动搬迁本地数据库。',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: c.textSecondary,
+                  height: 1.5,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 20),
+      const QingyaSectionCaption('本机监测'),
+      QingyaGroupCard(
+        children: [
+          _SettingsSwitchRow(
+            label: '自动监测本机',
+            subtitle: '本地单机模式依赖内置本机服务与采集进程，需保持开启',
+            value: true,
+            onChanged: null,
+          ),
+        ],
+      ),
+      if (hasDiagnostics) ...[
+        const SizedBox(height: 10),
+        QingyaCollapsibleSection(
+          title: '诊断信息',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (desktopMonitor.pid != null)
+                _DiagRow(
+                  label: '进程编号',
+                  value: '${desktopMonitor.pid}',
+                ),
+              if (effectiveLocalDataDir.isNotEmpty)
+                _DiagRow(
+                  label: '数据目录',
+                  value: effectiveLocalDataDir,
+                ),
+              if (desktopMonitor.binaryPath.isNotEmpty)
+                _DiagRow(
+                  label: '服务程序',
+                  value: desktopMonitor.binaryPath,
+                ),
+              if (desktopMonitor.configPath.isNotEmpty)
+                _DiagRow(
+                  label: '配置文件',
+                  value: desktopMonitor.configPath,
+                ),
+            ],
+          ),
+        ),
+      ],
+      const SizedBox(height: 20),
+      const QingyaSectionCaption('联机服务端凭据'),
+      QingyaGroupCard(
+        children: [
+          _SettingsValueRow(
+            icon: Icons.cloud_outlined,
+            label: '已保存的服务地址',
+            value: settings.hasOnlineCredentials
+                ? settings.baseUrl
+                : '未配置，点击填写并连接',
+            onTap: _openOnlineSetup,
+          ),
+        ],
+      ),
+    ];
+
     final desktopMonitorSection = <Widget>[
       if (isDesktopMonitorSupported) ...[
         const SizedBox(height: 20),
@@ -1709,22 +2057,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
             ),
             Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
             _SettingsValueRow(
-              icon: _desktopMonitor.running
+              icon: desktopMonitor.running
                   ? Icons.play_circle_outline_rounded
                   : Icons.pause_circle_outline_rounded,
               label: '运行状态',
-              value: _desktopMonitor.statusLabel,
-              accentValue: _desktopMonitor.running,
+              value: desktopMonitor.statusLabel,
+              accentValue: desktopMonitor.running,
               onTap: settings.desktopMonitorEnabled && !settings.demoMode
-                  ? () => unawaited(DesktopMonitorController.instance.restart())
+                  ? () => unawaited(_restartDesktopMonitor())
                   : null,
             ),
-            if ((_desktopMonitor.lastError ?? '').isNotEmpty) ...[
+            if ((desktopMonitor.lastError ?? '').isNotEmpty) ...[
               Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
                 child: Text(
-                  _desktopMonitor.lastError!,
+                  desktopMonitor.lastError!,
                   style: TextStyle(
                     fontSize: 12,
                     color: c.confirm,
@@ -1742,20 +2090,20 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (_desktopMonitor.pid != null)
+                if (desktopMonitor.pid != null)
                   _DiagRow(
                     label: '进程编号',
-                    value: '${_desktopMonitor.pid}',
+                    value: '${desktopMonitor.pid}',
                   ),
-                if (_desktopMonitor.binaryPath.isNotEmpty)
+                if (desktopMonitor.binaryPath.isNotEmpty)
                   _DiagRow(
                     label: '监测程序',
-                    value: _desktopMonitor.binaryPath,
+                    value: desktopMonitor.binaryPath,
                   ),
-                if (_desktopMonitor.configPath.isNotEmpty)
+                if (desktopMonitor.configPath.isNotEmpty)
                   _DiagRow(
                     label: '配置文件',
-                    value: _desktopMonitor.configPath,
+                    value: desktopMonitor.configPath,
                   ),
               ],
             ),
@@ -1797,7 +2145,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
         QingyaDisconnectBanner(
           connected: snapshot.connected,
           error: snapshot.error,
+          connection: activeConn,
           onRetry: () => ref.read(statusRepositoryProvider.notifier).refresh(),
+          onRetryLocalStart: () => unawaited(_restartDesktopMonitor()),
         ),
         const QingyaSectionCaption('服务与网关'),
         QingyaGroupCard(
@@ -1868,9 +2218,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
         ],
       ] else ...switch (activeSection) {
         SettingsSection.connection => [
-            const QingyaSectionCaption('中心服务'),
-            connectionCard,
-            ...desktopMonitorSection,
+            QingyaDisconnectBanner(
+              connected: snapshot.connected,
+              error: snapshot.error,
+              connection: activeConn,
+              onRetry: () =>
+                  ref.read(statusRepositoryProvider.notifier).refresh(),
+              onRetryLocalStart: () => unawaited(_restartDesktopMonitor()),
+            ),
+            ...modeSwitchSection,
+            if (isLocalMode)
+              ...localServiceSection
+            else ...[
+              const QingyaSectionCaption('中心服务'),
+              connectionCard,
+              ...desktopMonitorSection,
+            ],
           ],
         SettingsSection.gateway => const [
             McpGatewaySettingsSection(),
@@ -2130,7 +2493,7 @@ class _SettingsSwitchRow extends StatelessWidget {
   final String label;
   final String? subtitle;
   final bool value;
-  final ValueChanged<bool> onChanged;
+  final ValueChanged<bool>? onChanged;
   final Color? dotColor;
 
   @override

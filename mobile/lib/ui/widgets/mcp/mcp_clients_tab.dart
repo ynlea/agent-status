@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../data/prefs/active_connection.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../domain/mcp_service_catalog.dart';
@@ -70,20 +71,25 @@ class _McpClientsTabState extends ConsumerState<McpClientsTab> {
   @override
   Widget build(BuildContext context) {
     final desktopEdit = isMcpDesktopEditMode(context);
+    final isLocalMode = ref.watch(
+      activeConnectionProvider.select((c) => c.isLocalMode),
+    );
     final target = _activeMachine();
 
     if (target == null) {
-      return const Column(
+      return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _AgentRulesEntry(),
-          SizedBox(height: 12),
+          const _AgentRulesEntry(),
+          const SizedBox(height: 12),
           DashboardCard(
             child: EmptyState(
               compact: true,
-              icon: Icons.devices_other_rounded,
-              title: '暂无可接入设备',
-              subtitle: '请先在设备页配对电脑',
+              icon: isLocalMode
+                  ? Icons.computer_outlined
+                  : Icons.devices_other_rounded,
+              title: isLocalMode ? '正在等待本机接入' : '暂无可接入设备',
+              subtitle: isLocalMode ? '本机服务就绪后即可检测并配置客户端' : '请先在设备页配对电脑',
             ),
           ),
         ],

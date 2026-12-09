@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../data/desktop/desktop_monitor.dart';
+import '../../../data/prefs/active_connection.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 
@@ -741,81 +743,220 @@ class _SidebarTogglePainter extends CustomPainter {
   }
 }
 
-/// 静默在线、断线提醒条：连接正常时完全不占空间，仅断线时平滑浮现。
+/// 静默在线、断线提醒条：
+/// - 连接正常时完全不占空间，仅断线时平滑浮现
+/// - 桌面本地单机模式启动中展示柔和加载态，启动失败时提供一键「重试启动」
 class QingyaDisconnectBanner extends StatelessWidget {
   const QingyaDisconnectBanner({
     super.key,
     required this.connected,
     this.error,
     this.onRetry,
+    this.connection,
+    this.onRetryLocalStart,
   });
 
   final bool connected;
   final String? error;
   final VoidCallback? onRetry;
+  final ActiveConnection? connection;
+  final VoidCallback? onRetryLocalStart;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final show = !connected || (error != null && error!.trim().isNotEmpty);
     final disableAnim = MediaQuery.disableAnimationsOf(context);
-    final banner = !show
-        ? const SizedBox.shrink()
-        : Padding(
-            padding: const EdgeInsets.only(bottom: 14),
-            child: Container(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 14,
-                vertical: 10,
-              ),
-              decoration: BoxDecoration(
-                color: c.confirmSoft,
-                borderRadius: BorderRadius.circular(QingyaRadius.md),
-                border: Border.all(
-                  color: c.confirm.withValues(alpha: 0.22),
+    final conn = connection;
+
+    Widget banner;
+    if (conn != null && conn.isLocalMode && conn.isStarting) {
+      banner = Padding(
+        padding: const EdgeInsets.only(bottom: 14),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: c.primarySoft,
+            borderRadius: BorderRadius.circular(QingyaRadius.md),
+            border: Border.all(color: c.primary.withValues(alpha: 0.20)),
+          ),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: c.primary,
                 ),
               ),
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.cloud_off_rounded,
-                    size: 16,
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  '正在启动本机服务…',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: c.primary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else if (conn != null &&
+        conn.isLocalMode &&
+        (conn.error ?? '').trim().isNotEmpty) {
+      final retryFn = onRetryLocalStart ??
+          () => unawaited(DesktopMonitorController.instance.restart());
+      banner = Padding(
+        padding: const EdgeInsets.only(bottom: 14),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: c.confirmSoft,
+            borderRadius: BorderRadius.circular(QingyaRadius.md),
+            border: Border.all(color: c.confirm.withValues(alpha: 0.22)),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.error_outline_rounded, size: 16, color: c.confirm),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  conn.error!.trim(),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
                     color: c.confirm,
                   ),
-                  const SizedBox(width: 9),
-                  Expanded(
-                    child: Text(
-                      (error != null && error!.trim().isNotEmpty)
-                          ? error!.trim()
-                          : '服务连接已断开，正在等待恢复',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                        color: c.confirm,
-                      ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: retryFn,
+                style: TextButton.styleFrom(
+                  foregroundColor: c.confirm,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 32),
+                ),
+                child: const Text('重试启动'),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else {
+      final hasErr = error != null && error!.trim().isNotEmpty;
+      final show = !connected || hasErr;
+      if (!show) {
+        banner = const SizedBox.shrink();
+      } else if (conn != null && conn.isLocalMode && !hasErr) {
+        banner = Padding(
+          padding: const EdgeInsets.only(bottom: 14),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: c.primarySoft,
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
+              border: Border.all(color: c.primary.withValues(alpha: 0.20)),
+            ),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: c.primary,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '正在连接本机服务…',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: c.primary,
                     ),
                   ),
-                  if (onRetry != null) ...[
-                    const SizedBox(width: 8),
-                    TextButton(
-                      onPressed: onRetry,
-                      style: TextButton.styleFrom(
-                        foregroundColor: c.confirm,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        minimumSize: const Size(0, 32),
+                ),
+                if (onRetry != null) ...[
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: onRetry,
+                    style: TextButton.styleFrom(
+                      foregroundColor: c.primary,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
                       ),
-                      child: const Text('重试'),
+                      minimumSize: const Size(0, 32),
                     ),
-                  ],
+                    child: const Text('重试'),
+                  ),
                 ],
-              ),
+              ],
             ),
-          );
+          ),
+        );
+      } else {
+        banner = Padding(
+          padding: const EdgeInsets.only(bottom: 14),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: c.confirmSoft,
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
+              border: Border.all(color: c.confirm.withValues(alpha: 0.22)),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.cloud_off_rounded, size: 16, color: c.confirm),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    hasErr ? error!.trim() : '服务连接已断开，正在等待恢复',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: c.confirm,
+                    ),
+                  ),
+                ),
+                if (onRetry != null) ...[
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: onRetry,
+                    style: TextButton.styleFrom(
+                      foregroundColor: c.confirm,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      minimumSize: const Size(0, 32),
+                    ),
+                    child: const Text('重试'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      }
+    }
 
     if (disableAnim) return banner;
 

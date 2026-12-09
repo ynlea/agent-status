@@ -199,6 +199,56 @@ func (h *Hub) Remove(c *websocket.Conn) {
 	}
 }
 
+// CloseAll 优雅关闭当前所有前端、监控端与 MCP 实时路由 WebSocket 连接（用于内嵌服务退出清理）。
+func (h *Hub) CloseAll() {
+	if h == nil {
+		return
+	}
+	var toClose []*wsPeer
+	seen := make(map[*wsPeer]struct{})
+	addPeer := func(p *wsPeer) {
+		if p == nil {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		toClose = append(toClose, p)
+	}
+
+	h.mu.Lock()
+	for c, peer := range h.clients {
+		delete(h.clients, c)
+		addPeer(peer)
+	}
+	for mid, peer := range h.monitors {
+		delete(h.monitors, mid)
+		addPeer(peer)
+	}
+	for c := range h.monitorOwner {
+		delete(h.monitorOwner, c)
+	}
+	for key, set := range h.mcpLiveWatchers {
+		for c, peer := range set {
+			delete(set, c)
+			addPeer(peer)
+		}
+		delete(h.mcpLiveWatchers, key)
+	}
+	for c := range h.mcpLiveOwner {
+		delete(h.mcpLiveOwner, c)
+	}
+	for mid := range h.mcpLiveInFlight {
+		delete(h.mcpLiveInFlight, mid)
+	}
+	h.mu.Unlock()
+
+	for _, peer := range toClose {
+		peer.close()
+	}
+}
+
 // SetMonitor registers a monitor websocket for machineID (replaces previous).
 func (h *Hub) SetMonitor(machineID string, c *websocket.Conn) {
 	if machineID == "" || c == nil {

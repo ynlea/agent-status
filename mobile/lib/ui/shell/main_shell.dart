@@ -9,6 +9,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_platform.dart';
+import '../../data/prefs/active_connection.dart';
 import '../../data/prefs/settings_store.dart';
 import '../../data/repo/mcp_repository.dart';
 import '../../data/repo/quota_repository.dart';
@@ -62,6 +63,12 @@ const _primaryDestinations = <_NavDestination>[
     activeIcon: Icons.bar_chart_rounded,
   ),
 ];
+
+const _localMachineDestination = _NavDestination(
+  label: '本机',
+  icon: Icons.computer_outlined,
+  activeIcon: Icons.computer_rounded,
+);
 
 const _secondaryDestinations = <_NavDestination>[
   _NavDestination(
@@ -139,8 +146,6 @@ class MainShell extends ConsumerStatefulWidget {
 class _MainShellState extends ConsumerState<MainShell>
     with WidgetsBindingObserver {
   bool? _sidebarCollapsedOverride;
-  DesktopMonitorState _desktopMonitor = DesktopMonitorController.instance.state;
-  StreamSubscription<DesktopMonitorState>? _desktopMonSub;
   TodayOverviewRepository? _overviewRepo;
   UsageRepository? _usageRepo;
   UsageEventsRepository? _recordsRepo;
@@ -215,10 +220,6 @@ class _MainShellState extends ConsumerState<MainShell>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _desktopMonSub =
-        DesktopMonitorController.instance.stateStream.listen((next) {
-      if (mounted) setState(() => _desktopMonitor = next);
-    });
     WidgetsBinding.instance.addPostFrameCallback((_) => _syncTabVisibility());
   }
 
@@ -237,7 +238,6 @@ class _MainShellState extends ConsumerState<MainShell>
     _usageRepo?.setPageVisible(false);
     _recordsRepo?.setPageVisible(false);
     _sproutRepo?.setPageVisible(false);
-    unawaited(_desktopMonSub?.cancel() ?? Future.value());
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -274,7 +274,9 @@ class _MainShellState extends ConsumerState<MainShell>
   }
 
   void _showDesktopMonitorSheet() {
-    final st = _desktopMonitor;
+    final st = ref.read(desktopMonitorStateProvider);
+    final conn = ref.read(activeConnectionProvider);
+    final isLocalMode = conn.isLocalMode;
     unawaited(
       showQingyaAdaptiveSheet<void>(
         context: context,
@@ -300,7 +302,7 @@ class _MainShellState extends ConsumerState<MainShell>
                     const SizedBox(width: 9),
                     Expanded(
                       child: Text(
-                        '本机采集服务',
+                        isLocalMode ? '本机服务' : '本机采集服务',
                         style: TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w600,
@@ -332,13 +334,53 @@ class _MainShellState extends ConsumerState<MainShell>
                     ),
                   ),
                 ],
-                if (st.binaryPath.isNotEmpty || st.configPath.isNotEmpty) ...[
+                if (st.binaryPath.isNotEmpty ||
+                    st.configPath.isNotEmpty ||
+                    (isLocalMode && st.localDbPath.isNotEmpty)) ...[
                   const SizedBox(height: 14),
                   QingyaCollapsibleSection(
                     title: '诊断信息',
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        if (isLocalMode && st.localBaseUrl.isNotEmpty) ...[
+                          Text(
+                            '回环地址',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          SelectableText(
+                            st.localBaseUrl,
+                            style: qingyaMonoStyle(
+                              size: 11.5,
+                              color: c.textSecondary,
+                              tabular: false,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                        ],
+                        if (isLocalMode && st.localDbPath.isNotEmpty) ...[
+                          Text(
+                            '本地数据库',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          SelectableText(
+                            st.localDbPath,
+                            style: qingyaMonoStyle(
+                              size: 11.5,
+                              color: c.textSecondary,
+                              tabular: false,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                        ],
                         if (st.binaryPath.isNotEmpty) ...[
                           Text(
                             '程序位置',
@@ -398,7 +440,7 @@ class _MainShellState extends ConsumerState<MainShell>
                         unawaited(DesktopMonitorController.instance.restart());
                       },
                       icon: const Icon(Icons.restart_alt_rounded, size: 16),
-                      label: const Text('重新启动'),
+                      label: Text(isLocalMode ? '重启本机服务' : '重新启动'),
                     ),
                   ],
                 ),
@@ -415,7 +457,11 @@ class _MainShellState extends ConsumerState<MainShell>
     final c = context.qingya;
     final viewport = viewportOf(context);
     final index = widget.navigationShell.currentIndex;
-    final latestRel = ref.watch(latestReleaseProvider).valueOrNull;
+    final activeConn = ref.watch(activeConnectionProvider);
+    final desktopMonitor = ref.watch(desktopMonitorStateProvider);
+    final isLocalMode = activeConn.isLocalMode;
+    final latestRel =
+        isLocalMode ? null : ref.watch(latestReleaseProvider).valueOrNull;
     final shellStats = ref.watch(
       statusRepositoryProvider.select((snap) {
         var confirm = 0;
@@ -486,13 +532,17 @@ class _MainShellState extends ConsumerState<MainShell>
             mcpPendingCount: shellStats.mcpPendingCount,
             mcpActiveSessionsCount: shellStats.mcpActiveSessionsCount,
             showSprout: sproutEnabled,
-            desktopMonitor: _desktopMonitor,
+            activeConnection: activeConn,
+            desktopMonitor: desktopMonitor,
             appUpdate: appUpdate,
             onTap: _onTap,
             onSelectGatewayTab: _onSelectGatewayTab,
             onOpenCommandPalette: _openCommandPalette,
             onRefreshServer: () => unawaited(
               ref.read(statusRepositoryProvider.notifier).refresh(),
+            ),
+            onRestartLocalServer: () => unawaited(
+              DesktopMonitorController.instance.restart(),
             ),
             onTapDesktopMonitor: _showDesktopMonitorSheet,
             onTapUpdateNotice: () {
@@ -556,10 +606,16 @@ class _MainShellState extends ConsumerState<MainShell>
           badgeColor: c.confirm,
         ),
         LiquidNavItem(
-          label: _primaryDestinations[2].label,
-          icon: _primaryDestinations[2].icon,
-          activeIcon: _primaryDestinations[2].activeIcon,
-          badgeCount: outdatedDevicesCount,
+          label: isLocalMode
+              ? _localMachineDestination.label
+              : _primaryDestinations[2].label,
+          icon: isLocalMode
+              ? _localMachineDestination.icon
+              : _primaryDestinations[2].icon,
+          activeIcon: isLocalMode
+              ? _localMachineDestination.activeIcon
+              : _primaryDestinations[2].activeIcon,
+          badgeCount: isLocalMode ? 0 : outdatedDevicesCount,
           badgeColor: c.working,
         ),
         LiquidNavItem(
@@ -916,12 +972,14 @@ class _CollapsibleSidebar extends StatelessWidget {
     required this.mcpPendingCount,
     required this.mcpActiveSessionsCount,
     required this.showSprout,
+    required this.activeConnection,
     required this.desktopMonitor,
     required this.appUpdate,
     required this.onTap,
     required this.onSelectGatewayTab,
     required this.onOpenCommandPalette,
     required this.onRefreshServer,
+    required this.onRestartLocalServer,
     required this.onTapDesktopMonitor,
     required this.onTapUpdateNotice,
   });
@@ -938,23 +996,27 @@ class _CollapsibleSidebar extends StatelessWidget {
   final int mcpPendingCount;
   final int mcpActiveSessionsCount;
   final bool showSprout;
+  final ActiveConnection activeConnection;
   final DesktopMonitorState desktopMonitor;
   final AppUpdateState appUpdate;
   final ValueChanged<int> onTap;
   final ValueChanged<int> onSelectGatewayTab;
   final VoidCallback onOpenCommandPalette;
   final VoidCallback onRefreshServer;
+  final VoidCallback onRestartLocalServer;
   final VoidCallback onTapDesktopMonitor;
   final VoidCallback onTapUpdateNotice;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final isLocalMode = activeConnection.isLocalMode;
+    final localError = (activeConnection.error ?? '').trim();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 品牌标识（图标原地锚定，展开仅显文字，与顶栏中心线严格齐平）
+        // 品牌标识（图标原地锚定，展开仅显文字与模式徽标，与顶栏中心线严格齐平）
         Padding(
           padding: const EdgeInsets.fromLTRB(
             _kSidebarOuterPad,
@@ -962,20 +1024,54 @@ class _CollapsibleSidebar extends StatelessWidget {
             _kSidebarOuterPad,
             12,
           ),
-          child: _SidebarFixedSlotRow(
-            collapsed: collapsed,
-            labelOpacity: labelOpacity,
-            height: 36,
-            leading: const QingyaBrandMark(size: 28),
-            trailing: Text(
-              '轻芽',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 15.5,
-                fontWeight: FontWeight.w700,
-                color: c.textPrimary,
-                letterSpacing: -0.2,
+          child: Tooltip(
+            message: isLocalMode ? '轻芽 · 本地单机' : '轻芽',
+            child: _SidebarFixedSlotRow(
+              collapsed: collapsed,
+              labelOpacity: labelOpacity,
+              height: 36,
+              leading: const QingyaBrandMark(size: 28),
+              trailing: Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      '轻芽',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w700,
+                        color: c.textPrimary,
+                        letterSpacing: -0.2,
+                      ),
+                    ),
+                  ),
+                  if (isLocalMode) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6.5,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.primarySoft,
+                        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                        border: Border.all(
+                          color: c.primary.withValues(alpha: 0.22),
+                        ),
+                      ),
+                      child: Text(
+                        '本地单机',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: c.primary,
+                          height: 1.1,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
           ),
@@ -1047,21 +1143,23 @@ class _CollapsibleSidebar extends StatelessWidget {
                 ),
                 for (var i = 0; i < 3; i++)
                   _SidebarTile(
-                    destination: _primaryDestinations[i],
+                    destination: (i == 2 && isLocalMode)
+                        ? _localMachineDestination
+                        : _primaryDestinations[i],
                     selected: index == i,
                     collapsed: collapsed,
                     labelOpacity: labelOpacity,
                     badgeCount: i == 1
                         ? (confirmCount > 0 ? confirmCount : activeCount)
-                        : (i == 2 ? outdatedDevicesCount : 0),
+                        : (i == 2 && !isLocalMode ? outdatedDevicesCount : 0),
                     badgeColor: i == 1 && confirmCount > 0
                         ? c.confirm
-                        : (i == 2 && outdatedDevicesCount > 0
+                        : (i == 2 && !isLocalMode && outdatedDevicesCount > 0
                             ? c.working
                             : null),
                     badgeSoft: i == 1 && confirmCount > 0
                         ? c.confirmSoft
-                        : (i == 2 && outdatedDevicesCount > 0
+                        : (i == 2 && !isLocalMode && outdatedDevicesCount > 0
                             ? c.workingSoft
                             : null),
                     onTap: () => onTap(i),
@@ -1182,31 +1280,67 @@ class _CollapsibleSidebar extends StatelessWidget {
                   onTap: onTapUpdateNotice,
                 ),
               ],
-              if (!connected) ...[
-                const SizedBox(height: 6),
-                _SidebarStatusNotice(
-                  collapsed: collapsed,
-                  labelOpacity: labelOpacity,
-                  dotColor: c.confirm,
-                  label: '服务未连接，点击重试',
-                  tooltip: '服务连接已断开，点击重试',
-                  onTap: onRefreshServer,
-                ),
-              ],
-              if (isDesktopMonitorSupported &&
-                  (!desktopMonitor.running ||
-                      (desktopMonitor.lastError ?? '').isNotEmpty)) ...[
-                const SizedBox(height: 6),
-                _SidebarStatusNotice(
-                  collapsed: collapsed,
-                  labelOpacity: labelOpacity,
-                  dotColor: (desktopMonitor.lastError ?? '').isNotEmpty
-                      ? c.confirm
-                      : c.working,
-                  label: desktopMonitor.statusLabel,
-                  tooltip: '本机采集：${desktopMonitor.statusLabel}',
-                  onTap: onTapDesktopMonitor,
-                ),
+              if (isLocalMode) ...[
+                if (activeConnection.isStarting) ...[
+                  const SizedBox(height: 6),
+                  _SidebarStatusNotice(
+                    collapsed: collapsed,
+                    labelOpacity: labelOpacity,
+                    dotColor: c.primary,
+                    loading: true,
+                    label: '正在启动本机服务…',
+                    tooltip: '正在启动本机服务，请稍候',
+                    onTap: onTapDesktopMonitor,
+                  ),
+                ] else if (localError.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  _SidebarStatusNotice(
+                    collapsed: collapsed,
+                    labelOpacity: labelOpacity,
+                    dotColor: c.confirm,
+                    label: '重试启动本机服务',
+                    tooltip: localError,
+                    onTap: onRestartLocalServer,
+                  ),
+                ] else if (!connected) ...[
+                  const SizedBox(height: 6),
+                  _SidebarStatusNotice(
+                    collapsed: collapsed,
+                    labelOpacity: labelOpacity,
+                    dotColor: c.primary,
+                    loading: true,
+                    label: '正在连接本机服务…',
+                    tooltip: '正在连接本机服务，点击重试',
+                    onTap: onRefreshServer,
+                  ),
+                ],
+              ] else ...[
+                if (!connected) ...[
+                  const SizedBox(height: 6),
+                  _SidebarStatusNotice(
+                    collapsed: collapsed,
+                    labelOpacity: labelOpacity,
+                    dotColor: c.confirm,
+                    label: '服务未连接，点击重试',
+                    tooltip: '服务连接已断开，点击重试',
+                    onTap: onRefreshServer,
+                  ),
+                ],
+                if (isDesktopMonitorSupported &&
+                    (!desktopMonitor.running ||
+                        (desktopMonitor.lastError ?? '').isNotEmpty)) ...[
+                  const SizedBox(height: 6),
+                  _SidebarStatusNotice(
+                    collapsed: collapsed,
+                    labelOpacity: labelOpacity,
+                    dotColor: (desktopMonitor.lastError ?? '').isNotEmpty
+                        ? c.confirm
+                        : c.working,
+                    label: desktopMonitor.statusLabel,
+                    tooltip: '本机采集：${desktopMonitor.statusLabel}',
+                    onTap: onTapDesktopMonitor,
+                  ),
+                ],
               ],
             ],
           ),
@@ -1224,6 +1358,7 @@ class _SidebarStatusNotice extends StatelessWidget {
     required this.label,
     required this.tooltip,
     required this.onTap,
+    this.loading = false,
   });
 
   final bool collapsed;
@@ -1232,6 +1367,7 @@ class _SidebarStatusNotice extends StatelessWidget {
   final String label;
   final String tooltip;
   final VoidCallback onTap;
+  final bool loading;
 
   @override
   Widget build(BuildContext context) {
@@ -1248,14 +1384,23 @@ class _SidebarStatusNotice extends StatelessWidget {
             collapsed: collapsed,
             labelOpacity: labelOpacity,
             height: 34,
-            leading: Container(
-              width: 7,
-              height: 7,
-              decoration: BoxDecoration(
-                color: dotColor,
-                shape: BoxShape.circle,
-              ),
-            ),
+            leading: loading
+                ? SizedBox(
+                    width: 11,
+                    height: 11,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.7,
+                      color: dotColor,
+                    ),
+                  )
+                : Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      color: dotColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
             trailing: Text(
               label,
               maxLines: 1,

@@ -4,7 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
-import '../prefs/settings_store.dart';
+import '../prefs/active_connection.dart';
 import 'live_refresh_coordinator.dart';
 
 class QuotaState {
@@ -57,10 +57,13 @@ class QuotaState {
 
 class QuotaRepository extends StateNotifier<QuotaState> {
   QuotaRepository(this._ref) : super(const QuotaState()) {
-    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
-      if (prev?.baseUrl != next.baseUrl ||
-          prev?.apiKey != next.apiKey ||
-          prev?.demoMode != next.demoMode) {
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (prev?.endpointKey != next.endpointKey) {
+        _reqSeq++;
+        _inFlightNonSilent = false;
+        _liveGate.cancelPending();
+        UiInteractionGate.instance.cancelPending('quota_silent');
+        state = const QuotaState();
         unawaited(refresh());
       }
     });
@@ -73,8 +76,9 @@ class QuotaRepository extends StateNotifier<QuotaState> {
     minInterval: const Duration(seconds: 5),
   );
   bool _inFlightNonSilent = false;
+  int _reqSeq = 0;
 
-  AppSettings get _settings => _ref.read(settingsProvider);
+  ActiveConnection get _conn => _ref.read(activeConnectionProvider);
 
   @override
   void dispose() {
@@ -85,8 +89,8 @@ class QuotaRepository extends StateNotifier<QuotaState> {
 
   /// 收到服务端 WebSocket quota_updated 广播后按防抖与冷却静默刷新。
   void onQuotaUpdated() {
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode) return;
+    final c = _conn;
+    if (!c.canRequestApi) return;
     _liveGate.schedule(() {
       if (!mounted) return;
       unawaited(refresh(silent: true));
@@ -104,13 +108,25 @@ class QuotaRepository extends StateNotifier<QuotaState> {
   }
 
   Future<void> refresh({bool silent = false}) async {
-    final s = _settings;
-    if (s.demoMode) {
+    final c = _conn;
+    final endpointKey = c.endpointKey;
+    if (c.demoMode) {
+      _reqSeq++;
+      _inFlightNonSilent = false;
       state = _demoState();
       return;
     }
-    if (!s.isConfigured) {
-      state = const QuotaState(initialized: true);
+    if (!c.canRequestApi) {
+      _reqSeq++;
+      _inFlightNonSilent = false;
+      if (c.isLocalMode && c.isStarting) {
+        state = const QuotaState(loading: true, initialized: false);
+      } else {
+        state = QuotaState(
+          initialized: true,
+          error: c.isLocalMode ? c.error : null,
+        );
+      }
       return;
     }
     if (silent && _inFlightNonSilent) return;
@@ -124,10 +140,15 @@ class QuotaRepository extends StateNotifier<QuotaState> {
       _inFlightNonSilent = true;
       state = state.copyWith(loading: true, clearError: true);
     }
+    final seq = ++_reqSeq;
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
       final data = await client.fetchQuotas();
-      if (!mounted) return;
+      if (!mounted ||
+          seq != _reqSeq ||
+          _ref.read(activeConnectionProvider).endpointKey != endpointKey) {
+        return;
+      }
       final nextState = QuotaState(
         quotas: data.quotas,
         diagnostics: data.diagnostics,
@@ -136,14 +157,14 @@ class QuotaRepository extends StateNotifier<QuotaState> {
       );
       if (silent) {
         UiInteractionGate.instance.runWhenIdle('quota_silent', () {
-          if (!mounted) return;
+          if (!mounted || seq != _reqSeq) return;
           state = nextState;
         });
       } else {
         state = nextState;
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _reqSeq) return;
       state = state.copyWith(
         loading: false,
         error: silent ? state.error : '$e',
@@ -153,11 +174,11 @@ class QuotaRepository extends StateNotifier<QuotaState> {
       if (acquiredSilentGate) {
         _liveGate.markCompleted(
           onPending: () {
-            if (!mounted) return;
+            if (!mounted || seq != _reqSeq) return;
             unawaited(refresh(silent: true));
           },
         );
-      } else if (!silent) {
+      } else if (!silent && seq == _reqSeq) {
         _inFlightNonSilent = false;
         _liveGate.markExternalRefreshCompleted();
       }
@@ -169,13 +190,13 @@ class QuotaRepository extends StateNotifier<QuotaState> {
     String machineId, {
     String? agent,
   }) async {
-    final s = _settings;
-    if (s.demoMode) {
+    final c = _conn;
+    if (c.demoMode) {
       state = _demoState();
       return true;
     }
-    if (!s.isConfigured) return false;
-    final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+    if (!c.canRequestApi) return false;
+    final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
     final cmd = await client.refreshMachineQuota(machineId, agent: agent);
     // 给监测端异步上报留出短暂窗口后再拉一次。
     await Future<void>.delayed(const Duration(milliseconds: 900));

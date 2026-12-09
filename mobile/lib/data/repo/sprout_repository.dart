@@ -9,6 +9,7 @@ import '../../domain/models.dart';
 import '../../domain/sprout_garden.dart';
 import '../../domain/sprout_growth.dart';
 import '../api/rest_client.dart';
+import '../prefs/active_connection.dart';
 import '../prefs/settings_store.dart';
 import 'live_refresh_coordinator.dart';
 import 'status_repository.dart';
@@ -55,13 +56,14 @@ final sproutGardenProvider = StateNotifierProvider<SproutGardenNotifier,
         return;
       }
       unawaited(notifier.refresh(silent: true));
-      return;
     }
-    final connChanged = prev?.baseUrl != next.baseUrl ||
-        prev?.apiKey != next.apiKey ||
-        prev?.demoMode != next.demoMode;
-    if (connChanged && next.islandSproutEnabled) {
-      unawaited(notifier.refresh(silent: false));
+  });
+  ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+    if (prev?.endpointKey != next.endpointKey) {
+      notifier.onConnectionChanged();
+      if (ref.read(settingsProvider).islandSproutEnabled) {
+        unawaited(notifier.refresh(silent: false));
+      }
     }
   });
   ref.listen<UsageUpdateSignal>(usageUpdateSignalProvider, (prev, next) {
@@ -118,6 +120,7 @@ class SproutGardenNotifier
   static const _kLocalSinceDayV2 = 'sprout_local_since_day_v2';
   static const _kLocalDrawsV2 = 'sprout_local_draws_v2';
 
+  int _reqSeq = 0;
   bool _fetching = false;
   bool _pageVisible = false;
   bool _dirtyWhileHidden = false;
@@ -150,10 +153,22 @@ class SproutGardenNotifier
     }
   }
 
+  /// 连接模式或端点切换时重置温室内存缓存并递增序号，避免旧连接在途响应覆盖新模式。
+  void onConnectionChanged() {
+    _reqSeq++;
+    _fetching = false;
+    _liveGate.cancelPending();
+    UiInteractionGate.instance.cancelPending('sprout_silent');
+    _dirtyWhileHidden = false;
+    _rawV1Base = null;
+    state = const AsyncValue.loading();
+  }
+
   /// 接收用量推送：仅记脏待进入温室或手动刷新时同步，避免高频用量推送在后台持续拉取 90 天温室数据。
   void onUsageUpdated() {
     final settings = _ref.read(settingsProvider);
-    if (!settings.islandSproutEnabled || !settings.isConfigured || settings.demoMode) {
+    final conn = _ref.read(activeConnectionProvider);
+    if (!settings.islandSproutEnabled || !conn.canRequestApi) {
       return;
     }
     _dirtyWhileHidden = true;
@@ -236,7 +251,21 @@ class SproutGardenNotifier
 
   Future<void> refresh({bool silent = false}) async {
     final settings = _ref.read(settingsProvider);
-    if (settings.demoMode || !settings.isConfigured) {
+    final conn = _ref.read(activeConnectionProvider);
+    final endpointKey = conn.endpointKey;
+    if (conn.isLocalMode && !conn.canRequestApi) {
+      _reqSeq++;
+      _fetching = false;
+      if (conn.isStarting) {
+        state = const AsyncValue.loading();
+      } else if ((conn.error ?? '').trim().isNotEmpty) {
+        state = AsyncValue.error(StateError(conn.error!), StackTrace.current);
+      }
+      return;
+    }
+    if (conn.demoMode || !conn.canRequestApi) {
+      _reqSeq++;
+      _fetching = false;
       final base = _demoCache ?? buildDemoSproutGarden();
       final evaluated = evaluateLocalLotteryEpoch(
         base,
@@ -262,24 +291,34 @@ class SproutGardenNotifier
       UiInteractionGate.instance.cancelPending('sprout_silent');
     }
 
+    final seq = ++_reqSeq;
     _fetching = true;
     _dirtyWhileHidden = false;
     if (!silent && !state.hasValue) {
       state = const AsyncValue.loading();
     }
     try {
-      final client = _clientFactory(settings.baseUrl, settings.apiKey);
+      final client = _clientFactory(conn.baseUrl, conn.apiKey);
       var snap = await client.fetchSproutGarden(days: 90);
+      if (!mounted ||
+          seq != _reqSeq ||
+          _ref.read(activeConnectionProvider).endpointKey != endpointKey) {
+        return;
+      }
       if (snap.lottery.version < 2) {
         snap = await _adaptLegacyServerSnapshot(snap);
       } else {
         _rawV1Base = null;
       }
-      if (!mounted) return;
+      if (!mounted ||
+          seq != _reqSeq ||
+          _ref.read(activeConnectionProvider).endpointKey != endpointKey) {
+        return;
+      }
       if (silent) {
         if (!_sameSproutGardenSnapshot(state.valueOrNull, snap)) {
           UiInteractionGate.instance.runWhenIdle('sprout_silent', () {
-            if (!mounted) return;
+            if (!mounted || seq != _reqSeq) return;
             state = AsyncValue.data(snap);
           });
         }
@@ -290,21 +329,23 @@ class SproutGardenNotifier
         unawaited(_detectCelebrations(snap));
       }
     } catch (e, st) {
-      if (!mounted) return;
+      if (!mounted || seq != _reqSeq) return;
       if (!state.hasValue) {
         state = AsyncValue.error(e, st);
       }
     } finally {
-      _fetching = false;
+      if (seq == _reqSeq) {
+        _fetching = false;
+      }
       if (acquiredSilentGate) {
         _liveGate.markCompleted(
           onPending: () {
-            if (!mounted) return;
+            if (!mounted || seq != _reqSeq) return;
             unawaited(refresh(silent: true));
           },
           minIntervalOverride: _currentCooldown,
         );
-      } else {
+      } else if (seq == _reqSeq) {
         _liveGate.markExternalRefreshCompleted();
       }
     }
@@ -317,7 +358,11 @@ class SproutGardenNotifier
       throw StateError('温室数据尚未就绪');
     }
     final settings = _ref.read(settingsProvider);
-    if (settings.demoMode || !settings.isConfigured) {
+    final conn = _ref.read(activeConnectionProvider);
+    if (conn.isLocalMode && !conn.canRequestApi) {
+      throw StateError('本地服务尚未就绪');
+    }
+    if (conn.demoMode || !conn.canRequestApi) {
       final res = _drawInMemory(
         base: _demoCache ?? cur,
         sinceDay: cur.profile.sinceDay.isNotEmpty
@@ -335,8 +380,8 @@ class SproutGardenNotifier
 
     try {
       final client = RestClient(
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
+        baseUrl: conn.baseUrl,
+        apiKey: conn.apiKey,
       );
       final res = await client.drawTodaySprout();
       if (mounted) {
@@ -440,19 +485,19 @@ class SproutGardenNotifier
   Future<void> equipPot(SproutPot pot) async {
     final cur = state.valueOrNull;
     if (cur == null) return;
-    final settings = _ref.read(settingsProvider);
+    final conn = _ref.read(activeConnectionProvider);
     final optimistic = cur.withProfile(
       cur.profile.copyWith(equippedPot: pot, updatedAt: DateTime.now()),
     );
     state = AsyncValue.data(optimistic);
-    if (settings.demoMode || !settings.isConfigured) {
-      _demoCache = optimistic;
+    if (conn.demoMode || !conn.canRequestApi) {
+      if (!conn.isLocalMode) _demoCache = optimistic;
       return;
     }
     try {
       final client = RestClient(
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
+        baseUrl: conn.baseUrl,
+        apiKey: conn.apiKey,
       );
       final saved = await client.updateSproutProfile(equippedPot: pot.slug);
       if (!mounted) return;
@@ -469,7 +514,7 @@ class SproutGardenNotifier
   Future<void> setFeaturedBadge(SproutBadgeKind? badge) async {
     final cur = state.valueOrNull;
     if (cur == null) return;
-    final settings = _ref.read(settingsProvider);
+    final conn = _ref.read(activeConnectionProvider);
     final optimistic = cur.withProfile(
       badge == null
           ? cur.profile.copyWith(clearBadge: true, updatedAt: DateTime.now())
@@ -479,14 +524,14 @@ class SproutGardenNotifier
             ),
     );
     state = AsyncValue.data(optimistic);
-    if (settings.demoMode || !settings.isConfigured) {
-      _demoCache = optimistic;
+    if (conn.demoMode || !conn.canRequestApi) {
+      if (!conn.isLocalMode) _demoCache = optimistic;
       return;
     }
     try {
       final client = RestClient(
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
+        baseUrl: conn.baseUrl,
+        apiKey: conn.apiKey,
       );
       final saved = await client.updateSproutProfile(
         featuredBadge: badge?.slug ?? '',
@@ -506,17 +551,17 @@ class SproutGardenNotifier
     final cur = state.valueOrNull;
     if (cur == null) return;
     final trimmed = note.trim();
-    final settings = _ref.read(settingsProvider);
+    final conn = _ref.read(activeConnectionProvider);
     final optimistic = cur.withDayUpdated(day, note: trimmed);
     state = AsyncValue.data(optimistic);
-    if (settings.demoMode || !settings.isConfigured) {
-      _demoCache = optimistic;
+    if (conn.demoMode || !conn.canRequestApi) {
+      if (!conn.isLocalMode) _demoCache = optimistic;
       return;
     }
     try {
       final client = RestClient(
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
+        baseUrl: conn.baseUrl,
+        apiKey: conn.apiKey,
       );
       final saved = await client.upsertSproutDayNote(day, note: trimmed);
       if (!mounted) return;
@@ -545,18 +590,18 @@ class SproutGardenNotifier
   Future<void> harvestDay(String day) async {
     final cur = state.valueOrNull;
     if (cur == null) return;
-    final settings = _ref.read(settingsProvider);
+    final conn = _ref.read(activeConnectionProvider);
     final nowIso = DateTime.now().toUtc().toIso8601String();
     final optimistic = cur.withDayUpdated(day, harvestedAt: nowIso);
     state = AsyncValue.data(optimistic);
-    if (settings.demoMode || !settings.isConfigured) {
-      _demoCache = optimistic;
+    if (conn.demoMode || !conn.canRequestApi) {
+      if (!conn.isLocalMode) _demoCache = optimistic;
       return;
     }
     try {
       final client = RestClient(
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
+        baseUrl: conn.baseUrl,
+        apiKey: conn.apiKey,
       );
       final saved = await client.upsertSproutDayNote(day, harvest: true);
       if (!mounted) return;
@@ -585,17 +630,17 @@ class SproutGardenNotifier
   Future<void> togglePinDay(String day, bool pinned) async {
     final cur = state.valueOrNull;
     if (cur == null) return;
-    final settings = _ref.read(settingsProvider);
+    final conn = _ref.read(activeConnectionProvider);
     final optimistic = cur.withDayUpdated(day, pinned: pinned);
     state = AsyncValue.data(optimistic);
-    if (settings.demoMode || !settings.isConfigured) {
-      _demoCache = optimistic;
+    if (conn.demoMode || !conn.canRequestApi) {
+      if (!conn.isLocalMode) _demoCache = optimistic;
       return;
     }
     try {
       final client = RestClient(
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
+        baseUrl: conn.baseUrl,
+        apiKey: conn.apiKey,
       );
       final saved = await client.upsertSproutDayNote(day, pinned: pinned);
       if (!mounted) return;

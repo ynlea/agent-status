@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../data/prefs/active_connection.dart';
 import '../../data/prefs/settings_store.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
@@ -72,7 +73,9 @@ class _HomePageState extends ConsumerState<HomePage> {
       ref.read(quotaRepositoryProvider.notifier).refresh(silent: true),
       ref.read(todayOverviewUsageProvider.notifier).refresh(),
     ]);
-    ref.invalidate(latestReleaseProvider);
+    if (!ref.read(activeConnectionProvider).isLocalMode) {
+      ref.invalidate(latestReleaseProvider);
+    }
   }
 
   void _openSessionById(
@@ -157,10 +160,12 @@ class _HomePageState extends ConsumerState<HomePage> {
     final wide = viewport != QingyaViewport.compact;
     final expanded = viewport == QingyaViewport.expanded;
 
+    final conn = ref.watch(activeConnectionProvider);
     final status = ref.watch(statusRepositoryProvider);
     final sessionHistory = ref.watch(sessionHistoryRepositoryProvider);
     final todayAsync = ref.watch(todayOverviewUsageProvider);
-    final latestRel = ref.watch(latestReleaseProvider).valueOrNull;
+    final latestRel =
+        conn.isLocalMode ? null : ref.watch(latestReleaseProvider).valueOrNull;
     final sproutEnabled = ref.watch(
       settingsProvider.select((s) => s.islandSproutEnabled),
     );
@@ -336,19 +341,30 @@ class _HomePageState extends ConsumerState<HomePage> {
         ),
         InteractiveStatTileData<String>(
           id: 'devices',
-          label: '在线设备',
-          value: '$onlineMachines / ${machines.length}',
+          label: conn.isLocalMode ? '本机状态' : '在线设备',
+          value: conn.isLocalMode
+              ? (onlineMachines > 0
+                  ? '在线'
+                  : (conn.isStarting ? '启动中' : '等待心跳'))
+              : '$onlineMachines / ${machines.length}',
           accent: c.online,
-          badge: outdatedCount > 0 ? '$outdatedCount 可更新' : null,
+          badge: !conn.isLocalMode && outdatedCount > 0
+              ? '$outdatedCount 可更新'
+              : null,
           badgeColor: c.working,
-          subtext: machines.isEmpty
-              ? '暂未接入设备'
-              : (onlineMachines == machines.length
-                  ? '全部在线 · 近 12h 活跃数'
-                  : '${machines.length - onlineMachines} 台离线'),
+          subtext: conn.isLocalMode
+              ? (machines.isNotEmpty
+                  ? '${machines.first.machineName} · 点击查看本机详情'
+                  : '本地单机模式')
+              : (machines.isEmpty
+                  ? '暂未接入设备'
+                  : (onlineMachines == machines.length
+                      ? '全部在线 · 近 12h 活跃数'
+                      : '${machines.length - onlineMachines} 台离线')),
           sparkline: activeMachineSpark,
           sparklineLabels: machineSparkLabels,
-          sparklineFormatter: (v) => '${v.round()} 台活跃',
+          sparklineFormatter: (v) =>
+              conn.isLocalMode ? '${v.round()} 活跃' : '${v.round()} 台活跃',
           onTap: () => context.go('/devices'),
         ),
       ],
@@ -558,6 +574,7 @@ class _HomePageState extends ConsumerState<HomePage> {
         QingyaDisconnectBanner(
           connected: status.connected,
           error: status.error,
+          connection: conn,
           onRetry: _refreshAll,
         ),
         QingyaFadeSwitcher(

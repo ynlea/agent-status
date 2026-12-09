@@ -8,6 +8,7 @@ import '../../domain/models.dart';
 import '../api/rest_client.dart';
 import '../api/ws_client.dart';
 import '../desktop/desktop_monitor.dart';
+import '../prefs/active_connection.dart';
 import '../prefs/settings_store.dart';
 import 'live_refresh_coordinator.dart';
 import 'mcp_repository.dart';
@@ -129,11 +130,9 @@ class StatusSnapshot {
 
 class StatusRepository extends StateNotifier<StatusSnapshot> {
   StatusRepository(this._ref) : super(const StatusSnapshot()) {
-    _ref.listen<AppSettings>(settingsProvider, (prev, next) {
-      if (prev?.baseUrl != next.baseUrl ||
-          prev?.apiKey != next.apiKey ||
-          prev?.demoMode != next.demoMode) {
-        unawaited(refresh());
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (prev?.endpointKey != next.endpointKey) {
+        unawaited(_refreshInternal(resetSnapshot: true));
       }
     });
     unawaited(refresh());
@@ -147,18 +146,19 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
   bool _wsEverConnected = false;
   bool _softRefreshing = false;
   int _stateMutationSeq = 0;
+  int _refreshSeq = 0;
 
   static const _wsHealthyPollInterval = Duration(seconds: 30);
   static const _wsFallbackPollInterval = Duration(seconds: 8);
 
-  AppSettings get _settings => _ref.read(settingsProvider);
+  ActiveConnection get _conn => _ref.read(activeConnectionProvider);
 
   void _startPollingIfNeeded() {
     _poll?.cancel();
     _poll = null;
     if (_backgrounded) return;
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode) return;
+    final c = _conn;
+    if (!c.canRequestApi) return;
     // WS 在线时由长连接实时推送，兜底轮询降至 30 秒；WS 断连期间自动加密至 8 秒兜底。
     final interval =
         _wsConnected ? _wsHealthyPollInterval : _wsFallbackPollInterval;
@@ -177,21 +177,21 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     }
   }
 
-  Future<void> refresh() async {
-    final s = _settings;
+  Future<void> refresh() => _refreshInternal(resetSnapshot: false);
+
+  Future<void> _refreshInternal({required bool resetSnapshot}) async {
+    final c = _conn;
+    final reqSeq = ++_refreshSeq;
     await _ws?.dispose();
+    if (!mounted || reqSeq != _refreshSeq) return;
     _ws = null;
     _wsConnected = false;
     _wsEverConnected = false;
     _poll?.cancel();
     UiInteractionGate.instance.cancelPending('status_soft_refresh');
 
-    if (!s.isConfigured) {
-      state = const StatusSnapshot();
-      return;
-    }
-
-    if (s.demoMode) {
+    if (c.demoMode) {
+      _stateMutationSeq++;
       state = StatusSnapshot(
         machines: _buildDemoMachines(),
         sessions: _demoSessions,
@@ -200,10 +200,42 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       return;
     }
 
-    state = state.copyWith(loading: true, clearError: true);
+    if (!c.canRequestApi) {
+      _stateMutationSeq++;
+      if (c.isLocalMode && c.isStarting) {
+        state = StatusSnapshot(
+          loading: true,
+          machineDeletedSeq: state.machineDeletedSeq,
+          lastDeletedMachineId: state.lastDeletedMachineId,
+        );
+      } else if (c.isLocalMode && (c.error ?? '').trim().isNotEmpty) {
+        state = StatusSnapshot(
+          loading: false,
+          connected: false,
+          error: c.error,
+          machineDeletedSeq: state.machineDeletedSeq,
+          lastDeletedMachineId: state.lastDeletedMachineId,
+        );
+      } else {
+        state = const StatusSnapshot();
+      }
+      return;
+    }
+
+    if (resetSnapshot) {
+      _stateMutationSeq++;
+      state = StatusSnapshot(
+        loading: true,
+        machineDeletedSeq: state.machineDeletedSeq,
+        lastDeletedMachineId: state.lastDeletedMachineId,
+      );
+    } else {
+      state = state.copyWith(loading: true, clearError: true);
+    }
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
       final machines = await client.fetchMachines();
+      if (!mounted || reqSeq != _refreshSeq) return;
       // 并行拉会话，降低多设备时的刷新延迟
       final sessionLists = await Future.wait(
         machines.map((m) async {
@@ -213,6 +245,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
               .toList();
         }),
       );
+      if (!mounted || reqSeq != _refreshSeq) return;
       final sessions = <Session>[
         for (final list in sessionLists) ...list,
       ];
@@ -225,18 +258,28 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
         machineDeletedSeq: state.machineDeletedSeq,
         lastDeletedMachineId: state.lastDeletedMachineId,
       );
-      _bindWs(s);
-      unawaited(_ref.read(upgradeRepositoryProvider.notifier).syncFromServer());
+      _bindWs(c);
+      if (!c.isLocalMode) {
+        unawaited(_ref.read(upgradeRepositoryProvider.notifier).syncFromServer());
+      }
       _startPollingIfNeeded();
     } catch (e) {
+      if (!mounted || reqSeq != _refreshSeq) return;
       final msg = e.toString();
-      final friendly = msg.contains('SocketException') ||
-              msg.contains('Failed host lookup') ||
-              msg.contains('Network is unreachable')
-          ? '无法访问服务器（网络/权限/域名）。请确认服务端在线且地址填写正确（形如 https://status.example.com）'
-          : msg.contains('TimeoutException')
-              ? '连接超时，请检查网络连接与服务端是否在线'
-              : msg;
+      final friendly = c.isLocalMode
+          ? (msg.contains('SocketException') ||
+                  msg.contains('Connection refused')
+              ? '无法连接本机内置服务，请稍候重试或在设置中重启本地服务'
+              : msg.contains('TimeoutException')
+                  ? '连接本地服务超时，请稍候重试'
+                  : msg)
+          : (msg.contains('SocketException') ||
+                  msg.contains('Failed host lookup') ||
+                  msg.contains('Network is unreachable')
+              ? '无法访问服务器（网络/权限/域名）。请确认服务端在线且地址填写正确（形如 https://status.example.com）'
+              : msg.contains('TimeoutException')
+                  ? '连接超时，请检查网络连接与服务端是否在线'
+                  : msg);
       state = state.copyWith(
         loading: false,
         connected: false,
@@ -246,12 +289,12 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
   }
 
   Future<void> renameMachine(String machineId, String name) async {
-    final s = _settings;
+    final c = _conn;
     name = name.trim();
     if (name.isEmpty) {
       throw Exception('名称不能为空');
     }
-    if (s.demoMode) {
+    if (c.demoMode) {
       final machines = [
         for (final m in state.machines)
           if (m.machineId == machineId) m.copyWith(machineName: name) else m,
@@ -267,10 +310,10 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       state = state.copyWith(machines: machines, sessions: sessions);
       return;
     }
-    if (!s.isConfigured) {
-      throw Exception('未配置服务器');
+    if (!c.canRequestApi) {
+      throw Exception(c.isLocalMode ? '本地服务尚未就绪' : '未配置服务器');
     }
-    final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+    final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
     final updated = await client.renameMachine(machineId, name);
     final machines = [
       for (final m in state.machines)
@@ -288,22 +331,24 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
   }
 
   /// 永久删除设备及其关联的全部服务端数据。
-  /// 若删除的是当前桌面端正在托管的本机内置监测设备，先关闭本机内置监测避免删除后立刻重新上报。
+  /// 若在线模式下删除的是当前桌面端正在托管的本机内置监测设备，先关闭本机内置监测避免删除后立刻重新上报。
   Future<void> deleteMachine(String machineId) async {
-    final s = _settings;
+    final c = _conn;
+    final s = _ref.read(settingsProvider);
     final mid = machineId.trim();
     if (mid.isEmpty) {
       throw Exception('设备标识不能为空');
     }
-    if (s.demoMode) {
+    if (c.demoMode) {
       _applyMachineDeleted(mid);
       return;
     }
-    if (!s.isConfigured) {
-      throw Exception('未配置服务器');
+    if (!c.canRequestApi) {
+      throw Exception(c.isLocalMode ? '本地服务尚未就绪' : '未配置服务器');
     }
 
-    final stopLocalMonitor = s.desktopMonitorEnabled &&
+    final stopLocalMonitor = s.isOnlineMode &&
+        s.desktopMonitorEnabled &&
         DesktopMonitorController.instance.isLocalMachine(mid);
     if (stopLocalMonitor) {
       await _ref
@@ -312,7 +357,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     }
 
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
       await client.deleteMachine(mid);
     } catch (_) {
       if (stopLocalMonitor) {
@@ -367,12 +412,12 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
 
   /// 轻量全量刷新（不打断 WS）。供轮询与回前台调用。
   Future<void> softRefresh() async {
-    final s = _settings;
-    if (!s.isConfigured || s.demoMode || _softRefreshing) return;
+    final c = _conn;
+    if (!c.canRequestApi || _softRefreshing) return;
     _softRefreshing = true;
     final startMutationSeq = _stateMutationSeq;
     try {
-      final client = RestClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+      final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
       final machines = await client.fetchMachines();
       final sessionLists = await Future.wait(
         machines.map((m) async {
@@ -697,8 +742,8 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     }
   }
 
-  void _bindWs(AppSettings s) {
-    final ws = WsClient(baseUrl: s.baseUrl, apiKey: s.apiKey);
+  void _bindWs(ActiveConnection c) {
+    final ws = WsClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
     _ws = ws;
     ws.onConnectionChanged = (connected) {
       if (!mounted || _ws != ws) return;

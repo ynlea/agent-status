@@ -353,10 +353,33 @@ enum DesktopNotifyChannel {
       };
 }
 
+/// 桌面端连接运行模式：在线模式（连接远端服务端）或本地模式（桌面端单进程内置本地服务）。
+enum ConnectionMode {
+  online,
+  local;
+
+  static ConnectionMode fromStorage(String? raw) {
+    switch ((raw ?? '').trim().toLowerCase()) {
+      case 'local':
+        return ConnectionMode.local;
+      default:
+        return ConnectionMode.online;
+    }
+  }
+
+  String get storageValue => name;
+
+  String get labelZh => switch (this) {
+        ConnectionMode.online => '在线模式',
+        ConnectionMode.local => '本地模式',
+      };
+}
+
 class AppSettings {
   const AppSettings({
     this.baseUrl = '',
     this.apiKey = '',
+    this.connectionMode = ConnectionMode.online,
     this.notifyEnabled = true,
     this.notifyConfirmLevel = NotificationLevel.alert,
     this.notifyWorkingLevel = NotificationLevel.silent,
@@ -377,8 +400,12 @@ class AppSettings {
     this.desktopMonitorEnabled = true,
   });
 
+  /// 已保存的在线/远端服务端地址与密钥（切到本地模式时绝不覆盖）。
   final String baseUrl;
   final String apiKey;
+
+  /// 连接模式（默认 online，保障老版本升级后无缝停留在在线模式）。
+  final ConnectionMode connectionMode;
 
   /// 通知总开关（独立控制，关闭某子项不会联动关闭总开关）。
   final bool notifyEnabled;
@@ -425,8 +452,12 @@ class AppSettings {
   bool get notifyWorking => notifyWorkingLevel.isEnabled;
   bool get notifyDone => notifyDoneLevel.isEnabled;
 
-  bool get isConfigured =>
-      demoMode || (baseUrl.trim().isNotEmpty && apiKey.trim().isNotEmpty);
+  bool get isLocalMode => !demoMode && connectionMode == ConnectionMode.local;
+  bool get isOnlineMode => !demoMode && connectionMode == ConnectionMode.online;
+  bool get hasOnlineCredentials =>
+      baseUrl.trim().isNotEmpty && apiKey.trim().isNotEmpty;
+
+  bool get isConfigured => demoMode || isLocalMode || hasOnlineCredentials;
 
   /// 指定状态配置的原始提醒级别（不考虑总开关与过滤规则）。
   NotificationLevel rawLevelFor(SessionState state) => switch (state) {
@@ -482,6 +513,7 @@ class AppSettings {
   AppSettings copyWith({
     String? baseUrl,
     String? apiKey,
+    ConnectionMode? connectionMode,
     bool? notifyEnabled,
     NotificationLevel? notifyConfirmLevel,
     NotificationLevel? notifyWorkingLevel,
@@ -521,6 +553,7 @@ class AppSettings {
     return AppSettings(
       baseUrl: baseUrl ?? this.baseUrl,
       apiKey: apiKey ?? this.apiKey,
+      connectionMode: connectionMode ?? this.connectionMode,
       notifyEnabled: notifyEnabled ?? this.notifyEnabled,
       notifyConfirmLevel: resolveLevel(
         notifyConfirmLevel,

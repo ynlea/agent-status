@@ -6,7 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
-import '../prefs/settings_store.dart';
+import '../prefs/active_connection.dart';
 import 'session_history_repository.dart';
 
 /// 单次洞察抽屉查询参数（值相等，用作 Riverpod family 键）。
@@ -104,16 +104,16 @@ class UsageInsightRequest {
 
 final usageInsightProvider = FutureProvider.autoDispose
     .family<UsageInsightData, UsageInsightRequest>((ref, req) async {
-  final settings = ref.watch(settingsProvider);
-  if (settings.demoMode) {
+  final conn = ref.watch(activeConnectionProvider);
+  if (conn.demoMode) {
     return buildDemoUsageInsight(req);
   }
-  if (!settings.isConfigured) {
-    throw StateError('尚未配置服务端连接信息');
+  if (!conn.canRequestApi) {
+    throw StateError(conn.isLocalMode ? '本地服务尚未就绪' : '尚未配置服务端连接信息');
   }
   final client = RestClient(
-    baseUrl: settings.baseUrl,
-    apiKey: settings.apiKey,
+    baseUrl: conn.baseUrl,
+    apiKey: conn.apiKey,
   );
   return client.fetchUsageInsight(
     kind: req.kind,

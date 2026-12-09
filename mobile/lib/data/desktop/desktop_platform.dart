@@ -13,6 +13,9 @@ bool get isDesktopMonitorSupported {
       defaultTargetPlatform == TargetPlatform.linux;
 }
 
+/// 支持桌面单进程本地模式的平台（仅 Windows / Linux 桌面端）。
+bool get isLocalModeSupported => isDesktopMonitorSupported;
+
 /// 主从分栏断点：内容区宽度（逻辑像素）。
 const double kDesktopMasterDetailBreakpoint = 900;
 
