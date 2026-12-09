@@ -24,6 +24,7 @@ const (
 	CommandTypeMCPScanClients      = "mcp_scan_clients"
 	CommandTypeMCPPreviewClient    = "mcp_preview_client"
 	CommandTypeMCPApplyClient      = "mcp_apply_client"
+	CommandTypeMCPUnapplyClient    = "mcp_unapply_client"
 	CommandTypeMCPListSnapshots    = "mcp_list_snapshots"
 	CommandTypeMCPGetSnapshot      = "mcp_get_snapshot"
 	CommandTypeMCPRestoreSnapshot  = "mcp_restore_snapshot"
@@ -88,7 +89,8 @@ func ValidMonitorCommandType(t string) bool {
 		CommandTypeUpdateQuotaConfig,
 		CommandTypeMCPSyncConfig, CommandTypeMCPGetStatus,
 		CommandTypeMCPScanClients, CommandTypeMCPPreviewClient,
-		CommandTypeMCPApplyClient, CommandTypeMCPListSnapshots,
+		CommandTypeMCPApplyClient, CommandTypeMCPUnapplyClient,
+		CommandTypeMCPListSnapshots,
 		CommandTypeMCPGetSnapshot, CommandTypeMCPRestoreSnapshot,
 		CommandTypeMCPDeleteSnapshots, CommandTypeMCPImportClients,
 		CommandTypeMCPTestUpstream, CommandTypeMCPTestTool,

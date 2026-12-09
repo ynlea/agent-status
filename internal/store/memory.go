@@ -1096,15 +1096,21 @@ func (m *Memory) ListSessionHistory(q apitypes.SessionHistoryQuery) apitypes.Ses
 }
 
 func (m *Memory) Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineAfter int64) (historyDeleted int, machinesOffline int) {
+	res := m.CleanupReturning(maxAgeSeconds, maxCount, machineOfflineAfter)
+	return res.HistoryDeleted, len(res.OfflineMachines)
+}
+
+func (m *Memory) CleanupReturning(maxAgeSeconds int64, maxCount int, machineOfflineAfter int64) CleanupResult {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
+	var res CleanupResult
 	if maxAgeSeconds > 0 {
 		cut := now.Add(-time.Duration(maxAgeSeconds) * time.Second)
 		kept := m.history[:0]
 		for _, h := range m.history {
 			if h.At.Before(cut) {
-				historyDeleted++
+				res.HistoryDeleted++
 				continue
 			}
 			kept = append(kept, h)
@@ -1113,7 +1119,7 @@ func (m *Memory) Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineAfter 
 	}
 	if maxCount > 0 && len(m.history) > maxCount {
 		extra := len(m.history) - maxCount
-		historyDeleted += extra
+		res.HistoryDeleted += extra
 		m.history = m.history[extra:]
 	}
 	if machineOfflineAfter > 0 {
@@ -1122,10 +1128,46 @@ func (m *Memory) Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineAfter 
 			if mac.Online && mac.LastSeenAt.Before(cut) {
 				mac.Online = false
 				m.machines[id] = mac
-				machinesOffline++
+				res.OfflineMachines = append(res.OfflineMachines, mac)
 			}
 		}
 	}
+	// 设备离线后，将其停留在「工作中 / 需确认」的会话重置为空闲并清空计时，保留「已完成」记录。
+	for key, sess := range m.sessions {
+		mac, ok := m.machines[key.MachineID]
+		if !ok || mac.Online {
+			continue
+		}
+		if sess.State != apitypes.StateWorking && sess.State != apitypes.StateConfirm {
+			continue
+		}
+		from := sess.State
+		if mac.MachineName != "" {
+			sess.MachineName = mac.MachineName
+		}
+		effectiveTitle := extractSessionTitleFromStatus(sess)
+		if effectiveTitle == "" {
+			effectiveTitle = sess.Message
+		}
+		sess.State = apitypes.StateIdle
+		sess.AttentionReason = ""
+		sess.StartedAt = nil
+		sess.RealUsage = m.realUsageLocked(sess.MachineID, sess.Agent, sess.SessionID)
+		m.sessions[key] = sess
+		m.appendHistoryLocked(apitypes.HistoryEntry{
+			MachineID:   sess.MachineID,
+			MachineName: sess.MachineName,
+			Agent:       sess.Agent,
+			SessionID:   sess.SessionID,
+			DisplayName: sess.DisplayName,
+			FromState:   from,
+			ToState:     apitypes.StateIdle,
+			Message:     effectiveTitle,
+			Detail:      "设备离线，已自动结束运行中状态",
+			At:          now,
+		})
+		res.ResetSessions = append(res.ResetSessions, sess)
+	}
 	m.pruneExpiredMCPCallsLocked(now)
-	return historyDeleted, machinesOffline
+	return res
 }

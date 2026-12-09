@@ -389,14 +389,14 @@ func InspectTarget(targetPath, centralSkillDir string, ledger *OwnershipLedger, 
 				insp.CurrentTreeSHA256 = h.TreeSHA256
 				insp.DeployedTreeSHA256 = h.TreeSHA256
 			} else {
-				insp.Reason = "managed symlink points to missing central store directory"
+				insp.Reason = "受管软链接指向的中央技能库目录已不存在"
 			}
 			return insp, nil
 		}
 
 		insp.State = TargetStateUnmanagedExternal
 		insp.DeployMode = "external"
-		insp.Reason = fmt.Sprintf("external symlink points to %q outside central store", linkTarget)
+		insp.Reason = fmt.Sprintf("目标位置存在指向中央库外部（%s）的软链接，已暂停覆盖", linkTarget)
 		if h, err := HashDir(targetPath); err == nil {
 			insp.CurrentTreeSHA256 = h.TreeSHA256
 		}
@@ -418,7 +418,7 @@ func InspectTarget(targetPath, centralSkillDir string, ledger *OwnershipLedger, 
 		}
 		insp.State = TargetStateUnmanagedExternal
 		insp.DeployMode = "external"
-		insp.Reason = "external directory junction outside central store"
+		insp.Reason = "目标位置存在指向中央库外部的目录联接，已暂停覆盖"
 		return insp, nil
 	}
 
@@ -429,7 +429,7 @@ func InspectTarget(targetPath, centralSkillDir string, ledger *OwnershipLedger, 
 			// 存在受管清单但内容损坏，按保守原则判定为 ManagedDirty 拦截覆盖。
 			insp.State = TargetStateManagedDirty
 			insp.DeployMode = apitypes.SkillDeployModeCopy
-			insp.Reason = mErr.Error()
+			insp.Reason = fmt.Sprintf("受管追踪清单损坏，无法校验本地改动：%v", mErr)
 			if h, err := HashDir(targetPath); err == nil {
 				insp.CurrentTreeSHA256 = h.TreeSHA256
 			}
@@ -442,7 +442,7 @@ func InspectTarget(targetPath, centralSkillDir string, ledger *OwnershipLedger, 
 			h, hErr := HashDir(targetPath)
 			if hErr != nil {
 				insp.State = TargetStateManagedDirty
-				insp.Reason = fmt.Sprintf("failed to verify managed copy content: %v", hErr)
+				insp.Reason = fmt.Sprintf("校验受管副本内容失败：%v", hErr)
 				return insp, nil
 			}
 			insp.CurrentTreeSHA256 = h.TreeSHA256
@@ -452,14 +452,14 @@ func InspectTarget(targetPath, centralSkillDir string, ledger *OwnershipLedger, 
 				return insp, nil
 			}
 			insp.State = TargetStateManagedDirty
-			insp.Reason = "local modifications detected in managed skill copy"
+			insp.Reason = "检测到本地受管副本已被手工修改，与中心库版本不一致，已暂停覆盖"
 			return insp, nil
 		}
 
 		// 不含轻芽受管清单的真实目录一律视为 UnmanagedExternal，绝不静默覆盖。
 		insp.State = TargetStateUnmanagedExternal
 		insp.DeployMode = "external"
-		insp.Reason = "unmanaged existing directory without agent-status manifest"
+		insp.Reason = "该目录原本已存在且不由轻芽纳管（缺少受管追踪清单），为防止误覆盖本地文件已暂停写入"
 		if h, err := HashDir(targetPath); err == nil {
 			insp.CurrentTreeSHA256 = h.TreeSHA256
 		}
@@ -469,7 +469,7 @@ func InspectTarget(targetPath, centralSkillDir string, ledger *OwnershipLedger, 
 	// 4. 非目录普通文件或其他对象占据目标槽位 -> UnmanagedExternal
 	insp.State = TargetStateUnmanagedExternal
 	insp.DeployMode = "external"
-	insp.Reason = "non-directory entry occupies target skill path"
+	insp.Reason = "目标路径已被非目录文件占据，已暂停写入"
 	return insp, nil
 }
 
@@ -554,16 +554,16 @@ func PlanDeploy(req DeployRequest, ledger *OwnershipLedger) (*DeployPlan, error)
 	switch insp.State {
 	case TargetStateAbsent:
 		plan.Action = apitypes.SkillApplyActionCreate
-		plan.Reason = "target absent, ready to deploy"
+		plan.Reason = "目标路径尚不存在，可直接部署"
 	case TargetStateManagedClean:
 		modeMatches := (desiredMode == apitypes.SkillDeployModeCopy && insp.DeployMode == apitypes.SkillDeployModeCopy) ||
 			(desiredMode != apitypes.SkillDeployModeCopy && (insp.DeployMode == apitypes.SkillDeployModeSymlink || insp.DeployMode == apitypes.SkillDeployModeJunction))
 		if modeMatches && insp.CurrentTreeSHA256 == centralHash.TreeSHA256 {
 			plan.Action = apitypes.SkillApplyActionNoop
-			plan.Reason = "already synced with central skill"
+			plan.Reason = "已与中心库版本一致"
 		} else {
 			plan.Action = apitypes.SkillApplyActionUpdate
-			plan.Reason = "managed target differs in hash or deploy mode, safe to update"
+			plan.Reason = "受管目标哈希或分发模式已变化，可安全更新"
 		}
 	case TargetStateManagedDirty:
 		plan.Action = apitypes.SkillApplyActionConflict
@@ -754,7 +754,7 @@ func PlanRemove(req RemoveRequest, ledger *OwnershipLedger) (*RemovePlan, error)
 			Action:        apitypes.SkillApplyActionDecrementRef,
 			PreviousState: TargetStateSharedByOtherAgent,
 			OtherRefs:     others,
-			Reason:        fmt.Sprintf("physical directory still referenced by %d other agent(s): %s", len(others), strings.Join(others, ", ")),
+			Reason:        fmt.Sprintf("物理目录仍被其他 %d 个代理引用（%s），仅扣减引用计数", len(others), strings.Join(others, "、")),
 		}, nil
 	}
 
@@ -773,10 +773,10 @@ func PlanRemove(req RemoveRequest, ledger *OwnershipLedger) (*RemovePlan, error)
 	switch insp.State {
 	case TargetStateAbsent:
 		plan.Action = apitypes.SkillApplyActionNoop
-		plan.Reason = "target already absent"
+		plan.Reason = "目标路径已不存在"
 	case TargetStateManagedClean:
 		plan.Action = apitypes.SkillApplyActionRemove
-		plan.Reason = "last reference removed and target is clean, safe to remove"
+		plan.Reason = "已无其他代理引用且目录状态干净，可安全移除"
 	case TargetStateManagedDirty:
 		plan.Action = apitypes.SkillApplyActionConflict
 		plan.Reason = insp.Reason

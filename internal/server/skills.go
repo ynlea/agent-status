@@ -247,8 +247,11 @@ func (s *Server) handleSkillSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
 			return
 		}
-		// PATCH 模式下若显式携带 agent_deploy_modes 或 custom_clients，先清空旧值以支持重置为空对象/空数组。
+		// PATCH 模式下若显式携带 managed_clients、agent_deploy_modes 或 custom_clients，先清空旧值以支持重置为空对象/空数组。
 		if r.Method == http.MethodPatch {
+			if _, ok := topKeys["managed_clients"]; ok {
+				req.ManagedClients = nil
+			}
 			if _, ok := topKeys["agent_deploy_modes"]; ok {
 				req.AgentDeployModes = nil
 			}
@@ -1199,18 +1202,36 @@ func (s *Server) fetchRemoteSkillPreview(ctx context.Context, req apitypes.Skill
 		}
 	}
 
-	// 场景 A：直接拉取远端 HTTP(S) .tar.gz / .zip 归档链接。
+	// 场景 A：直接拉取远端 HTTP(S) .tar.gz / .zip 归档链接或 ClawHub 市场 zip 包。
 	if parsed.IsArchive || looksLikeHTTPArchiveURL(parsed.RepoURL) {
 		targetURL := parsed.RepoURL
-		origin.Kind = apitypes.SkillSourceKindArchive
-		if err := skills.ValidateRemoteFetchURL(targetURL, allowPrivateNet); err != nil {
+		archiveAllowPrivate := allowPrivateNet
+		if parsed.MarketName == apitypes.SkillMarketClawHub {
+			if overrideURL, overridden := resolveClawHubDownloadURL(parsed.RepoURL); overridden {
+				targetURL = overrideURL
+				archiveAllowPrivate = true
+			}
+		} else {
+			origin.Kind = apitypes.SkillSourceKindArchive
+		}
+		if err := skills.ValidateRemoteFetchURL(targetURL, archiveAllowPrivate); err != nil {
 			if errors.Is(err, skills.ErrSSRFBlocked) {
 				return apitypes.SkillFetchPreviewResponse{}, http.StatusForbidden, "ssrf_blocked", err
 			}
 			return apitypes.SkillFetchPreviewResponse{}, http.StatusBadRequest, "unsafe_source", err
 		}
-		rawArchive, derr := downloadRemoteArchiveWithSSRFGuard(ctx, targetURL, allowPrivateNet, authType, authToken, opts.MaxCompressedBytes)
+		rawArchive, derr := downloadRemoteArchiveWithSSRFGuard(ctx, targetURL, archiveAllowPrivate, authType, authToken, opts.MaxCompressedBytes)
 		if derr != nil {
+			// 若用户直接粘贴了 ClawHub 上联合索引的外部技能页链接（如 /<owner>/<slug>），zip 接口返回 404 时尝试回退解析其真实上游仓。
+			if parsed.MarketName == apitypes.SkillMarketClawHub && errors.Is(derr, errUpstreamArchiveNotFound) &&
+				settings.EnablePublicMarkets && settings.EnableClawHub && parsed.Owner != "" && parsed.SkillSelector != "" {
+				if fallbackSpec := resolveClawHubFederatedSpec(ctx, parsed.Owner, parsed.SkillSelector); fallbackSpec != "" {
+					fbReq := req
+					fbReq.SourceInput = fallbackSpec
+					fbReq.SourceID = ""
+					return s.fetchRemoteSkillPreview(ctx, fbReq, settings)
+				}
+			}
 			if errors.Is(derr, skills.ErrSSRFBlocked) {
 				return apitypes.SkillFetchPreviewResponse{}, http.StatusForbidden, "ssrf_blocked", derr
 			}
@@ -1219,7 +1240,15 @@ func (s *Server) fetchRemoteSkillPreview(ctx context.Context, req apitypes.Skill
 			}
 			return apitypes.SkillFetchPreviewResponse{}, http.StatusBadGateway, "upstream_fetch_failed", derr
 		}
-		baseHint := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(filepath.Base(targetURL), ".tar.gz"), ".tgz"), ".zip")
+		baseHint := parsed.SkillSelector
+		if baseHint == "" {
+			if u, uerr := url.Parse(targetURL); uerr == nil {
+				b := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(filepath.Base(u.Path), ".tar.gz"), ".tgz"), ".zip")
+				if !strings.EqualFold(b, "download") {
+					baseHint = b
+				}
+			}
+		}
 		inspected, ierr := s.ingestSkillArchiveBytes(rawArchive, "", opts, baseHint)
 		if ierr != nil {
 			return apitypes.SkillFetchPreviewResponse{}, http.StatusBadRequest, "invalid_skill_bundle", ierr
@@ -1352,25 +1381,37 @@ func ssrfGuardedHTTPClient(allowPrivateNet bool, timeout time.Duration) *http.Cl
 			if err != nil {
 				return nil, err
 			}
-			// 拨号阶段二次校验解析出的真实 IP，防止 DNS 重绑定绕过。
+			// 拨号阶段二次校验解析出的全部真实 IP，防止 DNS 重绑定绕过；随后按 IPv4 优先逐个尝试建连，避免单栈环境被 IPv6 卡死。
 			ips, err := skillDNSLookupIPAddr(ctx, host)
 			if err != nil {
 				return nil, err
 			}
-			var allowedIP net.IP
+			v4IPs := make([]net.IP, 0, len(ips))
+			v6IPs := make([]net.IP, 0, len(ips))
 			for _, ipAddr := range ips {
 				probeURL := "https://" + net.JoinHostPort(ipAddr.IP.String(), port)
 				if verr := skills.ValidateRemoteFetchURL(probeURL, allowPrivateNet); verr != nil {
 					return nil, verr
 				}
-				if allowedIP == nil {
-					allowedIP = ipAddr.IP
+				if ipAddr.IP.To4() != nil {
+					v4IPs = append(v4IPs, ipAddr.IP)
+				} else {
+					v6IPs = append(v6IPs, ipAddr.IP)
 				}
 			}
-			if allowedIP == nil {
+			candidates := append(v4IPs, v6IPs...)
+			if len(candidates) == 0 {
 				return nil, fmt.Errorf("%w: no valid IP resolved for %s", skills.ErrSSRFBlocked, host)
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(allowedIP.String(), port))
+			var lastErr error
+			for _, ip := range candidates {
+				conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if derr == nil {
+					return conn, nil
+				}
+				lastErr = derr
+			}
+			return nil, lastErr
 		},
 	}
 	return &http.Client{
@@ -1405,6 +1446,50 @@ func formatGitHTTPAuthHeader(authType, token string) string {
 	}
 }
 
+var errUpstreamArchiveNotFound = errors.New("upstream archive not found")
+
+func resolveClawHubDownloadURL(rawURL string) (string, bool) {
+	base := strings.TrimSpace(os.Getenv("AGENT_STATUS_CLAWHUB_DOWNLOAD_URL"))
+	if base == "" {
+		return rawURL, false
+	}
+	parsedRaw, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL, false
+	}
+	parsedBase, err := url.Parse(base)
+	if err != nil {
+		return rawURL, false
+	}
+	parsedBase.RawQuery = parsedRaw.RawQuery
+	return parsedBase.String(), true
+}
+
+func resolveClawHubFederatedSpec(ctx context.Context, owner, slug string) string {
+	hits, err := queryClawHubMarket(ctx, strings.TrimSpace(owner+" "+slug), 8)
+	if err != nil {
+		return ""
+	}
+	wantOwner := strings.ToLower(strings.TrimSpace(owner))
+	wantSlug := strings.ToLower(strings.TrimSpace(slug))
+	for _, h := range hits {
+		if strings.ToLower(strings.TrimSpace(h.Slug)) != wantSlug {
+			continue
+		}
+		if wantOwner != "" && strings.ToLower(strings.TrimSpace(h.Author)) != wantOwner {
+			continue
+		}
+		spec := strings.TrimSpace(h.InstallSpec)
+		if spec == "" {
+			continue
+		}
+		if p, perr := skills.ParseSourceInput(spec); perr == nil && p.MarketName != apitypes.SkillMarketClawHub {
+			return spec
+		}
+	}
+	return ""
+}
+
 func downloadRemoteArchiveWithSSRFGuard(ctx context.Context, rawURL string, allowPrivateNet bool, authType, authToken string, maxBytes int64) ([]byte, error) {
 	client := ssrfGuardedHTTPClient(allowPrivateNet, skillHTTPArchiveTimeout)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -1423,6 +1508,9 @@ func downloadRemoteArchiveWithSSRFGuard(ctx context.Context, rawURL string, allo
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%w: upstream archive returned HTTP 404", errUpstreamArchiveNotFound)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("upstream archive returned HTTP %d", resp.StatusCode)
 	}
@@ -1548,8 +1636,47 @@ func locateSkillDirInRepo(repoRoot, subpath string) (skillDir, resolvedSubpath s
 		return realCand, true
 	}
 
+	discoverSkillDirs := func() []string {
+		// 递归扫描至多 5 层目录（跳过 .git、node_modules 与符号链接），收集全部含 SKILL.md 的候选技能目录。
+		var foundRel []string
+		var walk func(curDir, relSlash string, depth int)
+		walk = func(curDir, relSlash string, depth int) {
+			if depth > 5 {
+				return
+			}
+			entries, rerr := os.ReadDir(curDir)
+			if rerr != nil {
+				return
+			}
+			for _, ent := range entries {
+				name := ent.Name()
+				if name == ".git" || name == "node_modules" || name == "__pycache__" {
+					continue
+				}
+				full := filepath.Join(curDir, name)
+				linfo, lerr := os.Lstat(full)
+				if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
+					continue
+				}
+				nextRel := name
+				if relSlash != "" {
+					nextRel = relSlash + "/" + name
+				}
+				if _, hasMD := findSkillMDInDir(full); hasMD {
+					foundRel = append(foundRel, nextRel)
+					continue
+				}
+				walk(full, nextRel, depth+1)
+			}
+		}
+		walk(realRoot, "", 1)
+		sort.Strings(foundRel)
+		return foundRel
+	}
+
 	if subpath != "" {
-		cleanSub := filepath.Clean(filepath.FromSlash(strings.Trim(subpath, "/")))
+		trimmedSub := strings.Trim(filepath.ToSlash(strings.TrimSpace(subpath)), "/")
+		cleanSub := filepath.Clean(filepath.FromSlash(trimmedSub))
 		candidates := []string{
 			filepath.Join(realRoot, cleanSub),
 			filepath.Join(realRoot, "skills", cleanSub),
@@ -1565,6 +1692,55 @@ func locateSkillDirInRepo(repoRoot, subpath string) (skillDir, resolvedSubpath s
 				return dir, filepath.ToSlash(rel), nil, nil
 			}
 		}
+
+		// 回退：支持分类嵌套目录（如 skills/engineering/code-review/SKILL.md、plugins/*/skills/*/SKILL.md）
+		// 以及按 SKILL.md frontmatter name 匹配的仓库结构。
+		foundRel := discoverSkillDirs()
+		wantLower := strings.ToLower(trimmedSub)
+		var suffixMatches []string
+		for _, rel := range foundRel {
+			relLower := strings.ToLower(rel)
+			if relLower == wantLower || strings.HasSuffix(relLower, "/"+wantLower) {
+				suffixMatches = append(suffixMatches, rel)
+			}
+		}
+		if len(suffixMatches) == 1 {
+			if dir, ok := ensureInside(filepath.Join(realRoot, filepath.FromSlash(suffixMatches[0]))); ok {
+				return dir, suffixMatches[0], suffixMatches, nil
+			}
+		}
+		if len(suffixMatches) > 1 {
+			return "", "", suffixMatches, nil
+		}
+
+		if !strings.Contains(wantLower, "/") {
+			wantSlug := slugifySkillName(trimmedSub)
+			var fmMatches []string
+			for _, rel := range foundRel {
+				dir := filepath.Join(realRoot, filepath.FromSlash(rel))
+				mdPath, hasMD := findSkillMDInDir(dir)
+				if !hasMD {
+					continue
+				}
+				parsedMD, perr := skills.ParseSkillFile(mdPath)
+				if perr != nil || parsedMD == nil {
+					continue
+				}
+				fmName := strings.TrimSpace(parsedMD.Frontmatter.Name)
+				if fmName != "" && (strings.EqualFold(fmName, trimmedSub) || (wantSlug != "" && slugifySkillName(fmName) == wantSlug)) {
+					fmMatches = append(fmMatches, rel)
+				}
+			}
+			if len(fmMatches) == 1 {
+				if dir, ok := ensureInside(filepath.Join(realRoot, filepath.FromSlash(fmMatches[0]))); ok {
+					return dir, fmMatches[0], fmMatches, nil
+				}
+			}
+			if len(fmMatches) > 1 {
+				return "", "", fmMatches, nil
+			}
+		}
+
 		return "", "", nil, fmt.Errorf("%w: subpath %q does not contain SKILL.md", errSkillMDNotFound, subpath)
 	}
 
@@ -1572,40 +1748,7 @@ func locateSkillDirInRepo(repoRoot, subpath string) (skillDir, resolvedSubpath s
 		return realRoot, "", nil, nil
 	}
 
-	// 递归扫描至多 4 层目录（跳过 .git 与符号链接），收集全部含 SKILL.md 的候选技能目录。
-	var foundRel []string
-	var walk func(curDir, relSlash string, depth int)
-	walk = func(curDir, relSlash string, depth int) {
-		if depth > 4 {
-			return
-		}
-		entries, rerr := os.ReadDir(curDir)
-		if rerr != nil {
-			return
-		}
-		for _, ent := range entries {
-			name := ent.Name()
-			if name == ".git" || name == "node_modules" || name == "__pycache__" {
-				continue
-			}
-			full := filepath.Join(curDir, name)
-			linfo, lerr := os.Lstat(full)
-			if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
-				continue
-			}
-			nextRel := name
-			if relSlash != "" {
-				nextRel = relSlash + "/" + name
-			}
-			if _, hasMD := findSkillMDInDir(full); hasMD {
-				foundRel = append(foundRel, nextRel)
-				continue
-			}
-			walk(full, nextRel, depth+1)
-		}
-	}
-	walk(realRoot, "", 1)
-	sort.Strings(foundRel)
+	foundRel := discoverSkillDirs()
 
 	if len(foundRel) == 0 {
 		return "", "", nil, errSkillMDNotFound
@@ -1685,6 +1828,9 @@ func (s *Server) handleSkillCheckUpdates(w http.ResponseWriter, r *http.Request)
 		if perr != nil {
 			item.Error = perr.Error()
 			items = append(items, item)
+			continue
+		}
+		if parsedRepo.IsArchive || looksLikeHTTPArchiveURL(parsedRepo.RepoURL) {
 			continue
 		}
 		if verr := skills.ValidateRemoteSource(parsedRepo, allowPrivateNet); verr != nil {

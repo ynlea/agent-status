@@ -628,13 +628,14 @@ func (c *SkillController) reconcileLocked(
 		skillsByID[rec.ID] = rec
 	}
 
-	// 2. 合并本机生效的分配矩阵（单机规则覆盖通配规则）
+	// 2. 合并本机生效的分配矩阵（单机规则覆盖通配规则）并解析本机已添加接管的代理清单
 	effectiveAssignments := resolveMachineAssignments(env.Assignments, machineID)
+	managedSet := managedClientsForMachine(env, machineID)
 
 	// 3. 收集所有启用分配引用的技能并按需下载缺失归档至本地中央库 <dataDir>/store/<slug>/
 	neededSkillIDs := make(map[string]bool)
 	for _, a := range effectiveAssignments {
-		if a.Enabled {
+		if a.Enabled && isClientManaged(a.ClientID, managedSet, env.Settings) {
 			neededSkillIDs[a.SkillID] = true
 		}
 	}
@@ -693,6 +694,10 @@ func (c *SkillController) reconcileLocked(
 
 	for _, a := range effectiveAssignments {
 		if !a.Enabled {
+			continue
+		}
+		if !isClientManaged(a.ClientID, managedSet, env.Settings) {
+			skippedCount++
 			continue
 		}
 		rec, ok := skillsByID[a.SkillID]
@@ -1065,27 +1070,85 @@ func (c *SkillController) buildStatusLocked(
 		ledger = skills.NewOwnershipLedger()
 	}
 
+	var settings apitypes.SkillSettings
+	if env != nil {
+		settings = env.Settings
+	} else {
+		settings = apitypes.DefaultSkillSettings()
+	}
+	managedSet := managedClientsForMachine(env, c.machineID())
+	relevantPeers := collectRelevantPeerClients(report.AllTargets, managedSet)
+
 	clientsOut := make([]apitypes.SkillClientStatus, 0, len(report.AllTargets))
-	deployedCount := 0
-	unmanagedCount := 0
+	seenManagedPaths := make(map[string]struct{})
+	seenUnmanagedPaths := make(map[string]struct{})
 	conflictCountByKey := make(map[string]int, len(conflicts))
 	for _, cf := range conflicts {
 		k := cf.ClientID + "\x00" + cf.TargetKey
 		conflictCountByKey[k]++
 	}
 
+	var universalTarget *skillclients.SkillTargetRoot
+	for i := range report.AllTargets {
+		t := &report.AllTargets[i]
+		if t.Universal && t.Scope == skillclients.ScopeGlobal && t.Origin == skillclients.OriginNative {
+			universalTarget = t
+			break
+		}
+	}
+
+	recordUniqueSkillCounts := func(cs apitypes.SkillClientStatus) {
+		parent := cs.CanonicalDir
+		if strings.TrimSpace(parent) == "" {
+			parent = cs.SkillsDir
+		}
+		for _, d := range cs.DeployedSkills {
+			key := skills.CanonicalTargetKey(parent, d.Slug)
+			if key == "" {
+				key = d.Path
+			}
+			if isManagedDeployedState(d.State) {
+				seenManagedPaths[key] = struct{}{}
+			} else {
+				seenUnmanagedPaths[key] = struct{}{}
+			}
+		}
+	}
+
 	for _, tgt := range report.AllTargets {
-		// 仅上报已安装、目录已存在、有技能或有冲突的目标，保持上报载荷轻量且不超过 256 KiB。
+		// 通用共享目录（~/.agents/skills）单独收敛为 universal_dir，不再在每个代理下重复铺卡片。
+		if tgt.Universal && !tgt.Primary {
+			continue
+		}
 		tk := skillTargetKey(tgt)
 		cc := conflictCountByKey[tgt.ClientID+"\x00"+tk]
-		if !tgt.Installed && !tgt.Exists && cc == 0 {
+		isManaged := isClientManaged(tgt.ClientID, managedSet, settings)
+		if !isManaged && cc == 0 {
+			continue
+		}
+		// 对已接管代理，主目录始终展示；非主变体（如 CLI/Orca/WSL/项目）仅在已安装或存在时展示。
+		if !tgt.Primary && !tgt.Installed && !tgt.Exists && cc == 0 {
 			continue
 		}
 		cs := c.inspectClientTargetStatus(clientEnv, tgt, env, ledger, cc)
-		deployedCount += cs.ManagedCount
-		unmanagedCount += cs.UnmanagedCount
+		cs.Managed = isManaged
+		cs.Universal = tgt.Universal
+		cs.SharedWithClients = filterPeerClients(cs.SharedWithClients, tgt.ClientID, relevantPeers)
+		recordUniqueSkillCounts(cs)
 		clientsOut = append(clientsOut, cs)
 	}
+
+	var universalDir *apitypes.SkillClientStatus
+	if universalTarget != nil && (universalTarget.Exists || settings.SyncUniversalGlobalDir) {
+		u := c.inspectUniversalDirStatus(clientEnv, *universalTarget, env, ledger, relevantPeers, settings.SyncUniversalGlobalDir)
+		universalDir = &u
+		if u.Managed {
+			recordUniqueSkillCounts(u)
+		}
+	}
+
+	deployedCount := len(seenManagedPaths)
+	unmanagedCount := len(seenUnmanagedPaths)
 
 	managedSkillCount := len(c.ListLocalStoreSkills())
 	snapCount := 0
@@ -1137,6 +1200,7 @@ func (c *SkillController) buildStatusLocked(
 		SnapshotCount:     snapCount,
 		PendingBundles:    pendingBundles,
 		Clients:           clientsOut,
+		UniversalDir:      universalDir,
 		Conflicts:         conflicts,
 		LastError:         lastErr,
 		LastSyncedAt:      lastSyncedAt,
@@ -1162,6 +1226,7 @@ func (c *SkillController) inspectClientTargetStatus(
 		Environment:         mapOriginToEnvironment(tgt.Origin),
 		AccountLabel:        targetAccountLabel(tgt),
 		Installed:           tgt.Installed,
+		Universal:           tgt.Universal,
 		CrossBoundary:       tgt.CrossBoundary,
 		SkillsDir:           tgt.Path,
 		CanonicalDir:        tgt.CanonicalPath,
@@ -1462,6 +1527,17 @@ func resolveMachineAssignments(all []apitypes.SkillAssignment, machineID string)
 
 func matchAssignmentTargets(a apitypes.SkillAssignment, all []skillclients.SkillTargetRoot, settings apitypes.SkillSettings) []skillclients.SkillTargetRoot {
 	var out []skillclients.SkillTargetRoot
+	if a.ClientID == "universal" {
+		if !settings.SyncUniversalGlobalDir || a.Scope == apitypes.SkillScopeProject {
+			return nil
+		}
+		for _, t := range all {
+			if t.Universal && t.Scope == skillclients.ScopeGlobal && t.Origin == skillclients.OriginNative {
+				return []skillclients.SkillTargetRoot{t}
+			}
+		}
+		return nil
+	}
 	for _, t := range all {
 		if t.ClientID != a.ClientID {
 			continue
@@ -1499,6 +1575,117 @@ func matchAssignmentTargets(a apitypes.SkillAssignment, all []skillclients.Skill
 		}
 	}
 	return out
+}
+
+func isManagedDeployedState(state string) bool {
+	return state == apitypes.SkillTargetStateManagedClean ||
+		state == apitypes.SkillTargetStateManagedDirty ||
+		state == apitypes.SkillTargetStateSharedByOtherAgent
+}
+
+// managedClientsForMachine 解析当前设备已显式添加接管的代理 ID 集合（默认为空，绝不自动接管）。
+func managedClientsForMachine(env *apitypes.SkillConfigSyncEnvelope, machineID string) map[string]bool {
+	out := make(map[string]bool)
+	if env == nil || len(env.Settings.ManagedClients) == 0 {
+		return out
+	}
+	addList := func(list []string) {
+		for _, raw := range list {
+			cid := strings.TrimSpace(raw)
+			if cid == "" {
+				continue
+			}
+			if canon, ok := skillclients.ResolveClientID(cid); ok {
+				cid = canon
+			} else {
+				cid = strings.ToLower(cid)
+			}
+			out[cid] = true
+		}
+	}
+	if mid := strings.TrimSpace(machineID); mid != "" {
+		addList(env.Settings.ManagedClients[mid])
+	}
+	if wild, ok := env.Settings.ManagedClients["*"]; ok {
+		addList(wild)
+	}
+	return out
+}
+
+func isClientManaged(clientID string, managedSet map[string]bool, settings apitypes.SkillSettings) bool {
+	cid := strings.TrimSpace(clientID)
+	if cid == "" {
+		return false
+	}
+	if strings.EqualFold(cid, "universal") {
+		return settings.SyncUniversalGlobalDir
+	}
+	if canon, ok := skillclients.ResolveClientID(cid); ok {
+		cid = canon
+	} else {
+		cid = strings.ToLower(cid)
+	}
+	return managedSet[cid]
+}
+
+// collectRelevantPeerClients 收集本机已接管或真实已安装的代理集合，避免共享提示列出二十多个未安装预设。
+func collectRelevantPeerClients(targets []skillclients.SkillTargetRoot, managedSet map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(managedSet)+8)
+	for cid := range managedSet {
+		out[cid] = true
+	}
+	for _, t := range targets {
+		if t.Installed {
+			out[t.ClientID] = true
+		}
+	}
+	return out
+}
+
+func filterPeerClients(peers []string, selfClientID string, relevant map[string]bool) []string {
+	if len(peers) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(peers))
+	seen := make(map[string]bool, len(peers))
+	for _, p := range peers {
+		if p == "" || p == selfClientID || seen[p] {
+			continue
+		}
+		if len(relevant) > 0 && !relevant[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (c *SkillController) inspectUniversalDirStatus(
+	clientEnv skillclients.Env,
+	tgt skillclients.SkillTargetRoot,
+	env *apitypes.SkillConfigSyncEnvelope,
+	ledger *skills.OwnershipLedger,
+	relevantPeers map[string]bool,
+	managed bool,
+) apitypes.SkillClientStatus {
+	uTarget := tgt
+	uTarget.ClientID = "universal"
+	uTarget.DisplayName = "通用共享技能目录"
+	cs := c.inspectClientTargetStatus(clientEnv, uTarget, env, ledger, 0)
+	cs.ClientID = "universal"
+	cs.DisplayName = "通用共享技能目录"
+	cs.TargetKey = "universal"
+	cs.Environment = apitypes.SkillClientEnvNative
+	cs.AccountLabel = ""
+	cs.Installed = tgt.Exists
+	cs.Managed = managed
+	cs.Universal = true
+	cs.Notes = "多个支持通用标准的代理会共同读取此目录，可按需开启统一同步。"
+	allPeers := append([]string{tgt.ClientID}, tgt.SharedWithClients...)
+	cs.SharedWithClients = filterPeerClients(allPeers, "universal", relevantPeers)
+	return cs
 }
 
 func resolveEffectiveDeployMode(

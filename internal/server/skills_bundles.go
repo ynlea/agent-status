@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/ynlea/agent-status/internal/skills"
@@ -524,6 +525,65 @@ func (s *Server) inspectStoredSkillBundle(sha256Hex string, settings apitypes.Sk
 		Warnings:      warnings,
 		Reused:        true,
 	}, nil
+}
+
+// ReauditLegacyStoredSkills 在服务启动时自动刷新仍保存旧版英文审计结果的历史技能记录。
+func (s *Server) ReauditLegacyStoredSkills() int {
+	if s == nil || s.Store == nil {
+		return 0
+	}
+	records, err := s.Store.ListSkillRecords()
+	if err != nil {
+		return 0
+	}
+	settings, err := s.Store.GetSkillSettings()
+	if err != nil {
+		return 0
+	}
+	updated := 0
+	for _, rec := range records {
+		if strings.TrimSpace(rec.BundleSHA256) == "" || !hasLegacyEnglishAudit(rec.Audit) {
+			continue
+		}
+		inspected, ierr := s.inspectStoredSkillBundle(rec.BundleSHA256, settings)
+		if ierr != nil {
+			continue
+		}
+		nextAudit := inspected.Audit
+		if rec.Audit.Acknowledged {
+			nextAudit.Acknowledged = true
+			nextAudit.AcknowledgedAt = rec.Audit.AcknowledgedAt
+		}
+		rec.Audit = nextAudit
+		if _, _, uerr := s.Store.UpsertSkillRecord(rec); uerr == nil {
+			updated++
+		}
+	}
+	if updated > 0 && s.Logger != nil {
+		s.Logger.Info("已按最新静态安全审计规则刷新历史技能审计结果", "updated", updated)
+	}
+	return updated
+}
+
+func hasLegacyEnglishAudit(sum apitypes.SkillAuditSummary) bool {
+	for _, f := range sum.Findings {
+		if strings.TrimSpace(f.Title) != "" && !containsHanRune(f.Title) {
+			return true
+		}
+		if strings.TrimSpace(f.Description) != "" && !containsHanRune(f.Description) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsHanRune(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
 }
 
 // GCOrphanSkillBundles 清理未被任何技能记录引用且超过宽限期的孤儿归档文件及遗留临时文件。

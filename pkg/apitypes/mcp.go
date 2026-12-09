@@ -101,6 +101,7 @@ const (
 
 	// 客户端配置快照来源类型。
 	MCPSnapshotKindApply      = "apply"
+	MCPSnapshotKindRemove     = "remove"
 	MCPSnapshotKindPreRestore = "pre_restore"
 
 	// 客户端配置扫描导入目标层级。

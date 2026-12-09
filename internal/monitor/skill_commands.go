@@ -80,20 +80,31 @@ func (c *SkillController) HandleCommand(ctx context.Context, cmd apitypes.Machin
 	switch cmd.Type {
 	case apitypes.CommandTypeSkillScan:
 		includeOrca, includeWSL, includeProjects := true, true, true
+		includeUnmanaged := true
+		skipCandidates := false
 		if hasPayload {
 			includeOrca = sp.IncludeOrca
 			includeWSL = sp.IncludeWSL
 			includeProjects = sp.IncludeProjectSkills
-			// 若前端仅传空对象 {}，默认开启全量安全扫描
+			includeUnmanaged = sp.IncludeUnmanaged
+			skipCandidates = sp.SkipCandidates
+			// 若前端仅传空对象 {}（所有开关均未显式设置），默认开启全环境安全扫描
 			if !includeOrca && !includeWSL && !includeProjects {
 				includeOrca = true
 				includeWSL = true
 				includeProjects = true
 			}
 		}
-		res, err := c.ScanLocalSkills(ctx, includeOrca, includeWSL, includeProjects)
+		projID := strings.TrimSpace(sp.ProjectID)
+		if projID != "" {
+			includeProjects = true
+		}
+		res, err := c.ScanLocalSkillsWithOptions(ctx, includeOrca, includeWSL, includeProjects, includeUnmanaged, skipCandidates)
 		if err != nil {
 			return "", fmt.Errorf("scan skills: %w", err)
+		}
+		if projID != "" {
+			res = filterScanResultByProject(res, projID)
 		}
 		return marshalBoundedScanResult(res)
 
@@ -102,7 +113,7 @@ func (c *SkillController) HandleCommand(ctx context.Context, cmd apitypes.Machin
 		if err != nil {
 			return "", err
 		}
-		return marshalCompactJSON(res)
+		return marshalBoundedImportResult(res)
 
 	case apitypes.CommandTypeSkillPreviewApply:
 		if sp.Apply {
@@ -168,7 +179,7 @@ func (c *SkillController) reportCommandProgress(cmdID, stage, msg string, progre
 	_ = c.rep.ReportCommandProgress(cmdID, stage, msg, progress, extendSec, "")
 }
 
-// ScanLocalSkills 只读扫描本机全部编码代理（含 Orca 多账号、WSL 与已注册逻辑项目），
+// ScanLocalSkills 只读扫描本机已安装的编码代理（含 Orca 多账号、WSL 与已注册逻辑项目），
 // 按 slug + tree_sha256 计算重复副本分组与冲突清单，绝不修改任何目标目录或 .gitignore。
 func (c *SkillController) ScanLocalSkills(
 	ctx context.Context,
@@ -176,12 +187,33 @@ func (c *SkillController) ScanLocalSkills(
 	includeWSL bool,
 	includeProjects bool,
 ) (apitypes.SkillScanResult, error) {
+	return c.ScanLocalSkillsWithOptions(ctx, includeOrca, includeWSL, includeProjects, true, false)
+}
+
+// ScanLocalSkillsWithOptions 支持按需控制扫描范围：
+// - includeUnmanaged=false：仅扫描本机已添加到受管清单的代理（用于一键导入向导）
+// - includeUnmanaged=true：扫描本机实际已安装的代理（绝不因 ~/.agents/skills 存在而拉入未安装预设）
+// - skipCandidates=true：仅探测代理目录与计数，跳过逐技能哈希与审计（用于“添加代理”快速扫描）
+func (c *SkillController) ScanLocalSkillsWithOptions(
+	ctx context.Context,
+	includeOrca bool,
+	includeWSL bool,
+	includeProjects bool,
+	includeUnmanaged bool,
+	skipCandidates bool,
+) (apitypes.SkillScanResult, error) {
 	if c == nil {
 		return apitypes.SkillScanResult{}, fmt.Errorf("skill controller not initialized")
 	}
 	_ = ctx
 
 	env := c.currentEnvelope()
+	var settings apitypes.SkillSettings
+	if env != nil {
+		settings = env.Settings
+	} else {
+		settings = apitypes.DefaultSkillSettings()
+	}
 	clientEnv := c.effectiveClientsEnv(env)
 	var projects []skillclients.ProjectBinding
 	if includeProjects {
@@ -199,14 +231,18 @@ func (c *SkillController) ScanLocalSkills(
 		ledger = skills.NewOwnershipLedger()
 	}
 
+	managedSet := managedClientsForMachine(env, c.machineID())
+	relevantPeers := collectRelevantPeerClients(report.AllTargets, managedSet)
+
 	hubSlugs := make(map[string]bool)
 	if env != nil {
 		for _, rec := range env.Skills {
 			hubSlugs[rec.Slug] = true
 		}
-	}
-	for _, local := range c.ListLocalStoreSkills() {
-		hubSlugs[local.Slug] = true
+	} else {
+		for _, local := range c.ListLocalStoreSkills() {
+			hubSlugs[local.Slug] = true
+		}
 	}
 
 	clientsOut := make([]apitypes.SkillClientStatus, 0)
@@ -214,99 +250,160 @@ func (c *SkillController) ScanLocalSkills(
 	conflicts := make([]apitypes.SkillConflict, 0)
 	seenCand := make(map[string]bool)
 
-	for _, tgt := range report.AllTargets {
-		if !tgt.Installed && !tgt.Exists {
-			continue
-		}
-		cs := c.inspectClientTargetStatus(clientEnv, tgt, env, ledger, 0)
+	scanTargetCandidates := func(tgt skillclients.SkillTargetRoot, cs *apitypes.SkillClientStatus, clientIDOverride string) {
 		discovered, derr := skillclients.ScanSkillsInRoot(tgt, c.storeDir)
-		if derr == nil {
-			tk := skillTargetKey(tgt)
-			refID := skillTargetRefID(tgt)
-			for _, d := range discovered {
-				dedupeKey := tgt.ClientID + "\x00" + tk + "\x00" + d.Path
-				if seenCand[dedupeKey] {
-					continue
-				}
-				seenCand[dedupeKey] = true
+		if derr != nil {
+			return
+		}
+		cid := tgt.ClientID
+		if clientIDOverride != "" {
+			cid = clientIDOverride
+		}
+		tk := skillTargetKey(tgt)
+		if clientIDOverride == "universal" {
+			tk = "universal"
+		}
+		refID := skillTargetRefID(tgt)
+		if clientIDOverride == "universal" {
+			refID = "universal"
+		}
+		for _, d := range discovered {
+			dedupeKey := cid + "\x00" + tk + "\x00" + d.Path
+			if seenCand[dedupeKey] {
+				continue
+			}
+			seenCand[dedupeKey] = true
 
-				slug := skillSlugFromDiscoveredName(d.Name)
-				centralDir := filepath.Join(c.storeDir, slug)
-				insp, _ := skills.InspectTarget(d.Path, centralDir, ledger, refID)
-				state := apitypes.SkillTargetStateUnmanagedExternal
-				if insp != nil {
-					state = insp.State
-				} else if d.Managed {
-					state = apitypes.SkillTargetStateManagedClean
-				}
+			slug := skillSlugFromDiscoveredName(d.Name)
+			centralDir := filepath.Join(c.storeDir, slug)
+			insp, _ := skills.InspectTarget(d.Path, centralDir, ledger, refID)
+			state := apitypes.SkillTargetStateUnmanagedExternal
+			if insp != nil {
+				state = insp.State
+			} else if d.Managed {
+				state = apitypes.SkillTargetStateManagedClean
+			}
 
-				var (
-					name        = slug
-					description string
-					warnings    []string
-					treeHash    string
-					fileCount   int
-					totalBytes  int64
-					auditSum    apitypes.SkillAuditSummary
-				)
-				if parsed, perr := skills.ParseSkillFile(d.SkillMDPath); perr == nil && parsed != nil {
-					if strings.TrimSpace(parsed.Frontmatter.Name) != "" {
-						name = parsed.Frontmatter.Name
-					}
-					description = parsed.Frontmatter.Description
-					warnings = append(warnings, parsed.Warnings...)
+			var (
+				name        = slug
+				description string
+				warnings    []string
+				treeHash    string
+				fileCount   int
+				totalBytes  int64
+				auditSum    apitypes.SkillAuditSummary
+			)
+			if parsed, perr := skills.ParseSkillFile(d.SkillMDPath); perr == nil && parsed != nil {
+				if strings.TrimSpace(parsed.Frontmatter.Name) != "" {
+					name = parsed.Frontmatter.Name
 				}
-				if h, herr := skills.HashDir(d.Path); herr == nil && h != nil {
-					treeHash = h.TreeSHA256
-					fileCount = h.FileCount
-					totalBytes = h.TotalBytes
-				}
-				if a, aerr := skills.AuditDir(d.Path); aerr == nil && a != nil {
-					auditSum = *a
-				}
+				description = parsed.Frontmatter.Description
+				warnings = append(warnings, parsed.Warnings...)
+			}
+			if h, herr := skills.HashDir(d.Path); herr == nil && h != nil {
+				treeHash = h.TreeSHA256
+				fileCount = h.FileCount
+				totalBytes = h.TotalBytes
+			}
+			if a, aerr := skills.AuditDir(d.Path); aerr == nil && a != nil {
+				auditSum = *a
+			}
 
-				candID := makeStableCandidateID(tgt.ClientID, tk, d.Path)
-				cand := apitypes.SkillScanCandidate{
-					ID:            candID,
-					Slug:          slug,
-					Name:          name,
-					Description:   description,
-					ClientID:      tgt.ClientID,
-					TargetKey:     tk,
-					Environment:   mapOriginToEnvironment(tgt.Origin),
-					SourcePath:    d.Path,
-					CanonicalPath: d.CanonicalPath,
-					State:         state,
-					TreeSHA256:    treeHash,
-					FileCount:     fileCount,
-					TotalBytes:    totalBytes,
-					ReadOnly:      d.ReadOnly,
-					ProjectID:     tgt.ProjectID,
-					AlreadyInHub:  hubSlugs[slug],
-					Audit:         auditSum,
-					Warnings:      warnings,
-				}
-				candidates = append(candidates, cand)
+			candID := makeStableCandidateID(cid, tk, d.Path)
+			cand := apitypes.SkillScanCandidate{
+				ID:            candID,
+				Slug:          slug,
+				Name:          name,
+				Description:   description,
+				ClientID:      cid,
+				TargetKey:     tk,
+				Environment:   mapOriginToEnvironment(tgt.Origin),
+				SourcePath:    d.Path,
+				CanonicalPath: d.CanonicalPath,
+				State:         state,
+				TreeSHA256:    treeHash,
+				FileCount:     fileCount,
+				TotalBytes:    totalBytes,
+				ReadOnly:      d.ReadOnly,
+				ProjectID:     tgt.ProjectID,
+				AlreadyInHub:  hubSlugs[slug],
+				Audit:         auditSum,
+				Warnings:      warnings,
+			}
+			candidates = append(candidates, cand)
 
-				if state == apitypes.SkillTargetStateManagedDirty {
-					cs.ConflictCount++
-					conflicts = append(conflicts, apitypes.SkillConflict{
-						ID:              candID,
-						SkillSlug:       slug,
-						MachineID:       c.machineID(),
-						ClientID:        tgt.ClientID,
-						TargetKey:       tk,
-						TargetPath:      d.Path,
-						Kind:            apitypes.SkillConflictKindManagedDirty,
-						State:           state,
-						LocalTreeSHA256: treeHash,
-						Message:         "检测到受管副本在本地被修改",
-						DetectedAt:      time.Now().UTC(),
-					})
-				}
+			if state == apitypes.SkillTargetStateManagedDirty {
+				cs.ConflictCount++
+				conflicts = append(conflicts, apitypes.SkillConflict{
+					ID:              candID,
+					SkillSlug:       slug,
+					MachineID:       c.machineID(),
+					ClientID:        cid,
+					TargetKey:       tk,
+					TargetPath:      d.Path,
+					Kind:            apitypes.SkillConflictKindManagedDirty,
+					State:           state,
+					LocalTreeSHA256: treeHash,
+					Message:         "检测到受管副本在本地被修改",
+					DetectedAt:      time.Now().UTC(),
+				})
 			}
 		}
+	}
+
+	var universalTarget *skillclients.SkillTargetRoot
+	for i := range report.AllTargets {
+		t := &report.AllTargets[i]
+		if t.Universal && t.Scope == skillclients.ScopeGlobal && t.Origin == skillclients.OriginNative {
+			universalTarget = t
+			break
+		}
+	}
+
+	for _, tgt := range report.AllTargets {
+		// 通用共享目录（~/.agents/skills）统一通过 universal_dir 展示，不再为每个代理重复列出。
+		if tgt.Universal && !tgt.Primary {
+			continue
+		}
+		isManaged := isClientManaged(tgt.ClientID, managedSet, settings)
+		if !includeUnmanaged {
+			if !isManaged {
+				continue
+			}
+			if !tgt.Primary && !tgt.Installed && !tgt.Exists {
+				continue
+			}
+		} else {
+			// 探测模式严格按真实安装状态过滤（绝不因 ~/.agents/skills 存在就把未安装预设算进来，
+			// 同时过滤旧版自动建出、仅含轻芽受管技能且无代理自身配置文件的空壳目录）。
+			if !isManaged && !tgt.Installed && tgt.Origin != skillclients.OriginCustom {
+				continue
+			}
+			if !isManaged && isQingyaOnlyStubTarget(tgt, c.storeDir) {
+				continue
+			}
+			if !tgt.Primary && !tgt.Installed && !tgt.Exists {
+				continue
+			}
+		}
+
+		cs := c.inspectClientTargetStatus(clientEnv, tgt, env, ledger, 0)
+		cs.Managed = isManaged
+		cs.Universal = tgt.Universal
+		cs.SharedWithClients = filterPeerClients(cs.SharedWithClients, tgt.ClientID, relevantPeers)
+		if !skipCandidates {
+			scanTargetCandidates(tgt, &cs, "")
+		}
 		clientsOut = append(clientsOut, cs)
+	}
+
+	var universalDir *apitypes.SkillClientStatus
+	if universalTarget != nil && (universalTarget.Exists || settings.SyncUniversalGlobalDir) {
+		u := c.inspectUniversalDirStatus(clientEnv, *universalTarget, env, ledger, relevantPeers, settings.SyncUniversalGlobalDir)
+		if !skipCandidates && settings.SyncUniversalGlobalDir && universalTarget.Exists {
+			scanTargetCandidates(*universalTarget, &u, "universal")
+		}
+		universalDir = &u
 	}
 
 	// 按 slug + tree_sha256 构造重复副本去重分组（同一 slug 在多个目录出现时聚合展示）。
@@ -342,6 +439,7 @@ func (c *SkillController) ScanLocalSkills(
 		MachineID:       c.machineID(),
 		CentralStoreDir: c.storeDir,
 		Clients:         clientsOut,
+		UniversalDir:    universalDir,
 		Candidates:      candidates,
 		DuplicateGroups: dupGroups,
 		Conflicts:       conflicts,
@@ -349,7 +447,65 @@ func (c *SkillController) ScanLocalSkills(
 	}, nil
 }
 
-// ImportCommit 将扫描向导中确认选中的本地技能安全打包写入中央库、上传归档并提交服务端记录，可选回链原代理目录。
+func filterScanResultByProject(res apitypes.SkillScanResult, projectID string) apitypes.SkillScanResult {
+	want := strings.TrimSpace(projectID)
+	if want == "" {
+		return res
+	}
+	filteredClients := make([]apitypes.SkillClientStatus, 0, len(res.Clients))
+	projectTargetKeys := make(map[string]bool)
+	for _, cl := range res.Clients {
+		if cl.Environment == apitypes.SkillClientEnvProject && strings.TrimSpace(cl.ProjectID) == want {
+			filteredClients = append(filteredClients, cl)
+			projectTargetKeys[cl.ClientID+"\x00"+cl.TargetKey] = true
+		}
+	}
+	filteredCandidates := make([]apitypes.SkillScanCandidate, 0, len(res.Candidates))
+	bySlug := make(map[string][]apitypes.SkillScanCandidate)
+	for _, cand := range res.Candidates {
+		if strings.TrimSpace(cand.ProjectID) == want {
+			filteredCandidates = append(filteredCandidates, cand)
+			bySlug[cand.Slug] = append(bySlug[cand.Slug], cand)
+		}
+	}
+	slugKeys := make([]string, 0, len(bySlug))
+	for k := range bySlug {
+		slugKeys = append(slugKeys, k)
+	}
+	sort.Strings(slugKeys)
+	dupGroups := make([]apitypes.SkillScanDuplicateGroup, 0)
+	for _, slug := range slugKeys {
+		group := bySlug[slug]
+		if len(group) < 2 {
+			continue
+		}
+		hashes := make(map[string]struct{}, len(group))
+		for _, item := range group {
+			hashes[item.TreeSHA256] = struct{}{}
+		}
+		dupGroups = append(dupGroups, apitypes.SkillScanDuplicateGroup{
+			Slug:              slug,
+			IdenticalContent:  len(hashes) <= 1,
+			DistinctHashCount: len(hashes),
+			Candidates:        group,
+		})
+	}
+	filteredConflicts := make([]apitypes.SkillConflict, 0, len(res.Conflicts))
+	for _, conf := range res.Conflicts {
+		if projectTargetKeys[conf.ClientID+"\x00"+conf.TargetKey] {
+			filteredConflicts = append(filteredConflicts, conf)
+		}
+	}
+	res.Clients = filteredClients
+	res.UniversalDir = nil
+	res.Candidates = filteredCandidates
+	res.DuplicateGroups = dupGroups
+	res.Conflicts = filteredConflicts
+	return res
+}
+
+// ImportCommit 将扫描向导中确认选中的本地技能逐项独立打包、上传归档并提交服务端记录，
+// 单条冲突/高危拦截/失败仅记录该项结果并继续执行后续技能；仅对服务端确认成功的条目写入本地中央库并回链。
 func (c *SkillController) ImportCommit(ctx context.Context, cmdID string, sp apitypes.SkillCommandPayload) (apitypes.SkillImportCommitResult, error) {
 	if len(sp.Imports) == 0 {
 		return apitypes.SkillImportCommitResult{}, fmt.Errorf("imports list is required")
@@ -379,93 +535,92 @@ func (c *SkillController) ImportCommit(ctx context.Context, cmdID string, sp api
 		ledger = skills.NewOwnershipLedger()
 	}
 
-	res := apitypes.SkillImportCommitResult{OK: true}
-	commitItems := make([]apitypes.SkillImportCommitItem, 0, len(sp.Imports))
-	type relinkTask struct {
-		sel        apitypes.SkillImportSelection
-		centralDir string
-		bundleSHA  string
-		sourceRoot *skillclients.SkillTargetRoot
+	res := apitypes.SkillImportCommitResult{
+		OK:    true,
+		Items: make([]apitypes.SkillImportItemResult, len(sp.Imports)),
 	}
-	var relinkTasks []relinkTask
+	commitItems := make([]apitypes.SkillImportCommitItem, 0, len(sp.Imports))
+	type stagedImport struct {
+		resultIdx   int
+		sel         apitypes.SkillImportSelection
+		slug        string
+		scope       string
+		overwrite   bool
+		tarBytes    []byte
+		meta        *apitypes.SkillBundleMeta
+		sourceRoot  *skillclients.SkillTargetRoot
+		confirmedID string
+		confirmed   bool
+	}
+	staged := make([]stagedImport, 0, len(sp.Imports))
 
-	c.reportCommandProgress(cmdID, apitypes.CommandStageAuditing, "正在审计并打包待导入的本地技能", 20, 60)
+	c.reportCommandProgress(cmdID, apitypes.CommandStageAuditing, "正在逐项审计并打包待导入的本地技能", 20, 90)
 
-	for _, sel := range sp.Imports {
+	for idx, sel := range sp.Imports {
 		slug := strings.TrimSpace(sel.Slug)
-		if !apitypes.ValidSkillSlug(slug) {
+		scope := strings.ToLower(strings.TrimSpace(sel.Scope))
+		if !apitypes.ValidSkillScope(scope) {
+			scope = apitypes.SkillScopeGlobal
+		}
+		overwrite := sel.Overwrite || strings.EqualFold(strings.TrimSpace(sel.ConflictPolicy), apitypes.SkillImportConflictPolicyOverwrite)
+
+		recordLocalFailure := func(status, reason string) {
 			res.Skipped++
-			res.Warnings = append(res.Warnings, fmt.Sprintf("invalid slug %q skipped", sel.Slug))
+			if status == apitypes.SkillImportItemStatusFailed {
+				res.Failed++
+			}
+			res.Warnings = append(res.Warnings, reason)
+			res.Items[idx] = apitypes.SkillImportItemResult{
+				CandidateID: sel.CandidateID,
+				Slug:        slug,
+				Scope:       scope,
+				Status:      status,
+				Reason:      reason,
+			}
+		}
+
+		if !apitypes.ValidSkillSlug(slug) {
+			recordLocalFailure(apitypes.SkillImportItemStatusFailed, fmt.Sprintf("技能标识 %q 不合法，已跳过", sel.Slug))
 			continue
 		}
 		srcPath := strings.TrimSpace(sel.SourcePath)
 		matchedRoot := findContainingTargetRoot(srcPath, report.AllTargets)
 		if matchedRoot == nil {
-			res.Skipped++
-			res.Warnings = append(res.Warnings, fmt.Sprintf("source_path %q is outside whitelisted skill roots", srcPath))
+			recordLocalFailure(apitypes.SkillImportItemStatusFailed, fmt.Sprintf("来源路径 %q 不在受信任技能目录内，已跳过", srcPath))
 			continue
 		}
-		if _, err := skillclients.ValidateContainedPath(matchedRoot.Path, srcPath); err != nil {
-			res.Skipped++
-			res.Warnings = append(res.Warnings, fmt.Sprintf("unsafe source_path %q: %v", srcPath, err))
+		resolvedSrcPath, err := validateImportSourcePath(clientEnv, *matchedRoot, srcPath, c.storeDir, report.AllTargets)
+		if err != nil {
+			recordLocalFailure(apitypes.SkillImportItemStatusFailed, fmt.Sprintf("来源路径 %q 存在安全限制：%v", srcPath, err))
 			continue
 		}
 
-		skillMDPath := filepath.Join(srcPath, skillclients.SkillMarkdownFilename)
+		skillMDPath := filepath.Join(resolvedSrcPath, skillclients.SkillMarkdownFilename)
 		parsed, err := skills.ParseSkillFile(skillMDPath)
 		if err != nil {
-			res.Skipped++
-			res.Warnings = append(res.Warnings, fmt.Sprintf("read SKILL.md for %q failed: %v", slug, err))
+			recordLocalFailure(apitypes.SkillImportItemStatusFailed, fmt.Sprintf("读取 %q 的 SKILL.md 失败：%v", slug, err))
 			continue
 		}
-		auditSum, err := skills.AuditDir(srcPath)
+		auditSum, err := skills.AuditDir(resolvedSrcPath)
 		if err != nil {
-			res.Skipped++
-			res.Warnings = append(res.Warnings, fmt.Sprintf("audit %q failed: %v", slug, err))
+			recordLocalFailure(apitypes.SkillImportItemStatusFailed, fmt.Sprintf("对 %q 执行静态安全审计失败：%v", slug, err))
 			continue
 		}
 		if auditSum.BlockedByDefault && !sel.AllowHighRisk {
-			res.Skipped++
-			res.Warnings = append(res.Warnings, fmt.Sprintf("skill %q blocked by high-risk static audit (requires allow_high_risk)", slug))
+			recordLocalFailure(apitypes.SkillImportItemStatusBlockedHighRisk, fmt.Sprintf("技能 %q 命中静态安全审计高危规则，已拦截（需人工确认放行）", slug))
 			continue
 		}
 
-		tarBytes, meta, err := skills.PackTarGzBytes(srcPath, &bundleOpts)
+		tarBytes, meta, err := skills.PackTarGzBytes(resolvedSrcPath, &bundleOpts)
 		if err != nil {
-			res.Skipped++
-			res.Warnings = append(res.Warnings, fmt.Sprintf("pack %q failed: %v", slug, err))
+			recordLocalFailure(apitypes.SkillImportItemStatusFailed, fmt.Sprintf("打包技能 %q 失败：%v", slug, err))
 			continue
 		}
 
-		// 安全解包落盘至本地中央库 <storeDir>/<slug>/，确保绝不带入越界软链或 .git 等排除项。
-		if err := os.MkdirAll(c.storeDir, 0o755); err != nil {
-			return res, err
-		}
-		centralDir := filepath.Join(c.storeDir, slug)
-		stagedDir := filepath.Join(c.storeDir, fmt.Sprintf(".%s.import.%d", slug, time.Now().UnixNano()))
-		if _, err := skills.UnpackTarGz(bytes.NewReader(tarBytes), stagedDir, &bundleOpts); err != nil {
-			_ = os.RemoveAll(stagedDir)
-			res.Skipped++
-			res.Warnings = append(res.Warnings, fmt.Sprintf("stage central copy for %q failed: %v", slug, err))
-			continue
-		}
-		if err := atomicSwapDirectory(stagedDir, centralDir); err != nil {
-			_ = os.RemoveAll(stagedDir)
-			res.Skipped++
-			res.Warnings = append(res.Warnings, fmt.Sprintf("install central copy for %q failed: %v", slug, err))
-			continue
-		}
-
-		scope := strings.ToLower(strings.TrimSpace(sel.Scope))
-		if !apitypes.ValidSkillScope(scope) {
-			scope = apitypes.SkillScopeGlobal
-		}
-
-		// 非 device_local 技能上传内容寻址归档包供跨设备复用同步。
+		// 非 device_local 技能先上传内容寻址归档包供跨设备复用同步；单条上传失败不阻断后续项。
 		if c.rep != nil && c.cfg != nil && strings.TrimSpace(c.cfg.ServerURL) != "" && scope != apitypes.SkillScopeDeviceLocal {
 			if _, err := c.rep.UploadSkillBundle(ctx, meta.SHA256, tarBytes); err != nil {
-				res.Skipped++
-				res.Warnings = append(res.Warnings, fmt.Sprintf("upload bundle for %q failed: %v", slug, c.redactText(err.Error())))
+				recordLocalFailure(apitypes.SkillImportItemStatusFailed, fmt.Sprintf("上传技能包 %q 失败：%v", slug, c.redactText(err.Error())))
 				continue
 			}
 			res.UploadedBundles++
@@ -482,8 +637,8 @@ func (c *SkillController) ImportCommit(ctx context.Context, cmdID string, sp api
 			auditCopy.AcknowledgedAt = &now
 		}
 
+		// 不硬编码 ID=slug，交由服务端按 (scope, machine_id, project_id, slug) 派生作用域安全 ID，避免跨作用域冲突。
 		rec := apitypes.SkillRecord{
-			ID:            slug,
 			Slug:          slug,
 			Name:          displayName,
 			Description:   parsed.Frontmatter.Description,
@@ -517,14 +672,18 @@ func (c *SkillController) ImportCommit(ctx context.Context, cmdID string, sp api
 		if len(targetClients) == 0 && matchedRoot != nil {
 			targetClients = []string{matchedRoot.ClientID}
 		}
+		seenClients := make(map[string]bool, len(targetClients))
 		for _, cid := range targetClients {
 			canon := strings.TrimSpace(cid)
 			if resolved, ok := skillclients.ResolveClientID(canon); ok {
 				canon = resolved
+			} else {
+				canon = strings.ToLower(canon)
 			}
-			if canon == "" {
+			if canon == "" || seenClients[canon] {
 				continue
 			}
+			seenClients[canon] = true
 			aScope := apitypes.SkillScopeGlobal
 			projID := ""
 			if scope == apitypes.SkillScopeProject {
@@ -532,7 +691,6 @@ func (c *SkillController) ImportCommit(ctx context.Context, cmdID string, sp api
 				projID = strings.TrimSpace(sel.ProjectID)
 			}
 			assigns = append(assigns, apitypes.SkillAssignment{
-				SkillID:   rec.ID,
 				MachineID: c.machineID(),
 				ClientID:  canon,
 				Scope:     aScope,
@@ -542,27 +700,27 @@ func (c *SkillController) ImportCommit(ctx context.Context, cmdID string, sp api
 		}
 
 		commitItems = append(commitItems, apitypes.SkillImportCommitItem{
+			CandidateID:  sel.CandidateID,
 			Record:       rec,
 			Assignments:  assigns,
-			Overwrite:    sel.Overwrite,
+			Overwrite:    overwrite,
 			BundleSHA256: meta.SHA256,
 		})
-		res.Imported++
-		res.ImportedIDs = append(res.ImportedIDs, rec.ID)
-
-		if sel.RelinkSources {
-			relinkTasks = append(relinkTasks, relinkTask{
-				sel:        sel,
-				centralDir: centralDir,
-				bundleSHA:  meta.SHA256,
-				sourceRoot: matchedRoot,
-			})
-		}
+		staged = append(staged, stagedImport{
+			resultIdx:  idx,
+			sel:        sel,
+			slug:       slug,
+			scope:      scope,
+			overwrite:  overwrite,
+			tarBytes:   tarBytes,
+			meta:       meta,
+			sourceRoot: matchedRoot,
+		})
 	}
 
-	// 提交元数据记录到中心服务端
+	// 提交元数据记录到中心服务端（服务端逐项独立处理，单条冲突不会中断其他技能）
 	if len(commitItems) > 0 && c.rep != nil && c.cfg != nil && strings.TrimSpace(c.cfg.ServerURL) != "" {
-		c.reportCommandProgress(cmdID, apitypes.CommandStageSyncing, "正在提交技能元数据至中心服务端", 70, 60)
+		c.reportCommandProgress(cmdID, apitypes.CommandStageSyncing, "正在提交技能元数据至中心服务端", 65, 90)
 		commitResp, err := c.rep.CommitSkillImport(ctx, apitypes.SkillImportCommitRequest{
 			MachineID: c.machineID(),
 			Items:     commitItems,
@@ -573,50 +731,158 @@ func (c *SkillController) ImportCommit(ctx context.Context, cmdID string, sp api
 		res.Created = commitResp.Created
 		res.Updated = commitResp.Updated
 		res.Skipped += commitResp.Skipped
+		res.Conflict += commitResp.Conflict
+		res.Failed += commitResp.Failed
 		res.ConfigVersion = commitResp.ConfigVersion
 		if len(commitResp.ImportedIDs) > 0 {
-			res.ImportedIDs = commitResp.ImportedIDs
+			res.ImportedIDs = append([]string(nil), commitResp.ImportedIDs...)
 		}
 		res.Warnings = append(res.Warnings, commitResp.Warnings...)
-	} else {
-		res.Created = res.Imported
-	}
 
-	// 可选将原散落代理副本安全收口回链到中央库（先拍滚动快照再替换）
-	for _, rt := range relinkTasks {
-		if rt.sourceRoot == nil || rt.sourceRoot.Origin == skillclients.OriginProject {
+		if len(commitResp.Items) == len(staged) {
+			for j := range staged {
+				it := commitResp.Items[j]
+				res.Items[staged[j].resultIdx] = it
+				if it.Status == apitypes.SkillImportItemStatusCreated || it.Status == apitypes.SkillImportItemStatusUpdated {
+					staged[j].confirmed = true
+					staged[j].confirmedID = it.SkillID
+					if staged[j].confirmedID == "" {
+						staged[j].confirmedID = staged[j].slug
+					}
+				}
+			}
+		} else {
+			// 兼容旧版服务端或未回填 items 明细的返回体：按 imported_ids / created+updated 兜底标记成功项。
+			for j := range staged {
+				skillID := staged[j].slug
+				if j < len(commitResp.ImportedIDs) && commitResp.ImportedIDs[j] != "" {
+					skillID = commitResp.ImportedIDs[j]
+				}
+				staged[j].confirmed = true
+				staged[j].confirmedID = skillID
+				res.Items[staged[j].resultIdx] = apitypes.SkillImportItemResult{
+					CandidateID: staged[j].sel.CandidateID,
+					Slug:        staged[j].slug,
+					SkillID:     skillID,
+					Scope:       staged[j].scope,
+					Status:      apitypes.SkillImportItemStatusCreated,
+				}
+			}
+		}
+	} else {
+		for j := range staged {
+			staged[j].confirmed = true
+			staged[j].confirmedID = staged[j].slug
+			res.Created++
+			res.ImportedIDs = append(res.ImportedIDs, staged[j].slug)
+			res.Items[staged[j].resultIdx] = apitypes.SkillImportItemResult{
+				CandidateID: staged[j].sel.CandidateID,
+				Slug:        staged[j].slug,
+				SkillID:     staged[j].slug,
+				Scope:       staged[j].scope,
+				Status:      apitypes.SkillImportItemStatusCreated,
+			}
+		}
+	}
+	res.Imported = res.Created + res.Updated
+
+	// 仅对服务端已确认创建/更新的条目写入本机中央库，并统一回链其多代理副本（先拍滚动快照再替换）
+	if len(staged) > 0 {
+		c.reportCommandProgress(cmdID, apitypes.CommandStageUnpacking, "正在写入本机中央库并回链代理目录", 85, 60)
+	}
+	for _, st := range staged {
+		if !st.confirmed {
 			continue
 		}
-		spec, _ := skillclients.LookupSpec(clientEnv, rt.sourceRoot.ClientID)
-		_, _ = skillclients.CreateSnapshot(clientEnv, c.snapshotDir, skillclients.SnapshotRequest{
-			ClientID:  rt.sourceRoot.ClientID,
-			RootPath:  rt.sourceRoot.Path,
-			SkillName: rt.sel.Slug,
-			Reason:    "relink_after_import",
-			Kind:      skillclients.SnapshotKindBeforeReplace,
-			Projects:  projects,
-		})
-		desiredMode := string(skillclients.EffectiveDeployMode(spec, rt.sourceRoot.Scope, rt.sourceRoot.CrossBoundary, ""))
-		tk := skillTargetKey(*rt.sourceRoot)
-		refID := skillTargetRefID(*rt.sourceRoot)
-		targetPath := filepath.Join(rt.sourceRoot.Path, rt.sel.Slug)
-		unlock := skillclients.AcquirePathLock(targetPath, clientEnv.EffectiveGOOS())
-		depRes, derr := skills.ApplyDeploy(skills.DeployRequest{
-			SkillID:         rt.sel.Slug,
-			SkillSlug:       rt.sel.Slug,
-			ClientID:        rt.sourceRoot.ClientID,
-			TargetKey:       tk,
-			RefID:           refID,
-			SkillsParentDir: rt.sourceRoot.Path,
-			CentralSkillDir: rt.centralDir,
-			DeployMode:      desiredMode,
-			CrossBoundary:   rt.sourceRoot.CrossBoundary,
-			BundleSHA256:    rt.bundleSHA,
-			ForceOverwrite:  true,
-		}, ledger)
-		unlock()
-		if derr == nil && depRes != nil && depRes.Applied {
-			res.Relinked++
+		if err := os.MkdirAll(c.storeDir, 0o755); err != nil {
+			w := fmt.Sprintf("prepare central store dir failed for %q: %v", st.slug, err)
+			res.Warnings = append(res.Warnings, w)
+			res.Items[st.resultIdx].Warnings = append(res.Items[st.resultIdx].Warnings, w)
+			continue
+		}
+		centralDir := filepath.Join(c.storeDir, st.slug)
+		stagedDir := filepath.Join(c.storeDir, fmt.Sprintf(".%s.import.%d", st.slug, time.Now().UnixNano()))
+		if _, err := skills.UnpackTarGz(bytes.NewReader(st.tarBytes), stagedDir, &bundleOpts); err != nil {
+			_ = os.RemoveAll(stagedDir)
+			w := fmt.Sprintf("stage central copy for %q failed: %v", st.slug, err)
+			res.Warnings = append(res.Warnings, w)
+			res.Items[st.resultIdx].Warnings = append(res.Items[st.resultIdx].Warnings, w)
+			continue
+		}
+		if err := atomicSwapDirectory(stagedDir, centralDir); err != nil {
+			_ = os.RemoveAll(stagedDir)
+			w := fmt.Sprintf("install central copy for %q failed: %v", st.slug, err)
+			res.Warnings = append(res.Warnings, w)
+			res.Items[st.resultIdx].Warnings = append(res.Items[st.resultIdx].Warnings, w)
+			continue
+		}
+
+		if !st.sel.RelinkSources {
+			continue
+		}
+
+		relinkPaths := collectUniqueRelinkPaths(st.sel.SourcePath, st.sel.RelinkPaths)
+		baselineClean := filepath.Clean(strings.TrimSpace(st.sel.SourcePath))
+		for _, rp := range relinkPaths {
+			root := findContainingTargetRoot(rp, report.AllTargets)
+			if root == nil || root.Origin == skillclients.OriginProject {
+				continue
+			}
+			isBaseline := filepath.Clean(rp) == baselineClean
+			if !isBaseline && !st.overwrite {
+				// 非基准副本若内容与所选版本不一致且未选覆盖，则跳过该目录并给出明确提示，避免静默覆盖或阻断流程。
+				if h, herr := skills.HashDir(rp); herr == nil && h != nil && st.meta != nil && st.meta.TreeSHA256 != "" && h.TreeSHA256 != st.meta.TreeSHA256 {
+					w := fmt.Sprintf("已保留 %s 处内容存在差异的本地副本（%s），未覆盖", rp, st.slug)
+					res.Warnings = append(res.Warnings, w)
+					res.Items[st.resultIdx].Warnings = append(res.Items[st.resultIdx].Warnings, w)
+					continue
+				}
+			}
+
+			spec, _ := skillclients.LookupSpec(clientEnv, root.ClientID)
+			_, _ = skillclients.CreateSnapshot(clientEnv, c.snapshotDir, skillclients.SnapshotRequest{
+				ClientID:  root.ClientID,
+				RootPath:  root.Path,
+				SkillName: st.slug,
+				Reason:    "relink_after_import",
+				Kind:      skillclients.SnapshotKindBeforeReplace,
+				Projects:  projects,
+			})
+			desiredMode := resolveEffectiveDeployMode(
+				spec,
+				*root,
+				apitypes.SkillRecord{Slug: st.slug},
+				apitypes.SkillAssignment{},
+				settings,
+			)
+			tk := skillTargetKey(*root)
+			refID := skillTargetRefID(*root)
+			targetPath := filepath.Join(root.Path, st.slug)
+			unlock := skillclients.AcquirePathLock(targetPath, clientEnv.EffectiveGOOS())
+			depRes, derr := skills.ApplyDeploy(skills.DeployRequest{
+				SkillID:         st.confirmedID,
+				SkillSlug:       st.slug,
+				ClientID:        root.ClientID,
+				TargetKey:       tk,
+				RefID:           refID,
+				SkillsParentDir: root.Path,
+				CentralSkillDir: centralDir,
+				DeployMode:      desiredMode,
+				CrossBoundary:   root.CrossBoundary,
+				BundleSHA256:    st.meta.SHA256,
+				ForceOverwrite:  true,
+			}, ledger)
+			unlock()
+			if derr != nil {
+				w := fmt.Sprintf("relink %s for %q failed: %v", targetPath, st.slug, derr)
+				res.Warnings = append(res.Warnings, w)
+				res.Items[st.resultIdx].Warnings = append(res.Items[st.resultIdx].Warnings, w)
+				continue
+			}
+			if depRes != nil && depRes.Applied {
+				res.Relinked++
+				res.Items[st.resultIdx].Relinked++
+			}
 		}
 	}
 	if res.Relinked > 0 {
@@ -1698,6 +1964,136 @@ func deriveSuggestedSlug(fmName, relSubpath, selector, repo string) string {
 		}
 	}
 	return "imported-skill"
+}
+
+// validateImportSourcePath 校验待导入技能源目录的安全性：
+// - 常规目录要求严格位于匹配的白名单根目录下；
+// - 若顶层条目本身是用户设置的符号链接（如指向另一代理或用户家目录下的技能目录），
+//   先校验父目录无穿越，再解析真实目标并限制其必须位于白名单代理目录、中央库或用户家目录内。
+func validateImportSourcePath(
+	clientEnv skillclients.Env,
+	matchedRoot skillclients.SkillTargetRoot,
+	srcPath string,
+	storeDir string,
+	allTargets []skillclients.SkillTargetRoot,
+) (string, error) {
+	if _, err := skillclients.ValidateContainedPath(matchedRoot.Path, srcPath); err == nil {
+		return srcPath, nil
+	}
+	parentDir := filepath.Dir(srcPath)
+	if filepath.Clean(parentDir) != filepath.Clean(matchedRoot.Path) {
+		if _, err := skillclients.ValidateContainedPath(matchedRoot.Path, parentDir); err != nil {
+			return "", err
+		}
+	}
+	lst, err := os.Lstat(srcPath)
+	if err != nil {
+		return "", err
+	}
+	if lst.Mode()&os.ModeSymlink == 0 {
+		return skillclients.ValidateContainedPath(matchedRoot.Path, srcPath)
+	}
+	realPath, err := filepath.EvalSymlinks(srcPath)
+	if err != nil {
+		return "", err
+	}
+	st, err := os.Stat(realPath)
+	if err != nil {
+		return "", err
+	}
+	if !st.IsDir() {
+		return "", fmt.Errorf("symlink source target %q is not a directory", realPath)
+	}
+	allowedRoots := make([]string, 0, len(allTargets)+2)
+	if strings.TrimSpace(storeDir) != "" {
+		allowedRoots = append(allowedRoots, storeDir)
+	}
+	if strings.TrimSpace(clientEnv.HomeDir) != "" {
+		allowedRoots = append(allowedRoots, clientEnv.HomeDir)
+	}
+	for _, t := range allTargets {
+		if strings.TrimSpace(t.Path) != "" {
+			allowedRoots = append(allowedRoots, t.Path)
+		}
+	}
+	for _, base := range allowedRoots {
+		if _, cerr := skillclients.ValidateContainedPath(base, realPath); cerr == nil {
+			return realPath, nil
+		}
+	}
+	return "", fmt.Errorf("symlink target %q escapes allowed user directories", realPath)
+}
+
+func collectUniqueRelinkPaths(primary string, extra []string) []string {
+	out := make([]string, 0, 1+len(extra))
+	seen := make(map[string]bool, 1+len(extra))
+	add := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		out = append(out, p)
+	}
+	add(primary)
+	for _, e := range extra {
+		add(e)
+	}
+	return out
+}
+
+func marshalBoundedImportResult(res apitypes.SkillImportCommitResult) (string, error) {
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) <= skillCommandMaxResultBytes {
+		return string(raw), nil
+	}
+	trimmed := res
+	trimmed.Warnings = nil
+	if len(trimmed.Items) > 200 {
+		trimmed.Items = trimmed.Items[:200]
+	}
+	for i := range trimmed.Items {
+		trimmed.Items[i].Warnings = nil
+	}
+	raw, err = json.Marshal(trimmed)
+	return string(raw), err
+}
+
+// isQingyaOnlyStubTarget 判断一个未在受管清单内的原生目标目录是否仅由旧版轻芽自动创建（无任何代理自身配置文件）：
+// 当父目录仅包含 skills 子目录，且 skills 目录内存在条目并全部为轻芽受管软链/受管副本时返回 true。
+func isQingyaOnlyStubTarget(tgt skillclients.SkillTargetRoot, storeDir string) bool {
+	if tgt.Origin != skillclients.OriginNative || tgt.Universal {
+		return false
+	}
+	skillsDir := filepath.Clean(strings.TrimSpace(tgt.Path))
+	if skillsDir == "" || strings.ToLower(filepath.Base(skillsDir)) != "skills" {
+		return false
+	}
+	parentDir := filepath.Dir(skillsDir)
+	parentEntries, err := os.ReadDir(parentDir)
+	if err != nil || len(parentEntries) != 1 {
+		return false
+	}
+	if !strings.EqualFold(parentEntries[0].Name(), filepath.Base(skillsDir)) {
+		return false
+	}
+	discovered, err := skillclients.ScanSkillsInRoot(tgt, storeDir)
+	if err != nil || len(discovered) == 0 {
+		return false
+	}
+	for _, d := range discovered {
+		if !d.Managed {
+			return false
+		}
+	}
+	return true
 }
 
 func findContainingTargetRoot(candidatePath string, targets []skillclients.SkillTargetRoot) *skillclients.SkillTargetRoot {

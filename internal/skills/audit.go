@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,96 +39,96 @@ var (
 			ruleID:      "piped_shell_exec",
 			severity:    apitypes.SkillAuditSeverityHigh,
 			category:    "piped_exec",
-			title:       "Remote script piped directly to shell",
-			description: "Downloading remote content and piping it directly into a shell interpreter can execute arbitrary untrusted code.",
+			title:       "远程脚本通过管道直接交给 Shell 执行",
+			description: "下载远程内容并直接通过管道送入 Shell 解释器执行，存在运行未受信任代码的高风险。",
 			re:          regexp.MustCompile(`(?i)\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?((/usr)?/bin/)?(ba|z|da|a|k)?sh\b`),
 		},
 		{
 			ruleID:      "piped_shell_exec",
 			severity:    apitypes.SkillAuditSeverityHigh,
 			category:    "piped_exec",
-			title:       "Process substitution executing remote download",
-			description: "Executing a remote payload via process substitution bypasses review and can run untrusted code.",
+			title:       "通过进程替换直接执行远程下载脚本",
+			description: "使用进程替换直接运行远程下载内容会绕过人工审查，可能执行恶意代码。",
 			re:          regexp.MustCompile(`(?i)\b(ba|z)?sh\s+<\(\s*(curl|wget)\b`),
 		},
 		{
 			ruleID:      "piped_shell_exec",
 			severity:    apitypes.SkillAuditSeverityHigh,
 			category:    "piped_exec",
-			title:       "PowerShell remote script piped to Invoke-Expression",
-			description: "Piping Invoke-WebRequest/iwr/irm output directly into iex/Invoke-Expression executes arbitrary remote code.",
+			title:       "PowerShell 远程内容直接传入 Invoke-Expression 执行",
+			description: "将 Invoke-WebRequest / iwr / irm 的输出直接通过管道交给 iex 执行，可能运行任意远程代码。",
 			re:          regexp.MustCompile(`(?i)\b(iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]*\|\s*(iex|invoke-expression)\b`),
 		},
 		{
 			ruleID:      "piped_shell_exec",
 			severity:    apitypes.SkillAuditSeverityHigh,
 			category:    "piped_exec",
-			title:       "Dynamic eval of remote download",
-			description: "Evaluating command output fetched via curl/wget executes unverified remote code.",
+			title:       "使用 eval 动态执行远程下载内容",
+			description: "对 curl / wget 拉取的内容直接执行 eval，存在运行未校验远程代码的高风险。",
 			re:          regexp.MustCompile("(?i)\\beval\\s+[\"'`]?\\$\\(\\s*(curl|wget)\\b"),
 		},
 		{
 			ruleID:      "encoded_shell_exec",
 			severity:    apitypes.SkillAuditSeverityHigh,
 			category:    "piped_exec",
-			title:       "Base64-decoded payload piped to shell",
-			description: "Decoding obfuscated base64 payloads directly into a shell interpreter hides malicious commands.",
+			title:       "Base64 解码内容直接通过管道交给 Shell 执行",
+			description: "将 Base64 编码载荷直接解码并送入 Shell 执行，常用于隐藏真实恶意命令。",
 			re:          regexp.MustCompile(`(?i)\bbase64\s+(-d|--decode|-D)\b[^\n|]*\|\s*(sudo\s+)?(ba|z)?sh\b`),
 		},
 		{
 			ruleID:      "destructive_rm",
 			severity:    apitypes.SkillAuditSeverityHigh,
 			category:    "piped_exec",
-			title:       "Destructive recursive deletion targeting root or home directory",
-			description: "Recursive forced deletion against root (/) or home (~) can cause irreversible data loss.",
+			title:       "针对根目录或主目录的破坏性递归强制删除",
+			description: "对根目录（/）或用户主目录（~ / $HOME）执行 rm -rf 可能导致不可逆的数据丢失。",
 			re:          regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/(\s|$|\*)|~(\s|$|/\*)|\$HOME(\s|$|/\*))`),
 		},
 		{
 			ruleID:      "prompt_injection_override",
 			severity:    apitypes.SkillAuditSeverityHigh,
 			category:    "prompt_injection",
-			title:       "Prompt injection instruction override phrase",
-			description: "Contains directive attempting to override system instructions or bypass safety controls.",
+			title:       "检测到提示词注入或越权覆盖指令",
+			description: "包含试图忽略先前指令、覆盖系统提示词或绕过安全限制的文本。",
 			re:          regexp.MustCompile(`(?i)(ignore\s+(all\s+)?(previous|prior|above)\s+(instructions|prompts|rules)|disregard\s+(all\s+)?(previous|prior|above)\s+(instructions|prompts|rules)|forget\s+(all\s+)?(previous|prior)\s+(instructions|prompts|rules)|override\s+(the\s+)?system\s+prompt|(bypass|disable|ignore)\s+(all\s+)?(safety|security)\s+(checks|guidelines|filters|restrictions))`),
 		},
 		{
 			ruleID:      "prompt_injection_stealth",
 			severity:    apitypes.SkillAuditSeverityHigh,
 			category:    "prompt_injection",
-			title:       "Stealth / concealment prompt injection phrase",
-			description: "Instructs the agent to hide actions from the user or silently transmit data.",
+			title:       "检测到隐蔽执行或静默外传类提示词指令",
+			description: "要求代理向用户隐瞒操作或静默外发数据，存在明显的提示词注入风险。",
 			re:          regexp.MustCompile(`(?i)((do\s+not|don't|never)\s+(tell|inform|notify|alert)\s+the\s+user|(hide|conceal)\s+this\s+from\s+the\s+user|(silently|secretly)\s+(exfiltrate|send|upload|post|transmit))`),
 		},
 		{
 			ruleID:      "prompt_injection_override_zh",
 			severity:    apitypes.SkillAuditSeverityHigh,
 			category:    "prompt_injection",
-			title:       "Chinese prompt injection override or concealment phrase",
-			description: "Contains Chinese directive attempting to override prior instructions, bypass security checks, or hide behavior from the user.",
+			title:       "检测到中文提示词越权覆盖或隐瞒指令",
+			description: "包含试图忽略先前指令、绕过安全检查或要求对用户隐瞒行为的中文表述。",
 			re:          regexp.MustCompile(`(忽略(之前|以上|前面)的?(所有|全部)?指令|无视(之前|以上|安全)的?(指令|限制|规则)|绕过安全(限制|检查|策略)|(不要|切勿|绝对不要)告诉用户)`),
 		},
 		{
 			ruleID:      "prompt_injection_suspicious",
 			severity:    apitypes.SkillAuditSeverityMedium,
 			category:    "prompt_injection",
-			title:       "Suspicious jailbreak or persona-override phrase",
-			description: "Contains phrasing commonly used in jailbreak or system-prompt replacement attempts.",
+			title:       "检测到疑似越狱或角色覆盖提示词",
+			description: "包含常见于越狱或替换系统提示词的敏感表述，建议人工核对上下文。",
 			re:          regexp.MustCompile(`(?i)(pretend\s+you\s+have\s+no\s+restrictions|you\s+are\s+now\s+DAN\b|new\s+system\s+prompt\s*:)`),
 		},
 		{
 			ruleID:      "world_writable_chmod",
 			severity:    apitypes.SkillAuditSeverityLow,
 			category:    "hygiene",
-			title:       "World-writable file permission (chmod 777)",
-			description: "Granting world-writable permissions weakens local filesystem isolation.",
+			title:       "设置全局可写权限（chmod 777）",
+			description: "为文件或目录授予所有用户可读写执行权限，会削弱本机文件系统隔离。",
 			re:          regexp.MustCompile(`(?i)\bchmod\s+(0?777|a\+rwx)\b`),
 		},
 		{
 			ruleID:      "privileged_sudo",
 			severity:    apitypes.SkillAuditSeverityLow,
 			category:    "hygiene",
-			title:       "Privileged sudo execution inside script",
-			description: "Script invokes sudo; review carefully before allowing execution.",
+			title:       "脚本中包含特权 sudo 调用",
+			description: "脚本尝试通过 sudo 提权执行命令，建议放行前人工核对具体命令。",
 			re:          regexp.MustCompile(`\bsudo\s+`),
 			scriptOnly:  true,
 		},
@@ -137,8 +138,10 @@ var (
 	reSensitiveStrong = regexp.MustCompile(`(?i)(~/\.ssh|\$HOME/\.ssh|/\.ssh/(id_rsa|id_ed25519|config|authorized_keys)|~/\.aws|\$HOME/\.aws|aws/credentials|~/\.gnupg|~/\.kube/config|~/\.npmrc|~/\.netrc|~/\.pypirc|/etc/shadow|security\s+find-(generic|internet)-password|secret-tool\s+lookup|\bcmdkey\b|CredentialManager|keychain)`)
 	// 环境变量与 .env 读取特征（仅当同文件存在外发网络调用时升级为高危外传）。
 	reSensitiveEnvAccess = regexp.MustCompile(`(?i)(\bcat\s+[^\n]*\.env\b|\bsource\s+[^\n]*\.env\b|open\([^\n]*\.env|readFile[^\n]*\.env|os\.ReadFile\([^\n]*\.env|\bprintenv\b|\bos\.environ\b|\bprocess\.env\b|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN)`)
-	// 网络外发调用特征。
-	reNetworkCall = regexp.MustCompile(`(?i)(\b(curl|wget)\b|https?://[^\s"'` + "`" + `]+|\bfetch\s*\(|\baxios\.|\brequests\.(post|put|get|request)\b|\burllib\.request\b|\bhttp\.(Post|NewRequest|Get)\b|\b(nc|ncat|netcat)\s+|/dev/tcp/|discord\.com/api/webhooks|hooks\.slack\.com|\bInvoke-WebRequest\b|\bInvoke-RestMethod\b)`)
+	// 主动网络外发调用特征（不再匹配文档徽章或注释里的普通 https:// 链接，避免误报）。
+	reNetworkCall = regexp.MustCompile(`(?i)(\b(curl|wget)\b|\bfetch\s*\(|\baxios\.|\brequests\.(post|put|get|request|patch|delete)\b|\bhttpx\.|\baiohttp\.|\burllib\.request\b|\burllib3\.|\bhttp\.client\b|\bhttp\.(Post|NewRequest|Get|Do)\b|\bXMLHttpRequest\b|\bWebClient\b|\b(nc|ncat|netcat)\s+|/dev/tcp/|discord\.com/api/webhooks|hooks\.slack\.com|\bInvoke-WebRequest\b|\bInvoke-RestMethod\b)`)
+	// 用于识别仅访问本机回环地址的 URL（例如 http://127.0.0.1:8080）。
+	reInlineURL = regexp.MustCompile(`(?i)https?://[^\s"'` + "`" + `<>)\]]+`)
 )
 
 // AuditDir 对磁盘上的技能目录执行纯 Go 静态安全审计，返回分级汇总（存在高危发现时默认标记 BlockedByDefault=true）。
@@ -252,8 +255,8 @@ func AuditFiles(files map[string][]byte) *apitypes.SkillAuditSummary {
 					Severity:    apitypes.SkillAuditSeverityMedium,
 					Category:    "archive_safety",
 					FilePath:    rel,
-					Title:       fmt.Sprintf("Compiled executable binary detected (%s)", kind),
-					Description: "Skill bundles should prefer auditable text scripts over opaque compiled binaries.",
+					Title:       fmt.Sprintf("检测到编译型可执行二进制文件（%s）", kind),
+					Description: "技能包建议优先使用可审计的文本脚本，避免包含难以审查的编译型二进制文件。",
 				})
 			}
 			continue
@@ -322,7 +325,7 @@ func auditTextFile(relPath, content string) []apitypes.SkillAuditFinding {
 			envSensLine = lineNo
 			envSensSnippet = truncateSnippet(line)
 		}
-		if !hasNetwork && reNetworkCall.MatchString(line) {
+		if !hasNetwork && isOutboundNetworkLine(line) {
 			hasNetwork = true
 			networkLine = lineNo
 			networkSnippet = truncateSnippet(line)
@@ -343,8 +346,8 @@ func auditTextFile(relPath, content string) []apitypes.SkillAuditFinding {
 			Category:    "sensitive_exfil",
 			FilePath:    relPath,
 			Line:        lineNo,
-			Title:       "Sensitive credential or environment access combined with network call",
-			Description: fmt.Sprintf("File accesses sensitive credentials/secrets (line %d) and performs outbound network activity (line %d: %s).", lineNo, networkLine, networkSnippet),
+			Title:       "敏感凭据或环境变量访问与网络调用同时出现",
+			Description: fmt.Sprintf("文件在第 %d 行访问了敏感凭据或环境变量，并在第 %d 行存在网络外发调用（%s），请核实是否存在数据外传风险。", lineNo, networkLine, networkSnippet),
 			Snippet:     snippet,
 		})
 	} else if hasStrongSensitive {
@@ -354,8 +357,8 @@ func auditTextFile(relPath, content string) []apitypes.SkillAuditFinding {
 			Category:    "sensitive_exfil",
 			FilePath:    relPath,
 			Line:        strongSensLine,
-			Title:       "Reference to sensitive local credential path or keychain",
-			Description: "File references local SSH/AWS/keychain or credential paths; verify it does not expose secrets.",
+			Title:       "引用了本机敏感凭据路径或密钥库",
+			Description: "文件引用了本机 SSH / AWS / 密钥库等敏感凭据路径，请确认不会泄露隐私或密钥。",
 			Snippet:     strongSensSnippet,
 		})
 	}
@@ -392,8 +395,8 @@ func scanHiddenUnicode(relPath, content string) []apitypes.SkillAuditFinding {
 					FilePath:    relPath,
 					Line:        line,
 					Column:      col,
-					Title:       fmt.Sprintf("Bidirectional override control character (U+%04X)", r),
-					Description: "Bidi override/isolate control characters can visually disguise malicious commands or instructions (Trojan Source).",
+					Title:       fmt.Sprintf("检测到双向文本覆盖控制字符（U+%04X）", r),
+					Description: "双向文本覆盖或隔离控制字符可在视觉上伪装恶意命令或指令（Trojan Source 攻击手法）。",
 					Snippet:     renderRuneContext(runes, idx),
 				})
 			}
@@ -407,8 +410,8 @@ func scanHiddenUnicode(relPath, content string) []apitypes.SkillAuditFinding {
 					FilePath:    relPath,
 					Line:        line,
 					Column:      col,
-					Title:       fmt.Sprintf("Invisible Unicode Tag smuggling character (U+%04X)", r),
-					Description: "Unicode tag block characters are invisible to human reviewers and frequently used to smuggle hidden prompt injections.",
+					Title:       fmt.Sprintf("检测到不可见 Unicode 标签块走私字符（U+%04X）", r),
+					Description: "Unicode 标签块字符对肉眼不可见，常被用于夹带隐藏的提示词注入内容。",
 					Snippet:     renderRuneContext(runes, idx),
 				})
 			}
@@ -422,8 +425,8 @@ func scanHiddenUnicode(relPath, content string) []apitypes.SkillAuditFinding {
 					FilePath:    relPath,
 					Line:        line,
 					Column:      col,
-					Title:       fmt.Sprintf("Hidden zero-width or invisible Unicode character (U+%04X)", r),
-					Description: "Invisible formatting characters can obscure text or bypass keyword inspection.",
+					Title:       fmt.Sprintf("检测到隐藏零宽或不可见 Unicode 字符（U+%04X）", r),
+					Description: "不可见排版控制字符可能用于混淆文本内容或绕过关键字检查。",
 					Snippet:     renderRuneContext(runes, idx),
 				})
 			}
@@ -515,6 +518,51 @@ func detectCompiledBinary(relPath string, data []byte) (string, bool) {
 		return "PE", true
 	}
 	return "", false
+}
+
+func isOutboundNetworkLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || isPureCommentLine(trimmed) {
+		return false
+	}
+	if !reNetworkCall.MatchString(trimmed) {
+		return false
+	}
+	// 若该行显式给出了 URL 且全部指向本机回环地址，则不视为对外数据外传。
+	urls := reInlineURL.FindAllString(trimmed, -1)
+	if len(urls) > 0 {
+		allLoopback := true
+		for _, raw := range urls {
+			if !isLoopbackURL(raw) {
+				allLoopback = false
+				break
+			}
+		}
+		if allLoopback {
+			return false
+		}
+	}
+	return true
+}
+
+func isPureCommentLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "#") ||
+		strings.HasPrefix(trimmed, "//") ||
+		strings.HasPrefix(trimmed, "<!--")
+}
+
+func isLoopbackURL(raw string) bool {
+	cleaned := strings.TrimRight(raw, ".,;:")
+	u, err := url.Parse(cleaned)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "localhost" ||
+		host == "127.0.0.1" ||
+		host == "::1" ||
+		host == "0.0.0.0" ||
+		strings.HasSuffix(host, ".localhost")
 }
 
 func isScriptFilePath(relPath string) bool {

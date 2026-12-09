@@ -84,6 +84,7 @@ func main() {
 
 	stop := make(chan struct{})
 	go srv.RunCleanupLoop(stop, *cleanupEvery, *histTTL, *histMax, *offlineAfter)
+	go srv.ReauditLegacyStoredSkills()
 
 	priceCtx, priceCancel := context.WithCancel(context.Background())
 	defer priceCancel()

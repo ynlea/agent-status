@@ -62,6 +62,41 @@ func TestParseSourceInputUniversalFormats(t *testing.T) {
 		if pm.Kind != apitypes.SkillSourceKindMarket || pm.MarketName != apitypes.SkillMarketSkillsSh || pm.SkillSelector != "react-best-practices" {
 			t.Fatalf("unexpected skills.sh parse: %+v", pm)
 		}
+
+		// ClawHub 各类市场链接解析（联合 skills-sh、原生页链接、官方下载接口）
+		chFed, err := ParseSourceInput("https://clawhub.ai/skills-sh/mattpocock/skills/code-review")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if chFed.Kind != apitypes.SkillSourceKindMarket || chFed.MarketName != apitypes.SkillMarketSkillsSh ||
+			chFed.RepoURL != "https://github.com/mattpocock/skills.git" || chFed.SkillSelector != "code-review" {
+			t.Fatalf("unexpected clawhub skills-sh parse: %+v", chFed)
+		}
+
+		for _, raw := range []string{
+			"https://clawhub.ai/dennisrongo/skills/code-review",
+			"https://clawhub.ai/dennisrongo/code-review",
+			"https://clawhub.ai/api/v1/download?slug=code-review&ownerHandle=dennisrongo",
+		} {
+			chNative, err := ParseSourceInput(raw)
+			if err != nil {
+				t.Fatalf("ParseSourceInput(%q) failed: %v", raw, err)
+			}
+			if chNative.Kind != apitypes.SkillSourceKindMarket || chNative.MarketName != apitypes.SkillMarketClawHub ||
+				!chNative.IsArchive || chNative.Owner != "dennisrongo" || chNative.SkillSelector != "code-review" ||
+				chNative.RepoURL != "https://clawhub.ai/api/v1/download?ownerHandle=dennisrongo&slug=code-review" {
+				t.Fatalf("unexpected clawhub native parse for %q: %+v", raw, chNative)
+			}
+		}
+
+		chNoOwner, err := ParseSourceInput("https://clawhub.ai/skills/code-review")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if chNoOwner.MarketName != apitypes.SkillMarketClawHub || !chNoOwner.IsArchive || chNoOwner.Owner != "" ||
+			chNoOwner.SkillSelector != "code-review" || chNoOwner.RepoURL != "https://clawhub.ai/api/v1/download?slug=code-review" {
+			t.Fatalf("unexpected clawhub ownerless parse: %+v", chNoOwner)
+		}
 	})
 
 	t.Run("npx_skills_add_commands", func(t *testing.T) {

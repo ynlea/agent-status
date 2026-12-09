@@ -193,8 +193,15 @@ func (r *Reporter) httpClient() *http.Client {
 }
 
 func (r *Reporter) doJSONRequest(ctx context.Context, method, path string, payload, out interface{}, maxRespBytes int64) (int, error) {
+	return r.doJSONRequestWithClient(ctx, r.httpClient(), method, path, payload, out, maxRespBytes)
+}
+
+func (r *Reporter) doJSONRequestWithClient(ctx context.Context, client *http.Client, method, path string, payload, out interface{}, maxRespBytes int64) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if client == nil {
+		client = r.httpClient()
 	}
 	base, err := r.baseURL()
 	if err != nil {
@@ -216,7 +223,7 @@ func (r *Reporter) doJSONRequest(ctx context.Context, method, path string, paylo
 	if payload != nil {
 		httpReq.Header.Set("Content-Type", "application/json")
 	}
-	res, err := r.httpClient().Do(httpReq)
+	res, err := client.Do(httpReq)
 	if err != nil {
 		return 0, err
 	}
@@ -484,6 +491,6 @@ func (r *Reporter) DownloadSkillBundle(ctx context.Context, bundleSHA256 string,
 // CommitSkillImport 将本机扫描确认纳管或回写中心库的技能记录与分配关系提交至中心服务端。
 func (r *Reporter) CommitSkillImport(ctx context.Context, req apitypes.SkillImportCommitRequest) (apitypes.SkillImportCommitResponse, error) {
 	var resp apitypes.SkillImportCommitResponse
-	_, err := r.doJSONRequest(ctx, http.MethodPost, "/api/v1/skills/import/commit", req, &resp, 4<<20)
+	_, err := r.doJSONRequestWithClient(ctx, r.bundleHTTPClient(), http.MethodPost, "/api/v1/skills/import/commit", req, &resp, 4<<20)
 	return resp, err
 }

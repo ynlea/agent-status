@@ -91,7 +91,13 @@ func TestSkillControllerSyncDownloadDeploySharedRefcountAndConflicts(t *testing.
 		ConfigHash:  "hash-v1",
 		MachineID:   "dev-box",
 		GeneratedAt: time.Now().UTC(),
-		Settings:    apitypes.DefaultSkillSettings(),
+		Settings: func() apitypes.SkillSettings {
+			s := apitypes.DefaultSkillSettings()
+			s.ManagedClients = map[string][]string{
+				"dev-box": {"antigravity", "claude-code", "codex", "cursor", "zed"},
+			}
+			return s
+		}(),
 		Skills: []apitypes.SkillRecord{
 			{
 				ID:           "skill-cr",
@@ -383,5 +389,159 @@ func TestReporterBundleUploadDownloadIntegrityChecks(t *testing.T) {
 	badHash := strings.Repeat("a", 64)
 	if _, err := rep.DownloadSkillBundle(context.Background(), badHash, 0); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
 		t.Fatalf("expected sha256 mismatch error, got %v", err)
+	}
+}
+
+func TestSkillControllerOptInManagedClientsAndCleanRelease(t *testing.T) {
+	home := t.TempDir()
+	dataDir := filepath.Join(home, ".qingya", "skills")
+
+	// 仅真实安装 claude-code，同时存在 ~/.agents/skills（内含 1 个未纳管技能）与一个用户自有未纳管技能
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	userOwnSkill := filepath.Join(home, ".claude", "skills", "user-own-skill")
+	if err := os.MkdirAll(userOwnSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userOwnSkill, "SKILL.md"), []byte("---\nname: user-own-skill\ndescription: User own\n---\n# Own\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	universalSkill := filepath.Join(home, ".agents", "skills", "shared-tool")
+	if err := os.MkdirAll(universalSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(universalSkill, "SKILL.md"), []byte("---\nname: shared-tool\ndescription: Shared tool\n---\n# Shared\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tarBytes, meta := buildTestSkillBundle(t, map[string]string{
+		"SKILL.md": "---\nname: optin-demo\ndescription: Opt-in test\n---\n# OptIn\n",
+	})
+
+	var mu sync.Mutex
+	curEnv := apitypes.SkillConfigSyncEnvelope{
+		Version:     1,
+		ConfigHash:  "hash-optin-1",
+		MachineID:   "m-optin",
+		GeneratedAt: time.Now().UTC(),
+		Settings:    apitypes.DefaultSkillSettings(), // ManagedClients 为空 -> 默认不接管任何代理
+		Skills: []apitypes.SkillRecord{
+			{
+				ID:           "global:optin-demo",
+				Slug:         "optin-demo",
+				Name:         "optin-demo",
+				Scope:        apitypes.SkillScopeGlobal,
+				Enabled:      true,
+				BundleSHA256: meta.SHA256,
+				TreeSHA256:   meta.TreeSHA256,
+			},
+		},
+		Assignments: []apitypes.SkillAssignment{
+			{SkillID: "global:optin-demo", MachineID: "m-optin", ClientID: "claude-code", Scope: apitypes.SkillScopeGlobal, Enabled: true},
+			{SkillID: "global:optin-demo", MachineID: "m-optin", ClientID: "windsurf", Scope: apitypes.SkillScopeGlobal, Enabled: true},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/skills/sync":
+			mu.Lock()
+			cp := curEnv
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(cp)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/skills/bundles/"+meta.SHA256:
+			_, _ = w.Write(tarBytes)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/skills/report":
+			mu.Lock()
+			v := curEnv.Version
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(apitypes.SkillReportResponse{OK: true, ConfigVersion: v})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &Config{ServerURL: srv.URL, Key: "k", MachineID: "m-optin", SkillsDataDir: dataDir}
+	rep := NewReporter(cfg)
+	rep.Client = srv.Client()
+	ctrl := NewSkillController(cfg, rep, nil)
+	ctrl.ClientsEnv = &skillclients.Env{HomeDir: home, AppDataDir: filepath.Join(home, ".config"), GOOS: "linux", CentralSkillsDir: dataDir}
+
+	// 1. 默认未添加任何代理：绝不部署、绝不创建未安装代理目录、也不上报 20+ 幽灵代理
+	st1, _, err := ctrl.SyncNow(context.Background())
+	if err != nil {
+		t.Fatalf("SyncNow v1 failed: %v", err)
+	}
+	if len(st1.Clients) != 0 {
+		t.Fatalf("expected 0 managed clients by default, got %d: %+v", len(st1.Clients), st1.Clients)
+	}
+	if st1.UniversalDir == nil || !st1.UniversalDir.Universal || st1.UniversalDir.Managed {
+		t.Fatalf("expected separate unmanaged UniversalDir, got %+v", st1.UniversalDir)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".claude", "skills", "optin-demo")); !os.IsNotExist(err) {
+		t.Fatalf("unmanaged claude-code should not receive skills")
+	}
+	if _, err := os.Stat(filepath.Join(home, ".codeium", "windsurf")); !os.IsNotExist(err) {
+		t.Fatalf("uninstalled windsurf dir must not be created")
+	}
+
+	// 2. 探测已安装代理（includeUnmanaged=true）：只发现真实安装的 claude-code，绝不拉入因 ~/.agents/skills 存在的未安装代理
+	probe, err := ctrl.ScanLocalSkillsWithOptions(context.Background(), false, false, false, true, true)
+	if err != nil {
+		t.Fatalf("probe scan failed: %v", err)
+	}
+	if len(probe.Clients) != 1 || probe.Clients[0].ClientID != "claude-code" || probe.Clients[0].Managed {
+		t.Fatalf("expected only installed unmanaged claude-code, got %+v", probe.Clients)
+	}
+
+	// 3. 用户手动添加 claude-code 后再次同步 -> 仅部署到 claude-code，不碰 windsurf
+	mu.Lock()
+	curEnv.Version = 2
+	curEnv.ConfigHash = "hash-optin-2"
+	curEnv.Settings.ManagedClients = map[string][]string{"m-optin": {"claude-code"}}
+	mu.Unlock()
+
+	st2, _, err := ctrl.SyncNow(context.Background())
+	if err != nil {
+		t.Fatalf("SyncNow v2 failed: %v", err)
+	}
+	if len(st2.Clients) != 1 || st2.Clients[0].ClientID != "claude-code" || !st2.Clients[0].Managed {
+		t.Fatalf("expected only managed claude-code in status, got %+v", st2.Clients)
+	}
+	if st2.DeployedCount != 1 {
+		t.Fatalf("expected deduplicated DeployedCount=1, got %d", st2.DeployedCount)
+	}
+	claudeSkill := filepath.Join(home, ".claude", "skills", "optin-demo")
+	if _, err := os.Lstat(claudeSkill); err != nil {
+		t.Fatalf("expected claude-code skill deployed after opt-in: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".codeium", "windsurf")); !os.IsNotExist(err) {
+		t.Fatalf("un-added windsurf dir must still not be created")
+	}
+
+	// 4. 用户取消接管 claude-code -> 清理轻芽投放的软链（删除前留存快照），且绝不删除用户自有未纳管目录
+	mu.Lock()
+	curEnv.Version = 3
+	curEnv.ConfigHash = "hash-optin-3"
+	curEnv.Settings.ManagedClients = nil
+	mu.Unlock()
+
+	st3, _, err := ctrl.SyncNow(context.Background())
+	if err != nil {
+		t.Fatalf("SyncNow v3 failed: %v", err)
+	}
+	if len(st3.Clients) != 0 {
+		t.Fatalf("expected 0 managed clients after release, got %+v", st3.Clients)
+	}
+	if _, err := os.Lstat(claudeSkill); !os.IsNotExist(err) {
+		t.Fatalf("releasing agent should remove Qingya-managed symlink, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(userOwnSkill, "SKILL.md")); err != nil {
+		t.Fatalf("releasing agent must preserve unmanaged user skills: %v", err)
+	}
+	if st3.SnapshotCount < 1 {
+		t.Fatalf("expected before_remove snapshot recorded on release, got %d", st3.SnapshotCount)
 	}
 }

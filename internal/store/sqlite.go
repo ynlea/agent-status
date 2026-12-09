@@ -1876,13 +1876,19 @@ FROM history`+clause+` ORDER BY id DESC LIMIT ?
 }
 
 func (s *SQLiteStore) Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineAfter int64) (historyDeleted int, machinesOffline int) {
+	res := s.CleanupReturning(maxAgeSeconds, maxCount, machineOfflineAfter)
+	return res.HistoryDeleted, len(res.OfflineMachines)
+}
+
+func (s *SQLiteStore) CleanupReturning(maxAgeSeconds int64, maxCount int, machineOfflineAfter int64) CleanupResult {
 	now := time.Now().UTC()
+	var res CleanupResult
 	if maxAgeSeconds > 0 {
 		cut := formatSQLiteTime(now.Add(-time.Duration(maxAgeSeconds) * time.Second))
-		res, err := s.db.Exec(`DELETE FROM history WHERE `+sqliteNormTSExpr("at")+` < ?`, cut)
+		r, err := s.db.Exec(`DELETE FROM history WHERE `+sqliteNormTSExpr("at")+` < ?`, cut)
 		if err == nil {
-			n, _ := res.RowsAffected()
-			historyDeleted += int(n)
+			n, _ := r.RowsAffected()
+			res.HistoryDeleted += int(n)
 		}
 	}
 	if maxCount > 0 {
@@ -1890,23 +1896,130 @@ func (s *SQLiteStore) Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineA
 		_ = s.db.QueryRow(`SELECT COUNT(*) FROM history`).Scan(&total)
 		if total > maxCount {
 			extra := total - maxCount
-			res, err := s.db.Exec(`DELETE FROM history WHERE id IN (SELECT id FROM history ORDER BY id ASC LIMIT ?)`, extra)
+			r, err := s.db.Exec(`DELETE FROM history WHERE id IN (SELECT id FROM history ORDER BY id ASC LIMIT ?)`, extra)
 			if err == nil {
-				n, _ := res.RowsAffected()
-				historyDeleted += int(n)
+				n, _ := r.RowsAffected()
+				res.HistoryDeleted += int(n)
 			}
 		}
 	}
-	if machineOfflineAfter > 0 {
-		cut := formatSQLiteTime(now.Add(-time.Duration(machineOfflineAfter) * time.Second))
-		res, err := s.db.Exec(`UPDATE machines SET online=0 WHERE online=1 AND `+sqliteNormTSExpr("last_seen_at")+` < ?`, cut)
-		if err == nil {
-			n, _ := res.RowsAffected()
-			machinesOffline = int(n)
+
+	tx, err := s.db.Begin()
+	if err == nil {
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+
+		if machineOfflineAfter > 0 {
+			cut := formatSQLiteTime(now.Add(-time.Duration(machineOfflineAfter) * time.Second))
+			rows, qerr := tx.Query(`
+SELECT m.machine_id, m.machine_name, m.platform, COALESCE(m.arch,''), COALESCE(m.version,''), COALESCE(m.binary_sha256,''), m.last_seen_at, COALESCE(ms.summary_json,'')
+FROM machines m
+LEFT JOIN mcp_machine_status ms ON ms.machine_id = m.machine_id
+WHERE m.online = 1 AND `+sqliteNormTSExpr("m.last_seen_at")+` < ?`, cut)
+			if qerr == nil {
+				for rows.Next() {
+					var mac apitypes.Machine
+					var last, mcpSummaryJSON string
+					if err := rows.Scan(&mac.MachineID, &mac.MachineName, &mac.Platform, &mac.Arch, &mac.Version, &mac.BinarySHA256, &last, &mcpSummaryJSON); err != nil {
+						continue
+					}
+					mac.Online = false
+					mac.LastSeenAt, _ = parseSQLiteTime(last)
+					if strings.TrimSpace(mcpSummaryJSON) != "" {
+						var summary apitypes.MCPMachineSummary
+						if json.Unmarshal([]byte(mcpSummaryJSON), &summary) == nil {
+							mac.MCPGateway = &summary
+						}
+					}
+					res.OfflineMachines = append(res.OfflineMachines, mac)
+				}
+				rows.Close()
+			}
+			if len(res.OfflineMachines) > 0 {
+				if _, uerr := tx.Exec(`UPDATE machines SET online=0 WHERE online=1 AND `+sqliteNormTSExpr("last_seen_at")+` < ?`, cut); uerr != nil {
+					res.OfflineMachines = nil
+				}
+			}
+		}
+
+		// 设备离线后，将其停留在「工作中 / 需确认」的会话重置为空闲并清空计时，保留「已完成」记录。
+		type stuckSession struct {
+			sess apitypes.Session
+			from apitypes.SessionState
+		}
+		var stuck []stuckSession
+		srows, sqerr := tx.Query(`
+SELECT s.machine_id, s.agent, s.session_id,
+       CASE WHEN m.machine_name != '' THEN m.machine_name ELSE s.machine_name END,
+       s.display_name, s.state, COALESCE(s.confidence,''), COALESCE(s.attention_reason,''),
+       s.message, COALESCE(s.cwd,''), COALESCE(s.last_assistant_message,''),
+       COALESCE(s.parent_session_id,''), s.updated_at
+FROM sessions s
+JOIN machines m ON m.machine_id = s.machine_id
+WHERE m.online = 0 AND s.state IN (?, ?)`,
+			string(apitypes.StateWorking), string(apitypes.StateConfirm))
+		if sqerr == nil {
+			for srows.Next() {
+				var sess apitypes.Session
+				var st, updated string
+				if err := srows.Scan(
+					&sess.MachineID, &sess.Agent, &sess.SessionID, &sess.MachineName,
+					&sess.DisplayName, &st, &sess.Confidence, &sess.AttentionReason,
+					&sess.Message, &sess.Cwd, &sess.LastAssistantMessage,
+					&sess.ParentSessionID, &updated,
+				); err != nil {
+					continue
+				}
+				sess.UpdatedAt, _ = parseSQLiteTime(updated)
+				stuck = append(stuck, stuckSession{
+					sess: sess,
+					from: apitypes.SessionState(st),
+				})
+			}
+			srows.Close()
+		}
+
+		nowText := formatSQLiteTime(now)
+		for _, item := range stuck {
+			sess := item.sess
+			effectiveTitle := extractSessionTitleFromStatus(sess)
+			if effectiveTitle == "" {
+				effectiveTitle = sess.Message
+			}
+			if _, uerr := tx.Exec(`
+UPDATE sessions
+SET state = ?, attention_reason = '', started_at = NULL
+WHERE machine_id = ? AND agent = ? AND session_id = ?`,
+				string(apitypes.StateIdle), sess.MachineID, sess.Agent, sess.SessionID); uerr != nil {
+				continue
+			}
+			_, _ = tx.Exec(`
+INSERT INTO history(machine_id, machine_name, agent, session_id, display_name, from_state, to_state, message, detail, duration_sec, at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+				sess.MachineID, sess.MachineName, sess.Agent, sess.SessionID, sess.DisplayName,
+				string(item.from), string(apitypes.StateIdle), effectiveTitle,
+				"设备离线，已自动结束运行中状态", 0, nowText)
+			sess.State = apitypes.StateIdle
+			sess.AttentionReason = ""
+			sess.StartedAt = nil
+			res.ResetSessions = append(res.ResetSessions, sess)
+		}
+
+		if cerr := tx.Commit(); cerr == nil {
+			committed = true
+		} else {
+			res.OfflineMachines = nil
+			res.ResetSessions = nil
 		}
 	}
+
+	s.attachRealUsage(res.ResetSessions)
 	s.pruneExpiredMCPCalls(now)
-	return historyDeleted, machinesOffline
+	return res
 }
 
 // Ensure compile-time check.

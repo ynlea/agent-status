@@ -2,6 +2,7 @@ package mcpclients
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"unicode/utf8"
 
@@ -379,6 +380,209 @@ func ApplyClient(env Env, snapshotDir string, req SetupRequest) (apitypes.MCPCli
 	}
 
 	return apitypes.MCPClientApplyResult{}, fmt.Errorf("%w: failed after %d CAS attempts", ErrCASConflict, MaxApplyCASAttempts)
+}
+
+// UnapplyClient 先创建可回滚快照，再从客户端配置文件中精准移除轻芽网关条目（保留用户其余配置不动）。
+func UnapplyClient(env Env, snapshotDir string, req SetupRequest) (apitypes.MCPClientApplyResult, error) {
+	nenv := env.normalized()
+	sk := effectiveServerKey(req.ServerKey)
+	gwURL := strings.TrimSpace(req.GatewayURL)
+	if gwURL == "" {
+		gwURL = defaultGatewayURL()
+	}
+
+	var (
+		spec        ClientSpec
+		targetPaths []string
+	)
+	if strings.TrimSpace(req.TargetPath) != "" {
+		s, tp, err := ResolveWhitelistedPath(req.Client, req.TargetPath, nenv)
+		if err != nil {
+			return apitypes.MCPClientApplyResult{}, err
+		}
+		spec = s
+		targetPaths = []string{tp}
+	} else {
+		s, ok := LookupPreset(req.Client)
+		if !ok {
+			return apitypes.MCPClientApplyResult{}, fmt.Errorf("unknown client preset: %q", req.Client)
+		}
+		if !s.Supported {
+			return apitypes.MCPClientApplyResult{}, fmt.Errorf("client %q does not support automatic config setup", s.ID)
+		}
+		spec = s
+		candidates, err := CandidatePaths(spec.ID, nenv)
+		if err != nil {
+			return apitypes.MCPClientApplyResult{}, err
+		}
+		if len(candidates) == 0 {
+			return apitypes.MCPClientApplyResult{}, fmt.Errorf("no candidate config paths resolved for client %q", spec.ID)
+		}
+		for _, c := range candidates {
+			if isRegularFileExists(c) {
+				targetPaths = append(targetPaths, c)
+			}
+		}
+		if len(targetPaths) == 0 {
+			return apitypes.MCPClientApplyResult{
+				OK:         true,
+				Client:     spec.ID,
+				TargetPath: normalizeSlashPath(candidates[0]),
+				ServerKey:  sk,
+				Configured: false,
+				Unchanged:  true,
+			}, nil
+		}
+	}
+
+	var (
+		anyChanged bool
+		lastPath   = targetPaths[0]
+		lastSnap   *apitypes.MCPClientSnapshot
+	)
+	for _, tp := range targetPaths {
+		changed, snapPtr, err := unapplySinglePath(nenv, spec, snapshotDir, tp, sk, gwURL, req.ExpectedSHA256)
+		if err != nil {
+			return apitypes.MCPClientApplyResult{}, err
+		}
+		if changed {
+			anyChanged = true
+			lastPath = tp
+			if snapPtr != nil {
+				lastSnap = snapPtr
+			}
+		}
+	}
+
+	return apitypes.MCPClientApplyResult{
+		OK:         true,
+		Client:     spec.ID,
+		TargetPath: normalizeSlashPath(lastPath),
+		ServerKey:  sk,
+		Configured: false,
+		Unchanged:  !anyChanged,
+		Snapshot:   lastSnap,
+	}, nil
+}
+
+func unapplySinglePath(
+	nenv Env,
+	spec ClientSpec,
+	snapshotDir string,
+	targetPath string,
+	serverKey string,
+	gatewayURL string,
+	callerExpectedSHA string,
+) (bool, *apitypes.MCPClientSnapshot, error) {
+	unlock := acquirePathLock(targetPath, nenv.GOOS)
+	defer unlock()
+
+	for attempt := 0; attempt < MaxApplyCASAttempts; attempt++ {
+		existingBytes, exists, err := ReadBoundedFile(targetPath)
+		if err != nil {
+			return false, nil, err
+		}
+		if !exists {
+			return false, nil, nil
+		}
+		expectedHash := sha256Hex(existingBytes)
+		if attempt == 0 && strings.TrimSpace(callerExpectedSHA) != "" {
+			if !strings.EqualFold(expectedHash, strings.TrimSpace(callerExpectedSHA)) {
+				return false, nil, fmt.Errorf("%w: expected %q, got %q", ErrCASConflict, callerExpectedSHA, expectedHash)
+			}
+		}
+
+		keysToRemove := findGatewayEntryKeys(spec, existingBytes, serverKey, gatewayURL)
+		hasTargetKey := false
+		for _, k := range keysToRemove {
+			if k == serverKey {
+				hasTargetKey = true
+				break
+			}
+		}
+		if !hasTargetKey {
+			keysToRemove = append([]string{serverKey}, keysToRemove...)
+		}
+
+		curBytes := existingBytes
+		anyRemoved := false
+		emptyDoc := false
+		for _, k := range keysToRemove {
+			nextBytes, changed, isEmpty, rerr := RemoveGatewayEntry(spec, curBytes, k)
+			if rerr != nil {
+				return false, nil, rerr
+			}
+			if changed {
+				anyRemoved = true
+				curBytes = nextBytes
+				emptyDoc = isEmpty
+				if emptyDoc {
+					break
+				}
+			}
+		}
+		if !anyRemoved {
+			return false, nil, nil
+		}
+
+		if testBeforeCASCheckHook != nil {
+			testBeforeCASCheckHook(1, targetPath)
+		}
+		hashCheck1, existsCheck1, err := fileSHA256(targetPath)
+		if err != nil {
+			return false, nil, err
+		}
+		if !existsCheck1 || hashCheck1 != expectedHash {
+			continue
+		}
+
+		var snapPtr *apitypes.MCPClientSnapshot
+		if strings.TrimSpace(snapshotDir) != "" {
+			snap, _, err := recordOrReuseSnapshot(
+				nenv,
+				snapshotDir,
+				spec.ID,
+				targetPath,
+				existingBytes,
+				true,
+				serverKey,
+				nil,
+				apitypes.MCPSnapshotKindRemove,
+			)
+			if err != nil {
+				return false, nil, err
+			}
+			snapPtr = &snap
+		}
+
+		if testBeforeCASCheckHook != nil {
+			testBeforeCASCheckHook(2, targetPath)
+		}
+		hashCheck2, existsCheck2, err := fileSHA256(targetPath)
+		if err != nil {
+			return false, nil, err
+		}
+		if !existsCheck2 || hashCheck2 != expectedHash {
+			continue
+		}
+
+		if emptyDoc {
+			resolved, err := resolveAtomicWriteTarget(targetPath)
+			if err != nil {
+				return false, nil, err
+			}
+			if err := os.Remove(resolved); err != nil && !os.IsNotExist(err) {
+				return false, nil, err
+			}
+		} else {
+			if err := AtomicWriteFile(targetPath, curBytes); err != nil {
+				return false, nil, err
+			}
+		}
+		return true, snapPtr, nil
+	}
+
+	return false, nil, fmt.Errorf("%w: failed after %d CAS attempts", ErrCASConflict, MaxApplyCASAttempts)
 }
 
 func resolveArchiveKeys(req SetupRequest, reusable []string) []string {

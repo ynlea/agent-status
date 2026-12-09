@@ -1038,3 +1038,279 @@ func TestSkillsPreGitDNSResolutionSSRFGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestClawHubV1DiscoveryAndZipFetchPreview(t *testing.T) {
+	_, ts, _ := newSkillsTestServer(t, "clawhub-zip-key")
+
+	// 构造真实 ClawHub zip 归档（根目录直接放 SKILL.md + 参考文件）。
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	addZipFile := func(name, content string) {
+		t.Helper()
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addZipFile("SKILL.md", "---\nname: code-review\ndescription: Native ClawHub code review skill\n---\n\n# Code Review\n")
+	addZipFile("references/checklist.md", "# Checklist\n")
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zipBytes := zipBuf.Bytes()
+
+	mockSkillsSh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"skills": []map[string]interface{}{
+				{
+					"id":       "mattpocock/skills/code-review",
+					"source":   "mattpocock/skills",
+					"skillId":  "code-review",
+					"name":     "code-review",
+					"installs": 991717,
+				},
+			},
+		})
+	}))
+	defer mockSkillsSh.Close()
+
+	mockClawHubSearch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"results": []map[string]interface{}{
+				{
+					"id":           "skills-sh:mattpocock/skills/code-review",
+					"slug":         "code-review",
+					"displayName":  "code-review",
+					"ownerHandle":  "mattpocock",
+					"source":       "skills-sh",
+					"canonicalUrl": "/skills-sh/mattpocock/skills/code-review",
+					"summary":      "Two-axis review of the diff.",
+					"downloads":    967619,
+					"install": map[string]interface{}{
+						"kind":      "skills-sh",
+						"reference": "skills-sh:mattpocock/skills/code-review",
+						"sourceUrl": "https://www.skills.sh/mattpocock/skills/code-review",
+					},
+					"links": map[string]interface{}{
+						"canonical": "/skills-sh/mattpocock/skills/code-review",
+						"source":    "https://www.skills.sh/mattpocock/skills/code-review",
+					},
+					"sourceIdentity": map[string]interface{}{
+						"id":    "mattpocock/skills/code-review",
+						"owner": "mattpocock",
+						"repo":  "skills",
+					},
+				},
+				{
+					"id":           "clawhub:kd7fbnkbfpxqfmp6m4h64qtwwd8cjgpb",
+					"slug":         "code-review",
+					"displayName":  "code-review",
+					"ownerHandle":  "dennisrongo",
+					"source":       "clawhub",
+					"canonicalUrl": "/dennisrongo/skills/code-review",
+					"summary":      "Native ClawHub review skill",
+					"downloads":    1063,
+					"install": map[string]interface{}{
+						"kind":      "clawhub",
+						"reference": "dennisrongo/code-review",
+					},
+					"links": map[string]interface{}{
+						"canonical": "/dennisrongo/skills/code-review",
+					},
+					"sourceIdentity": map[string]interface{}{
+						"id":    "kd7fbnkbfpxqfmp6m4h64qtwwd8cjgpb",
+						"owner": "dennisrongo",
+					},
+				},
+			},
+		})
+	}))
+	defer mockClawHubSearch.Close()
+
+	var gotSlug, gotOwner string
+	mockClawHubDownload := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSlug = r.URL.Query().Get("slug")
+		gotOwner = r.URL.Query().Get("ownerHandle")
+		if gotSlug == "code-review" && gotOwner == "dennisrongo" {
+			w.Header().Set("Content-Type", "application/zip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(zipBytes)
+			return
+		}
+		http.Error(w, "Skill not found", http.StatusNotFound)
+	}))
+	defer mockClawHubDownload.Close()
+
+	t.Setenv("AGENT_STATUS_SKILLS_SH_SEARCH_URL", mockSkillsSh.URL)
+	t.Setenv("AGENT_STATUS_CLAWHUB_SEARCH_URL", mockClawHubSearch.URL)
+	t.Setenv("AGENT_STATUS_CLAWHUB_DOWNLOAD_URL", mockClawHubDownload.URL)
+
+	// 1. 搜索返回：联合 skills-sh 条目正确归并为 mattpocock/skills@code-review 并合并简介，原生 ClawHub 条目指向 canonical 链接。
+	resp := doMCPReq(t, ts, http.MethodGet, "/api/v1/skills/discover?q=code-review&source=all&limit=10", "test-api-key", nil)
+	var sr apitypes.SkillSearchResponse
+	_ = json.NewDecoder(resp.Body).Decode(&sr)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(sr.Items) != 2 {
+		t.Fatalf("expected 2 merged search items, got status=%d items=%+v", resp.StatusCode, sr.Items)
+	}
+	if sr.Items[0].InstallSpec != "mattpocock/skills@code-review" || sr.Items[0].Description != "Two-axis review of the diff." {
+		t.Fatalf("expected merged federated skills.sh item with description, got %+v", sr.Items[0])
+	}
+	if sr.Items[1].InstallSpec != "https://clawhub.ai/dennisrongo/skills/code-review" {
+		t.Fatalf("expected native clawhub canonical install spec, got %+v", sr.Items[1])
+	}
+
+	// 2. 预检安装原生 ClawHub 技能：走官方 zip 下载接口而非 git clone，成功解包审计并返回预览。
+	fetchResp := doMCPReq(t, ts, http.MethodPost, "/api/v1/skills/fetch", "test-api-key", apitypes.SkillFetchRequest{
+		SourceInput: sr.Items[1].InstallSpec,
+	})
+	var prev apitypes.SkillFetchPreviewResponse
+	_ = json.NewDecoder(fetchResp.Body).Decode(&prev)
+	fetchResp.Body.Close()
+	if fetchResp.StatusCode != http.StatusOK || !prev.OK {
+		t.Fatalf("expected clawhub zip fetch preview 200 OK, got status=%d body=%+v", fetchResp.StatusCode, prev)
+	}
+	if gotSlug != "code-review" || gotOwner != "dennisrongo" {
+		t.Fatalf("unexpected clawhub download query: slug=%q ownerHandle=%q", gotSlug, gotOwner)
+	}
+	if prev.SuggestedSlug != "code-review" || prev.Origin.MarketName != apitypes.SkillMarketClawHub {
+		t.Fatalf("unexpected clawhub preview metadata: %+v", prev)
+	}
+
+	// 3. 安装后检查更新应跳过非 Git 归档来源，不报 git ls-remote 错误。
+	instResp := doMCPReq(t, ts, http.MethodPost, "/api/v1/skills/install", "test-api-key", apitypes.SkillInstallRequest{
+		Slug:         prev.SuggestedSlug,
+		Name:         prev.Name,
+		Description:  prev.Description,
+		Scope:        apitypes.SkillScopeGlobal,
+		BundleSHA256: prev.Bundle.SHA256,
+		Origin:       prev.Origin,
+	})
+	instResp.Body.Close()
+	if instResp.StatusCode != http.StatusOK {
+		t.Fatalf("install clawhub skill failed: %d", instResp.StatusCode)
+	}
+	chkResp := doMCPReq(t, ts, http.MethodPost, "/api/v1/skills/check-updates", "test-api-key", apitypes.SkillCheckUpdatesRequest{})
+	var chk apitypes.SkillCheckUpdatesResponse
+	_ = json.NewDecoder(chkResp.Body).Decode(&chk)
+	chkResp.Body.Close()
+	if chkResp.StatusCode != http.StatusOK || chk.CheckedCount != 0 {
+		t.Fatalf("expected archive/clawhub skill skipped by git check-updates, got status=%d body=%+v", chkResp.StatusCode, chk)
+	}
+}
+
+func TestLocateSkillDirInRepoNestedCategoryFallback(t *testing.T) {
+	root := t.TempDir()
+	nestedDir := filepath.Join(root, "skills", "engineering", "code-review")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedDir, "SKILL.md"), []byte("---\nname: code-review\ndescription: Nested skill\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	aliasDir := filepath.Join(root, "plugins", "core", "skills", "review-v2")
+	if err := os.MkdirAll(aliasDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aliasDir, "SKILL.md"), []byte("---\nname: spec-auditor\ndescription: Frontmatter matched skill\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dir, rel, _, err := locateSkillDirInRepo(root, "code-review")
+	if err != nil {
+		t.Fatalf("locateSkillDirInRepo nested suffix match failed: %v", err)
+	}
+	if rel != "skills/engineering/code-review" || !strings.HasSuffix(filepath.ToSlash(dir), "/skills/engineering/code-review") {
+		t.Fatalf("unexpected nested match: dir=%q rel=%q", dir, rel)
+	}
+
+	dir2, rel2, _, err := locateSkillDirInRepo(root, "spec-auditor")
+	if err != nil {
+		t.Fatalf("locateSkillDirInRepo frontmatter match failed: %v", err)
+	}
+	if rel2 != "plugins/core/skills/review-v2" || !strings.HasSuffix(filepath.ToSlash(dir2), "/plugins/core/skills/review-v2") {
+		t.Fatalf("unexpected frontmatter match: dir=%q rel=%q", dir2, rel2)
+	}
+}
+
+func TestSkillsShMetaDescriptionEnrichmentAndCache(t *testing.T) {
+	_, ts, _ := newSkillsTestServer(t, "discover-enrich-key")
+
+	var detailHits atomic.Int32
+	mockSkillsSh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/search":
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"skills": []map[string]interface{}{
+					{
+						"id":       "vercel-labs/agent-browser/agent-browser",
+						"skillId":  "agent-browser",
+						"name":     "agent-browser",
+						"source":   "vercel-labs/agent-browser",
+						"installs": 182000,
+					},
+				},
+			})
+		case "/vercel-labs/agent-browser/agent-browser":
+			detailHits.Add(1)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>agent-browser</title><meta name="description" content="Browser automation &amp; testing CLI for AI agents." /></head><body>ok</body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockSkillsSh.Close()
+
+	mockClawHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"results": []map[string]interface{}{
+				{
+					"slug":        "code",
+					"displayName": "Code",
+					"summary":     "Structured coding workflow.",
+					"ownerHandle": "ivangdavila",
+					"categories":  []string{"development"},
+					"downloads":   30644,
+					"stars":       56,
+				},
+			},
+		})
+	}))
+	defer mockClawHub.Close()
+
+	t.Setenv("AGENT_STATUS_SKILLS_SH_SEARCH_URL", mockSkillsSh.URL+"/api/search")
+	t.Setenv("AGENT_STATUS_CLAWHUB_SEARCH_URL", mockClawHub.URL)
+
+	// 首次请求：并发补齐 skills.sh 简介并解码 HTML 实体，同时提取 ClawHub 分类标签。
+	resp1 := doMCPReq(t, ts, http.MethodGet, "/api/v1/skills/discover?q=browser&source=all&limit=10", "test-api-key", nil)
+	var sr1 apitypes.SkillSearchResponse
+	_ = json.NewDecoder(resp1.Body).Decode(&sr1)
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK || len(sr1.Items) != 2 {
+		t.Fatalf("unexpected discover response: status=%d body=%+v", resp1.StatusCode, sr1)
+	}
+	if sr1.Items[0].Description != "Browser automation & testing CLI for AI agents." {
+		t.Fatalf("expected enriched skills.sh description, got %+v", sr1.Items[0])
+	}
+	if len(sr1.Items[1].Tags) != 1 || sr1.Items[1].Tags[0] != "development" {
+		t.Fatalf("expected clawhub category tag extracted, got %+v", sr1.Items[1])
+	}
+	if detailHits.Load() != 1 {
+		t.Fatalf("expected 1 detail meta fetch, got %d", detailHits.Load())
+	}
+
+	// 二次请求命中内存缓存，不再重复抓详情页。
+	resp2 := doMCPReq(t, ts, http.MethodGet, "/api/v1/skills/discover?q=browser&source=all&limit=10", "test-api-key", nil)
+	var sr2 apitypes.SkillSearchResponse
+	_ = json.NewDecoder(resp2.Body).Decode(&sr2)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || sr2.Items[0].Description != "Browser automation & testing CLI for AI agents." {
+		t.Fatalf("expected cached enriched description on repeat query, got %+v", sr2)
+	}
+	if detailHits.Load() != 1 {
+		t.Fatalf("expected cached hit without second detail fetch, got %d hits", detailHits.Load())
+	}
+}

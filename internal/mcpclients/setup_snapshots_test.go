@@ -588,3 +588,71 @@ func TestSnapshotBinaryDetectionAndSafeBackupSymlinkEscape(t *testing.T) {
 		}
 	}
 }
+
+func TestUnapplyClientPreservesUserKeysAndCreatesSnapshot(t *testing.T) {
+	home := t.TempDir()
+	snapDir := filepath.Join(home, "backups")
+	env := Env{HomeDir: home, GOOS: "linux"}
+
+	// 1. JSON 客户端：已有其他 MCP 服务 + 用户后续新增键，UnapplyClient 仅移除轻芽网关条目并留存快照
+	claudePath := filepath.Join(home, ".claude.json")
+	if err := os.WriteFile(claudePath, []byte(`{"theme":"dark","mcpServers":{"github":{"url":"https://api.githubcopilot.com/mcp"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyClient(env, snapDir, SetupRequest{
+		Client:     "claude-code",
+		GatewayURL: "http://127.0.0.1:18790/mcp",
+		Token:      "qy_ent_test123",
+	}); err != nil {
+		t.Fatalf("ApplyClient claude-code: %v", err)
+	}
+	res, err := UnapplyClient(env, snapDir, SetupRequest{
+		Client:     "claude-code",
+		GatewayURL: "http://127.0.0.1:18790/mcp",
+	})
+	if err != nil || !res.OK || res.Configured || res.Unchanged || res.Snapshot == nil {
+		t.Fatalf("unexpected UnapplyClient result: res=%+v err=%v", res, err)
+	}
+	if res.Snapshot.Kind != "remove" {
+		t.Fatalf("expected remove snapshot kind, got %q", res.Snapshot.Kind)
+	}
+	afterJSON, err := os.ReadFile(claudePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(afterJSON), `"qingya"`) {
+		t.Fatalf("gateway entry should be removed: %s", string(afterJSON))
+	}
+	if !strings.Contains(string(afterJSON), `"github"`) || !strings.Contains(string(afterJSON), `"theme": "dark"`) {
+		t.Fatalf("user config should remain intact: %s", string(afterJSON))
+	}
+
+	// 2. 再次执行 UnapplyClient 应幂等返回 Unchanged=true
+	res2, err := UnapplyClient(env, snapDir, SetupRequest{
+		Client:     "claude-code",
+		GatewayURL: "http://127.0.0.1:18790/mcp",
+	})
+	if err != nil || !res2.Unchanged {
+		t.Fatalf("expected idempotent Unchanged=true, got res=%+v err=%v", res2, err)
+	}
+
+	// 3. Codex TOML：仅含网关条目时，UnapplyClient 移除后清空文档并删除空文件
+	if _, err := ApplyClient(env, snapDir, SetupRequest{
+		Client:     "codex",
+		GatewayURL: "http://127.0.0.1:18790/mcp",
+		Token:      "qy_ent_codex",
+	}); err != nil {
+		t.Fatalf("ApplyClient codex: %v", err)
+	}
+	codexRes, err := UnapplyClient(env, snapDir, SetupRequest{
+		Client:     "codex",
+		GatewayURL: "http://127.0.0.1:18790/mcp",
+	})
+	if err != nil || !codexRes.OK || codexRes.Unchanged {
+		t.Fatalf("UnapplyClient codex failed: res=%+v err=%v", codexRes, err)
+	}
+	codexPath := filepath.Join(home, ".codex", "config.toml")
+	if _, statErr := os.Stat(codexPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected empty codex config.toml to be removed, statErr=%v", statErr)
+	}
+}

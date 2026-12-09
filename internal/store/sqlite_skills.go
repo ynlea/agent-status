@@ -168,6 +168,79 @@ func ValidateAndNormalizeSkillSettings(s apitypes.SkillSettings) (apitypes.Skill
 		return apitypes.SkillSettings{}, skillInvalidErr("max_snapshots_per_machine must be in [1..100]")
 	}
 
+	if len(s.WorkspaceAgents) > 0 {
+		normWorkspace := make(map[string][]string, len(s.WorkspaceAgents))
+		for rawMid, list := range s.WorkspaceAgents {
+			mid := strings.TrimSpace(rawMid)
+			if mid == "" {
+				continue
+			}
+			seen := make(map[string]struct{}, len(list))
+			normList := make([]string, 0, len(list))
+			for _, rawCID := range list {
+				cid := strings.ToLower(strings.TrimSpace(rawCID))
+				if cid == "" {
+					continue
+				}
+				if !isSafeSkillResourceID(cid) {
+					return apitypes.SkillSettings{}, skillInvalidErr("invalid workspace agent id %q for machine %q", rawCID, mid)
+				}
+				if _, dup := seen[cid]; dup {
+					continue
+				}
+				seen[cid] = struct{}{}
+				normList = append(normList, cid)
+			}
+			sort.Strings(normList)
+			// 保留空切片 []string{}，用于区分「尚未初始化（沿用已接入兼容推导）」与「用户主动移除了该设备全部代理」。
+			normWorkspace[mid] = normList
+		}
+		if len(normWorkspace) > 0 {
+			s.WorkspaceAgents = normWorkspace
+		} else {
+			s.WorkspaceAgents = nil
+		}
+	} else {
+		s.WorkspaceAgents = nil
+	}
+
+	if len(s.ManagedClients) > 0 {
+		normManaged := make(map[string][]string, len(s.ManagedClients))
+		for rawMid, list := range s.ManagedClients {
+			mid := strings.TrimSpace(rawMid)
+			if mid == "" {
+				continue
+			}
+			seen := make(map[string]struct{}, len(list))
+			normList := make([]string, 0, len(list))
+			for _, rawCID := range list {
+				cid := strings.ToLower(strings.TrimSpace(rawCID))
+				if cid == "" {
+					continue
+				}
+				if !isSafeSkillResourceID(cid) {
+					return apitypes.SkillSettings{}, skillInvalidErr("invalid managed client id %q for machine %q", rawCID, mid)
+				}
+				if _, dup := seen[cid]; dup {
+					continue
+				}
+				seen[cid] = struct{}{}
+				normList = append(normList, cid)
+			}
+			if len(normList) > 0 {
+				sort.Strings(normList)
+				normManaged[mid] = normList
+			}
+		}
+		if len(normManaged) > 0 {
+			s.ManagedClients = normManaged
+		} else {
+			s.ManagedClients = nil
+		}
+	} else {
+		s.ManagedClients = nil
+	}
+
 	if len(s.AgentDeployModes) > 0 {
 		normModes := make(map[string]string, len(s.AgentDeployModes))
 		for k, v := range s.AgentDeployModes {
@@ -527,6 +600,26 @@ func cloneSkillAuditSummary(in apitypes.SkillAuditSummary) apitypes.SkillAuditSu
 
 func cloneSkillSettings(in apitypes.SkillSettings) apitypes.SkillSettings {
 	cp := in
+	if len(in.WorkspaceAgents) > 0 {
+		cp.WorkspaceAgents = make(map[string][]string, len(in.WorkspaceAgents))
+		for mid, list := range in.WorkspaceAgents {
+			if list == nil {
+				cp.WorkspaceAgents[mid] = []string{}
+			} else {
+				cp.WorkspaceAgents[mid] = append([]string{}, list...)
+			}
+		}
+	} else {
+		cp.WorkspaceAgents = nil
+	}
+	if len(in.ManagedClients) > 0 {
+		cp.ManagedClients = make(map[string][]string, len(in.ManagedClients))
+		for mid, list := range in.ManagedClients {
+			cp.ManagedClients[mid] = cloneStringSlice(list)
+		}
+	} else {
+		cp.ManagedClients = nil
+	}
 	cp.AgentDeployModes = cloneStringMap(in.AgentDeployModes)
 	if len(in.CustomClients) > 0 {
 		cp.CustomClients = make([]apitypes.SkillCustomClientConfig, len(in.CustomClients))
@@ -561,6 +654,23 @@ func cloneSkillSource(in apitypes.SkillSource) apitypes.SkillSource {
 	return cp
 }
 
+func cloneSkillClientStatus(cl apitypes.SkillClientStatus) apitypes.SkillClientStatus {
+	clCopy := cl
+	clCopy.SharedWithClients = cloneStringSlice(cl.SharedWithClients)
+	if len(cl.DeployedSkills) > 0 {
+		clCopy.DeployedSkills = make([]apitypes.SkillDeployedItem, len(cl.DeployedSkills))
+		for j, ds := range cl.DeployedSkills {
+			dsCopy := ds
+			if ds.UpdatedAt != nil {
+				t := ds.UpdatedAt.UTC()
+				dsCopy.UpdatedAt = &t
+			}
+			clCopy.DeployedSkills[j] = dsCopy
+		}
+	}
+	return clCopy
+}
+
 func cloneSkillMachineStatus(in apitypes.SkillMachineStatus) apitypes.SkillMachineStatus {
 	cp := in
 	if in.LastSyncedAt != nil {
@@ -571,23 +681,14 @@ func cloneSkillMachineStatus(in apitypes.SkillMachineStatus) apitypes.SkillMachi
 	if len(in.Clients) > 0 {
 		cp.Clients = make([]apitypes.SkillClientStatus, len(in.Clients))
 		for i, cl := range in.Clients {
-			clCopy := cl
-			clCopy.SharedWithClients = cloneStringSlice(cl.SharedWithClients)
-			if len(cl.DeployedSkills) > 0 {
-				clCopy.DeployedSkills = make([]apitypes.SkillDeployedItem, len(cl.DeployedSkills))
-				for j, ds := range cl.DeployedSkills {
-					dsCopy := ds
-					if ds.UpdatedAt != nil {
-						t := ds.UpdatedAt.UTC()
-						dsCopy.UpdatedAt = &t
-					}
-					clCopy.DeployedSkills[j] = dsCopy
-				}
-			}
-			cp.Clients[i] = clCopy
+			cp.Clients[i] = cloneSkillClientStatus(cl)
 		}
 	} else {
 		cp.Clients = []apitypes.SkillClientStatus{}
+	}
+	if in.UniversalDir != nil {
+		u := cloneSkillClientStatus(*in.UniversalDir)
+		cp.UniversalDir = &u
 	}
 	if len(in.Conflicts) > 0 {
 		cp.Conflicts = make([]apitypes.SkillConflict, len(in.Conflicts))
@@ -1628,16 +1729,27 @@ ORDER BY CASE WHEN scope = ? THEN 0 ELSE 1 END, name ASC`,
 	return env, nil
 }
 
-// CommitSkillImport 原子提交本机扫描去重后的技能记录及初始代理分配矩阵。
+// CommitSkillImport 逐项独立提交本机扫描去重后的技能记录及初始代理分配矩阵：
+// 单条冲突或校验失败仅通过 SAVEPOINT 回滚该条并记录明细，绝不阻断后续技能继续入库。
 func (s *SQLiteStore) CommitSkillImport(req apitypes.SkillImportCommitRequest) (apitypes.SkillImportCommitResponse, error) {
 	mid := strings.TrimSpace(req.MachineID)
 	type preparedItem struct {
+		resultIdx   int
+		candidateID string
 		record      apitypes.SkillRecord
 		assignments []apitypes.SkillAssignment
 		overwrite   bool
+		warnings    []string
+	}
+
+	now := time.Now().UTC()
+	res := apitypes.SkillImportCommitResponse{
+		OK:    true,
+		Items: make([]apitypes.SkillImportItemResult, len(req.Items)),
 	}
 	prepared := make([]preparedItem, 0, len(req.Items))
-	for _, raw := range req.Items {
+
+	for i, raw := range req.Items {
 		rec := raw.Record
 		if rec.BundleSHA256 == "" && strings.TrimSpace(raw.BundleSHA256) != "" {
 			rec.BundleSHA256 = raw.BundleSHA256
@@ -1650,68 +1762,186 @@ func (s *SQLiteStore) CommitSkillImport(req apitypes.SkillImportCommitRequest) (
 		}
 		normRec, err := ValidateAndNormalizeSkillRecord(rec)
 		if err != nil {
-			return apitypes.SkillImportCommitResponse{}, err
+			slug := strings.TrimSpace(raw.Record.Slug)
+			res.Failed++
+			res.Skipped++
+			msg := fmt.Sprintf("skill %q validation failed: %v", slug, err)
+			res.Warnings = append(res.Warnings, msg)
+			res.Items[i] = apitypes.SkillImportItemResult{
+				CandidateID: raw.CandidateID,
+				Slug:        slug,
+				Scope:       strings.TrimSpace(raw.Record.Scope),
+				Status:      apitypes.SkillImportItemStatusFailed,
+				Reason:      err.Error(),
+			}
+			continue
 		}
+		var itemWarnings []string
 		normAsgs := make([]apitypes.SkillAssignment, 0, len(raw.Assignments))
 		for _, a := range raw.Assignments {
 			if strings.TrimSpace(a.SkillID) == "" {
 				a.SkillID = normRec.ID
 			}
-			normA, err := ValidateAndNormalizeSkillAssignment(a)
-			if err != nil {
-				return apitypes.SkillImportCommitResponse{}, err
+			normA, aerr := ValidateAndNormalizeSkillAssignment(a)
+			if aerr != nil {
+				w := fmt.Sprintf("跳过 %s 的代理分配（%s）：%v", normRec.Slug, a.ClientID, aerr)
+				itemWarnings = append(itemWarnings, w)
+				res.Warnings = append(res.Warnings, w)
+				continue
 			}
 			normAsgs = append(normAsgs, normA)
 		}
 		prepared = append(prepared, preparedItem{
+			resultIdx:   i,
+			candidateID: raw.CandidateID,
 			record:      normRec,
 			assignments: normAsgs,
 			overwrite:   raw.Overwrite,
+			warnings:    itemWarnings,
 		})
 	}
 
-	now := time.Now().UTC()
-	res := apitypes.SkillImportCommitResponse{OK: true}
 	err := s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
 		mutated := false
 		for _, item := range prepared {
-			// 先按 ID 或 (scope, machine_id, project_id, slug) 检查是否已存在。
+			if _, serr := conn.ExecContext(ctx, `SAVEPOINT sp_import_item`); serr != nil {
+				return serr
+			}
+			rollbackItem := func() {
+				_, _ = conn.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp_import_item`)
+				_, _ = conn.ExecContext(ctx, `RELEASE SAVEPOINT sp_import_item`)
+			}
+
+			// 优先按逻辑唯一键 (scope, machine_id, project_id, slug) 查找；避免跨作用域 ID 误撞。
 			var existingID string
-			qerr := conn.QueryRowContext(ctx, `SELECT id FROM skill_records WHERE id = ?`, item.record.ID).Scan(&existingID)
-			if qerr == sql.ErrNoRows {
-				qerr = conn.QueryRowContext(ctx, `
+			qerr := conn.QueryRowContext(ctx, `
 SELECT id FROM skill_records
 WHERE scope = ? AND machine_id = ? AND project_id = ? AND slug = ?`,
-					item.record.Scope, item.record.MachineID, item.record.ProjectID, item.record.Slug).Scan(&existingID)
+				item.record.Scope, item.record.MachineID, item.record.ProjectID, item.record.Slug).Scan(&existingID)
+			if qerr == sql.ErrNoRows {
+				// 兜底按 ID 查询，但仅当同作用域才视为同一条记录；跨作用域 ID 碰撞时重新派生作用域安全 ID。
+				var exScope, exMid, exProj string
+				idErr := conn.QueryRowContext(ctx, `SELECT id, scope, machine_id, project_id FROM skill_records WHERE id = ?`, item.record.ID).Scan(&existingID, &exScope, &exMid, &exProj)
+				if idErr == nil {
+					if exScope != item.record.Scope || exMid != item.record.MachineID || exProj != item.record.ProjectID {
+						existingID = ""
+						item.record.ID = DefaultSkillRecordID(item.record.Scope, item.record.MachineID, item.record.ProjectID, item.record.Slug)
+					}
+					qerr = nil
+				} else if idErr == sql.ErrNoRows {
+					qerr = sql.ErrNoRows
+				} else {
+					qerr = idErr
+				}
 			}
 			if qerr != nil && qerr != sql.ErrNoRows {
-				return qerr
+				rollbackItem()
+				res.Failed++
+				res.Skipped++
+				msg := fmt.Sprintf("skill %s (%s) lookup failed: %v", item.record.Slug, item.record.Scope, qerr)
+				res.Warnings = append(res.Warnings, msg)
+				res.Items[item.resultIdx] = apitypes.SkillImportItemResult{
+					CandidateID: item.candidateID,
+					Slug:        item.record.Slug,
+					Scope:       item.record.Scope,
+					Status:      apitypes.SkillImportItemStatusFailed,
+					Reason:      qerr.Error(),
+					Warnings:    item.warnings,
+				}
+				continue
 			}
+
 			exists := qerr == nil && existingID != ""
 			if exists && !item.overwrite {
+				_, _ = conn.ExecContext(ctx, `RELEASE SAVEPOINT sp_import_item`)
 				res.Skipped++
-				res.Warnings = append(res.Warnings, fmt.Sprintf("skill %s (%s) already exists, skipped", item.record.Slug, item.record.Scope))
+				res.Conflict++
+				reason := fmt.Sprintf("中心库已存在同名技能 %s（%s），已按策略跳过", item.record.Slug, item.record.Scope)
+				res.Warnings = append(res.Warnings, reason)
+				res.Items[item.resultIdx] = apitypes.SkillImportItemResult{
+					CandidateID: item.candidateID,
+					Slug:        item.record.Slug,
+					SkillID:     existingID,
+					Scope:       item.record.Scope,
+					Status:      apitypes.SkillImportItemStatusConflict,
+					Reason:      reason,
+					Warnings:    item.warnings,
+				}
 				continue
 			}
 			if exists && existingID != item.record.ID {
 				item.record.ID = existingID
 			}
-			saved, wasUpdate, err := upsertSkillRecordConn(ctx, conn, item.record, now)
-			if err != nil {
-				return err
+
+			saved, wasUpdate, uerr := upsertSkillRecordConn(ctx, conn, item.record, now)
+			if uerr != nil {
+				rollbackItem()
+				status := apitypes.SkillImportItemStatusFailed
+				if errors.Is(uerr, ErrSkillConflict) {
+					status = apitypes.SkillImportItemStatusConflict
+					res.Conflict++
+				} else {
+					res.Failed++
+				}
+				res.Skipped++
+				msg := fmt.Sprintf("skill %s (%s): %v", item.record.Slug, item.record.Scope, uerr)
+				res.Warnings = append(res.Warnings, msg)
+				res.Items[item.resultIdx] = apitypes.SkillImportItemResult{
+					CandidateID: item.candidateID,
+					Slug:        item.record.Slug,
+					Scope:       item.record.Scope,
+					Status:      status,
+					Reason:      uerr.Error(),
+					Warnings:    item.warnings,
+				}
+				continue
 			}
+
+			assignFailed := false
+			for _, a := range item.assignments {
+				a.SkillID = saved.ID
+				a.ID = deterministicSkillAssignmentID(a.SkillID, a.MachineID, a.ClientID, a.TargetKey, a.Scope, a.ProjectID)
+				if _, aerr := upsertSkillAssignmentConn(ctx, conn, a, now); aerr != nil {
+					rollbackItem()
+					assignFailed = true
+					res.Failed++
+					res.Skipped++
+					msg := fmt.Sprintf("skill %s assignment (%s) failed: %v", item.record.Slug, a.ClientID, aerr)
+					res.Warnings = append(res.Warnings, msg)
+					res.Items[item.resultIdx] = apitypes.SkillImportItemResult{
+						CandidateID: item.candidateID,
+						Slug:        item.record.Slug,
+						Scope:       item.record.Scope,
+						Status:      apitypes.SkillImportItemStatusFailed,
+						Reason:      aerr.Error(),
+						Warnings:    item.warnings,
+					}
+					break
+				}
+			}
+			if assignFailed {
+				continue
+			}
+
+			if _, rerr := conn.ExecContext(ctx, `RELEASE SAVEPOINT sp_import_item`); rerr != nil {
+				return rerr
+			}
+
+			itemStatus := apitypes.SkillImportItemStatusCreated
 			if wasUpdate {
 				res.Updated++
+				itemStatus = apitypes.SkillImportItemStatusUpdated
 			} else {
 				res.Created++
 			}
 			res.ImportedIDs = append(res.ImportedIDs, saved.ID)
-			for _, a := range item.assignments {
-				a.SkillID = saved.ID
-				a.ID = deterministicSkillAssignmentID(a.SkillID, a.MachineID, a.ClientID, a.TargetKey, a.Scope, a.ProjectID)
-				if _, err := upsertSkillAssignmentConn(ctx, conn, a, now); err != nil {
-					return err
-				}
+			res.Items[item.resultIdx] = apitypes.SkillImportItemResult{
+				CandidateID: item.candidateID,
+				Slug:        saved.Slug,
+				SkillID:     saved.ID,
+				Scope:       saved.Scope,
+				Status:      itemStatus,
+				Warnings:    item.warnings,
 			}
 			mutated = true
 		}

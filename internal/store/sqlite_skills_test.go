@@ -43,6 +43,10 @@ func runSkillStoreSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		upd.AutoCheckUpdates = true
 		upd.DefaultDeployMode = apitypes.SkillDeployModeCopy
 		upd.AgentDeployModes = map[string]string{"Claude-Code": "symlink"}
+		upd.WorkspaceAgents = map[string][]string{
+			"mac-studio": {"Codex", "claude-code", "codex"},
+			"empty-host": {},
+		}
 		upd.CustomClients = []apitypes.SkillCustomClientConfig{
 			{
 				ID:          "my-custom-ide",
@@ -60,6 +64,12 @@ func runSkillStoreSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 		if saved.AgentDeployModes["claude-code"] != apitypes.SkillDeployModeSymlink {
 			t.Fatalf("expected normalized agent deploy mode, got %+v", saved.AgentDeployModes)
+		}
+		if len(saved.WorkspaceAgents["mac-studio"]) != 2 || saved.WorkspaceAgents["mac-studio"][0] != "claude-code" {
+			t.Fatalf("expected normalized workspace_agents for mac-studio, got %+v", saved.WorkspaceAgents)
+		}
+		if list, exists := saved.WorkspaceAgents["empty-host"]; !exists || len(list) != 0 {
+			t.Fatalf("expected explicit empty slice preserved for empty-host, got exists=%v list=%+v", exists, list)
 		}
 		if len(saved.CustomClients) != 1 || saved.CustomClients[0].DeployMode != apitypes.SkillDeployModeAuto {
 			t.Fatalf("unexpected custom clients: %+v", saved.CustomClients)
@@ -335,8 +345,55 @@ func runSkillStoreSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if err != nil {
 			t.Fatalf("second CommitSkillImport failed: %v", err)
 		}
-		if res2.Skipped != 1 || res2.ConfigVersion != 2 {
-			t.Fatalf("expected skipped=1 and unchanged version=2, got %+v", res2)
+		if res2.Skipped != 1 || res2.Conflict != 1 || res2.ConfigVersion != 2 {
+			t.Fatalf("expected skipped=1 conflict=1 and unchanged version=2, got %+v", res2)
+		}
+
+		// 批量导入包含非法项 + 同名冲突项 + 合法后续项时，冲突与失败只隔离单条，后续项必须正常入库。
+		res3, err := st.CommitSkillImport(apitypes.SkillImportCommitRequest{
+			MachineID: "m1",
+			Items: []apitypes.SkillImportCommitItem{
+				{
+					CandidateID: "bad-1",
+					Record: apitypes.SkillRecord{
+						Slug:  "../invalid",
+						Scope: apitypes.SkillScopeGlobal,
+					},
+				},
+				{
+					CandidateID: "dup-1",
+					Record: apitypes.SkillRecord{
+						Slug:    "imported-skill",
+						Name:    "Duplicate Conflict",
+						Scope:   apitypes.SkillScopeGlobal,
+						Enabled: true,
+					},
+					Overwrite: false,
+				},
+				{
+					CandidateID: "ok-after-conflict",
+					Record: apitypes.SkillRecord{
+						Slug:    "after-conflict-skill",
+						Name:    "After Conflict",
+						Scope:   apitypes.SkillScopeGlobal,
+						Enabled: true,
+					},
+					Assignments: []apitypes.SkillAssignment{
+						{ClientID: "claude-code", Enabled: true},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("resilient batch CommitSkillImport failed: %v", err)
+		}
+		if !res3.OK || res3.Created != 1 || res3.Conflict != 1 || res3.Failed != 1 || res3.Skipped != 2 || len(res3.Items) != 3 {
+			t.Fatalf("unexpected resilient batch result: %+v", res3)
+		}
+		if res3.Items[0].Status != apitypes.SkillImportItemStatusFailed ||
+			res3.Items[1].Status != apitypes.SkillImportItemStatusConflict ||
+			res3.Items[2].Status != apitypes.SkillImportItemStatusCreated {
+			t.Fatalf("unexpected per-item statuses: %+v", res3.Items)
 		}
 
 		// 设备状态上报不抬升配置版本号，但返回最新版本号供监测端追平。
@@ -367,8 +424,8 @@ func runSkillStoreSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if err != nil {
 			t.Fatalf("ApplySkillReport failed: %v", err)
 		}
-		if repVer != 2 {
-			t.Fatalf("expected latest config_version=2 returned, got %d", repVer)
+		if repVer != res3.ConfigVersion {
+			t.Fatalf("expected latest config_version=%d returned, got %d", res3.ConfigVersion, repVer)
 		}
 
 		ms, err := st.GetSkillMachineStatus("m1")
@@ -379,7 +436,7 @@ func runSkillStoreSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("unexpected machine status: %+v", ms)
 		}
 		ov, err := st.ListSkillMachines()
-		if err != nil || ov.ConfigVersion != 2 || len(ov.Machines) != 1 {
+		if err != nil || ov.ConfigVersion != res3.ConfigVersion || len(ov.Machines) != 1 {
 			t.Fatalf("unexpected machines overview: %+v err=%v", ov, err)
 		}
 	})

@@ -365,6 +365,89 @@ func parseURLSource(rawURL, rawOriginal string) (*ParsedSource, error) {
 		return p, nil
 	}
 
+	// ClawHub 市场链接：
+	// - 联合索引的 skills.sh 条目：https://clawhub.ai/skills-sh/<owner>/<repo>[/<skill>]
+	// - 原生下载接口：https://clawhub.ai/api/v1/download?slug=<slug>[&ownerHandle=<owner>]
+	// - 原生页面链接：https://clawhub.ai/<owner>/skills/<slug>、/<owner>/<slug>、/skills/<slug>
+	if host == "clawhub.ai" || host == "www.clawhub.ai" {
+		if len(segs) >= 3 && strings.EqualFold(segs[0], "skills-sh") {
+			owner, repo := segs[1], strings.TrimSuffix(segs[2], ".git")
+			if !isSafeOwnerRepo(owner) || !isSafeOwnerRepo(repo) {
+				return nil, fmt.Errorf("%w: invalid owner/repo in clawhub skills-sh URL", ErrInvalidSource)
+			}
+			p := &ParsedSource{
+				Kind:       apitypes.SkillSourceKindMarket,
+				RawInput:   rawOriginal,
+				MarketName: apitypes.SkillMarketSkillsSh,
+				Owner:      owner,
+				Repo:       repo,
+				RepoURL:    fmt.Sprintf("https://github.com/%s/%s.git", owner, repo),
+			}
+			if len(segs) >= 4 {
+				sel := strings.Join(segs[3:], "/")
+				if err := validateSafeSelector(sel); err != nil {
+					return nil, err
+				}
+				p.SkillSelector = sel
+				p.SkillSelectors = []string{sel}
+			}
+			return p, nil
+		}
+		if strings.EqualFold(pathStr, "api/v1/download") {
+			slug := strings.TrimSpace(u.Query().Get("slug"))
+			owner := strings.TrimSpace(u.Query().Get("ownerHandle"))
+			if owner == "" {
+				owner = strings.TrimSpace(u.Query().Get("owner"))
+			}
+			if slug == "" {
+				return nil, fmt.Errorf("%w: missing slug in clawhub download URL", ErrInvalidSource)
+			}
+			if err := validateSafeSelector(slug); err != nil {
+				return nil, err
+			}
+			if owner != "" && !isSafeOwnerRepo(owner) {
+				return nil, fmt.Errorf("%w: invalid owner in clawhub download URL", ErrInvalidSource)
+			}
+			return &ParsedSource{
+				Kind:           apitypes.SkillSourceKindMarket,
+				RawInput:       rawOriginal,
+				MarketName:     apitypes.SkillMarketClawHub,
+				Owner:          owner,
+				SkillSelector:  slug,
+				SkillSelectors: []string{slug},
+				IsArchive:      true,
+				RepoURL:        buildClawHubDownloadURL(owner, slug),
+			}, nil
+		}
+		var owner, slug string
+		switch {
+		case len(segs) == 3 && strings.EqualFold(segs[1], "skills"):
+			owner, slug = segs[0], segs[2]
+		case len(segs) == 2 && strings.EqualFold(segs[0], "skills"):
+			slug = segs[1]
+		case len(segs) == 2:
+			owner, slug = segs[0], segs[1]
+		default:
+			return nil, fmt.Errorf("%w: invalid clawhub.ai URL", ErrInvalidSource)
+		}
+		if owner != "" && !isSafeOwnerRepo(owner) {
+			return nil, fmt.Errorf("%w: invalid owner in clawhub.ai URL", ErrInvalidSource)
+		}
+		if err := validateSafeSelector(slug); err != nil {
+			return nil, err
+		}
+		return &ParsedSource{
+			Kind:           apitypes.SkillSourceKindMarket,
+			RawInput:       rawOriginal,
+			MarketName:     apitypes.SkillMarketClawHub,
+			Owner:          owner,
+			SkillSelector:  slug,
+			SkillSelectors: []string{slug},
+			IsArchive:      true,
+			RepoURL:        buildClawHubDownloadURL(owner, slug),
+		}, nil
+	}
+
 	// GitHub URL：支持 /owner/repo、/owner/repo.git、/owner/repo/tree/<ref>/<subpath>、/owner/repo/blob/<ref>/<subpath>/SKILL.md
 	if host == "github.com" || host == "www.github.com" {
 		if len(segs) < 2 {
@@ -591,6 +674,16 @@ func buildLocalSource(pathStr, rawOriginal string) (*ParsedSource, error) {
 		IsLocal:   true,
 		IsArchive: isArch,
 	}, nil
+}
+
+// buildClawHubDownloadURL 生成 ClawHub 官方 zip 下载接口地址。
+func buildClawHubDownloadURL(owner, slug string) string {
+	q := url.Values{}
+	q.Set("slug", strings.TrimSpace(slug))
+	if o := strings.TrimSpace(owner); o != "" {
+		q.Set("ownerHandle", o)
+	}
+	return "https://clawhub.ai/api/v1/download?" + q.Encode()
 }
 
 // ValidateRemoteSource 校验解析后的来源是否允许发起远端拉取（拦截本地路径、file://、非法协议与 SSRF 地址）。

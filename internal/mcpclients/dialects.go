@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -464,6 +465,63 @@ func probeConfigEntries(spec ClientSpec, raw []byte, serverKey, gatewayURL strin
 		}
 	}
 	return configured, reusable
+}
+
+// findGatewayEntryKeys 返回客户端配置文件中命中轻芽网关特征的全部服务键名（含默认键名与自定义键名）。
+func findGatewayEntryKeys(spec ClientSpec, raw []byte, serverKey, gatewayURL string) []string {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var keys []string
+	addKey := func(k string) {
+		trimmed := strings.TrimSpace(k)
+		if trimmed != "" && !seen[trimmed] {
+			seen[trimmed] = true
+			keys = append(keys, trimmed)
+		}
+	}
+
+	if spec.Dialect == DialectCodexToml || spec.Format == apitypes.MCPClientFormatTOML {
+		servers, err := extractTOMLMCPServers(raw)
+		if err != nil {
+			return nil
+		}
+		for k, entry := range servers {
+			if IsGatewayEntry(k, extractMapURL(entry), serverKey, gatewayURL) {
+				addKey(k)
+			}
+		}
+		sort.Strings(keys)
+		return keys
+	}
+
+	val, err := ParseOrderedJSONC(raw)
+	if err != nil {
+		return nil
+	}
+	root, ok := val.(*OrderedObject)
+	if !ok {
+		return nil
+	}
+	cur := root
+	for _, seg := range spec.ContainerPath {
+		v, exists := cur.Get(seg)
+		if !exists {
+			return nil
+		}
+		child, ok := v.(*OrderedObject)
+		if !ok {
+			return nil
+		}
+		cur = child
+	}
+	for _, entry := range cur.Entries() {
+		if IsGatewayEntry(entry.Key, extractOrderedEntryURL(entry.Value), serverKey, gatewayURL) {
+			addKey(entry.Key)
+		}
+	}
+	return keys
 }
 
 func buildEnabledKeySet(keys []string) map[string]bool {

@@ -144,6 +144,18 @@ const (
 	SkillApplyActionDecrementRef = "decrement_ref"
 	SkillApplyActionConflict     = "conflict"
 	SkillApplyActionNoop         = "noop"
+
+	// 批量导入单条技能处理结果枚举。
+	SkillImportItemStatusCreated         = "created"
+	SkillImportItemStatusUpdated         = "updated"
+	SkillImportItemStatusSkipped         = "skipped"
+	SkillImportItemStatusConflict        = "conflict"
+	SkillImportItemStatusBlockedHighRisk = "blocked_high_risk"
+	SkillImportItemStatusFailed          = "failed"
+
+	// 批量导入冲突处置策略枚举。
+	SkillImportConflictPolicySkip      = "skip"
+	SkillImportConflictPolicyOverwrite = "overwrite"
 )
 
 // DefaultSkillSettings 返回服务端与客户端通用的技能管理默认全局配置。
@@ -275,6 +287,8 @@ type SkillSettings struct {
 	MaxBundleFileCount         int                       `json:"max_bundle_file_count,omitempty"`
 	MaxSnapshotsPerMachine     int                       `json:"max_snapshots_per_machine,omitempty"`
 	SyncUniversalGlobalDir     bool                      `json:"sync_universal_global_dir,omitempty"`
+	WorkspaceAgents            map[string][]string       `json:"workspace_agents,omitempty"`   // machine_id -> 工作区常驻展示的代理 ID 列表（独立于网关与技能开关）
+	ManagedClients             map[string][]string       `json:"managed_clients,omitempty"`    // machine_id -> 用户显式开启技能同步的 client_id 列表（空表示不接管任何代理技能）
 	AgentDeployModes           map[string]string         `json:"agent_deploy_modes,omitempty"` // client_id -> auto|symlink|copy
 	CustomClients              []SkillCustomClientConfig `json:"custom_clients,omitempty"`
 	UpdatedAt                  time.Time                 `json:"updated_at,omitempty"`
@@ -451,6 +465,8 @@ type SkillClientStatus struct {
 	Environment         string              `json:"environment,omitempty"`   // native | orca | wsl | project | custom
 	AccountLabel        string              `json:"account_label,omitempty"` // Orca 账号名或 WSL 发行版名
 	Installed           bool                `json:"installed"`
+	Managed             bool                `json:"managed,omitempty"`        // 该代理是否已被用户显式添加到本机受管列表
+	Universal           bool                `json:"universal,omitempty"`      // 是否为通用共享技能目录（如 ~/.agents/skills）
 	CrossBoundary       bool                `json:"cross_boundary,omitempty"` // 跨边界目标（如 Windows 访问 WSL），强制 copy
 	SkillsDir           string              `json:"skills_dir"`
 	CanonicalDir        string              `json:"canonical_dir,omitempty"`
@@ -483,6 +499,7 @@ type SkillMachineStatus struct {
 	SnapshotCount     int                 `json:"snapshot_count,omitempty"`
 	PendingBundles    []string            `json:"pending_bundles,omitempty"`
 	Clients           []SkillClientStatus `json:"clients,omitempty"`
+	UniversalDir      *SkillClientStatus  `json:"universal_dir,omitempty"` // ~/.agents/skills 通用共享目录汇总（独立于各代理卡片）
 	Conflicts         []SkillConflict     `json:"conflicts,omitempty"`
 	LastError         string              `json:"last_error,omitempty"`
 	LastSyncedAt      *time.Time          `json:"last_synced_at,omitempty"`
@@ -662,16 +679,18 @@ type SkillInstallRequest struct {
 
 // SkillImportSelection 描述用户在扫描去重向导中确认导入纳管的单条技能选择。
 type SkillImportSelection struct {
-	CandidateID   string   `json:"candidate_id"`
-	Slug          string   `json:"slug"`
-	SourcePath    string   `json:"source_path"`
-	Scope         string   `json:"scope"` // global | device_local | project
-	ProjectID     string   `json:"project_id,omitempty"`
-	TargetClients []string `json:"target_clients,omitempty"` // 导入后立即启用并回链的代理 ID 列表
-	Tags          []string `json:"tags,omitempty"`
-	Overwrite     bool     `json:"overwrite,omitempty"`
-	AllowHighRisk bool     `json:"allow_high_risk,omitempty"`
-	RelinkSources bool     `json:"relink_sources,omitempty"` // 是否将原散落副本收口为受管软链/受管副本
+	CandidateID    string   `json:"candidate_id"`
+	Slug           string   `json:"slug"`
+	SourcePath     string   `json:"source_path"`
+	RelinkPaths    []string `json:"relink_paths,omitempty"` // 该技能在多个已接管代理中的全部副本路径（用于统一回链）
+	Scope          string   `json:"scope"`                  // global | device_local | project
+	ProjectID      string   `json:"project_id,omitempty"`
+	TargetClients  []string `json:"target_clients,omitempty"` // 导入后立即启用并回链的代理 ID 列表
+	Tags           []string `json:"tags,omitempty"`
+	Overwrite      bool     `json:"overwrite,omitempty"`
+	ConflictPolicy string   `json:"conflict_policy,omitempty"` // skip | overwrite（默认 skip）
+	AllowHighRisk  bool     `json:"allow_high_risk,omitempty"`
+	RelinkSources  bool     `json:"relink_sources,omitempty"` // 是否将原散落副本收口为受管软链/受管副本
 }
 
 // SkillCommandPayload 承载所有 skill_* 远程命令的强类型参数（嵌套于 CommandPayload.Skill）。
@@ -689,6 +708,8 @@ type SkillCommandPayload struct {
 	IncludeProjectSkills bool `json:"include_project_skills,omitempty"`
 	IncludeWSL           bool `json:"include_wsl,omitempty"`
 	IncludeOrca          bool `json:"include_orca,omitempty"`
+	IncludeUnmanaged     bool `json:"include_unmanaged,omitempty"` // true 表示扫描本机全部已安装代理（供“添加代理”使用）；false 仅扫描已添加接管的代理
+	SkipCandidates       bool `json:"skip_candidates,omitempty"`   // true 表示仅探测已安装代理与计数，不哈希/审计单个技能候选
 
 	// 预览与落盘参数（skill_preview_apply）
 	Apply         bool  `json:"apply,omitempty"` // false=只读预览差异，true=执行落盘收敛
@@ -756,21 +777,35 @@ type SkillScanResult struct {
 	MachineID       string                    `json:"machine_id"`
 	CentralStoreDir string                    `json:"central_store_dir,omitempty"`
 	Clients         []SkillClientStatus       `json:"clients"`
+	UniversalDir    *SkillClientStatus        `json:"universal_dir,omitempty"`
 	Candidates      []SkillScanCandidate      `json:"candidates"`
 	DuplicateGroups []SkillScanDuplicateGroup `json:"duplicate_groups,omitempty"`
 	Conflicts       []SkillConflict           `json:"conflicts,omitempty"`
 	ScannedAt       time.Time                 `json:"scanned_at"`
 }
 
+// SkillImportItemResult 描述一键导入过程中单条技能的独立处理结果。
+type SkillImportItemResult struct {
+	CandidateID string   `json:"candidate_id,omitempty"`
+	Slug        string   `json:"slug"`
+	SkillID     string   `json:"skill_id,omitempty"`
+	Scope       string   `json:"scope,omitempty"`
+	Status      string   `json:"status"` // created | updated | skipped | conflict | blocked_high_risk | failed
+	Relinked    int      `json:"relinked,omitempty"`
+	Reason      string   `json:"reason,omitempty"`
+	Warnings    []string `json:"warnings,omitempty"`
+}
+
 // SkillImportCommitItem 描述监测端向服务端提交导入纳管的单条技能记录。
 type SkillImportCommitItem struct {
+	CandidateID  string            `json:"candidate_id,omitempty"`
 	Record       SkillRecord       `json:"record"`
 	Assignments  []SkillAssignment `json:"assignments,omitempty"`
 	Overwrite    bool              `json:"overwrite,omitempty"`
 	BundleSHA256 string            `json:"bundle_sha256,omitempty"`
 }
 
-// SkillImportCommitRequest 是监测端向 POST /api/v1/skills/import/commit 提交的原子入库请求。
+// SkillImportCommitRequest 是监测端向 POST /api/v1/skills/import/commit 提交的批量入库请求（单条隔离）。
 type SkillImportCommitRequest struct {
 	MachineID string                  `json:"machine_id"`
 	Items     []SkillImportCommitItem `json:"items"`
@@ -778,28 +813,34 @@ type SkillImportCommitRequest struct {
 
 // SkillImportCommitResponse 是 POST /api/v1/skills/import/commit 的服务端响应。
 type SkillImportCommitResponse struct {
-	OK            bool     `json:"ok"`
-	ConfigVersion int64    `json:"config_version"`
-	Created       int      `json:"created"`
-	Updated       int      `json:"updated"`
-	Skipped       int      `json:"skipped"`
-	ImportedIDs   []string `json:"imported_ids,omitempty"`
-	Warnings      []string `json:"warnings,omitempty"`
+	OK            bool                    `json:"ok"`
+	ConfigVersion int64                   `json:"config_version"`
+	Created       int                     `json:"created"`
+	Updated       int                     `json:"updated"`
+	Skipped       int                     `json:"skipped"`
+	Conflict      int                     `json:"conflict,omitempty"`
+	Failed        int                     `json:"failed,omitempty"`
+	ImportedIDs   []string                `json:"imported_ids,omitempty"`
+	Items         []SkillImportItemResult `json:"items,omitempty"`
+	Warnings      []string                `json:"warnings,omitempty"`
 }
 
 // SkillImportCommitResult 是 skill_import_commit 远程命令写入 result_json 的导入汇总。
 type SkillImportCommitResult struct {
-	OK              bool     `json:"ok"`
-	Imported        int      `json:"imported"`
-	Created         int      `json:"created"`
-	Updated         int      `json:"updated"`
-	Skipped         int      `json:"skipped"`
-	Relinked        int      `json:"relinked,omitempty"`
-	UploadedBundles int      `json:"uploaded_bundles,omitempty"`
-	ConfigVersion   int64    `json:"config_version,omitempty"`
-	ImportedIDs     []string `json:"imported_ids,omitempty"`
-	Warnings        []string `json:"warnings,omitempty"`
-	Error           string   `json:"error,omitempty"`
+	OK              bool                    `json:"ok"`
+	Imported        int                     `json:"imported"`
+	Created         int                     `json:"created"`
+	Updated         int                     `json:"updated"`
+	Skipped         int                     `json:"skipped"`
+	Conflict        int                     `json:"conflict,omitempty"`
+	Failed          int                     `json:"failed,omitempty"`
+	Relinked        int                     `json:"relinked,omitempty"`
+	UploadedBundles int                     `json:"uploaded_bundles,omitempty"`
+	ConfigVersion   int64                   `json:"config_version,omitempty"`
+	ImportedIDs     []string                `json:"imported_ids,omitempty"`
+	Items           []SkillImportItemResult `json:"items,omitempty"`
+	Warnings        []string                `json:"warnings,omitempty"`
+	Error           string                  `json:"error,omitempty"`
 }
 
 // SkillApplyAction 描述同步预览或落盘执行中的单条目标目录操作项。

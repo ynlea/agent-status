@@ -13,6 +13,13 @@ var ErrMachineNotFound = errors.New("machine not found")
 // ErrUpgradeInProgress indicates a self_update command is already active for the machine.
 var ErrUpgradeInProgress = errors.New("self_update already in progress")
 
+// CleanupResult 记录一次定时清理巡检中的变更，便于服务端推送离线与会话更新事件。
+type CleanupResult struct {
+	HistoryDeleted  int
+	OfflineMachines []apitypes.Machine
+	ResetSessions   []apitypes.Session
+}
+
 // Store is the persistence boundary for server and mock.
 type Store interface {
 	ApplyReport(req apitypes.ReportRequest) (changed []apitypes.Session, wasOnline bool)
@@ -25,8 +32,10 @@ type Store interface {
 	ListHistory(limit int) []apitypes.HistoryEntry
 	// ListHistoryFiltered returns newest-first history filtered by machine/agent/session.
 	ListHistoryFiltered(q apitypes.HistoryQuery) []apitypes.HistoryEntry
-	// Cleanup removes history older than maxAge and trims to maxCount; marks stale machines offline.
+	// Cleanup removes history older than maxAge and trims to maxCount; marks stale machines offline and resets their active sessions.
 	Cleanup(maxAgeSeconds int64, maxCount int, machineOfflineAfter int64) (historyDeleted int, machinesOffline int)
+	// CleanupReturning performs Cleanup and returns newly-offline machines and reset sessions for realtime broadcast.
+	CleanupReturning(maxAgeSeconds int64, maxCount int, machineOfflineAfter int64) CleanupResult
 
 	// ApplyUsageReport upserts usage events by global dedupe key. Touches machine last_seen when possible.
 	ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, duplicates int)

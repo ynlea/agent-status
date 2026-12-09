@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1222,5 +1223,86 @@ func TestWriteJSONEncodingFailureReturns500(t *testing.T) {
 	var errBody apitypes.ErrorBody
 	if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil || errBody.Error.Code != "internal_error" {
 		t.Fatalf("expected valid JSON error body, got %q err=%v", rec.Body.String(), err)
+	}
+}
+
+func TestRunCleanupOnceBroadcastsOfflineAndResetSessions(t *testing.T) {
+	st, err := store.NewSQLite(filepath.Join(t.TempDir(), "cleanup_ws.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	srv := &Server{
+		Key:   "dev-secret",
+		Store: st,
+		Hub:   NewHub(),
+	}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	staleAt := time.Now().UTC().Add(-5 * time.Minute)
+	st.ApplyReport(apitypes.ReportRequest{
+		MachineID:   "m-lap",
+		MachineName: "笔记本#公司",
+		Platform:    "windows",
+		ReportedAt:  staleAt,
+		Sessions: []apitypes.Session{
+			{Agent: "antigravity", SessionID: "s-work", DisplayName: "整理文档", State: apitypes.StateWorking, UpdatedAt: staleAt},
+			{Agent: "pi", SessionID: "s-done", DisplayName: "已完成", State: apitypes.StateDone, UpdatedAt: staleAt},
+		},
+	})
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws?key=dev-secret"
+	appWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer appWS.Close()
+
+	res := srv.runCleanupOnce(86400, 100, 120)
+	if len(res.OfflineMachines) != 1 || len(res.ResetSessions) != 1 {
+		t.Fatalf("unexpected cleanup result: %+v", res)
+	}
+
+	_ = appWS.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	gotOffline := false
+	gotResetUpsert := false
+	gotNotification := false
+	for {
+		_, data, err := appWS.ReadMessage()
+		if err != nil {
+			break
+		}
+		var env struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(data, &env) != nil {
+			continue
+		}
+		switch env.Type {
+		case apitypes.WSMachineOffline:
+			var mac apitypes.Machine
+			if json.Unmarshal(env.Payload, &mac) == nil && mac.MachineID == "m-lap" && !mac.Online {
+				gotOffline = true
+			}
+		case apitypes.WSSessionUpsert:
+			var sess apitypes.Session
+			if json.Unmarshal(env.Payload, &sess) == nil && sess.SessionID == "s-work" && sess.State == apitypes.StateIdle && sess.StartedAt == nil {
+				gotResetUpsert = true
+			}
+		case apitypes.WSNotification:
+			gotNotification = true
+		}
+		if gotOffline && gotResetUpsert {
+			break
+		}
+	}
+	if !gotOffline || !gotResetUpsert {
+		t.Fatalf("expected machine_offline=%v and session_upsert=%v", gotOffline, gotResetUpsert)
+	}
+	if gotNotification {
+		t.Fatalf("offline cleanup should not emit noisy push notifications")
 	}
 }

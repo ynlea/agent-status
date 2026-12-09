@@ -48,7 +48,11 @@ func TestSkillCLISubcommandsEndToEnd(t *testing.T) {
 		ConfigHash:  "cli-hash-2",
 		MachineID:   "cli-node",
 		GeneratedAt: time.Now().UTC(),
-		Settings:    apitypes.DefaultSkillSettings(),
+		Settings: func() apitypes.SkillSettings {
+			s := apitypes.DefaultSkillSettings()
+			s.ManagedClients = map[string][]string{"cli-node": {"claude-code"}}
+			return s
+		}(),
 		Skills: []apitypes.SkillRecord{
 			{
 				ID:           "cli-demo",
@@ -267,7 +271,15 @@ func TestSkillMonitorServerRealEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected real ImportCommit result: %+v", impRes)
 	}
 
-	// 将该技能也分配给机器 B（跨设备同步验证）
+	// 将该技能也分配给机器 B，并在机器 B 显式添加接管 antigravity（跨设备同步验证）
+	curSettings, err := st.GetSkillSettings()
+	if err != nil {
+		t.Fatalf("GetSkillSettings: %v", err)
+	}
+	curSettings.ManagedClients = map[string][]string{"mac-b": {"antigravity"}}
+	if _, _, err := st.UpdateSkillSettings(curSettings); err != nil {
+		t.Fatalf("UpdateSkillSettings for mac-b: %v", err)
+	}
 	if _, _, err := st.UpsertSkillAssignment(apitypes.SkillAssignment{
 		SkillID:   impRes.ImportedIDs[0],
 		MachineID: "mac-b",

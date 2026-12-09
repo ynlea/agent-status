@@ -31,6 +31,7 @@ func isMCPCommand(cmdType string) bool {
 		apitypes.CommandTypeMCPScanClients,
 		apitypes.CommandTypeMCPPreviewClient,
 		apitypes.CommandTypeMCPApplyClient,
+		apitypes.CommandTypeMCPUnapplyClient,
 		apitypes.CommandTypeMCPListSnapshots,
 		apitypes.CommandTypeMCPGetSnapshot,
 		apitypes.CommandTypeMCPRestoreSnapshot,
@@ -147,6 +148,19 @@ func (c *MCPController) HandleCommand(ctx context.Context, cmd apitypes.MachineC
 			return "", err
 		}
 		res, err := mcpclients.ApplyClient(c.clientsEnv(), c.snapshotDir, setupReq)
+		if err != nil {
+			return "", err
+		}
+		c.RefreshClientStatuses()
+		c.signalReport()
+		return marshalCompactJSON(res)
+
+	case apitypes.CommandTypeMCPUnapplyClient:
+		if strings.TrimSpace(mp.Client) == "" {
+			return "", fmt.Errorf("client is required")
+		}
+		unapplyReq := c.buildClientUnapplyRequest(mp)
+		res, err := mcpclients.UnapplyClient(c.clientsEnv(), c.snapshotDir, unapplyReq)
 		if err != nil {
 			return "", err
 		}
@@ -492,6 +506,33 @@ func (c *MCPController) buildClientSetupRequest(mp apitypes.MCPCommandPayload, r
 		RedactPreview:    redactPreview,
 		MaxContentBytes:  mcpCommandMaxTextBytes,
 	}, nil
+}
+
+func (c *MCPController) buildClientUnapplyRequest(mp apitypes.MCPCommandPayload) mcpclients.SetupRequest {
+	eff := c.gw.EffectiveConfig()
+	serverKey := strings.TrimSpace(mp.ServerKey)
+	if serverKey == "" && eff != nil {
+		serverKey = strings.TrimSpace(eff.ServerKey)
+	}
+	if serverKey == "" {
+		serverKey = c.cfg.EffectiveMCPServerKey()
+	}
+	gwURL := c.gw.EndpointURL()
+	if projID := strings.TrimSpace(mp.ProjectID); projID != "" {
+		if u, err := url.Parse(gwURL); err == nil {
+			q := u.Query()
+			q.Set("project", projID)
+			u.RawQuery = q.Encode()
+			gwURL = u.String()
+		}
+	}
+	return mcpclients.SetupRequest{
+		Client:         strings.TrimSpace(mp.Client),
+		TargetPath:     strings.TrimSpace(mp.TargetPath),
+		GatewayURL:     gwURL,
+		ServerKey:      serverKey,
+		ExpectedSHA256: strings.TrimSpace(mp.ExpectedSHA256),
+	}
 }
 
 func (c *MCPController) resolveEntryToken(tokenID string) (string, error) {

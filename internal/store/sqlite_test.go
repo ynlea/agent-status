@@ -445,3 +445,121 @@ func TestSQLiteMachineArchAndBinarySHA256Preserved(t *testing.T) {
 		t.Fatalf("got machine=%+v, want arch=amd64 version=v0.7.0 sha=%s", list[0], sha)
 	}
 }
+
+func TestCleanupResetsOfflineWorkingAndConfirmSessions(t *testing.T) {
+	runCase := func(t *testing.T, st Store, forcePreOffline func(machineID string)) {
+		t.Helper()
+		now := time.Now().UTC()
+		staleAt := now.Add(-5 * time.Minute)
+
+		// 1. 失联设备（包含 working、confirm、done、idle 四种会话）
+		st.ApplyReport(apitypes.ReportRequest{
+			MachineID:   "m-off",
+			MachineName: "笔记本#公司",
+			Platform:    "windows",
+			ReportedAt:  staleAt,
+			Sessions: []apitypes.Session{
+				{Agent: "antigravity", SessionID: "s-work", DisplayName: "工作任务", State: apitypes.StateWorking, Message: "整理文档", UpdatedAt: staleAt},
+				{Agent: "claude", SessionID: "s-conf", DisplayName: "审批任务", State: apitypes.StateConfirm, AttentionReason: "等待命令审批", Message: "等待确认", UpdatedAt: staleAt},
+				{Agent: "pi", SessionID: "s-done", DisplayName: "已完成任务", State: apitypes.StateDone, Message: "你好", UpdatedAt: staleAt},
+				{Agent: "codex", SessionID: "s-idle", DisplayName: "空闲任务", State: apitypes.StateIdle, UpdatedAt: staleAt},
+			},
+		})
+		// 2. 在线设备（其 working 会话不得受影响）
+		st.ApplyReport(apitypes.ReportRequest{
+			MachineID:   "m-on",
+			MachineName: "笔记本#家",
+			Platform:    "linux",
+			ReportedAt:  now,
+			Sessions: []apitypes.Session{
+				{Agent: "antigravity", SessionID: "s-live", DisplayName: "在线任务", State: apitypes.StateWorking, UpdatedAt: now},
+			},
+		})
+		// 3. 历史已离线设备（模拟重启前 online 已为 0 但仍残留 working 会话）
+		st.ApplyReport(apitypes.ReportRequest{
+			MachineID:   "m-legacy-off",
+			MachineName: "旧离线设备",
+			Platform:    "windows",
+			ReportedAt:  staleAt,
+			Sessions: []apitypes.Session{
+				{Agent: "antigravity", SessionID: "s-stuck", DisplayName: "历史卡住会话", State: apitypes.StateWorking, UpdatedAt: staleAt},
+			},
+		})
+		forcePreOffline("m-legacy-off")
+
+		res := st.CleanupReturning(86400, 100, 120)
+		if len(res.OfflineMachines) != 1 || res.OfflineMachines[0].MachineID != "m-off" || res.OfflineMachines[0].Online {
+			t.Fatalf("unexpected OfflineMachines=%+v", res.OfflineMachines)
+		}
+		if len(res.ResetSessions) != 3 {
+			t.Fatalf("expected 3 reset sessions (s-work, s-conf, s-stuck), got %+v", res.ResetSessions)
+		}
+		resetByID := map[string]apitypes.Session{}
+		for _, s := range res.ResetSessions {
+			resetByID[s.SessionID] = s
+			if s.State != apitypes.StateIdle {
+				t.Fatalf("reset session %s state=%s want idle", s.SessionID, s.State)
+			}
+			if s.StartedAt != nil {
+				t.Fatalf("reset session %s started_at should be nil, got %v", s.SessionID, s.StartedAt)
+			}
+			if s.AttentionReason != "" {
+				t.Fatalf("reset session %s attention_reason should be empty, got %q", s.SessionID, s.AttentionReason)
+			}
+		}
+		for _, sid := range []string{"s-work", "s-conf", "s-stuck"} {
+			if _, ok := resetByID[sid]; !ok {
+				t.Fatalf("expected %s in ResetSessions, got %+v", sid, res.ResetSessions)
+			}
+		}
+
+		// 校验持久化状态：m-off 的 done 保持 done，working/confirm 变为 idle；m-on 的 working 保持 working。
+		byID := map[string]apitypes.Session{}
+		for _, s := range st.ListSessions("m-off") {
+			byID[s.SessionID] = s
+		}
+		if byID["s-work"].State != apitypes.StateIdle || byID["s-work"].StartedAt != nil {
+			t.Fatalf("s-work not reset: %+v", byID["s-work"])
+		}
+		if byID["s-conf"].State != apitypes.StateIdle || byID["s-conf"].AttentionReason != "" {
+			t.Fatalf("s-conf not reset: %+v", byID["s-conf"])
+		}
+		if byID["s-done"].State != apitypes.StateDone {
+			t.Fatalf("s-done should remain done, got %+v", byID["s-done"])
+		}
+		onSessions := st.ListSessions("m-on")
+		if len(onSessions) != 1 || onSessions[0].State != apitypes.StateWorking {
+			t.Fatalf("online session should remain working, got %+v", onSessions)
+		}
+
+		// 幂等校验：再次巡检不应重复返回离线或重置会话。
+		res2 := st.CleanupReturning(86400, 100, 120)
+		if len(res2.OfflineMachines) != 0 || len(res2.ResetSessions) != 0 {
+			t.Fatalf("expected idempotent second cleanup, got %+v", res2)
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		st, err := NewSQLite(filepath.Join(t.TempDir(), "offline_reset.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		runCase(t, st, func(machineID string) {
+			if _, err := st.db.Exec(`UPDATE machines SET online=0 WHERE machine_id=?`, machineID); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("memory", func(t *testing.T) {
+		st := NewMemory(100)
+		runCase(t, st, func(machineID string) {
+			st.mu.Lock()
+			mac := st.machines[machineID]
+			mac.Online = false
+			st.machines[machineID] = mac
+			st.mu.Unlock()
+		})
+	})
+}

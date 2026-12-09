@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,12 +24,29 @@ const (
 	skillDiscoveryMaxResponseSize = 2 << 20 // 2 MiB
 	skillDiscoveryDefaultLimit    = 20
 	skillDiscoveryMaxLimit        = 50
+	skillMetaEnrichTimeout        = 3 * time.Second
+	skillMetaMaxReadBytes         = 24 << 10 // 24 KiB，仅读取 HTML <head> 元信息
+	skillMetaMaxConcurrency       = 8
+	skillDescCacheTTL             = 6 * time.Hour
+	skillDescEmptyCacheTTL        = 20 * time.Minute
+	skillDescCacheMaxEntries      = 2048
 )
+
+type skillDescCacheEntry struct {
+	description string
+	expiresAt   time.Time
+}
 
 var (
 	skillsShSearchBaseURL = "https://skills.sh/api/search"
 	clawHubSearchBaseURL  = "https://clawhub.ai/api/v1/search"
 	skillDiscoveryClient  = &http.Client{Timeout: skillDiscoveryTimeout}
+
+	skillDescCacheMu sync.RWMutex
+	skillDescCache   = map[string]skillDescCacheEntry{}
+
+	htmlMetaTagRe  = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
+	htmlMetaAttrRe = regexp.MustCompile(`(?is)([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 )
 
 func resolveSkillsShSearchURL() string {
@@ -165,15 +184,41 @@ func (s *Server) handleSkillDiscover(w http.ResponseWriter, r *http.Request) {
 
 	wg.Wait()
 
-	// 去重并按热度（安装量 / 星标）降序裁剪至 limit。
-	seen := make(map[string]struct{}, len(allHits))
+	// 去重并合并跨市场重复条目（如 ClawHub 联合索引的 skills.sh 技能），按热度降序裁剪至 limit。
+	seenIdx := make(map[string]int, len(allHits))
 	deduped := make([]apitypes.SkillSearchResult, 0, len(allHits))
 	for _, item := range allHits {
-		key := item.Market + "|" + strings.ToLower(item.InstallSpec) + "|" + strings.ToLower(item.Slug)
-		if _, dup := seen[key]; dup {
+		specKey := strings.ToLower(strings.TrimSpace(item.InstallSpec))
+		key := item.Market + "|" + specKey + "|" + strings.ToLower(item.Slug)
+		if specKey != "" {
+			key = specKey + "|" + strings.ToLower(item.Slug)
+		}
+		if idx, dup := seenIdx[key]; dup {
+			cur := &deduped[idx]
+			if cur.Description == "" && item.Description != "" {
+				cur.Description = item.Description
+			}
+			if cur.Author == "" && item.Author != "" {
+				cur.Author = item.Author
+			}
+			if cur.Repo == "" && item.Repo != "" {
+				cur.Repo = item.Repo
+			}
+			if cur.HomepageURL == "" && item.HomepageURL != "" {
+				cur.HomepageURL = item.HomepageURL
+			}
+			if item.Installs > cur.Installs {
+				cur.Installs = item.Installs
+			}
+			if item.Stars > cur.Stars {
+				cur.Stars = item.Stars
+			}
+			if cur.UpdatedAt == nil && item.UpdatedAt != nil {
+				cur.UpdatedAt = item.UpdatedAt
+			}
 			continue
 		}
-		seen[key] = struct{}{}
+		seenIdx[key] = len(deduped)
 		deduped = append(deduped, item)
 	}
 	sort.SliceStable(deduped, func(i, j int) bool {
@@ -187,6 +232,9 @@ func (s *Server) handleSkillDiscover(w http.ResponseWriter, r *http.Request) {
 	if len(deduped) > limit {
 		deduped = deduped[:limit]
 	}
+
+	// skills.sh 搜索接口本身不返回简介，并发读取详情页 <head> 元信息并走内存缓存补齐。
+	enrichSkillsShDescriptions(r.Context(), deduped)
 
 	resp.Items = deduped
 	if len(warnings) > 0 {
@@ -364,18 +412,58 @@ func queryClawHubMarket(ctx context.Context, query string, limit int) ([]apitype
 	for _, obj := range objs {
 		rawSlug := firstMapString(obj, "slug", "id", "name")
 		name := firstMapString(obj, "displayName", "display_name", "name", "title", "slug")
+		installObj, _ := obj["install"].(map[string]any)
+		linksObj, _ := obj["links"].(map[string]any)
+		sidObj, _ := obj["sourceIdentity"].(map[string]any)
+		metricsObj, _ := obj["metrics"].(map[string]any)
+		nativeObj, _ := obj["native"].(map[string]any)
+
+		installKind := strings.ToLower(firstMapString(installObj, "kind"))
+		installSourceURL := firstMapString(installObj, "sourceUrl", "source_url")
+		canonicalPath := firstNonEmptyServerStr(
+			firstMapString(linksObj, "canonical"),
+			firstMapString(obj, "canonicalUrl", "canonical_url"),
+		)
+		sourceLink := firstMapString(linksObj, "source")
+		sidOwner := firstMapString(sidObj, "owner")
+		sidRepo := firstMapString(sidObj, "repo")
+		sourceTag := strings.ToLower(firstMapString(obj, "source"))
+
 		author := firstMapString(obj, "owner", "author", "handle", "ownerHandle")
 		if author == "" {
 			if ownerObj, ok := obj["owner"].(map[string]any); ok {
 				author = firstMapString(ownerObj, "handle", "username", "name")
 			}
 		}
+		if author == "" && nativeObj != nil {
+			author = firstMapString(nativeObj, "ownerHandle")
+			if author == "" {
+				if nativeOwnerObj, ok := nativeObj["owner"].(map[string]any); ok {
+					author = firstMapString(nativeOwnerObj, "handle", "username", "name")
+				}
+			}
+		}
+		author = firstNonEmptyServerStr(author, sidOwner)
+
 		repo := firstMapString(obj, "repo", "repository", "repo_url", "repoUrl", "github")
+		if repo == "" && sidOwner != "" && sidRepo != "" {
+			repo = sidOwner + "/" + sidRepo
+		}
 		subpath := firstMapString(obj, "subpath", "path")
 		homepage := firstMapString(obj, "homepage_url", "homepageUrl", "url")
+		if homepage == "" {
+			homepage = firstNonEmptyServerStr(sourceLink, installSourceURL)
+		}
+		if homepage == "" && canonicalPath != "" {
+			if strings.HasPrefix(canonicalPath, "/") {
+				homepage = "https://clawhub.ai" + canonicalPath
+			} else {
+				homepage = canonicalPath
+			}
+		}
 		if homepage == "" && rawSlug != "" {
 			if author != "" {
-				homepage = fmt.Sprintf("https://clawhub.ai/%s/%s", url.PathEscape(author), url.PathEscape(rawSlug))
+				homepage = fmt.Sprintf("https://clawhub.ai/%s/skills/%s", url.PathEscape(author), url.PathEscape(rawSlug))
 			} else {
 				homepage = fmt.Sprintf("https://clawhub.ai/skills/%s", url.PathEscape(rawSlug))
 			}
@@ -383,11 +471,18 @@ func queryClawHubMarket(ctx context.Context, query string, limit int) ([]apitype
 		slug := slugifySkillName(firstNonEmptyServerStr(rawSlug, name))
 		installSpec := firstMapString(obj, "install_spec", "installSpec")
 		if installSpec == "" {
-			if repo != "" {
+			isSkillsShFederated := installKind == "skills-sh" || sourceTag == "skills-sh"
+			if isSkillsShFederated && repo != "" && rawSlug != "" {
+				installSpec = repo + "@" + rawSlug
+			} else if isSkillsShFederated && installSourceURL != "" {
+				installSpec = installSourceURL
+			} else if repo != "" {
 				installSpec = repo
 				if subpath != "" && !strings.Contains(repo, "@") && !strings.HasPrefix(repo, "http") {
 					installSpec = repo + "/" + strings.TrimLeft(subpath, "/")
 				}
+			} else if installSourceURL != "" {
+				installSpec = installSourceURL
 			} else if homepage != "" {
 				installSpec = homepage
 			} else {
@@ -410,6 +505,32 @@ func queryClawHubMarket(ctx context.Context, query string, limit int) ([]apitype
 				installs = firstMapInt(statsObj, "installsAllTime", "installs", "downloads")
 			}
 		}
+		if nativeObj != nil {
+			if nativeSkill, ok := nativeObj["skill"].(map[string]any); ok {
+				if nativeStats, ok := nativeSkill["stats"].(map[string]any); ok {
+					if stars == 0 {
+						stars = firstMapInt(nativeStats, "stars")
+					}
+					if installs == 0 {
+						installs = firstMapInt(nativeStats, "installsAllTime", "installs", "downloads")
+					}
+				}
+			}
+		}
+		if installs == 0 && sidObj != nil {
+			installs = firstMapInt(sidObj, "lifetimeInstalls")
+		}
+		updatedAt := firstMapTime(obj, "updatedAt", "updated_at")
+		if updatedAt == nil && metricsObj != nil {
+			updatedAt = firstMapTime(metricsObj, "updatedAt", "updated_at")
+		}
+		tags := firstMapStringSlice(obj, "tags", "keywords", "categories")
+		if len(tags) == 0 && nativeObj != nil {
+			if nativeSkill, ok := nativeObj["skill"].(map[string]any); ok {
+				tags = firstMapStringSlice(nativeSkill, "topics", "categories")
+			}
+		}
+		tags = normalizeDiscoveryTags(tags, 4)
 		out = append(out, apitypes.SkillSearchResult{
 			ID:          firstNonEmptyServerStr(firstMapString(obj, "id"), rawSlug, name),
 			Name:        name,
@@ -423,8 +544,8 @@ func queryClawHubMarket(ctx context.Context, query string, limit int) ([]apitype
 			HomepageURL: homepage,
 			Stars:       stars,
 			Installs:    installs,
-			Tags:        firstMapStringSlice(obj, "tags", "keywords"),
-			UpdatedAt:   firstMapTime(obj, "updatedAt", "updated_at"),
+			Tags:        tags,
+			UpdatedAt:   updatedAt,
 		})
 	}
 	return out, nil
@@ -531,4 +652,244 @@ func firstMapTime(m map[string]any, keys ...string) *time.Time {
 		}
 	}
 	return nil
+}
+
+func normalizeDiscoveryTags(raw []string, maxCount int) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, t := range raw {
+		clean := strings.TrimSpace(t)
+		if clean == "" {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, clean)
+		if maxCount > 0 && len(out) >= maxCount {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// resolveSkillsShDetailURL 仅允许向 skills.sh 或测试覆写的同源地址拉取详情页元信息，避免 SSRF 与单测触网。
+func resolveSkillsShDetailURL(item apitypes.SkillSearchResult) string {
+	searchU, err := url.Parse(resolveSkillsShSearchURL())
+	if err != nil || searchU.Scheme == "" || searchU.Host == "" {
+		return ""
+	}
+	searchHost := strings.ToLower(searchU.Hostname())
+	isOfficialSkillsSh := searchHost == "skills.sh" || searchHost == "www.skills.sh"
+
+	if raw := strings.TrimSpace(item.HomepageURL); raw != "" {
+		u, uerr := url.Parse(raw)
+		if uerr == nil && u.Path != "" && u.Path != "/" {
+			uHost := strings.ToLower(u.Hostname())
+			if isOfficialSkillsSh {
+				if uHost == "skills.sh" || uHost == "www.skills.sh" {
+					return u.String()
+				}
+			} else {
+				// 测试或私有代理覆写了 skills.sh 搜索地址时，强制将详情页也收口到同一 origin。
+				cloned := *u
+				cloned.Scheme = searchU.Scheme
+				cloned.Host = searchU.Host
+				return cloned.String()
+			}
+		}
+	}
+	repo := strings.Trim(strings.TrimSpace(item.Repo), "/")
+	slug := strings.Trim(strings.TrimSpace(item.Slug), "/")
+	if repo != "" && slug != "" {
+		return fmt.Sprintf("%s://%s/%s/%s", searchU.Scheme, searchU.Host, repo, slug)
+	}
+	return ""
+}
+
+func getCachedSkillDescription(key string) (string, bool) {
+	now := time.Now()
+	skillDescCacheMu.RLock()
+	entry, ok := skillDescCache[key]
+	skillDescCacheMu.RUnlock()
+	if !ok || now.After(entry.expiresAt) {
+		return "", false
+	}
+	return entry.description, true
+}
+
+func putCachedSkillDescription(key, desc string) {
+	ttl := skillDescCacheTTL
+	if desc == "" {
+		ttl = skillDescEmptyCacheTTL
+	}
+	now := time.Now()
+	skillDescCacheMu.Lock()
+	defer skillDescCacheMu.Unlock()
+	if len(skillDescCache) >= skillDescCacheMaxEntries {
+		for k, v := range skillDescCache {
+			if now.After(v.expiresAt) {
+				delete(skillDescCache, k)
+			}
+		}
+		if len(skillDescCache) >= skillDescCacheMaxEntries {
+			// 兜底腾出空间，避免极端场景内存无限增长
+			removed := 0
+			for k := range skillDescCache {
+				delete(skillDescCache, k)
+				removed++
+				if removed >= skillDescCacheMaxEntries/4 {
+					break
+				}
+			}
+		}
+	}
+	skillDescCache[key] = skillDescCacheEntry{
+		description: desc,
+		expiresAt:   now.Add(ttl),
+	}
+}
+
+func enrichSkillsShDescriptions(parentCtx context.Context, items []apitypes.SkillSearchResult) {
+	type pendingJob struct {
+		idx int
+		url string
+	}
+	var jobs []pendingJob
+	for i := range items {
+		if items[i].Market != apitypes.SkillMarketSkillsSh || strings.TrimSpace(items[i].Description) != "" {
+			continue
+		}
+		detailURL := resolveSkillsShDetailURL(items[i])
+		if detailURL == "" {
+			continue
+		}
+		if cached, hit := getCachedSkillDescription(detailURL); hit {
+			items[i].Description = cached
+			continue
+		}
+		jobs = append(jobs, pendingJob{idx: i, url: detailURL})
+	}
+	if len(jobs) == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(parentCtx, skillMetaEnrichTimeout)
+	defer cancel()
+
+	sem := make(chan struct{}, skillMetaMaxConcurrency)
+	var (
+		mu sync.Mutex
+		wg sync.WaitGroup
+	)
+	for _, job := range jobs {
+		wg.Add(1)
+		go func(j pendingJob) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			desc, ok := fetchSkillsShMetaDescription(ctx, j.url)
+			if !ok {
+				return
+			}
+			putCachedSkillDescription(j.url, desc)
+			if desc != "" {
+				mu.Lock()
+				items[j.idx].Description = desc
+				mu.Unlock()
+			}
+		}(job)
+	}
+	wg.Wait()
+}
+
+func fetchSkillsShMetaDescription(ctx context.Context, detailURL string) (string, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, detailURL, nil)
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	req.Header.Set("User-Agent", "agent-status-server/1.0")
+	resp, err := skillDiscoveryClient.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", resp.StatusCode == http.StatusNotFound
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, skillMetaMaxReadBytes))
+	if err != nil {
+		return "", false
+	}
+	return extractHTMLMetaDescription(body), true
+}
+
+func extractHTMLMetaDescription(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var fallbackOG string
+	for _, tag := range htmlMetaTagRe.FindAllString(string(raw), -1) {
+		attrs := htmlMetaAttrRe.FindAllStringSubmatch(tag, -1)
+		var nameVal, propVal, contentVal string
+		for _, a := range attrs {
+			if len(a) < 4 {
+				continue
+			}
+			k := strings.ToLower(strings.TrimSpace(a[1]))
+			v := a[2]
+			if v == "" {
+				v = a[3]
+			}
+			switch k {
+			case "name":
+				nameVal = strings.ToLower(strings.TrimSpace(v))
+			case "property":
+				propVal = strings.ToLower(strings.TrimSpace(v))
+			case "content":
+				contentVal = v
+			}
+		}
+		if contentVal == "" {
+			continue
+		}
+		cleaned := cleanSkillMetaDescription(contentVal)
+		if cleaned == "" {
+			continue
+		}
+		if nameVal == "description" {
+			return cleaned
+		}
+		if propVal == "og:description" && fallbackOG == "" {
+			fallbackOG = cleaned
+		}
+	}
+	return fallbackOG
+}
+
+func cleanSkillMetaDescription(raw string) string {
+	s := strings.Join(strings.Fields(html.UnescapeString(raw)), " ")
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "the agent skills directory") ||
+		strings.HasPrefix(lower, "discover and install skills") ||
+		strings.HasPrefix(lower, "browse skills") {
+		return ""
+	}
+	return s
 }

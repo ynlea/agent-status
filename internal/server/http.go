@@ -1319,11 +1319,40 @@ func (s *Server) expireAndBroadcastCommands(now time.Time) int {
 	return len(expired)
 }
 
-// RunCleanupLoop periodically cleans history, marks stale machines offline, and expires stale commands.
+func (s *Server) runCleanupOnce(historyTTLSec int64, historyMax int, machineOfflineSec int64) store.CleanupResult {
+	res := s.Store.CleanupReturning(historyTTLSec, historyMax, machineOfflineSec)
+	if s.Hub != nil {
+		for _, mac := range res.OfflineMachines {
+			s.Hub.Broadcast(apitypes.WSEvent{
+				Type:    apitypes.WSMachineOffline,
+				Payload: mac,
+			})
+		}
+		for _, sess := range res.ResetSessions {
+			s.Hub.Broadcast(apitypes.WSEvent{
+				Type:    apitypes.WSSessionUpsert,
+				Payload: sess,
+			})
+		}
+	}
+	if res.HistoryDeleted > 0 || len(res.OfflineMachines) > 0 || len(res.ResetSessions) > 0 {
+		s.log().Info(
+			"历史记录清理完成",
+			"删除记录数", res.HistoryDeleted,
+			"离线设备数", len(res.OfflineMachines),
+			"重置会话数", len(res.ResetSessions),
+		)
+	}
+	return res
+}
+
+// RunCleanupLoop periodically cleans history, marks stale machines offline, resets their active sessions, and expires stale commands.
 func (s *Server) RunCleanupLoop(stop <-chan struct{}, every time.Duration, historyTTLSec int64, historyMax int, machineOfflineSec int64) {
 	if every <= 0 {
 		every = time.Minute
 	}
+	// 启动时先巡检一次，立刻清理重启前已离线设备上残留的运行中会话。
+	s.runCleanupOnce(historyTTLSec, historyMax, machineOfflineSec)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	cmdTick := time.NewTicker(5 * time.Second)
@@ -1335,10 +1364,7 @@ func (s *Server) RunCleanupLoop(stop <-chan struct{}, every time.Duration, histo
 		case <-cmdTick.C:
 			s.expireAndBroadcastCommands(time.Now().UTC())
 		case <-t.C:
-			del, off := s.Store.Cleanup(historyTTLSec, historyMax, machineOfflineSec)
-			if del > 0 || off > 0 {
-				s.log().Info("历史记录清理完成", "删除记录数", del, "离线设备数", off)
-			}
+			s.runCleanupOnce(historyTTLSec, historyMax, machineOfflineSec)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -623,12 +624,22 @@ func (m *Memory) BuildSkillSyncEnvelope(machineID string) (apitypes.SkillConfigS
 func (m *Memory) CommitSkillImport(req apitypes.SkillImportCommitRequest) (apitypes.SkillImportCommitResponse, error) {
 	mid := strings.TrimSpace(req.MachineID)
 	type preparedItem struct {
+		resultIdx   int
+		candidateID string
 		record      apitypes.SkillRecord
 		assignments []apitypes.SkillAssignment
 		overwrite   bool
+		warnings    []string
+	}
+
+	now := time.Now().UTC()
+	res := apitypes.SkillImportCommitResponse{
+		OK:    true,
+		Items: make([]apitypes.SkillImportItemResult, len(req.Items)),
 	}
 	prepared := make([]preparedItem, 0, len(req.Items))
-	for _, raw := range req.Items {
+
+	for i, raw := range req.Items {
 		rec := raw.Record
 		if rec.BundleSHA256 == "" && strings.TrimSpace(raw.BundleSHA256) != "" {
 			rec.BundleSHA256 = raw.BundleSHA256
@@ -641,62 +652,115 @@ func (m *Memory) CommitSkillImport(req apitypes.SkillImportCommitRequest) (apity
 		}
 		normRec, err := ValidateAndNormalizeSkillRecord(rec)
 		if err != nil {
-			return apitypes.SkillImportCommitResponse{}, err
+			slug := strings.TrimSpace(raw.Record.Slug)
+			res.Failed++
+			res.Skipped++
+			res.Warnings = append(res.Warnings, fmt.Sprintf("skill %q validation failed: %v", slug, err))
+			res.Items[i] = apitypes.SkillImportItemResult{
+				CandidateID: raw.CandidateID,
+				Slug:        slug,
+				Scope:       strings.TrimSpace(raw.Record.Scope),
+				Status:      apitypes.SkillImportItemStatusFailed,
+				Reason:      err.Error(),
+			}
+			continue
 		}
+		var itemWarnings []string
 		normAsgs := make([]apitypes.SkillAssignment, 0, len(raw.Assignments))
 		for _, a := range raw.Assignments {
 			if strings.TrimSpace(a.SkillID) == "" {
 				a.SkillID = normRec.ID
 			}
-			normA, err := ValidateAndNormalizeSkillAssignment(a)
-			if err != nil {
-				return apitypes.SkillImportCommitResponse{}, err
+			normA, aerr := ValidateAndNormalizeSkillAssignment(a)
+			if aerr != nil {
+				w := fmt.Sprintf("跳过 %s 的代理分配（%s）：%v", normRec.Slug, a.ClientID, aerr)
+				itemWarnings = append(itemWarnings, w)
+				res.Warnings = append(res.Warnings, w)
+				continue
 			}
 			normAsgs = append(normAsgs, normA)
 		}
 		prepared = append(prepared, preparedItem{
+			resultIdx:   i,
+			candidateID: raw.CandidateID,
 			record:      normRec,
 			assignments: normAsgs,
 			overwrite:   raw.Overwrite,
+			warnings:    itemWarnings,
 		})
 	}
 
 	st := m.skillState()
-	now := time.Now().UTC()
-	res := apitypes.SkillImportCommitResponse{OK: true}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	mutated := false
 	for _, item := range prepared {
 		existingID := ""
-		if _, ok := st.records[item.record.ID]; ok {
-			existingID = item.record.ID
-		} else {
-			for id, ex := range st.records {
+		for id, ex := range st.records {
+			if ex.Scope == item.record.Scope &&
+				ex.MachineID == item.record.MachineID &&
+				ex.ProjectID == item.record.ProjectID &&
+				ex.Slug == item.record.Slug {
+				existingID = id
+				break
+			}
+		}
+		if existingID == "" {
+			if ex, ok := st.records[item.record.ID]; ok {
 				if ex.Scope == item.record.Scope &&
 					ex.MachineID == item.record.MachineID &&
-					ex.ProjectID == item.record.ProjectID &&
-					ex.Slug == item.record.Slug {
-					existingID = id
-					break
+					ex.ProjectID == item.record.ProjectID {
+					existingID = item.record.ID
+				} else {
+					item.record.ID = DefaultSkillRecordID(item.record.Scope, item.record.MachineID, item.record.ProjectID, item.record.Slug)
 				}
 			}
 		}
 		if existingID != "" && !item.overwrite {
 			res.Skipped++
-			res.Warnings = append(res.Warnings, fmt.Sprintf("skill %s (%s) already exists, skipped", item.record.Slug, item.record.Scope))
+			res.Conflict++
+			reason := fmt.Sprintf("中心库已存在同名技能 %s（%s），已按策略跳过", item.record.Slug, item.record.Scope)
+			res.Warnings = append(res.Warnings, reason)
+			res.Items[item.resultIdx] = apitypes.SkillImportItemResult{
+				CandidateID: item.candidateID,
+				Slug:        item.record.Slug,
+				SkillID:     existingID,
+				Scope:       item.record.Scope,
+				Status:      apitypes.SkillImportItemStatusConflict,
+				Reason:      reason,
+				Warnings:    item.warnings,
+			}
 			continue
 		}
 		if existingID != "" && existingID != item.record.ID {
 			item.record.ID = existingID
 		}
-		saved, wasUpdate, err := upsertSkillRecordMemLocked(st, item.record, now)
-		if err != nil {
-			return apitypes.SkillImportCommitResponse{}, err
+		saved, wasUpdate, uerr := upsertSkillRecordMemLocked(st, item.record, now)
+		if uerr != nil {
+			status := apitypes.SkillImportItemStatusFailed
+			if errors.Is(uerr, ErrSkillConflict) {
+				status = apitypes.SkillImportItemStatusConflict
+				res.Conflict++
+			} else {
+				res.Failed++
+			}
+			res.Skipped++
+			res.Warnings = append(res.Warnings, fmt.Sprintf("skill %s (%s): %v", item.record.Slug, item.record.Scope, uerr))
+			res.Items[item.resultIdx] = apitypes.SkillImportItemResult{
+				CandidateID: item.candidateID,
+				Slug:        item.record.Slug,
+				Scope:       item.record.Scope,
+				Status:      status,
+				Reason:      uerr.Error(),
+				Warnings:    item.warnings,
+			}
+			continue
 		}
+		itemStatus := apitypes.SkillImportItemStatusCreated
 		if wasUpdate {
 			res.Updated++
+			itemStatus = apitypes.SkillImportItemStatusUpdated
 		} else {
 			res.Created++
 		}
@@ -705,6 +769,14 @@ func (m *Memory) CommitSkillImport(req apitypes.SkillImportCommitRequest) (apity
 			a.SkillID = saved.ID
 			a.ID = deterministicSkillAssignmentID(a.SkillID, a.MachineID, a.ClientID, a.TargetKey, a.Scope, a.ProjectID)
 			upsertSkillAssignmentMemLocked(st, a, now)
+		}
+		res.Items[item.resultIdx] = apitypes.SkillImportItemResult{
+			CandidateID: item.candidateID,
+			Slug:        saved.Slug,
+			SkillID:     saved.ID,
+			Scope:       saved.Scope,
+			Status:      itemStatus,
+			Warnings:    item.warnings,
 		}
 		mutated = true
 	}
