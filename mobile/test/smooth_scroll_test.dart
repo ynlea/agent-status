@@ -81,10 +81,10 @@ void main() {
       await tester.pump(const Duration(milliseconds: 16));
 
       // 刚按下 16ms 内尚未进入缩放态，避免开始滑动瞬间卡片抖缩。
-      final scaleWidget = tester.widget<AnimatedScale>(
-        find.ancestor(of: card0, matching: find.byType(AnimatedScale)).first,
+      final scaleTransform = tester.widget<Transform>(
+        find.ancestor(of: card0, matching: find.byType(Transform)).first,
       );
-      expect(scaleWidget.scale, 1.0);
+      expect(scaleTransform.transform.getMaxScaleOnAxis(), closeTo(1.0, 0.001));
 
       // 立即开始拖动滚动应取消按压延迟定时器，不触发缩放与误点。
       await gesture.moveBy(const Offset(0, -140));

@@ -11,6 +11,7 @@ import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_events_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/charts/activity_timeline_card.dart';
@@ -1030,7 +1031,13 @@ class _SessionTrendCardState extends State<_SessionTrendCard> {
                   ),
                 )
               : null),
-      child: body,
+      child: QingyaFadeThroughSwitcher(
+        duration: QingyaMotion.fast,
+        child: KeyedSubtree(
+          key: ValueKey('session-trend-${effectiveTab.name}-$showTtft'),
+          child: body,
+        ),
+      ),
     );
   }
 }

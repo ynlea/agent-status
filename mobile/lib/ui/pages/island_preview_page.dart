@@ -8,6 +8,7 @@ import '../../data/repo/status_repository.dart';
 import '../../domain/agent_meta.dart';
 import '../../domain/models.dart';
 import '../../domain/sprout_growth.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../desktop/island_bar.dart';
 import '../shell/responsive_layout.dart';
@@ -241,13 +242,15 @@ class _IslandPreviewPageState extends ConsumerState<IslandPreviewPage> {
                               children: [
                                 for (final st in SproutStage.values)
                                   Expanded(
-                                    child: GestureDetector(
-                                      behavior: HitTestBehavior.opaque,
+                                    child: QingyaTapScale(
                                       onTap: () =>
                                           setState(() => _stage = st),
+                                      pressedScale: 0.96,
                                       child: AnimatedContainer(
-                                        duration:
-                                            const Duration(milliseconds: 180),
+                                        duration: QingyaMotion.duration(
+                                          context,
+                                          QingyaMotion.fast,
+                                        ),
                                         margin: const EdgeInsets.symmetric(
                                           horizontal: 3,
                                         ),

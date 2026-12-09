@@ -8,6 +8,7 @@ import '../../data/prefs/settings_store.dart';
 import '../../data/repo/mcp_repository.dart';
 import '../../domain/mcp_models.dart';
 import '../../domain/models.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/common/brand_mark.dart';
@@ -148,56 +149,68 @@ class _ConnectionSetupState extends ConsumerState<_ConnectionSetup> {
             : '随时查看设备在线状态、实时会话与每日用量');
 
     Widget brandPanel({required bool horizontal}) {
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment:
-            horizontal ? CrossAxisAlignment.start : CrossAxisAlignment.center,
-        children: [
-          const QingyaBrandMark(size: 56),
-          const SizedBox(height: 18),
-          Text(
-            widget.showBack ? '联机服务端设置' : '轻芽',
-            style: TextStyle(
-              fontSize: 24,
-              fontWeight: FontWeight.w700,
-              color: c.textPrimary,
-              letterSpacing: -0.5,
+      return QingyaEntrance(
+        index: 0,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment:
+              horizontal ? CrossAxisAlignment.start : CrossAxisAlignment.center,
+          children: [
+            const QingyaBrandMark(size: 56),
+            const SizedBox(height: 18),
+            Text(
+              widget.showBack ? '联机服务端设置' : '轻芽',
+              style: TextStyle(
+                fontSize: 24,
+                fontWeight: FontWeight.w700,
+                color: c.textPrimary,
+                letterSpacing: -0.5,
+              ),
             ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            subtitle,
-            textAlign: horizontal ? TextAlign.left : TextAlign.center,
-            style: TextStyle(
-              fontSize: 13.5,
-              color: c.textSecondary,
-              height: 1.5,
+            const SizedBox(height: 8),
+            Text(
+              subtitle,
+              textAlign: horizontal ? TextAlign.left : TextAlign.center,
+              style: TextStyle(
+                fontSize: 13.5,
+                color: c.textSecondary,
+                height: 1.5,
+              ),
             ),
-          ),
-          if (horizontal && !widget.showBack) ...[
-            const SizedBox(height: 22),
-            _FeatureHint(
-              icon: Icons.bolt_rounded,
-              text: showDesktopDualEntry
-                  ? '实时掌握本机或多设备的活跃会话与待确认提醒'
-                  : '实时掌握所有设备的活跃会话与待确认提醒',
-            ),
-            const SizedBox(height: 10),
-            const _FeatureHint(
-              icon: Icons.insights_rounded,
-              text: '清晰呈现每日用量趋势、缓存命中率与费用估算',
-            ),
-            const SizedBox(height: 10),
-            _FeatureHint(
-              icon: showDesktopDualEntry
-                  ? Icons.hub_outlined
-                  : Icons.devices_outlined,
-              text: showDesktopDualEntry
-                  ? '内置本地服务与 MCP 网关，后续随时无痛切换联机'
-                  : '随时配对新设备并统一管理在线状态',
-            ),
+            if (horizontal && !widget.showBack) ...[
+              const SizedBox(height: 22),
+              QingyaEntrance(
+                index: 1,
+                child: _FeatureHint(
+                  icon: Icons.bolt_rounded,
+                  text: showDesktopDualEntry
+                      ? '实时掌握本机或多设备的活跃会话与待确认提醒'
+                      : '实时掌握所有设备的活跃会话与待确认提醒',
+                ),
+              ),
+              const SizedBox(height: 10),
+              const QingyaEntrance(
+                index: 2,
+                child: _FeatureHint(
+                  icon: Icons.insights_rounded,
+                  text: '清晰呈现每日用量趋势、缓存命中率与费用估算',
+                ),
+              ),
+              const SizedBox(height: 10),
+              QingyaEntrance(
+                index: 3,
+                child: _FeatureHint(
+                  icon: showDesktopDualEntry
+                      ? Icons.hub_outlined
+                      : Icons.devices_outlined,
+                  text: showDesktopDualEntry
+                      ? '内置本地服务与 MCP 网关，后续随时无痛切换联机'
+                      : '随时配对新设备并统一管理在线状态',
+                ),
+              ),
+            ],
           ],
-        ],
+        ),
       );
     }
 
@@ -415,7 +428,11 @@ class _ConnectionSetupState extends ConsumerState<_ConnectionSetup> {
                   ),
                 ),
                 AnimatedCrossFade(
-                  duration: const Duration(milliseconds: 200),
+                  duration: QingyaMotion.duration(
+                    context,
+                    QingyaMotion.standard,
+                  ),
+                  sizeCurve: QingyaMotion.enterCurve,
                   crossFadeState: _showOnlineForm
                       ? CrossFadeState.showSecond
                       : CrossFadeState.showFirst,
@@ -449,24 +466,27 @@ class _ConnectionSetupState extends ConsumerState<_ConnectionSetup> {
 
     Widget formPanel() {
       if (showDesktopDualEntry) {
-        return desktopDualEntryPanel();
+        return QingyaEntrance(index: 1, child: desktopDualEntryPanel());
       }
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          onlineFormFields(),
-          if (!widget.showBack) ...[
-            const SizedBox(height: 10),
-            OutlinedButton(
-              onPressed: _busy ? null : _enterDemo,
-              style: OutlinedButton.styleFrom(
-                minimumSize: const Size.fromHeight(46),
+      return QingyaEntrance(
+        index: 1,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            onlineFormFields(),
+            if (!widget.showBack) ...[
+              const SizedBox(height: 10),
+              OutlinedButton(
+                onPressed: _busy ? null : _enterDemo,
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size.fromHeight(46),
+                ),
+                child: const Text('先用演示数据体验'),
               ),
-              child: const Text('先用演示数据体验'),
-            ),
+            ],
           ],
-        ],
+        ),
       );
     }
 
@@ -521,7 +541,9 @@ class _ConnectionSetupState extends ConsumerState<_ConnectionSetup> {
                     child: wide
                         ? ConstrainedBox(
                             constraints: BoxConstraints(
-                              maxWidth: showDesktopDualEntry ? 820 : 740,
+                              maxWidth: isUltraWideLayout(context)
+                                  ? (showDesktopDualEntry ? 960 : 840)
+                                  : (showDesktopDualEntry ? 820 : 740),
                             ),
                             child: Container(
                               padding: const EdgeInsets.all(32),

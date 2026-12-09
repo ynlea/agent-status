@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:animations/animations.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
@@ -21,6 +22,7 @@ import '../../data/update/app_update_controller.dart';
 import '../../domain/formatters.dart';
 import '../../domain/mcp_models.dart';
 import '../../domain/models.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
@@ -90,6 +92,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
   bool _sendingTestNotify = false;
   bool _switchingMode = false;
   SettingsSection? _activeSection;
+  bool _reverseSection = false;
   bool _notifiedAboutVisible = false;
 
   Future<void> _sendTestDesktopNotification() async {
@@ -292,7 +295,17 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
 
   void _openSection(SettingsSection? next) {
     if (_activeSection == next) return;
-    setState(() => _activeSection = next);
+    final prev = _activeSection;
+    setState(() {
+      if (next == null) {
+        _reverseSection = true;
+      } else if (prev == null) {
+        _reverseSection = false;
+      } else {
+        _reverseSection = next.index < prev.index;
+      }
+      _activeSection = next;
+    });
     _syncAboutVisibility(next == SettingsSection.about);
     if (next == SettingsSection.gateway &&
         ref.read(activeConnectionProvider).isConfigured) {
@@ -1579,6 +1592,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
           onChanged: (value) =>
               saveLocal(settings.copyWith(islandSproutEnabled: value)),
         ),
+        Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+        _SettingsSwitchRow(
+          label: '精简动效',
+          subtitle: '收敛位移、弹性与循环动效，并与系统“减弱动态效果”联动生效',
+          value: settings.reducedMotion,
+          onChanged: (value) =>
+              saveLocal(settings.copyWith(reducedMotion: value)),
+        ),
       ],
     );
 
@@ -1801,6 +1822,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
     final appearanceBrief = [
       themeLabel,
       colorPresetLabel,
+      if (settings.reducedMotion) '精简动效',
       if (isQingyaDesktop && !settings.islandEnabled) '灵动岛已关',
       if (!settings.islandSproutEnabled) '温室已关',
     ].join(' · ');
@@ -2155,92 +2177,23 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
       ],
     ];
 
-    final listChildren = <Widget>[
-      if (activeSection == null) ...[
-        QingyaDisconnectBanner(
-          connected: snapshot.connected,
-          error: snapshot.error,
-          connection: activeConn,
-          onRetry: () => ref.read(statusRepositoryProvider.notifier).refresh(),
-          onRetryLocalStart: () => unawaited(_restartDesktopMonitor()),
-        ),
-        const QingyaSectionCaption('服务与网关'),
-        QingyaGroupCard(
-          children: [
-            _SettingsHubEntryRow(
-              icon: Icons.dns_outlined,
-              accent: c.primary,
-              title: '连接与服务',
-              subtitle: connectionBrief,
-              onTap: () => _openSection(SettingsSection.connection),
-            ),
-            Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
-            _SettingsHubEntryRow(
-              icon: Icons.hub_outlined,
-              accent: c.done,
-              title: 'MCP 网关',
-              subtitle: gatewayBrief,
-              onTap: () => _openSection(SettingsSection.gateway),
-            ),
-            Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
-            _SettingsHubEntryRow(
-              icon: Icons.auto_awesome_outlined,
-              accent: c.primary,
-              title: '技能管理',
-              subtitle: skillsBrief,
-              onTap: () => _openSection(SettingsSection.skills),
-            ),
-          ],
-        ),
-        const SizedBox(height: 18),
-        const QingyaSectionCaption('通用'),
-        QingyaGroupCard(
-          children: [
-            _SettingsHubEntryRow(
-              icon: Icons.notifications_none_rounded,
-              accent: c.working,
-              title: '通知提醒',
-              subtitle: notifyBrief,
-              onTap: () => _openSection(SettingsSection.notifications),
-            ),
-            Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
-            _SettingsHubEntryRow(
-              icon: Icons.palette_outlined,
-              accent: c.agentOpencode,
-              title: '外观与显示',
-              subtitle: appearanceBrief,
-              onTap: () => _openSection(SettingsSection.appearance),
-            ),
-            Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
-            _SettingsHubEntryRow(
-              icon: Icons.info_outline_rounded,
-              accent: c.agentPi,
-              title: '关于与更新',
-              subtitle: aboutBrief,
-              accentSubtitle: update.isDownloading || update.isReady,
-              onTap: () => _openSection(SettingsSection.about),
-            ),
-          ],
-        ),
-        if (settings.demoMode) ...[
-          const SizedBox(height: 18),
-          QingyaGroupCard(
-            children: [
-              _SettingsValueRow(
-                icon: Icons.logout_rounded,
-                label: '演示模式',
-                value: '退出并连接真实服务',
-                accentValue: true,
-                onTap: () async {
-                  await save(settings.copyWith(demoMode: false));
-                  if (context.mounted) context.go('/welcome');
-                },
-              ),
-            ],
-          ),
-        ],
-      ] else ...switch (activeSection) {
-        SettingsSection.connection => [
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final splitSettings = wide && screenWidth >= 1560;
+    final effectiveSection =
+        splitSettings ? (activeSection ?? SettingsSection.connection) : activeSection;
+
+    String sectionTitle(SettingsSection? sec) => switch (sec) {
+          SettingsSection.connection => '连接与服务',
+          SettingsSection.gateway => 'MCP 网关',
+          SettingsSection.skills => '技能管理',
+          SettingsSection.notifications => '通知提醒',
+          SettingsSection.appearance => '外观与显示',
+          SettingsSection.about => '关于与更新',
+          null => '设置',
+        };
+
+    List<Widget> buildHubChildren({SettingsSection? selectedSection}) => [
+          if (!splitSettings)
             QingyaDisconnectBanner(
               connected: snapshot.connected,
               error: snapshot.error,
@@ -2249,37 +2202,145 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                   ref.read(statusRepositoryProvider.notifier).refresh(),
               onRetryLocalStart: () => unawaited(_restartDesktopMonitor()),
             ),
-            ...modeSwitchSection,
-            if (isLocalMode)
-              ...localServiceSection
-            else ...[
-              const QingyaSectionCaption('中心服务'),
-              connectionCard,
-              ...desktopMonitorSection,
+          const QingyaSectionCaption('服务与网关'),
+          QingyaGroupCard(
+            children: [
+              _SettingsHubEntryRow(
+                icon: Icons.dns_outlined,
+                accent: c.primary,
+                title: '连接与服务',
+                subtitle: connectionBrief,
+                selected: selectedSection == SettingsSection.connection,
+                showChevron: !splitSettings,
+                onTap: () => _openSection(SettingsSection.connection),
+              ),
+              Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+              _SettingsHubEntryRow(
+                icon: Icons.hub_outlined,
+                accent: c.done,
+                title: 'MCP 网关',
+                subtitle: gatewayBrief,
+                selected: selectedSection == SettingsSection.gateway,
+                showChevron: !splitSettings,
+                onTap: () => _openSection(SettingsSection.gateway),
+              ),
+              Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+              _SettingsHubEntryRow(
+                icon: Icons.auto_awesome_outlined,
+                accent: c.primary,
+                title: '技能管理',
+                subtitle: skillsBrief,
+                selected: selectedSection == SettingsSection.skills,
+                showChevron: !splitSettings,
+                onTap: () => _openSection(SettingsSection.skills),
+              ),
             ],
+          ),
+          const SizedBox(height: 18),
+          const QingyaSectionCaption('通用'),
+          QingyaGroupCard(
+            children: [
+              _SettingsHubEntryRow(
+                icon: Icons.notifications_none_rounded,
+                accent: c.working,
+                title: '通知提醒',
+                subtitle: notifyBrief,
+                selected: selectedSection == SettingsSection.notifications,
+                showChevron: !splitSettings,
+                onTap: () => _openSection(SettingsSection.notifications),
+              ),
+              Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+              _SettingsHubEntryRow(
+                icon: Icons.palette_outlined,
+                accent: c.agentOpencode,
+                title: '外观与显示',
+                subtitle: appearanceBrief,
+                selected: selectedSection == SettingsSection.appearance,
+                showChevron: !splitSettings,
+                onTap: () => _openSection(SettingsSection.appearance),
+              ),
+              Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+              _SettingsHubEntryRow(
+                icon: Icons.info_outline_rounded,
+                accent: c.agentPi,
+                title: '关于与更新',
+                subtitle: aboutBrief,
+                accentSubtitle: update.isDownloading || update.isReady,
+                selected: selectedSection == SettingsSection.about,
+                showChevron: !splitSettings,
+                onTap: () => _openSection(SettingsSection.about),
+              ),
+            ],
+          ),
+          if (settings.demoMode) ...[
+            const SizedBox(height: 18),
+            QingyaGroupCard(
+              children: [
+                _SettingsValueRow(
+                  icon: Icons.logout_rounded,
+                  label: '演示模式',
+                  value: '退出并连接真实服务',
+                  accentValue: true,
+                  onTap: () async {
+                    await save(settings.copyWith(demoMode: false));
+                    if (context.mounted) context.go('/welcome');
+                  },
+                ),
+              ],
+            ),
           ],
-        SettingsSection.gateway => const [
-            McpGatewaySettingsSection(),
-          ],
-        SettingsSection.skills => const [
-            SkillSettingsSection(),
-          ],
-        SettingsSection.notifications => [
-            notificationsCard,
-          ],
-        SettingsSection.appearance => [
-            const QingyaSectionCaption('界面外观'),
-            appearanceCard,
-            ...desktopIslandSection,
-          ],
-        SettingsSection.about => [
-            aboutCard,
-          ],
-      },
+        ];
+
+    List<Widget> buildSectionChildren(SettingsSection sec) => switch (sec) {
+          SettingsSection.connection => [
+              QingyaDisconnectBanner(
+                connected: snapshot.connected,
+                error: snapshot.error,
+                connection: activeConn,
+                onRetry: () =>
+                    ref.read(statusRepositoryProvider.notifier).refresh(),
+                onRetryLocalStart: () => unawaited(_restartDesktopMonitor()),
+              ),
+              ...modeSwitchSection,
+              if (isLocalMode)
+                ...localServiceSection
+              else ...[
+                const QingyaSectionCaption('中心服务'),
+                connectionCard,
+                ...desktopMonitorSection,
+              ],
+            ],
+          SettingsSection.gateway => const [
+              McpGatewaySettingsSection(),
+            ],
+          SettingsSection.skills => const [
+              SkillSettingsSection(),
+            ],
+          SettingsSection.notifications => [
+              notificationsCard,
+            ],
+          SettingsSection.appearance => [
+              const QingyaSectionCaption('界面外观'),
+              appearanceCard,
+              ...desktopIslandSection,
+            ],
+          SettingsSection.about => [
+              aboutCard,
+            ],
+        };
+
+    final listChildren = <Widget>[
+      if (activeSection == null)
+        ...buildHubChildren()
+      else
+        ...buildSectionChildren(activeSection),
     ];
 
-    final list = QingyaFadeSwitcher(
-      duration: const Duration(milliseconds: 180),
+    final list = QingyaSharedAxisSwitcher(
+      transitionType: SharedAxisTransitionType.horizontal,
+      reverse: _reverseSection,
+      duration: QingyaMotion.standard,
+      fillAvailableSpace: true,
       child: KeyedSubtree(
         key: ValueKey('settings-view-${activeSection?.name ?? 'hub'}'),
         child: QingyaScrollHost(
@@ -2299,14 +2360,184 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
       ),
     );
 
-    final showBackButton = activeSection != null || !wide;
-    final gatewayLoading = activeSection == SettingsSection.gateway &&
+    String sectionBrief(SettingsSection sec) => switch (sec) {
+          SettingsSection.connection => connectionBrief,
+          SettingsSection.gateway => gatewayBrief,
+          SettingsSection.skills => skillsBrief,
+          SettingsSection.notifications => notifyBrief,
+          SettingsSection.appearance => appearanceBrief,
+          SettingsSection.about => aboutBrief,
+        };
+
+    final hPad = qingyaHorizontalPadding(context);
+    Widget buildSplitBody(SettingsSection selected) => Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints:
+                const BoxConstraints(maxWidth: kQingyaSettingsSplitMaxWidth),
+            child: Padding(
+              padding: EdgeInsets.symmetric(horizontal: hPad),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SizedBox(
+                    width: screenWidth >= 2100 ? 252 : 232,
+                    child: QingyaScrollHost(
+                      builder: (context, navCtrl) => ListView(
+                        controller: navCtrl,
+                        physics: qingyaScrollPhysics(),
+                        padding: const EdgeInsets.fromLTRB(0, 24, 20, 32),
+                        children: [
+                          const _DesktopSettingsNavHeader('服务与网关'),
+                          _DesktopSettingsNavItem(
+                            icon: Icons.dns_outlined,
+                            activeIcon: Icons.dns_rounded,
+                            title: '连接与服务',
+                            selected: selected == SettingsSection.connection,
+                            onTap: () =>
+                                _openSection(SettingsSection.connection),
+                          ),
+                          _DesktopSettingsNavItem(
+                            icon: Icons.hub_outlined,
+                            activeIcon: Icons.hub_rounded,
+                            title: 'MCP 网关',
+                            selected: selected == SettingsSection.gateway,
+                            onTap: () => _openSection(SettingsSection.gateway),
+                          ),
+                          _DesktopSettingsNavItem(
+                            icon: Icons.auto_awesome_outlined,
+                            activeIcon: Icons.auto_awesome_rounded,
+                            title: '技能管理',
+                            selected: selected == SettingsSection.skills,
+                            onTap: () => _openSection(SettingsSection.skills),
+                          ),
+                          const SizedBox(height: 18),
+                          const _DesktopSettingsNavHeader('通用'),
+                          _DesktopSettingsNavItem(
+                            icon: Icons.notifications_none_rounded,
+                            activeIcon: Icons.notifications_rounded,
+                            title: '通知提醒',
+                            selected: selected == SettingsSection.notifications,
+                            onTap: () =>
+                                _openSection(SettingsSection.notifications),
+                          ),
+                          _DesktopSettingsNavItem(
+                            icon: Icons.palette_outlined,
+                            activeIcon: Icons.palette_rounded,
+                            title: '外观与显示',
+                            selected: selected == SettingsSection.appearance,
+                            onTap: () =>
+                                _openSection(SettingsSection.appearance),
+                          ),
+                          _DesktopSettingsNavItem(
+                            icon: Icons.info_outline_rounded,
+                            activeIcon: Icons.info_rounded,
+                            title: '关于与更新',
+                            selected: selected == SettingsSection.about,
+                            badgeDot: update.isDownloading || update.isReady,
+                            onTap: () => _openSection(SettingsSection.about),
+                          ),
+                          if (settings.demoMode) ...[
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 14,
+                              ),
+                              child: Divider(height: 1, color: c.divider),
+                            ),
+                            _DesktopSettingsNavItem(
+                              icon: Icons.logout_rounded,
+                              activeIcon: Icons.logout_rounded,
+                              title: '退出演示模式',
+                              selected: false,
+                              accentLabel: true,
+                              onTap: () async {
+                                await save(settings.copyWith(demoMode: false));
+                                if (context.mounted) context.go('/welcome');
+                              },
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                  VerticalDivider(
+                    width: 1,
+                    thickness: 1,
+                    color: c.hairline,
+                  ),
+                  Expanded(
+                    child: QingyaSharedAxisSwitcher(
+                      transitionType: SharedAxisTransitionType.vertical,
+                      reverse: _reverseSection,
+                      duration: QingyaMotion.standard,
+                      fillAvailableSpace: true,
+                      child: KeyedSubtree(
+                        key: ValueKey('settings-split-${selected.name}'),
+                        child: QingyaScrollHost(
+                          builder: (context, detailCtrl) => ListView(
+                            controller: detailCtrl,
+                            physics: qingyaScrollPhysics(),
+                            cacheExtent: kQingyaScrollCacheExtent,
+                            padding: const EdgeInsets.fromLTRB(36, 24, 0, 40),
+                            children: [
+                              Align(
+                                alignment: Alignment.topLeft,
+                                child: ConstrainedBox(
+                                  constraints:
+                                      const BoxConstraints(maxWidth: 960),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      Text(
+                                        sectionTitle(selected),
+                                        style: TextStyle(
+                                          fontSize: 20,
+                                          fontWeight: FontWeight.w700,
+                                          color: c.textPrimary,
+                                          letterSpacing: -0.35,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        sectionBrief(selected),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          color: c.textTertiary,
+                                          fontFeatures: kTabularFigures,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 20),
+                                      ...buildSectionChildren(selected),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+    final showBackButton = !splitSettings && (activeSection != null || !wide);
+    final gatewayLoading = effectiveSection == SettingsSection.gateway &&
         (mcpState.loading || mcpState.busyHint != null);
-    final skillsLoading = activeSection == SettingsSection.skills &&
+    final skillsLoading = effectiveSection == SettingsSection.skills &&
         (skillState.loading || skillState.busyHint != null);
 
     return PopScope(
-      canPop: activeSection == null || (!wide && widget.section != null),
+      canPop: splitSettings ||
+          activeSection == null ||
+          (!wide && widget.section != null),
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _handleBack(wide);
       },
@@ -2315,8 +2546,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
         body: Column(
           children: [
             QingyaGlassHeader(
-              title: pageTitle,
-              maxWidth: 760,
+              title: splitSettings ? '设置' : pageTitle,
+              maxWidth: splitSettings ? kQingyaSettingsSplitMaxWidth : 760,
               loading: gatewayLoading || skillsLoading,
               leading: showBackButton
                   ? QingyaHeaderIconButton(
@@ -2326,7 +2557,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                     )
                   : null,
               actions: [
-                if (activeSection == SettingsSection.gateway && wide)
+                if (effectiveSection == SettingsSection.gateway && wide)
                   QingyaHeaderIconButton(
                     icon: Icons.refresh_rounded,
                     tooltip: '刷新网关配置',
@@ -2337,7 +2568,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                           .refreshAll(),
                     ),
                   ),
-                if (activeSection == SettingsSection.skills && wide)
+                if (effectiveSection == SettingsSection.skills && wide)
                   QingyaHeaderIconButton(
                     icon: Icons.refresh_rounded,
                     tooltip: '刷新技能设置',
@@ -2351,17 +2582,161 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
               ],
             ),
             Expanded(
-              child: wide
-                  ? Align(
-                      alignment: Alignment.topCenter,
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 760),
-                        child: list,
-                      ),
-                    )
-                  : list,
+              child: splitSettings && effectiveSection != null
+                  ? buildSplitBody(effectiveSection)
+                  : (wide
+                      ? Align(
+                          alignment: Alignment.topCenter,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 760),
+                            child: list,
+                          ),
+                        )
+                      : list),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 桌面超大屏设置左侧无边框极简分组标题（与主侧栏视觉体系 1:1 统一）。
+class _DesktopSettingsNavHeader extends StatelessWidget {
+  const _DesktopSettingsNavHeader(this.title);
+
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+      child: Text(
+        title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          color: c.textTertiary,
+          letterSpacing: 0.35,
+        ),
+      ),
+    );
+  }
+}
+
+/// 桌面超大屏设置左侧极简导航项：无厚重卡片外框、无高饱和色块，仅克制中性选中胶囊与细色竖标。
+class _DesktopSettingsNavItem extends StatelessWidget {
+  const _DesktopSettingsNavItem({
+    required this.icon,
+    required this.activeIcon,
+    required this.title,
+    required this.selected,
+    required this.onTap,
+    this.badgeDot = false,
+    this.accentLabel = false,
+  });
+
+  final IconData icon;
+  final IconData activeIcon;
+  final String title;
+  final bool selected;
+  final VoidCallback onTap;
+  final bool badgeDot;
+  final bool accentLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final fg = accentLabel
+        ? c.primary
+        : (selected ? c.textPrimary : c.textSecondary);
+    final iconColor = accentLabel
+        ? c.primary
+        : (selected ? c.textPrimary : c.textTertiary);
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        curve: Curves.easeOutCubic,
+        decoration: BoxDecoration(
+          color: selected
+              ? (c.isDark ? c.surfaceSubtle : c.card)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          border: Border.all(
+            color: selected
+                ? (c.isDark
+                    ? c.hairline.withValues(alpha: 0.9)
+                    : c.hairline)
+                : Colors.transparent,
+            width: 0.85,
+          ),
+          boxShadow: selected && !c.isDark ? c.cardShadow : null,
+        ),
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            hoverColor: c.surfaceSubtle.withValues(alpha: 0.55),
+            onTap: onTap,
+            child: SizedBox(
+              height: 38,
+              child: Row(
+                children: [
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 140),
+                    width: 2.5,
+                    height: selected ? 14 : 0,
+                    margin: const EdgeInsets.only(left: 2),
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? c.primary.withValues(alpha: 0.88)
+                          : Colors.transparent,
+                      borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                    ),
+                  ),
+                  const SizedBox(width: 9.5),
+                  Icon(
+                    selected ? activeIcon : icon,
+                    size: 17,
+                    color: iconColor,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight:
+                            selected ? FontWeight.w600 : FontWeight.w500,
+                        color: fg,
+                        letterSpacing: -0.1,
+                      ),
+                    ),
+                  ),
+                  if (badgeDot) ...[
+                    const SizedBox(width: 8),
+                    Container(
+                      width: 6,
+                      height: 6,
+                      margin: const EdgeInsets.only(right: 10),
+                      decoration: BoxDecoration(
+                        color: c.primary,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ] else
+                    const SizedBox(width: 10),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -2377,6 +2752,8 @@ class _SettingsHubEntryRow extends StatelessWidget {
     required this.subtitle,
     required this.onTap,
     this.accentSubtitle = false,
+    this.selected = false,
+    this.showChevron = true,
   });
 
   final IconData icon;
@@ -2385,66 +2762,91 @@ class _SettingsHubEntryRow extends StatelessWidget {
   final String subtitle;
   final VoidCallback onTap;
   final bool accentSubtitle;
+  final bool selected;
+  final bool showChevron;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    return InkWell(
-      onTap: onTap,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 62),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          child: Row(
-            children: [
-              Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: accent.withValues(alpha: c.isDark ? 0.18 : 0.12),
-                  borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                ),
-                child: Icon(icon, size: 18, color: accent),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w600,
-                        color: c.textPrimary,
-                      ),
+    return Material(
+      color: selected
+          ? c.primarySoft.withValues(alpha: c.isDark ? 0.42 : 0.62)
+          : Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 62),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Row(
+              children: [
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: accent.withValues(
+                      alpha: selected
+                          ? (c.isDark ? 0.28 : 0.18)
+                          : (c.isDark ? 0.18 : 0.12),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight:
-                            accentSubtitle ? FontWeight.w600 : FontWeight.w400,
-                        color: accentSubtitle ? c.primary : c.textTertiary,
-                        fontFeatures: kTabularFigures,
-                      ),
-                    ),
-                  ],
+                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                  ),
+                  child: Icon(icon, size: 18, color: accent),
                 ),
-              ),
-              const SizedBox(width: 8),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 18,
-                color: c.textTertiary,
-              ),
-            ],
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight:
+                              selected ? FontWeight.w700 : FontWeight.w600,
+                          color: selected ? c.primary : c.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: accentSubtitle
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                          color: accentSubtitle ? c.primary : c.textTertiary,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (showChevron) ...[
+                  const SizedBox(width: 8),
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: c.textTertiary,
+                  ),
+                ] else if (selected) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: c.primary,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ],
+              ],
+            ),
           ),
         ),
       ),

@@ -15,6 +15,7 @@ import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
 import '../../domain/sprout_growth.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/charts/device_activity_strip.dart';
@@ -157,8 +158,17 @@ class _HomePageState extends ConsumerState<HomePage> {
   Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final viewport = viewportOf(context);
-    final wide = viewport != QingyaViewport.compact;
-    final expanded = viewport == QingyaViewport.expanded;
+    final wide = viewport.isWide;
+    final expanded = viewport.isExpanded;
+    final ultraWide = viewport.isUltraWide;
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final hPad = qingyaHorizontalPadding(context);
+    final heroRowHeight = ultraWide
+        ? ((screenHeight - 280) * 0.50).clamp(400.0, 520.0)
+        : 380.0;
+    final bottomRowHeight = ultraWide
+        ? ((screenHeight - 280) * 0.46).clamp(360.0, 480.0)
+        : 332.0;
 
     final conn = ref.watch(activeConnectionProvider);
     final status = ref.watch(statusRepositoryProvider);
@@ -409,7 +419,12 @@ class _HomePageState extends ConsumerState<HomePage> {
                         return Stack(
                           alignment: Alignment.centerLeft,
                           children: [
-                            Container(
+                            AnimatedContainer(
+                              duration: QingyaMotion.duration(
+                                context,
+                                QingyaMotion.progress,
+                              ),
+                              curve: QingyaMotion.enterCurve,
                               width: barW,
                               height: 36,
                               decoration: BoxDecoration(
@@ -499,7 +514,7 @@ class _HomePageState extends ConsumerState<HomePage> {
                 alignment: Alignment.topCenter,
                 child: SingleChildScrollView(
                   physics: const BouncingScrollPhysics(),
-                  child: buildAgentShareList(maxItems: 8),
+                  child: buildAgentShareList(maxItems: ultraWide ? 12 : 8),
                 ),
               )
             : buildAgentShareList(maxItems: 6);
@@ -554,7 +569,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     Widget recentActivityCard({bool expandChild = false}) => RecentSessionsCard(
           liveSessions: activeSessions,
           historyItems: sessionHistory.items,
-          maxItems: wide ? 8 : 6,
+          maxItems: ultraWide ? 14 : (wide ? 8 : 6),
           expandChild: expandChild,
           onTapSession: (item) => _openRecentSession(context, item),
           onViewAll: () => context.go('/sessions'),
@@ -565,9 +580,9 @@ class _HomePageState extends ConsumerState<HomePage> {
       physics: qingyaScrollPhysics(alwaysScrollable: true),
       cacheExtent: kQingyaScrollCacheExtent,
       padding: EdgeInsets.fromLTRB(
-        wide ? 24 : 16,
+        hPad,
         16,
-        wide ? 24 : 16,
+        hPad,
         wide ? 32 : kFloatingDockClearance,
       ),
       children: [
@@ -611,13 +626,10 @@ class _HomePageState extends ConsumerState<HomePage> {
                     ),
                     child: Row(
                       children: [
-                        Container(
-                          width: 8,
-                          height: 8,
-                          decoration: BoxDecoration(
-                            color: c.confirm,
-                            shape: BoxShape.circle,
-                          ),
+                        QingyaBreathingDot(
+                          color: c.confirm,
+                          size: 8,
+                          breathing: true,
                         ),
                         const SizedBox(width: 10),
                         Expanded(
@@ -647,123 +659,133 @@ class _HomePageState extends ConsumerState<HomePage> {
           ),
           const SizedBox(height: 16),
         ],
-        statTiles,
+        QingyaEntrance(index: 0, child: statTiles),
         SizedBox(height: wide ? 18 : 14),
         if (expanded) ...[
-          SizedBox(
-            height: 380,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Expanded(
-                  flex: 8,
-                  child: RepaintBoundary(child: trendCard(expandHeight: true)),
-                ),
-                const SizedBox(width: 18),
-                Expanded(
-                  flex: 4,
-                  child: RepaintBoundary(
-                    child: agentDistributionCard(expandChild: true),
+          QingyaEntrance(
+            index: 1,
+            child: SizedBox(
+              height: heroRowHeight,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    flex: ultraWide ? 9 : 8,
+                    child: RepaintBoundary(child: trendCard(expandHeight: true)),
                   ),
-                ),
-              ],
+                  SizedBox(width: ultraWide ? 20 : 18),
+                  Expanded(
+                    flex: 4,
+                    child: RepaintBoundary(
+                      child: agentDistributionCard(expandChild: true),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
-          const SizedBox(height: 18),
-          SizedBox(
-            height: 332,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Expanded(
-                  flex: 6,
-                  child: RepaintBoundary(
-                    child: deviceActivityCard(expandChild: true),
+          SizedBox(height: ultraWide ? 20 : 18),
+          QingyaEntrance(
+            index: 2,
+            child: SizedBox(
+              height: bottomRowHeight,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    flex: ultraWide ? 5 : 6,
+                    child: RepaintBoundary(
+                      child: deviceActivityCard(expandChild: true),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 18),
-                Expanded(
-                  flex: 6,
-                  child: RepaintBoundary(
-                    child: recentActivityCard(expandChild: true),
+                  SizedBox(width: ultraWide ? 20 : 18),
+                  Expanded(
+                    flex: ultraWide ? 7 : 6,
+                    child: RepaintBoundary(
+                      child: recentActivityCard(expandChild: true),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ] else if (wide) ...[
-          RepaintBoundary(child: trendCard(height: 224)),
+          QingyaEntrance(index: 1, child: RepaintBoundary(child: trendCard(height: 224))),
           const SizedBox(height: 16),
-          RepaintBoundary(child: agentDistributionCard()),
+          QingyaEntrance(index: 2, child: RepaintBoundary(child: agentDistributionCard())),
           const SizedBox(height: 16),
-          RepaintBoundary(child: deviceActivityCard()),
+          QingyaEntrance(index: 3, child: RepaintBoundary(child: deviceActivityCard())),
           const SizedBox(height: 16),
-          RepaintBoundary(child: recentActivityCard()),
+          QingyaEntrance(index: 4, child: RepaintBoundary(child: recentActivityCard())),
         ] else ...[
-          DashboardCard(
-            title: _mobileChartTab == 0 ? '今日渠道' : '今日趋势',
-            trailing: SegmentedToggle<int>(
-              compact: true,
-              value: _mobileChartTab,
-              options: const [(0, '渠道'), (1, '趋势')],
-              onChanged: (v) => setState(() => _mobileChartTab = v),
-            ),
-            child: AnimatedSize(
-              duration: const Duration(milliseconds: 220),
-              curve: Curves.easeOutCubic,
-              alignment: Alignment.topCenter,
-              child: QingyaFadeSwitcher(
-                child: _mobileChartTab == 0
-                    ? KeyedSubtree(
-                        key: const ValueKey('channels'),
-                        child: SizedBox(
-                          width: double.infinity,
-                          child: isTodayLoading
-                              ? const QingyaChannelBarsSkeleton(itemCount: 4)
-                              : (sortedAgentGroups.isEmpty ||
-                                      totalAgentUsage <= 0
-                                  ? const Padding(
-                                      padding:
-                                          EdgeInsets.symmetric(vertical: 20),
-                                      child: EmptyState(
-                                        compact: true,
-                                        icon: Icons.hub_outlined,
-                                        title: '今日暂无用量',
-                                      ),
-                                    )
-                                  : buildAgentShareList(maxItems: 5)),
-                        ),
-                      )
-                    : KeyedSubtree(
-                        key: const ValueKey('trend'),
-                        child: SizedBox(
-                          width: double.infinity,
-                          height: 184,
-                          child: isTodayLoading
-                              ? const QingyaChartSkeleton(height: 184)
-                              : Center(
-                                  child: MiniTrendChart(
-                                    labels: [
-                                      for (final p in trendPoints) p.label,
-                                    ],
-                                    values: [
-                                      for (final p in trendPoints)
-                                        p.metrics.realUsage.toDouble(),
-                                    ],
-                                    valueFormatter: (v) =>
-                                        formatTokens(v.round(), empty: '0'),
-                                    height: 176,
+          QingyaEntrance(
+            index: 1,
+            child: DashboardCard(
+              title: _mobileChartTab == 0 ? '今日渠道' : '今日趋势',
+              trailing: SegmentedToggle<int>(
+                compact: true,
+                value: _mobileChartTab,
+                options: const [(0, '渠道'), (1, '趋势')],
+                onChanged: (v) => setState(() => _mobileChartTab = v),
+              ),
+              child: AnimatedSize(
+                duration: QingyaMotion.duration(context, QingyaMotion.standard),
+                curve: QingyaMotion.enterCurve,
+                alignment: Alignment.topCenter,
+                child: QingyaSharedAxisSwitcher(
+                  reverse: _mobileChartTab == 0,
+                  child: _mobileChartTab == 0
+                      ? KeyedSubtree(
+                          key: const ValueKey('channels'),
+                          child: SizedBox(
+                            width: double.infinity,
+                            child: isTodayLoading
+                                ? const QingyaChannelBarsSkeleton(itemCount: 4)
+                                : (sortedAgentGroups.isEmpty ||
+                                        totalAgentUsage <= 0
+                                    ? const Padding(
+                                        padding:
+                                            EdgeInsets.symmetric(vertical: 20),
+                                        child: EmptyState(
+                                          compact: true,
+                                          icon: Icons.hub_outlined,
+                                          title: '今日暂无用量',
+                                        ),
+                                      )
+                                    : buildAgentShareList(maxItems: 5)),
+                          ),
+                        )
+                      : KeyedSubtree(
+                          key: const ValueKey('trend'),
+                          child: SizedBox(
+                            width: double.infinity,
+                            height: 184,
+                            child: isTodayLoading
+                                ? const QingyaChartSkeleton(height: 184)
+                                : Center(
+                                    child: MiniTrendChart(
+                                      labels: [
+                                        for (final p in trendPoints) p.label,
+                                      ],
+                                      values: [
+                                        for (final p in trendPoints)
+                                          p.metrics.realUsage.toDouble(),
+                                      ],
+                                      valueFormatter: (v) =>
+                                          formatTokens(v.round(), empty: '0'),
+                                      height: 176,
+                                    ),
                                   ),
-                                ),
+                          ),
                         ),
-                      ),
+                ),
               ),
             ),
           ),
           const SizedBox(height: 14),
-          deviceActivityCard(),
+          QingyaEntrance(index: 2, child: deviceActivityCard()),
           const SizedBox(height: 14),
-          recentActivityCard(),
+          QingyaEntrance(index: 3, child: recentActivityCard()),
         ],
                   ],
                 ),
@@ -775,7 +797,7 @@ class _HomePageState extends ConsumerState<HomePage> {
         ? Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1360),
+              constraints: const BoxConstraints(maxWidth: kQingyaFluidMaxWidth),
               child: listContent,
             ),
           )

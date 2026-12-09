@@ -10,6 +10,7 @@ import '../../data/repo/usage_events_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/charts/token_composition_bar.dart';
@@ -360,8 +361,9 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
     final c = context.qingya;
     final width = MediaQuery.sizeOf(context).width;
     final viewport = viewportOf(context);
-    final wide = viewport != QingyaViewport.compact;
-    final expanded = viewport == QingyaViewport.expanded;
+    final wide = viewport.isWide;
+    final expanded = viewport.isExpanded;
+    final ultraWide = viewport.isUltraWide;
 
     ref.listen<String>(
       usageEventsRepositoryProvider.select((s) => s.query.query),
@@ -532,7 +534,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
         modelValue.isNotEmpty ||
         q.hasCustomDate;
 
-    final hPad = wide ? 24.0 : 16.0;
+    final hPad = qingyaHorizontalPadding(context);
     final topPad = wide ? 16.0 : 12.0;
 
     final listContent = CustomScrollView(
@@ -831,14 +833,14 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                         ),
                         child: Row(
                           children: [
-                            const SizedBox(
-                              width: 88,
-                              child: _TableHeadCell(label: '时间'),
+                            SizedBox(
+                              width: ultraWide ? 96 : 88,
+                              child: const _TableHeadCell(label: '时间'),
                             ),
                             const SizedBox(width: 10),
-                            const SizedBox(
-                              width: 134,
-                              child: _TableHeadCell(label: '渠道 / 设备'),
+                            SizedBox(
+                              width: ultraWide ? 164 : 134,
+                              child: const _TableHeadCell(label: '渠道 / 设备'),
                             ),
                             const SizedBox(width: 10),
                             const Expanded(
@@ -851,23 +853,36 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                               child: _TableHeadCell(label: '会话'),
                             ),
                             const SizedBox(width: 10),
-                            const SizedBox(
-                              width: 118,
-                              child: _TableHeadCell(
+                            SizedBox(
+                              width: ultraWide ? 146 : 118,
+                              child: const _TableHeadCell(
                                 label: '输入 / 上下文',
                                 alignEnd: true,
                               ),
                             ),
+                            if (ultraWide) ...[
+                              const SizedBox(width: 10),
+                              const SizedBox(
+                                width: 96,
+                                child: _TableHeadCell(
+                                  label: '总消耗',
+                                  alignEnd: true,
+                                ),
+                              ),
+                            ],
                             const SizedBox(width: 10),
-                            const SizedBox(
-                              width: 86,
-                              child: _TableHeadCell(label: '缓存', alignEnd: true),
+                            SizedBox(
+                              width: ultraWide ? 112 : 86,
+                              child: const _TableHeadCell(
+                                label: '缓存',
+                                alignEnd: true,
+                              ),
                             ),
                             if (showTtftCol) ...[
                               const SizedBox(width: 10),
-                              const SizedBox(
-                                width: 62,
-                                child: _TableHeadCell(
+                              SizedBox(
+                                width: ultraWide ? 74 : 62,
+                                child: const _TableHeadCell(
                                   label: '首字',
                                   alignEnd: true,
                                 ),
@@ -875,23 +890,29 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                             ],
                             if (showTpsCol) ...[
                               const SizedBox(width: 10),
-                              const SizedBox(
-                                width: 82,
-                                child: _TableHeadCell(
+                              SizedBox(
+                                width: ultraWide ? 96 : 82,
+                                child: const _TableHeadCell(
                                   label: '速度',
                                   alignEnd: true,
                                 ),
                               ),
                             ],
                             const SizedBox(width: 10),
-                            const SizedBox(
-                              width: 62,
-                              child: _TableHeadCell(label: '耗时', alignEnd: true),
+                            SizedBox(
+                              width: ultraWide ? 76 : 62,
+                              child: const _TableHeadCell(
+                                label: '耗时',
+                                alignEnd: true,
+                              ),
                             ),
                             const SizedBox(width: 10),
-                            const SizedBox(
-                              width: 74,
-                              child: _TableHeadCell(label: '费用', alignEnd: true),
+                            SizedBox(
+                              width: ultraWide ? 88 : 74,
+                              child: const _TableHeadCell(
+                                label: '费用',
+                                alignEnd: true,
+                              ),
                             ),
                           ],
                         ),
@@ -901,11 +922,18 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                       itemCount: state.items.length,
                       itemBuilder: (context, i) {
                         final item = state.items[i];
-                        final row = _RecordTableRow(
-                          item: item,
-                          showTtftCol: showTtftCol,
-                          showTpsCol: showTpsCol,
-                          onTap: () => _openRecordDetail(item),
+                        final row = QingyaEntrance(
+                          key: ValueKey(
+                            'rec-${q.range.name}-${q.machineId}-${q.agent}-${item.dedupeKey}',
+                          ),
+                          index: i,
+                          child: _RecordTableRow(
+                            item: item,
+                            showTtftCol: showTtftCol,
+                            showTpsCol: showTpsCol,
+                            ultraWide: ultraWide,
+                            onTap: () => _openRecordDetail(item),
+                          ),
                         );
                         final rowKey = ValueKey(item.dedupeKey);
                         if (i == 0) {
@@ -992,7 +1020,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
         ? Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1360),
+              constraints: const BoxConstraints(maxWidth: kQingyaFluidMaxWidth),
               child: listContent,
             ),
           )
@@ -1144,12 +1172,14 @@ class _RecordTableRow extends StatelessWidget {
     required this.item,
     required this.showTtftCol,
     required this.showTpsCol,
+    this.ultraWide = false,
     required this.onTap,
   });
 
   final UsageEventItem item;
   final bool showTtftCol;
   final bool showTpsCol;
+  final bool ultraWide;
   final VoidCallback onTap;
 
   @override
@@ -1174,7 +1204,7 @@ class _RecordTableRow extends StatelessWidget {
           child: Row(
             children: [
               SizedBox(
-                width: 88,
+                width: ultraWide ? 96 : 88,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -1200,7 +1230,7 @@ class _RecordTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 134,
+                width: ultraWide ? 164 : 134,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -1291,7 +1321,7 @@ class _RecordTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 118,
+                width: ultraWide ? 146 : 118,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
@@ -1332,9 +1362,44 @@ class _RecordTableRow extends StatelessWidget {
                   ],
                 ),
               ),
+              if (ultraWide) ...[
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 96,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Text(
+                        formatTokens(item.realUsage, empty: '0'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: kTabularFigures,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      if (item.cacheWriteTokens > 0) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          '写 ${formatTokens(item.cacheWriteTokens, empty: '0')}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontFeatures: kTabularFigures,
+                            color: c.textTertiary,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
               const SizedBox(width: 10),
               SizedBox(
-                width: 86,
+                width: ultraWide ? 112 : 86,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
@@ -1379,7 +1444,7 @@ class _RecordTableRow extends StatelessWidget {
               if (showTtftCol) ...[
                 const SizedBox(width: 10),
                 SizedBox(
-                  width: 62,
+                  width: ultraWide ? 74 : 62,
                   child: Text(
                     formatTtftMs(item.ttftMs),
                     textAlign: TextAlign.end,
@@ -1397,7 +1462,7 @@ class _RecordTableRow extends StatelessWidget {
               if (showTpsCol) ...[
                 const SizedBox(width: 10),
                 SizedBox(
-                  width: 82,
+                  width: ultraWide ? 96 : 82,
                   child: Text(
                     formatTps(item.tps),
                     textAlign: TextAlign.end,
@@ -1416,7 +1481,7 @@ class _RecordTableRow extends StatelessWidget {
               ],
               const SizedBox(width: 10),
               SizedBox(
-                width: 62,
+                width: ultraWide ? 76 : 62,
                 child: Text(
                   formatDurationMs(item.durationMs, empty: '--'),
                   textAlign: TextAlign.end,
@@ -1431,7 +1496,7 @@ class _RecordTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 74,
+                width: ultraWide ? 88 : 74,
                 child: Text(
                   formatUsd(item.estimatedCostUsd, priced: item.priced),
                   textAlign: TextAlign.end,

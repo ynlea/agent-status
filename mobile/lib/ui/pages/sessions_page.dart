@@ -10,6 +10,7 @@ import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
@@ -418,8 +419,9 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
     final showControls = activeTotal > 0 || hasAnyFilter;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final inlineStatusInHeader = wide && screenWidth >= 1180;
-    final desktopSearchWidth =
-        (inlineStatusInHeader && screenWidth < 1300) ? 168.0 : 210.0;
+    final desktopSearchWidth = screenWidth >= 1680
+        ? 280.0
+        : ((inlineStatusInHeader && screenWidth < 1300) ? 168.0 : 210.0);
 
     final statusSegment = _SessionStatusSegment(
       value: _statusFilter,
@@ -437,18 +439,24 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
       onSelected: (next) => setState(() => _sort = next),
     );
 
+    final hPad = qingyaHorizontalPadding(context);
     final listPadding = EdgeInsets.fromLTRB(
-      wide ? 24 : 16,
+      hPad,
       wide ? 16 : 12,
-      wide ? 24 : 16,
+      hPad,
       wide ? 32 : kFloatingDockClearance,
     );
 
     final listContent = LayoutBuilder(
       builder: (context, constraints) {
-        final contentWidth =
-            (constraints.maxWidth - listPadding.horizontal).clamp(0.0, 1360.0);
-        final cols = contentWidth >= 1040 ? 3 : (contentWidth >= 660 ? 2 : 1);
+        final contentWidth = (constraints.maxWidth - listPadding.horizontal)
+            .clamp(0.0, kQingyaFluidMaxWidth);
+        final cols = qingyaGridColumns(
+          contentWidth,
+          minCardWidth: 330,
+          maxColumns: 5,
+          gap: 12,
+        );
         final rowCount = cols == 1
             ? filtered.length
             : (filtered.length + cols - 1) ~/ cols;
@@ -623,20 +631,45 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                           ],
                         ),
                         const SizedBox(height: 10),
-                        for (var i = 0; i < recentHistory.length; i++) ...[
-                          if (i > 0) const SizedBox(height: 10),
-                          _HistorySessionCard(
-                            item: recentHistory[i],
-                            onTap: () => _openSessionById(
-                              machineId: recentHistory[i].machineId,
-                              agent: recentHistory[i].agent,
-                              sessionId: recentHistory[i].sessionId,
-                              title: recentHistory[i].title.isNotEmpty
-                                  ? recentHistory[i].title
-                                  : recentHistory[i].sessionId,
+                        if (cols >= 2 && recentHistory.length > 1)
+                          IntrinsicHeight(
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                for (var i = 0; i < recentHistory.length; i++) ...[
+                                  if (i > 0) const SizedBox(width: 12),
+                                  Expanded(
+                                    child: _HistorySessionCard(
+                                      item: recentHistory[i],
+                                      onTap: () => _openSessionById(
+                                        machineId: recentHistory[i].machineId,
+                                        agent: recentHistory[i].agent,
+                                        sessionId: recentHistory[i].sessionId,
+                                        title: recentHistory[i].title.isNotEmpty
+                                            ? recentHistory[i].title
+                                            : recentHistory[i].sessionId,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
-                          ),
-                        ],
+                          )
+                        else
+                          for (var i = 0; i < recentHistory.length; i++) ...[
+                            if (i > 0) const SizedBox(height: 10),
+                            _HistorySessionCard(
+                              item: recentHistory[i],
+                              onTap: () => _openSessionById(
+                                machineId: recentHistory[i].machineId,
+                                agent: recentHistory[i].agent,
+                                sessionId: recentHistory[i].sessionId,
+                                title: recentHistory[i].title.isNotEmpty
+                                    ? recentHistory[i].title
+                                    : recentHistory[i].sessionId,
+                              ),
+                            ),
+                          ],
                       ],
                     ],
                   ),
@@ -653,20 +686,24 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                 sliver: SliverList.builder(
                   itemCount: rowCount,
                   itemBuilder: (context, rowIdx) {
+                    final filterSig =
+                        '${_statusFilter.name}|$_agentFilter|$_machineFilter|$_includeIdle|${_sort.name}|${_query.trim().isNotEmpty}';
                     if (cols == 1) {
                       final s = filtered[rowIdx];
+                      final cardKey =
+                          '${s.machineId}|${s.agent}|${s.sessionId}';
                       return Padding(
                         padding: EdgeInsets.only(top: rowIdx == 0 ? 0 : 10),
-                        child: SessionCard(
-                          key: ValueKey(
-                            '${s.machineId}|${s.agent}|${s.sessionId}',
+                        child: QingyaEntrance(
+                          key: ValueKey('session-in-$filterSig-$cardKey'),
+                          index: rowIdx,
+                          child: SessionCard(
+                            key: ValueKey(cardKey),
+                            session: s,
+                            compact: !wide,
+                            subagentCount: childCountByParent[cardKey] ?? 0,
+                            onTap: () => _openSession(s),
                           ),
-                          session: s,
-                          compact: !wide,
-                          subagentCount: childCountByParent[
-                                  '${s.machineId}|${s.agent}|${s.sessionId}'] ??
-                              0,
-                          onTap: () => _openSession(s),
                         ),
                       );
                     }
@@ -681,17 +718,25 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                               if (col > 0) const SizedBox(width: 12),
                               Expanded(
                                 child: start + col < filtered.length
-                                    ? SessionCard(
-                                        key: ValueKey(
-                                          '${filtered[start + col].machineId}|${filtered[start + col].agent}|${filtered[start + col].sessionId}',
-                                        ),
-                                        session: filtered[start + col],
-                                        subagentCount: childCountByParent[
-                                                '${filtered[start + col].machineId}|${filtered[start + col].agent}|${filtered[start + col].sessionId}'] ??
-                                            0,
-                                        onTap: () =>
-                                            _openSession(filtered[start + col]),
-                                      )
+                                    ? () {
+                                        final item = filtered[start + col];
+                                        final cardKey =
+                                            '${item.machineId}|${item.agent}|${item.sessionId}';
+                                        return QingyaEntrance(
+                                          key: ValueKey(
+                                            'session-in-$filterSig-$cardKey',
+                                          ),
+                                          index: start + col,
+                                          child: SessionCard(
+                                            key: ValueKey(cardKey),
+                                            session: item,
+                                            subagentCount:
+                                                childCountByParent[cardKey] ??
+                                                    0,
+                                            onTap: () => _openSession(item),
+                                          ),
+                                        );
+                                      }()
                                     : const SizedBox.shrink(),
                               ),
                             ],
@@ -711,7 +756,7 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
         ? Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1360),
+              constraints: const BoxConstraints(maxWidth: kQingyaFluidMaxWidth),
               child: listContent,
             ),
           )
@@ -1089,7 +1134,8 @@ class _SessionHistoryListPageState
     final c = context.qingya;
     final width = MediaQuery.sizeOf(context).width;
     final wide = isWideLayout(context);
-    // 安全断点：仅在足够宽裕时展示 8 列桌面数据表，中等宽度自动切精致卡片
+    final ultraWide = isUltraWideLayout(context);
+    // 安全断点：仅在足够宽裕时展示桌面数据表，中等宽度自动切精致卡片
     final useTable = width >= 1150;
 
     ref.watch(statusRepositoryProvider.select((s) => s.machineNamesSignature));
@@ -1135,7 +1181,10 @@ class _SessionHistoryListPageState
       );
     }
 
-    final hPad = wide ? 24.0 : 16.0;
+    final historyFilterKey =
+        '${hq.range.name}|${hq.customFrom ?? ''}|${hq.customTo ?? ''}|${hq.agent}|$validMachine|${hq.sort}|${hq.rollupSubagents}|${hq.query}';
+
+    final hPad = qingyaHorizontalPadding(context);
     final listContent = CustomScrollView(
       controller: _scrollCtrl,
       physics: qingyaScrollPhysics(alwaysScrollable: true),
@@ -1374,18 +1423,36 @@ class _SessionHistoryListPageState
                               child: _TableHeadCell(label: '会话与项目'),
                             ),
                             const SizedBox(width: 10),
-                            const SizedBox(
-                              width: 110,
-                              child: _TableHeadCell(label: '设备'),
-                            ),
-                            const SizedBox(width: 10),
-                            const SizedBox(
-                              width: 136,
-                              child: _TableHeadCell(label: '模型'),
+                            SizedBox(
+                              width: ultraWide ? 140 : 110,
+                              child: const _TableHeadCell(label: '设备'),
                             ),
                             const SizedBox(width: 10),
                             SizedBox(
-                              width: 68,
+                              width: ultraWide ? 210 : 136,
+                              child: const _TableHeadCell(label: '模型'),
+                            ),
+                            if (ultraWide) ...[
+                              const SizedBox(width: 10),
+                              const SizedBox(
+                                width: 62,
+                                child: _TableHeadCell(
+                                  label: '轮次',
+                                  alignEnd: true,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              const SizedBox(
+                                width: 82,
+                                child: _TableHeadCell(
+                                  label: '缓存',
+                                  alignEnd: true,
+                                ),
+                              ),
+                            ],
+                            const SizedBox(width: 10),
+                            SizedBox(
+                              width: ultraWide ? 82 : 68,
                               child: _TableHeadCell(
                                 label: '耗时',
                                 alignEnd: true,
@@ -1395,7 +1462,7 @@ class _SessionHistoryListPageState
                             ),
                             const SizedBox(width: 10),
                             SizedBox(
-                              width: 80,
+                              width: ultraWide ? 96 : 80,
                               child: _TableHeadCell(
                                 label: '速度',
                                 alignEnd: true,
@@ -1405,7 +1472,7 @@ class _SessionHistoryListPageState
                             ),
                             const SizedBox(width: 10),
                             SizedBox(
-                              width: 82,
+                              width: ultraWide ? 98 : 82,
                               child: _TableHeadCell(
                                 label: '用量',
                                 alignEnd: true,
@@ -1415,7 +1482,7 @@ class _SessionHistoryListPageState
                             ),
                             const SizedBox(width: 10),
                             SizedBox(
-                              width: 72,
+                              width: ultraWide ? 86 : 72,
                               child: _TableHeadCell(
                                 label: '费用',
                                 alignEnd: true,
@@ -1425,7 +1492,7 @@ class _SessionHistoryListPageState
                             ),
                             const SizedBox(width: 10),
                             SizedBox(
-                              width: 80,
+                              width: ultraWide ? 94 : 80,
                               child: _TableHeadCell(
                                 label: '时间',
                                 alignEnd: true,
@@ -1443,22 +1510,32 @@ class _SessionHistoryListPageState
                         final item = hist.items[i];
                         final row = _HistoryTableRow(
                           item: item,
+                          ultraWide: ultraWide,
                           onTap: () => _openSession(item),
                         );
                         final rowKey = ValueKey(
                           '${item.machineId}|${item.agent}|${item.sessionId}',
                         );
-                        if (i == 0) {
-                          return KeyedSubtree(key: rowKey, child: row);
+                        final content = i == 0
+                            ? row
+                            : Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Divider(height: 1, color: c.divider),
+                                  row,
+                                ],
+                              );
+                        if (i >= QingyaMotion.maxStaggerItems) {
+                          return KeyedSubtree(key: rowKey, child: content);
                         }
-                        return Column(
-                          key: rowKey,
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Divider(height: 1, color: c.divider),
-                            row,
-                          ],
+                        return QingyaEntrance(
+                          key: ValueKey(
+                            'hist-row-$historyFilterKey|${item.machineId}|${item.agent}|${item.sessionId}',
+                          ),
+                          index: i,
+                          offsetY: 6,
+                          child: content,
                         );
                       },
                     ),
@@ -1473,15 +1550,27 @@ class _SessionHistoryListPageState
               itemCount: hist.items.length,
               itemBuilder: (context, i) {
                 final item = hist.items[i];
-                return Padding(
-                  key: ValueKey(
-                    '${item.machineId}|${item.agent}|${item.sessionId}',
-                  ),
+                final card = Padding(
                   padding: EdgeInsets.only(top: i == 0 ? 0 : 10),
                   child: _HistorySessionCard(
                     item: item,
                     onTap: () => _openSession(item),
                   ),
+                );
+                if (i >= QingyaMotion.maxStaggerItems) {
+                  return KeyedSubtree(
+                    key: ValueKey(
+                      '${item.machineId}|${item.agent}|${item.sessionId}',
+                    ),
+                    child: card,
+                  );
+                }
+                return QingyaEntrance(
+                  key: ValueKey(
+                    'hist-card-$historyFilterKey|${item.machineId}|${item.agent}|${item.sessionId}',
+                  ),
+                  index: i,
+                  child: card,
                 );
               },
             ),
@@ -1530,7 +1619,7 @@ class _SessionHistoryListPageState
         ? Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1360),
+              constraints: const BoxConstraints(maxWidth: kQingyaFluidMaxWidth),
               child: listContent,
             ),
           )
@@ -1649,10 +1738,12 @@ class _TableHeadCell extends StatelessWidget {
 class _HistoryTableRow extends StatelessWidget {
   const _HistoryTableRow({
     required this.item,
+    this.ultraWide = false,
     required this.onTap,
   });
 
   final SessionHistoryItem item;
+  final bool ultraWide;
   final VoidCallback onTap;
 
   @override
@@ -1742,7 +1833,7 @@ class _HistoryTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 110,
+                width: ultraWide ? 140 : 110,
                 child: Text(
                   item.machineName.isNotEmpty
                       ? item.machineName
@@ -1754,7 +1845,7 @@ class _HistoryTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 136,
+                width: ultraWide ? 210 : 136,
                 child: item.models.isEmpty
                     ? Text(
                         modelText,
@@ -1785,9 +1876,46 @@ class _HistoryTableRow extends StatelessWidget {
                         ],
                       ),
               ),
+              if (ultraWide) ...[
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 62,
+                  child: Text(
+                    item.turnCount > 0 ? '${item.turnCount}' : '—',
+                    textAlign: TextAlign.right,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: item.turnCount > 0
+                          ? c.textSecondary
+                          : c.textTertiary,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 82,
+                  child: Text(
+                    item.metrics.cacheHitRate != null
+                        ? formatPercent(item.metrics.cacheHitRate)
+                        : '—',
+                    textAlign: TextAlign.right,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: item.metrics.cacheHitRate != null
+                          ? FontWeight.w500
+                          : FontWeight.w400,
+                      color: item.metrics.cacheHitRate != null
+                          ? c.cacheRateColor(item.metrics.cacheHitRate)
+                          : c.textTertiary,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                ),
+              ],
               const SizedBox(width: 10),
               SizedBox(
-                width: 68,
+                width: ultraWide ? 82 : 68,
                 child: Text(
                   formatDurationSeconds(item.durationSec),
                   textAlign: TextAlign.right,
@@ -1800,7 +1928,7 @@ class _HistoryTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 80,
+                width: ultraWide ? 96 : 80,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   mainAxisSize: MainAxisSize.min,
@@ -1839,7 +1967,7 @@ class _HistoryTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 82,
+                width: ultraWide ? 98 : 82,
                 child: Text(
                   formatTokens(item.metrics.realUsage, empty: '0'),
                   textAlign: TextAlign.right,
@@ -1853,7 +1981,7 @@ class _HistoryTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 72,
+                width: ultraWide ? 86 : 72,
                 child: Text(
                   formatUsd(
                     item.metrics.estimatedCostUsd,
@@ -1869,7 +1997,7 @@ class _HistoryTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 80,
+                width: ultraWide ? 94 : 80,
                 child: Text(
                   formatRelativeTime(item.lastAt, empty: '—'),
                   textAlign: TextAlign.right,
@@ -2258,7 +2386,7 @@ class _ExpandableSearchBox extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final disableAnim = QingyaMotion.isReduced(context);
     final duration =
         disableAnim ? Duration.zero : const Duration(milliseconds: 220);
 

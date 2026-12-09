@@ -8,6 +8,7 @@ import '../../data/repo/quota_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../domain/agent_meta.dart';
 import '../../domain/models.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/common/agent_icon.dart';
@@ -120,14 +121,15 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
       }
     }
 
+    final hPad = qingyaHorizontalPadding(context);
     final listContent = ListView(
       controller: _scrollCtrl,
       physics: qingyaScrollPhysics(alwaysScrollable: true),
       cacheExtent: kQingyaScrollCacheExtent,
       padding: EdgeInsets.fromLTRB(
-        wide ? 24 : 16,
+        hPad,
         16,
-        wide ? 24 : 16,
+        hPad,
         36,
       ),
       children: [
@@ -194,7 +196,7 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                       ),
                     )
                   : KeyedSubtree(
-                      key: ValueKey('quotas-data-$activeMachine-${mergedList.length}'),
+                      key: ValueKey('quotas-data-$activeMachine'),
                       child: DashboardCard(
                         title: '已登录代理',
                         subtitle:
@@ -202,8 +204,17 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                         child: LayoutBuilder(
                           builder: (context, constraints) {
                             final maxW = constraints.maxWidth;
-                            final cols =
-                                maxW >= 960 ? 3 : (maxW >= 600 ? 2 : 1);
+                            final rawCols = maxW >= 1840
+                                ? 5
+                                : (maxW >= 1340
+                                    ? 4
+                                    : (maxW >= 900
+                                        ? 3
+                                        : (maxW >= 560 ? 2 : 1)));
+                            final cols = (mergedList.length >= 3 &&
+                                    mergedList.length < rawCols)
+                                ? mergedList.length
+                                : rawCols;
                             const gap = 12.0;
                             final cardW = cols == 1
                                 ? maxW
@@ -212,18 +223,26 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                               spacing: gap,
                               runSpacing: gap,
                               children: [
-                                for (final item in mergedList)
+                                for (var idx = 0;
+                                    idx < mergedList.length;
+                                    idx++)
                                   SizedBox(
                                     width: cardW,
-                                    child: AgentQuotaTile(
-                                      merged: item,
-                                      now: _now,
-                                      onTap: () => unawaited(
-                                        showQuotaDetailSheet(
-                                          context: context,
-                                          ref: ref,
-                                          merged: item,
-                                          now: _now,
+                                    child: QingyaEntrance(
+                                      key: ValueKey(
+                                        'quota-$activeMachine-${mergedList[idx].primary.machineId}-${mergedList[idx].primary.agent}',
+                                      ),
+                                      index: idx,
+                                      child: AgentQuotaTile(
+                                        merged: mergedList[idx],
+                                        now: _now,
+                                        onTap: () => unawaited(
+                                          showQuotaDetailSheet(
+                                            context: context,
+                                            ref: ref,
+                                            merged: mergedList[idx],
+                                            now: _now,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -271,58 +290,70 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                     ),
                   ),
                 ),
-                if (_showDiagnostics) ...[
-                  const SizedBox(height: 10),
-                  for (var gi = 0; gi < diagGroups.length; gi++) ...[
-                    if (gi > 0) ...[
-                      const SizedBox(height: 8),
-                      Divider(height: 1, color: c.divider),
-                      const SizedBox(height: 8),
-                    ],
-                    if (diagGroups.length > 1) ...[
-                      Text(
-                        diagGroups[gi].machineName,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textTertiary,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                    ],
-                    for (final d in diagGroups[gi].items)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 5),
-                        child: Row(
+                AnimatedSize(
+                  duration: QingyaMotion.duration(context, QingyaMotion.fast),
+                  curve: QingyaMotion.enterCurve,
+                  alignment: Alignment.topCenter,
+                  child: _showDiagnostics
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            AgentIcon(agent: d.agent, size: 14),
-                            const SizedBox(width: 7),
-                            Text(
-                              agentDisplayName(d.agent),
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w500,
-                                color: c.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                d.message.isNotEmpty ? d.message : d.status,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                textAlign: TextAlign.end,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: c.textTertiary,
+                            const SizedBox(height: 10),
+                            for (var gi = 0; gi < diagGroups.length; gi++) ...[
+                              if (gi > 0) ...[
+                                const SizedBox(height: 8),
+                                Divider(height: 1, color: c.divider),
+                                const SizedBox(height: 8),
+                              ],
+                              if (diagGroups.length > 1) ...[
+                                Text(
+                                  diagGroups[gi].machineName,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: c.textTertiary,
+                                  ),
                                 ),
-                              ),
-                            ),
+                                const SizedBox(height: 6),
+                              ],
+                              for (final d in diagGroups[gi].items)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 5),
+                                  child: Row(
+                                    children: [
+                                      AgentIcon(agent: d.agent, size: 14),
+                                      const SizedBox(width: 7),
+                                      Text(
+                                        agentDisplayName(d.agent),
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w500,
+                                          color: c.textPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Text(
+                                          d.message.isNotEmpty
+                                              ? d.message
+                                              : d.status,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          textAlign: TextAlign.end,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: c.textTertiary,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                            ],
                           ],
-                        ),
-                      ),
-                  ],
-                ],
+                        )
+                      : const SizedBox.shrink(),
+                ),
               ],
             ),
           ),
@@ -334,7 +365,7 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
         ? Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1360),
+              constraints: const BoxConstraints(maxWidth: kQingyaFluidMaxWidth),
               child: listContent,
             ),
           )
@@ -402,8 +433,8 @@ class _MachineFilterChip extends StatelessWidget {
       onTap: handleTap,
       pressedScale: 0.96,
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
+        duration: QingyaMotion.duration(context, QingyaMotion.fast),
+        curve: QingyaMotion.enterCurve,
         decoration: BoxDecoration(
           color: selected ? c.textPrimary : c.surfaceSubtle,
           borderRadius: BorderRadius.circular(QingyaRadius.pill),

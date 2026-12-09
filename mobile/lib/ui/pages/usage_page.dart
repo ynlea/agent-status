@@ -4,12 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/prefs/active_connection.dart';
+import '../../data/repo/mcp_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_events_repository.dart';
 import '../../data/repo/usage_insight_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/charts/activity_heatmap_card.dart';
@@ -463,8 +465,10 @@ class _UsagePageState extends ConsumerState<UsagePage> {
   Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final viewport = viewportOf(context);
-    final wide = viewport != QingyaViewport.compact;
-    final expanded = viewport == QingyaViewport.expanded;
+    final wide = viewport.isWide;
+    final expanded = viewport.isExpanded;
+    final ultraWide = viewport.isUltraWide;
+    final hPad = qingyaHorizontalPadding(context);
 
     final snap = ref.watch(usageRepositoryProvider);
     final connected = ref.watch(
@@ -711,7 +715,7 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         title: q.trendByHour ? '按小时趋势' : '消耗趋势',
         subtitle: trendSubtitle,
         points: trendPoints,
-        height: expanded ? 292 : 220,
+        height: ultraWide ? 360 : (expanded ? 292 : 220),
         metric: _selectedMetric,
         showMetricTabs: false,
         onMetricChanged: (metric) => setState(() => _selectedMetric = metric),
@@ -793,6 +797,8 @@ class _UsagePageState extends ConsumerState<UsagePage> {
       );
 
       final sectionGap = wide ? 18.0 : 14.0;
+      final filterSig =
+          '${q.preset.name}|${q.machineId ?? ''}|${q.agent ?? ''}|${q.customFrom?.millisecondsSinceEpoch ?? 0}|${q.customTo?.millisecondsSinceEpoch ?? 0}';
       return [
         QingyaDisconnectBanner(
           connected: connected,
@@ -822,24 +828,44 @@ class _UsagePageState extends ConsumerState<UsagePage> {
             child: const Text('查看调用明细 ›', style: TextStyle(fontSize: 12)),
           ),
         ),
-        RepaintBoundary(child: statTiles),
+        QingyaEntrance(
+          key: ValueKey('usage-sec-0-$filterSig'),
+          index: 0,
+          child: RepaintBoundary(child: statTiles),
+        ),
         SizedBox(height: wide ? 10 : 8),
-        RepaintBoundary(child: performanceStrip),
+        QingyaEntrance(
+          key: ValueKey('usage-sec-1-$filterSig'),
+          index: 1,
+          child: RepaintBoundary(child: performanceStrip),
+        ),
         SizedBox(height: wide ? 16 : 12),
-        RepaintBoundary(child: trendCard),
+        QingyaEntrance(
+          key: ValueKey('usage-sec-2-$filterSig'),
+          index: 2,
+          child: RepaintBoundary(child: trendCard),
+        ),
         SizedBox(height: sectionGap),
-        RepaintBoundary(child: anatomyCard),
+        QingyaEntrance(
+          key: ValueKey('usage-sec-3-$filterSig'),
+          index: 3,
+          child: RepaintBoundary(child: anatomyCard),
+        ),
         SizedBox(height: sectionGap),
-        RepaintBoundary(child: rankingGrid),
+        QingyaEntrance(
+          key: ValueKey('usage-sec-4-$filterSig'),
+          index: 4,
+          child: RepaintBoundary(child: rankingGrid),
+        ),
         SizedBox(height: sectionGap),
         if (expanded)
           SizedBox(
-            height: 312,
+            height: ultraWide ? 368 : 312,
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Expanded(child: RepaintBoundary(child: heatmapCard)),
-                const SizedBox(width: 18),
+                SizedBox(width: ultraWide ? 20 : 18),
                 Expanded(child: RepaintBoundary(child: rhythmCard)),
               ],
             ),
@@ -850,9 +876,18 @@ class _UsagePageState extends ConsumerState<UsagePage> {
           RepaintBoundary(child: rhythmCard),
         ],
         SizedBox(height: sectionGap),
-        RepaintBoundary(child: moversCard),
-        SizedBox(height: sectionGap),
-        RepaintBoundary(child: UsageMcpSummaryCard(query: q)),
+        if (ultraWide)
+          RepaintBoundary(
+            child: _UsageBottomAnalyticsRow(
+              query: q,
+              moversCard: moversCard,
+            ),
+          )
+        else ...[
+          RepaintBoundary(child: moversCard),
+          SizedBox(height: sectionGap),
+          RepaintBoundary(child: UsageMcpSummaryCard(query: q)),
+        ],
       ];
     }
 
@@ -895,15 +930,15 @@ class _UsagePageState extends ConsumerState<UsagePage> {
       physics: qingyaScrollPhysics(alwaysScrollable: true),
       cacheExtent: 420,
       padding: EdgeInsets.fromLTRB(
-        wide ? 24 : 16,
+        hPad,
         wide ? 16 : 12,
-        wide ? 24 : 16,
+        hPad,
         wide ? 32 : kFloatingDockClearance,
       ),
       itemCount: sections.length,
       itemBuilder: (context, index) => Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1360),
+          constraints: const BoxConstraints(maxWidth: kQingyaFluidMaxWidth),
           child: SizedBox(
             width: double.infinity,
             child: sections[index],
@@ -1000,6 +1035,49 @@ class _UsagePageState extends ConsumerState<UsagePage> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// 超宽屏底部分析区：有 MCP 工具调用数据时将「周期异动」与「网关工具调用分布」左右并排展示，
+/// 无 MCP 数据时自动铺满「周期异动」不留空栏。
+class _UsageBottomAnalyticsRow extends ConsumerWidget {
+  const _UsageBottomAnalyticsRow({
+    required this.query,
+    required this.moversCard,
+  });
+
+  final UsageQueryState query;
+  final Widget moversCard;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final (from, to) = query.window();
+    final fromRounded =
+        DateTime(from.year, from.month, from.day, from.hour, from.minute);
+    final toRounded =
+        DateTime(to.year, to.month, to.day, to.hour, to.minute);
+    final data = ref
+        .watch(
+          usageMcpAnalyticsProvider(
+            UsageMcpAnalyticsKey(
+              fromIso: fromRounded.toUtc().toIso8601String(),
+              toIso: toRounded.toUtc().toIso8601String(),
+              machineId: query.machineId ?? '',
+            ),
+          ),
+        )
+        .valueOrNull;
+    final hasMcpData = data != null && data.counts.all > 0;
+    if (!hasMcpData) return moversCard;
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(flex: 7, child: moversCard),
+        const SizedBox(width: 20),
+        Expanded(flex: 5, child: UsageMcpSummaryCard(query: query)),
+      ],
     );
   }
 }

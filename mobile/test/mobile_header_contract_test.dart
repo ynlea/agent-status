@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:motor/motor.dart';
 import 'package:qingya/app.dart';
 import 'package:qingya/data/prefs/settings_store.dart';
 import 'package:qingya/theme/qingya_theme.dart';
@@ -251,7 +252,7 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 50));
       expect(find.byType(QingyaShimmer), findsWidgets);
-      expect(find.byType(AnimatedPositioned), findsOneWidget);
+      expect(find.byType(MotionBuilder<Offset>), findsOneWidget);
 
       await tester.tap(find.text('30天'));
       await tester.pump(const Duration(milliseconds: 250));

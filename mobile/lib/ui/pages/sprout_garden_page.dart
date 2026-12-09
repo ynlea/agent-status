@@ -16,12 +16,14 @@ import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/sprout_garden.dart';
 import '../../domain/sprout_growth.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/skeleton.dart';
 import '../widgets/common/sprout_art.dart';
+import '../widgets/common/sprout_living_stage.dart';
 
 /// 轻芽温室：克制通透的今日主舞台、连续陈列花架、无框轻盈日历与三大典藏馆。
 class SproutGardenPage extends ConsumerStatefulWidget {
@@ -36,12 +38,14 @@ class SproutGardenPage extends ConsumerStatefulWidget {
 class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
     with TickerProviderStateMixin {
   int _collectionTab = 0; // 0: 品种图鉴, 1: 里程碑徽章, 2: 花器装扮
+  bool _collectionTabReverse = false;
   int _tapCount = 0;
+  int _mistCount = 0;
+  String? _mistWhisper;
   DateTime? _selectedMonth;
   String? _newlyStampedDay;
   bool _drawingToday = false;
 
-  late final AnimationController _plantBounceCtrl;
   late final AnimationController _sealStampCtrl;
   late final SproutGardenNotifier _sproutRepo;
 
@@ -49,10 +53,6 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
   void initState() {
     super.initState();
     _sproutRepo = ref.read(sproutGardenProvider.notifier);
-    _plantBounceCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 480),
-    );
     _sealStampCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 560),
@@ -71,7 +71,6 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
     if (!widget.managedByShell) {
       _sproutRepo.setPageVisible(false);
     }
-    _plantBounceCtrl.dispose();
     _sealStampCtrl.dispose();
     super.dispose();
   }
@@ -110,10 +109,22 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
 
   void _triggerPlantBounce() {
     qingyaHapticSelection();
-    setState(() => _tapCount++);
-    if (!MediaQuery.disableAnimationsOf(context)) {
-      unawaited(_plantBounceCtrl.forward(from: 0));
-    }
+    setState(() {
+      _tapCount++;
+      _mistWhisper = null;
+    });
+  }
+
+  void _handleMistPlant() {
+    const mistNotes = [
+      '叶片沾上细密水雾，舒展得更精神了。',
+      '清润水珠落在盆土和叶尖，温室里透出淡淡草木气。',
+      '轻轻喷上一层晨雾，花瓣在天光里更透亮了。',
+    ];
+    setState(() {
+      _mistWhisper = mistNotes[_mistCount % mistNotes.length];
+      _mistCount++;
+    });
   }
 
   Future<void> _handleEquipPot(SproutPot pot) async {
@@ -141,7 +152,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
       qingyaHapticLight();
       if (isToday && mounted) {
         setState(() => _newlyStampedDay = day);
-        if (!MediaQuery.disableAnimationsOf(context)) {
+        if (!QingyaMotion.isReduced(context)) {
           unawaited(_sealStampCtrl.forward(from: 0));
         }
       }
@@ -286,7 +297,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
         children: [
           QingyaGlassHeader(
             title: '轻芽温室',
-            maxWidth: 1220,
+            maxWidth: kQingyaFluidMaxWidth,
             leading: !widget.managedByShell
                 ? QingyaHeaderIconButton(
                     icon: Icons.arrow_back_ios_new_rounded,
@@ -389,13 +400,16 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
 
                 Widget buildScrollContent(double availW) {
                   final splitDesktop = availW >= 880;
-                  final horizontalPad = splitDesktop
-                      ? 24.0
-                      : (availW >= 600 ? 20.0 : 16.0);
+                  final ultraWide = availW >= 1560;
+                  final horizontalPad = availW >= 1800
+                      ? 36.0
+                      : (splitDesktop ? 28.0 : (availW >= 600 ? 20.0 : 16.0));
+                  final colGap = ultraWide ? 20.0 : 16.0;
                   final bodyW = math.max(240.0, availW - horizontalPad * 2);
-                  final leftColW = splitDesktop ? (bodyW - 16) * 11 / 24 : bodyW;
+                  final leftColW =
+                      splitDesktop ? (bodyW - colGap) * 11 / 24 : bodyW;
                   final rightColW =
-                      splitDesktop ? (bodyW - 16) * 13 / 24 : bodyW;
+                      splitDesktop ? (bodyW - colGap) * 13 / 24 : bodyW;
 
                   return ListView(
                     padding: EdgeInsets.fromLTRB(
@@ -434,7 +448,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                                   ],
                                 ),
                               ),
-                              const SizedBox(width: 16),
+                              SizedBox(width: colGap),
                               Expanded(
                                 flex: 13,
                                 child: Column(
@@ -497,7 +511,8 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                 final constrained = Align(
                   alignment: Alignment.topCenter,
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 1200),
+                    constraints:
+                        const BoxConstraints(maxWidth: kQingyaFluidMaxWidth),
                     child: LayoutBuilder(
                       builder: (ctx, box) => buildScrollContent(box.maxWidth),
                     ),
@@ -601,118 +616,48 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
         !drawnToday && (lottery.canDrawToday || effectiveScore >= 260);
     final isPityToday = lottery.todayIsPity || (todaySpec?.isPity == true);
 
+    final unlockedLegendaries = {
+      for (final a in garden.almanac)
+        if (a.unlocked && a.variety.isLegendary) a.variety,
+    };
+    final missingLegendaries = [
+      for (final leg in kSproutLegendaryPool)
+        if (!unlockedLegendaries.contains(leg)) leg,
+    ];
+    final nextPityLabel = missingLegendaries.isNotEmpty
+        ? '「${missingLegendaries.first.labelZh}」'
+        : '传说典藏品种';
+
     final whisper = canDrawNow
         ? (lottery.remainingToPity <= 1
-            ? '今日养分已满，本次触发典藏保底，必出传说「鎏金繁花」。'
+            ? '今日养分已满，本次触发典藏保底，必出传说$nextPityLabel。'
             : '今日养分已满，抽取一株随机水彩花朵收入温室。')
-        : sproutWhisperText(
-            live,
-            tapIndex: _tapCount,
-            cacheHitRate: todaySpec?.cacheHitRate,
-            streak: summary.currentStreak,
-          );
+        : (_mistWhisper ??
+            sproutWhisperText(
+              live,
+              tapIndex: _tapCount,
+              cacheHitRate: todaySpec?.cacheHitRate,
+              streak: summary.currentStreak,
+            ));
     final isHarvestedToday = todaySpec?.isHarvested == true ||
         (_newlyStampedDay != null && _newlyStampedDay == garden.today);
 
     final accent = live.mood == SproutMood.confirm
         ? c.confirm
         : ((canDrawNow || drawnToday) ? c.working : c.done);
-    final accentSoft = live.mood == SproutMood.confirm
-        ? c.confirmSoft
-        : ((canDrawNow || drawnToday) ? c.workingSoft : c.doneSoft);
 
-    Widget buildPedestal(double boxSize, double plantSize) {
-      return QingyaTapScale(
-        pressedScale: 0.94,
-        onTap: canDrawNow ? _handleDrawToday : _triggerPlantBounce,
-        child: Container(
-          width: boxSize,
-          height: boxSize,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(QingyaRadius.lg),
-            gradient: RadialGradient(
-              center: const Alignment(0, -0.15),
-              radius: 0.9,
-              colors: [
-                accentSoft.withValues(alpha: c.isDark ? 0.44 : 0.74),
-                c.surfaceSubtle.withValues(alpha: c.isDark ? 0.36 : 0.55),
-              ],
-            ),
-            border: Border.all(
-              color: accent.withValues(alpha: c.isDark ? 0.30 : 0.22),
-            ),
-          ),
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              Positioned(
-                bottom: boxSize * 0.13,
-                child: Container(
-                  width: plantSize * 0.44,
-                  height: 6,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(QingyaRadius.pill),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: c.isDark ? 0.32 : 0.12,
-                        ),
-                        blurRadius: 8,
-                        spreadRadius: 1,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              AnimatedBuilder(
-                animation: _plantBounceCtrl,
-                builder: (context, child) {
-                  final t = _plantBounceCtrl.value;
-                  double scale = 1.0;
-                  double tilt = 0.0;
-                  if (t > 0 && t < 1) {
-                    final wave = math.sin(t * math.pi);
-                    scale = 1.0 + 0.07 * math.sin(t * 2 * math.pi) * wave;
-                    tilt = 0.05 * math.sin(t * 3 * math.pi) * wave;
-                  }
-                  return Transform.scale(
-                    scale: scale,
-                    child: Transform.rotate(
-                      angle: tilt,
-                      alignment: const Alignment(0, 0.65),
-                      child: child,
-                    ),
-                  );
-                },
-                child: canDrawNow
-                    ? QingyaPropArt(
-                        prop: SproutPropKind.mysterySeed,
-                        size: plantSize * 0.80,
-                      )
-                    : QingyaPottedSprout(
-                        stage: live.stage,
-                        variety: live.variety,
-                        pot: garden.profile.equippedPot,
-                        mood: live.mood,
-                        size: plantSize,
-                        glowStrength: 0.48,
-                      ),
-              ),
-              if (garden.profile.featuredBadge != null)
-                Positioned(
-                  top: 6,
-                  right: 6,
-                  child: Tooltip(
-                    message: garden.profile.featuredBadge!.labelZh,
-                    child: QingyaMilestoneBadgeArt(
-                      badge: garden.profile.featuredBadge!,
-                      size: 22,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
+    Widget buildPedestal(double stageW, double stageH) {
+      return QingyaGreenhouseWindowStage(
+        stage: live.stage,
+        variety: live.variety,
+        pot: garden.profile.equippedPot,
+        mood: live.mood,
+        featuredBadge: garden.profile.featuredBadge,
+        canDrawNow: canDrawNow,
+        width: stageW,
+        height: stageH,
+        onTapPlant: canDrawNow ? _handleDrawToday : _triggerPlantBounce,
+        onMistPlant: canDrawNow ? null : _handleMistPlant,
       );
     }
 
@@ -812,6 +757,10 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                 garden.profile.equippedPot.labelZh,
                 style: TextStyle(fontSize: 12, color: c.textTertiary),
               ),
+              Text(
+                GreenhouseSkyPhase.fromHour(DateTime.now().hour).labelZh,
+                style: TextStyle(fontSize: 12, color: c.textTertiary),
+              ),
               if (canDrawNow || drawnToday)
                 Text(
                   '今日 $effectiveScore 分',
@@ -833,7 +782,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
             onTap: _triggerPlantBounce,
             behavior: HitTestBehavior.opaque,
             child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 200),
+              duration: QingyaMotion.duration(context, QingyaMotion.standard),
               child: Align(
                 key: ValueKey(whisper),
                 alignment: Alignment.centerLeft,
@@ -943,10 +892,10 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
       final remToPity = (pityTarget - pityCount).clamp(1, pityTarget);
       final pityRatio = (pityCount / pityTarget).clamp(0.0, 1.0);
       final pityHint = canDrawNow && remToPity <= 1
-          ? '本次必出鎏金繁花'
+          ? '本次必出传说$nextPityLabel'
           : (remToPity <= 1
-              ? '下次必出鎏金繁花'
-              : '再抽 $remToPity 次必出鎏金繁花');
+              ? '下次必出传说$nextPityLabel'
+              : '再抽 $remToPity 次必出传说典藏');
 
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1066,7 +1015,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    buildPedestal(88, 74),
+                    buildPedestal(104, 124),
                     const SizedBox(width: 14),
                     Expanded(child: buildHeaderAndPoem(compact: true)),
                   ],
@@ -1088,7 +1037,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    buildPedestal(114, 96),
+                    buildPedestal(144, 166),
                     const SizedBox(width: 18),
                     Expanded(
                       child: Column(
@@ -1191,7 +1140,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                     ? availW
                     : math.max(availW, shelf.length * slotW + hPad);
 
-                Widget buildPotItem(SproutDaySpecimen spec) {
+                Widget buildPotItem(SproutDaySpecimen spec, int idx) {
                   final tip = [
                     spec.day,
                     spec.displayName,
@@ -1225,12 +1174,17 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                             alignment: Alignment.bottomCenter,
                             children: [
                               Container(
-                                width: 30,
-                                height: 5,
+                                width: 36,
+                                height: 6,
                                 margin: const EdgeInsets.only(bottom: 1),
                                 decoration: BoxDecoration(
-                                  color: Colors.black.withValues(
-                                    alpha: c.isDark ? 0.32 : 0.10,
+                                  gradient: RadialGradient(
+                                    colors: [
+                                      Colors.black.withValues(
+                                        alpha: c.isDark ? 0.42 : 0.16,
+                                      ),
+                                      Colors.transparent,
+                                    ],
                                   ),
                                   borderRadius: BorderRadius.circular(
                                     QingyaRadius.pill,
@@ -1242,8 +1196,9 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                                 variety: spec.variety,
                                 pot: pot,
                                 mood: SproutMood.done,
-                                size: 58,
+                                size: 68,
                                 glowStrength: spec.isRecord ? 0.42 : 0.24,
+                                swayPhaseOffset: idx * 1.15,
                               ),
                             ],
                           ),
@@ -1320,25 +1275,32 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                             ? MainAxisAlignment.spaceEvenly
                             : MainAxisAlignment.start,
                         children: [
-                          for (final sp in shelf) buildPotItem(sp),
+                          for (var i = 0; i < shelf.length; i++)
+                            buildPotItem(shelf[i], i),
                         ],
                       ),
-                      // 整条连续木质花架隔板
+                      // 温润双层木质温室窗台花架
                       Container(
-                        height: 6,
-                        margin: const EdgeInsets.symmetric(horizontal: 6),
+                        height: 9,
+                        margin: const EdgeInsets.symmetric(horizontal: 4),
                         decoration: BoxDecoration(
-                          color: plankFill,
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: c.isDark
+                                ? const [Color(0xFF42372C), Color(0xFF28221C)]
+                                : const [Color(0xFFEBE0CE), Color(0xFFD5C3A8)],
+                          ),
                           borderRadius:
                               BorderRadius.circular(QingyaRadius.pill),
                           border: Border.all(color: plankRim, width: 0.7),
                           boxShadow: [
                             BoxShadow(
                               color: Colors.black.withValues(
-                                alpha: c.isDark ? 0.25 : 0.06,
+                                alpha: c.isDark ? 0.34 : 0.10,
                               ),
-                              blurRadius: 4,
-                              offset: const Offset(0, 2),
+                              blurRadius: 6,
+                              offset: const Offset(0, 3),
                             ),
                           ],
                         ),
@@ -1540,14 +1502,11 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
               ],
             ),
             const SizedBox(height: 6),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(QingyaRadius.pill),
-              child: LinearProgressIndicator(
-                value: summary.treeProgress,
-                minHeight: 4,
-                color: c.primary,
-                backgroundColor: c.surfaceSubtle,
-              ),
+            QingyaProgressBar(
+              value: summary.treeProgress,
+              height: 4,
+              color: c.primary,
+              trackColor: c.surfaceSubtle,
             ),
           ],
         ],
@@ -1875,13 +1834,17 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                 value: _collectionTab,
                 options: options,
                 compact: !isWideLayout(context),
-                onChanged: (idx) => setState(() => _collectionTab = idx),
+                onChanged: (idx) => setState(() {
+                  _collectionTabReverse = idx < _collectionTab;
+                  _collectionTab = idx;
+                }),
               ),
             ),
           ],
         ),
         const SizedBox(height: 12),
-        QingyaFadeSwitcher(
+        QingyaSharedAxisSwitcher(
+          reverse: _collectionTabReverse,
           child: KeyedSubtree(
             key: ValueKey('sprout-collection-$_collectionTab'),
             child: switch (_collectionTab) {
@@ -1954,7 +1917,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                   stage: SproutStage.bloom,
                   variety: v,
                   mood: item.unlocked ? SproutMood.done : SproutMood.offline,
-                  size: 58,
+                  size: 64,
                   locked: !item.unlocked,
                 ),
               ),
@@ -2075,14 +2038,11 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                   child: Text(item.featured ? '展示中' : '设为角标'),
                 )
               else ...[
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(QingyaRadius.pill),
-                  child: LinearProgressIndicator(
-                    value: item.ratio,
-                    minHeight: 4,
-                    color: c.done,
-                    backgroundColor: c.surfaceSubtle,
-                  ),
+                QingyaProgressBar(
+                  value: item.ratio,
+                  height: 4,
+                  color: c.done,
+                  trackColor: c.surfaceSubtle,
                 ),
                 const SizedBox(height: 4),
                 Text(
@@ -2131,7 +2091,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
               Center(
                 child: QingyaPotArt(
                   pot: p,
-                  size: 56,
+                  size: 64,
                   locked: !item.unlocked,
                 ),
               ),
@@ -2224,9 +2184,11 @@ class _SproutDrawRevealDialog extends StatelessWidget {
   Widget build(BuildContext context) {
     final v = result.variety;
     final isGolden = v == SproutVariety.golden;
+    final isAurora = v == SproutVariety.aurora;
+    final isLegendary = v.isLegendary;
     final accent = isGolden
         ? const Color(0xFFFBBF24)
-        : const Color(0xFF4AE4A2);
+        : (isAurora ? const Color(0xFFA78BFA) : const Color(0xFF4AE4A2));
 
     return Dialog(
       elevation: 0,
@@ -2257,11 +2219,17 @@ class _SproutDrawRevealDialog extends StatelessWidget {
                         Color(0xFF171410),
                         Color(0xFF0E0D0B),
                       ]
-                    : const [
-                        Color(0xFF16241F),
-                        Color(0xFF0E1618),
-                        Color(0xFF0B1013),
-                      ],
+                    : (isAurora
+                        ? const [
+                            Color(0xFF191B2E),
+                            Color(0xFF131926),
+                            Color(0xFF0C1018),
+                          ]
+                        : const [
+                            Color(0xFF16241F),
+                            Color(0xFF0E1618),
+                            Color(0xFF0B1013),
+                          ]),
               ),
               border: Border.all(color: accent.withValues(alpha: 0.34)),
               boxShadow: const [
@@ -2340,8 +2308,8 @@ class _SproutDrawRevealDialog extends StatelessWidget {
                 ),
                 const SizedBox(height: 14),
                 Container(
-                  width: 136,
-                  height: 136,
+                  width: 148,
+                  height: 148,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
@@ -2357,7 +2325,7 @@ class _SproutDrawRevealDialog extends StatelessWidget {
                     variety: v,
                     pot: pot,
                     mood: SproutMood.done,
-                    size: 114,
+                    size: 132,
                     glowStrength: 0.62,
                   ),
                 ),
@@ -2385,7 +2353,7 @@ class _SproutDrawRevealDialog extends StatelessWidget {
                 ),
                 const SizedBox(height: 14),
                 Text(
-                  isGolden
+                  isLegendary
                       ? '典藏保底已重置（0 / ${result.pityTarget}）'
                       : '典藏保底进度 ${result.pityCount} / ${result.pityTarget}',
                   style: const TextStyle(

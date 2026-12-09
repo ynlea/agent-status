@@ -8,19 +8,22 @@ import 'package:qingya/domain/sprout_growth.dart';
 import 'package:qingya/theme/qingya_theme.dart';
 import 'package:qingya/ui/pages/sprout_garden_page.dart';
 import 'package:qingya/ui/widgets/common/sprout_art.dart';
+import 'package:qingya/ui/widgets/common/sprout_living_stage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
-  test('All 28 watercolor sprout PNG assets are bundled and valid PNGs', () async {
+  test('All 48 watercolor sprout V3 PNG assets (incl. front rims & critters) are bundled and valid PNGs', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     final files = <String>{
       for (final s in SproutStage.values) s.assetFileName,
       for (final v in SproutVariety.values) v.assetFileName,
       for (final p in SproutPot.values) p.assetFileName,
+      for (final p in SproutPot.values) p.frontAssetFileName,
       for (final b in SproutBadgeKind.values) b.assetFileName,
       for (final prop in SproutPropKind.values) prop.fileName,
+      for (final cr in SproutCritterKind.values) cr.fileName,
     };
-    expect(files.length, 28);
+    expect(files.length, 48);
     for (final name in files) {
       final data = await rootBundle.load('assets/sprout/$name');
       final bytes = data.buffer.asUint8List();
@@ -150,8 +153,8 @@ void main() {
     expect(snap.unlockedBadgeCount, 1);
   });
 
-  test('10-draw legendary pity guarantees golden bloom and epoch filters old history', () {
-    // 第 10 抽（pityCount == 9）必定触发传说鎏金繁花且标记 isPity
+  test('10-draw dual-legendary pity prioritizes uncollected legendary and epoch filters old history', () {
+    // 第 10 抽（pityCount == 9）未解锁双传说时先出鎏金繁花
     final guaranteed = drawLotteryVariety(
       pityCount: 9,
       unlocked: const {},
@@ -161,6 +164,34 @@ void main() {
     );
     expect(guaranteed.variety, SproutVariety.golden);
     expect(guaranteed.isPity, isTrue);
+
+    // 已解锁鎏金繁花时，第 10 抽保底必补齐极光星兰
+    final guaranteedAurora = drawLotteryVariety(
+      pityCount: 9,
+      unlocked: const {SproutVariety.golden},
+      recentVarieties: const [SproutVariety.sunny, SproutVariety.sakura],
+      affinityTraits: const [],
+      nextUnitRandom: () => 0.01,
+    );
+    expect(guaranteedAurora.variety, SproutVariety.aurora);
+    expect(guaranteedAurora.isPity, isTrue);
+
+    // 已解锁极光星兰时，第 10 抽保底必补齐鎏金繁花
+    final guaranteedGolden = drawLotteryVariety(
+      pityCount: 9,
+      unlocked: const {SproutVariety.aurora},
+      recentVarieties: const [SproutVariety.sunny, SproutVariety.lotus],
+      affinityTraits: const [],
+      nextUnitRandom: () => 0.99,
+    );
+    expect(guaranteedGolden.variety, SproutVariety.golden);
+    expect(guaranteedGolden.isPity, isTrue);
+
+    // 验证 8 款花盆 slug 与解锁门槛
+    expect(SproutPot.values.length, 8);
+    expect(SproutVariety.values.length, 12);
+    expect(SproutPot.fromSlug('moss_stone'), SproutPot.mossStone);
+    expect(SproutPot.mossStone.frontAssetFileName, 'pot_moss_stone_front.png');
 
     // 起算日之前的旧历史花朵会被清理为空白种子，仅保留起算日及之后记录
     final raw = SproutGardenSnapshot.fromJson({
@@ -224,6 +255,7 @@ void main() {
           builder: (context, child) => MediaQuery(
             data: MediaQuery.of(context).copyWith(
               textScaler: const TextScaler.linear(1.25),
+              disableAnimations: true,
             ),
             child: child!,
           ),
@@ -298,21 +330,25 @@ void main() {
     expect(find.text('初次破土'), findsOneWidget);
     expect(find.text('七日花期'), findsOneWidget);
 
-    // 切换到花器装扮页签并校验 4 款花盆
+    // 切换到花器装扮页签并校验全部 8 款新旧重绘花盆
     final potTab = find.textContaining('花器装扮');
     await tester.ensureVisible(potTab);
     await tester.tap(potTab);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     await tester.scrollUntilVisible(
-      find.text('星穹浮台'),
+      find.text('苔石微景'),
       200,
       scrollable: mainScrollable,
     );
     expect(find.text('素陶小盆'), findsOneWidget);
+    expect(find.text('藤编花篮'), findsOneWidget);
     expect(find.text('黑曜石钵'), findsOneWidget);
+    expect(find.text('月白瓷盏'), findsOneWidget);
     expect(find.text('青瓷茶盏'), findsOneWidget);
+    expect(find.text('澄明琉璃'), findsOneWidget);
     expect(find.text('星穹浮台'), findsOneWidget);
+    expect(find.text('苔石微景'), findsOneWidget);
   });
 
   testWidgets(
@@ -334,6 +370,10 @@ void main() {
         ],
         child: MaterialApp(
           theme: QingyaTheme.dark(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(disableAnimations: true),
+            child: child!,
+          ),
           home: const SproutGardenPage(),
         ),
       ),
@@ -367,6 +407,10 @@ void main() {
         child: MaterialApp(
           key: const ValueKey('desktop-1280'),
           theme: QingyaTheme.dark(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(disableAnimations: true),
+            child: child!,
+          ),
           home: const SproutGardenPage(),
         ),
       ),
@@ -399,5 +443,44 @@ void main() {
     expect(find.text('轻芽温室 · 标本典藏卡'), findsOneWidget);
     expect(find.text('复制摘要'), findsOneWidget);
     expect(find.text('保存高清图卡'), findsOneWidget);
+  });
+
+  testWidgets(
+      'QingyaGreenhouseWindowStage animates 3-layer potted sprout, critter visitor and mist care smoothly',
+      (tester) async {
+    var mistTriggered = false;
+    var tapTriggered = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: QingyaTheme.light(),
+        home: Scaffold(
+          body: Center(
+            child: QingyaGreenhouseWindowStage(
+              stage: SproutStage.bloom,
+              variety: SproutVariety.sakura,
+              pot: SproutPot.glass,
+              mood: SproutMood.working,
+              hourOverride: 9,
+              onTapPlant: () => tapTriggered = true,
+              onMistPlant: () => mistTriggered = true,
+            ),
+          ),
+        ),
+      ),
+    );
+    // 让微风摇曳、粒子与小生灵循环推进半秒，确保无异常且正常渲染
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(tester.takeException(), isNull);
+    expect(find.byType(QingyaPottedSprout), findsOneWidget);
+    expect(find.byType(QingyaCritterArt), findsOneWidget);
+
+    await tester.tap(find.byType(QingyaPottedSprout));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(tapTriggered, isTrue);
+
+    await tester.tap(find.byTooltip('轻喷水雾照料'));
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(mistTriggered, isTrue);
+    expect(tester.takeException(), isNull);
   });
 }
