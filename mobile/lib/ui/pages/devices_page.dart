@@ -32,6 +32,7 @@ import '../widgets/mcp/mcp_common_widgets.dart';
 import '../widgets/mcp/mcp_linkage_cards.dart';
 import '../widgets/quota_section.dart';
 import '../widgets/session_card.dart';
+import '../widgets/skills/skill_common_widgets.dart';
 import '../widgets/status_dot.dart';
 import '../widgets/upgrade_progress_card.dart';
 import 'session_detail_page.dart';
@@ -665,23 +666,27 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                   child: Row(
                     children: [
                       OnlineDot(online: onlineCount > 0, size: 7),
-                      const SizedBox(width: 7),
-                      Text(
-                        '在线 $onlineCount / ${machines.length} 台',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
-                          fontFeatures: kTabularFigures,
-                          color: c.textSecondary,
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '在线 $onlineCount / ${machines.length} 台',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            fontFeatures: kTabularFigures,
+                            color: c.textSecondary,
+                          ),
                         ),
                       ),
-                      const Spacer(),
+                      const SizedBox(width: 6),
                       InkWell(
                         borderRadius: BorderRadius.circular(QingyaRadius.pill),
                         onTap: () => navigateToMcpGateway(context, ref),
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
+                            horizontal: 8,
                             vertical: 4,
                           ),
                           decoration: BoxDecoration(
@@ -692,12 +697,47 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(Icons.hub_outlined, size: 13, color: c.primary),
-                              const SizedBox(width: 4),
+                              Icon(Icons.hub_outlined, size: 12.5, color: c.primary),
+                              const SizedBox(width: 3),
                               Text(
                                 'MCP 网关 ›',
                                 style: TextStyle(
-                                  fontSize: 12,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.primary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                        onTap: () => navigateToSkills(context, ref),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: c.primarySoft,
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.pill),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.auto_awesome_outlined,
+                                size: 12.5,
+                                color: c.primary,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                '技能 ›',
+                                style: TextStyle(
+                                  fontSize: 11.5,
                                   fontWeight: FontWeight.w600,
                                   color: c.primary,
                                 ),
@@ -2052,6 +2092,8 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                 const SizedBox(height: 14),
                 if (machine != null) ...[
                   DeviceMcpGatewayCard(machine: machine),
+                  const SizedBox(height: 14),
+                  DeviceSkillsCard(machine: machine),
                   const SizedBox(height: 14),
                 ],
                 DeviceQuotaCard(

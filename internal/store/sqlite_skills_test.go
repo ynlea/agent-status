@@ -1,0 +1,441 @@
+package store
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ynlea/agent-status/pkg/apitypes"
+)
+
+func runSkillStoreSuite(t *testing.T, newStore func(t *testing.T) Store) {
+	t.Run("SettingsAndMonotonicVersion", func(t *testing.T) {
+		st := newStore(t)
+		defer st.Close()
+
+		if v := st.GetSkillConfigVersion(); v != 1 {
+			t.Fatalf("expected initial config_version=1, got %d", v)
+		}
+		def, err := st.GetSkillSettings()
+		if err != nil {
+			t.Fatalf("GetSkillSettings failed: %v", err)
+		}
+		if def.DefaultDeployMode != apitypes.SkillDeployModeAuto || !def.EnablePublicMarkets || def.AutoCheckUpdates {
+			t.Fatalf("unexpected default skill settings: %+v", def)
+		}
+
+		// 非法策略与越界限额必须被拒绝。
+		bad := def
+		bad.DefaultDeployMode = "invalid_mode"
+		if _, _, err := st.UpdateSkillSettings(bad); !errors.Is(err, ErrSkillInvalidInput) {
+			t.Fatalf("expected ErrSkillInvalidInput on bad deploy mode, got %v", err)
+		}
+		bad2 := def
+		bad2.MaxBundleFileCount = 99999
+		if _, _, err := st.UpdateSkillSettings(bad2); !errors.Is(err, ErrSkillInvalidInput) {
+			t.Fatalf("expected ErrSkillInvalidInput on oversized file count, got %v", err)
+		}
+
+		upd := def
+		upd.EnablePublicMarkets = false
+		upd.AutoCheckUpdates = true
+		upd.DefaultDeployMode = apitypes.SkillDeployModeCopy
+		upd.AgentDeployModes = map[string]string{"Claude-Code": "symlink"}
+		upd.CustomClients = []apitypes.SkillCustomClientConfig{
+			{
+				ID:          "my-custom-ide",
+				DisplayName: "My IDE",
+				GlobalPath:  "~/.my-ide/skills",
+				Enabled:     true,
+			},
+		}
+		saved, ver, err := st.UpdateSkillSettings(upd)
+		if err != nil {
+			t.Fatalf("UpdateSkillSettings failed: %v", err)
+		}
+		if ver != 2 || saved.ConfigVersion != 2 || saved.EnablePublicMarkets || !saved.AutoCheckUpdates {
+			t.Fatalf("unexpected saved settings: ver=%d settings=%+v", ver, saved)
+		}
+		if saved.AgentDeployModes["claude-code"] != apitypes.SkillDeployModeSymlink {
+			t.Fatalf("expected normalized agent deploy mode, got %+v", saved.AgentDeployModes)
+		}
+		if len(saved.CustomClients) != 1 || saved.CustomClients[0].DeployMode != apitypes.SkillDeployModeAuto {
+			t.Fatalf("unexpected custom clients: %+v", saved.CustomClients)
+		}
+	})
+
+	t.Run("RecordsAssignmentsAndCascadeDelete", func(t *testing.T) {
+		st := newStore(t)
+		defer st.Close()
+
+		shaA := strings.Repeat("a", 64)
+		treeA := strings.Repeat("b", 64)
+
+		// 非法 slug 与缺失必填字段应拒绝。
+		if _, _, err := st.UpsertSkillRecord(apitypes.SkillRecord{Slug: "../bad", Scope: apitypes.SkillScopeGlobal}); !errors.Is(err, ErrSkillInvalidInput) {
+			t.Fatalf("expected invalid input for bad slug, got %v", err)
+		}
+		if _, _, err := st.UpsertSkillRecord(apitypes.SkillRecord{Slug: "demo-skill", Scope: apitypes.SkillScopeDeviceLocal}); !errors.Is(err, ErrSkillInvalidInput) {
+			t.Fatalf("expected invalid input for device_local without machine_id, got %v", err)
+		}
+		if _, _, err := st.UpsertSkillRecord(apitypes.SkillRecord{Slug: "demo-skill", Scope: apitypes.SkillScopeProject}); !errors.Is(err, ErrSkillInvalidInput) {
+			t.Fatalf("expected invalid input for project without project_id, got %v", err)
+		}
+
+		rec, ver1, err := st.UpsertSkillRecord(apitypes.SkillRecord{
+			Slug:         "code-review",
+			Name:         "Code Review",
+			Description:  "Reviews PR diffs",
+			Scope:        apitypes.SkillScopeGlobal,
+			Enabled:      true,
+			BundleSHA256: shaA,
+			TreeSHA256:   treeA,
+			FileCount:    3,
+			TotalBytes:   2048,
+			Tags:         []string{"Review", "QA", "review"},
+			Extensions:   map[string]any{"model": "opus"},
+			Audit: apitypes.SkillAuditSummary{
+				RiskLevel: apitypes.SkillAuditSeverityLow,
+				LowCount:  1,
+			},
+		})
+		if err != nil {
+			t.Fatalf("UpsertSkillRecord failed: %v", err)
+		}
+		if ver1 != 2 || rec.ID != "code-review" || len(rec.Tags) != 2 {
+			t.Fatalf("unexpected saved record: ver=%d rec=%+v", ver1, rec)
+		}
+
+		// 不同 ID 占用相同 (scope, slug) 应触发冲突。
+		if _, _, err := st.UpsertSkillRecord(apitypes.SkillRecord{
+			ID:    "another-id",
+			Slug:  "code-review",
+			Scope: apitypes.SkillScopeGlobal,
+		}); !errors.Is(err, ErrSkillConflict) {
+			t.Fatalf("expected ErrSkillConflict on duplicate scope+slug with different ID, got %v", err)
+		}
+
+		// 验证引用的 bundle SHA 列表。
+		refs, err := st.ListReferencedSkillBundleSHAs()
+		if err != nil {
+			t.Fatalf("ListReferencedSkillBundleSHAs failed: %v", err)
+		}
+		if _, ok := refs[shaA]; !ok {
+			t.Fatalf("expected %s in referenced bundles, got %+v", shaA, refs)
+		}
+
+		// 分配矩阵 CRUD + 幂等覆盖 + 批量更新。
+		asg, ver2, err := st.UpsertSkillAssignment(apitypes.SkillAssignment{
+			SkillID:   rec.ID,
+			MachineID: "*", // 规范化为 ""
+			ClientID:  "Claude-Code",
+			Enabled:   true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertSkillAssignment failed: %v", err)
+		}
+		if ver2 <= ver1 || asg.MachineID != "" || asg.ClientID != "claude-code" || asg.ID == "" {
+			t.Fatalf("unexpected assignment: ver=%d asg=%+v", ver2, asg)
+		}
+
+		ver3, err := st.BatchUpsertSkillAssignments([]apitypes.SkillAssignment{
+			{SkillID: rec.ID, MachineID: "m1", ClientID: "codex", Enabled: true, DeployMode: apitypes.SkillDeployModeCopy},
+			{SkillID: rec.ID, MachineID: "m2", ClientID: "cursor", Enabled: false},
+		})
+		if err != nil || ver3 != ver2+1 {
+			t.Fatalf("BatchUpsertSkillAssignments failed: ver=%d err=%v", ver3, err)
+		}
+		list, err := st.ListSkillAssignments()
+		if err != nil || len(list) != 3 {
+			t.Fatalf("expected 3 assignments, got len=%d err=%v", len(list), err)
+		}
+
+		// 按复合键删除单条分配。
+		ver4, err := st.DeleteSkillAssignmentByKey(rec.ID, "m2", "cursor", "", apitypes.SkillScopeGlobal, "")
+		if err != nil || ver4 != ver3+1 {
+			t.Fatalf("DeleteSkillAssignmentByKey failed: ver=%d err=%v", ver4, err)
+		}
+
+		// 删除技能应级联删除其剩余分配。
+		ver5, err := st.DeleteSkillRecord(rec.ID)
+		if err != nil || ver5 != ver4+1 {
+			t.Fatalf("DeleteSkillRecord failed: ver=%d err=%v", ver5, err)
+		}
+		if _, err := st.GetSkillRecord(rec.ID); !errors.Is(err, ErrSkillNotFound) {
+			t.Fatalf("expected ErrSkillNotFound after delete, got %v", err)
+		}
+		remAsg, err := st.ListSkillAssignments()
+		if err != nil || len(remAsg) != 0 {
+			t.Fatalf("expected 0 remaining assignments after cascade delete, got %d (err=%v)", len(remAsg), err)
+		}
+	})
+
+	t.Run("PrivateSourcesSecretsAndSyncEnvelope", func(t *testing.T) {
+		st := newStore(t)
+		defer st.Close()
+		st.SetMCPSecretKey("skills-store-master-key")
+
+		// 准备 MCP 逻辑项目根路径与共享密钥（机级覆盖全局）。
+		if _, _, err := st.UpsertMCPDeviceOverride(apitypes.MCPDeviceOverride{
+			MachineID:    "m1",
+			ProjectRoots: map[string]string{"core-api": "/work/core-api"},
+		}); err != nil {
+			t.Fatalf("UpsertMCPDeviceOverride failed: %v", err)
+		}
+		if _, _, err := st.UpsertMCPSecret(apitypes.MCPScopeGlobal, "CORP_GIT_TOKEN", "global git token", "glpat_global_123456"); err != nil {
+			t.Fatalf("UpsertMCPSecret global failed: %v", err)
+		}
+		if _, _, err := st.UpsertMCPSecret("machine:m1", "CORP_GIT_TOKEN", "m1 git token", "glpat_m1_override_9999"); err != nil {
+			t.Fatalf("UpsertMCPSecret machine failed: %v", err)
+		}
+
+		// 私有源 1：内联加密令牌。
+		tok1 := "ghp_inline_private_token_abcd"
+		src1, _, err := st.UpsertSkillSource(apitypes.SkillSource{
+			ID:              "corp-inline",
+			Name:            "Corp Inline Git",
+			Kind:            apitypes.SkillSourceKindPrivateGit,
+			RepoURL:         "https://git.corp.local/team/skills.git",
+			AllowPrivateNet: true,
+			Enabled:         true,
+		}, &tok1)
+		if err != nil {
+			t.Fatalf("UpsertSkillSource src1 failed: %v", err)
+		}
+		if src1.AuthType != apitypes.SkillSourceAuthToken {
+			t.Fatalf("expected auto auth_type=token, got %q", src1.AuthType)
+		}
+
+		// 更新元数据时 secretToken=nil 必须保留原有加密令牌。
+		src1.Description = "Updated description"
+		if _, _, err := st.UpsertSkillSource(src1, nil); err != nil {
+			t.Fatalf("UpdateSkillSource preserve token failed: %v", err)
+		}
+		gotTok1, err := st.ResolveSkillSourceToken("corp-inline", "m1")
+		if err != nil || gotTok1 != tok1 {
+			t.Fatalf("ResolveSkillSourceToken mismatch: got=%q err=%v", gotTok1, err)
+		}
+
+		// 私有源 2：引用 MCP 密钥库 SecretName。
+		if _, _, err := st.UpsertSkillSource(apitypes.SkillSource{
+			ID:         "corp-vault",
+			Name:       "Corp Vault Git",
+			Kind:       apitypes.SkillSourceKindPrivateGit,
+			RepoURL:    "https://gitlab.corp.local/ai/skills.git",
+			AuthType:   apitypes.SkillSourceAuthToken,
+			SecretName: "CORP_GIT_TOKEN",
+			Enabled:    true,
+		}, nil); err != nil {
+			t.Fatalf("UpsertSkillSource src2 failed: %v", err)
+		}
+
+		// 放入全局技能 + m1 本机技能 + m2 本机技能。
+		if _, _, err := st.UpsertSkillRecord(apitypes.SkillRecord{Slug: "shared-skill", Scope: apitypes.SkillScopeGlobal, Enabled: true}); err != nil {
+			t.Fatalf("upsert shared skill: %v", err)
+		}
+		if _, _, err := st.UpsertSkillRecord(apitypes.SkillRecord{Slug: "m1-only", Scope: apitypes.SkillScopeDeviceLocal, MachineID: "m1", Enabled: true}); err != nil {
+			t.Fatalf("upsert m1 skill: %v", err)
+		}
+		if _, _, err := st.UpsertSkillRecord(apitypes.SkillRecord{Slug: "m2-only", Scope: apitypes.SkillScopeDeviceLocal, MachineID: "m2", Enabled: true}); err != nil {
+			t.Fatalf("upsert m2 skill: %v", err)
+		}
+		if _, _, err := st.UpsertSkillAssignment(apitypes.SkillAssignment{SkillID: "shared-skill", MachineID: "", ClientID: "claude-code", Enabled: true}); err != nil {
+			t.Fatalf("upsert global assignment: %v", err)
+		}
+		if _, _, err := st.UpsertSkillAssignment(apitypes.SkillAssignment{SkillID: "shared-skill", MachineID: "m2", ClientID: "codex", Enabled: true}); err != nil {
+			t.Fatalf("upsert m2 assignment: %v", err)
+		}
+
+		env1, err := st.BuildSkillSyncEnvelope("m1")
+		if err != nil {
+			t.Fatalf("BuildSkillSyncEnvelope(m1) failed: %v", err)
+		}
+		if len(env1.Skills) != 2 {
+			t.Fatalf("expected 2 skills for m1 (global + m1-only), got %d: %+v", len(env1.Skills), env1.Skills)
+		}
+		if len(env1.Assignments) != 1 {
+			t.Fatalf("expected 1 assignment for m1, got %d: %+v", len(env1.Assignments), env1.Assignments)
+		}
+		if env1.ProjectRoots["core-api"] != "/work/core-api" {
+			t.Fatalf("expected project_roots reused from MCP device override, got %+v", env1.ProjectRoots)
+		}
+		if env1.ResolvedSecrets["skill_source:corp-inline"] != tok1 {
+			t.Fatalf("expected inline source token in resolved_secrets, got %+v", env1.ResolvedSecrets)
+		}
+		if env1.ResolvedSecrets["CORP_GIT_TOKEN"] != "glpat_m1_override_9999" {
+			t.Fatalf("expected machine-scoped secret override for m1, got %+v", env1.ResolvedSecrets)
+		}
+		if len(env1.ConfigHash) != 64 {
+			t.Fatalf("expected 64-hex config_hash, got %q", env1.ConfigHash)
+		}
+
+		env2, err := st.BuildSkillSyncEnvelope("m2")
+		if err != nil {
+			t.Fatalf("BuildSkillSyncEnvelope(m2) failed: %v", err)
+		}
+		if env2.ResolvedSecrets["CORP_GIT_TOKEN"] != "glpat_global_123456" {
+			t.Fatalf("expected global secret for m2, got %+v", env2.ResolvedSecrets)
+		}
+
+		// 校验危险 repo_url 被拦截。
+		if _, _, err := st.UpsertSkillSource(apitypes.SkillSource{
+			ID:      "bad-file",
+			RepoURL: "file:///etc/passwd",
+		}, nil); !errors.Is(err, ErrSkillInvalidInput) {
+			t.Fatalf("expected file:// repo_url rejected, got %v", err)
+		}
+	})
+
+	t.Run("ImportCommitAndMachineReport", func(t *testing.T) {
+		st := newStore(t)
+		defer st.Close()
+
+		sha1 := strings.Repeat("1", 64)
+		res, err := st.CommitSkillImport(apitypes.SkillImportCommitRequest{
+			MachineID: "m1",
+			Items: []apitypes.SkillImportCommitItem{
+				{
+					Record: apitypes.SkillRecord{
+						Slug:    "imported-skill",
+						Name:    "Imported Skill",
+						Scope:   apitypes.SkillScopeGlobal,
+						Enabled: true,
+					},
+					BundleSHA256: sha1,
+					Assignments: []apitypes.SkillAssignment{
+						{ClientID: "claude-code", Enabled: true},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CommitSkillImport failed: %v", err)
+		}
+		if !res.OK || res.Created != 1 || res.Updated != 0 || res.Skipped != 0 || res.ConfigVersion != 2 {
+			t.Fatalf("unexpected import result: %+v", res)
+		}
+
+		// 未设置 overwrite 时再次导入应跳过且不抬升版本号。
+		res2, err := st.CommitSkillImport(apitypes.SkillImportCommitRequest{
+			MachineID: "m1",
+			Items: []apitypes.SkillImportCommitItem{
+				{
+					Record: apitypes.SkillRecord{
+						Slug:    "imported-skill",
+						Name:    "Changed Name",
+						Scope:   apitypes.SkillScopeGlobal,
+						Enabled: true,
+					},
+					Overwrite: false,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("second CommitSkillImport failed: %v", err)
+		}
+		if res2.Skipped != 1 || res2.ConfigVersion != 2 {
+			t.Fatalf("expected skipped=1 and unchanged version=2, got %+v", res2)
+		}
+
+		// 设备状态上报不抬升配置版本号，但返回最新版本号供监测端追平。
+		now := time.Now().UTC()
+		repVer, err := st.ApplySkillReport(apitypes.SkillReportRequest{
+			MachineID:   "m1",
+			MachineName: "Dev-Linux",
+			Platform:    "linux",
+			ReportedAt:  now,
+			Status: apitypes.SkillMachineStatus{
+				SyncState:         apitypes.SkillSyncStateConflict,
+				ConfigVersion:     1,
+				CentralStoreDir:   "/home/dev/.qingya/skills",
+				ManagedSkillCount: 1,
+				DeployedCount:     1,
+				Conflicts: []apitypes.SkillConflict{
+					{
+						ID:         "c1",
+						SkillSlug:  "imported-skill",
+						ClientID:   "claude-code",
+						TargetPath: "/home/dev/.claude/skills/imported-skill",
+						Kind:       apitypes.SkillConflictKindManagedDirty,
+						State:      apitypes.SkillTargetStateManagedDirty,
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("ApplySkillReport failed: %v", err)
+		}
+		if repVer != 2 {
+			t.Fatalf("expected latest config_version=2 returned, got %d", repVer)
+		}
+
+		ms, err := st.GetSkillMachineStatus("m1")
+		if err != nil {
+			t.Fatalf("GetSkillMachineStatus failed: %v", err)
+		}
+		if !ms.Online || ms.ConflictCount != 1 || ms.MachineName != "Dev-Linux" {
+			t.Fatalf("unexpected machine status: %+v", ms)
+		}
+		ov, err := st.ListSkillMachines()
+		if err != nil || ov.ConfigVersion != 2 || len(ov.Machines) != 1 {
+			t.Fatalf("unexpected machines overview: %+v err=%v", ov, err)
+		}
+	})
+}
+
+func TestSkillStoreSQLite(t *testing.T) {
+	runSkillStoreSuite(t, func(t *testing.T) Store {
+		st, err := NewSQLite(filepath.Join(t.TempDir(), "skills_test.db"))
+		if err != nil {
+			t.Fatalf("NewSQLite failed: %v", err)
+		}
+		return st
+	})
+}
+
+func TestSkillStoreMemory(t *testing.T) {
+	runSkillStoreSuite(t, func(t *testing.T) Store {
+		return NewMemory(50)
+	})
+}
+
+func TestSQLiteSkillSourceTokenEncryptedAtRestAndDBDir(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewSQLite(filepath.Join(dir, "encrypted_skills.db"))
+	if err != nil {
+		t.Fatalf("NewSQLite failed: %v", err)
+	}
+	defer st.Close()
+	st.SetMCPSecretKey("super-secret-master-key")
+
+	if gotDir := st.DBDir(); filepath.Clean(gotDir) != filepath.Clean(dir) {
+		t.Fatalf("DBDir() = %q, want %q", gotDir, dir)
+	}
+
+	plainToken := "ghp_plaintext_must_not_appear_in_sqlite_987654"
+	if _, _, err := st.UpsertSkillSource(apitypes.SkillSource{
+		ID:      "private-corp",
+		Name:    "Private Corp",
+		Kind:    apitypes.SkillSourceKindPrivateGit,
+		RepoURL: "https://git.example.com/org/skills.git",
+		Enabled: true,
+	}, &plainToken); err != nil {
+		t.Fatalf("UpsertSkillSource failed: %v", err)
+	}
+
+	var rawJSON, nonce, ct string
+	if err := st.db.QueryRow(`SELECT source_json, token_nonce, token_ciphertext FROM skill_sources WHERE id = 'private-corp'`).
+		Scan(&rawJSON, &nonce, &ct); err != nil {
+		t.Fatalf("query raw skill_sources failed: %v", err)
+	}
+	if strings.Contains(rawJSON, plainToken) || strings.Contains(ct, plainToken) || nonce == "" || ct == "" {
+		t.Fatalf("expected encrypted token at rest without plaintext leakage: rawJSON=%q nonceLen=%d ctLen=%d", rawJSON, len(nonce), len(ct))
+	}
+
+	got, err := st.ResolveSkillSourceToken("private-corp", "")
+	if err != nil || got != plainToken {
+		t.Fatalf("ResolveSkillSourceToken failed: got=%q err=%v", got, err)
+	}
+}

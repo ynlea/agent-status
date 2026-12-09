@@ -9,7 +9,7 @@
 
 ### Monitor coding agents across devices, observe token usage, cost, and subscription quotas
 
-Multi-Agent Status · Usage Insights · Subscription Quotas · Remote Ops
+Multi-Agent Status · Usage Insights · Subscription Quotas · Skill Management · Remote Ops
 
 <br />
 
@@ -160,6 +160,7 @@ See **[docs/install.md](docs/install.md)** and **[docs/deploy.md](docs/deploy.md
 
 - **Multi-agent status & remote ops**: Unified status engine covering 26 coding agents (Claude Code, Codex, Antigravity, Gemini CLI, Copilot CLI, OpenCode, Pi, Oh My Pi, OmO, DeepSeek Harness, Kimi, Qwen, OpenClaw, Hermes, Cline, Roo Code, Kilo, Amp, Droid, Goose, Zed, Kiro, Grok, ZCode, CodeBuddy, WorkBuddy) over a local atomic signal bus (`~/.agent-status/markers/`), with `setup --all` installation/clean uninstall, one-time pairing, remote monitor commands, and server-side local release mirroring.
 - **Usage observability & subscription quotas**: Dual-frequency read-only incremental scanning of JSONL/compressed logs, SQLite databases, and Windows WSL distros; near-real-time request records; 24-week calendar heatmaps, 7×24 activity rhythms, token anatomy bars, and cross-filtered rankings; automatic OpenRouter / LiteLLM price-book syncing for cost estimation; and live quota tracking across 15 providers (Antigravity, Codex, Claude, Copilot, Gemini, Cline, Kilo, OpenCode, Kimi, Droid, Hermes, ZCode, Amp, Kiro, Grok).
+- **Multi-agent skill management & safe sync**: Independent central skill library (`~/.qingya/skills/`) with server-hosted content-addressed bundle relay (`<dbDir>/skill-bundles/<sha256>.tar.gz`) for cross-device convergence; supports local scan & SHA-256 dedup import, universal paste (`owner/repo`, `owner/repo@skill`, Git URLs, `npx skills add`), local `.zip`/`.tar.gz` upload, encrypted private Git sources, and toggleable `skills.sh`/`ClawHub` search; includes a pure-Go tiered static security auditor (hard-blocking Zip-Slip/Tar-Slip and escaping symlinks, flagging hidden Unicode/Bidi, piped `curl | sh`, credential exfiltration, and prompt-injection overrides); enforces `merge` single-skill adaptive deployment across coding agents, Orca multi-account roots, separated Windows/WSL targets, and explicit project roots with shared `~/.agents/skills/` refcount arbitration, Fail-Closed 3-way conflict resolution, rolling 10-snapshot rollback, desktop 3-tab console (`Library / Discover / Agents`), mobile quick console, and `agent-status-monitor skill` CLI.
 - **Cross-platform client & privacy boundary**: Windows Desktop collapsible sidebar, `Ctrl+K` command palette, Dynamic Island, and managed local monitor; Android floating liquid-glass navigation bar with per-device/per-agent/DND notification rules; reports only machine IDs, short project names, states, and short summaries—never full conversation transcripts or raw prompts.
 
 ## Architecture
@@ -169,12 +170,14 @@ Workstations / Servers (Linux · Windows · WSL)
   └─ agent-status-monitor
        ├─ Unified status engine (Hooks · Plugins · Atomic marker bus · File watchers)
        ├─ Passive usage scanner (26 agents: JSONL · SQLite · WSL incremental cursors)
-       └─ Subscription quota probes (15 CLI / API providers)
+       ├─ Subscription quota probes (15 CLI / API providers)
+       └─ Skill controller (~/.qingya/skills store · adaptive merge deploy · snapshots)
              │  HTTPS / Tailscale (Bearer Key · One-time pairing)
              ▼
        agent-status-server (Single Go binary · SQLite WAL)
          ├─ State aggregation & WebSocket hub (/api/v1/ws)
          ├─ Idempotent usage storage & OpenRouter pricing sync
+         ├─ Skill library metadata, content-addressed bundles (/api/v1/skills/bundles) & sync
          ├─ Remote command queue & local release mirror (/api/v1/releases)
          └─ Qingya Client (Windows Desktop + Dynamic Island / Android / Web)
 ```
@@ -186,9 +189,9 @@ Workstations / Servers (Linux · Windows · WSL)
 
 | Guide | Topics |
 | --- | --- |
-| [Install & Local Management](docs/install.md) | Linux/Windows installers, one-time pairing, usage rebuild, 26-agent log directories, and release assets (ZH) |
+| [Install & Local Management](docs/install.md) | Linux/Windows installers, one-time pairing, usage rebuild, 26-agent log directories, skill CLI, and release assets (ZH) |
 | [Manual Deploy & Ops](docs/deploy.md) | Go & Docker Compose flags, hook wiring, WSL modes, remote access, privacy, and notification defaults (ZH) |
-| [API Contract (v1)](docs/api.md) | Authentication, session state semantics, REST endpoints, and WebSocket event payloads |
+| [API Contract (v1)](docs/api.md) | Authentication, session state semantics, REST endpoints (status/usage/quotas/skills), remote commands, and WebSocket events |
 | [OpenAPI Spec](api/openapi.yaml) | Machine-readable HTTP API schema |
 | [Qingya Client Guide](mobile/README.md) | Running Flutter locally, Windows packaging script, and mock server integration (ZH) |
 | [Example Configs](configs/monitor.example.json) | Monitor config template plus [Claude Hooks](configs/claude-hooks.example.json) and [DeepSeek Harness Hooks](configs/dsh-hooks.example.json) |

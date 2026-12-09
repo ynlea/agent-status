@@ -179,6 +179,844 @@ paths:
           description: Switching Protocols
         "401":
           $ref: "#/components/responses/Error"
+  /api/v1/skills/config:
+    get:
+      summary: Get full skill management config snapshot
+      responses:
+        "200":
+          description: Skill configuration snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillConfigSnapshot"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/settings:
+    get:
+      summary: Get global skill management settings
+      responses:
+        "200":
+          description: Skill settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillSettings"
+        "401":
+          $ref: "#/components/responses/Error"
+    put:
+      summary: Replace global skill management settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillSettings"
+      responses:
+        "200":
+          description: Updated settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+    patch:
+      summary: Partially update global skill management settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillSettings"
+      responses:
+        "200":
+          description: Updated settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills:
+    get:
+      summary: List managed skill records
+      parameters:
+        - name: scope
+          in: query
+          schema:
+            type: string
+            enum: [global, device_local, project]
+        - name: machine_id
+          in: query
+          schema: { type: string }
+        - name: project_id
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Skill records list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version: { type: integer, format: int64 }
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/SkillRecord" }
+        "401":
+          $ref: "#/components/responses/Error"
+    post:
+      summary: Create or upsert a managed skill record
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillRecord"
+      responses:
+        "200":
+          description: Saved skill record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/{id}:
+    get:
+      summary: Get a single managed skill record
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Skill record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillRecord"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+    put:
+      summary: Replace a managed skill record
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillRecord"
+      responses:
+        "200":
+          description: Updated skill record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+    patch:
+      summary: Partially update a managed skill record
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillRecord"
+      responses:
+        "200":
+          description: Updated skill record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+    delete:
+      summary: Delete a managed skill record
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/assignments:
+    get:
+      summary: List skill-to-agent/device/project assignments
+      parameters:
+        - name: skill_id
+          in: query
+          schema: { type: string }
+        - name: machine_id
+          in: query
+          schema: { type: string }
+        - name: client_id
+          in: query
+          schema: { type: string }
+        - name: scope
+          in: query
+          schema: { type: string, enum: [global, project] }
+        - name: project_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Assignments list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version: { type: integer, format: int64 }
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/SkillAssignment" }
+        "401":
+          $ref: "#/components/responses/Error"
+    put:
+      summary: Upsert a single skill assignment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillAssignment"
+      responses:
+        "200":
+          description: Saved assignment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+    delete:
+      summary: Delete a skill assignment by ID or composite key
+      parameters:
+        - name: id
+          in: query
+          schema: { type: string }
+        - name: skill_id
+          in: query
+          schema: { type: string }
+        - name: machine_id
+          in: query
+          schema: { type: string }
+        - name: client_id
+          in: query
+          schema: { type: string }
+        - name: target_key
+          in: query
+          schema: { type: string }
+        - name: scope
+          in: query
+          schema: { type: string }
+        - name: project_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/assignments/{id}:
+    delete:
+      summary: Delete a skill assignment by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/assignments/batch:
+    post:
+      summary: Batch upsert skill assignments
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  items: { $ref: "#/components/schemas/SkillAssignment" }
+      responses:
+        "200":
+          description: Batch saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/sources:
+    get:
+      summary: List configured private Git/custom skill sources (secrets redacted)
+      responses:
+        "200":
+          description: Skill sources list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version: { type: integer, format: int64 }
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/SkillSource" }
+        "401":
+          $ref: "#/components/responses/Error"
+    post:
+      summary: Create or upsert a custom private Git skill source
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillSourceUpsertRequest"
+      responses:
+        "200":
+          description: Saved source
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/sources/{id}:
+    get:
+      summary: Get a single custom skill source (secrets redacted)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Skill source
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillSource"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+    put:
+      summary: Replace a custom skill source
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillSourceUpsertRequest"
+      responses:
+        "200":
+          description: Updated source
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+    patch:
+      summary: Partially update a custom skill source
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillSourceUpsertRequest"
+      responses:
+        "200":
+          description: Updated source
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+    delete:
+      summary: Delete a custom skill source
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/bundles:
+    post:
+      summary: Upload, safely unpack, audit, and store a content-addressed skill bundle (.tar.gz or .zip)
+      requestBody:
+        required: true
+        content:
+          application/gzip:
+            schema:
+              type: string
+              format: binary
+          application/zip:
+            schema:
+              type: string
+              format: binary
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          description: Stored canonical .tar.gz bundle metadata and audit summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillBundleUploadResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/bundles/{sha256}:
+    get:
+      summary: Download a content-addressed skill bundle (.tar.gz, gzip middleware bypassed)
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
+      responses:
+        "200":
+          description: Raw .tar.gz archive stream with X-Content-SHA256 header
+          content:
+            application/gzip:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+    head:
+      summary: Check whether a content-addressed skill bundle exists
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
+      responses:
+        "200":
+          description: Bundle exists
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+    post:
+      summary: Upload a content-addressed skill bundle with expected SHA-256 verification
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
+      requestBody:
+        required: true
+        content:
+          application/gzip:
+            schema:
+              type: string
+              format: binary
+          application/zip:
+            schema:
+              type: string
+              format: binary
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          description: Verified and stored bundle
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillBundleUploadResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/sync:
+    get:
+      summary: Monitor pull versioned desired skill config envelope
+      parameters:
+        - name: machine_id
+          in: query
+          required: true
+          schema: { type: string }
+        - name: since_version
+          in: query
+          schema: { type: integer, format: int64 }
+      responses:
+        "200":
+          description: Desired skill configuration envelope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillConfigSyncEnvelope"
+        "304":
+          description: Not Modified (monitor is already on latest config version)
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/sync/trigger:
+    post:
+      summary: Broadcast skill_config_updated wake-up to one or all monitors
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                machine_id: { type: string }
+                reason: { type: string }
+      responses:
+        "200":
+          description: Triggered
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/report:
+    post:
+      summary: Monitor report local skill scan, deployment, and conflict status
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillReportRequest"
+      responses:
+        "200":
+          description: Accepted with latest server config_version
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillReportResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/machines:
+    get:
+      summary: List skill sync and conflict overview across all machines
+      responses:
+        "200":
+          description: Machine skill statuses overview
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  config_version: { type: integer, format: int64 }
+                  machines:
+                    type: array
+                    items: { $ref: "#/components/schemas/SkillMachineStatus" }
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/machines/{machine_id}:
+    get:
+      summary: Get detailed skill sync, agent directory, and conflict status for one machine
+      parameters:
+        - name: machine_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Machine skill status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMachineStatus"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/machines/{machine_id}/sync:
+    post:
+      summary: Push a manual skill_config_updated wake-up to one machine
+      parameters:
+        - name: machine_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Push result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  version: { type: integer, format: int64 }
+                  pushed: { type: boolean }
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/discover:
+    get:
+      summary: Search public skill marketplaces (skills.sh / ClawHub) when enabled in settings
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: source
+          in: query
+          schema:
+            type: string
+            enum: [all, skills.sh, skills_sh, clawhub]
+            default: all
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 50
+      responses:
+        "200":
+          description: Normalized marketplace search results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillSearchResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          description: Online discovery disabled in settings (code discovery_disabled)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /api/v1/skills/fetch:
+    post:
+      summary: Fetch, parse, and statically audit a remote Git/URL/shorthand skill source before installing (alias /api/v1/skills/preview)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillFetchRequest"
+      responses:
+        "200":
+          description: Pre-install preview with SKILL.md metadata, files, bundle meta, audit findings, or multi-skill available_paths
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillFetchPreviewResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "502":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/preview:
+    post:
+      summary: Alias for POST /api/v1/skills/fetch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillFetchRequest"
+      responses:
+        "200":
+          description: Pre-install preview
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillFetchPreviewResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/install:
+    post:
+      summary: Commit a verified/fetched skill bundle into the central hub (blocks high-risk findings unless allow_high_risk is true)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillInstallRequest"
+      responses:
+        "200":
+          description: Installed skill record and bumped config version
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillMutationResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "422":
+          description: High-risk static audit findings require explicit confirmation (code high_risk_blocked)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /api/v1/skills/import/commit:
+    post:
+      summary: Atomically commit scanned local skills and assignments from a monitor into the central hub
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkillImportCommitRequest"
+      responses:
+        "200":
+          description: Import commit summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillImportCommitResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/v1/skills/check-updates:
+    post:
+      summary: Manually check remote Git commits for upstream updates on managed skills
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                skill_ids:
+                  type: array
+                  items: { type: string }
+      responses:
+        "200":
+          description: Upstream update check results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillCheckUpdatesResponse"
+        "401":
+          $ref: "#/components/responses/Error"
 components:
   securitySchemes:
     bearerAuth:
@@ -233,3 +1071,496 @@ components:
           properties:
             code: { type: string }
             message: { type: string }
+    SkillCustomClientConfig:
+      type: object
+      required: [id, display_name]
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+        global_path: { type: string }
+        project_path: { type: string }
+        deploy_mode: { type: string, enum: [auto, symlink, copy] }
+        max_scan_depth: { type: integer }
+        platform: { type: string, enum: ["", linux, darwin, windows] }
+        enabled: { type: boolean }
+        notes: { type: string }
+    SkillSettings:
+      type: object
+      properties:
+        config_version: { type: integer, format: int64 }
+        default_deploy_mode: { type: string, enum: [auto, symlink, copy] }
+        enable_public_markets: { type: boolean }
+        enable_skills_sh: { type: boolean }
+        enable_clawhub: { type: boolean }
+        auto_check_updates: { type: boolean }
+        update_check_interval_hours: { type: integer }
+        block_high_risk_by_default: { type: boolean }
+        max_bundle_compressed_bytes: { type: integer, format: int64 }
+        max_bundle_uncompressed_bytes: { type: integer, format: int64 }
+        max_bundle_file_count: { type: integer }
+        max_snapshots_per_machine: { type: integer }
+        sync_universal_global_dir: { type: boolean }
+        agent_deploy_modes:
+          type: object
+          additionalProperties: { type: string }
+        custom_clients:
+          type: array
+          items: { $ref: "#/components/schemas/SkillCustomClientConfig" }
+        updated_at: { type: string, format: date-time }
+    SkillAuditFinding:
+      type: object
+      required: [rule_id, severity, category, title]
+      properties:
+        rule_id: { type: string }
+        severity: { type: string, enum: [low, medium, high] }
+        category: { type: string }
+        file_path: { type: string }
+        line: { type: integer }
+        column: { type: integer }
+        title: { type: string }
+        description: { type: string }
+        snippet: { type: string }
+    SkillAuditSummary:
+      type: object
+      properties:
+        risk_level: { type: string, enum: [none, low, medium, high] }
+        blocked_by_default: { type: boolean }
+        acknowledged: { type: boolean }
+        acknowledged_at: { type: string, format: date-time }
+        high_count: { type: integer }
+        medium_count: { type: integer }
+        low_count: { type: integer }
+        findings:
+          type: array
+          items: { $ref: "#/components/schemas/SkillAuditFinding" }
+        audited_at: { type: string, format: date-time }
+    SkillFileEntry:
+      type: object
+      required: [path, size]
+      properties:
+        path: { type: string }
+        size: { type: integer, format: int64 }
+        sha256: { type: string }
+        mode: { type: string }
+        is_executable: { type: boolean }
+        is_binary: { type: boolean }
+    SkillBundleMeta:
+      type: object
+      required: [sha256, compressed_bytes, uncompressed_bytes, file_count]
+      properties:
+        sha256: { type: string }
+        tree_sha256: { type: string }
+        compressed_bytes: { type: integer, format: int64 }
+        uncompressed_bytes: { type: integer, format: int64 }
+        file_count: { type: integer }
+        files:
+          type: array
+          items: { $ref: "#/components/schemas/SkillFileEntry" }
+        created_at: { type: string, format: date-time }
+    SkillBundleUploadResponse:
+      type: object
+      properties:
+        ok: { type: boolean }
+        bundle: { $ref: "#/components/schemas/SkillBundleMeta" }
+        reused: { type: boolean }
+        suggested_slug: { type: string }
+        name: { type: string }
+        description: { type: string }
+        license: { type: string }
+        compatibility: { type: string }
+        allowed_tools:
+          type: array
+          items: { type: string }
+        markdown_body: { type: string }
+        truncated: { type: boolean }
+        audit: { $ref: "#/components/schemas/SkillAuditSummary" }
+        warnings:
+          type: array
+          items: { type: string }
+    SkillOrigin:
+      type: object
+      properties:
+        kind: { type: string, enum: [github, git, private_git, local, archive, market, scan_import] }
+        source_id: { type: string }
+        raw_input: { type: string }
+        repo_url: { type: string }
+        owner: { type: string }
+        repo: { type: string }
+        ref: { type: string }
+        commit_sha: { type: string }
+        subpath: { type: string }
+        market_name: { type: string }
+        market_slug: { type: string }
+        fetcher_machine_id: { type: string }
+    SkillRecord:
+      type: object
+      required: [id, slug, name, scope]
+      properties:
+        id: { type: string }
+        slug: { type: string }
+        name: { type: string }
+        description: { type: string }
+        license: { type: string }
+        compatibility: { type: string }
+        allowed_tools:
+          type: array
+          items: { type: string }
+        metadata:
+          type: object
+          additionalProperties: { type: string }
+        extensions:
+          type: object
+          additionalProperties: true
+        scope: { type: string, enum: [global, device_local, project] }
+        machine_id: { type: string }
+        project_id: { type: string }
+        tags:
+          type: array
+          items: { type: string }
+        deploy_mode: { type: string }
+        enabled: { type: boolean }
+        bundle_sha256: { type: string }
+        tree_sha256: { type: string }
+        version: { type: string }
+        file_count: { type: integer }
+        total_bytes: { type: integer, format: int64 }
+        files:
+          type: array
+          items: { $ref: "#/components/schemas/SkillFileEntry" }
+        origin: { $ref: "#/components/schemas/SkillOrigin" }
+        audit: { $ref: "#/components/schemas/SkillAuditSummary" }
+        update_available: { type: boolean }
+        latest_remote_ref: { type: string }
+        latest_remote_commit: { type: string }
+        last_checked_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    SkillSource:
+      type: object
+      required: [id, name, kind, repo_url]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        kind: { type: string, enum: [private_git, git, market] }
+        repo_url: { type: string }
+        default_branch: { type: string }
+        subpath: { type: string }
+        secret_name: { type: string }
+        auth_type: { type: string, enum: [none, token, basic, ssh] }
+        allow_private_net: { type: boolean }
+        fetcher_machine_id: { type: string }
+        enabled: { type: boolean }
+        description: { type: string }
+        last_synced_at: { type: string, format: date-time }
+        last_error: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    SkillSourceUpsertRequest:
+      allOf:
+        - $ref: "#/components/schemas/SkillSource"
+        - type: object
+          properties:
+            token: { type: string, writeOnly: true }
+            secret_value: { type: string, writeOnly: true }
+    SkillAssignment:
+      type: object
+      required: [skill_id, client_id, enabled]
+      properties:
+        id: { type: string }
+        skill_id: { type: string }
+        machine_id: { type: string }
+        client_id: { type: string }
+        target_key: { type: string }
+        scope: { type: string, enum: [global, project] }
+        project_id: { type: string }
+        enabled: { type: boolean }
+        deploy_mode: { type: string }
+        updated_at: { type: string, format: date-time }
+    SkillConflict:
+      type: object
+      required: [id, skill_slug, client_id, target_path, kind, state]
+      properties:
+        id: { type: string }
+        skill_id: { type: string }
+        skill_slug: { type: string }
+        machine_id: { type: string }
+        client_id: { type: string }
+        target_key: { type: string }
+        target_path: { type: string }
+        kind: { type: string, enum: [managed_dirty, unmanaged_external, broken_target, hash_mismatch] }
+        state: { type: string, enum: [absent, managed_clean, managed_dirty, shared_by_other_agent, unmanaged_external] }
+        expected_tree_sha256: { type: string }
+        deployed_tree_sha256: { type: string }
+        local_tree_sha256: { type: string }
+        message: { type: string }
+        detected_at: { type: string, format: date-time }
+    SkillDeployedItem:
+      type: object
+      properties:
+        skill_id: { type: string }
+        slug: { type: string }
+        name: { type: string }
+        path: { type: string }
+        state: { type: string }
+        deploy_mode: { type: string }
+        tree_sha256: { type: string }
+        read_only: { type: boolean }
+        updated_at: { type: string, format: date-time }
+    SkillClientStatus:
+      type: object
+      properties:
+        client_id: { type: string }
+        display_name: { type: string }
+        target_key: { type: string }
+        environment: { type: string, enum: [native, orca, wsl, project, custom] }
+        account_label: { type: string }
+        installed: { type: boolean }
+        cross_boundary: { type: boolean }
+        skills_dir: { type: string }
+        canonical_dir: { type: string }
+        shared_with_clients:
+          type: array
+          items: { type: string }
+        default_deploy_mode: { type: string }
+        effective_deploy_mode: { type: string }
+        managed_count: { type: integer }
+        unmanaged_count: { type: integer }
+        conflict_count: { type: integer }
+        reload_hint: { type: string }
+        notes: { type: string }
+        project_id: { type: string }
+        deployed_skills:
+          type: array
+          items: { $ref: "#/components/schemas/SkillDeployedItem" }
+    SkillMachineStatus:
+      type: object
+      required: [machine_id, sync_state, config_version]
+      properties:
+        machine_id: { type: string }
+        machine_name: { type: string }
+        platform: { type: string }
+        online: { type: boolean }
+        sync_state: { type: string, enum: [synced, pending, conflict, error, disabled] }
+        config_version: { type: integer, format: int64 }
+        config_hash: { type: string }
+        central_store_dir: { type: string }
+        managed_skill_count: { type: integer }
+        deployed_count: { type: integer }
+        unmanaged_count: { type: integer }
+        conflict_count: { type: integer }
+        snapshot_count: { type: integer }
+        pending_bundles:
+          type: array
+          items: { type: string }
+        clients:
+          type: array
+          items: { $ref: "#/components/schemas/SkillClientStatus" }
+        conflicts:
+          type: array
+          items: { $ref: "#/components/schemas/SkillConflict" }
+        last_error: { type: string }
+        last_synced_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    SkillConfigSnapshot:
+      type: object
+      properties:
+        version: { type: integer, format: int64 }
+        settings: { $ref: "#/components/schemas/SkillSettings" }
+        skills:
+          type: array
+          items: { $ref: "#/components/schemas/SkillRecord" }
+        assignments:
+          type: array
+          items: { $ref: "#/components/schemas/SkillAssignment" }
+        sources:
+          type: array
+          items: { $ref: "#/components/schemas/SkillSource" }
+        machines:
+          type: array
+          items: { $ref: "#/components/schemas/SkillMachineStatus" }
+        updated_at: { type: string, format: date-time }
+    SkillConfigSyncEnvelope:
+      type: object
+      properties:
+        version: { type: integer, format: int64 }
+        config_hash: { type: string }
+        machine_id: { type: string }
+        generated_at: { type: string, format: date-time }
+        settings: { $ref: "#/components/schemas/SkillSettings" }
+        skills:
+          type: array
+          items: { $ref: "#/components/schemas/SkillRecord" }
+        assignments:
+          type: array
+          items: { $ref: "#/components/schemas/SkillAssignment" }
+        sources:
+          type: array
+          items: { $ref: "#/components/schemas/SkillSource" }
+        project_roots:
+          type: object
+          additionalProperties: { type: string }
+        resolved_secrets:
+          type: object
+          additionalProperties: { type: string }
+    SkillReportRequest:
+      type: object
+      required: [machine_id, status]
+      properties:
+        machine_id: { type: string }
+        machine_name: { type: string }
+        platform: { type: string }
+        reported_at: { type: string, format: date-time }
+        status: { $ref: "#/components/schemas/SkillMachineStatus" }
+    SkillReportResponse:
+      type: object
+      properties:
+        ok: { type: boolean }
+        config_version: { type: integer, format: int64 }
+    SkillSearchResult:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        slug: { type: string }
+        description: { type: string }
+        market: { type: string, enum: [skills.sh, clawhub] }
+        author: { type: string }
+        repo: { type: string }
+        subpath: { type: string }
+        install_spec: { type: string }
+        homepage_url: { type: string }
+        stars: { type: integer }
+        installs: { type: integer }
+        tags:
+          type: array
+          items: { type: string }
+        updated_at: { type: string, format: date-time }
+    SkillSearchResponse:
+      type: object
+      properties:
+        query: { type: string }
+        enabled: { type: boolean }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/SkillSearchResult" }
+        warnings:
+          type: array
+          items: { type: string }
+    SkillFetchRequest:
+      type: object
+      required: [source_input]
+      properties:
+        source_input: { type: string }
+        source_id: { type: string }
+        ref: { type: string }
+        subpath: { type: string }
+        fetcher_machine_id: { type: string }
+    SkillFetchPreviewResponse:
+      type: object
+      properties:
+        ok: { type: boolean }
+        suggested_slug: { type: string }
+        name: { type: string }
+        description: { type: string }
+        license: { type: string }
+        compatibility: { type: string }
+        allowed_tools:
+          type: array
+          items: { type: string }
+        markdown_body: { type: string }
+        truncated: { type: boolean }
+        origin: { $ref: "#/components/schemas/SkillOrigin" }
+        bundle: { $ref: "#/components/schemas/SkillBundleMeta" }
+        audit: { $ref: "#/components/schemas/SkillAuditSummary" }
+        warnings:
+          type: array
+          items: { type: string }
+        available_paths:
+          type: array
+          items: { type: string }
+        error: { type: string }
+    SkillInstallRequest:
+      type: object
+      required: [scope]
+      properties:
+        slug: { type: string }
+        name: { type: string }
+        description: { type: string }
+        scope: { type: string, enum: [global, device_local, project] }
+        machine_id: { type: string }
+        project_id: { type: string }
+        tags:
+          type: array
+          items: { type: string }
+        deploy_mode: { type: string }
+        bundle_sha256: { type: string }
+        tree_sha256: { type: string }
+        source_input: { type: string }
+        source_id: { type: string }
+        ref: { type: string }
+        subpath: { type: string }
+        origin: { $ref: "#/components/schemas/SkillOrigin" }
+        audit: { $ref: "#/components/schemas/SkillAuditSummary" }
+        allow_high_risk: { type: boolean }
+        confirm_high_risk: { type: boolean }
+        assignments:
+          type: array
+          items: { $ref: "#/components/schemas/SkillAssignment" }
+        overwrite: { type: boolean }
+    SkillImportCommitRequest:
+      type: object
+      required: [machine_id, items]
+      properties:
+        machine_id: { type: string }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              record: { $ref: "#/components/schemas/SkillRecord" }
+              assignments:
+                type: array
+                items: { $ref: "#/components/schemas/SkillAssignment" }
+              overwrite: { type: boolean }
+              bundle_sha256: { type: string }
+    SkillImportCommitResponse:
+      type: object
+      properties:
+        ok: { type: boolean }
+        config_version: { type: integer, format: int64 }
+        created: { type: integer }
+        updated: { type: integer }
+        skipped: { type: integer }
+        imported_ids:
+          type: array
+          items: { type: string }
+        warnings:
+          type: array
+          items: { type: string }
+    SkillCheckUpdatesResponse:
+      type: object
+      properties:
+        ok: { type: boolean }
+        checked_count: { type: integer }
+        updates_found: { type: integer }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              skill_id: { type: string }
+              skill_slug: { type: string }
+              current_commit: { type: string }
+              latest_commit: { type: string }
+              update_available: { type: boolean }
+              error: { type: string }
+        checked_at: { type: string, format: date-time }
+    SkillMutationResponse:
+      type: object
+      properties:
+        ok: { type: boolean }
+        version: { type: integer, format: int64 }
+        settings: { $ref: "#/components/schemas/SkillSettings" }
+        skill: { $ref: "#/components/schemas/SkillRecord" }
+        assignment: { $ref: "#/components/schemas/SkillAssignment" }
+        source: { $ref: "#/components/schemas/SkillSource" }

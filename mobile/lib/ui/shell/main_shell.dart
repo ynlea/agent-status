@@ -13,6 +13,7 @@ import '../../data/prefs/settings_store.dart';
 import '../../data/repo/mcp_repository.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
+import '../../data/repo/skill_repository.dart';
 import '../../data/repo/sprout_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_events_repository.dart';
@@ -115,6 +116,25 @@ const _gatewayDestinations = <_NavDestination>[
   ),
 ];
 
+/// 技能管理桌面侧栏分组子导航（与 `kSkillTab*` 一一对应）。
+const _skillDestinations = <_NavDestination>[
+  _NavDestination(
+    label: '技能库',
+    icon: Icons.auto_awesome_outlined,
+    activeIcon: Icons.auto_awesome_rounded,
+  ),
+  _NavDestination(
+    label: '发现安装',
+    icon: Icons.explore_outlined,
+    activeIcon: Icons.explore_rounded,
+  ),
+  _NavDestination(
+    label: '代理目录',
+    icon: Icons.folder_copy_outlined,
+    activeIcon: Icons.folder_copy_rounded,
+  ),
+];
+
 class _OpenPaletteIntent extends Intent {
   const _OpenPaletteIntent();
 }
@@ -208,6 +228,18 @@ class _MainShellState extends ConsumerState<MainShell>
       if (cur.analytics == null) {
         unawaited(repo.loadAnalytics(silent: true));
       }
+    }
+  }
+
+  void _onSelectSkillTab(int tab) {
+    final targetTab = tab.clamp(kSkillTabLibrary, kSkillTabAgents);
+    ref.read(skillTabProvider.notifier).state = targetTab;
+    if (widget.navigationShell.currentIndex != 9) {
+      _onTap(9);
+    }
+    final cur = ref.read(skillRepositoryProvider);
+    if (!cur.initialized && !cur.loading) {
+      unawaited(ref.read(skillRepositoryProvider.notifier).ensureInitialized());
     }
   }
 
@@ -451,6 +483,17 @@ class _MainShellState extends ConsumerState<MainShell>
     final mcpGatewayTab = ref
         .watch(mcpGatewayTabProvider)
         .clamp(kMcpTabRouting, kMcpTabCalls);
+    final skillTab = ref
+        .watch(skillTabProvider)
+        .clamp(kSkillTabLibrary, kSkillTabAgents);
+    final skillBadges = ref.watch(
+      skillRepositoryProvider.select(
+        (s) => (
+          conflicts: s.totalConflictCount,
+          pending: s.pendingSyncMachineCount,
+        ),
+      ),
+    );
     final quotaAlertCount = ref.watch(
       quotaRepositoryProvider.select((q) => q.lowOrExpired().length),
     );
@@ -476,6 +519,7 @@ class _MainShellState extends ConsumerState<MainShell>
           sidebarBuilder: (context, labelOpacity) => _CollapsibleSidebar(
             index: index,
             gatewayTab: mcpGatewayTab,
+            skillTab: skillTab,
             collapsed: collapsed,
             labelOpacity: labelOpacity,
             connected: shellStats.connected,
@@ -485,11 +529,14 @@ class _MainShellState extends ConsumerState<MainShell>
             quotaAlertCount: quotaAlertCount,
             mcpPendingCount: shellStats.mcpPendingCount,
             mcpActiveSessionsCount: shellStats.mcpActiveSessionsCount,
+            skillConflictCount: skillBadges.conflicts,
+            skillPendingCount: skillBadges.pending,
             showSprout: sproutEnabled,
             desktopMonitor: _desktopMonitor,
             appUpdate: appUpdate,
             onTap: _onTap,
             onSelectGatewayTab: _onSelectGatewayTab,
+            onSelectSkillTab: _onSelectSkillTab,
             onOpenCommandPalette: _openCommandPalette,
             onRefreshServer: () => unawaited(
               ref.read(statusRepositoryProvider.notifier).refresh(),
@@ -906,6 +953,7 @@ class _CollapsibleSidebar extends StatelessWidget {
   const _CollapsibleSidebar({
     required this.index,
     required this.gatewayTab,
+    required this.skillTab,
     required this.collapsed,
     required this.labelOpacity,
     required this.connected,
@@ -915,11 +963,14 @@ class _CollapsibleSidebar extends StatelessWidget {
     required this.quotaAlertCount,
     required this.mcpPendingCount,
     required this.mcpActiveSessionsCount,
+    required this.skillConflictCount,
+    required this.skillPendingCount,
     required this.showSprout,
     required this.desktopMonitor,
     required this.appUpdate,
     required this.onTap,
     required this.onSelectGatewayTab,
+    required this.onSelectSkillTab,
     required this.onOpenCommandPalette,
     required this.onRefreshServer,
     required this.onTapDesktopMonitor,
@@ -928,6 +979,7 @@ class _CollapsibleSidebar extends StatelessWidget {
 
   final int index;
   final int gatewayTab;
+  final int skillTab;
   final bool collapsed;
   final Animation<double> labelOpacity;
   final bool connected;
@@ -937,11 +989,14 @@ class _CollapsibleSidebar extends StatelessWidget {
   final int quotaAlertCount;
   final int mcpPendingCount;
   final int mcpActiveSessionsCount;
+  final int skillConflictCount;
+  final int skillPendingCount;
   final bool showSprout;
   final DesktopMonitorState desktopMonitor;
   final AppUpdateState appUpdate;
   final ValueChanged<int> onTap;
   final ValueChanged<int> onSelectGatewayTab;
+  final ValueChanged<int> onSelectSkillTab;
   final VoidCallback onOpenCommandPalette;
   final VoidCallback onRefreshServer;
   final VoidCallback onTapDesktopMonitor;
@@ -1137,6 +1192,36 @@ class _CollapsibleSidebar extends StatelessWidget {
                             : (mcpActiveSessionsCount > 0 ? c.doneSoft : null))
                         : null,
                     onTap: () => onSelectGatewayTab(g),
+                  ),
+
+                // 分组 4：技能管理（与 MCP 网关对称，3 项直达入口）
+                const SizedBox(height: 8),
+                _SidebarGroupHeader(
+                  title: '技能管理',
+                  labelOpacity: labelOpacity,
+                ),
+                for (var s = 0; s < _skillDestinations.length; s++)
+                  _SidebarTile(
+                    destination: _skillDestinations[s],
+                    selected: index == 9 && skillTab == s,
+                    collapsed: collapsed,
+                    labelOpacity: labelOpacity,
+                    badgeCount: s == kSkillTabLibrary
+                        ? (skillConflictCount > 0
+                            ? skillConflictCount
+                            : skillPendingCount)
+                        : 0,
+                    badgeColor: s == kSkillTabLibrary
+                        ? (skillConflictCount > 0
+                            ? c.confirm
+                            : (skillPendingCount > 0 ? c.working : null))
+                        : null,
+                    badgeSoft: s == kSkillTabLibrary
+                        ? (skillConflictCount > 0
+                            ? c.confirmSoft
+                            : (skillPendingCount > 0 ? c.workingSoft : null))
+                        : null,
+                    onTap: () => onSelectSkillTab(s),
                   ),
               ],
             ),

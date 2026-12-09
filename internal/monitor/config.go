@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ynlea/agent-status/internal/skillclients"
 	"github.com/ynlea/agent-status/pkg/apitypes"
 	"github.com/ynlea/agent-status/pkg/buildinfo"
 )
@@ -86,6 +87,8 @@ type Config struct {
 	MCPDataDir string `json:"mcp_data_dir,omitempty"`
 	// MCPServerKey overrides default gateway server key in client configs (default qingya).
 	MCPServerKey string `json:"mcp_server_key,omitempty"`
+	// SkillsDataDir stores local managed skill store, offline sync cache, ownership ledger, and snapshots (default ~/.qingya/skills).
+	SkillsDataDir string `json:"skills_data_dir,omitempty"`
 
 	// ConfigPath is the absolute path of this monitor.json (not serialized).
 	ConfigPath string `json:"-"`
@@ -207,6 +210,15 @@ func (c *Config) EffectiveMCPServerKey() string {
 		return strings.TrimSpace(c.MCPServerKey)
 	}
 	return apitypes.MCPDefaultServerKey
+}
+
+// EffectiveSkillsDataDir 返回本地技能中央库根目录（默认 ~/.qingya/skills，支持 monitor.json 与 QINGYA_SKILLS_DIR 覆写）。
+func (c *Config) EffectiveSkillsDataDir() string {
+	override := ""
+	if c != nil {
+		override = strings.TrimSpace(c.SkillsDataDir)
+	}
+	return skillclients.ResolveCentralSkillsDir(skillclients.DetectEnv(), override)
 }
 
 func (c *Config) QuotaAgentDisabled(agent string) bool {
@@ -342,6 +354,9 @@ func LoadConfig(path string) (*Config, error) {
 	if strings.TrimSpace(c.MCPDataDir) == "" {
 		home, _ := os.UserHomeDir()
 		c.MCPDataDir = filepath.Join(home, ".agent-status", "mcp")
+	}
+	if strings.TrimSpace(c.SkillsDataDir) == "" {
+		c.SkillsDataDir = c.EffectiveSkillsDataDir()
 	}
 	// CommandPollSec default 5; explicit 0 disables command polling fallback.
 	if c.CommandPollSec < 0 {

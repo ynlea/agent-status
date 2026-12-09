@@ -8,11 +8,13 @@ import '../../domain/models.dart';
 import '../api/rest_client.dart';
 import '../api/ws_client.dart';
 import '../desktop/desktop_monitor.dart';
+import '../models/skill_models.dart';
 import '../prefs/settings_store.dart';
 import 'live_refresh_coordinator.dart';
 import 'mcp_repository.dart';
 import 'quota_repository.dart';
 import 'session_history_repository.dart';
+import 'skill_repository.dart';
 import 'upgrade_repository.dart';
 import 'usage_cache.dart';
 import 'usage_events_repository.dart';
@@ -363,6 +365,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     _ref.read(quotaRepositoryProvider.notifier).onMachineDeleted(mid);
     _ref.read(upgradeRepositoryProvider.notifier).onMachineDeleted(mid);
     _ref.read(mcpGatewayRepositoryProvider.notifier).onMachineDeleted(mid);
+    _ref.read(skillRepositoryProvider.notifier).onMachineDeleted(mid);
   }
 
   /// 轻量全量刷新（不打断 WS）。供轮询与回前台调用。
@@ -616,6 +619,31 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       _ref
           .read(mcpGatewayRepositoryProvider.notifier)
           .onCallsUpdated(machineId: machineId, accepted: accepted);
+      if (!state.connected) {
+        _stateMutationSeq++;
+        state = state.copyWith(connected: true);
+      }
+    } else if (type == kWsEventSkillConfigUpdated) {
+      final rawVer = payload['version'];
+      final ver = rawVer is num ? rawVer.toInt() : 0;
+      final machineId = '${payload['machine_id'] ?? ''}'.trim();
+      _ref
+          .read(skillRepositoryProvider.notifier)
+          .onConfigUpdated(version: ver, machineId: machineId);
+      if (!state.connected) {
+        _stateMutationSeq++;
+        state = state.copyWith(connected: true);
+      }
+    } else if (type == kWsEventSkillStatusUpdated) {
+      final machineId = '${payload['machine_id'] ?? ''}'.trim();
+      final rawStatus = payload['status'];
+      if (machineId.isNotEmpty && rawStatus is Map) {
+        final skillStatus =
+            SkillMachineStatus.fromJson(rawStatus.cast<String, dynamic>());
+        _ref
+            .read(skillRepositoryProvider.notifier)
+            .onStatusUpdated(machineId, skillStatus);
+      }
       if (!state.connected) {
         _stateMutationSeq++;
         state = state.copyWith(connected: true);

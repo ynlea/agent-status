@@ -319,3 +319,171 @@ func (r *Reporter) GetCommand(ctx context.Context, commandID string) (apitypes.M
 	_, err := r.doJSONRequest(ctx, http.MethodGet, "/api/v1/commands/"+url.PathEscape(strings.TrimSpace(commandID)), nil, &cmd, 2<<20)
 	return cmd, err
 }
+
+func (r *Reporter) bundleHTTPClient() *http.Client {
+	if r != nil && r.Client != nil {
+		cp := *r.Client
+		if cp.Timeout > 0 && cp.Timeout < 60*time.Second {
+			cp.Timeout = 60 * time.Second
+		}
+		return &cp
+	}
+	return &http.Client{Timeout: 60 * time.Second}
+}
+
+func isValidHexSHA256(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// SyncSkillsConfig 拉取当前设备的版本化技能期望状态同步包；服务端返回 304 时 notModified 为 true。
+func (r *Reporter) SyncSkillsConfig(ctx context.Context, sinceVersion int64) (*apitypes.SkillConfigSyncEnvelope, bool, error) {
+	q := url.Values{}
+	q.Set("machine_id", r.Cfg.MachineID)
+	if sinceVersion > 0 {
+		q.Set("since_version", strconv.FormatInt(sinceVersion, 10))
+	}
+	var env apitypes.SkillConfigSyncEnvelope
+	status, err := r.doJSONRequest(ctx, http.MethodGet, "/api/v1/skills/sync?"+q.Encode(), nil, &env, 16<<20)
+	if err != nil {
+		return nil, false, err
+	}
+	if status == http.StatusNotModified {
+		return nil, true, nil
+	}
+	return &env, false, nil
+}
+
+// ReportSkillsStatus 上报监测端本机技能扫描、落盘状态与冲突快照，返回服务端最新配置版本号。
+func (r *Reporter) ReportSkillsStatus(ctx context.Context, req apitypes.SkillReportRequest) (apitypes.SkillReportResponse, error) {
+	var resp apitypes.SkillReportResponse
+	_, err := r.doJSONRequest(ctx, http.MethodPost, "/api/v1/skills/report", req, &resp, 2<<20)
+	return resp, err
+}
+
+// UploadSkillBundle 将技能归档流（.tar.gz）按内容寻址 SHA-256 上传至中心服务端缓存。
+func (r *Reporter) UploadSkillBundle(ctx context.Context, bundleSHA256 string, tarGzBytes []byte) (apitypes.SkillBundleUploadResponse, error) {
+	var resp apitypes.SkillBundleUploadResponse
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if int64(len(tarGzBytes)) > apitypes.SkillDefaultMaxCompressedBytes {
+		return resp, fmt.Errorf("skill bundle size %d exceeds max limit %d", len(tarGzBytes), apitypes.SkillDefaultMaxCompressedBytes)
+	}
+	sum := sha256.Sum256(tarGzBytes)
+	actualHex := hex.EncodeToString(sum[:])
+	wantHex := strings.ToLower(strings.TrimSpace(bundleSHA256))
+	if wantHex == "" {
+		wantHex = actualHex
+	}
+	if !isValidHexSHA256(wantHex) {
+		return resp, fmt.Errorf("invalid skill bundle sha256: %q", bundleSHA256)
+	}
+	if actualHex != wantHex {
+		return resp, fmt.Errorf("skill bundle sha256 mismatch: got %s, want %s", actualHex, wantHex)
+	}
+	base, err := r.baseURL()
+	if err != nil {
+		return resp, err
+	}
+	endpoint := "/api/v1/skills/bundles/" + wantHex
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+endpoint, bytes.NewReader(tarGzBytes))
+	if err != nil {
+		return resp, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+r.Cfg.Key)
+	httpReq.Header.Set("Content-Type", "application/gzip")
+
+	res, err := r.bundleHTTPClient().Do(httpReq)
+	if err != nil {
+		return resp, err
+	}
+	defer res.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
+	if err != nil {
+		return resp, err
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 512 {
+			msg = msg[:512]
+		}
+		return resp, fmt.Errorf("POST %s status %d: %s", endpoint, res.StatusCode, msg)
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return resp, fmt.Errorf("decode %s response: %w", endpoint, err)
+		}
+	}
+	return resp, nil
+}
+
+// DownloadSkillBundle 按内容寻址 SHA-256 从中心服务端流式拉取技能归档并校验完整 SHA-256 与体积上限。
+func (r *Reporter) DownloadSkillBundle(ctx context.Context, bundleSHA256 string, maxBytes int64) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wantHex := strings.ToLower(strings.TrimSpace(bundleSHA256))
+	if !isValidHexSHA256(wantHex) {
+		return nil, fmt.Errorf("invalid skill bundle sha256: %q", bundleSHA256)
+	}
+	if maxBytes <= 0 {
+		maxBytes = apitypes.SkillDefaultMaxCompressedBytes
+	}
+	base, err := r.baseURL()
+	if err != nil {
+		return nil, err
+	}
+	endpoint := "/api/v1/skills/bundles/" + wantHex
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+r.Cfg.Key)
+
+	res, err := r.bundleHTTPClient().Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 512 {
+			msg = msg[:512]
+		}
+		return nil, fmt.Errorf("GET %s status %d: %s", endpoint, res.StatusCode, msg)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("downloaded skill bundle %s exceeds max limit %d bytes", wantHex, maxBytes)
+	}
+	sum := sha256.Sum256(data)
+	actualHex := hex.EncodeToString(sum[:])
+	if actualHex != wantHex {
+		return nil, fmt.Errorf("downloaded skill bundle sha256 mismatch: got %s, want %s", actualHex, wantHex)
+	}
+	return data, nil
+}
+
+// CommitSkillImport 将本机扫描确认纳管或回写中心库的技能记录与分配关系提交至中心服务端。
+func (r *Reporter) CommitSkillImport(ctx context.Context, req apitypes.SkillImportCommitRequest) (apitypes.SkillImportCommitResponse, error) {
+	var resp apitypes.SkillImportCommitResponse
+	_, err := r.doJSONRequest(ctx, http.MethodPost, "/api/v1/skills/import/commit", req, &resp, 4<<20)
+	return resp, err
+}

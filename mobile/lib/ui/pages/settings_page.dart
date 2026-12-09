@@ -12,6 +12,7 @@ import '../../data/monitor/monitor_bridge.dart';
 import '../../data/prefs/package_info_provider.dart';
 import '../../data/prefs/settings_store.dart';
 import '../../data/repo/mcp_repository.dart';
+import '../../data/repo/skill_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../data/update/app_update_controller.dart';
@@ -24,6 +25,7 @@ import '../widgets/common/glass_surface.dart';
 import '../widgets/common/smooth_scroll.dart';
 import '../widgets/mcp/mcp_settings_sheet.dart';
 import '../widgets/prototype_widgets.dart';
+import '../widgets/skills/skill_common_widgets.dart';
 
 enum _UpdateDialogAction { cancel, backgroundDownload, proceed, redownload }
 
@@ -31,6 +33,7 @@ enum _UpdateDialogAction { cancel, backgroundDownload, proceed, redownload }
 enum SettingsSection {
   connection,
   gateway,
+  skills,
   notifications,
   appearance,
   about,
@@ -40,6 +43,7 @@ SettingsSection? parseSettingsSection(String? raw) {
   return switch (raw?.trim().toLowerCase()) {
     'connection' => SettingsSection.connection,
     'gateway' || 'mcp' => SettingsSection.gateway,
+    'skills' || 'skill' => SettingsSection.skills,
     'notifications' || 'notify' => SettingsSection.notifications,
     'appearance' || 'theme' => SettingsSection.appearance,
     'about' || 'update' => SettingsSection.about,
@@ -176,6 +180,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
         unawaited(
           ref.read(mcpGatewayRepositoryProvider.notifier).ensureInitialized(),
         );
+        unawaited(
+          ref.read(skillRepositoryProvider.notifier).ensureInitialized(),
+        );
       }
       _refreshMonitorLabel();
     });
@@ -207,6 +214,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
         ref.read(settingsProvider).isConfigured) {
       unawaited(
         ref.read(mcpGatewayRepositoryProvider.notifier).ensureInitialized(),
+      );
+    } else if (next == SettingsSection.skills &&
+        ref.read(settingsProvider).isConfigured) {
+      unawaited(
+        ref.read(skillRepositoryProvider.notifier).ensureInitialized(),
       );
     }
   }
@@ -802,6 +814,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
     });
     final settings = ref.watch(settingsProvider);
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
+    final skillState = ref.watch(skillRepositoryProvider);
     ref.watch(
       statusRepositoryProvider.select(
         (s) => (
@@ -1661,6 +1674,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
     final pageTitle = switch (activeSection) {
       SettingsSection.connection => '连接与服务',
       SettingsSection.gateway => 'MCP 网关',
+      SettingsSection.skills => '技能管理',
       SettingsSection.notifications => '通知提醒',
       SettingsSection.appearance => '外观与显示',
       SettingsSection.about => '关于与更新',
@@ -1673,6 +1687,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
             ? '未配置服务地址'
             : '${settings.baseUrl} · ${isDesktopMonitorSupported ? _desktopMonitor.statusLabel : _monitorStatus}');
     final gatewayBrief = buildMcpGatewaySettingsSummary(mcpState);
+    final skillsBrief = buildSkillSettingsSummary(skillState);
     final notifyBrief = !settings.notifyEnabled
         ? '已暂停全部提醒'
         : (settings.notifyDndEnabled
@@ -1817,6 +1832,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
               subtitle: gatewayBrief,
               onTap: () => _openSection(SettingsSection.gateway),
             ),
+            Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+            _SettingsHubEntryRow(
+              icon: Icons.auto_awesome_outlined,
+              accent: c.primary,
+              title: '技能管理',
+              subtitle: skillsBrief,
+              onTap: () => _openSection(SettingsSection.skills),
+            ),
           ],
         ),
         const SizedBox(height: 18),
@@ -1875,6 +1898,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
         SettingsSection.gateway => const [
             McpGatewaySettingsSection(),
           ],
+        SettingsSection.skills => const [
+            SkillSettingsSection(),
+          ],
         SettingsSection.notifications => [
             notificationsCard,
           ],
@@ -1913,6 +1939,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
     final showBackButton = activeSection != null || !wide;
     final gatewayLoading = activeSection == SettingsSection.gateway &&
         (mcpState.loading || mcpState.busyHint != null);
+    final skillsLoading = activeSection == SettingsSection.skills &&
+        (skillState.loading || skillState.busyHint != null);
 
     return PopScope(
       canPop: activeSection == null || (!wide && widget.section != null),
@@ -1926,7 +1954,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
             QingyaGlassHeader(
               title: pageTitle,
               maxWidth: 760,
-              loading: gatewayLoading,
+              loading: gatewayLoading || skillsLoading,
               leading: showBackButton
                   ? QingyaHeaderIconButton(
                       icon: Icons.arrow_back_ios_new_rounded,
@@ -1943,6 +1971,17 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                     onTap: () => unawaited(
                       ref
                           .read(mcpGatewayRepositoryProvider.notifier)
+                          .refreshAll(),
+                    ),
+                  ),
+                if (activeSection == SettingsSection.skills && wide)
+                  QingyaHeaderIconButton(
+                    icon: Icons.refresh_rounded,
+                    tooltip: '刷新技能设置',
+                    loading: skillsLoading,
+                    onTap: () => unawaited(
+                      ref
+                          .read(skillRepositoryProvider.notifier)
                           .refreshAll(),
                     ),
                   ),

@@ -156,25 +156,27 @@ type WSEvent struct {
 }
 
 const (
-	WSSessionUpsert    = "session_upsert"
-	WSSessionRemove    = "session_remove"
-	WSNotification     = "notification"
-	WSMachineOnline    = "machine_online"
-	WSMachineOffline   = "machine_offline"
-	WSMachineDeleted   = "machine_deleted"
-	WSError            = "error"
-	WSMonitorCommand   = "monitor_command"   // server → monitor: leased command payload
-	WSMonitorHello     = "monitor_hello"     // monitor → server (optional)
-	WSCommandAvailable = "command_available" // optional notify
-	WSUsageUpdated     = "usage_updated"     // server → app: new usage events persisted
-	WSQuotaUpdated     = "quota_updated"      // server → app: subscription quota snapshots updated
-	WSCommandUpdated   = "command_updated"    // server → app: remote command / upgrade stage updated
-	WSMCPConfigUpdated = "mcp_config_updated" // server → app & monitor: MCP gateway config version changed
-	WSMCPStatusUpdated = "mcp_status_updated" // server → app: machine MCP gateway runtime status updated
-	WSMCPCallsUpdated  = "mcp_calls_updated"  // server → app: new MCP compact call summaries persisted
-	WSMCPLiveWatch     = "mcp_live_watch"     // server → monitor: toggle on-demand live routing event streaming
-	WSMCPLiveCall      = "mcp_live_call"      // monitor → server → live-page app: real-time tool call start/finish event
-	WSMCPLiveSnapshot  = "mcp_live_snapshot"  // monitor → server → live-page app: current in-flight calls snapshot
+	WSSessionUpsert      = "session_upsert"
+	WSSessionRemove      = "session_remove"
+	WSNotification       = "notification"
+	WSMachineOnline      = "machine_online"
+	WSMachineOffline     = "machine_offline"
+	WSMachineDeleted     = "machine_deleted"
+	WSError              = "error"
+	WSMonitorCommand     = "monitor_command"      // server → monitor: leased command payload
+	WSMonitorHello       = "monitor_hello"        // monitor → server (optional)
+	WSCommandAvailable   = "command_available"    // optional notify
+	WSUsageUpdated       = "usage_updated"        // server → app: new usage events persisted
+	WSQuotaUpdated       = "quota_updated"        // server → app: subscription quota snapshots updated
+	WSCommandUpdated     = "command_updated"      // server → app: remote command / upgrade stage updated
+	WSMCPConfigUpdated   = "mcp_config_updated"   // server → app & monitor: MCP gateway config version changed
+	WSMCPStatusUpdated   = "mcp_status_updated"   // server → app: machine MCP gateway runtime status updated
+	WSMCPCallsUpdated    = "mcp_calls_updated"    // server → app: new MCP compact call summaries persisted
+	WSMCPLiveWatch       = "mcp_live_watch"       // server → monitor: toggle on-demand live routing event streaming
+	WSMCPLiveCall        = "mcp_live_call"        // monitor → server → live-page app: real-time tool call start/finish event
+	WSMCPLiveSnapshot    = "mcp_live_snapshot"    // monitor → server → live-page app: current in-flight calls snapshot
+	WSSkillConfigUpdated = "skill_config_updated" // server → app & monitor: skill library/assignment config version changed
+	WSSkillStatusUpdated = "skill_status_updated" // server → app: machine skill sync/scan status updated
 )
 
 // MachineDeletedPayload is pushed over /api/v1/ws when a machine and its associated data are deleted.

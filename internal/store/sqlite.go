@@ -324,6 +324,9 @@ ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
 	if err := s.migrateMCP(); err != nil {
 		return err
 	}
+	if err := s.migrateSkills(); err != nil {
+		return err
+	}
 	if err := s.normalizeLegacyTimestamps(); err != nil {
 		return err
 	}

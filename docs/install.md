@@ -153,6 +153,41 @@ Windows 常驻：进程 + 可选「登录时」计划任务（`AgentStatusServer
 
 如需覆盖默认目录或关闭指定渠道，可在 `monitor.json` 中配置 `usage_dirs`（键为渠道标识）与 `usage_disabled_agents`。Windows 主机还支持自动探测 WSL 发行版内的 Linux 代理日志，可通过 `usage_wsl_mode` 或环境变量 `AGENT_STATUS_WSL_MODE` 控制策略（`both` 默认双扫 / `native-only` / `wsl-only` / `wsl-first` / `native-first`）。
 
+## 多代理技能管理（CLI 与本地中央库）
+
+监测端内置本地受管技能中央库，默认位于 `~/.qingya/skills/`（路径解析优先级：命令行 `-data-dir` > `monitor.json` 中的 `skills_data_dir` > 环境变量 `QINGYA_SKILLS_DIR` > `~/.qingya/skills`）：
+
+- `store/`：本机权威技能目录树（含 `SKILL.md`、`scripts/`、`references/`、`assets/`）。
+- `sync-envelope.json`：最近一次同步的期望状态离线缓存（`0600` 权限）。
+- `ownership.json`：本机受管落盘与共享物理目录（如 `~/.agents/skills/`）引用计数账本。
+- `snapshots/`：覆盖或回滚前自动生成的滚动快照（单机最多保留 10 份）。
+
+分发严格采用 `merge` 单技能投影模式，绝不软链整个代理父目录；遇到同名未托管技能或本地改脏的受管副本（通过 `.agent-status-skill.json` 校验）默认拦截不覆盖（Fail-Closed）。
+
+### `agent-status-monitor skill` 常用子命令
+
+所有子命令均支持 `-config <path>`（默认读取 `AGENT_STATUS_MONITOR_CONFIG` 或 `monitor.json`）、`-data-dir <dir>` 与 `-json`：
+
+```bash
+# 查看本地中央库路径、同步版本、已检测代理与冲突汇总
+agent-status-monitor skill status [-json]
+
+# 只读扫描本机全部编码代理技能目录（含 SHA-256 去重分组与静态安全审计）
+agent-status-monitor skill scan [-projects=true] [-no-orca] [-no-wsl] [-json]
+
+# 拉取最新期望配置并收敛分发（加 -dry-run 仅只读预览变更计划）
+agent-status-monitor skill sync [-dry-run] [-json]
+
+# 列出本地中央库受管技能（可按作用域筛选：global | device_local | project）
+agent-status-monitor skill list [-scope global|device_local|project] [-json]
+
+# 查看、删除或裁剪本机滚动快照
+agent-status-monitor skill snapshots [-client <client_id>] [-delete <snapshot_id>] [-prune <keep_latest>] [-json]
+
+# 按快照 ID 安全回滚指定技能目录（回滚前自动保留 pre_restore 快照，可选 CAS 树哈希校验）
+agent-status-monitor skill rollback -id <snapshot_id> [-expected-hash <tree_sha256>] [-json]
+```
+
 ## 发布资产
 
 ### CI 自动发版（推荐）

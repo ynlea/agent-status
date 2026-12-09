@@ -11,6 +11,7 @@ import 'data/monitor/monitor_bridge.dart';
 import 'data/prefs/settings_store.dart';
 import 'data/repo/live_refresh_coordinator.dart';
 import 'data/repo/mcp_repository.dart';
+import 'data/repo/skill_repository.dart';
 import 'data/repo/status_repository.dart';
 import 'domain/models.dart';
 import 'theme/qingya_theme.dart';
@@ -24,6 +25,7 @@ import 'ui/pages/request_records_page.dart';
 import 'ui/pages/session_detail_page.dart';
 import 'ui/pages/sessions_page.dart';
 import 'ui/pages/settings_page.dart';
+import 'ui/pages/skills_page.dart';
 import 'ui/pages/sprout_garden_page.dart';
 import 'ui/pages/usage_page.dart';
 import 'ui/pages/welcome_page.dart';
@@ -100,6 +102,13 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (_, state) => McpGatewayPage(
           initialMachineId: state.uri.queryParameters['machine'],
           initialTab: parseMcpTabParam(state.uri.queryParameters['tab']),
+        ),
+      ),
+      GoRoute(
+        path: '/mobile-skills',
+        builder: (_, state) => SkillsPage(
+          initialMachineId: state.uri.queryParameters['machine'],
+          initialTab: parseSkillTabParam(state.uri.queryParameters['tab']),
         ),
       ),
       GoRoute(
@@ -233,6 +242,20 @@ final routerProvider = Provider<GoRouter>((ref) {
                   initialMachineId: state.uri.queryParameters['machine'],
                   initialTab:
                       parseMcpTabParam(state.uri.queryParameters['tab']),
+                  managedByShell: true,
+                ),
+              ),
+            ],
+          ),
+          // 9: 技能管理（桌面侧栏分组直达，支持 ?machine=<id>&tab=<library|discover|agents> 深链）
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/skills',
+                builder: (_, state) => SkillsPage(
+                  initialMachineId: state.uri.queryParameters['machine'],
+                  initialTab:
+                      parseSkillTabParam(state.uri.queryParameters['tab']),
                   managedByShell: true,
                 ),
               ),

@@ -77,6 +77,14 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "skill":
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+			cliLogger := newMCPCLILogger(os.Stderr)
+			if err := runSkillSubcommand(cliLogger, os.Args[1:], os.Stdout); err != nil {
+				cliLogger.Error("技能管理命令执行失败", "错误", err)
+				os.Exit(1)
+			}
+			return
 		}
 	}
 
@@ -258,7 +266,27 @@ func main() {
 	}
 	defer stopMCP()
 
-	// 监测端远程运维命令通道（self_update / usage config / status config & hooks / quota / mcp_*）。
+	// 本地技能管理控制器（仅在常驻监测模式下启动，负责同步环、归档下载与多代理 Fail-Closed 分发收敛）。
+	skillCtrl := monitor.NewSkillController(cfg, rep, logger)
+	if err := skillCtrl.Start(ctx); err != nil {
+		logger.Warn("本地技能控制器初始化降级", "错误", err)
+	}
+	var stopSkillsOnce sync.Once
+	stopSkills := func() {
+		stopSkillsOnce.Do(func() {
+			if skillCtrl == nil {
+				return
+			}
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shutCancel()
+			if err := skillCtrl.Close(shutCtx); err != nil {
+				logger.Warn("优雅关闭本地技能控制器出现警告", "错误", err)
+			}
+		})
+	}
+	defer stopSkills()
+
+	// 监测端远程运维命令通道（self_update / usage config / status config & hooks / quota / mcp_* / skill_*）。
 	var restartRequested atomic.Bool
 	var restartCmdIDMu sync.Mutex
 	var restartCmdID string
@@ -269,6 +297,7 @@ func main() {
 		Quota:              qs,
 		State:              engine,
 		MCP:                mcpCtrl,
+		Skills:             skillCtrl,
 		Logger:             logger,
 		SelfUpdateExecPath: startupExePath,
 		OnSelfUpdateRestart: func(cmdID string) {
@@ -299,10 +328,12 @@ func main() {
 	for {
 		select {
 		case <-stop:
+			stopSkills()
 			stopMCP()
 			logger.Info("监控端已停止")
 			return
 		case <-ctx.Done():
+			stopSkills()
 			stopMCP()
 			stopEngine()
 			if restartRequested.Load() {
