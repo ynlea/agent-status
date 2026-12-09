@@ -9,9 +9,18 @@ import '../../../domain/mcp_agent_rules.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/glass_surface.dart';
+import '../common/qingya_form_widgets.dart';
 import 'mcp_common_widgets.dart';
 
-/// 桌面端客户端差异预览与一键原子接入弹窗（默认键名 `qingya` 可自定义，写入前自动备份快照）。
+String mcpSnapshotKindLabel(String kind) {
+  return switch (kind.trim().toLowerCase()) {
+    kMCPSnapshotKindPreRestore => '恢复前备份',
+    kMCPSnapshotKindRemove => '移除前备份',
+    _ => '修改前备份',
+  };
+}
+
+/// 桌面端客户端差异预览与网关高级配置弹窗（写入前自动生成回滚快照）。
 Future<bool?> showMcpClientPreviewApplyDialog(
   BuildContext context,
   WidgetRef ref, {
@@ -22,7 +31,7 @@ Future<bool?> showMcpClientPreviewApplyDialog(
 }) {
   return showQingyaAdaptiveSheet<bool>(
     context: context,
-    desktopMaxWidth: 740,
+    desktopMaxWidth: 680,
     builder: (ctx) => _McpClientPreviewApplyBody(
       machineId: machineId,
       clientStatus: clientStatus,
@@ -32,26 +41,34 @@ Future<bool?> showMcpClientPreviewApplyDialog(
   );
 }
 
-class _McpClientPreviewApplyBody extends ConsumerStatefulWidget {
-  const _McpClientPreviewApplyBody({
+/// 可嵌入代理详情抽屉或独立弹窗的「网关高级接入配置 + 差异预览」组件。
+class McpClientAdvancedConfigPanel extends ConsumerStatefulWidget {
+  const McpClientAdvancedConfigPanel({
+    super.key,
     required this.machineId,
     required this.clientStatus,
     required this.tokens,
     required this.defaultServerKey,
+    this.autoLoadPreview = true,
+    this.showSubmitButton = true,
+    this.onApplied,
   });
 
   final String machineId;
   final MCPClientSetupStatus clientStatus;
   final List<MCPEntryToken> tokens;
   final String defaultServerKey;
+  final bool autoLoadPreview;
+  final bool showSubmitButton;
+  final VoidCallback? onApplied;
 
   @override
-  ConsumerState<_McpClientPreviewApplyBody> createState() =>
-      _McpClientPreviewApplyBodyState();
+  ConsumerState<McpClientAdvancedConfigPanel> createState() =>
+      McpClientAdvancedConfigPanelState();
 }
 
-class _McpClientPreviewApplyBodyState
-    extends ConsumerState<_McpClientPreviewApplyBody> {
+class McpClientAdvancedConfigPanelState
+    extends ConsumerState<McpClientAdvancedConfigPanel> {
   late final TextEditingController _serverKeyCtrl = TextEditingController(
     text: widget.clientStatus.serverKey.isNotEmpty
         ? widget.clientStatus.serverKey
@@ -62,10 +79,15 @@ class _McpClientPreviewApplyBodyState
   late String _targetPath = widget.clientStatus.defaultPath;
   String _tokenId = '';
   bool _archiveOld = false;
-  bool _loading = true;
+  bool _loading = false;
   bool _applying = false;
+  bool _showPreview = false;
   MCPClientPreviewResult? _preview;
   String? _error;
+
+  bool get isApplying => _applying;
+  bool get isLoadingPreview => _loading;
+  String? get errorText => _error;
 
   @override
   void initState() {
@@ -76,9 +98,12 @@ class _McpClientPreviewApplyBodyState
         break;
       }
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_loadPreview());
-    });
+    if (widget.autoLoadPreview) {
+      _showPreview = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(loadPreview());
+      });
+    }
   }
 
   @override
@@ -87,21 +112,23 @@ class _McpClientPreviewApplyBodyState
     super.dispose();
   }
 
-  Future<void> _loadPreview() async {
+  Future<void> loadPreview() async {
     setState(() {
+      _showPreview = true;
       _loading = true;
       _error = null;
     });
     try {
-      final res =
-          await ref.read(mcpGatewayRepositoryProvider.notifier).previewClient(
-                machineId: widget.machineId,
-                clientId: widget.clientStatus.client,
-                targetPath: _targetPath,
-                serverKey: _serverKeyCtrl.text.trim(),
-                tokenId: _tokenId,
-                archiveOldMcps: _archiveOld,
-              );
+      final res = await ref
+          .read(mcpGatewayRepositoryProvider.notifier)
+          .previewClient(
+            machineId: widget.machineId,
+            clientId: widget.clientStatus.client,
+            targetPath: _targetPath,
+            serverKey: _serverKeyCtrl.text.trim(),
+            tokenId: _tokenId,
+            archiveOldMcps: _archiveOld,
+          );
       if (!mounted) return;
       setState(() {
         _preview = res;
@@ -116,43 +143,53 @@ class _McpClientPreviewApplyBodyState
     }
   }
 
-  Future<void> _apply() async {
+  Future<bool> applyConfig() async {
     setState(() {
       _applying = true;
       _error = null;
     });
     try {
-      final res =
-          await ref.read(mcpGatewayRepositoryProvider.notifier).applyClient(
-                machineId: widget.machineId,
-                clientId: widget.clientStatus.client,
-                targetPath: _targetPath,
-                serverKey: _serverKeyCtrl.text.trim(),
-                tokenId: _tokenId,
-                archiveOldMcps: _archiveOld,
-              );
-      if (!mounted) return;
+      final res = await ref
+          .read(mcpGatewayRepositoryProvider.notifier)
+          .applyClient(
+            machineId: widget.machineId,
+            clientId: widget.clientStatus.client,
+            targetPath: _targetPath,
+            serverKey: _serverKeyCtrl.text.trim(),
+            tokenId: _tokenId,
+            archiveOldMcps: _archiveOld,
+          );
+      if (!mounted) return false;
       if (res != null && res.ok) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              '已为 ${widget.clientStatus.title} 写入网关配置（键名 ${res.serverKey}，已生成回滚快照）',
+        setState(() => _applying = false);
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                '已更新 ${widget.clientStatus.title} 网关配置（键名 ${res.serverKey}，原配置已备份）',
+              ),
             ),
-          ),
-        );
-        Navigator.of(context).pop(true);
+          );
+        widget.onApplied?.call();
+        if (_showPreview) {
+          unawaited(loadPreview());
+        }
+        return true;
       } else {
         setState(() {
           _applying = false;
-          _error = '写入未返回成功状态';
+          _error = '保存网关配置未成功返回';
         });
+        return false;
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted) return false;
       setState(() {
         _applying = false;
         _error = '$e';
       });
+      return false;
     }
   }
 
@@ -165,224 +202,223 @@ class _McpClientPreviewApplyBodyState
       ...widget.clientStatus.candidatePaths,
     }.toList();
 
-    return Material(
-      type: MaterialType.transparency,
-      child: Column(
-      mainAxisSize: MainAxisSize.min,
+    final tokenOptions = <(String, String)>[
+      const ('', '默认令牌'),
+      for (final t in widget.tokens) (t.id, '${t.name} (${t.tokenSuffix})'),
+    ];
+
+    return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 12, 12),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '差异预览与一键接入 · ${widget.clientStatus.title}',
-                      style: TextStyle(
-                        fontSize: 15.5,
-                        fontWeight: FontWeight.w600,
-                        color: c.textPrimary,
-                      ),
-                    ),
-                    Text(
-                      '格式 ${widget.clientStatus.format.toUpperCase()} · 写入前自动生成可回滚快照',
-                      style: TextStyle(fontSize: 11.5, color: c.textTertiary),
-                    ),
-                  ],
-                ),
-              ),
-              IconButton(
-                onPressed: () => Navigator.of(context).pop(),
-                icon: const Icon(Icons.close_rounded, size: 19),
-              ),
-            ],
-          ),
+        QingyaFormField(
+          label: '网关服务键名',
+          trailingHint: '留空使用默认键名 qingya',
+          controller: _serverKeyCtrl,
+          hintText: kMCPDefaultServerKey,
+          monospace: true,
+          onSubmitted: (_) {
+            if (_showPreview) unawaited(loadPreview());
+          },
         ),
-        Divider(height: 1, color: c.divider),
-        Flexible(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _serverKeyCtrl,
-                        decoration: const InputDecoration(
-                          labelText: '网关服务键名（默认 qingya）',
-                          hintText: 'qingya',
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: DropdownButtonFormField<String>(
-                        isExpanded: true,
-                        initialValue: _tokenId,
-                        decoration: const InputDecoration(labelText: '绑定入口令牌'),
-                        items: [
-                          const DropdownMenuItem(value: '', child: Text('默认令牌')),
-                          for (final t in widget.tokens)
-                            DropdownMenuItem(
-                              value: t.id,
-                              child: Text('${t.name} (${t.tokenSuffix})'),
-                            ),
-                        ],
-                        onChanged: (v) {
-                          setState(() => _tokenId = v ?? '');
-                          unawaited(_loadPreview());
-                        },
-                      ),
-                    ),
-                  ],
+        const SizedBox(height: 12),
+        QingyaOptionPills<String>(
+          label: '绑定入口令牌',
+          value: tokenOptions.any((e) => e.$1 == _tokenId) ? _tokenId : '',
+          options: tokenOptions,
+          onChanged: (v) {
+            setState(() => _tokenId = v);
+            if (_showPreview) unawaited(loadPreview());
+          },
+        ),
+        if (paths.length > 1) ...[
+          const SizedBox(height: 12),
+          QingyaOptionPills<String>(
+            label: '目标配置文件',
+            value: paths.contains(_targetPath) ? _targetPath : paths.first,
+            options: [for (final p in paths) (p, p)],
+            onChanged: (v) {
+              setState(() => _targetPath = v);
+              if (_showPreview) unawaited(loadPreview());
+            },
+          ),
+        ],
+        const SizedBox(height: 12),
+        QingyaSwitchRow(
+          title: '归档原有直连服务配置',
+          subtitle: '清理该代理内原有的直连服务条目，并保存在备份快照中可随时恢复',
+          value: _archiveOld,
+          compact: true,
+          onChanged: (v) {
+            setState(() => _archiveOld = v);
+            if (_showPreview) unawaited(loadPreview());
+          },
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            QingyaInlineGhostPill(
+              label: _showPreview ? '刷新差异预览' : '预览变更内容 (Diff)',
+              icon: _showPreview
+                  ? Icons.refresh_rounded
+                  : Icons.difference_outlined,
+              onTap: _loading ? null : () => unawaited(loadPreview()),
+            ),
+            const Spacer(),
+            if (widget.showSubmitButton)
+              McpSoftActionButton(
+                label: widget.clientStatus.configured ? '更新网关配置' : '写入网关配置',
+                icon: Icons.check_rounded,
+                primary: true,
+                compact: true,
+                loading: _applying,
+                onTap: _applying ? null : () => unawaited(applyConfig()),
+              ),
+          ],
+        ),
+        if (_error != null && widget.showSubmitButton) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+            decoration: BoxDecoration(
+              color: c.confirmSoft,
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            ),
+            child: Text(
+              _error!,
+              style: TextStyle(fontSize: 12, color: c.confirm),
+            ),
+          ),
+        ],
+        if (_showPreview) ...[
+          const SizedBox(height: 10),
+          if (_loading)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 20),
+              child: Center(
+                child: SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
                 ),
-                if (paths.length > 1) ...[
-                  const SizedBox(height: 10),
-                  DropdownButtonFormField<String>(
-                    isExpanded: true,
-                    initialValue: paths.contains(_targetPath) ? _targetPath : paths.first,
-                    decoration: const InputDecoration(labelText: '目标配置文件路径'),
-                    items: [
-                      for (final p in paths)
-                        DropdownMenuItem(value: p, child: Text(p)),
-                    ],
-                    onChanged: (v) {
-                      if (v == null) return;
-                      setState(() => _targetPath = v);
-                      unawaited(_loadPreview());
-                    },
-                  ),
-                ],
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(
-                      child: SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text(
-                          '归档客户端内原有直连 MCP 配置（写入快照可随时恢复）',
-                          style: TextStyle(fontSize: 12.5),
-                        ),
-                        value: _archiveOld,
-                        onChanged: (v) {
-                          setState(() => _archiveOld = v);
-                          unawaited(_loadPreview());
-                        },
-                      ),
-                    ),
-                    TextButton.icon(
-                      onPressed: _loading ? null : _loadPreview,
-                      icon: const Icon(Icons.refresh_rounded, size: 15),
-                      label: const Text('刷新预览'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                if (_loading)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 32),
-                    child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
-                  )
-                else if (_error != null)
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: c.confirmSoft,
-                      borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                    ),
-                    child: Text(_error!, style: TextStyle(color: c.confirm)),
-                  )
-                else if (_preview != null) ...[
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: c.surfaceSubtle,
-                      borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                      border: Border.all(color: c.hairline),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                _preview!.targetPath,
-                                style: qingyaMonoStyle(
-                                  size: 11.5,
-                                  color: c.textSecondary,
-                                  tabular: false,
-                                ),
-                              ),
-                            ),
-                            if (_preview!.upToDate)
-                              McpTagPill(
-                                label: '已是最新',
-                                color: c.done,
-                                background: c.doneSoft,
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Text(
-                          '差异预览 (Diff)',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        SelectableText(
-                          _preview!.diffText.isNotEmpty
-                              ? _preview!.diffText
-                              : _preview!.proposedContent,
+              ),
+            )
+          else if (_preview != null)
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.5 : 0.75),
+                borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                border: Border.all(color: c.hairline),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _preview!.targetPath,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: qingyaMonoStyle(
                             size: 11.5,
-                            color: c.textPrimary,
-                            height: 1.5,
+                            color: c.textSecondary,
                             tabular: false,
                           ),
                         ),
-                      ],
+                      ),
+                      if (_preview!.upToDate)
+                        McpTagPill(
+                          label: '与当前一致',
+                          color: c.textSecondary,
+                          background: c.card,
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  SelectableText(
+                    _preview!.diffText.isNotEmpty
+                        ? _preview!.diffText
+                        : _preview!.proposedContent,
+                    style: qingyaMonoStyle(
+                      size: 11.5,
+                      color: c.textPrimary,
+                      height: 1.5,
+                      tabular: false,
                     ),
                   ),
                 ],
-              ],
+              ),
             ),
-          ),
-        ),
-        Divider(height: 1, color: c.divider),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 14),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(false),
-                child: const Text('取消'),
-              ),
-              const SizedBox(width: 8),
-              FilledButton.icon(
-                onPressed: (_loading || _applying) ? null : _apply,
-                icon: _applying
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.check_rounded, size: 16),
-                label: Text(_applying ? '写入中…' : '确认原子写入'),
-              ),
-            ],
-          ),
-        ),
+        ],
       ],
+    );
+  }
+}
+
+class _McpClientPreviewApplyBody extends StatefulWidget {
+  const _McpClientPreviewApplyBody({
+    required this.machineId,
+    required this.clientStatus,
+    required this.tokens,
+    required this.defaultServerKey,
+  });
+
+  final String machineId;
+  final MCPClientSetupStatus clientStatus;
+  final List<MCPEntryToken> tokens;
+  final String defaultServerKey;
+
+  @override
+  State<_McpClientPreviewApplyBody> createState() =>
+      _McpClientPreviewApplyBodyState();
+}
+
+class _McpClientPreviewApplyBodyState
+    extends State<_McpClientPreviewApplyBody> {
+  final _panelKey = GlobalKey<McpClientAdvancedConfigPanelState>();
+  bool _saving = false;
+  String? _error;
+
+  Future<void> _submit() async {
+    final panel = _panelKey.currentState;
+    if (panel == null) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    final ok = await panel.applyConfig();
+    if (!mounted) return;
+    if (ok) {
+      Navigator.of(context).pop(true);
+    } else {
+      setState(() {
+        _saving = false;
+        _error = panel.errorText;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return QingyaModalScaffold(
+      title: '网关接入配置 · ${widget.clientStatus.title}',
+      subtitle:
+          '格式 ${widget.clientStatus.format.toUpperCase()} · 修改前自动生成备份快照，可随时恢复',
+      errorText: _error,
+      confirmLabel: '保存并写入',
+      confirmIcon: Icons.check_rounded,
+      confirmLoading: _saving,
+      onConfirm: _saving ? null : () => unawaited(_submit()),
+      child: McpClientAdvancedConfigPanel(
+        key: _panelKey,
+        machineId: widget.machineId,
+        clientStatus: widget.clientStatus,
+        tokens: widget.tokens,
+        defaultServerKey: widget.defaultServerKey,
+        autoLoadPreview: true,
+        showSubmitButton: false,
       ),
     );
   }
@@ -394,33 +430,80 @@ Future<void> showMcpSnapshotsSheet(
   WidgetRef ref, {
   required String machineId,
   required String machineName,
+  String? filterClientId,
 }) {
   return showQingyaAdaptiveSheet<void>(
     context: context,
-    desktopMaxWidth: 700,
+    desktopMaxWidth: 680,
     mobileHeightFactor: 0.88,
     expandMobileHeight: true,
-    builder: (ctx) => _McpSnapshotsBody(
+    builder: (ctx) => _McpSnapshotsSheet(
       machineId: machineId,
       machineName: machineName,
+      filterClientId: filterClientId,
     ),
   );
 }
 
-class _McpSnapshotsBody extends ConsumerStatefulWidget {
-  const _McpSnapshotsBody({
+class _McpSnapshotsSheet extends StatefulWidget {
+  const _McpSnapshotsSheet({
     required this.machineId,
     required this.machineName,
+    this.filterClientId,
   });
 
   final String machineId;
   final String machineName;
+  final String? filterClientId;
 
   @override
-  ConsumerState<_McpSnapshotsBody> createState() => _McpSnapshotsBodyState();
+  State<_McpSnapshotsSheet> createState() => _McpSnapshotsSheetState();
 }
 
-class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
+class _McpSnapshotsSheetState extends State<_McpSnapshotsSheet> {
+  final _listKey = GlobalKey<McpSnapshotsListViewState>();
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return QingyaModalScaffold(
+      title: '网关配置快照 · ${widget.machineName}',
+      subtitle: '自动保存接入、移除与恢复前的配置文件备份，支持对比与一键恢复',
+      scrollable: false,
+      showFooter: false,
+      bodyPadding: EdgeInsets.zero,
+      headerTrailing: IconButton(
+        tooltip: '刷新快照',
+        visualDensity: VisualDensity.compact,
+        onPressed: () => _listKey.currentState?.reload(),
+        icon: Icon(Icons.refresh_rounded, size: 18, color: c.textSecondary),
+      ),
+      child: McpSnapshotsListView(
+        key: _listKey,
+        machineId: widget.machineId,
+        filterClientId: widget.filterClientId,
+      ),
+    );
+  }
+}
+
+/// 可嵌入统一快照弹窗的网关配置快照列表。
+class McpSnapshotsListView extends ConsumerStatefulWidget {
+  const McpSnapshotsListView({
+    super.key,
+    required this.machineId,
+    this.filterClientId,
+  });
+
+  final String machineId;
+  final String? filterClientId;
+
+  @override
+  ConsumerState<McpSnapshotsListView> createState() =>
+      McpSnapshotsListViewState();
+}
+
+class McpSnapshotsListViewState extends ConsumerState<McpSnapshotsListView> {
   List<MCPClientSnapshot> _items = const [];
   MCPClientSnapshotContent? _selectedContent;
   bool _loading = true;
@@ -431,11 +514,11 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_load());
+      if (mounted) unawaited(reload());
     });
   }
 
-  Future<void> _load() async {
+  Future<void> reload() async {
     setState(() => _loading = true);
     try {
       final list = await ref
@@ -478,11 +561,11 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
   Future<void> _restore(MCPClientSnapshot snap) async {
     final ok = await showMcpConfirmDialog(
       context,
-      title: '确认回滚客户端配置',
+      title: '恢复网关配置快照',
       message:
-          '将把 ${mcpClientDisplayName(snap.client)} 的配置恢复至该快照版本。\n'
-          '恢复前监测端会自动再生成一份 pre_restore 安全备份，确保可逆。',
-      confirmLabel: '确认回滚',
+          '将把 ${mcpClientDisplayName(snap.client)} 的配置文件恢复到该快照时间点。\n'
+          '恢复前会自动再保留一份当前状态备份，确保操作可逆。',
+      confirmLabel: '确认恢复',
       danger: false,
     );
     if (!ok || !mounted) return;
@@ -494,14 +577,14 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
       if (!mounted) return;
       setState(() {
         _busy = false;
-        _message = res?.ok == true ? '快照回滚完成，并已创建回滚前备份' : '回滚未完成';
+        _message = res?.ok == true ? '已恢复至所选快照，并保留了恢复前备份' : '恢复未完成';
       });
-      await _load();
+      await reload();
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _busy = false;
-        _message = '回滚失败：$e';
+        _message = '恢复失败：$e';
       });
     }
   }
@@ -517,7 +600,7 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
         _busy = false;
         _message = '已删除快照';
       });
-      await _load();
+      await reload();
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -531,74 +614,44 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final desktopEdit = isMcpDesktopEditMode(context);
+    final filterNorm = (widget.filterClientId ?? '').trim().toLowerCase();
+    final filtered = filterNorm.isEmpty
+        ? _items
+        : _items
+            .where((s) => s.client.trim().toLowerCase() == filterNorm)
+            .toList();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 14, 12, 10),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '配置快照历史与回滚 · ${widget.machineName}',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: c.textPrimary,
-                      ),
-                    ),
-                    Text(
-                      '每次一键接入与回滚前均自动保存快照，支持 SHA-256 校验安全回滚',
-                      style: TextStyle(fontSize: 11.5, color: c.textTertiary),
-                    ),
-                  ],
-                ),
-              ),
-              IconButton(
-                tooltip: '刷新',
-                onPressed: _load,
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-              ),
-              IconButton(
-                onPressed: () => Navigator.of(context).pop(),
-                icon: const Icon(Icons.close_rounded, size: 18),
-              ),
-            ],
-          ),
-        ),
-        Divider(height: 1, color: c.divider),
         if (_message != null)
           Container(
-            color: c.primarySoft,
+            color: c.surfaceSubtle,
             padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-            child: Text(_message!, style: TextStyle(fontSize: 12, color: c.primary)),
+            child: Text(
+              _message!,
+              style: TextStyle(fontSize: 12, color: c.textSecondary),
+            ),
           ),
         Expanded(
           child: _loading
               ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-              : _items.isEmpty
+              : filtered.isEmpty
                   ? Center(
                       child: Text(
-                        '该设备尚无客户端配置快照',
-                        style: TextStyle(color: c.textTertiary),
+                        filterNorm.isEmpty
+                            ? '当前设备暂无网关配置快照'
+                            : '该代理暂无网关配置快照',
+                        style: TextStyle(fontSize: 13, color: c.textTertiary),
                       ),
                     )
                   : ListView(
-                      padding: const EdgeInsets.all(16),
+                      padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
                       children: [
-                        for (final snap in _items) ...[
-                          Container(
-                            margin: const EdgeInsets.only(bottom: 10),
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: c.card,
-                              borderRadius: BorderRadius.circular(QingyaRadius.md),
-                              border: Border.all(color: c.hairline),
-                            ),
+                        for (var i = 0; i < filtered.length; i++) ...[
+                          if (i > 0) Divider(height: 1, color: c.divider),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 12),
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
@@ -607,26 +660,31 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
                                   runSpacing: 4,
                                   crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
-                                    McpTagPill(
-                                      label: mcpClientDisplayName(snap.client),
-                                      color: c.primary,
-                                      background: c.primarySoft,
+                                    Text(
+                                      mcpClientDisplayName(filtered[i].client),
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: c.textPrimary,
+                                      ),
                                     ),
                                     McpTagPill(
-                                      label: snap.kind == kMCPSnapshotKindPreRestore
-                                          ? '回滚前备份'
-                                          : '写入前快照',
+                                      label: mcpSnapshotKindLabel(
+                                        filtered[i].kind,
+                                      ),
                                       color: c.textSecondary,
                                       background: c.surfaceSubtle,
                                     ),
-                                    if (snap.matchesCurrent)
+                                    if (filtered[i].matchesCurrent)
                                       McpTagPill(
                                         label: '与当前一致',
                                         color: c.done,
                                         background: c.doneSoft,
                                       ),
                                     Text(
-                                      formatDateTimeCompact(snap.createdAt),
+                                      formatDateTimeCompact(
+                                        filtered[i].createdAt,
+                                      ),
                                       style: TextStyle(
                                         fontSize: 11.5,
                                         color: c.textTertiary,
@@ -635,19 +693,23 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
                                     ),
                                   ],
                                 ),
-                                const SizedBox(height: 6),
+                                const SizedBox(height: 4),
                                 Text(
-                                  snap.targetPath,
+                                  filtered[i].targetPath,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
                                   style: qingyaMonoStyle(
                                     size: 11.5,
-                                    color: c.textSecondary,
+                                    color: c.textTertiary,
                                     tabular: false,
                                   ),
                                 ),
-                                if (snap.archivedUpstreams.isNotEmpty) ...[
-                                  const SizedBox(height: 4),
+                                if (filtered[i]
+                                    .archivedUpstreams
+                                    .isNotEmpty) ...[
+                                  const SizedBox(height: 3),
                                   Text(
-                                    '已归档旧服务：${snap.archivedUpstreams.join(', ')}',
+                                    '含归档旧服务：${filtered[i].archivedUpstreams.join(', ')}',
                                     style: TextStyle(
                                       fontSize: 11.5,
                                       color: c.textTertiary,
@@ -658,26 +720,30 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
                                 Row(
                                   mainAxisAlignment: MainAxisAlignment.end,
                                   children: [
-                                    TextButton(
-                                      onPressed: _busy ? null : () => _inspect(snap),
-                                      child: const Text('对比内容'),
+                                    QingyaInlineGhostPill(
+                                      label: '查看内容',
+                                      onTap: _busy
+                                          ? null
+                                          : () => _inspect(filtered[i]),
                                     ),
                                     if (desktopEdit) ...[
-                                      TextButton(
-                                        onPressed: _busy ? null : () => _delete(snap),
-                                        child: Text(
-                                          '删除',
-                                          style: TextStyle(color: c.confirm),
-                                        ),
+                                      const SizedBox(width: 8),
+                                      QingyaInlineGhostPill(
+                                        label: '删除',
+                                        accent: c.confirm,
+                                        onTap: _busy
+                                            ? null
+                                            : () => _delete(filtered[i]),
                                       ),
-                                      const SizedBox(width: 6),
+                                      const SizedBox(width: 8),
                                       McpSoftActionButton(
                                         label: '恢复快照',
-                                        primary: true,
+                                        icon: Icons.restore_rounded,
                                         compact: true,
-                                        onTap: (_busy || snap.matchesCurrent)
+                                        onTap: (_busy ||
+                                                filtered[i].matchesCurrent)
                                             ? null
-                                            : () => _restore(snap),
+                                            : () => _restore(filtered[i]),
                                       ),
                                     ],
                                   ],
@@ -692,7 +758,8 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
                             padding: const EdgeInsets.all(14),
                             decoration: BoxDecoration(
                               color: c.surfaceSubtle,
-                              borderRadius: BorderRadius.circular(QingyaRadius.md),
+                              borderRadius:
+                                  BorderRadius.circular(QingyaRadius.md),
                               border: Border.all(color: c.hairline),
                             ),
                             child: Column(
@@ -709,7 +776,7 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
                                 const SizedBox(height: 6),
                                 SelectableText(
                                   _selectedContent!.snapshotContent.isEmpty
-                                      ? '（写入前文件不存在，恢复将移除该文件）'
+                                      ? '（操作前文件不存在，恢复后将移除该文件）'
                                       : _selectedContent!.snapshotContent,
                                   style: qingyaMonoStyle(
                                     size: 11.5,
@@ -733,7 +800,7 @@ class _McpSnapshotsBodyState extends ConsumerState<_McpSnapshotsBody> {
 Future<void> showMcpAgentRulesSheet(BuildContext context) {
   return showQingyaAdaptiveSheet<void>(
     context: context,
-    desktopMaxWidth: 720,
+    desktopMaxWidth: 680,
     mobileHeightFactor: 0.9,
     expandMobileHeight: true,
     builder: (ctx) => const _McpAgentRulesBody(),
@@ -746,84 +813,31 @@ class _McpAgentRulesBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 14, 12, 10),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '客户端路由规则片段',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: c.textPrimary,
-                      ),
-                    ),
-                    Text(
-                      '贴入客户端的 AGENTS.md 或 CLAUDE.md，供忽略 MCP 服务指令的客户端兜底',
-                      style: TextStyle(fontSize: 11.5, color: c.textTertiary),
-                    ),
-                  ],
-                ),
-              ),
-              IconButton(
-                onPressed: () => Navigator.of(context).pop(),
-                icon: const Icon(Icons.close_rounded, size: 18),
-              ),
-            ],
+    return QingyaModalScaffold(
+      title: '客户端路由规则片段',
+      subtitle: '可贴入 AGENTS.md 或 CLAUDE.md，帮助编码代理优先按网关说明调用工具',
+      cancelLabel: '关闭',
+      confirmLabel: '复制规则',
+      confirmIcon: Icons.copy_rounded,
+      onConfirm: () => copyMcpText(context, '路由规则', kMCPAgentRulesBlock),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: c.surfaceSubtle,
+          borderRadius: BorderRadius.circular(QingyaRadius.md),
+          border: Border.all(color: c.hairline),
+        ),
+        child: SelectableText(
+          kMCPAgentRulesBlock,
+          style: qingyaMonoStyle(
+            size: 12,
+            color: c.textSecondary,
+            height: 1.6,
+            tabular: false,
           ),
         ),
-        Divider(height: 1, color: c.divider),
-        Expanded(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(16),
-            child: Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: c.surfaceSubtle,
-                borderRadius: BorderRadius.circular(QingyaRadius.md),
-                border: Border.all(color: c.hairline),
-              ),
-              child: SelectableText(
-                kMCPAgentRulesBlock,
-                style: qingyaMonoStyle(
-                  size: 12,
-                  color: c.textSecondary,
-                  height: 1.6,
-                  tabular: false,
-                ),
-              ),
-            ),
-          ),
-        ),
-        Divider(height: 1, color: c.divider),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('关闭'),
-              ),
-              const SizedBox(width: 8),
-              FilledButton.icon(
-                onPressed: () =>
-                    copyMcpText(context, '路由规则', kMCPAgentRulesBlock),
-                icon: const Icon(Icons.copy_rounded, size: 15),
-                label: const Text('复制规则'),
-              ),
-            ],
-          ),
-        ),
-      ],
+      ),
     );
   }
 }

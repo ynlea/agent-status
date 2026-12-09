@@ -22,6 +22,7 @@ import '../../shell/responsive_layout.dart';
 import '../mcp/mcp_common_widgets.dart';
 import '../mcp/mcp_settings_sheet.dart';
 import '../skills/skill_common_widgets.dart';
+import '../workspace/workspace_navigation.dart';
 import 'agent_icon.dart';
 import 'brand_mark.dart';
 import 'glass_surface.dart';
@@ -312,6 +313,22 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
+        title: '管理编码代理',
+        icon: Icons.cable_outlined,
+        onSelect: () => closeAnd(() {
+          navigateToAgents(navCtx, ref);
+        }),
+      ),
+      _PaletteItem(
+        kind: _PaletteItemKind.action,
+        title: '管理工作区项目',
+        icon: Icons.folder_outlined,
+        onSelect: () => closeAnd(() {
+          navigateToProjects(navCtx, ref);
+        }),
+      ),
+      _PaletteItem(
+        kind: _PaletteItemKind.action,
         title: '打开网关实时路由',
         icon: Icons.hub_outlined,
         onSelect: () => closeAnd(() {
@@ -348,14 +365,6 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
         icon: Icons.explore_outlined,
         onSelect: () => closeAnd(() {
           navigateToSkills(navCtx, ref, tabIndex: kSkillTabDiscover);
-        }),
-      ),
-      _PaletteItem(
-        kind: _PaletteItemKind.action,
-        title: '查看代理技能目录',
-        icon: Icons.folder_copy_outlined,
-        onSelect: () => closeAnd(() {
-          navigateToSkills(navCtx, ref, tabIndex: kSkillTabAgents);
         }),
       ),
       _PaletteItem(

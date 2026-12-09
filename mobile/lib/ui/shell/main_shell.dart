@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:motor/motor.dart';
 
 import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_platform.dart';
@@ -21,6 +22,7 @@ import '../../data/repo/usage_events_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../data/update/app_update_controller.dart';
 import '../../domain/models.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../pages/settings_page.dart';
 import '../widgets/common/app_update_banner.dart';
@@ -94,51 +96,71 @@ const _secondaryDestinations = <_NavDestination>[
   ),
 ];
 
-/// MCP 网关桌面侧栏分组子导航（与 `kMcpTab*` 一一对应）。
-const _gatewayDestinations = <_NavDestination>[
-  _NavDestination(
-    label: '实时路由',
-    icon: Icons.hub_outlined,
-    activeIcon: Icons.hub_rounded,
+/// 工作区共用导航（合并原 MCP 客户端/项目 与 技能代理目录，供两侧共用）。
+const _workspaceDestinations = <(_NavDestination, int)>[
+  (
+    _NavDestination(
+      label: '代理',
+      icon: Icons.cable_outlined,
+      activeIcon: Icons.cable_rounded,
+    ),
+    10,
   ),
-  _NavDestination(
-    label: '工具服务',
-    icon: Icons.extension_outlined,
-    activeIcon: Icons.extension_rounded,
-  ),
-  _NavDestination(
-    label: '客户端',
-    icon: Icons.cable_outlined,
-    activeIcon: Icons.cable_rounded,
-  ),
-  _NavDestination(
-    label: '项目',
-    icon: Icons.folder_outlined,
-    activeIcon: Icons.folder_rounded,
-  ),
-  _NavDestination(
-    label: '调用日志',
-    icon: Icons.swap_horiz_outlined,
-    activeIcon: Icons.swap_horiz_rounded,
+  (
+    _NavDestination(
+      label: '项目',
+      icon: Icons.folder_outlined,
+      activeIcon: Icons.folder_rounded,
+    ),
+    11,
   ),
 ];
 
-/// 技能管理桌面侧栏分组子导航（与 `kSkillTab*` 一一对应）。
-const _skillDestinations = <_NavDestination>[
-  _NavDestination(
-    label: '技能库',
-    icon: Icons.auto_awesome_outlined,
-    activeIcon: Icons.auto_awesome_rounded,
+/// MCP 网关桌面侧栏分组子导航（精简为实时路由 / 工具服务 / 调用日志）。
+const _gatewayDestinations = <(_NavDestination, int)>[
+  (
+    _NavDestination(
+      label: '实时路由',
+      icon: Icons.hub_outlined,
+      activeIcon: Icons.hub_rounded,
+    ),
+    kMcpTabRouting,
   ),
-  _NavDestination(
-    label: '发现安装',
-    icon: Icons.explore_outlined,
-    activeIcon: Icons.explore_rounded,
+  (
+    _NavDestination(
+      label: '工具服务',
+      icon: Icons.extension_outlined,
+      activeIcon: Icons.extension_rounded,
+    ),
+    kMcpTabServices,
   ),
-  _NavDestination(
-    label: '代理目录',
-    icon: Icons.folder_copy_outlined,
-    activeIcon: Icons.folder_copy_rounded,
+  (
+    _NavDestination(
+      label: '调用日志',
+      icon: Icons.swap_horiz_outlined,
+      activeIcon: Icons.swap_horiz_rounded,
+    ),
+    kMcpTabCalls,
+  ),
+];
+
+/// 技能管理桌面侧栏分组子导航（技能库 / 技能市场）。
+const _skillDestinations = <(_NavDestination, int)>[
+  (
+    _NavDestination(
+      label: '技能库',
+      icon: Icons.auto_awesome_outlined,
+      activeIcon: Icons.auto_awesome_rounded,
+    ),
+    kSkillTabLibrary,
+  ),
+  (
+    _NavDestination(
+      label: '技能市场',
+      icon: Icons.explore_outlined,
+      activeIcon: Icons.explore_rounded,
+    ),
+    kSkillTabDiscover,
   ),
 ];
 
@@ -212,6 +234,18 @@ class _MainShellState extends ConsumerState<MainShell>
     if (index == 6) {
       ref.read(settingsHubResetTickProvider.notifier).state++;
     }
+    if (index == 10 || index == 11) {
+      final mcpCur = ref.read(mcpGatewayRepositoryProvider);
+      if (!mcpCur.initialized && !mcpCur.loading) {
+        unawaited(
+          ref.read(mcpGatewayRepositoryProvider.notifier).ensureInitialized(),
+        );
+      }
+      final skillCur = ref.read(skillRepositoryProvider);
+      if (!skillCur.initialized && !skillCur.loading) {
+        unawaited(ref.read(skillRepositoryProvider.notifier).ensureInitialized());
+      }
+    }
     widget.navigationShell.goBranch(
       index,
       initialLocation: index == widget.navigationShell.currentIndex || index == 6,
@@ -219,6 +253,14 @@ class _MainShellState extends ConsumerState<MainShell>
   }
 
   void _onSelectGatewayTab(int tab) {
+    if (tab == kMcpTabClients) {
+      _onTap(10);
+      return;
+    }
+    if (tab == kMcpTabProjects) {
+      _onTap(11);
+      return;
+    }
     final targetTab = tab.clamp(kMcpTabRouting, kMcpTabCalls);
     ref.read(mcpGatewayTabProvider.notifier).state = targetTab;
     if (widget.navigationShell.currentIndex != 8) {
@@ -237,7 +279,11 @@ class _MainShellState extends ConsumerState<MainShell>
   }
 
   void _onSelectSkillTab(int tab) {
-    final targetTab = tab.clamp(kSkillTabLibrary, kSkillTabAgents);
+    if (tab == kSkillTabAgents) {
+      _onTap(10);
+      return;
+    }
+    final targetTab = tab.clamp(kSkillTabLibrary, kSkillTabDiscover);
     ref.read(skillTabProvider.notifier).state = targetTab;
     if (widget.navigationShell.currentIndex != 9) {
       _onTap(9);
@@ -698,7 +744,7 @@ class _MainShellState extends ConsumerState<MainShell>
                 ignoring: !showDock,
                 child: Builder(
                   builder: (context) {
-                    final disableAnim = MediaQuery.disableAnimationsOf(context);
+                    final disableAnim = QingyaMotion.isReduced(context);
                     return AnimatedSlide(
                       offset: showDock ? Offset.zero : const Offset(0, 1.3),
                       duration: disableAnim
@@ -852,7 +898,7 @@ class _DesktopSidebarShellState extends State<_DesktopSidebarShell>
     if (oldWidget.collapsed == widget.collapsed) return;
 
     final target = widget.collapsed ? 0.0 : 1.0;
-    if (MediaQuery.disableAnimationsOf(context)) {
+    if (QingyaMotion.isReduced(context)) {
       _controller.stop();
       _fromProgress = target;
       _toProgress = target;
@@ -1005,7 +1051,7 @@ class _SidebarFixedSlotRow extends StatelessWidget {
   }
 }
 
-class _CollapsibleSidebar extends StatelessWidget {
+class _CollapsibleSidebar extends StatefulWidget {
   const _CollapsibleSidebar({
     required this.index,
     required this.gatewayTab,
@@ -1063,10 +1109,118 @@ class _CollapsibleSidebar extends StatelessWidget {
   final VoidCallback onTapUpdateNotice;
 
   @override
+  State<_CollapsibleSidebar> createState() => _CollapsibleSidebarState();
+}
+
+class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
+  final GlobalKey _navStackKey = GlobalKey();
+  final Map<String, GlobalKey> _itemKeys = <String, GlobalKey>{};
+  double? _pillTop;
+  double? _pillHeight;
+  bool _hasAnimatedOnce = false;
+
+  GlobalKey _keyFor(String id) => _itemKeys.putIfAbsent(id, GlobalKey.new);
+
+  String? get _activeScrollNavId {
+    final idx = widget.index;
+    if (idx == 6) return null;
+    if (idx == 8) return 'gateway_${widget.gatewayTab}';
+    if (idx == 9) return 'skill_${widget.skillTab}';
+    if (idx == 7 && !widget.showSprout) return null;
+    return 'branch_$idx';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleMeasure();
+  }
+
+  @override
+  void didUpdateWidget(covariant _CollapsibleSidebar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.index != widget.index ||
+        oldWidget.gatewayTab != widget.gatewayTab ||
+        oldWidget.skillTab != widget.skillTab ||
+        oldWidget.showSprout != widget.showSprout ||
+        oldWidget.collapsed != widget.collapsed) {
+      _scheduleMeasure();
+    }
+  }
+
+  void _scheduleMeasure() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _measureActiveItem();
+    });
+  }
+
+  void _measureActiveItem() {
+    final activeId = _activeScrollNavId;
+    if (activeId == null) {
+      return;
+    }
+    final stackBox =
+        _navStackKey.currentContext?.findRenderObject() as RenderBox?;
+    final itemBox =
+        _itemKeys[activeId]?.currentContext?.findRenderObject() as RenderBox?;
+    if (stackBox == null ||
+        itemBox == null ||
+        !stackBox.attached ||
+        !itemBox.attached) {
+      return;
+    }
+    final offset = itemBox.localToGlobal(Offset.zero, ancestor: stackBox);
+    final top = offset.dy;
+    final height = math.max(0.0, itemBox.size.height - 2.0);
+    if (height <= 0) return;
+    if (_pillTop == null ||
+        (_pillTop! - top).abs() > 0.5 ||
+        (_pillHeight! - height).abs() > 0.5) {
+      setState(() {
+        _hasAnimatedOnce = _pillTop != null;
+        _pillTop = top;
+        _pillHeight = height;
+      });
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final isLocalMode = activeConnection.isLocalMode;
-    final localError = (activeConnection.error ?? '').trim();
+    final reducedMotion = QingyaMotion.isReduced(context);
+    final isLocalMode = widget.activeConnection.isLocalMode;
+    final localError = (widget.activeConnection.error ?? '').trim();
+    final activeNavId = _activeScrollNavId;
+    final hasMeasured = _pillTop != null && _pillHeight != null;
+    final showScrollPill = hasMeasured && activeNavId != null;
+
+    final index = widget.index;
+    final gatewayTab = widget.gatewayTab;
+    final skillTab = widget.skillTab;
+    final collapsed = widget.collapsed;
+    final labelOpacity = widget.labelOpacity;
+    final connected = widget.connected;
+    final confirmCount = widget.confirmCount;
+    final activeCount = widget.activeCount;
+    final outdatedDevicesCount = widget.outdatedDevicesCount;
+    final quotaAlertCount = widget.quotaAlertCount;
+    final mcpPendingCount = widget.mcpPendingCount;
+    final mcpActiveSessionsCount = widget.mcpActiveSessionsCount;
+    final skillConflictCount = widget.skillConflictCount;
+    final skillPendingCount = widget.skillPendingCount;
+    final showSprout = widget.showSprout;
+    final activeConnection = widget.activeConnection;
+    final desktopMonitor = widget.desktopMonitor;
+    final appUpdate = widget.appUpdate;
+    final onTap = widget.onTap;
+    final onSelectGatewayTab = widget.onSelectGatewayTab;
+    final onSelectSkillTab = widget.onSelectSkillTab;
+    final onOpenCommandPalette = widget.onOpenCommandPalette;
+    final onRefreshServer = widget.onRefreshServer;
+    final onRestartLocalServer = widget.onRestartLocalServer;
+    final onTapDesktopMonitor = widget.onTapDesktopMonitor;
+    final onTapUpdateNotice = widget.onTapUpdateNotice;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1178,7 +1332,7 @@ class _CollapsibleSidebar extends StatelessWidget {
             ),
           ),
         ),
-        // 分组导航区（监控 / 分析 / MCP 网关），矮屏自动平滑滚动不溢出
+        // 分组导航区（监控 / 分析 / MCP 网关），矮屏自动平滑滚动不溢出；选中背景由弹性滑块纵向跟手过渡
         Expanded(
           child: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(
@@ -1187,140 +1341,239 @@ class _CollapsibleSidebar extends StatelessWidget {
               _kSidebarOuterPad,
               8,
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+            child: Stack(
+              key: _navStackKey,
               children: [
-                // 分组 1：监控
-                _SidebarGroupHeader(
-                  title: '监控',
-                  labelOpacity: labelOpacity,
-                  showCollapsedDivider: false,
-                ),
-                for (var i = 0; i < 3; i++)
-                  _SidebarTile(
-                    destination: (i == 2 && isLocalMode)
-                        ? _localMachineDestination
-                        : _primaryDestinations[i],
-                    selected: index == i,
-                    collapsed: collapsed,
-                    labelOpacity: labelOpacity,
-                    badgeCount: i == 1
-                        ? (confirmCount > 0 ? confirmCount : activeCount)
-                        : (i == 2 && !isLocalMode ? outdatedDevicesCount : 0),
-                    badgeColor: i == 1 && confirmCount > 0
-                        ? c.confirm
-                        : (i == 2 && !isLocalMode && outdatedDevicesCount > 0
-                            ? c.working
-                            : null),
-                    badgeSoft: i == 1 && confirmCount > 0
-                        ? c.confirmSoft
-                        : (i == 2 && !isLocalMode && outdatedDevicesCount > 0
-                            ? c.workingSoft
-                            : null),
-                    onTap: () => onTap(i),
+                if (hasMeasured)
+                  MotionBuilder<Offset>(
+                    motion: QingyaMotion.springSnappy,
+                    value: Offset(_pillTop!, _pillHeight!),
+                    converter: const OffsetMotionConverter(),
+                    active: !reducedMotion && _hasAnimatedOnce,
+                    builder: (context, metrics, _) {
+                      final top = metrics.dx;
+                      final height = metrics.dy.clamp(0.0, 64.0);
+                      return Positioned(
+                        left: 0,
+                        right: 0,
+                        top: top,
+                        height: height,
+                        child: IgnorePointer(
+                          child: AnimatedOpacity(
+                            opacity: showScrollPill ? 1.0 : 0.0,
+                            duration: QingyaMotion.duration(
+                              context,
+                              QingyaMotion.fast,
+                            ),
+                            child: DecoratedBox(
+                              key: const ValueKey('sidebar-spring-indicator'),
+                              decoration: BoxDecoration(
+                                color: c.isDark
+                                    ? c.surfaceSubtle
+                                    : c.surfaceSubtle.withValues(alpha: 0.94),
+                                borderRadius:
+                                    BorderRadius.circular(QingyaRadius.sm),
+                                border: Border.all(
+                                  color: c.isDark
+                                      ? Colors.white.withValues(alpha: 0.07)
+                                      : c.hairline.withValues(alpha: 0.72),
+                                  width: 0.75,
+                                ),
+                              ),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: Container(
+                                  width: 2.5,
+                                  height: 16,
+                                  margin: const EdgeInsets.only(left: 1.5),
+                                  decoration: BoxDecoration(
+                                    color: c.primary,
+                                    borderRadius: BorderRadius.circular(
+                                      QingyaRadius.pill,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
                   ),
-
-                // 分组 2：分析
-                const SizedBox(height: 8),
-                _SidebarGroupHeader(
-                  title: '分析',
-                  labelOpacity: labelOpacity,
-                ),
-                _SidebarTile(
-                  destination: _primaryDestinations[3],
-                  selected: index == 3,
-                  collapsed: collapsed,
-                  labelOpacity: labelOpacity,
-                  badgeCount: 0,
-                  onTap: () => onTap(3),
-                ),
-                _SidebarTile(
-                  destination: _secondaryDestinations[0],
-                  selected: index == 4,
-                  collapsed: collapsed,
-                  labelOpacity: labelOpacity,
-                  badgeCount: quotaAlertCount,
-                  badgeColor: quotaAlertCount > 0 ? c.confirm : null,
-                  badgeSoft: quotaAlertCount > 0 ? c.confirmSoft : null,
-                  onTap: () => onTap(4),
-                ),
-                _SidebarTile(
-                  destination: _secondaryDestinations[1],
-                  selected: index == 5,
-                  collapsed: collapsed,
-                  labelOpacity: labelOpacity,
-                  badgeCount: 0,
-                  onTap: () => onTap(5),
-                ),
-                if (showSprout)
-                  _SidebarTile(
-                    destination: _secondaryDestinations[3],
-                    selected: index == 7,
-                    collapsed: collapsed,
-                    labelOpacity: labelOpacity,
-                    badgeCount: 0,
-                    onTap: () => onTap(7),
-                  ),
-
-                // 分组 3：MCP 网关（全部子导航统一收口于此分组）
-                const SizedBox(height: 8),
-                _SidebarGroupHeader(
-                  title: 'MCP 网关',
-                  labelOpacity: labelOpacity,
-                ),
-                for (var g = 0; g < _gatewayDestinations.length; g++)
-                  _SidebarTile(
-                    destination: _gatewayDestinations[g],
-                    selected: index == 8 && gatewayTab == g,
-                    collapsed: collapsed,
-                    labelOpacity: labelOpacity,
-                    badgeCount: g == kMcpTabRouting
-                        ? (mcpPendingCount > 0
-                            ? mcpPendingCount
-                            : mcpActiveSessionsCount)
-                        : 0,
-                    badgeColor: g == kMcpTabRouting
-                        ? (mcpPendingCount > 0
-                            ? c.working
-                            : (mcpActiveSessionsCount > 0 ? c.done : null))
-                        : null,
-                    badgeSoft: g == kMcpTabRouting
-                        ? (mcpPendingCount > 0
-                            ? c.workingSoft
-                            : (mcpActiveSessionsCount > 0 ? c.doneSoft : null))
-                        : null,
-                    onTap: () => onSelectGatewayTab(g),
-                  ),
-
-                // 分组 4：技能管理（与 MCP 网关对称，3 项直达入口）
-                const SizedBox(height: 8),
-                _SidebarGroupHeader(
-                  title: '技能管理',
-                  labelOpacity: labelOpacity,
-                ),
-                for (var s = 0; s < _skillDestinations.length; s++)
-                  _SidebarTile(
-                    destination: _skillDestinations[s],
-                    selected: index == 9 && skillTab == s,
-                    collapsed: collapsed,
-                    labelOpacity: labelOpacity,
-                    badgeCount: s == kSkillTabLibrary
-                        ? (skillConflictCount > 0
-                            ? skillConflictCount
-                            : skillPendingCount)
-                        : 0,
-                    badgeColor: s == kSkillTabLibrary
-                        ? (skillConflictCount > 0
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // 分组 1：监控
+                    _SidebarGroupHeader(
+                      title: '监控',
+                      labelOpacity: labelOpacity,
+                      showCollapsedDivider: false,
+                    ),
+                    for (var i = 0; i < 3; i++)
+                      _SidebarTile(
+                        key: _keyFor('branch_$i'),
+                        destination: (i == 2 && isLocalMode)
+                            ? _localMachineDestination
+                            : _primaryDestinations[i],
+                        selected: index == i,
+                        useSharedIndicator: showScrollPill,
+                        collapsed: collapsed,
+                        labelOpacity: labelOpacity,
+                        badgeCount: i == 1
+                            ? (confirmCount > 0 ? confirmCount : activeCount)
+                            : (i == 2 && !isLocalMode
+                                ? outdatedDevicesCount
+                                : 0),
+                        badgeColor: i == 1 && confirmCount > 0
                             ? c.confirm
-                            : (skillPendingCount > 0 ? c.working : null))
-                        : null,
-                    badgeSoft: s == kSkillTabLibrary
-                        ? (skillConflictCount > 0
+                            : (i == 2 && !isLocalMode && outdatedDevicesCount > 0
+                                ? c.working
+                                : null),
+                        badgeSoft: i == 1 && confirmCount > 0
                             ? c.confirmSoft
-                            : (skillPendingCount > 0 ? c.workingSoft : null))
-                        : null,
-                    onTap: () => onSelectSkillTab(s),
-                  ),
+                            : (i == 2 && !isLocalMode && outdatedDevicesCount > 0
+                                ? c.workingSoft
+                                : null),
+                        onTap: () => onTap(i),
+                      ),
+
+                    // 分组 2：分析
+                    const SizedBox(height: 8),
+                    _SidebarGroupHeader(
+                      title: '分析',
+                      labelOpacity: labelOpacity,
+                    ),
+                    _SidebarTile(
+                      key: _keyFor('branch_3'),
+                      destination: _primaryDestinations[3],
+                      selected: index == 3,
+                      useSharedIndicator: showScrollPill,
+                      collapsed: collapsed,
+                      labelOpacity: labelOpacity,
+                      badgeCount: 0,
+                      onTap: () => onTap(3),
+                    ),
+                    _SidebarTile(
+                      key: _keyFor('branch_4'),
+                      destination: _secondaryDestinations[0],
+                      selected: index == 4,
+                      useSharedIndicator: showScrollPill,
+                      collapsed: collapsed,
+                      labelOpacity: labelOpacity,
+                      badgeCount: quotaAlertCount,
+                      badgeColor: quotaAlertCount > 0 ? c.confirm : null,
+                      badgeSoft: quotaAlertCount > 0 ? c.confirmSoft : null,
+                      onTap: () => onTap(4),
+                    ),
+                    _SidebarTile(
+                      key: _keyFor('branch_5'),
+                      destination: _secondaryDestinations[1],
+                      selected: index == 5,
+                      useSharedIndicator: showScrollPill,
+                      collapsed: collapsed,
+                      labelOpacity: labelOpacity,
+                      badgeCount: 0,
+                      onTap: () => onTap(5),
+                    ),
+                    if (showSprout)
+                      _SidebarTile(
+                        key: _keyFor('branch_7'),
+                        destination: _secondaryDestinations[3],
+                        selected: index == 7,
+                        useSharedIndicator: showScrollPill,
+                        collapsed: collapsed,
+                        labelOpacity: labelOpacity,
+                        badgeCount: 0,
+                        onTap: () => onTap(7),
+                      ),
+
+                    // 分组 3：工作区（MCP 与技能共用的代理与项目入口）
+                    const SizedBox(height: 8),
+                    _SidebarGroupHeader(
+                      title: '工作区',
+                      labelOpacity: labelOpacity,
+                    ),
+                    for (final (dest, branchIndex) in _workspaceDestinations)
+                      _SidebarTile(
+                        key: _keyFor('branch_$branchIndex'),
+                        destination: dest,
+                        selected: index == branchIndex,
+                        useSharedIndicator: showScrollPill,
+                        collapsed: collapsed,
+                        labelOpacity: labelOpacity,
+                        badgeCount: 0,
+                        onTap: () => onTap(branchIndex),
+                      ),
+
+                    // 分组 4：MCP 网关（实时路由 / 工具服务 / 调用日志）
+                    const SizedBox(height: 8),
+                    _SidebarGroupHeader(
+                      title: 'MCP 网关',
+                      labelOpacity: labelOpacity,
+                    ),
+                    for (final (dest, gTab) in _gatewayDestinations)
+                      _SidebarTile(
+                        key: _keyFor('gateway_$gTab'),
+                        destination: dest,
+                        selected: index == 8 && gatewayTab == gTab,
+                        useSharedIndicator: showScrollPill,
+                        collapsed: collapsed,
+                        labelOpacity: labelOpacity,
+                        badgeCount: gTab == kMcpTabRouting
+                            ? (mcpPendingCount > 0
+                                ? mcpPendingCount
+                                : mcpActiveSessionsCount)
+                            : 0,
+                        badgeColor: gTab == kMcpTabRouting
+                            ? (mcpPendingCount > 0
+                                ? c.working
+                                : (mcpActiveSessionsCount > 0 ? c.done : null))
+                            : null,
+                        badgeSoft: gTab == kMcpTabRouting
+                            ? (mcpPendingCount > 0
+                                ? c.workingSoft
+                                : (mcpActiveSessionsCount > 0
+                                    ? c.doneSoft
+                                    : null))
+                            : null,
+                        onTap: () => onSelectGatewayTab(gTab),
+                      ),
+
+                    // 分组 5：技能管理（技能库 / 发现安装）
+                    const SizedBox(height: 8),
+                    _SidebarGroupHeader(
+                      title: '技能管理',
+                      labelOpacity: labelOpacity,
+                    ),
+                    for (final (dest, sTab) in _skillDestinations)
+                      _SidebarTile(
+                        key: _keyFor('skill_$sTab'),
+                        destination: dest,
+                        selected: index == 9 && skillTab == sTab,
+                        useSharedIndicator: showScrollPill,
+                        collapsed: collapsed,
+                        labelOpacity: labelOpacity,
+                        badgeCount: sTab == kSkillTabLibrary
+                            ? (skillConflictCount > 0
+                                ? skillConflictCount
+                                : skillPendingCount)
+                            : 0,
+                        badgeColor: sTab == kSkillTabLibrary
+                            ? (skillConflictCount > 0
+                                ? c.confirm
+                                : (skillPendingCount > 0 ? c.working : null))
+                            : null,
+                        badgeSoft: sTab == kSkillTabLibrary
+                            ? (skillConflictCount > 0
+                                ? c.confirmSoft
+                                : (skillPendingCount > 0
+                                    ? c.workingSoft
+                                    : null))
+                            : null,
+                        onTap: () => onSelectSkillTab(sTab),
+                      ),
+                  ],
+                ),
               ],
             ),
           ),
@@ -1579,8 +1832,10 @@ class _SidebarGroupHeader extends StatelessWidget {
 
 class _SidebarTile extends StatelessWidget {
   const _SidebarTile({
+    super.key,
     required this.destination,
     required this.selected,
+    this.useSharedIndicator = false,
     required this.collapsed,
     required this.labelOpacity,
     required this.badgeCount,
@@ -1591,6 +1846,7 @@ class _SidebarTile extends StatelessWidget {
 
   final _NavDestination destination;
   final bool selected;
+  final bool useSharedIndicator;
   final bool collapsed;
   final Animation<double> labelOpacity;
   final int badgeCount;
@@ -1602,81 +1858,107 @@ class _SidebarTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final fg = selected ? c.textPrimary : c.textSecondary;
+    final drawOwnBg = selected && !useSharedIndicator;
 
     final tile = Padding(
       padding: const EdgeInsets.only(bottom: 2),
-      child: Material(
-        color: selected
-            ? (c.isDark
-                ? c.surfaceSubtle
-                : c.surfaceSubtle.withValues(alpha: 0.92))
-            : Colors.transparent,
-        borderRadius: BorderRadius.circular(QingyaRadius.sm),
-        child: InkWell(
+      child: QingyaTapScale(
+        onTap: onTap,
+        pressedScale: 0.975,
+        child: Material(
+          color: drawOwnBg
+              ? (c.isDark
+                  ? c.surfaceSubtle
+                  : c.surfaceSubtle.withValues(alpha: 0.92))
+              : Colors.transparent,
           borderRadius: BorderRadius.circular(QingyaRadius.sm),
-          hoverColor: c.surfaceSubtle.withValues(alpha: 0.55),
-          onTap: onTap,
-          child: _SidebarFixedSlotRow(
-            collapsed: collapsed,
-            labelOpacity: labelOpacity,
-            height: 35,
-            leading: Stack(
-              clipBehavior: Clip.none,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            hoverColor: selected
+                ? Colors.transparent
+                : c.surfaceSubtle.withValues(alpha: 0.55),
+            onTap: onTap,
+            child: Stack(
               children: [
-                Icon(
-                  selected ? destination.activeIcon : destination.icon,
-                  size: 19,
-                  color: fg,
-                ),
-                if (collapsed && badgeCount > 0)
+                if (drawOwnBg)
                   Positioned(
-                    right: -3,
-                    top: -3,
+                    left: 1.5,
+                    top: 9.5,
+                    bottom: 9.5,
                     child: Container(
-                      width: 7,
-                      height: 7,
+                      width: 2.5,
                       decoration: BoxDecoration(
-                        color: badgeColor ?? c.primary,
-                        shape: BoxShape.circle,
+                        color: c.primary,
+                        borderRadius: BorderRadius.circular(QingyaRadius.pill),
                       ),
                     ),
                   ),
-              ],
-            ),
-            trailing: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    destination.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      color: fg,
-                    ),
+                _SidebarFixedSlotRow(
+                  collapsed: collapsed,
+                  labelOpacity: labelOpacity,
+                  height: 35,
+                  leading: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Icon(
+                        selected ? destination.activeIcon : destination.icon,
+                        size: 19,
+                        color: fg,
+                      ),
+                      if (collapsed && badgeCount > 0)
+                        Positioned(
+                          right: -3,
+                          top: -3,
+                          child: Container(
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(
+                              color: badgeColor ?? c.primary,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  trailing: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          destination.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight:
+                                selected ? FontWeight.w600 : FontWeight.w500,
+                            color: fg,
+                          ),
+                        ),
+                      ),
+                      if (badgeCount > 0)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: badgeSoft ?? c.surfaceHover,
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.pill),
+                          ),
+                          child: Text(
+                            '$badgeCount',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: kTabularFigures,
+                              color: badgeColor ?? c.textSecondary,
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-                if (badgeCount > 0)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: badgeSoft ?? c.surfaceHover,
-                      borderRadius: BorderRadius.circular(QingyaRadius.pill),
-                    ),
-                    child: Text(
-                      '$badgeCount',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w600,
-                        fontFeatures: kTabularFigures,
-                        color: badgeColor ?? c.textSecondary,
-                      ),
-                    ),
-                  ),
               ],
             ),
           ),

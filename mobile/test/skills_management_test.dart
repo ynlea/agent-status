@@ -8,9 +8,12 @@ import 'package:qingya/data/prefs/settings_store.dart';
 import 'package:qingya/data/repo/skill_repository.dart';
 import 'package:qingya/domain/models.dart';
 import 'package:qingya/theme/qingya_theme.dart';
+import 'package:qingya/ui/pages/agents_page.dart';
 import 'package:qingya/ui/pages/devices_page.dart';
+import 'package:qingya/ui/pages/projects_page.dart';
 import 'package:qingya/ui/pages/settings_page.dart';
 import 'package:qingya/ui/pages/skills_page.dart';
+import 'package:qingya/ui/widgets/common/dashboard_card.dart';
 import 'package:qingya/ui/widgets/common/desktop_only_hint_card.dart';
 import 'package:qingya/ui/widgets/common/header_device_menu.dart';
 import 'package:qingya/ui/widgets/common/liquid_nav_bar.dart';
@@ -73,16 +76,68 @@ void main() {
       expect(installJson['allow_high_risk'], isTrue);
       expect(installJson['confirm_high_risk'], isTrue);
 
-      // 回归校验 #1：清空 agent_deploy_modes / custom_clients 时仍显式输出空集合，避免 PATCH/merge 无法清空
+      // 回归校验 #1：清空 managed_clients / agent_deploy_modes / custom_clients 时仍显式输出空集合，避免 PATCH/merge 无法清空
       const clearedSettings = SkillSettings(
+        managedClients: {},
         agentDeployModes: {},
         customClients: [],
       );
       final clearedJson = clearedSettings.toJson();
+      expect(clearedJson.containsKey('managed_clients'), isTrue);
+      expect(clearedJson['managed_clients'], isEmpty);
       expect(clearedJson.containsKey('agent_deploy_modes'), isTrue);
       expect(clearedJson['agent_deploy_modes'], isEmpty);
       expect(clearedJson.containsKey('custom_clients'), isTrue);
       expect(clearedJson['custom_clients'], isEmpty);
+
+      // 回归校验 #1b：managed_clients、relink_paths、conflict_policy 与逐项导入结果字段往返一致
+      const managedSettings = SkillSettings(
+        managedClients: {
+          'm-1': ['claude-code', 'codex'],
+        },
+      );
+      final parsedManaged = SkillSettings.fromJson(managedSettings.toJson());
+      expect(parsedManaged.managedClientsFor('m-1'), ['claude-code', 'codex']);
+      expect(parsedManaged.isClientManagedOn('m-1', 'claude-code'), isTrue);
+      expect(parsedManaged.isClientManagedOn('m-1', 'cursor'), isFalse);
+
+      const sel = SkillImportSelection(
+        candidateId: 'cand-1',
+        slug: 'demo-skill',
+        sourcePath: '/home/dev/.claude/skills/demo-skill',
+        relinkPaths: [
+          '/home/dev/.claude/skills/demo-skill',
+          '/home/dev/.codex/skills/demo-skill',
+        ],
+        conflictPolicy: kSkillImportConflictPolicySkip,
+      );
+      final selJson = sel.toJson();
+      expect(selJson['relink_paths'], hasLength(2));
+      expect(selJson['conflict_policy'], kSkillImportConflictPolicySkip);
+
+      final impRes = SkillImportCommitResult.fromJson(const {
+        'ok': true,
+        'imported': 1,
+        'created': 1,
+        'skipped': 1,
+        'conflict': 1,
+        'items': [
+          {
+            'slug': 'existing-one',
+            'status': 'conflict',
+            'reason': 'already exists',
+          },
+          {
+            'slug': 'new-one',
+            'status': 'created',
+            'relinked': 2,
+          },
+        ],
+      });
+      expect(impRes.conflict, 1);
+      expect(impRes.items, hasLength(2));
+      expect(impRes.items.first.status, kSkillImportItemStatusConflict);
+      expect(impRes.items.last.relinked, 2);
 
       // 回归校验 #2：device_local 技能的分配矩阵作用域必须规范化为 global（搭配 machine_id），防止服务端返回 HTTP 400
       expect(
@@ -130,56 +185,61 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
-        // 桌面侧栏出现「技能管理」分组与 3 项直达入口
+        // 桌面侧栏出现共用「工作区（代理 / 项目）」与精简后的「技能管理（技能库 / 技能市场）」
+        expect(find.text('工作区'), findsOneWidget);
+        expect(find.text('代理'), findsOneWidget);
+        expect(find.text('项目'), findsOneWidget);
         expect(find.text('技能管理'), findsOneWidget);
         expect(find.text('技能库'), findsOneWidget);
-        expect(find.text('发现安装'), findsOneWidget);
-        expect(find.text('代理目录'), findsOneWidget);
+        expect(find.text('技能市场'), findsOneWidget);
+        expect(find.text('代理目录'), findsNothing);
 
-        // 切至「技能库」：验证 1360 版心数据表、顶栏设备切换器与一键导入按钮
+        // 切至「技能库」：验证 1360 版心数据表（含行内启停开关）、顶栏设备切换器、添加技能主按钮与一键导入按钮
         await tester.tap(find.text('技能库'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.byType(QingyaHeaderDeviceMenu), findsOneWidget);
         expect(find.byType(McpDataTableCard), findsOneWidget);
+        expect(find.text('添加技能'), findsOneWidget);
         expect(find.text('一键导入'), findsOneWidget);
         expect(find.text('检查更新'), findsOneWidget);
         expect(find.text('Git 提交规范与审查'), findsOneWidget);
+        expect(find.byType(Switch), findsWidgets);
 
-        // 打开一键扫描去重导入向导，验证 SHA-256 重复副本自动去重提示
+        // 打开扫描本机技能导入向导，验证精简布局、相同副本自动合并且不铺开原始路径
         await tester.tap(find.text('一键导入'));
         await tester.pumpAndSettle();
-        expect(find.textContaining('一键扫描去重导入'), findsOneWidget);
-        expect(find.textContaining('2 份相同内容 · 自动去重'), findsOneWidget);
+        expect(find.text('扫描本机技能'), findsOneWidget);
+        expect(find.textContaining('2 份相同内容已合并'), findsOneWidget);
+        expect(find.textContaining('~/.claude/skills/docker-debug'), findsNothing);
         await tester.tap(find.text('取消'));
         await tester.pumpAndSettle();
 
-        // 切至「发现安装」
-        await tester.tap(find.text('发现安装'));
+        // 切至「技能市场」：纯净市场检索界面（粘贴地址归入添加技能弹窗，私有源归入设置页）
+        await tester.tap(find.text('技能市场'));
         await tester.pumpAndSettle();
-        expect(find.text('万能来源粘贴安装'), findsOneWidget);
-        expect(find.text('在线技能市场检索'), findsOneWidget);
-        expect(find.text('自定义私有 Git 源'), findsOneWidget);
+        expect(find.text('搜索公开技能市场'), findsOneWidget);
+        expect(find.text('自定义私有 Git 源'), findsNothing);
 
-        // 切至「代理目录」并切换设备至 Linux-Dev 查看 Orca / WSL 分组标签与快照回滚
-        await tester.tap(find.text('代理目录'));
+        // 切至共用「代理」页并切换设备至 Linux-Dev：验证等高极简卡片（不铺开路径与底部模式条）与统一历史快照弹窗
+        await tester.tap(find.text('代理'));
         await tester.pumpAndSettle();
-        expect(find.text('本机中央受管库'), findsOneWidget);
-        expect(find.text('自定义代理技能目录'), findsOneWidget);
+        expect(find.byType(AgentsPage), findsOneWidget);
+        expect(find.text('添加代理'), findsWidgets);
 
         await tester.tap(find.byType(QingyaHeaderDeviceMenu));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Linux-Dev').last);
         await tester.pumpAndSettle();
-        expect(find.textContaining('Orca · work-account'), findsOneWidget);
-        expect(find.textContaining('WSL · Ubuntu-24.04'), findsOneWidget);
-        expect(find.text('跨界强制副本'), findsOneWidget);
+        expect(find.textContaining('~/.claude/skills'), findsNothing);
 
-        // 打开滚动快照回滚抽屉
-        await tester.tap(find.text('快照回滚').first);
+        // 打开统一历史快照面板并切换到「技能目录」标签
+        await tester.tap(find.text('历史快照').first);
         await tester.pumpAndSettle();
-        expect(find.textContaining('技能目录滚动快照'), findsOneWidget);
-        expect(find.text('回滚'), findsWidgets);
+        expect(find.textContaining('历史快照'), findsWidgets);
+        await tester.tap(find.text('技能目录'));
+        await tester.pumpAndSettle();
+        expect(find.text('恢复快照'), findsWidgets);
         await tester.tap(find.byTooltip('关闭').last);
         await tester.pumpAndSettle();
 
@@ -292,7 +352,9 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 输入触发高危审计的演示仓库标识
+        // 点击顶栏「添加技能」打开统一安装弹窗，输入触发高危审计的演示仓库标识
+        await tester.tap(find.text('添加技能').first);
+        await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('skill_paste_input')),
           'acme/unsafe-risk-skill',
@@ -347,11 +409,12 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
-        // 手机端：隐藏桌面「一键导入」与数据表，展示只读边界提示卡与同步按钮
+        // 手机端：隐藏桌面「添加技能」「一键导入」与数据表，展示只读边界提示卡与刷新按钮
         expect(find.byType(QingyaDesktopOnlyHintCard), findsOneWidget);
         expect(find.byType(McpDataTableCard), findsNothing);
+        expect(find.text('添加技能'), findsNothing);
         expect(find.text('一键导入'), findsNothing);
-        expect(find.byTooltip('触发同步'), findsOneWidget);
+        expect(find.byTooltip('刷新状态'), findsOneWidget);
 
         // 打开详情抽屉：可查看 SKILL.md 与按代理开关，但无删除按钮且冲突覆盖被限制
         await tester.tap(find.text('内网灰度发布清单'));
@@ -365,12 +428,13 @@ void main() {
         expect(find.text('冲突覆盖与回写请在桌面端裁决'), findsOneWidget);
         expect(find.text('备份后覆盖'), findsNothing);
 
-        // 关闭底部抽屉，切换至「发现安装」确认展示桌面引导提示
+        // 关闭底部抽屉，切换至「技能市场」确认展示桌面引导提示且不包含虚假的代理/项目页签
         Navigator.of(tester.element(find.text('冲突覆盖与回写请在桌面端裁决'))).pop();
         await tester.pumpAndSettle();
-        await tester.tap(find.text('发现安装'));
+        expect(find.text('代理'), findsNothing);
+        await tester.tap(find.text('技能市场'));
         await tester.pumpAndSettle();
-        expect(find.text('发现与安装技能请在轻芽桌面端操作'), findsOneWidget);
+        expect(find.text('搜索与安装技能请在桌面端操作'), findsOneWidget);
         expect(find.byKey(const ValueKey('skill_paste_input')), findsNothing);
       },
     );
@@ -472,7 +536,9 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 1. 粘贴多技能仓库 -> 弹出候选子路径选择器 -> 选择 skills/frontend-craft -> 二次拉取并打开预检弹窗
+        // 1. 打开「添加技能」弹窗粘贴多技能仓库 -> 弹出候选子路径选择器 -> 选择 skills/frontend-craft -> 打开预检弹窗
+        await tester.tap(find.text('添加技能').first);
+        await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('skill_paste_input')),
           'acme/multi-skills-repo',
@@ -480,7 +546,7 @@ void main() {
         await tester.tap(find.text('解析并预检'));
         await tester.pumpAndSettle();
 
-        expect(find.text('选择仓库中的目标技能子目录'), findsOneWidget);
+        expect(find.text('选择仓库中的目标技能目录'), findsOneWidget);
         expect(find.text('skills/frontend-craft'), findsOneWidget);
         expect(find.text('skills/go-concurrency-guard'), findsOneWidget);
 
@@ -579,6 +645,354 @@ void main() {
         expect(updatedLocal.scope, kSkillScopeProject);
         expect(updatedLocal.projectId, 'corp-ops');
         expect(updatedLocal.machineId, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'Unified AgentsPage supports Add Agent scan-and-adopt flow, universal shared dir toggle, hides project dirs, and SkillsLibrary filters unmanaged agents & project skills',
+      (tester) async {
+        tester.view.physicalSize = const Size(1400, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final prefs = await demoPrefs();
+        final container = ProviderContainer(
+          overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: QingyaTheme.dark(),
+              home: const AgentsPage(
+                initialMachineId: 'm-mac',
+                managedByShell: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // 代理页不再堆放「通用共享技能目录」底栏卡片（统一收归设置页），且初始不包含未添加的 Cursor
+        expect(find.text('通用共享技能目录'), findsNothing);
+        expect(find.text('Cursor'), findsNothing);
+
+        // 点击「添加代理」扫描本机已安装代理，勾选 Cursor（行内默认同时点亮网关与技能）并一步添加
+        await tester.tap(find.text('添加代理').first);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('添加编码代理'), findsOneWidget);
+        expect(find.text('Cursor'), findsOneWidget);
+        expect(find.text('已在工作区'), findsWidgets);
+
+        await tester.tap(find.text('Cursor'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('添加代理 (1)'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        expect(
+          container
+              .read(skillRepositoryProvider)
+              .settings
+              .isClientManagedOn('m-mac', 'cursor'),
+          isTrue,
+        );
+        expect(find.text('Cursor'), findsOneWidget);
+
+        // 回归校验：卡片存在性与能力开关解耦！一键关闭 Cursor 的网关与技能双开关后，卡片必须继续常驻，直到在详情抽屉执行「移除代理」
+        final cursorCard = find.ancestor(
+          of: find.text('Cursor'),
+          matching: find.byType(DashboardCard),
+        );
+        final cursorSwitches = find.descendant(
+          of: cursorCard,
+          matching: find.byType(Switch),
+        );
+        // 第一个开关为网关，第二个开关为技能
+        await tester.tap(cursorSwitches.at(0));
+        await tester.pumpAndSettle();
+        await tester.tap(cursorSwitches.at(1));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(
+          container
+              .read(skillRepositoryProvider)
+              .settings
+              .isClientManagedOn('m-mac', 'cursor'),
+          isFalse,
+        );
+        // 双开关全关后卡片依然常驻！
+        expect(find.text('Cursor'), findsOneWidget);
+
+        // 点击卡片进入右侧详情抽屉，点击「移除代理」确认后才从工作区彻底移除
+        await tester.tap(find.text('Cursor'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('移除代理'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('确认移除'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('Cursor'), findsNothing);
+
+        // 回归校验：旧版监测端上报的未接管代理（Windsurf）以及项目级目录绝不混入代理页卡片
+        final currentMac = container
+            .read(skillRepositoryProvider)
+            .machines
+            .firstWhere((m) => m.machineId == 'm-mac');
+        container.read(skillRepositoryProvider.notifier).onStatusUpdated(
+              'm-mac',
+              currentMac.copyWith(
+                clients: [
+                  ...currentMac.clients,
+                  const SkillClientStatus(
+                    clientId: 'windsurf',
+                    displayName: 'Windsurf',
+                    installed: true,
+                    skillsDir: '~/.codeium/windsurf/skills',
+                    managedCount: 1,
+                  ),
+                  const SkillClientStatus(
+                    clientId: 'claude-code',
+                    displayName: 'Claude Code',
+                    environment: kSkillClientEnvProject,
+                    projectId: 'agent-status',
+                    installed: true,
+                    skillsDir: '/work/agent-status/.agents/skills',
+                    managedCount: 5,
+                  ),
+                ],
+              ),
+            );
+        await tester.pumpAndSettle();
+        expect(find.text('Windsurf'), findsNothing);
+        expect(
+          find.textContaining('/work/agent-status/.agents/skills'),
+          findsNothing,
+        );
+
+        // 回归校验：技能库严格剥离项目级技能，且筛选栏/启用代理列不显示未接管代理（如 amp）
+        await container.read(skillRepositoryProvider.notifier).toggleAssignment(
+              skillId: 'skill-git-hygiene',
+              clientId: 'amp',
+              enabled: true,
+            );
+        await container.read(skillRepositoryProvider.notifier).updateSkillRecord(
+              container
+                  .read(skillRepositoryProvider)
+                  .skills
+                  .firstWhere((s) => s.id == 'skill-internal-deploy')
+                  .copyWith(scope: kSkillScopeProject, projectId: 'agent-status'),
+            );
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: QingyaTheme.dark(),
+              home: const SkillsPage(
+                initialMachineId: 'm-mac',
+                initialTab: kSkillTabLibrary,
+                managedByShell: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Amp'), findsNothing);
+        expect(find.text('内网灰度发布清单'), findsNothing);
+
+        // 打开一键导入向导，验证高级选项默认收起、展开可调整同名策略，导入后再次扫描自动隐藏已导入技能
+        await tester.tap(find.text('一键导入'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('跳过并继续'), findsNothing);
+        await tester.tap(find.text('导入选项'));
+        await tester.pumpAndSettle();
+        expect(find.text('跳过并继续'), findsOneWidget);
+        expect(find.text('覆盖更新'), findsOneWidget);
+
+        await tester.tap(find.textContaining('确认导入'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('导入结果'), findsOneWidget);
+        expect(find.text('新增 2'), findsOneWidget);
+        expect(find.text('已导入'), findsNWidgets(2));
+        expect(find.text('docker-debug'), findsWidgets);
+        expect(find.text('api-reviewer'), findsWidgets);
+
+        // 再次扫描应自动隐藏已导入技能，呈现纯净已导入空态
+        await tester.tap(find.text('继续扫描'));
+        await tester.pumpAndSettle();
+        expect(find.text('本机技能均已导入'), findsOneWidget);
+        expect(find.text('Docker 排障助手'), findsNothing);
+        expect(find.text('OpenAPI 审查员'), findsNothing);
+        expect(find.text('已在库中'), findsNothing);
+
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // 回归校验：共用「项目」页展示等高项目摘要卡片，点击进入右侧项目详情抽屉可管理项目级技能
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: QingyaTheme.dark(),
+              home: const ProjectsPage(
+                initialMachineId: 'm-mac',
+                managedByShell: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('Qingya 轻芽'), findsOneWidget);
+
+        await tester.tap(find.text('Qingya 轻芽'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('项目级技能'), findsWidgets);
+        expect(find.text('内网灰度发布清单'), findsOneWidget);
+
+        await tester.tap(find.text('添加技能').first);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('添加项目级技能'), findsOneWidget);
+        await tester.tap(find.text('Git 提交规范与审查').last);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('确认添加 (1)'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('Git 提交规范与审查'), findsOneWidget);
+      },
+    );
+
+    test('静态审计与冲突提示对历史英文记录自动转为中文', () {
+      const legacyExfil = SkillAuditFinding(
+        ruleId: 'sensitive_exfil',
+        severity: kSkillAuditSeverityHigh,
+        category: 'sensitive_exfil',
+        filePath: 'scripts/sync.py',
+        line: 12,
+        title: 'Sensitive credential or environment access combined with network call',
+        description:
+            'File accesses sensitive credentials/secrets (line 12) and performs outbound network activity (line 20: requests.post(url)).',
+      );
+      expect(
+        skillAuditFindingTitle(legacyExfil),
+        '敏感凭据或环境变量访问与网络调用同时出现',
+      );
+      expect(
+        skillAuditFindingDescription(legacyExfil),
+        contains('第 12 行'),
+      );
+      expect(
+        skillAuditFindingDescription(legacyExfil),
+        contains('第 20 行'),
+      );
+
+      const legacyPath = SkillAuditFinding(
+        ruleId: 'sensitive_path_access',
+        severity: kSkillAuditSeverityMedium,
+        category: 'sensitive_exfil',
+        title: 'Reference to sensitive local credential path or keychain',
+        description:
+            'File references local SSH/AWS/keychain or credential paths; verify it does not expose secrets.',
+      );
+      expect(skillAuditFindingTitle(legacyPath), '引用了本机敏感凭据路径或密钥库');
+      expect(skillAuditFindingDescription(legacyPath), contains('敏感凭据路径'));
+
+      const legacyConflict = SkillConflict(
+        id: 'codex:custom-imagegen:unmanaged_external',
+        skillSlug: 'custom-imagegen',
+        clientId: 'codex',
+        targetPath: '/home/ynlea/.codex/skills/custom-imagegen',
+        kind: kSkillConflictKindUnmanagedExternal,
+        message: 'unmanaged existing directory without agent-status manifest',
+      );
+      expect(
+        skillConflictMessageText(legacyConflict),
+        contains('缺少受管追踪清单'),
+      );
+
+      // 已经是中文的提示直接原样保留
+      const zhConflict = SkillConflict(
+        id: 'c2',
+        skillSlug: 'demo',
+        clientId: 'codex',
+        targetPath: '/tmp/demo',
+        kind: kSkillConflictKindManagedDirty,
+        message: '自定义中文冲突说明',
+      );
+      expect(skillConflictMessageText(zhConflict), '自定义中文冲突说明');
+    });
+
+    testWidgets(
+      'Redesigned SkillsLibrary deduplicates identical slug/name and uses calm status indicators; SkillsMarket shows quick topics, repo/installs/description cards and detail drawer',
+      (tester) async {
+        tester.view.physicalSize = const Size(1440, 960);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final prefs = await demoPrefs();
+        final container = ProviderContainer(
+          overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: QingyaTheme.dark(),
+              home: const SkillsPage(
+                initialMachineId: 'm-mac',
+                initialTab: kSkillTabLibrary,
+                managedByShell: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // 技能库常态行使用克制「正常」状态而非每行重复「全设备同步」与「详情 ›」
+        expect(find.text('正常'), findsWidgets);
+        expect(find.text('详情 ›'), findsNothing);
+        expect(find.text('全设备同步'), findsNothing);
+
+        // 切至技能市场：展示热门主题芯片，点击后展示带来源仓库、安装量、简介的统一卡片并可打开右侧详情抽屉
+        container.read(skillTabProvider.notifier).state = kSkillTabDiscover;
+        await tester.pumpAndSettle();
+        expect(find.text('搜索公开技能市场'), findsOneWidget);
+        expect(find.text('前端设计'), findsOneWidget);
+
+        await tester.tap(find.text('前端设计'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        expect(find.text('Frontend Craft'), findsOneWidget);
+        expect(find.text('anthropics/skills'), findsOneWidget);
+        expect(find.text('1.8万'), findsOneWidget);
+        expect(find.textContaining('高质感前端排版'), findsOneWidget);
+
+        // 点击卡片打开右侧详情预览抽屉，验证完整说明、安装标识与「安全预检并安装」按钮
+        await tester.tap(find.text('Frontend Craft'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('技能说明'), findsOneWidget);
+        expect(find.text('anthropics/skills@frontend-craft'), findsOneWidget);
+        expect(find.text('安全预检并安装'), findsOneWidget);
+
+        await tester.tap(find.text('关闭'));
+        await tester.pumpAndSettle();
+
+        // 中窄桌面（800px，单列模式）渲染无溢出且无 Spacer 无界约束异常
+        tester.view.physicalSize = const Size(800, 900);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
       },
     );
   });

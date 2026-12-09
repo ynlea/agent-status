@@ -10,6 +10,7 @@ import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../domain/mcp_service_catalog.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/agent_icon.dart';
 import '../common/brand_mark.dart';
@@ -28,6 +29,7 @@ class McpLiveRoutingTab extends ConsumerStatefulWidget {
     required this.state,
     this.machine,
     this.liveActive = true,
+    this.availableHeight,
     required this.onJumpToServices,
     required this.onJumpToClients,
     required this.onJumpToCalls,
@@ -37,6 +39,7 @@ class McpLiveRoutingTab extends ConsumerStatefulWidget {
   final McpGatewayState state;
   final MCPMachineOverviewItem? machine;
   final bool liveActive;
+  final double? availableHeight;
   final VoidCallback onJumpToServices;
   final VoidCallback onJumpToClients;
   final VoidCallback onJumpToCalls;
@@ -337,6 +340,7 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
             liveInFlight: const [],
             liveRecentCalls: const [],
             showDeviceBadge: false,
+            availableHeight: widget.availableHeight,
             onJumpToClients: widget.onJumpToClients,
             onJumpToCalls: widget.onJumpToCalls,
           )
@@ -350,6 +354,7 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
             liveRecentCalls:
                 _liveRecentCallsByMachine[activeMachine.machineId] ?? const [],
             showDeviceBadge: false,
+            availableHeight: widget.availableHeight,
             onJumpToClients: widget.onJumpToClients,
             onJumpToCalls: widget.onJumpToCalls,
             onOpenImport: widget.onOpenImport == null
@@ -384,9 +389,9 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
           ],
         ],
 
-        // 底部无边框建筑感遥测指标带（聚焦当前选中设备）
+        // 底部无边框建筑感遥测指标带（聚焦当前选中设备，贴合视口底缘）
         if (scopedMachines.isNotEmpty) ...[
-          const SizedBox(height: 18),
+          const SizedBox(height: 12),
           _BorderlessTelemetryLedger(
             state: widget.state,
             machines: scopedMachines,
@@ -415,7 +420,7 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
   }
 }
 
-/// 单台设备的开放式实时路由舞台：设备状态顶栏 + 渐隐点阵拓扑画布 + 单条最新调用摘要条。
+/// 单台设备的无边框开放式实时路由舞台：设备状态顶栏 + 全幅渐隐点阵拓扑画布 + 单条最新调用摘要条。
 class McpLiveRoutingCard extends ConsumerStatefulWidget {
   const McpLiveRoutingCard({
     super.key,
@@ -425,6 +430,7 @@ class McpLiveRoutingCard extends ConsumerStatefulWidget {
     required this.liveInFlight,
     required this.liveRecentCalls,
     this.showDeviceBadge = true,
+    this.availableHeight,
     required this.onJumpToClients,
     required this.onJumpToCalls,
     this.onOpenImport,
@@ -436,6 +442,7 @@ class McpLiveRoutingCard extends ConsumerStatefulWidget {
   final List<MCPLiveCallEvent> liveInFlight;
   final List<MCPCallSummary> liveRecentCalls;
   final bool showDeviceBadge;
+  final double? availableHeight;
   final VoidCallback onJumpToClients;
   final VoidCallback onJumpToCalls;
   final VoidCallback? onOpenImport;
@@ -615,7 +622,7 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
       isBlocked: isBlocked,
     );
 
-    if (MediaQuery.disableAnimationsOf(context)) {
+    if (QingyaMotion.isReduced(context)) {
       setState(() {
         _focusedCall = call;
         _activePulse = pulse;
@@ -860,9 +867,12 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
       liveInFlight: widget.liveInFlight,
       liveRecentCalls: widget.liveRecentCalls,
     );
-    final visibleTargets = _showAllTargets || vm.targets.length <= 7
-        ? vm.targets
-        : vm.targets.take(7).toList();
+    final maxVisibleTargets =
+        MediaQuery.sizeOf(context).height >= 1080 ? 10 : 7;
+    final visibleTargets =
+        _showAllTargets || vm.targets.length <= maxVisibleTargets
+            ? vm.targets
+            : vm.targets.take(maxVisibleTargets).toList();
     final hiddenTargetCount = vm.targets.length - visibleTargets.length;
     final footerCall = _focusedCall ??
         (vm.recentCalls.isNotEmpty ? vm.recentCalls.first : null);
@@ -883,12 +893,12 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 1. 开放式顶部工具条：连接状态徽章 + 可复制网关地址 + 回放触发器（无外框）
+        // 1. 开放式设备状态顶栏：连接状态徽章 + 实时通道 + 可复制地址 + 回放触发器
         _buildTopRibbon(context, c, vm),
-        const SizedBox(height: 11),
+        const SizedBox(height: 10),
         _FadingHairline(color: c.divider),
 
-        // 2. 无外边框开放式拓扑画布（直接融合在页面底色上）
+        // 2. 全幅无边框光学路由拓扑主画布（深邃微光场 + 精密坐标点阵 + 四层轨道环 + 双层光纤路由）
         LayoutBuilder(
           builder: (context, constraints) {
             final useHorizontalGraph = constraints.maxWidth >= 640;
@@ -899,6 +909,7 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
                     vm,
                     visibleTargets,
                     hiddenTargetCount,
+                    maxVisibleTargets,
                     constraints.maxWidth,
                   )
                 : _buildVerticalTopology(
@@ -911,10 +922,9 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
           },
         ),
 
+        // 3. 底部开放式信号状态条（单条实时追踪摘要 + 查看完整日志）
         _FadingHairline(color: c.divider),
-        const SizedBox(height: 10),
-
-        // 3. 底部实时轨迹流条（可切换回放最近 4 条调用 + 查看完整日志）
+        const SizedBox(height: 8),
         _buildSignalStrip(context, c, vm, footerCall),
       ],
     );
@@ -1348,10 +1358,22 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
     _LiveRoutingViewModel vm,
     List<_TargetNodeData> visibleTargets,
     int hiddenTargetCount,
+    int maxVisibleTargets,
     double maxWidth,
   ) {
-    final leftWidth = (maxWidth * 0.255).clamp(216.0, 272.0);
-    final rightWidth = (maxWidth * 0.275).clamp(232.0, 294.0);
+    final spacious = maxWidth >= 1360;
+    final ultraSpacious = maxWidth >= 1800;
+    final screenH = MediaQuery.sizeOf(context).height;
+    // 依据实际可视高度动态撑满主画布，消除大屏底部大片空白，同时在节点极多时仍可自然滚动
+    final stageMinHeight = widget.availableHeight != null
+        ? (widget.availableHeight! - 246.0).clamp(360.0, 1140.0)
+        : (spacious
+            ? ((screenH - 300.0).clamp(480.0, 1020.0))
+            : 360.0);
+    final leftWidth = (maxWidth * 0.215).clamp(220.0, 424.0);
+    final rightWidth = (maxWidth * 0.235).clamp(236.0, 456.0);
+    final leftCardGap = ultraSpacious ? 16.0 : (spacious ? 13.0 : 10.0);
+    final rightCardGap = ultraSpacious ? 14.0 : (spacious ? 11.0 : 8.0);
     final spotlight = _resolveSpotlight(c, vm, visibleTargets);
 
     final leftIds = [
@@ -1363,6 +1385,22 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
       else
         ...visibleTargets.map((e) => e.id),
     ];
+    final runningRightIds = <String>{
+      for (final t in visibleTargets)
+        if (t is _ServiceNodeData && t.isRunning)
+          t.id
+        else if (t is _ProjectGroupNodeData &&
+            t.members.any((m) => m.isRunning))
+          t.id,
+    };
+    final recentRightIds = <String>{
+      for (final t in visibleTargets)
+        if (t is _ServiceNodeData && t.lastCall != null)
+          t.id
+        else if (t is _ProjectGroupNodeData &&
+            t.members.any((m) => m.lastCall != null))
+          t.id,
+    };
     final inFlightLeftIds = {
       for (final cl in vm.clients)
         if (cl.inFlight) cl.id,
@@ -1380,7 +1418,7 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
           key: _canvasKey,
           clipBehavior: Clip.none,
           children: [
-            // 背景层：无边框渐隐坐标点阵 + 氛围微光 + 精密轨道环 + 光学贝塞尔路由曲线
+            // 背景层：全幅渐隐坐标点阵 + 十字光学基准轴 + 四层精密轨道环 + 双层光学贝塞尔路由曲线
             Positioned.fill(
               child: AnimatedBuilder(
                 animation: _pulseCtrl,
@@ -1390,6 +1428,8 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
                     geometry: _geometry,
                     leftIds: leftIds,
                     rightIds: rightIds,
+                    runningRightIds: runningRightIds,
+                    recentRightIds: recentRightIds,
                     inFlightLeftIds: inFlightLeftIds,
                     inFlightRightIds: inFlightRightIds,
                     leftWidth: leftWidth,
@@ -1402,16 +1442,23 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
                     gatewayRunning: vm.gatewayRunning && vm.machineOnline,
                     hasLiveClients: vm.clients.isNotEmpty,
                     hasTargets: visibleTargets.isNotEmpty,
+                    spacious: spacious,
+                    ultraSpacious: ultraSpacious,
                   ),
                 ),
               ),
             ),
 
-            // 内容层：开放三栏布局（左客户端会话 / 中轻芽网关核心 / 右上游路由）
+            // 内容层：无边框全幅三栏布局（左客户端会话 / 中轻芽网关核心 / 右上游路由）
             ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 344),
+              constraints: BoxConstraints(
+                minHeight: stageMinHeight,
+              ),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 18),
+                padding: EdgeInsets.symmetric(
+                  horizontal: spacious ? 6 : 2,
+                  vertical: ultraSpacious ? 26 : (spacious ? 20 : 14),
+                ),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
@@ -1425,8 +1472,14 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
                           _AxisLaneHeader(
                             label: '已接入代理',
                             count: vm.clients.length,
+                            spacious: spacious,
+                            accentColor: vm.clients.isNotEmpty &&
+                                    vm.gatewayRunning &&
+                                    vm.machineOnline
+                                ? c.done
+                                : c.textTertiary,
                           ),
-                          const SizedBox(height: 10),
+                          SizedBox(height: spacious ? 12 : 10),
                           if (vm.clients.isEmpty)
                             KeyedSubtree(
                               key: _keyFor(_leftKeys, '_empty'),
@@ -1437,7 +1490,7 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
                             )
                           else
                             for (var i = 0; i < vm.clients.length; i++) ...[
-                              if (i > 0) const SizedBox(height: 10),
+                              if (i > 0) SizedBox(height: leftCardGap),
                               KeyedSubtree(
                                 key: _keyFor(
                                   _leftKeys,
@@ -1445,6 +1498,7 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
                                 ),
                                 child: _ClientNodeCard(
                                   node: vm.clients[i],
+                                  spacious: spacious,
                                   highlighted: spotlight.focusLeft
                                           .contains(vm.clients[i].id) ||
                                       spotlight.liveLeft
@@ -1510,6 +1564,13 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
                           calloutTool: spotlight.hubCalloutTool,
                           calloutMeta: spotlight.hubCalloutMeta,
                           calloutColor: spotlight.hubCalloutColor,
+                          spacious: spacious,
+                          ultraSpacious: ultraSpacious,
+                          routeSummary: spacious &&
+                                  vm.gatewayRunning &&
+                                  vm.machineOnline
+                              ? '${vm.clients.length} 代理 · ${vm.targets.length} 路由'
+                              : null,
                         ),
                       ),
                     ),
@@ -1525,8 +1586,12 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
                             label: '上游路由',
                             count: vm.targets.length,
                             alignEnd: true,
+                            spacious: spacious,
+                            accentColor: runningRightIds.isNotEmpty
+                                ? c.done
+                                : c.textTertiary,
                           ),
-                          const SizedBox(height: 10),
+                          SizedBox(height: spacious ? 12 : 10),
                           if (visibleTargets.isEmpty)
                             KeyedSubtree(
                               key: _keyFor(_rightKeys, '_empty'),
@@ -1539,7 +1604,7 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
                             )
                           else ...[
                             for (var i = 0; i < visibleTargets.length; i++) ...[
-                              if (i > 0) const SizedBox(height: 8),
+                              if (i > 0) SizedBox(height: rightCardGap),
                               KeyedSubtree(
                                 key: _keyFor(
                                   _rightKeys,
@@ -1548,6 +1613,7 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
                                 child: _buildTargetCard(
                                   visibleTargets[i],
                                   c,
+                                  spacious: spacious,
                                   highlighted: spotlight.focusRight
                                           .contains(visibleTargets[i].id) ||
                                       spotlight.liveRight
@@ -1561,8 +1627,9 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
                             ],
                             if (hiddenTargetCount > 0 ||
                                 (_showAllTargets &&
-                                    vm.targets.length > 7)) ...[
-                              const SizedBox(height: 8),
+                                    vm.targets.length >
+                                        maxVisibleTargets)) ...[
+                              const SizedBox(height: 10),
                               Align(
                                 alignment: Alignment.centerRight,
                                 child: InkWell(
@@ -1604,7 +1671,7 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
               ),
             ),
 
-            // 前景端口层：落点在卡片边缘的精密同心连接端口
+            // 前景端口层：落点在卡片边缘与网关核心插座的精密同心连接端口
             Positioned.fill(
               child: IgnorePointer(
                 child: AnimatedBuilder(
@@ -1615,12 +1682,19 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
                       geometry: _geometry,
                       leftIds: leftIds,
                       rightIds: rightIds,
+                      runningRightIds: runningRightIds,
+                      recentRightIds: recentRightIds,
+                      gatewayRunning: vm.gatewayRunning && vm.machineOnline,
+                      hasLiveClients: vm.clients.isNotEmpty &&
+                          vm.gatewayRunning &&
+                          vm.machineOnline,
                       inFlightLeftIds: inFlightLeftIds,
                       inFlightRightIds: inFlightRightIds,
                       focusLeftIds: spotlight.focusLeft,
                       focusRightIds: spotlight.focusRight,
                       activePulse: _activePulse,
                       pulseProgress: _pulseCtrl.value,
+                      spacious: spacious,
                     ),
                   ),
                 ),
@@ -1821,6 +1895,7 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
     QingyaPalette c, {
     required bool highlighted,
     required bool dimmed,
+    bool spacious = false,
   }) {
     final accentColor = _activePulse != null ? _pulseAccentFor(c) : c.primary;
     if (target is _ProjectGroupNodeData) {
@@ -1828,6 +1903,7 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
       return _ProjectGroupNodeCard(
         node: target,
         expanded: expanded,
+        spacious: spacious,
         highlighted: highlighted,
         dimmed: dimmed,
         accentColor: accentColor,
@@ -1850,6 +1926,7 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
     final service = target as _ServiceNodeData;
     return _ServiceNodeCard(
       node: service,
+      spacious: spacious,
       highlighted: highlighted,
       dimmed: dimmed,
       accentColor: accentColor,
@@ -2141,38 +2218,104 @@ class _AxisLaneHeader extends StatelessWidget {
     required this.label,
     required this.count,
     this.alignEnd = false,
+    this.spacious = false,
+    this.accentColor,
   });
 
   final String label;
   final int count;
   final bool alignEnd;
+  final bool spacious;
+  final Color? accentColor;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    return Row(
-      mainAxisAlignment:
-          alignEnd ? MainAxisAlignment.end : MainAxisAlignment.start,
+    final dotColor = accentColor ?? c.textTertiary;
+    final labelGroup = Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
+        if (!alignEnd) ...[
+          Container(
+            width: 5,
+            height: 5,
+            decoration: BoxDecoration(
+              color: dotColor.withValues(alpha: 0.78),
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 7),
+        ],
         Text(
           label,
           style: TextStyle(
-            fontSize: 11.5,
+            fontSize: spacious ? 12 : 11.5,
             fontWeight: FontWeight.w600,
             color: c.textTertiary,
-            letterSpacing: 0.1,
+            letterSpacing: 0.2,
           ),
         ),
         const SizedBox(width: 6),
-        Text(
-          '$count',
-          style: qingyaMonoStyle(
-            size: 11,
-            weight: FontWeight.w600,
-            color: c.textTertiary.withValues(alpha: 0.8),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+          decoration: BoxDecoration(
+            color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.72 : 0.85),
+            borderRadius: BorderRadius.circular(QingyaRadius.pill),
+          ),
+          child: Text(
+            '$count',
+            style: qingyaMonoStyle(
+              size: 10.5,
+              weight: FontWeight.w600,
+              color: c.textSecondary,
+            ),
           ),
         ),
+        if (alignEnd) ...[
+          const SizedBox(width: 7),
+          Container(
+            width: 5,
+            height: 5,
+            decoration: BoxDecoration(
+              color: dotColor.withValues(alpha: 0.78),
+              shape: BoxShape.circle,
+            ),
+          ),
+        ],
       ],
+    );
+
+    if (!spacious) {
+      return Row(
+        mainAxisAlignment:
+            alignEnd ? MainAxisAlignment.end : MainAxisAlignment.start,
+        children: [labelGroup],
+      );
+    }
+
+    final rule = Expanded(
+      child: Container(
+        height: 1,
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            colors: alignEnd
+                ? [
+                    c.divider.withValues(alpha: 0.0),
+                    c.divider.withValues(alpha: 0.72),
+                  ]
+                : [
+                    c.divider.withValues(alpha: 0.72),
+                    c.divider.withValues(alpha: 0.0),
+                  ],
+          ),
+        ),
+      ),
+    );
+
+    return Row(
+      children: alignEnd
+          ? [rule, const SizedBox(width: 10), labelGroup]
+          : [labelGroup, const SizedBox(width: 10), rule],
     );
   }
 }
@@ -2197,19 +2340,10 @@ class _SignalStatusDot extends StatelessWidget {
         decoration: BoxDecoration(color: color, shape: BoxShape.circle),
       );
     }
-    return Container(
-      width: size + 5,
-      height: size + 5,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.22),
-        shape: BoxShape.circle,
-      ),
-      child: Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-      ),
+    return QingyaBreathingDot(
+      color: color,
+      size: size,
+      breathing: true,
     );
   }
 }
@@ -2376,6 +2510,8 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
         label: '工具服务',
         value: '$serviceCount',
         subtext: '$runningUp 运行 · $sleepingUp 休眠',
+        ratio: serviceCount > 0 ? (runningUp / serviceCount).clamp(0.0, 1.0) : null,
+        accent: runningUp > 0 ? c.done : null,
         onTap: onTapServices,
       ),
       _TelemetryCellData(
@@ -2401,6 +2537,7 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
         LayoutBuilder(
           builder: (context, constraints) {
             final horizontal = constraints.maxWidth >= 560;
+            final ultraWide = constraints.maxWidth >= 1440;
             if (horizontal) {
               return IntrinsicHeight(
                 child: Row(
@@ -2410,7 +2547,10 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
                       if (i > 0)
                         Padding(
                           padding: const EdgeInsets.symmetric(vertical: 16),
-                          child: Container(width: 1, color: c.divider),
+                          child: Container(
+                            width: 1,
+                            color: c.divider.withValues(alpha: 0.72),
+                          ),
                         ),
                       Expanded(
                         child: _buildCell(
@@ -2418,6 +2558,7 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
                           cells[i],
                           firstInRow: i == 0,
                           spacious: constraints.maxWidth >= 760,
+                          ultraWide: ultraWide,
                         ),
                       ),
                     ],
@@ -2426,7 +2567,7 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
               );
             }
 
-            // 手机端无外框 2x2 开放网格
+            // 手机端 2x2 无边框紧凑指标格
             return Column(
               children: [
                 IntrinsicHeight(
@@ -2439,6 +2580,7 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
                           cells[0],
                           firstInRow: true,
                           spacious: false,
+                          ultraWide: false,
                         ),
                       ),
                       Padding(
@@ -2451,6 +2593,7 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
                           cells[1],
                           firstInRow: false,
                           spacious: false,
+                          ultraWide: false,
                         ),
                       ),
                     ],
@@ -2467,6 +2610,7 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
                           cells[2],
                           firstInRow: true,
                           spacious: false,
+                          ultraWide: false,
                         ),
                       ),
                       Padding(
@@ -2479,6 +2623,7 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
                           cells[3],
                           firstInRow: false,
                           spacious: false,
+                          ultraWide: false,
                         ),
                       ),
                     ],
@@ -2497,13 +2642,14 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
     _TelemetryCellData data, {
     required bool firstInRow,
     required bool spacious,
+    required bool ultraWide,
   }) {
     final content = Padding(
       padding: EdgeInsets.fromLTRB(
-        firstInRow ? 4 : (spacious ? 24 : 14),
-        spacious ? 18 : 14,
-        spacious ? 16 : 10,
-        spacious ? 16 : 12,
+        firstInRow ? (spacious ? 4 : 2) : (ultraWide ? 28 : (spacious ? 22 : 12)),
+        spacious ? 14 : 12,
+        spacious ? 20 : 10,
+        spacious ? 10 : 10,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -2536,7 +2682,7 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 7),
           FittedBox(
             fit: BoxFit.scaleDown,
             alignment: Alignment.centerLeft,
@@ -2544,7 +2690,7 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
               data.value,
               maxLines: 1,
               style: TextStyle(
-                fontSize: spacious ? 24 : 21,
+                fontSize: ultraWide ? 26 : (spacious ? 23 : 20),
                 fontWeight: FontWeight.w700,
                 color: c.textPrimary,
                 height: 1.08,
@@ -2553,7 +2699,7 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
               ),
             ),
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 5),
           Text(
             data.subtext,
             maxLines: 1,
@@ -2564,6 +2710,18 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
               fontFeatures: kTabularFigures,
             ),
           ),
+          if (data.ratio != null) ...[
+            const SizedBox(height: 7),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 168),
+              child: QingyaProgressBar(
+                value: data.ratio!.clamp(0.0, 1.0),
+                height: 2.5,
+                color: c.done,
+                trackColor: c.surfaceSubtle,
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -2572,7 +2730,6 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        borderRadius: BorderRadius.circular(QingyaRadius.sm),
         hoverColor: c.surfaceSubtle.withValues(alpha: 0.45),
         onTap: data.onTap,
         child: content,
@@ -2587,6 +2744,7 @@ class _TelemetryCellData {
     required this.value,
     required this.subtext,
     this.accent,
+    this.ratio,
     this.onTap,
   });
 
@@ -2594,6 +2752,7 @@ class _TelemetryCellData {
   final String value;
   final String subtext;
   final Color? accent;
+  final double? ratio;
   final VoidCallback? onTap;
 }
 
@@ -2607,6 +2766,7 @@ class _ClientNodeCard extends StatelessWidget {
     required this.highlighted,
     required this.dimmed,
     required this.accentColor,
+    this.spacious = false,
     this.onHoverChanged,
     this.onTap,
     this.onDoubleTap,
@@ -2617,6 +2777,7 @@ class _ClientNodeCard extends StatelessWidget {
   final bool highlighted;
   final bool dimmed;
   final Color accentColor;
+  final bool spacious;
   final ValueChanged<bool>? onHoverChanged;
   final VoidCallback? onTap;
   final VoidCallback? onDoubleTap;
@@ -2708,7 +2869,9 @@ class _ClientNodeCard extends StatelessWidget {
                     ),
                   ),
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(13, 11, 12, 10),
+                    padding: spacious
+                        ? const EdgeInsets.fromLTRB(16, 13.5, 14, 12.5)
+                        : const EdgeInsets.fromLTRB(13, 11, 12, 10),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       mainAxisSize: MainAxisSize.min,
@@ -2718,12 +2881,12 @@ class _ClientNodeCard extends StatelessWidget {
                           children: [
                             AgentIcon(
                               agent: node.agentSlug,
-                              size: 17,
+                              size: spacious ? 19 : 17,
                               framed: true,
-                              frameSize: 29,
-                              borderRadius: 8,
+                              frameSize: spacious ? 34 : 29,
+                              borderRadius: spacious ? 9 : 8,
                             ),
-                            const SizedBox(width: 9),
+                            SizedBox(width: spacious ? 11 : 9),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -2736,7 +2899,7 @@ class _ClientNodeCard extends StatelessWidget {
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
-                                            fontSize: 13.2,
+                                            fontSize: spacious ? 14 : 13.2,
                                             fontWeight: FontWeight.w700,
                                             color: c.textPrimary,
                                             letterSpacing: -0.15,
@@ -3020,7 +3183,7 @@ class _EmptyClientNodeCard extends StatelessWidget {
   }
 }
 
-/// 中心轻芽网关核心枢纽：整页视觉焦点，双层光环底座 + 实时悬浮路由工具提示。
+/// 中心轻芽网关核心枢纽：整页视觉焦点，精密多层光学光环底座 + 实时悬浮路由工具提示。
 class _GatewayHubNode extends StatelessWidget {
   const _GatewayHubNode({
     required this.emblemKey,
@@ -3032,6 +3195,9 @@ class _GatewayHubNode extends StatelessWidget {
     this.calloutTool,
     this.calloutMeta,
     this.calloutColor,
+    this.spacious = false,
+    this.ultraSpacious = false,
+    this.routeSummary,
   });
 
   final GlobalKey emblemKey;
@@ -3043,6 +3209,9 @@ class _GatewayHubNode extends StatelessWidget {
   final String? calloutTool;
   final String? calloutMeta;
   final Color? calloutColor;
+  final bool spacious;
+  final bool ultraSpacious;
+  final String? routeSummary;
 
   @override
   Widget build(BuildContext context) {
@@ -3050,81 +3219,124 @@ class _GatewayHubNode extends StatelessWidget {
     final haloColor = pulsing
         ? pulseColor
         : (gatewayRunning ? c.done : c.border);
+    final outerSize = ultraSpacious ? 116.0 : (spacious ? 96.0 : 72.0);
+    final innerSize = ultraSpacious ? 86.0 : (spacious ? 72.0 : 56.0);
+    final markSize = ultraSpacious ? 66.0 : (spacious ? 56.0 : 46.0);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        // 双层通透光环底座
+        // 双层精密光学光环底座
         AnimatedContainer(
           key: emblemKey,
           duration: const Duration(milliseconds: 220),
-          width: 72,
-          height: 72,
+          width: outerSize,
+          height: outerSize,
           alignment: Alignment.center,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
-            color: c.card.withValues(alpha: c.isDark ? 0.52 : 0.65),
+            gradient: RadialGradient(
+              colors: [
+                haloColor.withValues(
+                  alpha: pulsing
+                      ? (c.isDark ? 0.28 : 0.18)
+                      : (c.isDark ? 0.15 : 0.09),
+                ),
+                c.card.withValues(alpha: c.isDark ? 0.66 : 0.82),
+              ],
+            ),
             border: Border.all(
               color: pulsing
-                  ? pulseColor.withValues(alpha: 0.72)
-                  : haloColor.withValues(alpha: c.isDark ? 0.28 : 0.22),
-              width: pulsing ? 1.5 : 1.0,
+                  ? pulseColor.withValues(alpha: 0.82)
+                  : haloColor.withValues(alpha: c.isDark ? 0.44 : 0.32),
+              width: pulsing ? 1.6 : 1.2,
             ),
             boxShadow: [
               BoxShadow(
                 color: haloColor.withValues(
                   alpha: pulsing
-                      ? (c.isDark ? 0.34 : 0.22)
-                      : (c.isDark ? 0.14 : 0.08),
+                      ? (c.isDark ? 0.44 : 0.26)
+                      : (c.isDark ? 0.24 : 0.12),
                 ),
-                blurRadius: pulsing ? 24 : 18,
-                spreadRadius: pulsing ? 2 : -2,
+                blurRadius: pulsing ? 40 : (ultraSpacious ? 36 : 26),
+                spreadRadius: pulsing ? 4 : -1,
               ),
+              if (c.isDark)
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.45),
+                  blurRadius: 18,
+                  offset: const Offset(0, 6),
+                ),
             ],
           ),
           child: Container(
-            width: 56,
-            height: 56,
+            width: innerSize,
+            height: innerSize,
             alignment: Alignment.center,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               color: c.card,
+              border: Border.all(
+                color: c.isDark
+                    ? Colors.white.withValues(alpha: 0.11)
+                    : c.hairline,
+                width: 0.9,
+              ),
               boxShadow: c.selectedShadow,
             ),
             child: ClipOval(
               child: QingyaBrandMark(
-                size: 46,
+                size: markSize,
                 monochrome: !gatewayRunning,
               ),
             ),
           ),
         ),
-        const SizedBox(height: 11),
+        SizedBox(height: ultraSpacious ? 16 : (spacious ? 13 : 11)),
         Text(
           '轻芽网关',
           style: TextStyle(
-            fontSize: 13.5,
+            fontSize: ultraSpacious ? 16 : (spacious ? 14.5 : 13.5),
             fontWeight: FontWeight.w700,
             color: c.textPrimary,
             letterSpacing: -0.25,
           ),
         ),
-        const SizedBox(height: 4),
+        SizedBox(height: ultraSpacious ? 7 : 5),
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+          padding: EdgeInsets.symmetric(
+            horizontal: ultraSpacious ? 11 : 9,
+            vertical: ultraSpacious ? 3.5 : 2.5,
+          ),
           decoration: BoxDecoration(
-            color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.72 : 0.85),
+            color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.80 : 0.88),
             borderRadius: BorderRadius.circular(QingyaRadius.pill),
+            border: Border.all(
+              color: c.hairline.withValues(alpha: 0.72),
+              width: 0.75,
+            ),
           ),
           child: Text(
             endpointPath,
             style: qingyaMonoStyle(
-              size: 10.5,
-              color: c.textTertiary,
+              size: ultraSpacious ? 11.5 : 10.5,
+              color: c.textSecondary,
               tabular: false,
             ),
           ),
         ),
+        if (routeSummary != null && routeSummary!.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Text(
+            routeSummary!,
+            style: TextStyle(
+              fontSize: ultraSpacious ? 11.5 : 11,
+              fontWeight: FontWeight.w500,
+              color: c.textTertiary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+        ],
         if (gatewayStateLabel.isNotEmpty) ...[
           const SizedBox(height: 6),
           _MiniBadge(
@@ -3213,6 +3425,7 @@ class _ServiceNodeCard extends StatelessWidget {
     required this.highlighted,
     required this.dimmed,
     required this.accentColor,
+    this.spacious = false,
     this.onHoverChanged,
     this.onTap,
   });
@@ -3221,6 +3434,7 @@ class _ServiceNodeCard extends StatelessWidget {
   final bool highlighted;
   final bool dimmed;
   final Color accentColor;
+  final bool spacious;
   final ValueChanged<bool>? onHoverChanged;
   final VoidCallback? onTap;
 
@@ -3231,6 +3445,11 @@ class _ServiceNodeCard extends StatelessWidget {
     final subLabel = node.toolCount > 0
         ? '$transportTag · ${node.toolCount} 工具'
         : transportTag;
+    final Color? leftBarColor = highlighted
+        ? accentColor
+        : (node.isFailed
+            ? c.confirm
+            : (node.isRunning ? c.done : null));
 
     return MouseRegion(
       onEnter: (_) => onHoverChanged?.call(true),
@@ -3243,13 +3462,15 @@ class _ServiceNodeCard extends StatelessWidget {
           decoration: BoxDecoration(
             color: highlighted
                 ? (c.isDark ? c.cardElevated : c.card)
-                : c.card.withValues(alpha: c.isDark ? 0.92 : 0.98),
+                : c.card.withValues(alpha: c.isDark ? 0.88 : 0.98),
             borderRadius: BorderRadius.circular(QingyaRadius.md),
             border: Border.all(
               color: highlighted
                   ? accentColor.withValues(alpha: c.isDark ? 0.65 : 0.55)
-                  : c.hairline.withValues(alpha: c.isDark ? 0.55 : 0.50),
-              width: highlighted ? 1.15 : 0.75,
+                  : (node.isRunning
+                      ? c.done.withValues(alpha: c.isDark ? 0.28 : 0.22)
+                      : c.hairline.withValues(alpha: c.isDark ? 0.58 : 0.50)),
+              width: highlighted ? 1.15 : 0.8,
             ),
             boxShadow: highlighted
                 ? [
@@ -3277,8 +3498,27 @@ class _ServiceNodeCard extends StatelessWidget {
                       top: 0,
                       child: Container(height: 1, color: c.topHighlight),
                     ),
+                  if (leftBarColor != null)
+                    Positioned(
+                      left: 0,
+                      top: 11,
+                      bottom: 11,
+                      child: Container(
+                        width: 2.5,
+                        decoration: BoxDecoration(
+                          color: leftBarColor.withValues(
+                            alpha: highlighted ? 0.95 : 0.72,
+                          ),
+                          borderRadius: const BorderRadius.horizontal(
+                            right: Radius.circular(2),
+                          ),
+                        ),
+                      ),
+                    ),
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 8.5, 12, 8.5),
+                    padding: spacious
+                        ? const EdgeInsets.fromLTRB(14.5, 11, 14, 11)
+                        : const EdgeInsets.fromLTRB(12, 8.5, 12, 8.5),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       mainAxisSize: MainAxisSize.min,
@@ -3287,12 +3527,13 @@ class _ServiceNodeCard extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Container(
-                              width: 28,
-                              height: 28,
+                              width: spacious ? 32 : 28,
+                              height: spacious ? 32 : 28,
                               alignment: Alignment.center,
                               decoration: BoxDecoration(
                                 color: c.surfaceSubtle,
-                                borderRadius: BorderRadius.circular(8),
+                                borderRadius:
+                                    BorderRadius.circular(spacious ? 9 : 8),
                               ),
                               child: Icon(
                                 mcpServiceSemanticIcon(
@@ -3300,13 +3541,13 @@ class _ServiceNodeCard extends StatelessWidget {
                                   node.displayTitle,
                                   node.transport,
                                 ),
-                                size: 15,
+                                size: spacious ? 16 : 15,
                                 color: node.enabled
                                     ? c.textSecondary
                                     : c.offline,
                               ),
                             ),
-                            const SizedBox(width: 9),
+                            SizedBox(width: spacious ? 11 : 9),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -3316,7 +3557,7 @@ class _ServiceNodeCard extends StatelessWidget {
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 13.2,
+                                      fontSize: spacious ? 13.8 : 13.2,
                                       fontWeight: FontWeight.w700,
                                       color: node.enabled
                                           ? c.textPrimary
@@ -3324,7 +3565,7 @@ class _ServiceNodeCard extends StatelessWidget {
                                       letterSpacing: -0.15,
                                     ),
                                   ),
-                                  const SizedBox(height: 2),
+                                  const SizedBox(height: 2.5),
                                   Text(
                                     subLabel,
                                     maxLines: 1,
@@ -3350,7 +3591,7 @@ class _ServiceNodeCard extends StatelessWidget {
                             ),
                           ],
                         ),
-                        const SizedBox(height: 7),
+                        SizedBox(height: spacious ? 9 : 7),
                         Row(
                           children: [
                             Expanded(
@@ -3431,6 +3672,7 @@ class _ProjectGroupNodeCard extends StatelessWidget {
     required this.highlighted,
     required this.dimmed,
     required this.accentColor,
+    this.spacious = false,
     required this.onToggleExpand,
     this.onHoverChanged,
     required this.onTapMember,
@@ -3441,6 +3683,7 @@ class _ProjectGroupNodeCard extends StatelessWidget {
   final bool highlighted;
   final bool dimmed;
   final Color accentColor;
+  final bool spacious;
   final VoidCallback onToggleExpand;
   final ValueChanged<bool>? onHoverChanged;
   final ValueChanged<_ServiceNodeData> onTapMember;
@@ -3515,7 +3758,9 @@ class _ProjectGroupNodeCard extends StatelessWidget {
                     InkWell(
                       onTap: onToggleExpand,
                       child: Padding(
-                        padding: const EdgeInsets.fromLTRB(13, 8.5, 10, 8.5),
+                        padding: spacious
+                            ? const EdgeInsets.fromLTRB(15, 11, 12, 11)
+                            : const EdgeInsets.fromLTRB(13, 8.5, 10, 8.5),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           mainAxisSize: MainAxisSize.min,
@@ -3524,22 +3769,24 @@ class _ProjectGroupNodeCard extends StatelessWidget {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Container(
-                                  width: 28,
-                                  height: 28,
+                                  width: spacious ? 32 : 28,
+                                  height: spacious ? 32 : 28,
                                   alignment: Alignment.center,
                                   decoration: BoxDecoration(
                                     color: projAccent.withValues(
                                       alpha: c.isDark ? 0.18 : 0.11,
                                     ),
-                                    borderRadius: BorderRadius.circular(8),
+                                    borderRadius: BorderRadius.circular(
+                                      spacious ? 9 : 8,
+                                    ),
                                   ),
                                   child: Icon(
                                     Icons.layers_rounded,
-                                    size: 15,
+                                    size: spacious ? 16 : 15,
                                     color: projAccent,
                                   ),
                                 ),
-                                const SizedBox(width: 9),
+                                SizedBox(width: spacious ? 11 : 9),
                                 Expanded(
                                   child: Column(
                                     crossAxisAlignment:
@@ -3550,7 +3797,7 @@ class _ProjectGroupNodeCard extends StatelessWidget {
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
-                                          fontSize: 13.2,
+                                          fontSize: spacious ? 13.8 : 13.2,
                                           fontWeight: FontWeight.w700,
                                           color: c.textPrimary,
                                           letterSpacing: -0.15,
@@ -4052,6 +4299,8 @@ class _TopologyCurvesPainter extends CustomPainter {
     required this.geometry,
     required this.leftIds,
     required this.rightIds,
+    required this.runningRightIds,
+    this.recentRightIds = const {},
     required this.inFlightLeftIds,
     required this.inFlightRightIds,
     required this.leftWidth,
@@ -4064,12 +4313,16 @@ class _TopologyCurvesPainter extends CustomPainter {
     required this.gatewayRunning,
     required this.hasLiveClients,
     required this.hasTargets,
+    this.spacious = false,
+    this.ultraSpacious = false,
   });
 
   final QingyaPalette palette;
   final _MeasuredGeometry geometry;
   final List<String> leftIds;
   final List<String> rightIds;
+  final Set<String> runningRightIds;
+  final Set<String> recentRightIds;
   final Set<String> inFlightLeftIds;
   final Set<String> inFlightRightIds;
   final double leftWidth;
@@ -4082,6 +4335,8 @@ class _TopologyCurvesPainter extends CustomPainter {
   final bool gatewayRunning;
   final bool hasLiveClients;
   final bool hasTargets;
+  final bool spacious;
+  final bool ultraSpacious;
 
   Offset _resolveHubCenter(Size size) =>
       geometry.hubCenter ?? Offset(size.width / 2, size.height / 2 - 12);
@@ -4113,43 +4368,110 @@ class _TopologyCurvesPainter extends CustomPainter {
 
   Path _buildBezier(Offset a, Offset b) {
     final dx = (b.dx - a.dx).abs();
-    final c1 = Offset(a.dx + dx * 0.52, a.dy);
-    final c2 = Offset(b.dx - dx * 0.52, b.dy);
+    final c1 = Offset(a.dx + dx * 0.48, a.dy);
+    final c2 = Offset(b.dx - dx * 0.48, b.dy);
     return Path()
       ..moveTo(a.dx, a.dy)
       ..cubicTo(c1.dx, c1.dy, c2.dx, c2.dy, b.dx, b.dy);
   }
 
-  void _paintRadialDotField(Canvas canvas, Size size, Offset center) {
-    const step = 24.0;
-    final rx = math.max(160.0, size.width * 0.44);
-    final ry = math.max(130.0, size.height * 0.48);
+  void _paintRadialDotField(Canvas canvas, Size size, Offset center, double hubR) {
+    final step = ultraSpacious ? 28.0 : 24.0;
+    final rx = math.max(180.0, size.width * (spacious ? 0.495 : 0.45));
+    final ry = math.max(140.0, size.height * 0.495);
     final dotBase = palette.textTertiary;
-    final maxAlpha = palette.isDark ? 0.17 : 0.19;
+    final maxAlpha = palette.isDark ? 0.24 : 0.20;
+    final holeR = hubR + (ultraSpacious ? 14.0 : 10.0);
 
-    final startX = center.dx - (center.dx ~/ step) * step;
-    final startY = center.dy - (center.dy ~/ step) * step;
+    final colStart = -((center.dx / step).floor());
+    final colEnd = ((size.width - center.dx) / step).ceil();
+    final rowStart = -((center.dy / step).floor());
+    final rowEnd = ((size.height - center.dy) / step).ceil();
 
-    for (var x = startX; x < size.width; x += step) {
+    final dotPaint = Paint();
+    final crossPaint = Paint()
+      ..strokeWidth = 0.75
+      ..strokeCap = StrokeCap.round;
+
+    for (var gx = colStart; gx <= colEnd; gx++) {
+      final x = center.dx + gx * step;
+      if (x < 0 || x > size.width) continue;
       final nx = (x - center.dx) / rx;
       if (nx * nx >= 1.0) continue;
-      for (var y = startY; y < size.height; y += step) {
+      for (var gy = rowStart; gy <= rowEnd; gy++) {
+        final y = center.dy + gy * step;
+        if (y < 0 || y > size.height) continue;
         final ny = (y - center.dy) / ry;
         final d2 = nx * nx + ny * ny;
         if (d2 >= 1.0) continue;
         // 中心光环内部留空，避免点阵穿过轻芽标
         final dx = x - center.dx;
         final dy = y - center.dy;
-        if (dx * dx + dy * dy < 44 * 44) continue;
+        if (dx * dx + dy * dy < holeR * holeR) continue;
         final fade = (1.0 - d2) * (1.0 - d2);
         final alpha = maxAlpha * fade;
-        if (alpha < 0.012) continue;
-        canvas.drawCircle(
-          Offset(x, y),
-          0.95,
-          Paint()..color = dotBase.withValues(alpha: alpha),
-        );
+        if (alpha < 0.014) continue;
+        // 超宽屏每隔 4 格绘制一枚极轻精密十字坐标刻度，增添航天仪器感
+        if (spacious && gx % 4 == 0 && gy % 4 == 0 && alpha > 0.04) {
+          crossPaint.color = dotBase.withValues(alpha: alpha * 1.15);
+          const arm = 2.6;
+          canvas.drawLine(Offset(x - arm, y), Offset(x + arm, y), crossPaint);
+          canvas.drawLine(Offset(x, y - arm), Offset(x, y + arm), crossPaint);
+        } else {
+          dotPaint.color = dotBase.withValues(alpha: alpha);
+          canvas.drawCircle(Offset(x, y), 1.05, dotPaint);
+        }
       }
+    }
+
+    // 贯穿核心的极细光学水平 + 垂直十字基准轴线，强化精密仪器的空间锚定感
+    final axisHalfH = math.min(size.width * 0.47, ultraSpacious ? 960.0 : (spacious ? 680.0 : 340.0));
+    final axisHRect = Rect.fromLTRB(
+      center.dx - axisHalfH,
+      center.dy - 1,
+      center.dx + axisHalfH,
+      center.dy + 1,
+    );
+    final axisColor = palette.border;
+    canvas.drawLine(
+      Offset(center.dx - axisHalfH, center.dy),
+      Offset(center.dx + axisHalfH, center.dy),
+      Paint()
+        ..shader = LinearGradient(
+          colors: [
+            axisColor.withValues(alpha: 0.0),
+            axisColor.withValues(alpha: palette.isDark ? 0.22 : 0.22),
+            axisColor.withValues(alpha: 0.0),
+          ],
+          stops: const [0.0, 0.5, 1.0],
+        ).createShader(axisHRect)
+        ..strokeWidth = 0.9,
+    );
+
+    if (spacious) {
+      final axisHalfV = math.min(size.height * 0.45, ultraSpacious ? 480.0 : 320.0);
+      final axisVRect = Rect.fromLTRB(
+        center.dx - 1,
+        center.dy - axisHalfV,
+        center.dx + 1,
+        center.dy + axisHalfV,
+      );
+      canvas.drawLine(
+        Offset(center.dx, center.dy - axisHalfV),
+        Offset(center.dx, center.dy + axisHalfV),
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              axisColor.withValues(alpha: 0.0),
+              axisColor.withValues(alpha: palette.isDark ? 0.18 : 0.18),
+              axisColor.withValues(alpha: 0.0),
+            ],
+            stops: const [0.0, 0.5, 1.0],
+          ).createShader(axisVRect)
+          ..strokeWidth = 0.85,
+      );
     }
   }
 
@@ -4157,16 +4479,16 @@ class _TopologyCurvesPainter extends CustomPainter {
     Canvas canvas,
     Offset center,
     double radius,
-    Color color,
-  ) {
-    const segments = 44;
-    const sweepStep = (math.pi * 2) / segments;
-    const dashSweep = sweepStep * 0.36;
+    Color color, {
+    int segments = 48,
+  }) {
+    final sweepStep = (math.pi * 2) / segments;
+    final dashSweep = sweepStep * 0.34;
     final rect = Rect.fromCircle(center: center, radius: radius);
     final paint = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.9
+      ..strokeWidth = 0.95
       ..strokeCap = StrokeCap.round;
     for (var i = 0; i < segments; i++) {
       canvas.drawArc(rect, i * sweepStep, dashSweep, false, paint);
@@ -4181,10 +4503,10 @@ class _TopologyCurvesPainter extends CustomPainter {
     final hubRight = Offset(hubCenter.dx + hubR - 2, hubCenter.dy);
     final pulseAccent = _pulseColor();
 
-    // 1. 边缘自然消隐的开放式点阵场
-    _paintRadialDotField(canvas, size, hubCenter);
+    // 1. 边缘自然消隐的全幅开放式坐标点阵与十字基准轴
+    _paintRadialDotField(canvas, size, hubCenter, hubR);
 
-    // 2. 网关中心极淡氛围柔光
+    // 2. 网关中心双层氛围柔光（宽域深邃光晕 + 核心聚光）
     final hasInFlightRoute =
         inFlightLeftIds.isNotEmpty || inFlightRightIds.isNotEmpty;
     final auraColor = activePulse != null
@@ -4193,64 +4515,152 @@ class _TopologyCurvesPainter extends CustomPainter {
             ? palette.primary
             : (gatewayRunning ? palette.done : palette.border));
     final auraAlpha = activePulse != null || hasInFlightRoute
-        ? (palette.isDark ? 0.14 : 0.09)
+        ? (palette.isDark ? 0.22 : 0.13)
         : (gatewayRunning
-            ? (palette.isDark ? 0.085 : 0.055)
-            : (palette.isDark ? 0.04 : 0.03));
-    final auraRect = Rect.fromCircle(center: hubCenter, radius: 195);
+            ? (palette.isDark ? 0.135 : 0.08)
+            : (palette.isDark ? 0.05 : 0.03));
+    final outerAuraR = ultraSpacious ? 420.0 : (spacious ? 310.0 : 200.0);
+    final auraRect = Rect.fromCircle(center: hubCenter, radius: outerAuraR);
     canvas.drawCircle(
       hubCenter,
-      195,
+      outerAuraR,
       Paint()
         ..shader = RadialGradient(
           colors: [
             auraColor.withValues(alpha: auraAlpha),
+            auraColor.withValues(alpha: auraAlpha * 0.32),
             auraColor.withValues(alpha: 0.0),
           ],
+          stops: const [0.0, 0.42, 1.0],
         ).createShader(auraRect),
     );
-
-    // 3. 中心三层精密同心轨道环（内实环 + 中虚线刻度环 + 外隐约参考环）
-    final ringBase = palette.border;
+    // 紧贴核心底座的二次高光聚束
+    final innerAuraR = hubR * 2.25;
     canvas.drawCircle(
       hubCenter,
-      54,
+      innerAuraR,
       Paint()
-        ..color = ringBase.withValues(alpha: palette.isDark ? 0.36 : 0.42)
+        ..shader = RadialGradient(
+          colors: [
+            auraColor.withValues(alpha: auraAlpha * 0.85),
+            auraColor.withValues(alpha: 0.0),
+          ],
+        ).createShader(Rect.fromCircle(center: hubCenter, radius: innerAuraR)),
+    );
+
+    // 3. 中心四层精密同心轨道环（内实环 + 60分度虚线环 + 四象限括号弧 + 宽域地平参考环）
+    final ringBase = gatewayRunning
+        ? Color.lerp(palette.border, palette.done, palette.isDark ? 0.30 : 0.20)!
+        : palette.border;
+    final r1 = hubR + (ultraSpacious ? 24.0 : (spacious ? 20.0 : 18.0));
+    final r2 = hubR + (ultraSpacious ? 76.0 : (spacious ? 62.0 : 52.0));
+    final r3 = hubR + (ultraSpacious ? 142.0 : (spacious ? 114.0 : 94.0));
+    final r4 = hubR + (ultraSpacious ? 222.0 : 172.0);
+
+    canvas.drawCircle(
+      hubCenter,
+      r1,
+      Paint()
+        ..color = ringBase.withValues(alpha: palette.isDark ? 0.50 : 0.50)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.9,
+        ..strokeWidth = 1.0,
     );
     _paintDashedOrbit(
       canvas,
       hubCenter,
-      90,
-      ringBase.withValues(alpha: palette.isDark ? 0.34 : 0.40),
+      r2,
+      ringBase.withValues(alpha: palette.isDark ? 0.44 : 0.46),
+      segments: spacious ? 60 : 44,
     );
+    // 四向主刻度标尺 + 四对角微定位点
+    final tickPaint = Paint()
+      ..color = ringBase.withValues(alpha: palette.isDark ? 0.58 : 0.54)
+      ..strokeWidth = 1.15
+      ..strokeCap = StrokeCap.round;
+    final diagDotPaint = Paint()
+      ..color = ringBase.withValues(alpha: palette.isDark ? 0.50 : 0.46);
+    for (var k = 0; k < 4; k++) {
+      final ang = k * math.pi / 2;
+      final tickHalf = ultraSpacious ? 6.5 : 5.0;
+      canvas.drawLine(
+        Offset(
+          hubCenter.dx + math.cos(ang) * (r2 - tickHalf),
+          hubCenter.dy + math.sin(ang) * (r2 - tickHalf),
+        ),
+        Offset(
+          hubCenter.dx + math.cos(ang) * (r2 + tickHalf),
+          hubCenter.dy + math.sin(ang) * (r2 + tickHalf),
+        ),
+        tickPaint,
+      );
+      final diagAng = ang + math.pi / 4;
+      canvas.drawCircle(
+        Offset(
+          hubCenter.dx + math.cos(diagAng) * r2,
+          hubCenter.dy + math.sin(diagAng) * r2,
+        ),
+        1.7,
+        diagDotPaint,
+      );
+    }
+
+    // 第三层轨道环 + 四象限高光括号弧
     canvas.drawCircle(
       hubCenter,
-      134,
+      r3,
       Paint()
-        ..color = ringBase.withValues(alpha: palette.isDark ? 0.16 : 0.20)
+        ..color = ringBase.withValues(alpha: palette.isDark ? 0.22 : 0.24)
         ..style = PaintingStyle.stroke
         ..strokeWidth = 0.85,
     );
+    final bracketRect = Rect.fromCircle(center: hubCenter, radius: r3);
+    final bracketPaint = Paint()
+      ..color = ringBase.withValues(alpha: palette.isDark ? 0.52 : 0.46)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.35
+      ..strokeCap = StrokeCap.round;
+    const bracketHalfSweep = 0.26; // ~15 deg
+    for (var k = 0; k < 4; k++) {
+      final centerAng = k * math.pi / 2 + math.pi / 4;
+      canvas.drawArc(
+        bracketRect,
+        centerAng - bracketHalfSweep,
+        bracketHalfSweep * 2,
+        false,
+        bracketPaint,
+      );
+    }
+
+    // 第四层超宽域隐约地平环（仅宽屏渲染，平衡纵向大气留白）
+    if (spacious) {
+      canvas.drawCircle(
+        hubCenter,
+        r4,
+        Paint()
+          ..color = ringBase.withValues(alpha: palette.isDark ? 0.12 : 0.14)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 0.8,
+      );
+    }
 
     // 脉冲抵达核心时散发双层错峰扩散波纹
     if (activePulse != null && pulseProgress >= 0.34 && pulseProgress <= 0.84) {
+      final waveSpan0 = ultraSpacious ? 168.0 : (spacious ? 128.0 : 96.0);
+      final waveSpan1 = ultraSpacious ? 126.0 : (spacious ? 96.0 : 74.0);
       for (var wave = 0; wave < 2; wave++) {
         final offset = wave * 0.10;
         final raw = ((pulseProgress - 0.34 - offset) / 0.40).clamp(0.0, 1.0);
         if (raw <= 0 || raw >= 1) continue;
         final eased = Curves.easeOutCubic.transform(raw);
-        final rippleR = hubR + eased * (wave == 0 ? 96 : 74);
+        final rippleR = hubR + eased * (wave == 0 ? waveSpan0 : waveSpan1);
         canvas.drawCircle(
           hubCenter,
           rippleR,
           Paint()
             ..color = pulseAccent
-                .withValues(alpha: (1.0 - eased) * (wave == 0 ? 0.42 : 0.26))
+                .withValues(alpha: (1.0 - eased) * (wave == 0 ? 0.46 : 0.28))
             ..style = PaintingStyle.stroke
-            ..strokeWidth = wave == 0 ? 1.6 : 1.1,
+            ..strokeWidth = wave == 0 ? 1.8 : 1.15,
         );
       }
     }
@@ -4273,6 +4683,8 @@ class _TopologyCurvesPainter extends CustomPainter {
         isPulsed: isPulsed,
         isFocused: isFocused,
         isInFlight: isInFlight,
+        isWarmRoute: gatewayRunning && hasLiveClients,
+        isRecentRoute: false,
         dimmed: hasSpotlight && !isFocused && !isPulsed,
         hasActiveEntities: hasLiveClients,
         pulseAccent: pulseAccent,
@@ -4303,6 +4715,8 @@ class _TopologyCurvesPainter extends CustomPainter {
         isPulsed: isPulsed,
         isFocused: isFocused,
         isInFlight: isInFlight,
+        isWarmRoute: gatewayRunning && runningRightIds.contains(id),
+        isRecentRoute: gatewayRunning && recentRightIds.contains(id),
         dimmed: hasSpotlight && !isFocused && !isPulsed,
         hasActiveEntities: hasTargets,
         pulseAccent: pulseAccent,
@@ -4325,6 +4739,8 @@ class _TopologyCurvesPainter extends CustomPainter {
     required bool isPulsed,
     required bool isFocused,
     required bool isInFlight,
+    required bool isWarmRoute,
+    required bool isRecentRoute,
     required bool dimmed,
     required bool hasActiveEntities,
     required Color pulseAccent,
@@ -4335,20 +4751,21 @@ class _TopologyCurvesPainter extends CustomPainter {
       canvas.drawPath(
         path,
         Paint()
-          ..color = activeColor.withValues(alpha: palette.isDark ? 0.18 : 0.13)
+          ..color = activeColor.withValues(alpha: palette.isDark ? 0.26 : 0.16)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 5.5
+          ..strokeWidth = 7.5
           ..strokeCap = StrokeCap.round,
       );
       // 清晰主光线
       canvas.drawPath(
         path,
         Paint()
-          ..color = activeColor.withValues(alpha: isPulsed ? 0.85 : 0.72)
+          ..color = activeColor.withValues(alpha: isPulsed ? 0.94 : 0.84)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.9
+          ..strokeWidth = 2.15
           ..strokeCap = StrokeCap.round,
       );
+      _drawFlowChevron(canvas, path, activeColor.withValues(alpha: 0.94));
       return;
     }
 
@@ -4357,9 +4774,9 @@ class _TopologyCurvesPainter extends CustomPainter {
       canvas.drawPath(
         path,
         Paint()
-          ..color = col.withValues(alpha: palette.isDark ? 0.16 : 0.11)
+          ..color = col.withValues(alpha: palette.isDark ? 0.22 : 0.14)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 5.0
+          ..strokeWidth = 6.2
           ..strokeCap = StrokeCap.round,
       );
       canvas.drawPath(
@@ -4367,23 +4784,82 @@ class _TopologyCurvesPainter extends CustomPainter {
         Paint()
           ..shader = LinearGradient(
             colors: towardsHub
-                ? [col.withValues(alpha: 0.45), col.withValues(alpha: 0.84)]
-                : [col.withValues(alpha: 0.84), col.withValues(alpha: 0.45)],
+                ? [col.withValues(alpha: 0.52), col.withValues(alpha: 0.92)]
+                : [col.withValues(alpha: 0.92), col.withValues(alpha: 0.52)],
           ).createShader(Rect.fromPoints(from, to))
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.75
+          ..strokeWidth = 1.95
           ..strokeCap = StrokeCap.round,
       );
+      _drawFlowChevron(canvas, path, col.withValues(alpha: 0.88));
       return;
     }
 
-    final baseCol = palette.border;
-    final outerAlpha = dimmed
-        ? 0.14
-        : (hasActiveEntities ? (palette.isDark ? 0.24 : 0.32) : 0.18);
-    final hubAlpha = dimmed
-        ? 0.22
-        : (hasActiveEntities ? (palette.isDark ? 0.58 : 0.68) : 0.32);
+    // 常态三阶光学纤丝：
+    // 1) 运行中/活跃代理：通透翡翠微光双层光纤
+    // 2) 近期调用过的休眠上游：低饱和青灰微光光纤
+    // 3) 纯待命休眠上游：清晰可辨的冷银细丝（深色底不再隐身）
+    final standbyBase = Color.lerp(
+      palette.border,
+      palette.textSecondary,
+      palette.isDark ? 0.34 : 0.18,
+    )!;
+    final warmTint = palette.done;
+    final recentTint = Color.lerp(standbyBase, palette.done, 0.42)!;
+
+    final Color outerColor;
+    final Color hubColor;
+    final double outerAlpha;
+    final double hubAlpha;
+    final double strokeWidth;
+
+    if (dimmed) {
+      outerColor = palette.border;
+      hubColor = palette.border;
+      outerAlpha = 0.14;
+      hubAlpha = 0.24;
+      strokeWidth = 1.15;
+    } else if (isWarmRoute) {
+      outerColor =
+          Color.lerp(standbyBase, warmTint, palette.isDark ? 0.48 : 0.36)!;
+      hubColor =
+          Color.lerp(standbyBase, warmTint, palette.isDark ? 0.78 : 0.62)!;
+      outerAlpha = palette.isDark ? 0.56 : 0.52;
+      hubAlpha = palette.isDark ? 0.88 : 0.80;
+      strokeWidth = spacious ? 1.75 : 1.5;
+    } else if (isRecentRoute) {
+      outerColor = recentTint;
+      hubColor =
+          Color.lerp(recentTint, warmTint, palette.isDark ? 0.38 : 0.28)!;
+      outerAlpha = palette.isDark ? 0.44 : 0.46;
+      hubAlpha = palette.isDark ? 0.72 : 0.70;
+      strokeWidth = spacious ? 1.48 : 1.32;
+    } else {
+      outerColor = standbyBase;
+      hubColor = standbyBase;
+      outerAlpha =
+          hasActiveEntities ? (palette.isDark ? 0.36 : 0.40) : 0.18;
+      hubAlpha =
+          hasActiveEntities ? (palette.isDark ? 0.62 : 0.64) : 0.32;
+      strokeWidth = spacious ? 1.32 : 1.2;
+    }
+
+    if (!dimmed && hasActiveEntities) {
+      final sheathColor = isWarmRoute
+          ? warmTint
+          : (isRecentRoute ? recentTint : standbyBase);
+      final sheathAlpha = isWarmRoute
+          ? (palette.isDark ? 0.14 : 0.10)
+          : (isRecentRoute ? 0.085 : 0.06);
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = sheathColor.withValues(alpha: sheathAlpha)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = isWarmRoute ? 5.6 : (isRecentRoute ? 4.4 : 3.6)
+          ..strokeCap = StrokeCap.round,
+      );
+    }
 
     canvas.drawPath(
       path,
@@ -4391,17 +4867,62 @@ class _TopologyCurvesPainter extends CustomPainter {
         ..shader = LinearGradient(
           colors: towardsHub
               ? [
-                  baseCol.withValues(alpha: outerAlpha),
-                  baseCol.withValues(alpha: hubAlpha),
+                  outerColor.withValues(alpha: outerAlpha),
+                  hubColor.withValues(alpha: hubAlpha),
                 ]
               : [
-                  baseCol.withValues(alpha: hubAlpha),
-                  baseCol.withValues(alpha: outerAlpha),
+                  hubColor.withValues(alpha: hubAlpha),
+                  outerColor.withValues(alpha: outerAlpha),
                 ],
         ).createShader(Rect.fromPoints(from, to))
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.15
+        ..strokeWidth = strokeWidth
         ..strokeCap = StrokeCap.round,
+    );
+
+    if (!dimmed && hasActiveEntities) {
+      final chevronColor = isWarmRoute
+          ? warmTint.withValues(alpha: palette.isDark ? 0.80 : 0.68)
+          : (isRecentRoute
+              ? recentTint.withValues(alpha: palette.isDark ? 0.64 : 0.56)
+              : standbyBase.withValues(alpha: palette.isDark ? 0.46 : 0.44));
+      _drawFlowChevron(canvas, path, chevronColor);
+    }
+  }
+
+  /// 在路由光纤中点绘制精致方向微标，清晰指示数据流向。
+  void _drawFlowChevron(Canvas canvas, Path path, Color color) {
+    final metrics = path.computeMetrics().toList();
+    if (metrics.isEmpty) return;
+    final metric = metrics.first;
+    if (metric.length < 48) return;
+    final tangent = metric.getTangentForOffset(metric.length * 0.52);
+    if (tangent == null) return;
+
+    final pos = tangent.position;
+    final angle = math.atan2(tangent.vector.dy, tangent.vector.dx);
+    final wing = spacious ? 5.0 : 4.2;
+    const spread = 0.58;
+    final backLeft = Offset(
+      pos.dx - math.cos(angle - spread) * wing,
+      pos.dy - math.sin(angle - spread) * wing,
+    );
+    final backRight = Offset(
+      pos.dx - math.cos(angle + spread) * wing,
+      pos.dy - math.sin(angle + spread) * wing,
+    );
+    final chevron = Path()
+      ..moveTo(backLeft.dx, backLeft.dy)
+      ..lineTo(pos.dx, pos.dy)
+      ..lineTo(backRight.dx, backRight.dy);
+    canvas.drawPath(
+      chevron,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = spacious ? 1.4 : 1.25
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
     );
   }
 
@@ -4413,7 +4934,8 @@ class _TopologyCurvesPainter extends CustomPainter {
     if (total <= 1) return;
 
     final headDist = total * t;
-    final tailDist = math.max(0.0, headDist - math.min(68.0, total * 0.34));
+    final maxTail = ultraSpacious ? 118.0 : (spacious ? 94.0 : 68.0);
+    final tailDist = math.max(0.0, headDist - math.min(maxTail, total * 0.36));
     final trail = metric.extractPath(tailDist, headDist);
     final tailPos = metric.getTangentForOffset(tailDist)?.position;
     final headTangent = metric.getTangentForOffset(headDist);
@@ -4422,22 +4944,24 @@ class _TopologyCurvesPainter extends CustomPainter {
     canvas.drawPath(
       trail,
       Paint()
-        ..color = color.withValues(alpha: 0.20)
+        ..color = color.withValues(alpha: 0.24)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 8.5
+        ..strokeWidth = spacious ? 10.0 : 8.5
         ..strokeCap = StrokeCap.round,
     );
 
     // 2. 渐变衰减光束尾迹
     final corePaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.5
+      ..strokeWidth = spacious ? 2.8 : 2.5
       ..strokeCap = StrokeCap.round;
-    if (tailPos != null && headTangent != null && (headTangent.position - tailPos).distance > 2) {
+    if (tailPos != null &&
+        headTangent != null &&
+        (headTangent.position - tailPos).distance > 2) {
       corePaint.shader = LinearGradient(
         colors: [
           color.withValues(alpha: 0.05),
-          color.withValues(alpha: 0.96),
+          color.withValues(alpha: 0.98),
         ],
       ).createShader(Rect.fromPoints(tailPos, headTangent.position));
     } else {
@@ -4449,18 +4973,18 @@ class _TopologyCurvesPainter extends CustomPainter {
     if (headTangent != null) {
       canvas.drawCircle(
         headTangent.position,
-        6.5,
-        Paint()..color = color.withValues(alpha: 0.24),
+        spacious ? 7.8 : 6.5,
+        Paint()..color = color.withValues(alpha: 0.26),
       );
       canvas.drawCircle(
         headTangent.position,
-        3.2,
+        spacious ? 3.8 : 3.2,
         Paint()..color = color,
       );
       canvas.drawCircle(
         headTangent.position,
-        1.4,
-        Paint()..color = Colors.white.withValues(alpha: 0.92),
+        spacious ? 1.7 : 1.4,
+        Paint()..color = Colors.white.withValues(alpha: 0.95),
       );
     }
   }
@@ -4491,6 +5015,12 @@ class _TopologyCurvesPainter extends CustomPainter {
         oldDelegate.gatewayRunning != gatewayRunning ||
         oldDelegate.hasLiveClients != hasLiveClients ||
         oldDelegate.hasTargets != hasTargets ||
+        oldDelegate.spacious != spacious ||
+        oldDelegate.ultraSpacious != ultraSpacious ||
+        oldDelegate.runningRightIds.length != runningRightIds.length ||
+        !oldDelegate.runningRightIds.containsAll(runningRightIds) ||
+        oldDelegate.recentRightIds.length != recentRightIds.length ||
+        !oldDelegate.recentRightIds.containsAll(recentRightIds) ||
         oldDelegate.leftIds.length != leftIds.length ||
         oldDelegate.rightIds.length != rightIds.length;
   }
@@ -4502,24 +5032,34 @@ class _TopologyPortsPainter extends CustomPainter {
     required this.geometry,
     required this.leftIds,
     required this.rightIds,
+    required this.runningRightIds,
+    this.recentRightIds = const {},
+    this.gatewayRunning = false,
+    required this.hasLiveClients,
     required this.inFlightLeftIds,
     required this.inFlightRightIds,
     required this.focusLeftIds,
     required this.focusRightIds,
     required this.activePulse,
     required this.pulseProgress,
+    this.spacious = false,
   });
 
   final QingyaPalette palette;
   final _MeasuredGeometry geometry;
   final List<String> leftIds;
   final List<String> rightIds;
+  final Set<String> runningRightIds;
+  final Set<String> recentRightIds;
+  final bool gatewayRunning;
+  final bool hasLiveClients;
   final Set<String> inFlightLeftIds;
   final Set<String> inFlightRightIds;
   final Set<String> focusLeftIds;
   final Set<String> focusRightIds;
   final _RoutingPulse? activePulse;
   final double pulseProgress;
+  final bool spacious;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -4529,20 +5069,62 @@ class _TopologyPortsPainter extends CustomPainter {
             ? palette.confirm
             : (activePulse!.isBlocked ? palette.working : palette.done));
 
+    // 网关核心左右精密光纤插座，承接左右曲线汇流点
+    final hubCenter = geometry.hubCenter;
+    if (hubCenter != null) {
+      final hubR = geometry.hubRadius;
+      final hubLeft = Offset(hubCenter.dx - hubR + 2, hubCenter.dy);
+      final hubRight = Offset(hubCenter.dx + hubR - 2, hubCenter.dy);
+      final pulsing = activePulse != null;
+      final inFlight = inFlightLeftIds.isNotEmpty || inFlightRightIds.isNotEmpty;
+      final socketColor = pulsing
+          ? pulseAccent
+          : (inFlight
+              ? palette.primary
+              : (gatewayRunning ? palette.done : palette.border));
+      final socketHalo = pulsing || inFlight || gatewayRunning;
+      _drawPort(
+        canvas,
+        hubLeft,
+        strokeColor: socketColor.withValues(alpha: 0.90),
+        fillColor: pulsing || inFlight
+            ? socketColor
+            : (gatewayRunning ? socketColor.withValues(alpha: 0.34) : palette.card),
+        halo: socketHalo,
+        radius: spacious ? 4.0 : 3.4,
+      );
+      _drawPort(
+        canvas,
+        hubRight,
+        strokeColor: socketColor.withValues(alpha: 0.90),
+        fillColor: pulsing || inFlight
+            ? socketColor
+            : (gatewayRunning ? socketColor.withValues(alpha: 0.34) : palette.card),
+        halo: socketHalo,
+        radius: spacious ? 4.0 : 3.4,
+      );
+    }
+
     for (final id in leftIds) {
       final pt = geometry.leftPorts[id];
       if (pt == null) continue;
       final active = activePulse?.clientNodeId == id;
       final focused = focusLeftIds.contains(id);
       final inFlight = inFlightLeftIds.contains(id);
+      final warm = hasLiveClients && id != '_empty';
       _drawPort(
         canvas,
         pt,
         strokeColor: active
             ? pulseAccent
-            : (focused || inFlight ? palette.primary : palette.border),
-        fillColor: active ? pulseAccent : palette.card,
-        halo: active || focused || inFlight,
+            : (focused || inFlight
+                ? palette.primary
+                : (warm ? palette.done.withValues(alpha: 0.88) : palette.border)),
+        fillColor: active
+            ? pulseAccent
+            : (warm ? palette.done.withValues(alpha: 0.30) : palette.card),
+        halo: active || focused || inFlight || warm,
+        radius: spacious ? 3.8 : 3.4,
       );
     }
 
@@ -4553,16 +5135,30 @@ class _TopologyPortsPainter extends CustomPainter {
       final active = isPulseTarget && pulseProgress >= 0.45;
       final focused = focusRightIds.contains(id);
       final inFlight = inFlightRightIds.contains(id);
+      final running = runningRightIds.contains(id);
+      final recent = recentRightIds.contains(id);
+      final recentStroke = Color.lerp(palette.border, palette.done, 0.48)!;
       _drawPort(
         canvas,
         pt,
         strokeColor: isPulseTarget
             ? pulseAccent
-            : (focused || inFlight ? palette.primary : palette.border),
+            : (focused || inFlight
+                ? palette.primary
+                : (running
+                    ? palette.done.withValues(alpha: 0.88)
+                    : (recent ? recentStroke : palette.border))),
         fillColor: active
             ? pulseAccent
-            : (inFlight ? palette.primary : palette.card),
-        halo: isPulseTarget || focused || inFlight,
+            : (inFlight
+                ? palette.primary
+                : (running
+                    ? palette.done.withValues(alpha: 0.30)
+                    : (recent
+                        ? recentStroke.withValues(alpha: 0.22)
+                        : palette.card))),
+        halo: isPulseTarget || focused || inFlight || running || recent,
+        radius: spacious ? 3.8 : 3.4,
       );
     }
   }
@@ -4573,28 +5169,29 @@ class _TopologyPortsPainter extends CustomPainter {
     required Color strokeColor,
     required Color fillColor,
     required bool halo,
+    double radius = 3.4,
   }) {
     if (halo) {
       canvas.drawCircle(
         center,
-        6.2,
+        radius * 1.9,
         Paint()..color = strokeColor.withValues(alpha: 0.22),
       );
     }
     canvas.drawCircle(
       center,
-      3.4,
+      radius,
       Paint()
         ..color = fillColor
         ..style = PaintingStyle.fill,
     );
     canvas.drawCircle(
       center,
-      3.4,
+      radius,
       Paint()
         ..color = strokeColor
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.4,
+        ..strokeWidth = 1.45,
     );
   }
 
@@ -4611,7 +5208,14 @@ class _TopologyPortsPainter extends CustomPainter {
         !oldDelegate.inFlightLeftIds.containsAll(inFlightLeftIds) ||
         !oldDelegate.inFlightRightIds.containsAll(inFlightRightIds) ||
         oldDelegate.activePulse != activePulse ||
-        oldDelegate.pulseProgress != pulseProgress;
+        oldDelegate.pulseProgress != pulseProgress ||
+        oldDelegate.gatewayRunning != gatewayRunning ||
+        oldDelegate.hasLiveClients != hasLiveClients ||
+        oldDelegate.spacious != spacious ||
+        oldDelegate.runningRightIds.length != runningRightIds.length ||
+        !oldDelegate.runningRightIds.containsAll(runningRightIds) ||
+        oldDelegate.recentRightIds.length != recentRightIds.length ||
+        !oldDelegate.recentRightIds.containsAll(recentRightIds);
   }
 }
 

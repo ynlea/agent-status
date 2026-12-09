@@ -369,17 +369,23 @@ extension SkillRestApi on RestClient {
 
   Future<SkillScanResult> skillScan(
     String machineId, {
+    String projectId = '',
     bool includeProjectSkills = true,
     bool includeWsl = true,
     bool includeOrca = true,
+    bool includeUnmanaged = false,
+    bool skipCandidates = false,
   }) async {
     final map = await _runSkillCommandJson(
       machineId: machineId,
       type: kSkillCmdScan,
       payload: SkillCommandPayload(
+        projectId: projectId.trim(),
         includeProjectSkills: includeProjectSkills,
         includeWsl: includeWsl,
         includeOrca: includeOrca,
+        includeUnmanaged: includeUnmanaged,
+        skipCandidates: skipCandidates,
       ),
       timeout: const Duration(seconds: 60),
     );

@@ -2440,6 +2440,76 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     );
   }
 
+  void _syncClientConfiguredInCache(
+    String machineId,
+    String clientId, {
+    required bool configured,
+    String? serverKey,
+  }) {
+    final norm = clientId.trim().toLowerCase();
+    if (machineId.trim().isEmpty || norm.isEmpty) return;
+
+    Map<String, MCPMachineDetailResponse>? nextDetails;
+    final detail = state.machineDetails[machineId];
+    if (detail != null) {
+      var found = false;
+      final updatedStatuses = [
+        for (final st in detail.clientStatuses)
+          if (st.client.trim().toLowerCase() == norm)
+            () {
+              found = true;
+              return st.copyWith(
+                configured: configured,
+                fileExists: configured ? true : st.fileExists,
+                serverKey: serverKey ?? (configured ? st.serverKey : ''),
+              );
+            }()
+          else
+            st,
+      ];
+      if (!found && configured) {
+        updatedStatuses.add(
+          MCPClientSetupStatus(
+            client: norm,
+            displayName: mcpClientDisplayName(norm),
+            installed: true,
+            fileExists: true,
+            configured: true,
+            serverKey: serverKey ?? kMCPDefaultServerKey,
+          ),
+        );
+      }
+      nextDetails =
+          Map<String, MCPMachineDetailResponse>.from(state.machineDetails)
+            ..[machineId] = detail.copyWith(clientStatuses: updatedStatuses);
+    }
+
+    Map<String, MCPClientScanResult>? nextScans;
+    final scan = state.scanResults[machineId];
+    if (scan != null) {
+      final updatedClients = [
+        for (final st in scan.clients)
+          if (st.client.trim().toLowerCase() == norm)
+            st.copyWith(
+              configured: configured,
+              fileExists: configured ? true : st.fileExists,
+              serverKey: serverKey ?? (configured ? st.serverKey : ''),
+            )
+          else
+            st,
+      ];
+      nextScans = Map<String, MCPClientScanResult>.from(state.scanResults)
+        ..[machineId] = scan.copyWith(clients: updatedClients);
+    }
+
+    if (nextDetails != null || nextScans != null) {
+      state = state.copyWith(
+        machineDetails: nextDetails,
+        scanResults: nextScans,
+      );
+    }
+  }
+
   Future<MCPClientApplyResult?> applyClient({
     required String machineId,
     required String clientId,
@@ -2465,6 +2535,12 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
       final nextSnaps = Map<String, List<MCPClientSnapshot>>.from(state.snapshots);
       nextSnaps[machineId] = [snap, ...(nextSnaps[machineId] ?? _demoSnapshots())];
       state = state.copyWith(snapshots: nextSnaps);
+      _syncClientConfiguredInCache(
+        machineId,
+        clientId,
+        configured: true,
+        serverKey: key,
+      );
       return MCPClientApplyResult(
         ok: true,
         client: clientId,
@@ -2478,7 +2554,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     if (client == null) return null;
     MCPClientApplyResult? result;
     await _runBusy(
-      '正在原子写入 ${mcpClientDisplayName(clientId)} 配置并生成快照…',
+      '正在更新 ${mcpClientDisplayName(clientId)} 网关配置…',
       () async {
         result = await client.mcpApplyClient(
           machineId,
@@ -2487,6 +2563,82 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
           serverKey: serverKey,
           tokenId: tokenId,
           archiveOldMcps: archiveOldMcps,
+        );
+        _syncClientConfiguredInCache(
+          machineId,
+          clientId,
+          configured: true,
+          serverKey: result?.serverKey,
+        );
+        await Future.wait([
+          loadMachineDetail(machineId, silent: true),
+          listSnapshots(machineId),
+        ]);
+      },
+      rethrowError: true,
+    );
+    return result;
+  }
+
+  Future<MCPClientApplyResult?> unapplyClient({
+    required String machineId,
+    required String clientId,
+    String targetPath = '',
+    String serverKey = '',
+  }) async {
+    if (_conn.demoMode) {
+      final snap = MCPClientSnapshot(
+        id: 'snap-${DateTime.now().millisecondsSinceEpoch}',
+        client: clientId,
+        targetPath:
+            targetPath.isEmpty ? '~/.config/$clientId/mcp.json' : targetPath,
+        existedBefore: true,
+        sha256Before: 'f1c2d3e4a5b67890',
+        createdAt: DateTime.now(),
+        serverKey:
+            serverKey.trim().isEmpty ? kMCPDefaultServerKey : serverKey.trim(),
+        kind: kMCPSnapshotKindRemove,
+        matchesCurrent: false,
+      );
+      final nextSnaps =
+          Map<String, List<MCPClientSnapshot>>.from(state.snapshots);
+      nextSnaps[machineId] = [
+        snap,
+        ...(nextSnaps[machineId] ?? _demoSnapshots()),
+      ];
+      state = state.copyWith(snapshots: nextSnaps);
+      _syncClientConfiguredInCache(
+        machineId,
+        clientId,
+        configured: false,
+        serverKey: '',
+      );
+      return MCPClientApplyResult(
+        ok: true,
+        client: clientId,
+        targetPath: snap.targetPath,
+        serverKey: '',
+        configured: false,
+        snapshot: snap,
+      );
+    }
+    final client = _client();
+    if (client == null) return null;
+    MCPClientApplyResult? result;
+    await _runBusy(
+      '正在移除 ${mcpClientDisplayName(clientId)} 中的网关配置…',
+      () async {
+        result = await client.mcpUnapplyClient(
+          machineId,
+          client: clientId,
+          targetPath: targetPath,
+          serverKey: serverKey,
+        );
+        _syncClientConfiguredInCache(
+          machineId,
+          clientId,
+          configured: false,
+          serverKey: '',
         );
         await Future.wait([
           loadMachineDetail(machineId, silent: true),

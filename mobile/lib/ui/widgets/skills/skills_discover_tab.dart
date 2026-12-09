@@ -1,24 +1,457 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../data/models/skill_models.dart';
+import '../../../data/prefs/active_connection.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../data/repo/skill_repository.dart';
+import '../../../domain/formatters.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/dashboard_card.dart';
 import '../common/desktop_only_hint_card.dart';
 import '../common/glass_surface.dart';
+import '../common/local_path_picker.dart';
+import '../common/qingya_form_widgets.dart';
 import '../common/qingya_markdown_view.dart';
 import '../empty_state.dart';
 import '../mcp/mcp_common_widgets.dart';
 import 'skill_common_widgets.dart';
 
-/// Tab 2（发现安装）：
-/// - 手机端收口为轻量桌面端引导提示（`QingyaDesktopOnlyHintCard`）
-/// - 桌面端开放万能粘贴解析、本地归档/目录导入、可关闭在线市场搜索（skills.sh / ClawHub）与私有 Git 源管理
-/// - 安装前统一弹出「预检确认弹窗」，高危审计项默认拦截直至显式勾选二次确认
+/// 弹出统一的「添加技能」弹窗：
+/// 支持粘贴 GitHub 仓库、owner/repo@skill、`npx skills add` 命令，或选择本机归档包 / 技能目录并进入安全预检。
+Future<bool?> showAddSkillSheet(
+  BuildContext context, {
+  required List<SkillMachineStatus> machines,
+  SkillMachineStatus? selectedMachine,
+}) {
+  return showQingyaAdaptiveSheet<bool>(
+    context: context,
+    desktopMaxWidth: 580,
+    builder: (_) => _AddSkillSheet(
+      machines: machines,
+      selectedMachine: selectedMachine,
+    ),
+  );
+}
+
+/// 弹出新增/编辑自定义私有 Git 技能源弹窗（供「设置 › 技能管理」调用）。
+Future<bool?> showSkillSourceEditorSheet(
+  BuildContext context, {
+  SkillSource? existing,
+  required List<SkillMachineStatus> machines,
+}) {
+  return showQingyaAdaptiveSheet<bool>(
+    context: context,
+    desktopMaxWidth: 520,
+    builder: (_) => _SkillSourceEditorSheet(
+      existing: existing,
+      machines: machines,
+    ),
+  );
+}
+
+Future<String?> _showSkillSubpathPickerSheet(
+  BuildContext context,
+  List<String> paths,
+) {
+  return showQingyaAdaptiveSheet<String>(
+    context: context,
+    desktopMaxWidth: 480,
+    builder: (ctx) {
+      final c = ctx.qingya;
+      return QingyaModalScaffold(
+        title: '选择仓库中的目标技能目录',
+        subtitle: '检测到该仓库包含 ${paths.length} 个候选技能目录，请选择要预览与安装的子路径',
+        cancelLabel: '取消',
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (var i = 0; i < paths.length; i++) ...[
+              if (i > 0) Divider(height: 1, color: c.divider),
+              InkWell(
+                borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                onTap: () => Navigator.of(ctx).pop(paths[i]),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 11,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.folder_outlined, size: 16, color: c.primary),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          paths[i],
+                          style: qingyaMonoStyle(
+                            size: 12.5,
+                            color: c.textPrimary,
+                            tabular: false,
+                          ),
+                        ),
+                      ),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 16,
+                        color: c.textTertiary,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      );
+    },
+  );
+}
+
+/// 执行技能远端/本机预检并在通过后打开安全审查安装弹窗。
+/// `onFetchingChanged` 可供上层弹窗在网络拉取完成、弹出二级确认框前及时停止加载动画。
+Future<bool> previewAndReviewSkillInstall(
+  BuildContext context,
+  WidgetRef ref, {
+  required String input,
+  String sourceId = '',
+  String subpath = '',
+  String fetcherMachineId = '',
+  required List<SkillMachineStatus> machines,
+  SkillMachineStatus? selectedMachine,
+  ValueChanged<bool>? onFetchingChanged,
+}) async {
+  final trimmed = input.trim();
+  if (trimmed.isEmpty) return false;
+  final repo = ref.read(skillRepositoryProvider.notifier);
+  final lower = trimmed.toLowerCase();
+
+  onFetchingChanged?.call(true);
+  SkillFetchPreviewResponse? preview;
+  try {
+    final isLocalArchive = !lower.startsWith('http://') &&
+        !lower.startsWith('https://') &&
+        (lower.endsWith('.zip') ||
+            lower.endsWith('.tar.gz') ||
+            lower.endsWith('.tgz'));
+    if (isLocalArchive) {
+      preview = await repo.uploadArchivePreviewFromPath(trimmed);
+    } else {
+      final effectiveFetcher = fetcherMachineId.isNotEmpty
+          ? fetcherMachineId
+          : ((trimmed.startsWith('/') ||
+                  trimmed.startsWith('~/') ||
+                  RegExp(r'^[A-Za-z]:[\\/]').hasMatch(trimmed))
+              ? (selectedMachine?.machineId ?? '')
+              : '');
+      preview = await repo.previewFetch(
+        SkillFetchRequest(
+          sourceInput: trimmed,
+          sourceId: sourceId,
+          subpath: subpath,
+          fetcherMachineId: effectiveFetcher,
+        ),
+      );
+    }
+  } finally {
+    onFetchingChanged?.call(false);
+  }
+  if (!context.mounted || preview == null) return false;
+  if (preview.availablePaths.isNotEmpty && preview.bundle.sha256.isEmpty) {
+    final pickedPath =
+        await _showSkillSubpathPickerSheet(context, preview.availablePaths);
+    if (!context.mounted || pickedPath == null || pickedPath.trim().isEmpty) {
+      return false;
+    }
+    return previewAndReviewSkillInstall(
+      context,
+      ref,
+      input: trimmed,
+      sourceId: sourceId,
+      subpath: pickedPath.trim(),
+      fetcherMachineId: fetcherMachineId,
+      machines: machines,
+      selectedMachine: selectedMachine,
+      onFetchingChanged: onFetchingChanged,
+    );
+  }
+
+  final installed = await showSkillInstallReviewDialog(
+    context,
+    preview: preview,
+    machines: machines,
+    selectedMachine: selectedMachine,
+  );
+  if (context.mounted && installed == true) {
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text('已安装技能「${preview.name}」')));
+    return true;
+  }
+  return false;
+}
+
+class _AddSkillSheet extends ConsumerStatefulWidget {
+  const _AddSkillSheet({
+    required this.machines,
+    this.selectedMachine,
+  });
+
+  final List<SkillMachineStatus> machines;
+  final SkillMachineStatus? selectedMachine;
+
+  @override
+  ConsumerState<_AddSkillSheet> createState() => _AddSkillSheetState();
+}
+
+class _AddSkillSheetState extends ConsumerState<_AddSkillSheet> {
+  final _inputCtrl = TextEditingController();
+  String _fetcherMachineId = '';
+  bool _advancedExpanded = false;
+  bool _submitting = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _inputCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pasteClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final txt = data?.text?.trim() ?? '';
+    if (!mounted || txt.isEmpty) return;
+    setState(() {
+      _inputCtrl.text = txt;
+      _error = null;
+    });
+  }
+
+  Future<void> _pickFolder() async {
+    final picked = await pickLocalDirectory(dialogTitle: '选择本地技能目录');
+    if (!mounted || picked == null || picked.isEmpty) return;
+    setState(() {
+      _inputCtrl.text = picked;
+      _error = null;
+    });
+  }
+
+  Future<void> _pickArchive() async {
+    final picked = await pickLocalSkillArchiveFile(dialogTitle: '选择技能归档包');
+    if (!mounted || picked == null || picked.isEmpty) return;
+    setState(() {
+      _inputCtrl.text = picked;
+      _error = null;
+    });
+  }
+
+  Future<void> _submit({String? overrideInput, String sourceId = ''}) async {
+    final raw = (overrideInput ?? _inputCtrl.text).trim();
+    if (raw.isEmpty) {
+      setState(() => _error = '请输入仓库地址、安装命令，或选择本地技能目录与归档包');
+      return;
+    }
+    setState(() => _error = null);
+    final ok = await previewAndReviewSkillInstall(
+      context,
+      ref,
+      input: raw,
+      sourceId: sourceId,
+      fetcherMachineId: _fetcherMachineId,
+      machines: widget.machines,
+      selectedMachine: widget.selectedMachine,
+      onFetchingChanged: (loading) {
+        if (mounted) setState(() => _submitting = loading);
+      },
+    );
+    if (!mounted) return;
+    if (ok) {
+      Navigator.of(context).pop(true);
+    } else {
+      final repoErr = ref.read(skillRepositoryProvider).error;
+      if (repoErr != null && repoErr.isNotEmpty) {
+        setState(() => _error = repoErr);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final conn = ref.watch(activeConnectionProvider);
+    final skillState = ref.watch(skillRepositoryProvider);
+    final canPickLocal = canBrowseLocalMachinePaths(
+      connection: conn,
+      machineId: widget.selectedMachine?.machineId,
+    );
+    final onlineMachines = widget.machines.where((m) => m.online).toList();
+    final sources = skillState.sources;
+
+    return QingyaModalScaffold(
+      title: '添加技能',
+      subtitle: '支持粘贴仓库地址 / npx skills add 命令，或导入本机归档包与技能目录',
+      errorText: _error,
+      confirmLabel: '解析并预检',
+      confirmIcon: Icons.verified_user_outlined,
+      confirmLoading: _submitting,
+      onConfirm: _submitting ? null : () => unawaited(_submit()),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Text(
+                    '技能来源地址、安装命令或本地路径',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                  const Spacer(),
+                  QingyaInlineGhostPill(
+                    label: '粘贴剪贴板',
+                    icon: Icons.content_paste_go_rounded,
+                    onTap: () => unawaited(_pasteClipboard()),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              TextField(
+                key: const ValueKey('skill_paste_input'),
+                controller: _inputCtrl,
+                autofocus: true,
+                onChanged: (_) {
+                  if (_error != null) setState(() => _error = null);
+                },
+                onSubmitted: (_) => unawaited(_submit()),
+                style: qingyaMonoStyle(
+                  size: 12.5,
+                  color: c.textPrimary,
+                  tabular: false,
+                ),
+                decoration: InputDecoration(
+                  isDense: true,
+                  filled: true,
+                  fillColor: c.isDark
+                      ? c.scaffold
+                      : c.scaffold.withValues(alpha: 0.72),
+                  hintText:
+                      'anthropics/skills@frontend-craft、npx skills add ... 或本地路径',
+                  hintStyle: TextStyle(
+                    fontSize: 12,
+                    color: c.textTertiary.withValues(alpha: 0.75),
+                  ),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 10,
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                    borderSide: BorderSide(
+                      color: c.hairline.withValues(alpha: 0.9),
+                      width: 0.85,
+                    ),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                    borderSide: BorderSide(
+                      color: c.primary.withValues(alpha: 0.78),
+                      width: 1.25,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (canPickLocal) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                QingyaInlineGhostPill(
+                  label: '选择本地技能目录…',
+                  icon: Icons.folder_open_rounded,
+                  onTap: _submitting ? null : () => unawaited(_pickFolder()),
+                ),
+                QingyaInlineGhostPill(
+                  label: '选择压缩归档 (.zip / .tar.gz)…',
+                  icon: Icons.folder_zip_outlined,
+                  onTap: _submitting ? null : () => unawaited(_pickArchive()),
+                ),
+              ],
+            ),
+          ],
+          if (sources.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Text(
+              '已配置的私有 Git 源',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: c.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final src in sources)
+                  QingyaInlineGhostPill(
+                    label: '从 ${src.name} 拉取',
+                    icon: Icons.source_outlined,
+                    onTap: _submitting
+                        ? null
+                        : () {
+                            _fetcherMachineId = src.fetcherMachineId;
+                            unawaited(
+                              _submit(
+                                overrideInput: src.repoUrl,
+                                sourceId: src.id,
+                              ),
+                            );
+                          },
+                  ),
+              ],
+            ),
+          ],
+          if (onlineMachines.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            QingyaFormAdvancedSection(
+              title: '高级拉取选项',
+              summary: _fetcherMachineId.isEmpty ? '服务端直连拉取' : '经指定设备内网拉取',
+              expanded: _advancedExpanded,
+              onToggle: () =>
+                  setState(() => _advancedExpanded = !_advancedExpanded),
+              child: QingyaOptionPills<String>(
+                label: '仓库下载节点',
+                value: _fetcherMachineId,
+                options: [
+                  const ('', '服务端直连（公网优先）'),
+                  for (final m in onlineMachines)
+                    (m.machineId, '经 ${m.displayName} 中转'),
+                ],
+                onChanged: (v) => setState(() => _fetcherMachineId = v),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Tab 2（技能市场）：专注公开市场检索与浏览，粘贴安装与本地归档统一收敛至「添加技能」弹窗，私有源归入「设置 › 技能管理」。
 class SkillsDiscoverTab extends ConsumerStatefulWidget {
   const SkillsDiscoverTab({
     super.key,
@@ -36,202 +469,59 @@ class SkillsDiscoverTab extends ConsumerStatefulWidget {
 }
 
 class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
-  final _pasteCtrl = TextEditingController();
-  final _archivePathCtrl = TextEditingController();
+  static const _quickTopics = <(String, String)>[
+    ('code review', '代码审查'),
+    ('frontend', '前端设计'),
+    ('git', 'Git 协作'),
+    ('testing', '自动化测试'),
+    ('react', 'React'),
+    ('docker', 'Docker'),
+    ('security', '安全审计'),
+    ('docs', '技术文档'),
+  ];
+
   final _marketSearchCtrl = TextEditingController();
-  String _fetcherMachineId = '';
   String _marketSource = 'all';
 
   @override
   void dispose() {
-    _pasteCtrl.dispose();
-    _archivePathCtrl.dispose();
     _marketSearchCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _previewAndInstall({
-    required String input,
-    String sourceId = '',
-    String subpath = '',
-    String fetcherMachineId = '',
+  void _triggerSearch(SkillRepository repo, {String? overrideQuery}) {
+    final q = (overrideQuery ?? _marketSearchCtrl.text).trim();
+    if (overrideQuery != null) {
+      _marketSearchCtrl.text = q;
+      _marketSearchCtrl.selection = TextSelection.collapsed(offset: q.length);
+    }
+    setState(() {});
+    unawaited(repo.searchMarkets(query: q, source: _marketSource));
+  }
+
+  Future<void> _openMarketSkillDetail(
+    BuildContext context,
+    SkillSearchResult item, {
+    required bool installed,
   }) async {
-    final trimmed = input.trim();
-    if (trimmed.isEmpty) return;
-    final repo = ref.read(skillRepositoryProvider.notifier);
-    final preview = await repo.previewFetch(
-      SkillFetchRequest(
-        sourceInput: trimmed,
-        sourceId: sourceId,
-        subpath: subpath,
-        fetcherMachineId: fetcherMachineId,
+    final triggerInstall = await showMcpDetailPanel<bool>(
+      context,
+      title: item.name,
+      drawerWidth: 540,
+      child: _MarketSkillDetailPanel(
+        item: item,
+        installed: installed,
       ),
     );
-    if (!mounted || preview == null) return;
-    if (preview.availablePaths.isNotEmpty && preview.bundle.sha256.isEmpty) {
-      final pickedPath = await _showSubpathPickerSheet(preview.availablePaths);
-      if (!mounted || pickedPath == null || pickedPath.trim().isEmpty) return;
-      await _previewAndInstall(
-        input: trimmed,
-        sourceId: sourceId,
-        subpath: pickedPath.trim(),
-        fetcherMachineId: fetcherMachineId,
-      );
-      return;
-    }
-    await _openInstallReview(preview);
-  }
-
-  Future<String?> _showSubpathPickerSheet(List<String> paths) {
-    return showQingyaAdaptiveSheet<String>(
-      context: context,
-      desktopMaxWidth: 480,
-      builder: (ctx) {
-        final c = ctx.qingya;
-        return Material(
-          type: MaterialType.transparency,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 18),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  '选择仓库中的目标技能子目录',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: c.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '检测到该仓库包含 ${paths.length} 个候选技能目录，请选择要预览与安装的子路径。',
-                  style: TextStyle(fontSize: 12, color: c.textTertiary),
-                ),
-                const SizedBox(height: 12),
-                for (var i = 0; i < paths.length; i++) ...[
-                  if (i > 0) Divider(height: 1, color: c.divider),
-                  InkWell(
-                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                    onTap: () => Navigator.of(ctx).pop(paths[i]),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 11,
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.folder_outlined,
-                            size: 16,
-                            color: c.primary,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              paths[i],
-                              style: qingyaMonoStyle(
-                                size: 12.5,
-                                color: c.textPrimary,
-                                tabular: false,
-                              ),
-                            ),
-                          ),
-                          Icon(
-                            Icons.chevron_right_rounded,
-                            size: 16,
-                            color: c.textTertiary,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 10),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: McpSoftActionButton(
-                    label: '取消',
-                    compact: true,
-                    onTap: () => Navigator.of(ctx).pop(),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Future<void> _uploadLocalArchive() async {
-    final path = _archivePathCtrl.text.trim();
-    if (path.isEmpty) return;
-    final repo = ref.read(skillRepositoryProvider.notifier);
-    final lower = path.toLowerCase();
-    final SkillFetchPreviewResponse? preview;
-    if (lower.endsWith('.zip') ||
-        lower.endsWith('.tar.gz') ||
-        lower.endsWith('.tgz')) {
-      preview = await repo.uploadArchivePreviewFromPath(path);
-    } else {
-      final mid = widget.selectedMachine?.machineId ?? '';
-      preview = await repo.previewFetch(
-        SkillFetchRequest(
-          sourceInput: path,
-          fetcherMachineId: mid,
-        ),
-      );
-    }
-    if (!mounted || preview == null) return;
-    await _openInstallReview(preview);
-  }
-
-  Future<void> _openInstallReview(SkillFetchPreviewResponse preview) async {
-    final installed = await showSkillInstallReviewDialog(
-      context,
-      preview: preview,
-      machines: widget.machines,
-      selectedMachine: widget.selectedMachine,
-    );
-    if (!mounted || installed != true) return;
-    _pasteCtrl.clear();
-    _archivePathCtrl.clear();
-    ScaffoldMessenger.maybeOf(context)
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text('已安装技能「${preview.name}」')));
-  }
-
-  Future<void> _openSourceEditor({SkillSource? existing}) async {
-    final saved = await showQingyaAdaptiveSheet<bool>(
-      context: context,
-      desktopMaxWidth: 520,
-      builder: (_) => _SkillSourceEditorSheet(
-        existing: existing,
+    if (triggerInstall == true && context.mounted) {
+      await previewAndReviewSkillInstall(
+        context,
+        ref,
+        input: item.installSpec,
         machines: widget.machines,
-      ),
-    );
-    if (!mounted || saved != true) return;
-    ScaffoldMessenger.maybeOf(context)
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(existing == null ? '已添加私有 Git 源' : '已更新私有 Git 源'),
-        ),
+        selectedMachine: widget.selectedMachine,
       );
-  }
-
-  Future<void> _deleteSource(SkillSource source) async {
-    final ok = await showMcpConfirmDialog(
-      context,
-      title: '删除私有 Git 源',
-      message: '确定删除私有源「${source.name}」吗？已安装技能不会被删除。',
-      confirmLabel: '确认删除',
-      danger: true,
-    );
-    if (!ok || !mounted) return;
-    await ref.read(skillRepositoryProvider.notifier).deleteSource(source.id);
+    }
   }
 
   @override
@@ -244,9 +534,8 @@ class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           QingyaDesktopOnlyHintCard(
-            title: '发现与安装技能请在轻芽桌面端操作',
-            message:
-                '为确保静态安全审计审查、高危二次确认与本地归档上传体验一致，新增安装、压缩包导入与私有 Git 源管理仅在桌面端开放。',
+            title: '搜索与安装技能请在桌面端操作',
+            message: '为确保安装前完成完整的文件审查与风险确认，技能市场安装与本地导入请在桌面端进行。',
           ),
         ],
       );
@@ -254,469 +543,899 @@ class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
 
     final repo = ref.read(skillRepositoryProvider.notifier);
     final settings = widget.state.settings;
-    final onlineMachines = widget.machines.where((m) => m.online).toList();
-    final busy = widget.state.busyHint != null;
     final marketResp = widget.state.discoverResponse;
+
+    if (!settings.enablePublicMarkets) {
+      return DashboardCard(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+        child: EmptyState(
+          compact: true,
+          icon: Icons.cloud_off_rounded,
+          title: '在线技能市场已关闭',
+          subtitle:
+              '当前处于离线或隐私模式，可在「设置 › 技能管理」中开启市场检索，或直接通过「添加技能」导入地址与本地包。',
+          action: Wrap(
+            spacing: 8,
+            children: [
+              McpSoftActionButton(
+                label: '添加技能',
+                icon: Icons.add_rounded,
+                primary: true,
+                compact: true,
+                onTap: () => unawaited(
+                  showAddSkillSheet(
+                    context,
+                    machines: widget.machines,
+                    selectedMachine: widget.selectedMachine,
+                  ),
+                ),
+              ),
+              McpSoftActionButton(
+                label: '市场设置',
+                compact: true,
+                onTap: () => navigateToSkillSettings(context),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final installedSlugs = <String>{
+      for (final s in widget.state.skills) s.slug.trim().toLowerCase(),
+    };
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 1. 万能粘贴解析安装
-        DashboardCard(
-          title: '万能来源粘贴安装',
-          subtitle:
-              '支持 owner/repo、owner/repo@skill、Git 仓库地址与 npx skills add 命令，自动执行静态安全预检',
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      key: const ValueKey('skill_paste_input'),
-                      controller: _pasteCtrl,
-                      style: TextStyle(fontSize: 13.5, color: c.textPrimary),
-                      onSubmitted: (v) => unawaited(
-                        _previewAndInstall(
-                          input: v,
-                          fetcherMachineId: _fetcherMachineId,
-                        ),
-                      ),
-                      decoration: InputDecoration(
-                        hintText:
-                            '例如：anthropics/skills@frontend-craft 或 npx skills add owner/repo',
-                        hintStyle:
-                            TextStyle(fontSize: 12.5, color: c.textTertiary),
-                        prefixIcon: Icon(
-                          Icons.link_rounded,
-                          size: 18,
-                          color: c.textTertiary,
-                        ),
-                        isDense: true,
-                        filled: true,
-                        fillColor: c.surfaceSubtle.withValues(alpha: 0.55),
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 11,
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                          borderSide: BorderSide(color: c.hairline),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                          borderSide: BorderSide(color: c.hairline),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  McpSoftActionButton(
-                    label: '解析并预检',
-                    icon: Icons.verified_user_outlined,
-                    primary: true,
-                    loading: busy,
-                    onTap: busy
-                        ? null
-                        : () => unawaited(
-                              _previewAndInstall(
-                                input: _pasteCtrl.text,
-                                fetcherMachineId: _fetcherMachineId,
-                              ),
-                            ),
-                  ),
-                ],
-              ),
-              if (onlineMachines.isNotEmpty) ...[
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(
-                      '拉取链路：',
-                      style: TextStyle(fontSize: 12, color: c.textTertiary),
-                    ),
-                    FilterPill(
-                      label: '中心服务端直拉（公网优先）',
-                      selected: _fetcherMachineId.isEmpty,
-                      onTap: () => setState(() => _fetcherMachineId = ''),
-                    ),
-                    for (final m in onlineMachines)
-                      FilterPill(
-                        label: '经 ${m.displayName} 中转（内网可达）',
-                        selected: _fetcherMachineId == m.machineId,
-                        onTap: () =>
-                            setState(() => _fetcherMachineId = m.machineId),
-                      ),
-                  ],
-                ),
-              ],
-            ],
-          ),
-        ),
+        _buildSearchToolbar(context, c, repo),
+        if (marketResp != null && !widget.state.discoverLoading) ...[
+          const SizedBox(height: 10),
+          _buildResultSummaryBar(c, marketResp),
+        ],
         const SizedBox(height: 14),
-
-        // 2. 本地压缩包 / 目录导入
-        DashboardCard(
-          title: '本地压缩包 / 目录导入',
-          subtitle:
-              '支持 .zip / .tar.gz（上限 20 MiB / 500 文件，自动阻断 Zip-Slip 与越界软链）或本机目录路径',
-          child: Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _archivePathCtrl,
-                  style: qingyaMonoStyle(
-                    size: 12.5,
-                    color: c.textPrimary,
-                    tabular: false,
-                  ),
-                  decoration: InputDecoration(
-                    hintText: '/path/to/my-skill.tar.gz 或 /path/to/skill-dir',
-                    hintStyle: TextStyle(fontSize: 12.5, color: c.textTertiary),
-                    prefixIcon: Icon(
-                      Icons.folder_zip_outlined,
-                      size: 18,
-                      color: c.textTertiary,
-                    ),
-                    isDense: true,
-                    filled: true,
-                    fillColor: c.surfaceSubtle.withValues(alpha: 0.55),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 10,
-                    ),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                      borderSide: BorderSide(color: c.hairline),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                      borderSide: BorderSide(color: c.hairline),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              McpSoftActionButton(
-                label: '上传预检',
-                icon: Icons.upload_file_outlined,
-                onTap: busy ? null : () => unawaited(_uploadLocalArchive()),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-
-        // 3. 在线公开市场搜索（可关闭）
-        DashboardCard(
-          title: '在线技能市场检索',
-          subtitle: '聚合 skills.sh 与 ClawHub 公开索引，安装前同样经由服务端下载并静态审计',
-          trailing: TextButton(
-            onPressed: () => navigateToSkillSettings(context),
-            child: Text(
-              settings.enablePublicMarkets ? '市场设置' : '已关闭 · 去开启',
-              style: const TextStyle(fontSize: 12),
-            ),
-          ),
-          child: !settings.enablePublicMarkets
-              ? EmptyState(
-                  compact: true,
-                  icon: Icons.cloud_off_rounded,
-                  title: '在线市场检索已关闭',
-                  subtitle: '当前处于离线/隐私优先模式；可随时在「设置 › 技能管理」中重新开启。',
-                  action: McpSoftActionButton(
-                    label: '前往设置',
-                    compact: true,
-                    onTap: () => navigateToSkillSettings(context),
-                  ),
-                )
-              : Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _marketSearchCtrl,
-                            onSubmitted: (q) => unawaited(
-                              repo.searchMarkets(
-                                query: q,
-                                source: _marketSource,
-                              ),
+        QingyaFadeThroughSwitcher(
+          child: widget.state.discoverLoading && marketResp == null
+              ? KeyedSubtree(
+                  key: const ValueKey('discover-loading'),
+                  child: DashboardCard(
+                    padding: const EdgeInsets.symmetric(vertical: 42),
+                    child: Center(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SizedBox(
+                            width: 15,
+                            height: 15,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: c.primary,
                             ),
+                          ),
+                          const SizedBox(width: 10),
+                          Text(
+                            '正在检索公开技能并补齐说明…',
                             style: TextStyle(
-                              fontSize: 13.5,
-                              color: c.textPrimary,
-                            ),
-                            decoration: InputDecoration(
-                              hintText: '输入关键词搜索 skills.sh / ClawHub...',
-                              hintStyle: TextStyle(
-                                fontSize: 12.5,
-                                color: c.textTertiary,
-                              ),
-                              prefixIcon: Icon(
-                                Icons.search_rounded,
-                                size: 18,
-                                color: c.textTertiary,
-                              ),
-                              isDense: true,
-                              filled: true,
-                              fillColor: c.surfaceSubtle.withValues(alpha: 0.55),
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                              border: OutlineInputBorder(
-                                borderRadius:
-                                    BorderRadius.circular(QingyaRadius.sm),
-                                borderSide: BorderSide(color: c.hairline),
-                              ),
-                              enabledBorder: OutlineInputBorder(
-                                borderRadius:
-                                    BorderRadius.circular(QingyaRadius.sm),
-                                borderSide: BorderSide(color: c.hairline),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        SegmentedToggle<String>(
-                          compact: true,
-                          value: _marketSource,
-                          options: const [
-                            ('all', '全部'),
-                            (kSkillMarketSkillsSh, 'skills.sh'),
-                            (kSkillMarketClawHub, 'ClawHub'),
-                          ],
-                          onChanged: (src) =>
-                              setState(() => _marketSource = src),
-                        ),
-                        const SizedBox(width: 8),
-                        McpSoftActionButton(
-                          label: '搜索',
-                          icon: Icons.travel_explore_rounded,
-                          loading: widget.state.discoverLoading,
-                          onTap: () => unawaited(
-                            repo.searchMarkets(
-                              query: _marketSearchCtrl.text,
-                              source: _marketSource,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    if (marketResp != null) ...[
-                      const SizedBox(height: 12),
-                      if (marketResp.items.isEmpty)
-                        Text(
-                          '未检索到匹配的公开技能，请尝试更换关键词。',
-                          style: TextStyle(fontSize: 12.5, color: c.textTertiary),
-                        )
-                      else
-                        for (var i = 0; i < marketResp.items.length; i++) ...[
-                          if (i > 0) Divider(height: 1, color: c.divider),
-                          Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 10),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Row(
-                                        children: [
-                                          Text(
-                                            marketResp.items[i].name,
-                                            style: TextStyle(
-                                              fontSize: 13.5,
-                                              fontWeight: FontWeight.w600,
-                                              color: c.textPrimary,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 6),
-                                          McpTagPill(
-                                            label: marketResp.items[i].market,
-                                            color: c.primary,
-                                            background: c.primarySoft,
-                                          ),
-                                          if (marketResp.items[i].stars > 0) ...[
-                                            const SizedBox(width: 6),
-                                            Text(
-                                              '★ ${marketResp.items[i].stars}',
-                                              style: TextStyle(
-                                                fontSize: 11.5,
-                                                color: c.textTertiary,
-                                              ),
-                                            ),
-                                          ],
-                                        ],
-                                      ),
-                                      if (marketResp
-                                          .items[i].description.isNotEmpty) ...[
-                                        const SizedBox(height: 3),
-                                        Text(
-                                          marketResp.items[i].description,
-                                          maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: c.textSecondary,
-                                          ),
-                                        ),
-                                      ],
-                                    ],
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                McpSoftActionButton(
-                                  label: '预检安装',
-                                  compact: true,
-                                  primary: true,
-                                  onTap: () => unawaited(
-                                    _previewAndInstall(
-                                      input: marketResp.items[i].installSpec,
-                                    ),
-                                  ),
-                                ),
-                              ],
+                              fontSize: 13,
+                              color: c.textSecondary,
                             ),
                           ),
                         ],
-                    ],
-                  ],
-                ),
-        ),
-        const SizedBox(height: 14),
-
-        // 4. 自定义私有 Git 源管理
-        DashboardCard(
-          title: '自定义私有 Git 源',
-          subtitle: '复用中心 AES-256-GCM 密钥库保护令牌，支持指定内网可达监测端中转拉取',
-          trailing: McpSoftActionButton(
-            label: '添加私有源',
-            icon: Icons.add_rounded,
-            compact: true,
-            onTap: () => unawaited(_openSourceEditor()),
-          ),
-          child: widget.state.sources.isEmpty
-              ? Text(
-                  '尚未配置私有 Git 技能仓库。',
-                  style: TextStyle(fontSize: 12.5, color: c.textTertiary),
+                      ),
+                    ),
+                  ),
                 )
-              : Column(
-                  children: [
-                    for (var i = 0; i < widget.state.sources.length; i++) ...[
-                      if (i > 0) Divider(height: 1, color: c.divider),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 10),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+              : marketResp == null
+                  ? KeyedSubtree(
+                      key: const ValueKey('discover-browse'),
+                      child: _buildBrowseEmptyState(c, repo),
+                    )
+                  : marketResp.items.isEmpty
+                      ? KeyedSubtree(
+                          key: ValueKey(
+                            'discover-empty-${marketResp.query}-$_marketSource',
+                          ),
+                          child: DashboardCard(
+                            padding: const EdgeInsets.symmetric(
+                              vertical: 34,
+                              horizontal: 20,
+                            ),
+                            child: EmptyState(
+                              compact: true,
+                              icon: Icons.search_off_rounded,
+                              title: '未找到匹配的公开技能',
+                              subtitle: '可以换个英文关键词，或切换数据源后再试。',
+                              action: Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                alignment: WrapAlignment.center,
                                 children: [
-                                  Row(
-                                    children: [
-                                      Text(
-                                        widget.state.sources[i].name,
-                                        style: TextStyle(
-                                          fontSize: 13.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: c.textPrimary,
-                                        ),
+                                  for (final topic in _quickTopics.take(4))
+                                    FilterPill(
+                                      label: topic.$2,
+                                      selected: false,
+                                      onTap: () => _triggerSearch(
+                                        repo,
+                                        overrideQuery: topic.$1,
                                       ),
-                                      const SizedBox(width: 6),
-                                      if (widget
-                                          .state.sources[i].allowPrivateNet)
-                                        McpTagPill(
-                                          label: '内网源',
-                                          color: c.working,
-                                          background: c.workingSoft,
-                                        ),
-                                      if (widget.state.sources[i].secretName
-                                          .isNotEmpty) ...[
-                                        const SizedBox(width: 6),
-                                        McpTagPill(
-                                          label:
-                                              '密钥 ${widget.state.sources[i].secretName}',
-                                          color: c.textSecondary,
-                                          background: c.surfaceSubtle,
-                                          mono: true,
-                                        ),
-                                      ],
-                                    ],
-                                  ),
-                                  const SizedBox(height: 3),
-                                  Text(
-                                    widget.state.sources[i].repoUrl,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: qingyaMonoStyle(
-                                      size: 11.5,
-                                      color: c.textTertiary,
-                                      tabular: false,
                                     ),
-                                  ),
                                 ],
                               ),
                             ),
-                            const SizedBox(width: 8),
-                            McpSoftActionButton(
-                              label: '拉取',
-                              compact: true,
-                              onTap: () => unawaited(
-                                _previewAndInstall(
-                                  input: widget.state.sources[i].repoUrl,
-                                  sourceId: widget.state.sources[i].id,
-                                  fetcherMachineId:
-                                      widget.state.sources[i].fetcherMachineId,
-                                ),
+                          ),
+                        )
+                      : KeyedSubtree(
+                          key: ValueKey(
+                            'discover-grid-${marketResp.query}-$_marketSource',
+                          ),
+                          child: _buildMarketGrid(
+                            context,
+                            c,
+                            marketResp.items,
+                            installedSlugs,
+                          ),
+                        ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSearchToolbar(
+    BuildContext context,
+    QingyaPalette c,
+    SkillRepository repo,
+  ) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wideBar = constraints.maxWidth >= 900;
+        final searchBox = SizedBox(
+          height: 38,
+          child: TextField(
+            controller: _marketSearchCtrl,
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (q) => _triggerSearch(repo, overrideQuery: q),
+            style: TextStyle(fontSize: 13, color: c.textPrimary),
+            decoration: InputDecoration(
+              hintText: '搜索 skills.sh / ClawHub 公开技能…',
+              prefixIcon: Icon(
+                Icons.search_rounded,
+                size: 17,
+                color: c.textTertiary,
+              ),
+              suffixIcon: _marketSearchCtrl.text.isEmpty
+                  ? null
+                  : IconButton(
+                      onPressed: () {
+                        _marketSearchCtrl.clear();
+                        setState(() {});
+                      },
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 15,
+                        color: c.textTertiary,
+                      ),
+                    ),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 8,
+              ),
+            ),
+          ),
+        );
+
+        final sourceToggle = SegmentedToggle<String>(
+          compact: true,
+          value: _marketSource,
+          options: const [
+            ('all', '全部'),
+            (kSkillMarketSkillsSh, 'skills.sh'),
+            (kSkillMarketClawHub, 'ClawHub'),
+          ],
+          onChanged: (src) {
+            if (src == _marketSource) return;
+            setState(() => _marketSource = src);
+            if (_marketSearchCtrl.text.trim().isNotEmpty ||
+                widget.state.discoverResponse != null) {
+              _triggerSearch(repo);
+            }
+          },
+        );
+
+        final searchBtn = McpSoftActionButton(
+          label: '搜索',
+          icon: Icons.search_rounded,
+          primary: true,
+          loading: widget.state.discoverLoading,
+          onTap: () => _triggerSearch(repo),
+        );
+
+        final manualImportBtn = McpSoftActionButton(
+          label: '手动导入',
+          icon: Icons.add_link_rounded,
+          onTap: () => unawaited(
+            showAddSkillSheet(
+              context,
+              machines: widget.machines,
+              selectedMachine: widget.selectedMachine,
+            ),
+          ),
+        );
+
+        if (wideBar) {
+          return Row(
+            children: [
+              SizedBox(width: 340, child: searchBox),
+              const SizedBox(width: 10),
+              sourceToggle,
+              const SizedBox(width: 10),
+              searchBtn,
+              const Spacer(),
+              manualImportBtn,
+            ],
+          );
+        }
+
+        return Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 240, maxWidth: 420),
+              child: searchBox,
+            ),
+            sourceToggle,
+            searchBtn,
+            manualImportBtn,
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildResultSummaryBar(
+    QingyaPalette c,
+    SkillSearchResponse marketResp,
+  ) {
+    final queryText = marketResp.query.trim();
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            queryText.isEmpty
+                ? '共 ${marketResp.items.length} 个公开技能 · 按热度排序'
+                : '「$queryText」共 ${marketResp.items.length} 个结果 · 点击卡片可查看完整说明',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12,
+              color: c.textTertiary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+        ),
+        if (marketResp.warnings.isNotEmpty) ...[
+          const SizedBox(width: 10),
+          Tooltip(
+            message: marketResp.warnings.join('\n'),
+            child: McpTagPill(
+              label: '部分数据源受限',
+              color: c.working,
+              background: c.workingSoft,
+              icon: Icons.info_outline_rounded,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildBrowseEmptyState(QingyaPalette c, SkillRepository repo) {
+    return DashboardCard(
+      padding: const EdgeInsets.symmetric(vertical: 34, horizontal: 24),
+      child: Column(
+        children: [
+          EmptyState(
+            compact: true,
+            icon: Icons.travel_explore_rounded,
+            title: '搜索公开技能市场',
+            subtitle:
+                '支持同时检索 skills.sh 与 ClawHub，安装前均会自动读取 SKILL.md 并完成静态安全检查。',
+          ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            alignment: WrapAlignment.center,
+            children: [
+              for (final topic in _quickTopics)
+                FilterPill(
+                  label: topic.$2,
+                  selected: false,
+                  onTap: () => _triggerSearch(repo, overrideQuery: topic.$1),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMarketGrid(
+    BuildContext context,
+    QingyaPalette c,
+    List<SkillSearchResult> items,
+    Set<String> installedSlugs,
+  ) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final cols = constraints.maxWidth >= 1520
+            ? 3
+            : (constraints.maxWidth >= 860 ? 2 : 1);
+
+        Widget buildCard(
+          SkillSearchResult item,
+          int index, {
+          required bool expandHeight,
+        }) {
+          final installed =
+              installedSlugs.contains(item.slug.trim().toLowerCase());
+          return QingyaEntrance(
+            key: ValueKey('market-skill-${item.market}-${item.slug}'),
+            index: index,
+            child: _MarketSkillCard(
+              item: item,
+              installed: installed,
+              expandHeight: expandHeight,
+              onTap: () => unawaited(
+                _openMarketSkillDetail(
+                  context,
+                  item,
+                  installed: installed,
+                ),
+              ),
+              onPreviewInstall: () => unawaited(
+                previewAndReviewSkillInstall(
+                  context,
+                  ref,
+                  input: item.installSpec,
+                  machines: widget.machines,
+                  selectedMachine: widget.selectedMachine,
+                ),
+              ),
+            ),
+          );
+        }
+
+        if (cols == 1) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < items.length; i++) ...[
+                if (i > 0) const SizedBox(height: 10),
+                buildCard(items[i], i, expandHeight: false),
+              ],
+            ],
+          );
+        }
+
+        final rowCount = (items.length + cols - 1) ~/ cols;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (var r = 0; r < rowCount; r++) ...[
+              if (r > 0) const SizedBox(height: 12),
+              IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (var col = 0; col < cols; col++) ...[
+                      if (col > 0) const SizedBox(width: 12),
+                      Expanded(
+                        child: r * cols + col < items.length
+                            ? buildCard(
+                                items[r * cols + col],
+                                r * cols + col,
+                                expandHeight: true,
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// 技能市场统一三段式卡片：头部标识与动作 / 固定两行简介 / 底部来源与热度指标。
+class _MarketSkillCard extends StatefulWidget {
+  const _MarketSkillCard({
+    required this.item,
+    required this.installed,
+    required this.expandHeight,
+    required this.onTap,
+    required this.onPreviewInstall,
+  });
+
+  final SkillSearchResult item;
+  final bool installed;
+  final bool expandHeight;
+  final VoidCallback onTap;
+  final VoidCallback onPreviewInstall;
+
+  @override
+  State<_MarketSkillCard> createState() => _MarketSkillCardState();
+}
+
+class _MarketSkillCardState extends State<_MarketSkillCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final item = widget.item;
+    final provenance = item.repo.trim().isNotEmpty
+        ? item.repo.trim()
+        : (item.author.trim().isNotEmpty
+            ? '@${item.author.trim()}'
+            : item.market);
+    final hasDesc = item.description.trim().isNotEmpty;
+    final fallbackDesc = item.repo.trim().isNotEmpty
+        ? '来自 ${item.repo.trim()} 的公开技能，点击查看详情与安装前预览'
+        : '点击查看详情并执行安装前安全预检';
+
+    return QingyaTapScale(
+      onTap: widget.onTap,
+      pressedScale: 0.992,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: AnimatedContainer(
+          duration: QingyaMotion.duration(context, QingyaMotion.fast),
+          curve: QingyaMotion.enterCurve,
+          decoration: BoxDecoration(
+            color: _hovered ? c.cardElevated : c.card,
+            borderRadius: BorderRadius.circular(QingyaRadius.md),
+            border: Border.all(
+              color: _hovered ? c.cardHoverBorder : c.hairline,
+            ),
+            boxShadow: _hovered ? c.cardHoverShadow : c.cardShadow,
+          ),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(QingyaRadius.md),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: widget.onTap,
+              hoverColor: Colors.transparent,
+              child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 15, 16, 14),
+              child: Column(
+                mainAxisSize:
+                    widget.expandHeight ? MainAxisSize.max : MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Container(
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          color: c.surfaceSubtle,
+                          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                        ),
+                        alignment: Alignment.center,
+                        child: Icon(
+                          skillSemanticIcon(
+                            item.slug,
+                            item.name,
+                            item.description,
+                          ),
+                          size: 17,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(width: 11),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              item.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: c.textPrimary,
                               ),
                             ),
-                            const SizedBox(width: 6),
-                            IconButton(
-                              tooltip: '编辑私有源',
-                              visualDensity: VisualDensity.compact,
-                              onPressed: () => unawaited(
-                                _openSourceEditor(
-                                  existing: widget.state.sources[i],
-                                ),
-                              ),
-                              icon: Icon(
-                                Icons.edit_outlined,
-                                size: 16,
-                                color: c.textSecondary,
-                              ),
-                            ),
-                            IconButton(
-                              tooltip: '删除私有源',
-                              visualDensity: VisualDensity.compact,
-                              onPressed: () => unawaited(
-                                _deleteSource(widget.state.sources[i]),
-                              ),
-                              icon: Icon(
-                                Icons.delete_outline_rounded,
-                                size: 16,
-                                color: c.confirm,
+                            const SizedBox(height: 2),
+                            Text(
+                              provenance,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: qingyaMonoStyle(
+                                size: 11.5,
+                                color: c.textTertiary,
+                                tabular: false,
                               ),
                             ),
                           ],
                         ),
                       ),
+                      const SizedBox(width: 10),
+                      if (widget.installed)
+                        McpTagPill(
+                          label: '已安装',
+                          color: c.done,
+                          background: c.doneSoft,
+                          icon: Icons.check_rounded,
+                        )
+                      else
+                        McpSoftActionButton(
+                          label: '预检安装',
+                          compact: true,
+                          onTap: widget.onPreviewInstall,
+                        ),
                     ],
+                  ),
+                  const SizedBox(height: 11),
+                  Text(
+                    hasDesc ? item.description.trim() : fallbackDesc,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.48,
+                      color: hasDesc ? c.textSecondary : c.textTertiary,
+                    ),
+                  ),
+                  if (widget.expandHeight) const Spacer(),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            McpTagPill(
+                              label: item.market == kSkillMarketClawHub
+                                  ? 'ClawHub'
+                                  : item.market,
+                              color: c.textTertiary,
+                              background: c.surfaceSubtle,
+                            ),
+                            for (final tag in item.tags.take(2))
+                              McpTagPill(
+                                label: tag,
+                                color: c.textTertiary,
+                                background: c.surfaceSubtle.withValues(
+                                  alpha: 0.6,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (item.installs > 0 || item.stars > 0) ...[
+                        const SizedBox(width: 8),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (item.installs > 0) ...[
+                              Icon(
+                                Icons.download_outlined,
+                                size: 13,
+                                color: c.textTertiary,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                formatCompactInt(item.installs),
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: c.textSecondary,
+                                  fontFeatures: kTabularFigures,
+                                ),
+                              ),
+                            ],
+                            if (item.installs > 0 && item.stars > 0)
+                              const SizedBox(width: 10),
+                            if (item.stars > 0) ...[
+                              Icon(
+                                Icons.star_outline_rounded,
+                                size: 13.5,
+                                color: c.textTertiary,
+                              ),
+                              const SizedBox(width: 2),
+                              Text(
+                                formatCompactInt(item.stars),
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: c.textSecondary,
+                                  fontFeatures: kTabularFigures,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+    );
+  }
+}
+
+/// 市场技能右侧详情预览面板：展示完整简介、仓库来源、安装标识与一键安全预检入口。
+class _MarketSkillDetailPanel extends StatelessWidget {
+  const _MarketSkillDetailPanel({
+    required this.item,
+    required this.installed,
+  });
+
+  final SkillSearchResult item;
+  final bool installed;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final provenance = item.repo.trim().isNotEmpty
+        ? item.repo.trim()
+        : (item.author.trim().isNotEmpty ? '@${item.author.trim()}' : '');
+    final marketLabel =
+        item.market == kSkillMarketClawHub ? 'ClawHub' : item.market;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(22, 16, 22, 20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(QingyaRadius.md),
+                      ),
+                      alignment: Alignment.center,
+                      child: Icon(
+                        skillSemanticIcon(
+                          item.slug,
+                          item.name,
+                          item.description,
+                        ),
+                        size: 22,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item.name,
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                          if (provenance.isNotEmpty) ...[
+                            const SizedBox(height: 3),
+                            Text(
+                              provenance,
+                              style: qingyaMonoStyle(
+                                size: 12,
+                                color: c.textTertiary,
+                                tabular: false,
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              McpTagPill(
+                                label: marketLabel,
+                                color: c.textSecondary,
+                                background: c.surfaceSubtle,
+                              ),
+                              if (installed)
+                                McpTagPill(
+                                  label: '已在技能库中',
+                                  color: c.done,
+                                  background: c.doneSoft,
+                                  icon: Icons.check_rounded,
+                                ),
+                              if (item.installs > 0)
+                                McpTagPill(
+                                  label: '${formatCompactInt(item.installs)} 安装',
+                                  color: c.textSecondary,
+                                  background: c.surfaceSubtle,
+                                  icon: Icons.download_outlined,
+                                ),
+                              if (item.stars > 0)
+                                McpTagPill(
+                                  label: '${formatCompactInt(item.stars)} 星标',
+                                  color: c.textSecondary,
+                                  background: c.surfaceSubtle,
+                                  icon: Icons.star_outline_rounded,
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
                   ],
                 ),
+                const SizedBox(height: 18),
+                DashboardCard(
+                  title: '技能说明',
+                  child: SelectableText(
+                    item.description.trim().isNotEmpty
+                        ? item.description.trim()
+                        : '该来源暂未提供摘要说明，可点击下方「安全预检并安装」直接拉取完整 SKILL.md 与文件清单进行审查。',
+                    style: TextStyle(
+                      fontSize: 13,
+                      height: 1.6,
+                      color: item.description.trim().isNotEmpty
+                          ? c.textPrimary
+                          : c.textSecondary,
+                    ),
+                  ),
+                ),
+                if (item.tags.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final tag in item.tags)
+                        McpTagPill(
+                          label: tag,
+                          color: c.textSecondary,
+                          background: c.surfaceSubtle,
+                        ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 12),
+                DashboardCard(
+                  title: '来源与安装信息',
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _DetailCopyRow(
+                        label: '安装标识',
+                        value: item.installSpec,
+                        onCopy: () =>
+                            copySkillText(context, '安装标识', item.installSpec),
+                      ),
+                      if (item.homepageUrl.trim().isNotEmpty) ...[
+                        Divider(height: 16, color: c.divider),
+                        _DetailCopyRow(
+                          label: '详情主页',
+                          value: item.homepageUrl.trim(),
+                          onCopy: () => copySkillText(
+                            context,
+                            '主页链接',
+                            item.homepageUrl.trim(),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        Divider(height: 1, color: c.divider),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 14),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(false),
+                style: TextButton.styleFrom(
+                  foregroundColor: c.textSecondary,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
+                ),
+                child: const Text('关闭'),
+              ),
+              const SizedBox(width: 8),
+              McpSoftActionButton(
+                label: installed ? '重新预检安装' : '安全预检并安装',
+                icon: Icons.verified_user_outlined,
+                primary: true,
+                onTap: () => Navigator.of(context).pop(true),
+              ),
+            ],
+          ),
         ),
       ],
     );
   }
 }
 
-/// 安装前预检确认弹窗：展示 SKILL.md 渲染、文件清单、静态安全审计分级明细、高危二次确认门禁与作用域/代理勾选。
+class _DetailCopyRow extends StatelessWidget {
+  const _DetailCopyRow({
+    required this.label,
+    required this.value,
+    required this.onCopy,
+  });
+
+  final String label;
+  final String value;
+  final VoidCallback onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Row(
+      children: [
+        SizedBox(
+          width: 68,
+          child: Text(
+            label,
+            style: TextStyle(fontSize: 12, color: c.textTertiary),
+          ),
+        ),
+        Expanded(
+          child: SelectableText(
+            value,
+            style: qingyaMonoStyle(
+              size: 12,
+              color: c.textPrimary,
+              tabular: false,
+            ),
+          ),
+        ),
+        IconButton(
+          tooltip: '复制$label',
+          visualDensity: VisualDensity.compact,
+          onPressed: onCopy,
+          icon: Icon(
+            Icons.copy_rounded,
+            size: 15,
+            color: c.textTertiary,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// 安装前预检确认弹窗：展示 SKILL.md 预览、文件清单、安全检查结果、高危二次确认门禁与范围/代理勾选。
 Future<bool?> showSkillInstallReviewDialog(
   BuildContext context, {
   required SkillFetchPreviewResponse preview,
@@ -766,17 +1485,15 @@ class _SkillInstallReviewBodyState
   String _deployMode = kSkillDeployModeAuto;
   bool _confirmHighRisk = false;
   bool _installing = false;
-  final Set<String> _targetClients = <String>{'claude-code', 'codex'};
+  String? _error;
+  final Set<String> _targetClients = <String>{};
 
   @override
   void initState() {
     super.initState();
-    final detected = widget.selectedMachine?.clients ?? const [];
-    if (detected.isNotEmpty) {
-      _targetClients
-        ..clear()
-        ..addAll(detected.map((e) => e.clientId));
-    }
+    final settings = ref.read(skillRepositoryProvider).settings;
+    final managed = settings.managedClientsFor(_targetMachineId);
+    _targetClients.addAll(managed);
   }
 
   @override
@@ -789,32 +1506,23 @@ class _SkillInstallReviewBodyState
   Future<void> _submit() async {
     final slug = _slugCtrl.text.trim();
     if (!validSkillSlug(slug)) {
-      ScaffoldMessenger.maybeOf(context)
-        ?..hideCurrentSnackBar()
-        ..showSnackBar(
-          const SnackBar(content: Text('技能 slug 仅允许小写字母、数字、- 和 _')),
-        );
+      setState(() => _error = '技能标识仅允许小写字母、数字、- 和 _');
       return;
     }
     final projectId = _projectIdCtrl.text.trim();
     if (_scope == kSkillScopeProject && projectId.isEmpty) {
-      ScaffoldMessenger.maybeOf(context)
-        ?..hideCurrentSnackBar()
-        ..showSnackBar(
-          const SnackBar(content: Text('项目级技能必须指定逻辑项目 ID')),
-        );
+      setState(() => _error = '项目级技能请填写或选择目标项目标识');
       return;
     }
     final targetMid = _targetMachineId.trim();
     if (_scope == kSkillScopeDeviceLocal && targetMid.isEmpty) {
-      ScaffoldMessenger.maybeOf(context)
-        ?..hideCurrentSnackBar()
-        ..showSnackBar(
-          const SnackBar(content: Text('仅本机技能必须指定目标设备')),
-        );
+      setState(() => _error = '仅本机技能请选择绑定的目标设备');
       return;
     }
-    setState(() => _installing = true);
+    setState(() {
+      _installing = true;
+      _error = null;
+    });
     final assignScope = normalizeSkillAssignmentScope(_scope);
     final req = SkillInstallRequest(
       slug: slug,
@@ -850,6 +1558,10 @@ class _SkillInstallReviewBodyState
     setState(() => _installing = false);
     if (ok) {
       Navigator.of(context).pop(true);
+    } else {
+      setState(() {
+        _error = ref.read(skillRepositoryProvider).error ?? '安装技能未完成';
+      });
     }
   }
 
@@ -859,62 +1571,31 @@ class _SkillInstallReviewBodyState
     final preview = widget.preview;
     final highRisk = preview.audit.isHighRisk;
     final canInstall = !highRisk || _confirmHighRisk;
+    final settings = ref.watch(
+      skillRepositoryProvider.select((s) => s.settings),
+    );
+    final managedForMachine = settings.managedClientsFor(_targetMachineId);
     final availableClients = <String>{
+      ...managedForMachine,
       ..._targetClients,
-      'claude-code',
-      'codex',
-      'antigravity',
-      'cursor',
-      'opencode',
     }.toList()
       ..sort();
 
-    return Material(
-      type: MaterialType.transparency,
+    return QingyaModalScaffold(
+      title: '安装前安全预检 · ${preview.name}',
+      subtitle:
+          '${preview.bundle.fileCount} 个文件 · ${formatSkillBytes(preview.bundle.uncompressedBytes)}',
+      headerTrailing: SkillAuditBadge(audit: preview.audit),
+      errorText: _error,
+      showFooter: false,
+      scrollable: false,
+      bodyPadding: EdgeInsets.zero,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 16, 12),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '安装前安全预检 · ${preview.name}',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: c.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        '${preview.bundle.fileCount} 个文件 · ${formatSkillBytes(preview.bundle.uncompressedBytes)}',
-                        style: TextStyle(fontSize: 12, color: c.textTertiary),
-                      ),
-                    ],
-                  ),
-                ),
-                SkillAuditBadge(audit: preview.audit),
-                const SizedBox(width: 6),
-                IconButton(
-                  onPressed: () => Navigator.of(context).pop(false),
-                  icon: Icon(
-                    Icons.close_rounded,
-                    size: 18,
-                    color: c.textSecondary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Divider(height: 1, color: c.divider),
           Expanded(
             child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(20, 14, 20, 18),
+              padding: const EdgeInsets.fromLTRB(22, 14, 22, 18),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -950,7 +1631,7 @@ class _SkillInstallReviewBodyState
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    '• [${skillAuditSeverityLabel(f.severity)}] ${f.title}',
+                                    '• [${skillAuditSeverityLabel(f.severity)}] ${skillAuditFindingTitle(f)}',
                                     style: TextStyle(
                                       fontSize: 12,
                                       fontWeight: FontWeight.w600,
@@ -1044,29 +1725,23 @@ class _SkillInstallReviewBodyState
                   ],
                   const SizedBox(height: 12),
                   DashboardCard(
-                    title: '落库配置与目标代理',
+                    title: '安装范围与目标代理',
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
                             Expanded(
-                              child: TextField(
+                              child: QingyaFormField(
+                                label: '技能标识',
                                 controller: _slugCtrl,
-                                style: qingyaMonoStyle(
-                                  size: 13,
-                                  color: c.textPrimary,
-                                  tabular: false,
-                                ),
-                                decoration: InputDecoration(
-                                  labelText: '技能标识 (slug)',
-                                  isDense: true,
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(
-                                      QingyaRadius.sm,
-                                    ),
-                                  ),
-                                ),
+                                monospace: true,
+                                onChanged: (_) {
+                                  if (_error != null) {
+                                    setState(() => _error = null);
+                                  }
+                                },
                               ),
                             ),
                             const SizedBox(width: 12),
@@ -1084,32 +1759,20 @@ class _SkillInstallReviewBodyState
                         ),
                         if (_scope == kSkillScopeDeviceLocal &&
                             widget.machines.isNotEmpty) ...[
-                          const SizedBox(height: 10),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              Text(
-                                '绑定设备：',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: c.textTertiary,
-                                ),
-                              ),
+                          const SizedBox(height: 12),
+                          QingyaOptionPills<String>(
+                            label: '绑定设备',
+                            value: _targetMachineId,
+                            options: [
                               for (final m in widget.machines)
-                                FilterPill(
-                                  label: m.displayName,
-                                  selected: _targetMachineId == m.machineId,
-                                  onTap: () => setState(
-                                    () => _targetMachineId = m.machineId,
-                                  ),
-                                ),
+                                (m.machineId, m.displayName),
                             ],
+                            onChanged: (v) =>
+                                setState(() => _targetMachineId = v),
                           ),
                         ],
                         if (_scope == kSkillScopeProject) ...[
-                          const SizedBox(height: 10),
+                          const SizedBox(height: 12),
                           Builder(
                             builder: (_) {
                               final projects = ref
@@ -1146,19 +1809,42 @@ class _SkillInstallReviewBodyState
                                       'skill_install_project_id_input',
                                     ),
                                     controller: _projectIdCtrl,
-                                    onChanged: (_) => setState(() {}),
+                                    onChanged: (_) => setState(() {
+                                      _error = null;
+                                    }),
                                     style: qingyaMonoStyle(
-                                      size: 13,
+                                      size: 12.5,
                                       color: c.textPrimary,
                                       tabular: false,
                                     ),
                                     decoration: InputDecoration(
-                                      labelText: '逻辑项目 ID（必填）',
-                                      hintText: '例如：agent-status',
                                       isDense: true,
-                                      border: OutlineInputBorder(
+                                      filled: true,
+                                      fillColor: c.isDark
+                                          ? c.scaffold
+                                          : c.scaffold.withValues(alpha: 0.72),
+                                      hintText: '目标项目标识（如 agent-status）',
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                        horizontal: 11,
+                                        vertical: 10,
+                                      ),
+                                      enabledBorder: OutlineInputBorder(
                                         borderRadius: BorderRadius.circular(
                                           QingyaRadius.sm,
+                                        ),
+                                        borderSide: BorderSide(
+                                          color: c.hairline,
+                                          width: 0.85,
+                                        ),
+                                      ),
+                                      focusedBorder: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(
+                                          QingyaRadius.sm,
+                                        ),
+                                        borderSide: BorderSide(
+                                          color: c.primary,
+                                          width: 1.25,
                                         ),
                                       ),
                                     ),
@@ -1168,47 +1854,47 @@ class _SkillInstallReviewBodyState
                             },
                           ),
                         ],
-                        const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: [
-                            for (final cid in availableClients)
-                              FilterPill(
-                                label: skillClientDisplayName(cid),
-                                agent: skillClientAgentSlug(cid),
-                                selected: _targetClients.contains(cid),
-                                onTap: () {
-                                  setState(() {
-                                    if (!_targetClients.add(cid)) {
-                                      _targetClients.remove(cid);
-                                    }
-                                  });
-                                },
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          children: [
-                            Text(
-                              '落盘策略：',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: c.textTertiary,
-                              ),
+                        if (availableClients.isNotEmpty) ...[
+                          const SizedBox(height: 12),
+                          Text(
+                            '同步到以下编码代理',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: c.textSecondary,
                             ),
-                            SegmentedToggle<String>(
-                              compact: true,
-                              value: _deployMode,
-                              options: const [
-                                (kSkillDeployModeAuto, '自适应'),
-                                (kSkillDeployModeSymlink, '软链'),
-                                (kSkillDeployModeCopy, '副本'),
-                              ],
-                              onChanged: (v) => setState(() => _deployMode = v),
-                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final cid in availableClients)
+                                FilterPill(
+                                  label: skillClientDisplayName(cid),
+                                  agent: skillClientAgentSlug(cid),
+                                  selected: _targetClients.contains(cid),
+                                  onTap: () {
+                                    setState(() {
+                                      if (!_targetClients.add(cid)) {
+                                        _targetClients.remove(cid);
+                                      }
+                                    });
+                                  },
+                                ),
+                            ],
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                        QingyaOptionPills<String>(
+                          label: '分发方式',
+                          value: _deployMode,
+                          options: const [
+                            (kSkillDeployModeAuto, '自适应'),
+                            (kSkillDeployModeSymlink, '软链'),
+                            (kSkillDeployModeCopy, '副本'),
                           ],
+                          onChanged: (v) => setState(() => _deployMode = v),
                         ),
                       ],
                     ),
@@ -1219,7 +1905,7 @@ class _SkillInstallReviewBodyState
           ),
           Divider(height: 1, color: c.divider),
           Padding(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 14),
+            padding: const EdgeInsets.fromLTRB(20, 11, 20, 14),
             child: Row(
               children: [
                 if (highRisk && !_confirmHighRisk)
@@ -1235,12 +1921,16 @@ class _SkillInstallReviewBodyState
                   )
                 else
                   const Spacer(),
-                McpSoftActionButton(
-                  label: '取消',
-                  compact: true,
-                  onTap: _installing
+                TextButton(
+                  onPressed: _installing
                       ? null
                       : () => Navigator.of(context).pop(false),
+                  style: TextButton.styleFrom(
+                    foregroundColor: c.textSecondary,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  ),
+                  child: const Text('取消'),
                 ),
                 const SizedBox(width: 8),
                 McpSoftActionButton(
@@ -1250,7 +1940,6 @@ class _SkillInstallReviewBodyState
                   primary: !highRisk,
                   danger: highRisk,
                   loading: _installing,
-                  compact: true,
                   onTap: (!canInstall || _installing)
                       ? null
                       : () => unawaited(_submit()),
@@ -1292,6 +1981,7 @@ class _SkillSourceEditorSheetState
   late bool _allowPrivateNet = widget.existing?.allowPrivateNet ?? true;
   late String _fetcherMachineId = widget.existing?.fetcherMachineId ?? '';
   bool _saving = false;
+  String? _error;
 
   @override
   void dispose() {
@@ -1304,14 +1994,26 @@ class _SkillSourceEditorSheetState
   }
 
   Future<void> _save() async {
-    if (_nameCtrl.text.trim().isEmpty || _urlCtrl.text.trim().isEmpty) return;
-    setState(() => _saving = true);
+    if (_nameCtrl.text.trim().isEmpty) {
+      setState(() => _error = '请填写私有源名称');
+      return;
+    }
+    if (_urlCtrl.text.trim().isEmpty) {
+      setState(() => _error = '请填写 Git 仓库地址');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
     final src = SkillSource(
       id: widget.existing?.id ?? '',
       name: _nameCtrl.text.trim(),
       kind: kSkillSourceKindPrivateGit,
       repoUrl: _urlCtrl.text.trim(),
-      defaultBranch: _branchCtrl.text.trim(),
+      defaultBranch: _branchCtrl.text.trim().isEmpty
+          ? 'main'
+          : _branchCtrl.text.trim(),
       secretName: _secretCtrl.text.trim(),
       authType: _secretCtrl.text.trim().isNotEmpty ||
               _tokenCtrl.text.trim().isNotEmpty
@@ -1327,137 +2029,102 @@ class _SkillSourceEditorSheetState
         );
     if (!mounted) return;
     setState(() => _saving = false);
-    if (ok) Navigator.of(context).pop(true);
+    if (ok) {
+      Navigator.of(context).pop(true);
+    } else {
+      setState(() {
+        _error = ref.read(skillRepositoryProvider).error ?? '保存私有源失败';
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final c = context.qingya;
-    return Material(
-      type: MaterialType.transparency,
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 16, 20, 18),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              widget.existing == null ? '添加私有 Git 技能源' : '编辑私有 Git 技能源',
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w700,
-                color: c.textPrimary,
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _nameCtrl,
-              decoration: const InputDecoration(
-                labelText: '源名称',
-                hintText: '如：公司内网技能库',
-                isDense: true,
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _urlCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Git 仓库地址',
-                hintText: 'https://git.corp.local/team/skills.git',
-                isDense: true,
-              ),
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _branchCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '默认分支',
-                      isDense: true,
-                    ),
-                  ),
+    final fetcherOptions = <(String, String)>[
+      const ('', '服务端直连'),
+      for (final m in widget.machines) (m.machineId, '经 ${m.displayName} 拉取'),
+    ];
+
+    return QingyaModalScaffold(
+      title: widget.existing == null ? '添加私有 Git 技能源' : '编辑私有 Git 技能源',
+      subtitle: '支持复用中心加密密钥保护访问令牌，并可指定内网设备中转拉取',
+      errorText: _error,
+      confirmLabel: '保存私有源',
+      confirmLoading: _saving,
+      onConfirm: _saving ? null : () => unawaited(_save()),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          QingyaFormField(
+            label: '私有源名称',
+            controller: _nameCtrl,
+            hintText: '如 团队内部技能库',
+            onChanged: (_) {
+              if (_error != null) setState(() => _error = null);
+            },
+          ),
+          const SizedBox(height: 14),
+          QingyaFormField(
+            label: 'Git 仓库地址',
+            controller: _urlCtrl,
+            hintText: 'https://git.corp.local/team/skills.git',
+            monospace: true,
+            onChanged: (_) {
+              if (_error != null) setState(() => _error = null);
+            },
+          ),
+          const SizedBox(height: 14),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: QingyaFormField(
+                  label: '默认分支',
+                  controller: _branchCtrl,
+                  hintText: 'main',
+                  monospace: true,
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: TextField(
-                    controller: _secretCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '密钥库引用名（可选）',
-                      hintText: 'CORP_GIT_TOKEN',
-                      isDense: true,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _tokenCtrl,
-              obscureText: true,
-              decoration: const InputDecoration(
-                labelText: '一次性写入访问令牌（留空则沿用密钥库，永不回显）',
-                isDense: true,
               ),
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '允许访问内网/私网地址',
-                    style: TextStyle(fontSize: 13.5, color: c.textPrimary),
-                  ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: QingyaFormField(
+                  label: '引用密钥名',
+                  trailingHint: '选填',
+                  controller: _secretCtrl,
+                  hintText: 'CORP_GIT_TOKEN',
+                  monospace: true,
                 ),
-                Switch.adaptive(
-                  value: _allowPrivateNet,
-                  onChanged: (v) => setState(() => _allowPrivateNet = v),
-                ),
-              ],
-            ),
-            if (widget.machines.isNotEmpty) ...[
-              const SizedBox(height: 4),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  FilterPill(
-                    label: '服务端直连',
-                    selected: _fetcherMachineId.isEmpty,
-                    onTap: () => setState(() => _fetcherMachineId = ''),
-                  ),
-                  for (final m in widget.machines)
-                    FilterPill(
-                      label: '指定 ${m.displayName} 拉取',
-                      selected: _fetcherMachineId == m.machineId,
-                      onTap: () =>
-                          setState(() => _fetcherMachineId = m.machineId),
-                    ),
-                ],
               ),
             ],
-            const SizedBox(height: 16),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                McpSoftActionButton(
-                  label: '取消',
-                  compact: true,
-                  onTap: _saving ? null : () => Navigator.of(context).pop(false),
-                ),
-                const SizedBox(width: 8),
-                McpSoftActionButton(
-                  label: '保存',
-                  primary: true,
-                  compact: true,
-                  loading: _saving,
-                  onTap: _saving ? null : () => unawaited(_save()),
-                ),
-              ],
+          ),
+          const SizedBox(height: 14),
+          QingyaFormField(
+            label: '访问令牌',
+            trailingHint: '留空沿用密钥库，保存后不回显',
+            controller: _tokenCtrl,
+            obscureText: true,
+            monospace: true,
+          ),
+          const SizedBox(height: 14),
+          QingyaSwitchRow(
+            title: '允许访问内网或私网地址',
+            value: _allowPrivateNet,
+            compact: true,
+            onChanged: (v) => setState(() => _allowPrivateNet = v),
+          ),
+          if (widget.machines.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            QingyaOptionPills<String>(
+              label: '仓库拉取节点',
+              value: fetcherOptions.any((e) => e.$1 == _fetcherMachineId)
+                  ? _fetcherMachineId
+                  : '',
+              options: fetcherOptions,
+              onChanged: (v) => setState(() => _fetcherMachineId = v),
             ),
           ],
-        ),
+        ],
       ),
     );
   }

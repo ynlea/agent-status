@@ -89,6 +89,18 @@ const String kSkillApplyActionDecrementRef = 'decrement_ref';
 const String kSkillApplyActionConflict = 'conflict';
 const String kSkillApplyActionNoop = 'noop';
 
+// 批量导入单条技能处理结果枚举。
+const String kSkillImportItemStatusCreated = 'created';
+const String kSkillImportItemStatusUpdated = 'updated';
+const String kSkillImportItemStatusSkipped = 'skipped';
+const String kSkillImportItemStatusConflict = 'conflict';
+const String kSkillImportItemStatusBlockedHighRisk = 'blocked_high_risk';
+const String kSkillImportItemStatusFailed = 'failed';
+
+// 批量导入冲突处置策略枚举。
+const String kSkillImportConflictPolicySkip = 'skip';
+const String kSkillImportConflictPolicyOverwrite = 'overwrite';
+
 // 远程命令名常量（与 pkg/apitypes/commands.go 对齐）。
 const String kSkillCmdScan = 'skill_scan';
 const String kSkillCmdImportCommit = 'skill_import_commit';
@@ -108,6 +120,7 @@ const Map<String, String> _kSkillClientDisplayNames = <String, String>{
   'windsurf': 'Windsurf',
   'vscode': 'VS Code',
   'opencode': 'OpenCode',
+  'universal': '通用共享目录',
   'gemini-cli': 'Gemini CLI',
   'kimi': 'Kimi CLI',
   'kiro-cli': 'Kiro CLI',
@@ -300,6 +313,131 @@ String skillConflictKindLabel(String kind) {
   };
 }
 
+final RegExp _kHanCharRegExp = RegExp(r'[\u4e00-\u9fff]');
+final RegExp _kLegacySensitiveExfilDescRegExp = RegExp(
+  r'File accesses sensitive credentials/secrets \(line (\d+)\) and performs outbound network activity \(line (\d+): (.*)\)\.?$',
+);
+final RegExp _kLegacyExternalSymlinkRegExp = RegExp(
+  r'^external symlink points to "([^"]+)" outside central store$',
+  caseSensitive: false,
+);
+final RegExp _kLegacyParenDetailRegExp = RegExp(r'\(([^()]+)\)\s*$');
+
+bool _containsChinese(String text) => _kHanCharRegExp.hasMatch(text);
+
+/// 返回静态安全审计条目的中文标题（兼容历史已落库的英文规则标题）。
+String skillAuditFindingTitle(SkillAuditFinding finding) {
+  final raw = finding.title.trim();
+  if (raw.isNotEmpty && _containsChinese(raw)) return raw;
+  final lower = raw.toLowerCase();
+  final detail = _kLegacyParenDetailRegExp.firstMatch(raw)?.group(1) ?? '';
+
+  return switch (finding.ruleId.trim().toLowerCase()) {
+    'piped_shell_exec' => lower.contains('process substitution')
+        ? '通过进程替换直接执行远程下载脚本'
+        : (lower.contains('powershell') || lower.contains('invoke-expression'))
+            ? 'PowerShell 远程内容直接传入 Invoke-Expression 执行'
+            : lower.contains('eval')
+                ? '使用 eval 动态执行远程下载内容'
+                : '远程脚本通过管道直接交给 Shell 执行',
+    'encoded_shell_exec' => 'Base64 解码内容直接通过管道交给 Shell 执行',
+    'destructive_rm' => '针对根目录或主目录的破坏性递归强制删除',
+    'prompt_injection_override' => '检测到提示词注入或越权覆盖指令',
+    'prompt_injection_stealth' => '检测到隐蔽执行或静默外传类提示词指令',
+    'prompt_injection_override_zh' => '检测到中文提示词越权覆盖或隐瞒指令',
+    'prompt_injection_suspicious' => '检测到疑似越狱或角色覆盖提示词',
+    'world_writable_chmod' => '设置全局可写权限（chmod 777）',
+    'privileged_sudo' => '脚本中包含特权 sudo 调用',
+    'compiled_binary' =>
+      detail.isNotEmpty ? '检测到编译型可执行二进制文件（$detail）' : '检测到编译型可执行二进制文件',
+    'sensitive_exfil' => '敏感凭据或环境变量访问与网络调用同时出现',
+    'sensitive_path_access' => '引用了本机敏感凭据路径或密钥库',
+    'bidi_override' =>
+      detail.isNotEmpty ? '检测到双向文本覆盖控制字符（$detail）' : '检测到双向文本覆盖控制字符',
+    'unicode_tag_smuggling' => detail.isNotEmpty
+        ? '检测到不可见 Unicode 标签块走私字符（$detail）'
+        : '检测到不可见 Unicode 标签块走私字符',
+    'hidden_unicode' => detail.isNotEmpty
+        ? '检测到隐藏零宽或不可见 Unicode 字符（$detail）'
+        : '检测到隐藏零宽或不可见 Unicode 字符',
+    _ => raw.isNotEmpty ? raw : finding.ruleId,
+  };
+}
+
+/// 返回静态安全审计条目的中文说明（兼容历史已落库的英文规则说明）。
+String skillAuditFindingDescription(SkillAuditFinding finding) {
+  final raw = finding.description.trim();
+  if (raw.isEmpty || _containsChinese(raw)) return raw;
+  final rule = finding.ruleId.trim().toLowerCase();
+
+  if (rule == 'sensitive_exfil') {
+    final m = _kLegacySensitiveExfilDescRegExp.firstMatch(raw);
+    if (m != null) {
+      return '文件在第 ${m.group(1)} 行访问了敏感凭据或环境变量，并在第 ${m.group(2)} 行存在网络外发调用（${m.group(3)}），请核实是否存在数据外传风险。';
+    }
+    return '文件同时涉及敏感凭据或环境变量访问与网络外发调用，请核实是否存在数据外传风险。';
+  }
+
+  final lower = raw.toLowerCase();
+  return switch (rule) {
+    'piped_shell_exec' => lower.contains('process substitution')
+        ? '使用进程替换直接运行远程下载内容会绕过人工审查，可能执行恶意代码。'
+        : (lower.contains('invoke-webrequest') ||
+                lower.contains('invoke-expression'))
+            ? '将 Invoke-WebRequest / iwr / irm 的输出直接通过管道交给 iex 执行，可能运行任意远程代码。'
+            : lower.contains('evaluating')
+                ? '对 curl / wget 拉取的内容直接执行 eval，存在运行未校验远程代码的高风险。'
+                : '下载远程内容并直接通过管道送入 Shell 解释器执行，存在运行未受信任代码的高风险。',
+    'encoded_shell_exec' => '将 Base64 编码载荷直接解码并送入 Shell 执行，常用于隐藏真实恶意命令。',
+    'destructive_rm' => '对根目录（/）或用户主目录（~ / \$HOME）执行 rm -rf 可能导致不可逆的数据丢失。',
+    'prompt_injection_override' => '包含试图忽略先前指令、覆盖系统提示词或绕过安全限制的文本。',
+    'prompt_injection_stealth' => '要求代理向用户隐瞒操作或静默外发数据，存在明显的提示词注入风险。',
+    'prompt_injection_override_zh' => '包含试图忽略先前指令、绕过安全检查或要求对用户隐瞒行为的中文表述。',
+    'prompt_injection_suspicious' => '包含常见于越狱或替换系统提示词的敏感表述，建议人工核对上下文。',
+    'world_writable_chmod' => '为文件或目录授予所有用户可读写执行权限，会削弱本机文件系统隔离。',
+    'privileged_sudo' => '脚本尝试通过 sudo 提权执行命令，建议放行前人工核对具体命令。',
+    'compiled_binary' => '技能包建议优先使用可审计的文本脚本，避免包含难以审查的编译型二进制文件。',
+    'sensitive_path_access' => '文件引用了本机 SSH / AWS / 密钥库等敏感凭据路径，请确认不会泄露隐私或密钥。',
+    'bidi_override' =>
+      '双向文本覆盖或隔离控制字符可在视觉上伪装恶意命令或指令（Trojan Source 攻击手法）。',
+    'unicode_tag_smuggling' => 'Unicode 标签块字符对肉眼不可见，常被用于夹带隐藏的提示词注入内容。',
+    'hidden_unicode' => '不可见排版控制字符可能用于混淆文本内容或绕过关键字检查。',
+    _ => raw,
+  };
+}
+
+/// 返回冲突拦截原因的中文说明（兼容旧监测端上报的英文原因文本）。
+String skillConflictMessageText(SkillConflict conflict) {
+  final raw = conflict.message.trim();
+  if (raw.isEmpty || _containsChinese(raw)) return raw;
+  final lower = raw.toLowerCase();
+
+  if (lower.contains('unmanaged existing directory')) {
+    return '该目录原本已存在且不由轻芽纳管（缺少受管追踪清单），为防止误覆盖本地文件已暂停写入';
+  }
+  if (lower.contains('local modifications detected in managed skill copy')) {
+    return '检测到本地受管副本已被手工修改，与中心库版本不一致，已暂停覆盖';
+  }
+  if (lower.contains('managed symlink points to missing central store directory')) {
+    return '受管软链接指向的中央技能库目录已不存在';
+  }
+  final extLink = _kLegacyExternalSymlinkRegExp.firstMatch(raw);
+  if (extLink != null) {
+    return '目标位置存在指向中央库外部（${extLink.group(1)}）的软链接，已暂停覆盖';
+  }
+  if (lower.contains('external directory junction outside central store')) {
+    return '目标位置存在指向中央库外部的目录联接，已暂停覆盖';
+  }
+  if (lower.contains('non-directory entry occupies target skill path')) {
+    return '目标路径已被非目录文件占据，已暂停写入';
+  }
+  const verifyPrefix = 'failed to verify managed copy content:';
+  if (lower.startsWith(verifyPrefix)) {
+    return '校验受管副本内容失败：${raw.substring(verifyPrefix.length).trim()}';
+  }
+  return raw;
+}
+
 String skillConflictActionLabel(String action) {
   return switch (action.trim().toLowerCase()) {
     kSkillConflictActionKeepLocal => '保留本地',
@@ -316,6 +454,18 @@ String skillSnapshotKindLabel(String kind) {
     kSkillSnapshotKindRemove => '移除前备份',
     kSkillSnapshotKindPreRestore => '回滚前保护备份',
     _ => kind.isEmpty ? '快照' : kind,
+  };
+}
+
+String skillImportItemStatusLabel(String status) {
+  return switch (status.trim().toLowerCase()) {
+    kSkillImportItemStatusCreated => '已导入',
+    kSkillImportItemStatusUpdated => '已更新',
+    kSkillImportItemStatusSkipped => '已跳过',
+    kSkillImportItemStatusConflict => '同名冲突',
+    kSkillImportItemStatusBlockedHighRisk => '高危拦截',
+    kSkillImportItemStatusFailed => '导入失败',
+    _ => status.isEmpty ? '未知' : status,
   };
 }
 
@@ -375,6 +525,33 @@ Map<String, String> _sMap(dynamic v) {
     if (k != null && val != null) {
       out['$k'] = '$val';
     }
+  });
+  return out;
+}
+
+Map<String, List<String>> _sListMap(dynamic v) {
+  if (v is! Map) return const {};
+  final out = <String, List<String>>{};
+  v.forEach((k, val) {
+    if (k == null) return;
+    final key = '$k'.trim();
+    if (key.isEmpty) return;
+    final list = _sList(val);
+    if (list.isNotEmpty) {
+      out[key] = list;
+    }
+  });
+  return out;
+}
+
+Map<String, List<String>> _sListMapAllowEmpty(dynamic v) {
+  if (v is! Map) return const {};
+  final out = <String, List<String>>{};
+  v.forEach((k, val) {
+    if (k == null) return;
+    final key = '$k'.trim();
+    if (key.isEmpty) return;
+    out[key] = _sList(val);
   });
   return out;
 }
@@ -446,6 +623,8 @@ class SkillSettings {
     this.maxBundleFileCount = kSkillDefaultMaxFileCount,
     this.maxSnapshotsPerMachine = kSkillMaxSnapshotsPerMachine,
     this.syncUniversalGlobalDir = false,
+    this.managedClients = const {},
+    this.workspaceAgents = const {},
     this.agentDeployModes = const {},
     this.customClients = const [],
     this.updatedAt,
@@ -464,9 +643,65 @@ class SkillSettings {
   final int maxBundleFileCount;
   final int maxSnapshotsPerMachine;
   final bool syncUniversalGlobalDir;
+  final Map<String, List<String>> managedClients;
+  final Map<String, List<String>> workspaceAgents;
   final Map<String, String> agentDeployModes;
   final List<SkillCustomClientConfig> customClients;
   final DateTime? updatedAt;
+
+  /// 判断指定设备是否已经显式持久化过工作区代理卡片列表（区分“主动清空”与“旧数据未初始化”）。
+  bool hasWorkspaceAgentsRecord(String machineId) {
+    final mid = machineId.trim();
+    if (mid.isNotEmpty && workspaceAgents.containsKey(mid)) {
+      return true;
+    }
+    return workspaceAgents.containsKey('*');
+  }
+
+  /// 返回指定设备在工作区代理页显式展示的代理 ID 列表（合并已接管技能的代理，支持双开关全关仍常驻）。
+  List<String> workspaceAgentsFor(String machineId) {
+    final mid = machineId.trim();
+    final set = <String>{
+      ...managedClientsFor(mid),
+    };
+    if (mid.isNotEmpty) {
+      for (final id in workspaceAgents[mid] ?? const <String>[]) {
+        final norm = id.trim().toLowerCase();
+        if (norm.isNotEmpty) set.add(norm);
+      }
+    }
+    for (final id in workspaceAgents['*'] ?? const <String>[]) {
+      final norm = id.trim().toLowerCase();
+      if (norm.isNotEmpty) set.add(norm);
+    }
+    final out = set.toList()..sort();
+    return out;
+  }
+
+  /// 返回指定设备已显式添加接管的代理 ID 去重排序列表（默认空表示不自动接管）。
+  List<String> managedClientsFor(String machineId) {
+    final mid = machineId.trim();
+    final set = <String>{};
+    if (mid.isNotEmpty) {
+      for (final id in managedClients[mid] ?? const <String>[]) {
+        final norm = id.trim().toLowerCase();
+        if (norm.isNotEmpty) set.add(norm);
+      }
+    }
+    for (final id in managedClients['*'] ?? const <String>[]) {
+      final norm = id.trim().toLowerCase();
+      if (norm.isNotEmpty) set.add(norm);
+    }
+    final out = set.toList()..sort();
+    return out;
+  }
+
+  bool isClientManagedOn(String machineId, String clientId) {
+    final norm = clientId.trim().toLowerCase();
+    if (norm.isEmpty) return false;
+    if (norm == 'universal') return syncUniversalGlobalDir;
+    return managedClientsFor(machineId).contains(norm);
+  }
 
   factory SkillSettings.fromJson(Map<String, dynamic> json) {
     final rawCustom = json['custom_clients'];
@@ -499,6 +734,8 @@ class SkillSettings {
         kSkillMaxSnapshotsPerMachine,
       ),
       syncUniversalGlobalDir: _b(json['sync_universal_global_dir'], false),
+      managedClients: _sListMap(json['managed_clients']),
+      workspaceAgents: _sListMapAllowEmpty(json['workspace_agents']),
       agentDeployModes: _sMap(json['agent_deploy_modes']),
       customClients: rawCustom is List
           ? [
@@ -527,6 +764,8 @@ class SkillSettings {
         'max_bundle_file_count': maxBundleFileCount,
         'max_snapshots_per_machine': maxSnapshotsPerMachine,
         'sync_universal_global_dir': syncUniversalGlobalDir,
+        'managed_clients': managedClients,
+        if (workspaceAgents.isNotEmpty) 'workspace_agents': workspaceAgents,
         'agent_deploy_modes': agentDeployModes,
         'custom_clients': [for (final c in customClients) c.toJson()],
       };
@@ -545,6 +784,8 @@ class SkillSettings {
     int? maxBundleFileCount,
     int? maxSnapshotsPerMachine,
     bool? syncUniversalGlobalDir,
+    Map<String, List<String>>? managedClients,
+    Map<String, List<String>>? workspaceAgents,
     Map<String, String>? agentDeployModes,
     List<SkillCustomClientConfig>? customClients,
     DateTime? updatedAt,
@@ -569,6 +810,8 @@ class SkillSettings {
           maxSnapshotsPerMachine ?? this.maxSnapshotsPerMachine,
       syncUniversalGlobalDir:
           syncUniversalGlobalDir ?? this.syncUniversalGlobalDir,
+      managedClients: managedClients ?? this.managedClients,
+      workspaceAgents: workspaceAgents ?? this.workspaceAgents,
       agentDeployModes: agentDeployModes ?? this.agentDeployModes,
       customClients: customClients ?? this.customClients,
       updatedAt: updatedAt ?? this.updatedAt,
@@ -1307,6 +1550,8 @@ class SkillClientStatus {
     this.environment = kSkillClientEnvNative,
     this.accountLabel = '',
     this.installed = true,
+    this.managed = false,
+    this.universal = false,
     this.crossBoundary = false,
     this.skillsDir = '',
     this.canonicalDir = '',
@@ -1328,6 +1573,8 @@ class SkillClientStatus {
   final String environment;
   final String accountLabel;
   final bool installed;
+  final bool managed;
+  final bool universal;
   final bool crossBoundary;
   final String skillsDir;
   final String canonicalDir;
@@ -1353,6 +1600,8 @@ class SkillClientStatus {
       environment: _s(json['environment'], kSkillClientEnvNative),
       accountLabel: _s(json['account_label']),
       installed: _b(json['installed']),
+      managed: _b(json['managed']),
+      universal: _b(json['universal']),
       crossBoundary: _b(json['cross_boundary']),
       skillsDir: _s(json['skills_dir']),
       canonicalDir: _s(json['canonical_dir']),
@@ -1394,6 +1643,7 @@ class SkillMachineStatus {
     this.snapshotCount = 0,
     this.pendingBundles = const [],
     this.clients = const [],
+    this.universalDir,
     this.conflicts = const [],
     this.lastError = '',
     this.lastSyncedAt,
@@ -1415,6 +1665,7 @@ class SkillMachineStatus {
   final int snapshotCount;
   final List<String> pendingBundles;
   final List<SkillClientStatus> clients;
+  final SkillClientStatus? universalDir;
   final List<SkillConflict> conflicts;
   final String lastError;
   final DateTime? lastSyncedAt;
@@ -1429,6 +1680,7 @@ class SkillMachineStatus {
 
   factory SkillMachineStatus.fromJson(Map<String, dynamic> json) {
     final rawClients = json['clients'];
+    final rawUniversal = json['universal_dir'];
     final rawConflicts = json['conflicts'];
     return SkillMachineStatus(
       machineId: _s(json['machine_id']),
@@ -1452,6 +1704,9 @@ class SkillMachineStatus {
                   SkillClientStatus.fromJson(item.cast<String, dynamic>()),
             ]
           : const [],
+      universalDir: rawUniversal is Map
+          ? SkillClientStatus.fromJson(rawUniversal.cast<String, dynamic>())
+          : null,
       conflicts: rawConflicts is List
           ? [
               for (final item in rawConflicts)
@@ -1477,6 +1732,7 @@ class SkillMachineStatus {
     int? conflictCount,
     int? snapshotCount,
     List<SkillClientStatus>? clients,
+    SkillClientStatus? universalDir,
     List<SkillConflict>? conflicts,
     String? lastError,
     DateTime? lastSyncedAt,
@@ -1498,6 +1754,7 @@ class SkillMachineStatus {
       snapshotCount: snapshotCount ?? this.snapshotCount,
       pendingBundles: pendingBundles,
       clients: clients ?? this.clients,
+      universalDir: universalDir ?? this.universalDir,
       conflicts: conflicts ?? this.conflicts,
       lastError: lastError ?? this.lastError,
       lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
@@ -1962,11 +2219,13 @@ class SkillImportSelection {
     required this.candidateId,
     required this.slug,
     required this.sourcePath,
+    this.relinkPaths = const [],
     this.scope = kSkillScopeGlobal,
     this.projectId = '',
     this.targetClients = const [],
     this.tags = const [],
     this.overwrite = false,
+    this.conflictPolicy = kSkillImportConflictPolicySkip,
     this.allowHighRisk = false,
     this.relinkSources = true,
   });
@@ -1974,11 +2233,13 @@ class SkillImportSelection {
   final String candidateId;
   final String slug;
   final String sourcePath;
+  final List<String> relinkPaths;
   final String scope;
   final String projectId;
   final List<String> targetClients;
   final List<String> tags;
   final bool overwrite;
+  final String conflictPolicy;
   final bool allowHighRisk;
   final bool relinkSources;
 
@@ -1986,11 +2247,13 @@ class SkillImportSelection {
         'candidate_id': candidateId,
         'slug': slug,
         'source_path': sourcePath,
+        if (relinkPaths.isNotEmpty) 'relink_paths': relinkPaths,
         'scope': scope,
         if (projectId.isNotEmpty) 'project_id': projectId,
         if (targetClients.isNotEmpty) 'target_clients': targetClients,
         if (tags.isNotEmpty) 'tags': tags,
         if (overwrite) 'overwrite': overwrite,
+        if (conflictPolicy.isNotEmpty) 'conflict_policy': conflictPolicy,
         if (allowHighRisk) 'allow_high_risk': allowHighRisk,
         'relink_sources': relinkSources,
       };
@@ -2008,6 +2271,8 @@ class SkillCommandPayload {
     this.includeProjectSkills = true,
     this.includeWsl = true,
     this.includeOrca = true,
+    this.includeUnmanaged = false,
+    this.skipCandidates = false,
     this.apply = false,
     this.targetVersion = 0,
     this.imports = const [],
@@ -2036,6 +2301,8 @@ class SkillCommandPayload {
   final bool includeProjectSkills;
   final bool includeWsl;
   final bool includeOrca;
+  final bool includeUnmanaged;
+  final bool skipCandidates;
   final bool apply;
   final int targetVersion;
   final List<SkillImportSelection> imports;
@@ -2064,6 +2331,8 @@ class SkillCommandPayload {
         if (includeProjectSkills) 'include_project_skills': true,
         if (includeWsl) 'include_wsl': true,
         if (includeOrca) 'include_orca': true,
+        if (includeUnmanaged) 'include_unmanaged': true,
+        if (skipCandidates) 'skip_candidates': true,
         if (apply) 'apply': true,
         if (targetVersion > 0) 'target_version': targetVersion,
         if (imports.isNotEmpty)
@@ -2193,6 +2462,7 @@ class SkillScanResult {
     required this.machineId,
     this.centralStoreDir = '',
     this.clients = const [],
+    this.universalDir,
     this.candidates = const [],
     this.duplicateGroups = const [],
     this.conflicts = const [],
@@ -2202,6 +2472,7 @@ class SkillScanResult {
   final String machineId;
   final String centralStoreDir;
   final List<SkillClientStatus> clients;
+  final SkillClientStatus? universalDir;
   final List<SkillScanCandidate> candidates;
   final List<SkillScanDuplicateGroup> duplicateGroups;
   final List<SkillConflict> conflicts;
@@ -2209,6 +2480,7 @@ class SkillScanResult {
 
   factory SkillScanResult.fromJson(Map<String, dynamic> json) {
     final rawClients = json['clients'];
+    final rawUniversal = json['universal_dir'];
     final rawCands = json['candidates'];
     final rawGroups = json['duplicate_groups'];
     final rawConflicts = json['conflicts'];
@@ -2222,6 +2494,9 @@ class SkillScanResult {
                   SkillClientStatus.fromJson(item.cast<String, dynamic>()),
             ]
           : const [],
+      universalDir: rawUniversal is Map
+          ? SkillClientStatus.fromJson(rawUniversal.cast<String, dynamic>())
+          : null,
       candidates: rawCands is List
           ? [
               for (final item in rawCands)
@@ -2250,6 +2525,45 @@ class SkillScanResult {
   }
 }
 
+class SkillImportItemResult {
+  const SkillImportItemResult({
+    this.candidateId = '',
+    required this.slug,
+    this.skillId = '',
+    this.scope = '',
+    required this.status,
+    this.relinked = 0,
+    this.reason = '',
+    this.warnings = const [],
+  });
+
+  final String candidateId;
+  final String slug;
+  final String skillId;
+  final String scope;
+  final String status;
+  final int relinked;
+  final String reason;
+  final List<String> warnings;
+
+  bool get isSuccess =>
+      status == kSkillImportItemStatusCreated ||
+      status == kSkillImportItemStatusUpdated;
+
+  factory SkillImportItemResult.fromJson(Map<String, dynamic> json) {
+    return SkillImportItemResult(
+      candidateId: _s(json['candidate_id']),
+      slug: _s(json['slug']),
+      skillId: _s(json['skill_id']),
+      scope: _s(json['scope']),
+      status: _s(json['status']),
+      relinked: _i(json['relinked']),
+      reason: _s(json['reason']),
+      warnings: _sList(json['warnings']),
+    );
+  }
+}
+
 class SkillImportCommitResult {
   const SkillImportCommitResult({
     this.ok = false,
@@ -2257,10 +2571,13 @@ class SkillImportCommitResult {
     this.created = 0,
     this.updated = 0,
     this.skipped = 0,
+    this.conflict = 0,
+    this.failed = 0,
     this.relinked = 0,
     this.uploadedBundles = 0,
     this.configVersion = 0,
     this.importedIds = const [],
+    this.items = const [],
     this.warnings = const [],
     this.error = '',
   });
@@ -2270,24 +2587,37 @@ class SkillImportCommitResult {
   final int created;
   final int updated;
   final int skipped;
+  final int conflict;
+  final int failed;
   final int relinked;
   final int uploadedBundles;
   final int configVersion;
   final List<String> importedIds;
+  final List<SkillImportItemResult> items;
   final List<String> warnings;
   final String error;
 
   factory SkillImportCommitResult.fromJson(Map<String, dynamic> json) {
+    final rawItems = json['items'];
     return SkillImportCommitResult(
       ok: _b(json['ok'], true),
       imported: _i(json['imported']),
       created: _i(json['created']),
       updated: _i(json['updated']),
       skipped: _i(json['skipped']),
+      conflict: _i(json['conflict']),
+      failed: _i(json['failed']),
       relinked: _i(json['relinked']),
       uploadedBundles: _i(json['uploaded_bundles']),
       configVersion: _i(json['config_version']),
       importedIds: _sList(json['imported_ids']),
+      items: rawItems is List
+          ? [
+              for (final item in rawItems)
+                if (item is Map)
+                  SkillImportItemResult.fromJson(item.cast<String, dynamic>()),
+            ]
+          : const [],
       warnings: _sList(json['warnings']),
       error: _s(json['error']),
     );

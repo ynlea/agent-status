@@ -8,6 +8,7 @@ import 'package:qingya/theme/qingya_theme.dart';
 import 'package:qingya/ui/pages/home_page.dart';
 import 'package:qingya/ui/pages/request_records_page.dart';
 import 'package:qingya/ui/pages/settings_page.dart';
+import 'package:qingya/ui/widgets/charts/activity_heatmap_card.dart';
 import 'package:qingya/ui/widgets/charts/rhythm_grid_card.dart';
 import 'package:qingya/ui/widgets/charts/usage_trend_chart.dart';
 import 'package:qingya/ui/widgets/common/dashboard_card.dart';
@@ -112,7 +113,7 @@ void main() {
   });
 
   testWidgets(
-      'RhythmGridCard on 360px phone uses preview-then-drill touch interaction and scrolls cleanly',
+      'RhythmGridCard on 360px phone renders circadian dial with preview-then-drill touch interaction',
       (tester) async {
     tester.view.physicalSize = const Size(360, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -144,10 +145,13 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('左右滑动查看全天 · 点选格子预览'), findsOneWidget);
+    expect(find.text('点选星盘或星期预览 · 再次点击下钻'), findsOneWidget);
+    expect(find.text('晨露早起'), findsOneWidget);
+    expect(find.text('晨露'), findsOneWidget);
+    expect(find.text('晴午'), findsOneWidget);
 
     // 1. 首次轻点星期「三」只展示预览条，不误触直接弹抽屉。
-    await tester.tap(find.text('三'));
+    await tester.tap(find.byKey(const ValueKey('rhythm_weekday_2')));
     await tester.pumpAndSettle();
     expect(drilledWeekday, isNull);
     expect(find.textContaining('每周三'), findsOneWidget);
@@ -158,35 +162,106 @@ void main() {
     await tester.pumpAndSettle();
     expect(drilledWeekday, 2);
 
-    // 2. 首次轻点小时「08」仅预览，再次轻点才进入抽屉。
-    await tester.tap(find.text('08'));
+    // 2. 首次轻点「晨露」时段仅预览，再次轻点钻取该时段峰值小时（10:00）。
+    final morningPhase = find.byKey(const ValueKey('rhythm_phase_0'));
+    await tester.tap(morningPhase);
     await tester.pumpAndSettle();
     expect(drilledHour, isNull);
-    expect(find.textContaining('每日 08:00'), findsOneWidget);
+    expect(find.textContaining('晨露 06–11'), findsOneWidget);
 
-    await tester.tap(find.text('08'));
+    await tester.tap(morningPhase);
     await tester.pumpAndSettle();
-    expect(drilledHour, 8);
+    expect(drilledHour, 10);
 
-    // 3. 首次轻点具体格子只预览，再次轻点才进入该时段抽屉。
-    final cellTarget = find.byKey(const ValueKey('rhythm_cell_2_8'));
-    await tester.tap(cellTarget);
+    // 3. 首次轻点昼夜星盘环带仅预览该(星期, 小时)，再次轻点同位置才进入抽屉。
+    final dialFinder = find.byKey(const ValueKey('rhythm_circadian_dial'));
+    final dialRect = tester.getRect(dialFinder);
+    final dialR = dialRect.shortestSide / 2 - 18.0;
+    final midRingOffset = ((dialR - 4.0) + dialR * 0.43) / 2;
+    // 星盘正上方对应 12:00 弧段。
+    final noonRingPoint =
+        Offset(dialRect.center.dx, dialRect.center.dy - midRingOffset);
+
+    await tester.tapAt(noonRingPoint);
     await tester.pumpAndSettle();
     expect(drilledCell, isNull);
-    expect(find.textContaining('周三 08:00'), findsOneWidget);
+    expect(find.textContaining('12:00（晴午）'), findsOneWidget);
 
-    await tester.tap(cellTarget);
+    await tester.tapAt(noonRingPoint);
     await tester.pumpAndSettle();
-    expect(drilledCell, (2, 8));
-
-    // 4. 横向滑动可以顺畅滑到后半天且无溢出。
-    final hScroll = find.byWidgetPredicate(
-      (w) => w is SingleChildScrollView && w.scrollDirection == Axis.horizontal,
-    );
-    expect(hScroll, findsOneWidget);
-    await tester.drag(hScroll, const Offset(-320, 0));
-    await tester.pumpAndSettle();
+    expect(drilledCell, isNotNull);
+    expect(drilledCell!.$2, 12);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'ActivityHeatmapCard renders five-stage sprouts cleanly on 360px phone across presets',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    String dayKey(int ago) {
+      final d = today.subtract(Duration(days: ago));
+      return '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+    }
+
+    final breakdown = UsageBreakdown(
+      from: today.subtract(const Duration(days: 84)),
+      to: today,
+      groupBy: 'day',
+      groups: [
+        UsageBreakdownGroup(
+          key: dayKey(0),
+          metrics: const UsageMetrics(realUsage: 1000000, estimatedCostUsd: 0.5, priced: true),
+        ),
+        UsageBreakdownGroup(
+          key: dayKey(1),
+          metrics: const UsageMetrics(realUsage: 500000, estimatedCostUsd: 0.25, priced: true),
+        ),
+        UsageBreakdownGroup(
+          key: dayKey(2),
+          metrics: const UsageMetrics(realUsage: 200000, estimatedCostUsd: 0.1, priced: true),
+        ),
+        UsageBreakdownGroup(
+          key: dayKey(3),
+          metrics: const UsageMetrics(realUsage: 50000, estimatedCostUsd: 0.03, priced: true),
+        ),
+      ],
+    );
+
+    for (final theme in [
+      QingyaTheme.dark(),
+      QingyaTheme.light(),
+      QingyaTheme.dark(preset: AppColorPreset.warm),
+    ]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: theme,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: ActivityHeatmapCard(
+                data: breakdown,
+                isDesktop: false,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('活跃日历'), findsOneWidget);
+      expect(find.text('活跃 4 天'), findsOneWidget);
+      expect(find.text('连续 4 天'), findsOneWidget);
+      expect(find.text('休眠'), findsOneWidget);
+      expect(find.text('初绽'), findsOneWidget);
+    }
   });
 
   testWidgets('Upgrade progress cards fit cleanly on 360px phone with 1.25x text scale',

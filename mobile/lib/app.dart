@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:animations/animations.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -14,12 +15,15 @@ import 'data/repo/mcp_repository.dart';
 import 'data/repo/skill_repository.dart';
 import 'data/repo/status_repository.dart';
 import 'domain/models.dart';
+import 'theme/qingya_motion.dart';
 import 'theme/qingya_theme.dart';
 import 'ui/desktop/desktop_host.dart';
+import 'ui/pages/agents_page.dart';
 import 'ui/pages/devices_page.dart';
 import 'ui/pages/home_page.dart';
 import 'ui/pages/island_preview_page.dart';
 import 'ui/pages/mcp_gateway_page.dart';
+import 'ui/pages/projects_page.dart';
 import 'ui/pages/quotas_page.dart';
 import 'ui/pages/request_records_page.dart';
 import 'ui/pages/session_detail_page.dart';
@@ -96,6 +100,18 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/mobile-sprout',
         builder: (_, __) => const SproutGardenPage(),
+      ),
+      GoRoute(
+        path: '/mobile-agents',
+        builder: (_, state) => AgentsPage(
+          initialMachineId: state.uri.queryParameters['machine'],
+        ),
+      ),
+      GoRoute(
+        path: '/mobile-projects',
+        builder: (_, state) => ProjectsPage(
+          initialMachineId: state.uri.queryParameters['machine'],
+        ),
       ),
       GoRoute(
         path: '/mobile-gateway',
@@ -247,7 +263,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 9: 技能管理（桌面侧栏分组直达，支持 ?machine=<id>&tab=<library|discover|agents> 深链）
+          // 9: 技能管理（桌面侧栏分组直达，支持 ?machine=<id>&tab=<library|discover> 深链）
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -256,6 +272,30 @@ final routerProvider = Provider<GoRouter>((ref) {
                   initialMachineId: state.uri.queryParameters['machine'],
                   initialTab:
                       parseSkillTabParam(state.uri.queryParameters['tab']),
+                  managedByShell: true,
+                ),
+              ),
+            ],
+          ),
+          // 10: 共用「代理」页（合并 MCP 客户端接入与技能代理接管）
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/agents',
+                builder: (_, state) => AgentsPage(
+                  initialMachineId: state.uri.queryParameters['machine'],
+                  managedByShell: true,
+                ),
+              ),
+            ],
+          ),
+          // 11: 共用「项目」页（合并 MCP 专属工具服务与项目级技能）
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/projects',
+                builder: (_, state) => ProjectsPage(
+                  initialMachineId: state.uri.queryParameters['machine'],
                   managedByShell: true,
                 ),
               ),
@@ -325,6 +365,9 @@ class QingyaApp extends ConsumerWidget {
     final colorPreset = ref.watch(
       settingsProvider.select((s) => s.colorPreset),
     );
+    final reducedMotionPref = ref.watch(
+      settingsProvider.select((s) => s.reducedMotion),
+    );
     return MaterialApp.router(
       title: '轻芽',
       debugShowCheckedModeBanner: false,
@@ -339,6 +382,7 @@ class QingyaApp extends ConsumerWidget {
       routerConfig: router,
       builder: (context, child) {
         final mq = MediaQuery.of(context);
+        final effectiveReduced = mq.disableAnimations || reducedMotionPref;
         final scale = mq.textScaler.scale(14) / 14.0;
         final clamped = scale.clamp(0.9, 1.25);
         final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -353,19 +397,11 @@ class QingyaApp extends ConsumerWidget {
               isDark ? Brightness.light : Brightness.dark,
           systemNavigationBarContrastEnforced: false,
         );
-        final content = AnnotatedRegion<SystemUiOverlayStyle>(
-          value: overlayStyle,
-          child: _MobileNotificationHost(
-            onOpenSessionByIds: (machineId, agent, sessionId) => unawaited(
-              _openSessionByIds(
-                ref,
-                machineId: machineId,
-                agent: agent,
-                sessionId: sessionId,
-              ),
-            ),
-            child: DesktopHost(
-              onOpenSession: (session) => _openSession(ref, session),
+        final content = QingyaMotionScope(
+          reducedMotion: effectiveReduced,
+          child: AnnotatedRegion<SystemUiOverlayStyle>(
+            value: overlayStyle,
+            child: _MobileNotificationHost(
               onOpenSessionByIds: (machineId, agent, sessionId) => unawaited(
                 _openSessionByIds(
                   ref,
@@ -374,19 +410,37 @@ class QingyaApp extends ConsumerWidget {
                   sessionId: sessionId,
                 ),
               ),
-              child: NotificationListener<ScrollNotification>(
-                onNotification: (notification) {
-                  UiInteractionGate.instance.onScrollNotification(notification);
-                  return false;
-                },
-                child: child ?? const SizedBox.shrink(),
+              child: DesktopHost(
+                onOpenSession: (session) => _openSession(ref, session),
+                onOpenSessionByIds: (machineId, agent, sessionId) => unawaited(
+                  _openSessionByIds(
+                    ref,
+                    machineId: machineId,
+                    agent: agent,
+                    sessionId: sessionId,
+                  ),
+                ),
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: (notification) {
+                    UiInteractionGate.instance
+                        .onScrollNotification(notification);
+                    return false;
+                  },
+                  child: child ?? const SizedBox.shrink(),
+                ),
               ),
             ),
           ),
         );
-        if (clamped == scale) return content;
+        final needsMqOverride =
+            clamped != scale || effectiveReduced != mq.disableAnimations;
+        if (!needsMqOverride) return content;
         return MediaQuery(
-          data: mq.copyWith(textScaler: TextScaler.linear(clamped)),
+          data: mq.copyWith(
+            textScaler:
+                clamped == scale ? mq.textScaler : TextScaler.linear(clamped),
+            disableAnimations: effectiveReduced,
+          ),
           child: content,
         );
       },
@@ -478,7 +532,7 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
     super.initState();
     _controller = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 200),
+      duration: QingyaMotion.standard,
       value: 1.0,
     )..addStatusListener((status) {
         if (status == AnimationStatus.completed ||
@@ -495,7 +549,7 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
   void didUpdateWidget(covariant _AnimatedBranchContainer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.currentIndex != widget.currentIndex) {
-      if (MediaQuery.disableAnimationsOf(context)) {
+      if (QingyaMotion.isReduced(context)) {
         _exitingIndex = null;
         _controller.value = 1.0;
         _endTransitionGate();
@@ -523,21 +577,25 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
     return AnimatedBuilder(
       animation: _controller,
       builder: (context, _) {
-        final t = Curves.easeOutCubic.transform(_controller.value.clamp(0.0, 1.0));
+        final value = _controller.value.clamp(0.0, 1.0);
         return Stack(
           fit: StackFit.expand,
           children: [
             for (var i = 0; i < widget.children.length; i++)
-              _buildBranch(i, t: t, wide: wide),
+              _buildBranch(i, progress: value, wide: wide),
           ],
         );
       },
     );
   }
 
-  Widget _buildBranch(int index, {required double t, required bool wide}) {
+  Widget _buildBranch(
+    int index, {
+    required double progress,
+    required bool wide,
+  }) {
     final isCurrent = index == widget.currentIndex;
-    final isExiting = index == _exitingIndex && !isCurrent && t < 1.0;
+    final isExiting = index == _exitingIndex && !isCurrent && progress < 1.0;
     final visible = isCurrent || isExiting;
 
     Widget child = TickerMode(
@@ -548,17 +606,30 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
       ),
     );
 
-    if (visible && t < 1.0) {
-      final opacity = isCurrent ? t : (1.0 - t);
-      child = Opacity(
-        opacity: opacity.clamp(0.0, 1.0),
-        child: isCurrent && !wide
-            ? FractionalTranslation(
-                translation: Offset(0, (1.0 - t) * 0.014),
-                child: child,
-              )
-            : child,
-      );
+    if (visible && progress < 1.0) {
+      if (isCurrent) {
+        child = FadeThroughTransition(
+          animation: _controller,
+          secondaryAnimation: kAlwaysDismissedAnimation,
+          fillColor: Colors.transparent,
+          child: wide
+              ? child
+              : FractionalTranslation(
+                  translation: Offset(
+                    0,
+                    (1.0 - Curves.easeOutCubic.transform(progress)) * 0.010,
+                  ),
+                  child: child,
+                ),
+        );
+      } else if (isExiting) {
+        child = FadeThroughTransition(
+          animation: kAlwaysCompleteAnimation,
+          secondaryAnimation: _controller,
+          fillColor: Colors.transparent,
+          child: child,
+        );
+      }
     }
 
     return Offstage(

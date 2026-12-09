@@ -11,6 +11,8 @@ import '../../../domain/mcp_snippet_parser.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/dashboard_card.dart';
 import '../common/glass_surface.dart';
+import '../common/local_path_picker.dart';
+import '../common/qingya_form_widgets.dart';
 import 'mcp_common_widgets.dart';
 
 /// 桌面端全局网关策略编辑器。
@@ -94,144 +96,115 @@ class _McpSettingsEditorState extends State<_McpSettingsEditor> {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.qingya;
-    return Material(
-      type: MaterialType.transparency,
-      child: SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
+    return QingyaModalScaffold(
+      title: '全局网关运行策略',
+      subtitle: '配置默认监听端口、空闲回收时间与会话运行保护',
+      errorText: _error,
+      confirmLabel: '保存策略',
+      onConfirm: _submit,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            '全局网关运行策略',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: c.textPrimary,
-            ),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: QingyaFormField(
+                  label: '默认服务键名',
+                  controller: _keyCtrl,
+                  hintText: 'qingya',
+                  monospace: true,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: QingyaFormField(
+                  label: '默认回环端口',
+                  controller: _portCtrl,
+                  hintText: '18790',
+                  monospace: true,
+                  keyboardType: TextInputType.number,
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 14),
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: TextField(
-                  controller: _keyCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '默认客户端服务键名',
-                    hintText: 'qingya',
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: TextField(
-                  controller: _portCtrl,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: '默认回环端口',
-                    hintText: '18790',
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
+                child: QingyaFormField(
+                  label: '工具名长度上限',
+                  trailingHint: '16 ~ 64',
                   controller: _budgetCtrl,
+                  hintText: '52',
+                  monospace: true,
                   keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: '工具名长度预算 (16~64)',
-                    hintText: '52',
-                  ),
                 ),
               ),
               const SizedBox(width: 12),
               Expanded(
-                child: TextField(
+                child: QingyaFormField(
+                  label: '升级排空等待（秒）',
+                  trailingHint: '1 ~ 60',
                   controller: _drainCtrl,
+                  hintText: '15',
+                  monospace: true,
                   keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: '升级排空上限（秒）',
-                    hintText: '15',
-                  ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: TextField(
+                child: QingyaFormField(
+                  label: '服务空闲停止（分钟）',
                   controller: _idleStopCtrl,
+                  hintText: '10',
+                  monospace: true,
                   keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: '空闲停止（分钟）',
-                    hintText: '10',
-                  ),
                 ),
               ),
               const SizedBox(width: 12),
               Expanded(
-                child: TextField(
+                child: QingyaFormField(
+                  label: '会话空闲回收（分钟）',
                   controller: _sessionIdleCtrl,
+                  hintText: '30',
+                  monospace: true,
                   keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: '会话空闲回收（分钟）',
-                    hintText: '30',
-                  ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('新接入设备默认启用本地网关', style: TextStyle(fontSize: 13.5)),
+          const SizedBox(height: 16),
+          QingyaSwitchRow(
+            title: '新连接设备默认启用本地网关',
             value: _defaultEnabled,
+            compact: true,
             onChanged: (v) => setState(() => _defaultEnabled = v),
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('前缀缓存保护（冻结活跃会话工具列表）', style: TextStyle(fontSize: 13.5)),
-            subtitle: const Text(
-              '开启后配置变更不打断进行中的提示词缓存，需手动同步才通知客户端',
-              style: TextStyle(fontSize: 11.5),
-            ),
+          const SizedBox(height: 8),
+          QingyaSwitchRow(
+            title: '活跃对话工具列表保护',
+            subtitle: '开启后配置变更不打断进行中的对话缓存，需手动同步才通知客户端',
             value: _freezeTools,
+            compact: true,
             onChanged: (v) => setState(() => _freezeTools = v),
           ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('本机留存脱敏调用明细（支持按需查看与重放）', style: TextStyle(fontSize: 13.5)),
+          const SizedBox(height: 8),
+          QingyaSwitchRow(
+            title: '本机留存脱敏调用明细',
+            subtitle: '支持在调用记录中查看脱敏参数并单次试跑',
             value: _recordPayloads,
+            compact: true,
             onChanged: (v) => setState(() => _recordPayloads = v),
           ),
-          if (_error != null) ...[
-            const SizedBox(height: 8),
-            Text(_error!, style: TextStyle(fontSize: 12, color: c.confirm)),
-          ],
-          const SizedBox(height: 16),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('取消'),
-              ),
-              const SizedBox(width: 8),
-              FilledButton(
-                onPressed: _submit,
-                child: const Text('保存策略'),
-              ),
-            ],
-          ),
         ],
-      ),
       ),
     );
   }
@@ -1950,22 +1923,53 @@ class _InlineGhostPill extends StatelessWidget {
   }
 }
 
-/// 桌面端逻辑项目编辑器。
-Future<MCPProject?> showMcpProjectEditorSheet(
+/// 新建/编辑项目弹窗返回结果（同时包含项目定义与可选的当前设备本地路径映射）。
+class McpProjectEditResult {
+  const McpProjectEditResult({
+    required this.project,
+    this.localPath,
+  });
+
+  final MCPProject project;
+  final String? localPath;
+}
+
+/// 桌面端工作区项目编辑器（一步绑定当前设备项目目录，自动推导项目名称与标识）。
+Future<McpProjectEditResult?> showMcpProjectEditorSheet(
   BuildContext context, {
   MCPProject? initial,
+  String machineId = '',
+  String machineName = '',
+  String initialLocalPath = '',
+  bool canPickLocalDir = false,
 }) {
-  return showQingyaAdaptiveSheet<MCPProject>(
+  return showQingyaAdaptiveSheet<McpProjectEditResult>(
     context: context,
-    desktopMaxWidth: 520,
-    builder: (ctx) => _McpProjectEditor(initial: initial),
+    desktopMaxWidth: 540,
+    builder: (ctx) => _McpProjectEditor(
+      initial: initial,
+      machineId: machineId,
+      machineName: machineName,
+      initialLocalPath: initialLocalPath,
+      canPickLocalDir: canPickLocalDir,
+    ),
   );
 }
 
 class _McpProjectEditor extends StatefulWidget {
-  const _McpProjectEditor({this.initial});
+  const _McpProjectEditor({
+    this.initial,
+    this.machineId = '',
+    this.machineName = '',
+    this.initialLocalPath = '',
+    this.canPickLocalDir = false,
+  });
 
   final MCPProject? initial;
+  final String machineId;
+  final String machineName;
+  final String initialLocalPath;
+  final bool canPickLocalDir;
 
   @override
   State<_McpProjectEditor> createState() => _McpProjectEditorState();
@@ -1974,20 +1978,34 @@ class _McpProjectEditor extends StatefulWidget {
 class _McpProjectEditorState extends State<_McpProjectEditor> {
   late final _idCtrl = TextEditingController(text: widget.initial?.id ?? '');
   late final _nameCtrl = TextEditingController(text: widget.initial?.name ?? '');
-  late final _descCtrl = TextEditingController(text: widget.initial?.description ?? '');
-  late final _noteCtrl = TextEditingController(text: widget.initial?.note ?? '');
+  late final _pathCtrl = TextEditingController(text: widget.initialLocalPath);
+  late final _descCtrl =
+      TextEditingController(text: widget.initial?.description ?? '');
+  late final _noteCtrl =
+      TextEditingController(text: widget.initial?.note ?? '');
   late final _colorCtrl = TextEditingController(
-    text: widget.initial?.color.isNotEmpty == true ? widget.initial!.color : '#159A6E',
+    text: widget.initial?.color.isNotEmpty == true
+        ? widget.initial!.color
+        : '#159A6E',
   );
   late final _disabledCtrl = TextEditingController(
     text: (widget.initial?.disabledTools ?? const []).join(', '),
   );
+  bool _idTouched = false;
+  bool _nameTouched = false;
+  late bool _advancedExpanded = widget.initial != null &&
+      ((widget.initial?.description.isNotEmpty ?? false) ||
+          (widget.initial?.note.isNotEmpty ?? false) ||
+          (widget.initial?.disabledTools.isNotEmpty ?? false));
   String? _error;
+
+  bool get _hasMachineScope => widget.machineId.trim().isNotEmpty;
 
   @override
   void dispose() {
     _idCtrl.dispose();
     _nameCtrl.dispose();
+    _pathCtrl.dispose();
     _descCtrl.dispose();
     _noteCtrl.dispose();
     _colorCtrl.dispose();
@@ -1995,29 +2013,93 @@ class _McpProjectEditorState extends State<_McpProjectEditor> {
     super.dispose();
   }
 
+  String _slugify(String raw) {
+    final slug = raw
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9_-]+'), '-')
+        .replaceAll(RegExp(r'-{2,}'), '-')
+        .replaceAll(RegExp(r'^[-_]+|[-_]+$'), '');
+    return slug;
+  }
+
+  void _syncDerivedFromFolder(String rawPath) {
+    final norm = rawPath.trim().replaceAll(r'\', '/');
+    final parts = norm.split('/').where((s) => s.trim().isNotEmpty).toList();
+    if (parts.isEmpty) return;
+    final folderName = parts.last.trim();
+    if (folderName.isEmpty) return;
+    if (widget.initial == null &&
+        (!_nameTouched || _nameCtrl.text.trim().isEmpty)) {
+      _nameCtrl.text = folderName;
+    }
+    if (widget.initial == null && !_idTouched) {
+      final slug = _slugify(folderName);
+      if (slug.isNotEmpty) {
+        _idCtrl.text = slug;
+      }
+    }
+  }
+
+  void _onNameChanged(String value) {
+    _nameTouched = true;
+    if (widget.initial == null && !_idTouched) {
+      final slug = _slugify(value);
+      if (slug.isNotEmpty) {
+        _idCtrl.text = slug;
+      }
+    }
+    if (_error != null) setState(() => _error = null);
+  }
+
+  Future<void> _pickFolder() async {
+    final picked = await pickLocalDirectory(dialogTitle: '选择项目所在目录');
+    if (!mounted || picked == null || picked.isEmpty) return;
+    setState(() {
+      _pathCtrl.text = picked;
+      _error = null;
+      _syncDerivedFromFolder(picked);
+    });
+  }
+
   void _submit() {
-    final id = _idCtrl.text.trim().toLowerCase();
+    final name = _nameCtrl.text.trim();
+    if (name.isEmpty) {
+      setState(() => _error = '请填写项目名称（或选择项目目录自动带出）');
+      return;
+    }
+    var id = _idCtrl.text.trim().toLowerCase();
+    if (id.isEmpty && widget.initial == null) {
+      id = _slugify(name);
+      if (id.isEmpty) {
+        id = 'proj-${DateTime.now().millisecondsSinceEpoch % 100000}';
+      }
+      _idCtrl.text = id;
+    }
     if (!validMcpSlug(id)) {
-      setState(() => _error = '项目 ID 需以小写字母或数字开头，仅支持 a-z、0-9、-、_');
+      setState(() {
+        _advancedExpanded = true;
+        _error = '项目标识需以小写字母或数字开头，仅支持 a-z、0-9、-、_';
+      });
       return;
     }
-    if (_nameCtrl.text.trim().isEmpty) {
-      setState(() => _error = '请填写项目名称');
-      return;
-    }
+    final project = MCPProject(
+      id: id,
+      name: name,
+      description: _descCtrl.text.trim(),
+      note: _noteCtrl.text.trim(),
+      color: _colorCtrl.text.trim(),
+      disabledTools: _disabledCtrl.text
+          .split(',')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList(),
+      upstreams: widget.initial?.upstreams ?? const [],
+    );
     Navigator.of(context).pop(
-      MCPProject(
-        id: id,
-        name: _nameCtrl.text.trim(),
-        description: _descCtrl.text.trim(),
-        note: _noteCtrl.text.trim(),
-        color: _colorCtrl.text.trim(),
-        disabledTools: _disabledCtrl.text
-            .split(',')
-            .map((e) => e.trim())
-            .where((e) => e.isNotEmpty)
-            .toList(),
-        upstreams: widget.initial?.upstreams ?? const [],
+      McpProjectEditResult(
+        project: project,
+        localPath: _hasMachineScope ? _pathCtrl.text.trim() : null,
       ),
     );
   }
@@ -2035,181 +2117,145 @@ class _McpProjectEditorState extends State<_McpProjectEditor> {
       '#C95A85',
     ];
     final currentHex = _colorCtrl.text.trim().toUpperCase();
-    return Material(
-      type: MaterialType.transparency,
+    final advSummary = [
+      if (_idCtrl.text.trim().isNotEmpty) '标识 ${_idCtrl.text.trim()}',
+      if (_disabledCtrl.text.trim().isNotEmpty) '已设禁用工具',
+      if (_descCtrl.text.trim().isNotEmpty || _noteCtrl.text.trim().isNotEmpty)
+        '已填说明',
+    ].join(' · ');
+
+    return QingyaModalScaffold(
+      title: isNew ? '新建项目' : '编辑项目',
+      subtitle: '绑定代码仓库目录后，可按项目隔离管理专属工具服务与项目级技能',
+      errorText: _error,
+      confirmLabel: isNew ? '创建项目' : '保存修改',
+      onConfirm: _submit,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 12, 12),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        isNew ? '新建项目' : '编辑项目',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: c.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '把指定代码仓库的专属工具收口到同一分组',
-                        style: TextStyle(fontSize: 12, color: c.textTertiary),
-                      ),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  tooltip: '关闭',
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: const Icon(Icons.close_rounded, size: 19),
-                ),
-              ],
+          if (_hasMachineScope) ...[
+            QingyaFormField(
+              label: widget.machineName.trim().isNotEmpty
+                  ? '项目目录（${widget.machineName.trim()}）'
+                  : '当前设备项目目录',
+              trailingHint: '选填，留空可稍后映射',
+              controller: _pathCtrl,
+              hintText: '/home/user/projects/demo 或 D:\\code\\demo',
+              monospace: true,
+              onChanged: (v) {
+                _syncDerivedFromFolder(v);
+                if (_error != null) setState(() => _error = null);
+              },
+              trailingButton: widget.canPickLocalDir
+                  ? McpSoftActionButton(
+                      label: '浏览…',
+                      icon: Icons.folder_open_rounded,
+                      compact: true,
+                      onTap: () => unawaited(_pickFolder()),
+                    )
+                  : null,
             ),
+            const SizedBox(height: 14),
+          ],
+          QingyaFormField(
+            label: '项目名称',
+            controller: _nameCtrl,
+            hintText: '如 轻芽工作台',
+            onChanged: _onNameChanged,
           ),
-          Divider(height: 1, color: c.divider),
-          Flexible(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _nameCtrl,
-                          decoration: const InputDecoration(
-                            labelText: '项目名称',
-                            hintText: 'Qingya 轻芽',
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: TextField(
-                          controller: _idCtrl,
-                          enabled: isNew,
-                          style: qingyaMonoStyle(
-                            size: 13,
-                            color: isNew ? c.textPrimary : c.textTertiary,
-                            tabular: false,
-                          ),
-                          decoration: const InputDecoration(
-                            labelText: '项目标识',
-                            hintText: 'agent-status',
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: _descCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '项目描述（供路由识别匹配，可选）',
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: _noteCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '备注说明（仅界面展示，可选）',
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Text(
-                        '标识色',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
-                          color: c.textSecondary,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            for (final hex in presetColors)
-                              InkWell(
-                                borderRadius:
-                                    BorderRadius.circular(QingyaRadius.pill),
-                                onTap: () =>
-                                    setState(() => _colorCtrl.text = hex),
-                                child: Container(
-                                  width: 24,
-                                  height: 24,
-                                  alignment: Alignment.center,
-                                  decoration: BoxDecoration(
-                                    color: parseMcpHexColor(hex),
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: currentHex == hex
-                                          ? c.textPrimary
-                                          : Colors.transparent,
-                                      width: 2,
-                                    ),
-                                  ),
-                                  child: currentHex == hex
-                                      ? const Icon(
-                                          Icons.check_rounded,
-                                          size: 13,
-                                          color: Colors.white,
-                                        )
-                                      : null,
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _disabledCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '该项目禁用的工具（逗号分隔，可选）',
-                    ),
-                  ),
-                  if (_error != null) ...[
-                    const SizedBox(height: 10),
-                    Text(
-                      _error!,
-                      style: TextStyle(fontSize: 12, color: c.confirm),
-                    ),
-                  ],
-                ],
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Text(
+                '标识色',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                  color: c.textSecondary,
+                ),
               ),
-            ),
-          ),
-          Divider(height: 1, color: c.divider),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 14),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                McpSoftActionButton(
-                  label: '取消',
-                  compact: true,
-                  onTap: () => Navigator.of(context).pop(),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    for (final hex in presetColors)
+                      InkWell(
+                        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                        onTap: () => setState(() => _colorCtrl.text = hex),
+                        child: Container(
+                          width: 22,
+                          height: 22,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: parseMcpHexColor(hex),
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: currentHex == hex
+                                  ? c.textPrimary
+                                  : Colors.transparent,
+                              width: 1.8,
+                            ),
+                          ),
+                          child: currentHex == hex
+                              ? const Icon(
+                                  Icons.check_rounded,
+                                  size: 12,
+                                  color: Colors.white,
+                                )
+                              : null,
+                        ),
+                      ),
+                  ],
                 ),
-                const SizedBox(width: 8),
-                McpSoftActionButton(
-                  label: '保存项目',
-                  primary: true,
-                  compact: true,
-                  onTap: _submit,
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          QingyaFormAdvancedSection(
+            title: '高级选项',
+            summary: advSummary.isEmpty ? '项目标识 · 路由描述 · 禁用工具' : advSummary,
+            expanded: _advancedExpanded,
+            onToggle: () =>
+                setState(() => _advancedExpanded = !_advancedExpanded),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                QingyaFormField(
+                  label: '项目标识',
+                  trailingHint: isNew ? '自动生成，可手动调整' : '创建后不可修改',
+                  controller: _idCtrl,
+                  enabled: isNew,
+                  hintText: 'agent-status',
+                  monospace: true,
+                  onChanged: (_) {
+                    _idTouched = true;
+                    if (_error != null) setState(() => _error = null);
+                  },
+                ),
+                const SizedBox(height: 12),
+                QingyaFormField(
+                  label: '路由匹配描述',
+                  trailingHint: '选填，供编码代理按语义识别项目',
+                  controller: _descCtrl,
+                  hintText: '如 轻芽跨端状态与网关服务端仓库',
+                ),
+                const SizedBox(height: 12),
+                QingyaFormField(
+                  label: '备注说明',
+                  trailingHint: '选填，仅界面展示',
+                  controller: _noteCtrl,
+                  hintText: '补充说明',
+                ),
+                const SizedBox(height: 12),
+                QingyaFormField(
+                  label: '该项目禁用的工具',
+                  trailingHint: '逗号分隔，选填',
+                  controller: _disabledCtrl,
+                  hintText: '如 github__delete_repo',
+                  monospace: true,
                 ),
               ],
             ),
@@ -2220,7 +2266,7 @@ class _McpProjectEditorState extends State<_McpProjectEditor> {
   }
 }
 
-/// 桌面端加密密钥新建/轮换弹层（只写明文，服务端立即 AES-256-GCM 加密存储，列表永不回显明文）。
+/// 桌面端加密密钥新建/轮换弹层（只写明文，服务端立即加密存储，列表永不回显明文）。
 Future<({String name, MCPSecretUpsertRequest req})?> showMcpSecretEditorSheet(
   BuildContext context, {
   MCPSecretMeta? existing,
@@ -2245,7 +2291,8 @@ class _McpSecretEditor extends StatefulWidget {
 
 class _McpSecretEditorState extends State<_McpSecretEditor> {
   late final _nameCtrl = TextEditingController(text: widget.existing?.name ?? '');
-  late final _descCtrl = TextEditingController(text: widget.existing?.description ?? '');
+  late final _descCtrl =
+      TextEditingController(text: widget.existing?.description ?? '');
   final _valueCtrl = TextEditingController();
   late String _scope = widget.existing?.scope ?? kMCPScopeGlobal;
   bool _obscure = true;
@@ -2281,95 +2328,70 @@ class _McpSecretEditorState extends State<_McpSecretEditor> {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.qingya;
     final isNew = widget.existing == null;
-    final scopeItems = <DropdownMenuItem<String>>[
-      const DropdownMenuItem(value: kMCPScopeGlobal, child: Text('全局共享 (global)')),
-      for (final m in widget.machines)
-        DropdownMenuItem(
-          value: 'machine:${m.machineId}',
-          child: Text('仅限设备：${m.machineName}'),
-        ),
+    final scopeOptions = <(String, String)>[
+      const (kMCPScopeGlobal, '全设备共享'),
+      for (final m in widget.machines) ('machine:${m.machineId}', '仅 ${m.machineName}'),
     ];
-    if (!scopeItems.any((e) => e.value == _scope)) {
-      scopeItems.add(DropdownMenuItem(value: _scope, child: Text(_scope)));
+    if (!scopeOptions.any((e) => e.$1 == _scope)) {
+      scopeOptions.add((_scope, _scope));
     }
-    return Material(
-      type: MaterialType.transparency,
-      child: SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
+
+    return QingyaModalScaffold(
+      title: isNew ? '新建加密密钥' : '更新密钥值 · ${widget.existing!.name}',
+      subtitle: '密钥值保存后立即加密存储，界面不回显明文；服务配置中可通过 \${secret:NAME} 引用',
+      errorText: _error,
+      confirmLabel: '加密保存',
+      onConfirm: _submit,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            isNew ? '新建加密密钥' : '更新密钥值 · ${widget.existing!.name}',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: c.textPrimary,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            '密钥值将立即使用 AES-256-GCM 加密存储，保存后管理端仅展示脱敏提示，绝不回显明文。模板中可通过 \${secret:NAME} 引用。',
-            style: TextStyle(fontSize: 12, color: c.textSecondary, height: 1.45),
-          ),
-          const SizedBox(height: 14),
-          TextField(
+          QingyaFormField(
+            label: '密钥名称',
             controller: _nameCtrl,
             enabled: isNew,
-            decoration: const InputDecoration(
-              labelText: '密钥名称',
-              hintText: 'CONTEXT7_API_KEY',
-            ),
+            hintText: 'CONTEXT7_API_KEY',
+            monospace: true,
+            onChanged: (_) {
+              if (_error != null) setState(() => _error = null);
+            },
           ),
-          const SizedBox(height: 10),
-          DropdownButtonFormField<String>(
-            isExpanded: true,
-            initialValue: _scope,
-            decoration: const InputDecoration(labelText: '生效作用域'),
-            items: scopeItems,
-            onChanged: isNew ? (v) => setState(() => _scope = v ?? kMCPScopeGlobal) : null,
+          const SizedBox(height: 14),
+          QingyaOptionPills<String>(
+            label: '生效范围',
+            value: _scope,
+            options: scopeOptions,
+            onChanged: (v) {
+              if (isNew) setState(() => _scope = v);
+            },
           ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _descCtrl,
-            decoration: const InputDecoration(labelText: '用途说明（可选）'),
-          ),
-          const SizedBox(height: 10),
-          TextField(
+          const SizedBox(height: 14),
+          QingyaFormField(
+            label: isNew ? '密钥明文' : '新的密钥明文',
+            trailingHint: isNew ? null : '将覆盖旧值',
             controller: _valueCtrl,
             obscureText: _obscure,
-            decoration: InputDecoration(
-              labelText: isNew ? '密钥明文' : '新的密钥明文（覆盖旧值）',
-              suffixIcon: IconButton(
-                onPressed: () => setState(() => _obscure = !_obscure),
-                icon: Icon(
-                  _obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined,
-                  size: 18,
-                ),
-              ),
+            monospace: true,
+            onChanged: (_) {
+              if (_error != null) setState(() => _error = null);
+            },
+            labelTrailing: QingyaInlineGhostPill(
+              label: _obscure ? '显示' : '隐藏',
+              icon: _obscure
+                  ? Icons.visibility_outlined
+                  : Icons.visibility_off_outlined,
+              onTap: () => setState(() => _obscure = !_obscure),
             ),
           ),
-          if (_error != null) ...[
-            const SizedBox(height: 8),
-            Text(_error!, style: TextStyle(fontSize: 12, color: c.confirm)),
-          ],
-          const SizedBox(height: 16),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('取消'),
-              ),
-              const SizedBox(width: 8),
-              FilledButton(onPressed: _submit, child: const Text('加密保存')),
-            ],
+          const SizedBox(height: 14),
+          QingyaFormField(
+            label: '用途说明',
+            trailingHint: '选填',
+            controller: _descCtrl,
+            hintText: '如 文档检索接口密钥',
           ),
         ],
-      ),
       ),
     );
   }
@@ -2382,7 +2404,7 @@ Future<MCPEntryTokenUpsertRequest?> showMcpTokenEditorSheet(
 }) {
   return showQingyaAdaptiveSheet<MCPEntryTokenUpsertRequest>(
     context: context,
-    desktopMaxWidth: 480,
+    desktopMaxWidth: 520,
     builder: (ctx) => _McpTokenEditor(machines: machines),
   );
 }
@@ -2424,73 +2446,48 @@ class _McpTokenEditorState extends State<_McpTokenEditor> {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.qingya;
-    return Material(
-      type: MaterialType.transparency,
-      child: SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
+    final clientOptions = <(String, String)>[
+      const ('', '不限制（通用）'),
+      for (final id in kMCPPresetClientIds) (id, mcpClientDisplayName(id)),
+    ];
+    final machineOptions = <(String, String)>[
+      const ('', '全部设备通用'),
+      for (final m in widget.machines) (m.machineId, m.machineName),
+    ];
+
+    return QingyaModalScaffold(
+      title: '新建网关入口令牌',
+      subtitle: '可按编码代理类型或设备单独签发访问令牌',
+      errorText: _error,
+      confirmLabel: '生成令牌',
+      onConfirm: _submit,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            '新建网关入口令牌',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: c.textPrimary,
-            ),
+          QingyaFormField(
+            label: '令牌名称',
+            controller: _nameCtrl,
+            hintText: '如 Claude Code 专用',
+            onChanged: (_) {
+              if (_error != null) setState(() => _error = null);
+            },
           ),
           const SizedBox(height: 14),
-          TextField(
-            controller: _nameCtrl,
-            decoration: const InputDecoration(
-              labelText: '令牌名称',
-              hintText: 'Claude Code 专用',
-            ),
+          QingyaOptionPills<String>(
+            label: '绑定代理类型（选填）',
+            value: _clientKind,
+            options: clientOptions,
+            onChanged: (v) => setState(() => _clientKind = v),
           ),
-          const SizedBox(height: 10),
-          DropdownButtonFormField<String>(
-            isExpanded: true,
-            initialValue: _clientKind,
-            decoration: const InputDecoration(labelText: '绑定客户端类型（用于客户端级工具覆写）'),
-            items: [
-              const DropdownMenuItem(value: '', child: Text('不限制（通用）')),
-              for (final id in kMCPPresetClientIds)
-                DropdownMenuItem(value: id, child: Text(mcpClientDisplayName(id))),
-            ],
-            onChanged: (v) => setState(() => _clientKind = v ?? ''),
-          ),
-          const SizedBox(height: 10),
-          DropdownButtonFormField<String>(
-            isExpanded: true,
-            initialValue: _machineId,
-            decoration: const InputDecoration(labelText: '限定生效设备（可选）'),
-            items: [
-              const DropdownMenuItem(value: '', child: Text('全部设备通用')),
-              for (final m in widget.machines)
-                DropdownMenuItem(value: m.machineId, child: Text(m.machineName)),
-            ],
-            onChanged: (v) => setState(() => _machineId = v ?? ''),
-          ),
-          if (_error != null) ...[
-            const SizedBox(height: 8),
-            Text(_error!, style: TextStyle(fontSize: 12, color: c.confirm)),
-          ],
-          const SizedBox(height: 16),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('取消'),
-              ),
-              const SizedBox(width: 8),
-              FilledButton(onPressed: _submit, child: const Text('生成令牌')),
-            ],
+          const SizedBox(height: 14),
+          QingyaOptionPills<String>(
+            label: '限定生效设备（选填）',
+            value: _machineId,
+            options: machineOptions,
+            onChanged: (v) => setState(() => _machineId = v),
           ),
         ],
-      ),
       ),
     );
   }
@@ -2502,54 +2499,38 @@ Future<void> showMcpTokenOnceDialog(
   required MCPEntryToken token,
   String title = '入口令牌已生成',
 }) {
-  return showDialog<void>(
+  return showQingyaAdaptiveSheet<void>(
     context: context,
+    desktopMaxWidth: 460,
     builder: (ctx) {
       final c = ctx.qingya;
-      return AlertDialog(
-        title: Text(title),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              '请立即复制并妥善保存该令牌（列表页默认仅展示末四位脱敏后缀）：',
-              style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+      return QingyaModalScaffold(
+        title: title,
+        subtitle: '请复制并妥善保存该令牌，列表页仅显示末尾四位提示',
+        cancelLabel: '关闭',
+        confirmLabel: '复制令牌',
+        confirmIcon: Icons.copy_rounded,
+        onConfirm: () {
+          copyMcpText(ctx, '入口令牌', token.token);
+          Navigator.of(ctx).pop();
+        },
+        child: Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: c.surfaceSubtle,
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            border: Border.all(color: c.hairline),
+          ),
+          child: SelectableText(
+            token.token.isNotEmpty ? token.token : token.tokenSuffix,
+            style: qingyaMonoStyle(
+              size: 12.5,
+              weight: FontWeight.w600,
+              color: c.textPrimary,
+              tabular: false,
             ),
-            const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: c.surfaceSubtle,
-                borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                border: Border.all(color: c.hairline),
-              ),
-              child: SelectableText(
-                token.token.isNotEmpty ? token.token : token.tokenSuffix,
-                style: qingyaMonoStyle(
-                  size: 12.5,
-                  weight: FontWeight.w600,
-                  color: c.textPrimary,
-                  tabular: false,
-                ),
-              ),
-            ),
-          ],
+          ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('关闭'),
-          ),
-          FilledButton.icon(
-            onPressed: () {
-              copyMcpText(ctx, '入口令牌', token.token);
-              Navigator.of(ctx).pop();
-            },
-            icon: const Icon(Icons.copy_rounded, size: 15),
-            label: const Text('复制令牌'),
-          ),
-        ],
       );
     },
   );
@@ -2564,7 +2545,7 @@ Future<MCPDeviceOverride?> showMcpDeviceOverrideEditorSheet(
 }) {
   return showQingyaAdaptiveSheet<MCPDeviceOverride>(
     context: context,
-    desktopMaxWidth: 580,
+    desktopMaxWidth: 560,
     builder: (ctx) => _McpDeviceOverrideEditor(
       machineName: machineName,
       initial: initial,
@@ -2633,101 +2614,72 @@ class _McpDeviceOverrideEditorState extends State<_McpDeviceOverrideEditor> {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.qingya;
-    final projectHints = widget.projects.map((p) => '${p.id}=/path/to/${p.id}').join('\n');
-    return Material(
-      type: MaterialType.transparency,
-      child: SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
+    final projectHints =
+        widget.projects.map((p) => '${p.id}=/path/to/${p.id}').join('\n');
+    return QingyaModalScaffold(
+      title: '单机网关设置 · ${widget.machineName}',
+      subtitle: '保存后自动下发至该设备，网关仅监听本机回环地址',
+      errorText: _error,
+      confirmLabel: '保存设置',
+      onConfirm: _submit,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            '编辑单机覆写 · ${widget.machineName}',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: c.textPrimary,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            '保存后自动通过中心服务下发至该设备（含无界面 Linux 服务器），网关仅绑定本机回环地址。',
-            style: TextStyle(fontSize: 12, color: c.textSecondary),
+          QingyaOptionPills<String>(
+            label: '监听回环地址',
+            value: _host == '::1' ? '::1' : '127.0.0.1',
+            options: const [
+              ('127.0.0.1', '127.0.0.1 (IPv4)'),
+              ('::1', '::1 (IPv6)'),
+            ],
+            onChanged: (v) => setState(() => _host = v),
           ),
           const SizedBox(height: 14),
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: DropdownButtonFormField<String>(
-                  isExpanded: true,
-                  initialValue: _host == '::1' ? '::1' : '127.0.0.1',
-                  decoration: const InputDecoration(labelText: '监听回环地址'),
-                  items: const [
-                    DropdownMenuItem(value: '127.0.0.1', child: Text('127.0.0.1 (IPv4)')),
-                    DropdownMenuItem(value: '::1', child: Text('::1 (IPv6)')),
-                  ],
-                  onChanged: (v) {
-                    if (v != null) setState(() => _host = v);
-                  },
+                child: QingyaFormField(
+                  label: '监听端口覆写',
+                  trailingHint: '选填',
+                  controller: _portCtrl,
+                  hintText: '默认 18790',
+                  monospace: true,
+                  keyboardType: TextInputType.number,
                 ),
               ),
               const SizedBox(width: 12),
               Expanded(
-                child: TextField(
-                  controller: _portCtrl,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: '监听端口覆写（可选）',
-                    hintText: '留空继承默认 18790',
-                  ),
+                child: QingyaFormField(
+                  label: '服务键名覆写',
+                  trailingHint: '选填',
+                  controller: _keyCtrl,
+                  hintText: '默认 qingya',
+                  monospace: true,
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _keyCtrl,
-            decoration: const InputDecoration(
-              labelText: '客户端服务键名覆写（可选）',
-              hintText: '留空继承全局默认 qingya',
-            ),
-          ),
-          const SizedBox(height: 10),
-          TextField(
+          const SizedBox(height: 14),
+          QingyaFormField(
+            label: '本机项目目录映射',
+            trailingHint: '每行 project_id=路径',
             controller: _rootsCtrl,
             maxLines: 5,
-            style: qingyaMonoStyle(size: 12, color: c.textPrimary),
-            decoration: InputDecoration(
-              labelText: '本机项目工作区路径映射（每行 project_id=本机绝对路径）',
-              hintText: projectHints.isEmpty ? 'agent-status=/home/user/agent-status' : projectHints,
-            ),
-          ),
-          if (_error != null) ...[
-            const SizedBox(height: 8),
-            Text(_error!, style: TextStyle(fontSize: 12, color: c.confirm)),
-          ],
-          const SizedBox(height: 16),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('取消'),
-              ),
-              const SizedBox(width: 8),
-              FilledButton(onPressed: _submit, child: const Text('保存单机覆写')),
-            ],
+            minLines: 3,
+            monospace: true,
+            hintText: projectHints.isEmpty
+                ? 'agent-status=/home/user/agent-status'
+                : projectHints,
           ),
         ],
-      ),
       ),
     );
   }
 }
 
-/// 桌面端单机对指定全局/项目模板的字段级覆写编辑器（command / args / cwd / url / env / headers / 启用态）。
+/// 桌面端单机对指定全局/项目模板的字段级覆写编辑器。
 Future<({String serviceId, MCPUpstreamOverride? override})?>
     showMcpUpstreamOverrideEditorSheet(
   BuildContext context, {
@@ -2845,127 +2797,126 @@ class _McpUpstreamOverrideEditorState
 
   @override
   Widget build(BuildContext context) {
-    final c = context.qingya;
-    final items = [
-      for (final u in widget.baseTemplates)
-        DropdownMenuItem(
-          value: u.serviceId,
-          child: Text('${u.displayTitle} (${u.serviceId})'),
-        ),
+    final serviceOptions = [
+      for (final u in widget.baseTemplates) (u.serviceId, u.displayTitle),
     ];
-    return Material(
-      type: MaterialType.transparency,
-      child: SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
+    final stateVal = _enabledOverride == null
+        ? 'inherit'
+        : (_enabledOverride! ? 'on' : 'off');
+
+    return QingyaModalScaffold(
+      title: '单机服务参数覆写 · ${widget.machineName}',
+      subtitle: '留空字段自动继承原服务设置，仅填写需要在当前设备上单独调整的项',
+      confirmLabel: '保存覆写',
+      onConfirm: _submit,
+      footerLeading: widget.existingOverrides.containsKey(_serviceId)
+          ? Align(
+              alignment: Alignment.centerLeft,
+              child: McpSoftActionButton(
+                label: '清除覆写',
+                danger: true,
+                compact: true,
+                onTap: () => Navigator.of(context).pop((
+                  serviceId: _serviceId,
+                  override: null,
+                )),
+              ),
+            )
+          : null,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            '单机模板字段覆写 · ${widget.machineName}',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: c.textPrimary,
+          if (serviceOptions.isNotEmpty) ...[
+            QingyaOptionPills<String>(
+              label: '目标工具服务',
+              value: serviceOptions.any((e) => e.$1 == _serviceId)
+                  ? _serviceId
+                  : serviceOptions.first.$1,
+              options: serviceOptions,
+              onChanged: (v) => setState(() {
+                _serviceId = v;
+                _loadForService(v);
+              }),
             ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            '留空字段将继承全局/项目模板默认值；仅填写需在 ${widget.machineName} 上差异化调整的路径、命令或环境变量。',
-            style: TextStyle(fontSize: 12, color: c.textSecondary),
-          ),
-          const SizedBox(height: 14),
-          if (items.isNotEmpty)
-            DropdownButtonFormField<String>(
-              isExpanded: true,
-              initialValue:
-                  items.any((e) => e.value == _serviceId) ? _serviceId : items.first.value,
-              decoration: const InputDecoration(labelText: '目标模板服务'),
-              items: items,
-              onChanged: (v) {
-                if (v == null) return;
-                setState(() {
-                  _serviceId = v;
-                  _loadForService(v);
-                });
-              },
-            ),
-          const SizedBox(height: 10),
-          DropdownButtonFormField<String>(
-            isExpanded: true,
-            initialValue: _enabledOverride == null
-                ? 'inherit'
-                : (_enabledOverride! ? 'on' : 'off'),
-            decoration: const InputDecoration(labelText: '本机启停状态'),
-            items: const [
-              DropdownMenuItem(value: 'inherit', child: Text('继承模板设置')),
-              DropdownMenuItem(value: 'on', child: Text('在本机强制启用')),
-              DropdownMenuItem(value: 'off', child: Text('在本机禁用')),
+            const SizedBox(height: 14),
+          ],
+          QingyaOptionPills<String>(
+            label: '本机启停状态',
+            value: stateVal,
+            options: const [
+              ('inherit', '继承默认设置'),
+              ('on', '在本机启用'),
+              ('off', '在本机停用'),
             ],
             onChanged: (v) => setState(() {
               _enabledOverride = v == 'on' ? true : (v == 'off' ? false : null);
             }),
           ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _cmdCtrl,
-            decoration: const InputDecoration(labelText: '启动命令覆写（可选）'),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _argsCtrl,
-            decoration: const InputDecoration(labelText: '启动参数覆写（空格分隔，可选）'),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _cwdCtrl,
-            decoration: const InputDecoration(labelText: '工作目录覆写（可选）'),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _urlCtrl,
-            decoration: const InputDecoration(labelText: '端点 URL 覆写（可选）'),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _envCtrl,
-            maxLines: 3,
-            style: qingyaMonoStyle(size: 12, color: c.textPrimary),
-            decoration: const InputDecoration(
-              labelText: '额外/覆盖环境变量（KEY=VALUE，支持 \${secret:NAME}）',
-            ),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _headersCtrl,
-            maxLines: 2,
-            style: qingyaMonoStyle(size: 12, color: c.textPrimary),
-            decoration: const InputDecoration(
-              labelText: '额外/覆盖请求头（KEY=VALUE）',
-            ),
-          ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 14),
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (widget.existingOverrides.containsKey(_serviceId))
-                TextButton(
-                  onPressed: () => Navigator.of(context).pop((
-                    serviceId: _serviceId,
-                    override: null,
-                  )),
-                  child: Text('清除此项覆写', style: TextStyle(color: c.confirm)),
+              Expanded(
+                child: QingyaFormField(
+                  label: '启动命令覆写',
+                  trailingHint: '选填',
+                  controller: _cmdCtrl,
+                  monospace: true,
                 ),
-              const Spacer(),
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('取消'),
               ),
-              const SizedBox(width: 8),
-              FilledButton(onPressed: _submit, child: const Text('保存字段覆写')),
+              const SizedBox(width: 12),
+              Expanded(
+                child: QingyaFormField(
+                  label: '启动参数覆写',
+                  trailingHint: '空格分隔',
+                  controller: _argsCtrl,
+                  monospace: true,
+                ),
+              ),
             ],
           ),
+          const SizedBox(height: 12),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: QingyaFormField(
+                  label: '工作目录覆写',
+                  trailingHint: '选填',
+                  controller: _cwdCtrl,
+                  monospace: true,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: QingyaFormField(
+                  label: '远程地址覆写',
+                  trailingHint: '选填',
+                  controller: _urlCtrl,
+                  monospace: true,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          QingyaFormField(
+            label: '额外或覆盖环境变量',
+            trailingHint: '每行 KEY=VALUE，支持 \${secret:NAME}',
+            controller: _envCtrl,
+            maxLines: 3,
+            minLines: 2,
+            monospace: true,
+          ),
+          const SizedBox(height: 12),
+          QingyaFormField(
+            label: '额外或覆盖请求头',
+            trailingHint: '每行 KEY=VALUE',
+            controller: _headersCtrl,
+            maxLines: 2,
+            monospace: true,
+          ),
         ],
-      ),
       ),
     );
   }
@@ -3055,111 +3006,85 @@ class _McpServiceLogsBodyState extends ConsumerState<_McpServiceLogsBody> {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 14, 12, 10),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '服务运行日志（已脱敏）',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: c.textPrimary,
-                      ),
-                    ),
-                    Text(
-                      widget.serviceId,
-                      style: qingyaMonoStyle(size: 11.5, color: c.textTertiary),
-                    ),
-                  ],
-                ),
-              ),
-              IconButton(
-                tooltip: '刷新',
-                onPressed: _load,
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-              ),
-              IconButton(
-                tooltip: '清空日志',
-                onPressed: _clear,
-                icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-              ),
-              IconButton(
-                onPressed: () => Navigator.of(context).pop(),
-                icon: const Icon(Icons.close_rounded, size: 18),
-              ),
-            ],
+    return QingyaModalScaffold(
+      title: '服务运行日志（已脱敏）',
+      subtitle: widget.serviceId,
+      scrollable: false,
+      showFooter: false,
+      bodyPadding: EdgeInsets.zero,
+      errorText: _error,
+      headerTrailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            tooltip: '刷新',
+            visualDensity: VisualDensity.compact,
+            onPressed: _load,
+            icon: Icon(Icons.refresh_rounded, size: 18, color: c.textSecondary),
           ),
-        ),
-        Divider(height: 1, color: c.divider),
-        Expanded(
-          child: _loading
-              ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-              : _error != null
-                  ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(20),
-                        child: Text(_error!, style: TextStyle(color: c.confirm)),
-                      ),
-                    )
-                  : (_logs == null || _logs!.entries.isEmpty)
-                      ? Center(
-                          child: Text(
-                            '暂无运行日志',
-                            style: TextStyle(color: c.textTertiary),
+          IconButton(
+            tooltip: '清空日志',
+            visualDensity: VisualDensity.compact,
+            onPressed: _clear,
+            icon: Icon(
+              Icons.delete_sweep_outlined,
+              size: 18,
+              color: c.textSecondary,
+            ),
+          ),
+        ],
+      ),
+      child: _loading
+          ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+          : (_logs == null || _logs!.entries.isEmpty)
+              ? Center(
+                  child: Text(
+                    '暂无运行日志',
+                    style: TextStyle(color: c.textTertiary),
+                  ),
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.all(18),
+                  itemCount: _logs!.entries.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 6),
+                  itemBuilder: (_, i) {
+                    final e = _logs!.entries[i];
+                    final streamColor = switch (e.stream) {
+                      'stderr' => c.confirm,
+                      'lifecycle' => c.primary,
+                      _ => c.textSecondary,
+                    };
+                    return SelectableText.rich(
+                      TextSpan(
+                        children: [
+                          TextSpan(
+                            text: '${formatClockTimeWithSeconds(e.timestamp)} ',
+                            style: qingyaMonoStyle(
+                              size: 11,
+                              color: c.textTertiary,
+                            ),
                           ),
-                        )
-                      : ListView.separated(
-                          padding: const EdgeInsets.all(16),
-                          itemCount: _logs!.entries.length,
-                          separatorBuilder: (_, __) => const SizedBox(height: 6),
-                          itemBuilder: (_, i) {
-                            final e = _logs!.entries[i];
-                            final streamColor = switch (e.stream) {
-                              'stderr' => c.confirm,
-                              'lifecycle' => c.primary,
-                              _ => c.textSecondary,
-                            };
-                            return SelectableText.rich(
-                              TextSpan(
-                                children: [
-                                  TextSpan(
-                                    text: '${formatClockTimeWithSeconds(e.timestamp)} ',
-                                    style: qingyaMonoStyle(
-                                      size: 11,
-                                      color: c.textTertiary,
-                                    ),
-                                  ),
-                                  TextSpan(
-                                    text: '[${e.stream}] ',
-                                    style: qingyaMonoStyle(
-                                      size: 11,
-                                      weight: FontWeight.w600,
-                                      color: streamColor,
-                                    ),
-                                  ),
-                                  TextSpan(
-                                    text: e.line,
-                                    style: qingyaMonoStyle(
-                                      size: 11.5,
-                                      color: c.textPrimary,
-                                      tabular: false,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            );
-                          },
-                        ),
-        ),
-      ],
+                          TextSpan(
+                            text: '[${e.stream}] ',
+                            style: qingyaMonoStyle(
+                              size: 11,
+                              weight: FontWeight.w600,
+                              color: streamColor,
+                            ),
+                          ),
+                          TextSpan(
+                            text: e.line,
+                            style: qingyaMonoStyle(
+                              size: 11.5,
+                              color: c.textPrimary,
+                              tabular: false,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
     );
   }
 }

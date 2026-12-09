@@ -6,11 +6,14 @@ import 'package:go_router/go_router.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../domain/models.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 import '../common/desktop_only_hint_card.dart';
 import '../common/glass_surface.dart';
 import '../common/header_device_menu.dart';
+import '../common/qingya_form_widgets.dart';
+import '../workspace/workspace_navigation.dart';
 
 /// 桌面与移动端能力边界判定：
 /// - 桌面宽屏（>= 720）：开放全部 Phase 1 + Phase 2 配置编辑、密钥/令牌管理与客户端接入能力
@@ -207,15 +210,23 @@ Future<bool> showMcpConfirmDialog(
   return res == true;
 }
 
-/// 统一跳转到 MCP 网关页面（桌面切入侧栏分支 `/gateway`，手机推入独立顶层路由 `/mobile-gateway`）。
+/// 统一跳转到 MCP 网关页面（客户端/项目已抽离为共用工作区页面，此处自动分流）。
 void navigateToMcpGateway(
   BuildContext context,
   WidgetRef ref, {
   String? machineId,
   int? tabIndex,
 }) {
+  if (tabIndex == kMcpTabClients) {
+    navigateToAgents(context, ref, machineId: machineId);
+    return;
+  }
+  if (tabIndex == kMcpTabProjects) {
+    navigateToProjects(context, ref, machineId: machineId);
+    return;
+  }
   if (machineId != null && machineId.trim().isNotEmpty) {
-    ref.read(mcpSelectedMachineIdProvider.notifier).state = machineId.trim();
+    syncWorkspaceMachineSelection(ref, machineId);
   }
   if (tabIndex != null) {
     ref.read(mcpGatewayTabProvider.notifier).state =
@@ -250,41 +261,28 @@ Future<bool> showGatewayModeSwitchReminderDialog(
       .toSet()
       .join('、');
   final targetLabel = targetMode == ConnectionMode.local ? '本地单机' : '联机服务端';
-  final res = await showDialog<bool>(
+  final res = await showQingyaAdaptiveSheet<bool>(
     context: context,
+    desktopMaxWidth: 460,
     builder: (ctx) {
       final c = ctx.qingya;
-      return AlertDialog(
-        title: Row(
-          children: [
-            Icon(Icons.hub_outlined, size: 20, color: c.working),
-            const SizedBox(width: 8),
-            const Expanded(child: Text('建议重写 MCP 网关配置')),
-          ],
-        ),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 440),
-          child: Text(
-            '已切换为$targetLabel模式。检测到本机有 ${clients.length} 个客户端已接入原模式的 MCP 网关'
-            '${names.isNotEmpty ? '（$names）' : ''}。\n\n'
-            '本地单机与联机服务端使用相互独立的网关配置和入口令牌，建议前往 MCP 网关页重新写入客户端配置，避免代理调用鉴权失效。',
-            style: TextStyle(
-              fontSize: 13.5,
-              height: 1.55,
-              color: c.textSecondary,
-            ),
+      return QingyaModalScaffold(
+        title: '建议重写 MCP 网关配置',
+        subtitle: '已切换为$targetLabel模式',
+        cancelLabel: '稍后处理',
+        onCancel: () => Navigator.of(ctx).pop(false),
+        confirmLabel: '前往网关页重写配置',
+        onConfirm: () => Navigator.of(ctx).pop(true),
+        child: Text(
+          '检测到本机有 ${clients.length} 个编码代理已写入原模式的网关地址'
+          '${names.isNotEmpty ? '（$names）' : ''}。\n\n'
+          '本地单机与联机服务端使用各自独立的网关配置与访问令牌，建议重新开启一次网关开关，避免代理调用鉴权失效。',
+          style: TextStyle(
+            fontSize: 13,
+            height: 1.55,
+            color: c.textSecondary,
           ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('稍后处理'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('前往网关页重写配置'),
-          ),
-        ],
       );
     },
   );
@@ -724,7 +722,7 @@ class McpSoftActionButton extends StatelessWidget {
       onTap: disabled ? null : onTap,
       pressedScale: 0.97,
       child: AnimatedOpacity(
-        duration: const Duration(milliseconds: 140),
+        duration: QingyaMotion.duration(context, QingyaMotion.fast),
         opacity: disabled ? 0.45 : 1.0,
         child: Material(
           color: bg,

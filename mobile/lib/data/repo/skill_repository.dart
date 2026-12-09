@@ -49,6 +49,7 @@ class SkillState {
     this.config,
     this.machines = const [],
     this.scanResults = const {},
+    this.probedAgents = const {},
     this.snapshots = const {},
     this.fileCache = const {},
     this.discoverResponse,
@@ -62,6 +63,9 @@ class SkillState {
   final SkillConfigSnapshot? config;
   final List<SkillMachineStatus> machines;
   final Map<String, SkillScanResult> scanResults;
+
+  /// 各设备「添加代理」扫描到的真实已安装代理结果缓存（独立于导入向导的 scanResults）。
+  final Map<String, SkillScanResult> probedAgents;
   final Map<String, List<SkillSnapshotMeta>> snapshots;
 
   /// 按 `skillId::relativePath` 缓存的只读文件内容（供详情抽屉与下钻文件审查复用）。
@@ -100,16 +104,29 @@ class SkillState {
       skills.where((s) => s.updateAvailable).length;
 
   /// 查询某技能在指定设备 + 代理下是否处于启用状态（单机覆盖优先于通配 `*` 规则）。
+  /// 严格区分全局（global）与项目级（project + projectId）分配，避免不同作用域互相覆盖。
   bool isAssignedEnabled(
     String skillId,
     String clientId, {
     String machineId = '',
     String targetKey = '',
+    String scope = kSkillScopeGlobal,
+    String projectId = '',
   }) {
+    final normScope = normalizeSkillAssignmentScope(scope);
+    final normProj = normScope == kSkillScopeProject ? projectId.trim() : '';
+    final normClient = clientId.trim().toLowerCase();
     SkillAssignment? specific;
     SkillAssignment? wildcard;
     for (final a in assignments) {
-      if (a.skillId != skillId || a.clientId != clientId) continue;
+      if (a.skillId != skillId || a.clientId.trim().toLowerCase() != normClient) {
+        continue;
+      }
+      final aScope = normalizeSkillAssignmentScope(a.scope);
+      if (aScope != normScope) continue;
+      if (normScope == kSkillScopeProject && a.projectId.trim() != normProj) {
+        continue;
+      }
       if (targetKey.isNotEmpty &&
           a.targetKey.isNotEmpty &&
           a.targetKey != targetKey) {
@@ -125,23 +142,99 @@ class SkillState {
   }
 
   /// 获取某技能在指定设备（或全部设备）下已启用的代理 ID 去重列表。
+  /// [managedOnly] 为 true 且指定 [machineId] 时，仅保留当前设备在「代理」页已接管的代理。
   List<String> enabledClientsForSkill(
     String skillId, {
     String machineId = '',
+    String scope = kSkillScopeGlobal,
+    String projectId = '',
+    bool managedOnly = false,
   }) {
+    final normScope = normalizeSkillAssignmentScope(scope);
+    final normProj = normScope == kSkillScopeProject ? projectId.trim() : '';
+    final managedSet = (managedOnly && machineId.trim().isNotEmpty)
+        ? settings.managedClientsFor(machineId).toSet()
+        : null;
     final clientIds = <String>{};
     for (final a in assignments) {
       if (a.skillId != skillId) continue;
-      clientIds.add(a.clientId);
+      final aScope = normalizeSkillAssignmentScope(a.scope);
+      if (aScope != normScope) continue;
+      if (normScope == kSkillScopeProject && a.projectId.trim() != normProj) {
+        continue;
+      }
+      final cid = a.clientId.trim().toLowerCase();
+      if (cid.isEmpty) continue;
+      if (managedSet != null && !managedSet.contains(cid)) continue;
+      clientIds.add(cid);
     }
     final out = <String>[];
     for (final cid in clientIds) {
-      if (isAssignedEnabled(skillId, cid, machineId: machineId)) {
+      if (isAssignedEnabled(
+        skillId,
+        cid,
+        machineId: machineId,
+        scope: normScope,
+        projectId: normProj,
+      )) {
         out.add(cid);
       }
     }
     out.sort();
     return out;
+  }
+
+  /// 获取绑定到指定项目的技能列表（包含项目专属技能，以及通过项目级分配关联的库内技能）。
+  List<SkillRecord> skillsForProject(String projectId) {
+    final pid = projectId.trim();
+    if (pid.isEmpty) return const <SkillRecord>[];
+    final linkedSkillIds = <String>{};
+    for (final a in assignments) {
+      if (normalizeSkillAssignmentScope(a.scope) == kSkillScopeProject &&
+          a.projectId.trim() == pid &&
+          a.enabled) {
+        linkedSkillIds.add(a.skillId);
+      }
+    }
+    final out = <SkillRecord>[];
+    for (final s in skills) {
+      final isOwned = s.scope == kSkillScopeProject && s.projectId.trim() == pid;
+      if (isOwned || linkedSkillIds.contains(s.id)) {
+        out.add(s);
+      }
+    }
+    return out;
+  }
+
+  /// 判断某技能在指定项目中是否存在生效的项目级分配（兼容仅按当前设备已接管代理统计）。
+  bool isSkillEnabledInProject(
+    SkillRecord skill,
+    String projectId, {
+    String machineId = '',
+  }) {
+    if (!skill.enabled) return false;
+    final pid = projectId.trim();
+    if (pid.isEmpty) return false;
+    final enabledClients = enabledClientsForSkill(
+      skill.id,
+      machineId: machineId,
+      scope: kSkillScopeProject,
+      projectId: pid,
+      managedOnly: machineId.trim().isNotEmpty &&
+          settings.managedClientsFor(machineId).isNotEmpty,
+    );
+    if (enabledClients.isNotEmpty) return true;
+    // 若尚未配置具体代理分配，项目专属技能回退至技能记录自身的 enabled 状态
+    if (skill.scope == kSkillScopeProject && skill.projectId.trim() == pid) {
+      final anyProjectAssign = assignments.any(
+        (a) =>
+            a.skillId == skill.id &&
+            normalizeSkillAssignmentScope(a.scope) == kSkillScopeProject &&
+            a.projectId.trim() == pid,
+      );
+      return !anyProjectAssign && skill.enabled;
+    }
+    return false;
   }
 
   /// 获取某技能在当前设备或全网存在的冲突列表。
@@ -173,6 +266,7 @@ class SkillState {
     SkillConfigSnapshot? config,
     List<SkillMachineStatus>? machines,
     Map<String, SkillScanResult>? scanResults,
+    Map<String, SkillScanResult>? probedAgents,
     Map<String, List<SkillSnapshotMeta>>? snapshots,
     Map<String, SkillReadFileResult>? fileCache,
     SkillSearchResponse? discoverResponse,
@@ -189,6 +283,7 @@ class SkillState {
       config: config ?? this.config,
       machines: machines ?? this.machines,
       scanResults: scanResults ?? this.scanResults,
+      probedAgents: probedAgents ?? this.probedAgents,
       snapshots: snapshots ?? this.snapshots,
       fileCache: fileCache ?? this.fileCache,
       discoverResponse:
@@ -278,11 +373,14 @@ class SkillRepository extends StateNotifier<SkillState> {
     if (mid.isEmpty) return;
     final nextScans = Map<String, SkillScanResult>.from(state.scanResults)
       ..remove(mid);
+    final nextProbes = Map<String, SkillScanResult>.from(state.probedAgents)
+      ..remove(mid);
     final nextSnaps =
         Map<String, List<SkillSnapshotMeta>>.from(state.snapshots)..remove(mid);
     state = state.copyWith(
       machines: state.machines.where((m) => m.machineId != mid).toList(),
       scanResults: nextScans,
+      probedAgents: nextProbes,
       snapshots: nextSnaps,
     );
   }
@@ -425,19 +523,425 @@ class SkillRepository extends StateNotifier<SkillState> {
     return ok;
   }
 
-  Future<bool> upsertCustomClient(SkillCustomClientConfig custom) async {
+  Map<String, List<String>> _cloneWorkspaceAgentsWithSeed(
+    String machineId,
+    Iterable<String> seedVisibleIds,
+  ) {
+    final next = <String, List<String>>{
+      for (final e in state.settings.workspaceAgents.entries)
+        e.key: List<String>.from(e.value),
+    };
+    final mid = machineId.trim();
+    if (mid.isNotEmpty && !next.containsKey(mid)) {
+      final seeded = <String>{
+        ...state.settings.managedClientsFor(mid),
+        for (final raw in seedVisibleIds)
+          if (raw.trim().isNotEmpty) raw.trim().toLowerCase(),
+      };
+      next[mid] = seeded.toList()..sort();
+    }
+    return next;
+  }
+
+  Future<bool> upsertCustomClient(
+    SkillCustomClientConfig custom, {
+    String machineId = '',
+    bool enableSkill = true,
+    List<String> seedVisibleIds = const [],
+  }) async {
     final list = [
       for (final c in state.settings.customClients)
         if (c.id != custom.id) c,
       custom,
     ];
-    return updateSettings(state.settings.copyWith(customClients: list));
+    final nextManaged = <String, List<String>>{
+      for (final e in state.settings.managedClients.entries)
+        e.key: List<String>.from(e.value),
+    };
+    final mid = machineId.trim();
+    final nextWorkspace = _cloneWorkspaceAgentsWithSeed(mid, seedVisibleIds);
+    final normId = custom.id.trim().toLowerCase();
+    if (mid.isNotEmpty && normId.isNotEmpty) {
+      final wsSet = <String>{...?nextWorkspace[mid], normId};
+      nextWorkspace[mid] = wsSet.toList()..sort();
+      if (enableSkill) {
+        final cur = <String>{...?nextManaged[mid], normId};
+        nextManaged[mid] = cur.toList()..sort();
+      }
+    }
+    final ok = await updateSettings(
+      state.settings.copyWith(
+        customClients: list,
+        managedClients: nextManaged,
+        workspaceAgents: nextWorkspace,
+      ),
+    );
+    if (ok && mid.isNotEmpty && enableSkill && !_conn.demoMode) {
+      unawaited(triggerSync(machineId: mid));
+    }
+    return ok;
   }
 
   Future<bool> deleteCustomClient(String id) async {
+    final norm = id.trim().toLowerCase();
     final list =
         state.settings.customClients.where((c) => c.id != id).toList();
-    return updateSettings(state.settings.copyWith(customClients: list));
+    final nextManaged = <String, List<String>>{};
+    for (final e in state.settings.managedClients.entries) {
+      final filtered =
+          e.value.where((cid) => cid.trim().toLowerCase() != norm).toList();
+      if (filtered.isNotEmpty) {
+        nextManaged[e.key] = filtered;
+      }
+    }
+    final nextWorkspace = <String, List<String>>{};
+    for (final e in state.settings.workspaceAgents.entries) {
+      nextWorkspace[e.key] =
+          e.value.where((cid) => cid.trim().toLowerCase() != norm).toList();
+    }
+    return updateSettings(
+      state.settings.copyWith(
+        customClients: list,
+        managedClients: nextManaged,
+        workspaceAgents: nextWorkspace,
+      ),
+    );
+  }
+
+  /// 将一组编码代理添加到指定设备的工作区卡片列表中，并按需开启技能接管。
+  Future<bool> addWorkspaceAgents(
+    String machineId,
+    List<String> clientIds, {
+    List<String> enableSkillClientIds = const [],
+    List<String> seedVisibleIds = const [],
+  }) async {
+    final mid = machineId.trim();
+    if (mid.isEmpty || clientIds.isEmpty) return false;
+
+    final nextWorkspace = _cloneWorkspaceAgentsWithSeed(mid, seedVisibleIds);
+    final wsMerged = <String>{
+      ...?nextWorkspace[mid],
+      for (final raw in clientIds)
+        if (raw.trim().isNotEmpty) raw.trim().toLowerCase(),
+    };
+    nextWorkspace[mid] = wsMerged.toList()..sort();
+
+    final nextManaged = <String, List<String>>{
+      for (final e in state.settings.managedClients.entries)
+        e.key: List<String>.from(e.value),
+    };
+    final skillEnableSet = <String>{
+      for (final raw in enableSkillClientIds)
+        if (raw.trim().isNotEmpty) raw.trim().toLowerCase(),
+    };
+    final mergedManaged = <String>{
+      ...?nextManaged[mid],
+      ...skillEnableSet,
+    };
+    if (mergedManaged.isEmpty) {
+      nextManaged.remove(mid);
+    } else {
+      nextManaged[mid] = mergedManaged.toList()..sort();
+    }
+
+    final ok = await updateSettings(
+      state.settings.copyWith(
+        managedClients: nextManaged,
+        workspaceAgents: nextWorkspace,
+      ),
+    );
+    if (!ok) return false;
+
+    if (skillEnableSet.isNotEmpty) {
+      _optimisticallyAddManagedClientsToState(mid, mergedManaged);
+      if (!_conn.demoMode) {
+        Future<void>.delayed(const Duration(milliseconds: 1500), () {
+          if (mounted) unawaited(refreshAll(silent: true));
+        });
+      }
+    }
+    return true;
+  }
+
+  /// 从指定设备的工作区彻底移除某个代理卡片（同时取消技能接管；若为自定义代理且不再使用则一并清理）。
+  Future<bool> removeWorkspaceAgent(
+    String machineId,
+    String clientId, {
+    List<String> seedVisibleIds = const [],
+    bool deleteCustomDefinition = false,
+  }) async {
+    final mid = machineId.trim();
+    final norm = clientId.trim().toLowerCase();
+    if (mid.isEmpty || norm.isEmpty) return false;
+
+    final nextWorkspace = _cloneWorkspaceAgentsWithSeed(mid, seedVisibleIds);
+    nextWorkspace[mid] = (nextWorkspace[mid] ?? const <String>[])
+        .where((cid) => cid.trim().toLowerCase() != norm)
+        .toList();
+    if (nextWorkspace.containsKey('*')) {
+      final star = (nextWorkspace['*'] ?? const <String>[])
+          .where((cid) => cid.trim().toLowerCase() != norm)
+          .toList();
+      if (star.isEmpty) {
+        nextWorkspace.remove('*');
+      } else {
+        nextWorkspace['*'] = star;
+      }
+    }
+
+    final nextManaged = <String, List<String>>{
+      for (final e in state.settings.managedClients.entries)
+        e.key: List<String>.from(e.value),
+    };
+    for (final key in [mid, '*']) {
+      if (!nextManaged.containsKey(key)) continue;
+      final rem = (nextManaged[key] ?? const <String>[])
+          .where((cid) => cid.trim().toLowerCase() != norm)
+          .toList();
+      if (rem.isEmpty) {
+        nextManaged.remove(key);
+      } else {
+        nextManaged[key] = rem;
+      }
+    }
+
+    final nextCustom = deleteCustomDefinition
+        ? state.settings.customClients
+            .where((c) => c.id.trim().toLowerCase() != norm)
+            .toList()
+        : state.settings.customClients;
+
+    final ok = await updateSettings(
+      state.settings.copyWith(
+        managedClients: nextManaged,
+        workspaceAgents: nextWorkspace,
+        customClients: nextCustom,
+      ),
+    );
+    if (!ok) return false;
+
+    state = state.copyWith(
+      machines: [
+        for (final m in state.machines)
+          if (m.machineId == mid)
+            m.copyWith(
+              clients: m.clients
+                  .where((cl) => cl.clientId.trim().toLowerCase() != norm)
+                  .toList(),
+            )
+          else
+            m,
+      ],
+    );
+
+    if (!_conn.demoMode) {
+      Future<void>.delayed(const Duration(milliseconds: 1500), () {
+        if (mounted) unawaited(refreshAll(silent: true));
+      });
+    }
+    return true;
+  }
+
+  void _optimisticallyAddManagedClientsToState(
+    String mid,
+    Set<String> merged,
+  ) {
+    final probe = state.probedAgents[mid] ??
+        (_conn.demoMode ? _buildDemoProbe(mid, state.settings) : null);
+    state = state.copyWith(
+      machines: [
+        for (final m in state.machines)
+          if (m.machineId == mid)
+            () {
+              final existing = <SkillClientStatus>[
+                for (final cl in m.clients)
+                  if (merged.contains(cl.clientId.trim().toLowerCase())) cl,
+              ];
+              final existingIds = {
+                for (final cl in existing) cl.clientId.trim().toLowerCase(),
+              };
+              final appended = <SkillClientStatus>[
+                if (probe != null)
+                  for (final cl in probe.clients)
+                    if (merged.contains(cl.clientId.trim().toLowerCase()) &&
+                        !existingIds.contains(cl.clientId.trim().toLowerCase()))
+                      SkillClientStatus(
+                        clientId: cl.clientId,
+                        displayName: cl.displayName,
+                        targetKey: cl.targetKey,
+                        environment: cl.environment,
+                        accountLabel: cl.accountLabel,
+                        installed: cl.installed,
+                        managed: true,
+                        universal: cl.universal,
+                        crossBoundary: cl.crossBoundary,
+                        skillsDir: cl.skillsDir,
+                        canonicalDir: cl.canonicalDir,
+                        sharedWithClients: cl.sharedWithClients,
+                        defaultDeployMode: cl.defaultDeployMode,
+                        effectiveDeployMode: cl.effectiveDeployMode,
+                        managedCount: cl.managedCount,
+                        unmanagedCount: cl.unmanagedCount,
+                        conflictCount: cl.conflictCount,
+                        reloadHint: cl.reloadHint,
+                        notes: cl.notes,
+                        projectId: cl.projectId,
+                        deployedSkills: cl.deployedSkills,
+                      ),
+              ];
+              return m.copyWith(clients: [...existing, ...appended]);
+            }()
+          else
+            m,
+      ],
+    );
+  }
+
+  /// 为指定设备添加并接管一组已安装的编码代理（写入 managed_clients 与 workspace_agents 并触发同步）。
+  Future<bool> addManagedClients(
+    String machineId,
+    List<String> clientIds, {
+    List<String> seedVisibleIds = const [],
+  }) async {
+    final mid = machineId.trim();
+    if (mid.isEmpty || clientIds.isEmpty) return false;
+    final nextWorkspace = _cloneWorkspaceAgentsWithSeed(mid, seedVisibleIds);
+    final wsMerged = <String>{
+      ...?nextWorkspace[mid],
+      for (final raw in clientIds)
+        if (raw.trim().isNotEmpty) raw.trim().toLowerCase(),
+    };
+    nextWorkspace[mid] = wsMerged.toList()..sort();
+
+    final nextManaged = <String, List<String>>{
+      for (final e in state.settings.managedClients.entries)
+        e.key: List<String>.from(e.value),
+    };
+    final merged = <String>{
+      ...?nextManaged[mid],
+      for (final raw in clientIds)
+        if (raw.trim().isNotEmpty) raw.trim().toLowerCase(),
+    };
+    nextManaged[mid] = merged.toList()..sort();
+
+    final ok = await updateSettings(
+      state.settings.copyWith(
+        managedClients: nextManaged,
+        workspaceAgents: nextWorkspace,
+      ),
+    );
+    if (!ok) return false;
+
+    _optimisticallyAddManagedClientsToState(mid, merged);
+
+    if (!_conn.demoMode) {
+      Future<void>.delayed(const Duration(milliseconds: 1500), () {
+        if (mounted) unawaited(refreshAll(silent: true));
+      });
+    }
+    return true;
+  }
+
+  /// 取消指定设备上某个代理的技能接管（保留工作区代理卡片常驻，停止同步与管理）。
+  Future<bool> removeManagedClient(
+    String machineId,
+    String clientId, {
+    List<String> seedVisibleIds = const [],
+  }) async {
+    final mid = machineId.trim();
+    final norm = clientId.trim().toLowerCase();
+    if (mid.isEmpty || norm.isEmpty) return false;
+
+    final nextWorkspace = _cloneWorkspaceAgentsWithSeed(mid, [
+      ...seedVisibleIds,
+      norm,
+    ]);
+    final wsKeep = <String>{...?nextWorkspace[mid], norm};
+    nextWorkspace[mid] = wsKeep.toList()..sort();
+
+    final nextManaged = <String, List<String>>{
+      for (final e in state.settings.managedClients.entries)
+        e.key: List<String>.from(e.value),
+    };
+    final remaining = (nextManaged[mid] ?? const <String>[])
+        .where((cid) => cid.trim().toLowerCase() != norm)
+        .toList();
+    if (remaining.isEmpty) {
+      nextManaged.remove(mid);
+    } else {
+      nextManaged[mid] = remaining;
+    }
+
+    final ok = await updateSettings(
+      state.settings.copyWith(
+        managedClients: nextManaged,
+        workspaceAgents: nextWorkspace,
+      ),
+    );
+    if (!ok) return false;
+
+    // 立即在本地设备快照中剔除已取消接管的代理，不等下一轮监测端上报即可生效。
+    state = state.copyWith(
+      machines: [
+        for (final m in state.machines)
+          if (m.machineId == mid)
+            m.copyWith(
+              clients: m.clients
+                  .where((cl) => cl.clientId.trim().toLowerCase() != norm)
+                  .toList(),
+            )
+          else
+            m,
+      ],
+    );
+
+    if (!_conn.demoMode) {
+      Future<void>.delayed(const Duration(milliseconds: 1500), () {
+        if (mounted) unawaited(refreshAll(silent: true));
+      });
+    }
+    return true;
+  }
+
+  Future<bool> setSyncUniversalGlobalDir(
+    bool enabled, {
+    String machineId = '',
+  }) async {
+    final ok = await updateSettings(
+      state.settings.copyWith(syncUniversalGlobalDir: enabled),
+    );
+    if (ok && _conn.demoMode) {
+      state = state.copyWith(
+        machines: [
+          for (final m in state.machines)
+            if (m.universalDir != null)
+              m.copyWith(
+                universalDir: SkillClientStatus(
+                  clientId: m.universalDir!.clientId,
+                  displayName: m.universalDir!.displayName,
+                  targetKey: m.universalDir!.targetKey,
+                  environment: m.universalDir!.environment,
+                  installed: m.universalDir!.installed,
+                  managed: enabled,
+                  universal: true,
+                  skillsDir: m.universalDir!.skillsDir,
+                  canonicalDir: m.universalDir!.canonicalDir,
+                  sharedWithClients: m.universalDir!.sharedWithClients,
+                  defaultDeployMode: m.universalDir!.defaultDeployMode,
+                  effectiveDeployMode: m.universalDir!.effectiveDeployMode,
+                  managedCount: m.universalDir!.managedCount,
+                  unmanagedCount: m.universalDir!.unmanagedCount,
+                  notes: m.universalDir!.notes,
+                ),
+              )
+            else
+              m,
+        ],
+      );
+    } else if (ok && machineId.trim().isNotEmpty && !_conn.demoMode) {
+      unawaited(triggerSync(machineId: machineId));
+    }
+    return ok;
   }
 
   Future<bool> updateSkillRecord(SkillRecord record) async {
@@ -479,6 +983,10 @@ class SkillRepository extends StateNotifier<SkillState> {
       state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
       return false;
     }
+  }
+
+  Future<bool> toggleSkillEnabled(SkillRecord skill, bool enabled) {
+    return updateSkillRecord(skill.copyWith(enabled: enabled));
   }
 
   Future<bool> deleteSkill(String skillId) async {
@@ -547,10 +1055,14 @@ class SkillRepository extends StateNotifier<SkillState> {
       for (final a in cfg.assignments) {
         final sameMachine = (machineId.isEmpty && a.isWildcardMachine) ||
             a.machineId == machineId;
+        final sameScope =
+            normalizeSkillAssignmentScope(a.scope) == normalizedScope &&
+                a.projectId.trim() == effectiveProjectId;
         if (a.skillId == skillId &&
             a.clientId == clientId &&
             sameMachine &&
-            a.targetKey == targetKey) {
+            a.targetKey == targetKey &&
+            sameScope) {
           nextAssign.add(a.copyWith(enabled: enabled));
           replaced = true;
         } else {
@@ -579,11 +1091,16 @@ class SkillRepository extends StateNotifier<SkillState> {
       final nextAssign = <SkillAssignment>[];
       var replaced = false;
       for (final a in cfg.assignments) {
+        final sameScope =
+            normalizeSkillAssignmentScope(a.scope) ==
+                    normalizeSkillAssignmentScope(saved.scope) &&
+                a.projectId.trim() == saved.projectId.trim();
         if ((saved.id.isNotEmpty && a.id == saved.id) ||
             (a.skillId == saved.skillId &&
                 a.clientId == saved.clientId &&
                 a.machineId == saved.machineId &&
-                a.targetKey == saved.targetKey)) {
+                a.targetKey == saved.targetKey &&
+                sameScope)) {
           nextAssign.add(saved);
           replaced = true;
         } else {
@@ -602,6 +1119,89 @@ class SkillRepository extends StateNotifier<SkillState> {
     } catch (e) {
       if (!mounted) return false;
       state = state.copyWith(error: _friendlyError(e));
+      return false;
+    }
+  }
+
+  /// 批量写入或更新多条技能分配规则（用于项目页批量挂载/启停项目级技能）。
+  Future<bool> batchUpsertAssignments(List<SkillAssignment> items) async {
+    if (items.isEmpty) return true;
+    final normalized = [
+      for (final item in items)
+        () {
+          final sc = normalizeSkillAssignmentScope(item.scope);
+          return SkillAssignment(
+            id: item.id,
+            skillId: item.skillId,
+            machineId: item.machineId.trim(),
+            clientId: item.clientId.trim().toLowerCase(),
+            targetKey: item.targetKey.trim(),
+            scope: sc,
+            projectId: sc == kSkillScopeProject ? item.projectId.trim() : '',
+            enabled: item.enabled,
+            deployMode: item.deployMode,
+          );
+        }(),
+    ];
+
+    List<SkillAssignment> mergeInto(List<SkillAssignment> existing) {
+      final out = List<SkillAssignment>.from(existing);
+      for (final next in normalized) {
+        final nextScope = normalizeSkillAssignmentScope(next.scope);
+        var replaced = false;
+        for (var i = 0; i < out.length; i++) {
+          final a = out[i];
+          final sameMachine =
+              (next.machineId.isEmpty && a.isWildcardMachine) ||
+                  a.machineId == next.machineId;
+          final sameScope =
+              normalizeSkillAssignmentScope(a.scope) == nextScope &&
+                  a.projectId.trim() == next.projectId.trim();
+          if (a.skillId == next.skillId &&
+              a.clientId.trim().toLowerCase() == next.clientId &&
+              sameMachine &&
+              a.targetKey == next.targetKey &&
+              sameScope) {
+            out[i] = a.copyWith(enabled: next.enabled);
+            replaced = true;
+            break;
+          }
+        }
+        if (!replaced) out.add(next);
+      }
+      return out;
+    }
+
+    if (_conn.demoMode) {
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: cfg.version + 1,
+          assignments: mergeInto(cfg.assignments),
+        ),
+        clearError: true,
+      );
+      return true;
+    }
+    final client = _client();
+    if (client == null) return false;
+    state = state.copyWith(busyHint: '正在更新项目技能分配...', clearError: true);
+    try {
+      final res = await client.batchUpsertSkillAssignments(normalized);
+      if (!mounted) return false;
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: res.version > 0 ? res.version : cfg.version + 1,
+          assignments: mergeInto(cfg.assignments),
+        ),
+        clearBusyHint: true,
+        clearError: true,
+      );
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
       return false;
     }
   }
@@ -744,9 +1344,60 @@ class SkillRepository extends StateNotifier<SkillState> {
     }
   }
 
-  Future<SkillScanResult?> scanMachine(String machineId) async {
+  /// 扫描设备上真实已安装的编码代理（供「添加代理」抽屉选择接管）。
+  Future<SkillScanResult?> probeInstalledAgents(String machineId) async {
+    if (_conn.demoMode) {
+      final probe = _buildDemoProbe(machineId, state.settings);
+      final next = Map<String, SkillScanResult>.from(state.probedAgents)
+        ..[machineId] = probe;
+      state = state.copyWith(probedAgents: next, clearError: true);
+      return probe;
+    }
+    final client = _client();
+    if (client == null) return null;
+    state = state.copyWith(busyHint: '正在扫描设备已安装的编码代理...', clearError: true);
+    try {
+      final res = await client.skillScan(
+        machineId,
+        includeUnmanaged: true,
+        skipCandidates: true,
+      );
+      if (!mounted) return null;
+      final next = Map<String, SkillScanResult>.from(state.probedAgents)
+        ..[machineId] = res;
+      state = state.copyWith(probedAgents: next, clearBusyHint: true);
+      return res;
+    } catch (e) {
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return null;
+    }
+  }
+
+  /// 扫描设备上已添加接管代理中的技能目录（支持指定 projectId 仅扫描单个项目的技能目录）。
+  Future<SkillScanResult?> scanMachine(
+    String machineId, {
+    bool includeUnmanaged = false,
+    String projectId = '',
+  }) async {
+    final pid = projectId.trim();
     if (_conn.demoMode) {
       final existing = state.scanResults[machineId] ?? _buildDemoScan(machineId);
+      if (pid.isNotEmpty) {
+        final filteredCands = existing.candidates
+            .where((c) => c.projectId.trim() == pid)
+            .toList();
+        return SkillScanResult(
+          machineId: existing.machineId,
+          centralStoreDir: existing.centralStoreDir,
+          clients: existing.clients
+              .where((cl) => cl.projectId.trim() == pid)
+              .toList(),
+          candidates: filteredCands,
+          duplicateGroups: const [],
+          scannedAt: DateTime.now(),
+        );
+      }
       final nextScans = Map<String, SkillScanResult>.from(state.scanResults)
         ..[machineId] = existing;
       state = state.copyWith(scanResults: nextScans, clearError: true);
@@ -754,13 +1405,24 @@ class SkillRepository extends StateNotifier<SkillState> {
     }
     final client = _client();
     if (client == null) return null;
-    state = state.copyWith(busyHint: '正在扫描设备上的编码代理技能目录...', clearError: true);
+    state = state.copyWith(
+      busyHint: pid.isNotEmpty ? '正在扫描当前项目的技能目录...' : '正在扫描已接管代理中的技能目录...',
+      clearError: true,
+    );
     try {
-      final res = await client.skillScan(machineId);
+      final res = await client.skillScan(
+        machineId,
+        projectId: pid,
+        includeUnmanaged: includeUnmanaged,
+      );
       if (!mounted) return null;
-      final nextScans = Map<String, SkillScanResult>.from(state.scanResults)
-        ..[machineId] = res;
-      state = state.copyWith(scanResults: nextScans, clearBusyHint: true);
+      if (pid.isEmpty) {
+        final nextScans = Map<String, SkillScanResult>.from(state.scanResults)
+          ..[machineId] = res;
+        state = state.copyWith(scanResults: nextScans, clearBusyHint: true);
+      } else {
+        state = state.copyWith(clearBusyHint: true);
+      }
       unawaited(refreshAll(silent: true));
       return res;
     } catch (e) {
@@ -779,39 +1441,83 @@ class SkillRepository extends StateNotifier<SkillState> {
       final nextSkills = List<SkillRecord>.from(cfg.skills);
       final nextAssign = List<SkillAssignment>.from(cfg.assignments);
       var created = 0;
+      var updated = 0;
+      var skipped = 0;
+      var conflict = 0;
+      var relinked = 0;
+      final items = <SkillImportItemResult>[];
+      final importedIds = <String>[];
       for (final sel in imports) {
-        if (!nextSkills.any((s) => s.slug == sel.slug)) {
-          final rec = SkillRecord(
-            id: 'skill-${sel.slug}',
-            slug: sel.slug,
-            name: sel.slug,
-            description: '从本机目录 ${sel.sourcePath} 去重导入纳管。',
-            scope: sel.scope,
-            tags: sel.tags,
-            enabled: true,
-            fileCount: 2,
-            totalBytes: 2480,
-            files: const [
-              SkillFileEntry(path: 'SKILL.md', size: 1840),
-              SkillFileEntry(path: 'references/guide.md', size: 640),
-            ],
-            origin: SkillOrigin(
-              kind: kSkillSourceKindScanImport,
-              rawInput: sel.sourcePath,
+        final existIdx = nextSkills.indexWhere((s) => s.slug == sel.slug);
+        final wantOverwrite = sel.overwrite ||
+            sel.conflictPolicy == kSkillImportConflictPolicyOverwrite;
+        if (existIdx >= 0 && !wantOverwrite) {
+          skipped++;
+          conflict++;
+          items.add(
+            SkillImportItemResult(
+              candidateId: sel.candidateId,
+              slug: sel.slug,
+              skillId: nextSkills[existIdx].id,
+              scope: sel.scope,
+              status: kSkillImportItemStatusConflict,
+              reason: '技能 ${sel.slug} 在库中已存在，已跳过并继续后续导入',
             ),
           );
+          continue;
+        }
+        final rec = SkillRecord(
+          id: existIdx >= 0 ? nextSkills[existIdx].id : 'skill-${sel.slug}',
+          slug: sel.slug,
+          name: sel.slug,
+          description: '从本机目录 ${sel.sourcePath} 去重导入纳管。',
+          scope: sel.scope,
+          tags: sel.tags,
+          enabled: true,
+          fileCount: 2,
+          totalBytes: 2480,
+          files: const [
+            SkillFileEntry(path: 'SKILL.md', size: 1840),
+            SkillFileEntry(path: 'references/guide.md', size: 640),
+          ],
+          origin: SkillOrigin(
+            kind: kSkillSourceKindScanImport,
+            rawInput: sel.sourcePath,
+          ),
+        );
+        if (existIdx >= 0) {
+          nextSkills[existIdx] = rec;
+          updated++;
+        } else {
           nextSkills.add(rec);
           created++;
-          for (final cid in sel.targetClients) {
-            nextAssign.add(
-              SkillAssignment(
-                skillId: rec.id,
-                clientId: cid,
-                enabled: true,
-              ),
-            );
-          }
         }
+        importedIds.add(rec.id);
+        final itemRelink = sel.relinkSources
+            ? (sel.relinkPaths.isNotEmpty ? sel.relinkPaths.length : 1)
+            : 0;
+        relinked += itemRelink;
+        for (final cid in sel.targetClients) {
+          nextAssign.add(
+            SkillAssignment(
+              skillId: rec.id,
+              clientId: cid,
+              enabled: true,
+            ),
+          );
+        }
+        items.add(
+          SkillImportItemResult(
+            candidateId: sel.candidateId,
+            slug: sel.slug,
+            skillId: rec.id,
+            scope: sel.scope,
+            status: existIdx >= 0
+                ? kSkillImportItemStatusUpdated
+                : kSkillImportItemStatusCreated,
+            relinked: itemRelink,
+          ),
+        );
       }
       state = state.copyWith(
         config: cfg.copyWith(
@@ -823,11 +1529,16 @@ class SkillRepository extends StateNotifier<SkillState> {
       );
       return SkillImportCommitResult(
         ok: true,
-        imported: imports.length,
+        imported: created + updated,
         created: created,
-        relinked: imports.where((i) => i.relinkSources).length,
-        uploadedBundles: created,
+        updated: updated,
+        skipped: skipped,
+        conflict: conflict,
+        relinked: relinked,
+        uploadedBundles: created + updated,
         configVersion: cfg.version + 1,
+        importedIds: importedIds,
+        items: items,
       );
     }
     final client = _client();
@@ -1539,6 +2250,7 @@ SkillState _buildDemoSkillState() {
           displayName: 'Claude Code',
           environment: kSkillClientEnvNative,
           installed: true,
+          managed: true,
           skillsDir: '~/.claude/skills',
           defaultDeployMode: kSkillDeployModeSymlink,
           effectiveDeployMode: kSkillDeployModeSymlink,
@@ -1550,6 +2262,7 @@ SkillState _buildDemoSkillState() {
           displayName: 'Codex',
           environment: kSkillClientEnvNative,
           installed: true,
+          managed: true,
           skillsDir: '~/.agents/skills',
           canonicalDir: '/Users/dev/.agents/skills',
           sharedWithClients: ['opencode', 'zed'],
@@ -1563,6 +2276,7 @@ SkillState _buildDemoSkillState() {
           displayName: 'OpenCode',
           environment: kSkillClientEnvNative,
           installed: true,
+          managed: true,
           skillsDir: '~/.agents/skills',
           canonicalDir: '/Users/dev/.agents/skills',
           sharedWithClients: ['codex', 'zed'],
@@ -1577,6 +2291,7 @@ SkillState _buildDemoSkillState() {
           displayName: 'Antigravity',
           environment: kSkillClientEnvNative,
           installed: true,
+          managed: true,
           skillsDir: '~/.gemini/config/skills',
           defaultDeployMode: kSkillDeployModeCopy,
           effectiveDeployMode: kSkillDeployModeCopy,
@@ -1584,6 +2299,20 @@ SkillState _buildDemoSkillState() {
           unmanagedCount: 0,
         ),
       ],
+      universalDir: const SkillClientStatus(
+        clientId: 'universal',
+        displayName: '通用共享技能目录',
+        targetKey: 'universal',
+        environment: kSkillClientEnvNative,
+        installed: true,
+        managed: false,
+        universal: true,
+        skillsDir: '~/.agents/skills',
+        canonicalDir: '/Users/dev/.agents/skills',
+        sharedWithClients: ['codex', 'opencode'],
+        managedCount: 1,
+        unmanagedCount: 0,
+      ),
     ),
     SkillMachineStatus(
       machineId: 'm-linux',
@@ -1606,6 +2335,7 @@ SkillState _buildDemoSkillState() {
           displayName: 'Antigravity',
           environment: kSkillClientEnvNative,
           installed: true,
+          managed: true,
           skillsDir: '/home/dev/.gemini/config/skills',
           defaultDeployMode: kSkillDeployModeCopy,
           effectiveDeployMode: kSkillDeployModeCopy,
@@ -1620,6 +2350,7 @@ SkillState _buildDemoSkillState() {
           environment: kSkillClientEnvOrca,
           accountLabel: 'work-account',
           installed: true,
+          managed: true,
           skillsDir: '/home/dev/.orca/claude/work-account/skills',
           defaultDeployMode: kSkillDeployModeSymlink,
           effectiveDeployMode: kSkillDeployModeSymlink,
@@ -1633,6 +2364,7 @@ SkillState _buildDemoSkillState() {
           environment: kSkillClientEnvWSL,
           accountLabel: 'Ubuntu-24.04',
           installed: true,
+          managed: true,
           crossBoundary: true,
           skillsDir: r'\\wsl.localhost\Ubuntu-24.04\home\dev\.agents\skills',
           defaultDeployMode: kSkillDeployModeCopy,
@@ -1735,6 +2467,10 @@ description: 内网灰度发布核对清单
         enableClawHub: true,
         autoCheckUpdates: false,
         blockHighRiskByDefault: true,
+        managedClients: {
+          'm-mac': ['antigravity', 'claude-code', 'codex', 'opencode'],
+          'm-linux': ['antigravity', 'claude-code', 'codex'],
+        },
       ),
       skills: skills,
       assignments: assignments,
@@ -1753,6 +2489,59 @@ description: 内网灰度发布核对清单
     },
     fileCache: fileCache,
     initialized: true,
+  );
+}
+
+SkillScanResult _buildDemoProbe(String machineId, SkillSettings settings) {
+  final managed = settings.managedClientsFor(machineId).toSet();
+  return SkillScanResult(
+    machineId: machineId,
+    centralStoreDir: '~/.qingya/skills',
+    clients: [
+      SkillClientStatus(
+        clientId: 'claude-code',
+        displayName: 'Claude Code',
+        environment: kSkillClientEnvNative,
+        installed: true,
+        managed: managed.contains('claude-code'),
+        skillsDir: '~/.claude/skills',
+        managedCount: 2,
+        unmanagedCount: 1,
+      ),
+      SkillClientStatus(
+        clientId: 'codex',
+        displayName: 'Codex',
+        environment: kSkillClientEnvNative,
+        installed: true,
+        managed: managed.contains('codex'),
+        skillsDir: '~/.codex/skills',
+        managedCount: 1,
+        unmanagedCount: 2,
+      ),
+      SkillClientStatus(
+        clientId: 'antigravity',
+        displayName: 'Antigravity',
+        environment: kSkillClientEnvNative,
+        installed: true,
+        managed: managed.contains('antigravity'),
+        skillsDir: '~/.gemini/config/skills',
+        defaultDeployMode: kSkillDeployModeCopy,
+        effectiveDeployMode: kSkillDeployModeCopy,
+        managedCount: 1,
+      ),
+      SkillClientStatus(
+        clientId: 'cursor',
+        displayName: 'Cursor',
+        environment: kSkillClientEnvNative,
+        installed: true,
+        managed: managed.contains('cursor'),
+        skillsDir: '~/.cursor/skills',
+        defaultDeployMode: kSkillDeployModeCopy,
+        effectiveDeployMode: kSkillDeployModeCopy,
+        unmanagedCount: 2,
+      ),
+    ],
+    scannedAt: DateTime.now(),
   );
 }
 

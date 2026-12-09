@@ -14,9 +14,12 @@ import 'package:qingya/domain/mcp_models.dart';
 import 'package:qingya/domain/mcp_snippet_parser.dart';
 import 'package:qingya/domain/models.dart';
 import 'package:qingya/theme/qingya_theme.dart';
+import 'package:qingya/ui/pages/agents_page.dart';
 import 'package:qingya/ui/pages/mcp_gateway_page.dart';
+import 'package:qingya/ui/pages/projects_page.dart';
 import 'package:qingya/ui/pages/session_detail_page.dart';
 import 'package:qingya/ui/pages/usage_page.dart';
+import 'package:qingya/ui/widgets/common/header_device_menu.dart';
 import 'package:qingya/ui/widgets/mcp/mcp_common_widgets.dart';
 import 'package:qingya/ui/widgets/mcp/mcp_editors.dart';
 import 'package:qingya/ui/widgets/mcp/mcp_linkage_cards.dart';
@@ -222,15 +225,17 @@ void main() {
       (tester) async {
         await pumpApp(tester, size: const Size(1280, 820));
 
-        // 桌面侧栏应展示分组标题与全部 5 个 MCP 网关直达入口
+        // 桌面侧栏应展示共用「工作区（代理 / 项目）」与精简后的「MCP 网关（实时路由 / 工具服务 / 调用日志）」
         expect(find.text('监控'), findsOneWidget);
         expect(find.text('分析'), findsOneWidget);
+        expect(find.text('工作区'), findsOneWidget);
+        expect(find.text('代理'), findsOneWidget);
+        expect(find.text('项目'), findsOneWidget);
         expect(find.text('MCP 网关'), findsOneWidget);
         expect(find.text('实时路由'), findsOneWidget);
         expect(find.text('工具服务'), findsOneWidget);
-        expect(find.text('客户端'), findsOneWidget);
-        expect(find.text('项目'), findsOneWidget);
         expect(find.text('调用日志'), findsOneWidget);
+        expect(find.text('客户端'), findsNothing);
 
         // 点击侧栏「实时路由」进入网关实时路由页（桌面端顶栏不重复渲染内联 Tab 条）
         await tester.tap(find.text('实时路由'));
@@ -377,29 +382,37 @@ void main() {
         expect(find.text('外观与显示'), findsOneWidget);
         expect(find.text('关于与更新'), findsOneWidget);
 
-        // 通过桌面侧栏切换到「客户端」：多设备同页平铺，展示官方图标与在线连接态
-        await tester.tap(find.text('客户端'));
+        // 通过桌面侧栏切换到共用「代理」页：展示等高极简卡片、独立双开关与统一历史快照
+        await tester.tap(find.text('代理'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(find.text('重新检测'), findsWidgets);
-        expect(find.text('快照回滚'), findsWidgets);
+        expect(find.byType(AgentsPage), findsOneWidget);
+        expect(find.text('添加代理'), findsWidgets);
+        expect(find.text('历史快照'), findsWidgets);
         expect(find.text('在线连接'), findsWidgets);
         expect(find.text('Claude Code'), findsWidgets);
-        expect(find.textContaining('未检测到的其他客户端'), findsWidgets);
 
-        // 通过桌面侧栏切换到「项目」：按当前选中设备展示本地目录映射，支持展开管理专属服务与删除二次确认
+        // 通过桌面侧栏切换到共用「项目」页：展示等高项目摘要卡片，点击进入右侧项目详情抽屉管理目录、专属服务与项目级技能
         await tester.tap(find.text('项目'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(find.byType(McpHeaderDeviceMenu), findsOneWidget);
+        expect(find.byType(ProjectsPage), findsOneWidget);
+        expect(find.byType(QingyaHeaderDeviceMenu), findsOneWidget);
         expect(find.text('新建项目'), findsOneWidget);
-        expect(find.text('改目录'), findsWidgets);
+        expect(find.text('Qingya 轻芽'), findsOneWidget);
+        await tester.tap(find.text('Qingya 轻芽'));
+        await tester.pumpAndSettle();
+        expect(find.text('修改目录'), findsWidgets);
         expect(find.text('本地 SQLite 调试'), findsOneWidget);
         expect(find.text('添加专属服务'), findsWidgets);
-        await tester.tap(find.byTooltip('删除项目').first);
+        expect(find.textContaining('项目级技能'), findsWidgets);
+        expect(find.text('添加技能'), findsWidgets);
+        await tester.tap(find.text('删除项目'));
         await tester.pumpAndSettle();
         expect(find.text('确认删除'), findsOneWidget);
         await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.close_rounded).last);
         await tester.pumpAndSettle();
 
         // 通过桌面侧栏切换到「调用日志」：按当前设备过滤并展示具体时间，验证筛选弹层、重置与清空二次确认
@@ -454,24 +467,12 @@ void main() {
         expect(find.text('一键导入'), findsNothing);
         expect(find.text('添加服务'), findsNothing);
 
-        // 切换到 Tab 1（服务）：手机端保留全部休眠与服务开关
+        // 切换到 Tab 1（服务）：手机端保留全部休眠与服务开关，且分段条不再混入虚假的「代理 / 项目」跳转项
         await tester.tap(find.textContaining('服务 ('));
         await tester.pumpAndSettle();
         expect(find.text('全部休眠'), findsOneWidget);
         expect(find.byType(Switch), findsWidgets);
-
-        // Tab 2（客户端）：手机端隐藏重新检测与导入，保留快照回滚查看
-        await tester.tap(find.text('客户端'));
-        await tester.pumpAndSettle();
-        expect(find.text('客户端写入请在桌面端操作'), findsOneWidget);
-        expect(find.text('重新检测'), findsNothing);
-        expect(find.text('快照回滚'), findsWidgets);
-
-        // Tab 3（项目）：手机端隐藏新建项目
-        await tester.tap(find.textContaining('项目 ('));
-        await tester.pumpAndSettle();
-        expect(find.text('项目编辑请在桌面端操作'), findsOneWidget);
-        expect(find.text('新建项目'), findsNothing);
+        expect(find.text('代理'), findsNothing);
 
         // Tab 4（日志）：支持查看脱敏明细并触发重放
         await tester.tap(find.text('日志'));
@@ -486,6 +487,29 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('已脱敏'), findsOneWidget);
         expect(find.text('重新执行'), findsOneWidget);
+        Navigator.of(tester.element(find.text('重新执行'))).pop();
+        await tester.pumpAndSettle();
+
+        // 返回设备页：通过设备页顶部的「代理 ›」「项目 ›」直达入口进入工作区，验证手机只读边界
+        await tester.tap(find.byTooltip('返回'));
+        await tester.pumpAndSettle();
+        expect(find.text('代理 ›'), findsOneWidget);
+        expect(find.text('项目 ›'), findsOneWidget);
+
+        await tester.tap(find.text('代理 ›'));
+        await tester.pumpAndSettle();
+        expect(find.byType(AgentsPage), findsOneWidget);
+        expect(find.text('代理开关与配置请在桌面端操作'), findsOneWidget);
+        expect(find.text('添加代理'), findsNothing);
+        expect(find.text('历史快照'), findsWidgets);
+        await tester.tap(find.byTooltip('返回'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('项目 ›'));
+        await tester.pumpAndSettle();
+        expect(find.byType(ProjectsPage), findsOneWidget);
+        expect(find.text('项目配置请在桌面端操作'), findsOneWidget);
+        expect(find.text('新建项目'), findsNothing);
       },
     );
 
@@ -670,19 +694,30 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
-        // 打开快照历史弹层在 360px 下不溢出
-        final ctx = tester.element(find.byType(McpGatewayPage));
-        final container = ProviderScope.containerOf(ctx);
-        // 切至客户端页并点开快照回滚弹层
-        final clientsTab = find.text('客户端');
-        await tester.ensureVisible(clientsTab);
-        await tester.pumpAndSettle();
-        await tester.tap(clientsTab);
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('快照回滚').first);
+        // 360px 窄屏验证共用「代理」页与配置快照弹层不溢出
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              sharedPrefsProvider.overrideWithValue(prefs),
+              mcpGatewayTabProvider.overrideWith((ref) => kMcpTabRouting),
+              mcpSelectedMachineIdProvider.overrideWith((ref) => 'm-thinkbook'),
+            ],
+            child: MaterialApp(
+              theme: QingyaTheme.light(),
+              home: const AgentsPage(initialMachineId: 'm-thinkbook'),
+            ),
+          ),
+        );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(find.textContaining('配置快照历史与回滚'), findsOneWidget);
+        await tester.tap(find.text('历史快照').first);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('网关配置'), findsOneWidget);
+        expect(find.text('技能目录'), findsOneWidget);
+        await tester.tap(find.text('技能目录'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
         await tester.tap(find.byIcon(Icons.close_rounded).last);
         await tester.pumpAndSettle();
 
@@ -710,7 +745,7 @@ void main() {
         );
         MCPUpstreamTemplate? edited;
         final future = showMcpUpstreamEditorSheet(
-          tester.element(find.byType(McpGatewayPage)),
+          tester.element(find.byType(AgentsPage)),
           initial: original,
         ).then((v) => edited = v);
         await tester.pumpAndSettle();
@@ -728,6 +763,9 @@ void main() {
         expect(edited!.managed?.stopGraceSec, 7);
         expect(edited!.managed?.autoRestart, isTrue);
         expect(edited!.managed?.maxRestarts, 4);
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(AgentsPage)),
+        );
         expect(container.read(mcpGatewayRepositoryProvider).initialized, isTrue);
       },
     );

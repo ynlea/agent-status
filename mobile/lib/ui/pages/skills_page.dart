@@ -8,6 +8,7 @@ import '../../data/models/skill_models.dart';
 import '../../data/prefs/active_connection.dart';
 import '../../data/repo/skill_repository.dart';
 import '../../data/repo/status_repository.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
@@ -17,12 +18,12 @@ import '../widgets/common/skeleton.dart';
 import '../widgets/common/smooth_scroll.dart';
 import '../widgets/skills/skill_common_widgets.dart';
 import '../widgets/skills/skill_import_wizard.dart';
-import '../widgets/skills/skills_agents_tab.dart';
 import '../widgets/skills/skills_discover_tab.dart';
 import '../widgets/skills/skills_library_tab.dart';
+import '../widgets/workspace/workspace_navigation.dart';
 
 /// 轻芽多设备技能管理主页面（与 MCP 网关 1:1 视觉与版心规范对齐）：
-/// - 统一 `maxWidth: 1360` 版心与通用顶栏右侧 `QingyaHeaderDeviceMenu` 设备切换器
+/// - 统一流式大屏版心（`kQingyaFluidMaxWidth`）与通用顶栏右侧 `QingyaHeaderDeviceMenu` 设备切换器
 /// - 桌面端由侧边栏「技能管理」分组直达 3 大子页（技能库 / 发现安装 / 代理目录）
 /// - 手机端推入 `/mobile-skills`，顶部单行等高顶栏，分段切换条自然下沉至内容区顶部
 class SkillsPage extends ConsumerStatefulWidget {
@@ -43,6 +44,8 @@ class SkillsPage extends ConsumerStatefulWidget {
 
 class _SkillsPageState extends ConsumerState<SkillsPage> {
   final _scrollCtrl = QingyaScrollController();
+  int _lastTab = kSkillTabLibrary;
+  bool _reverseTab = false;
 
   SkillMachineStatus? _resolveSelectedMachine(
     List<SkillMachineStatus> machines,
@@ -72,11 +75,15 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
       if (!mounted) return;
       final initMid = widget.initialMachineId?.trim();
       if (initMid != null && initMid.isNotEmpty) {
-        ref.read(skillSelectedMachineIdProvider.notifier).state = initMid;
+        syncWorkspaceMachineSelection(ref, initMid);
       }
       if (widget.initialTab != null) {
+        if (widget.initialTab == kSkillTabAgents) {
+          navigateToAgents(context, ref, machineId: initMid);
+          return;
+        }
         ref.read(skillTabProvider.notifier).state =
-            widget.initialTab!.clamp(kSkillTabLibrary, kSkillTabAgents);
+            widget.initialTab!.clamp(kSkillTabLibrary, kSkillTabDiscover);
       }
       unawaited(ref.read(skillRepositoryProvider.notifier).ensureInitialized());
     });
@@ -91,7 +98,7 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
         nextMid != oldWidget.initialMachineId?.trim()) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        ref.read(skillSelectedMachineIdProvider.notifier).state = nextMid;
+        syncWorkspaceMachineSelection(ref, nextMid);
       });
     }
     if (widget.initialTab != null &&
@@ -112,12 +119,24 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
   void _selectMachine(String machineId) {
     final trimmed = machineId.trim();
     if (trimmed.isEmpty) return;
-    ref.read(skillSelectedMachineIdProvider.notifier).state = trimmed;
+    syncWorkspaceMachineSelection(ref, trimmed);
   }
 
   void _switchTab(int tab) {
-    ref.read(skillTabProvider.notifier).state =
-        tab.clamp(kSkillTabLibrary, kSkillTabAgents);
+    if (tab == kSkillTabAgents) {
+      navigateToAgents(
+        context,
+        ref,
+        machineId: ref.read(skillSelectedMachineIdProvider),
+      );
+      return;
+    }
+    final next = tab.clamp(kSkillTabLibrary, kSkillTabDiscover);
+    if (next != _lastTab) {
+      _reverseTab = next < _lastTab;
+      _lastTab = next;
+    }
+    ref.read(skillTabProvider.notifier).state = next;
     if (_scrollCtrl.hasClients) {
       _scrollCtrl.jumpTo(0);
     }
@@ -130,12 +149,21 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
       machineName: machine.displayName,
     );
     if (!mounted || res == null) return;
+    final parts = <String>[
+      if (res.created > 0) '新增 ${res.created} 项',
+      if (res.updated > 0) '更新 ${res.updated} 项',
+      if (res.relinked > 0) '回链 ${res.relinked} 处',
+      if (res.conflict > 0) '冲突跳过 ${res.conflict} 项',
+      if (res.failed > 0) '失败 ${res.failed} 项',
+      if (res.skipped > res.conflict + res.failed)
+        '跳过 ${res.skipped - res.conflict - res.failed} 项',
+    ];
     ScaffoldMessenger.maybeOf(context)
       ?..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
           content: Text(
-            '导入完成：新增 ${res.created} 项，回链 ${res.relinked} 处',
+            parts.isEmpty ? '导入已完成' : '导入完成：${parts.join('，')}',
           ),
         ),
       );
@@ -182,7 +210,11 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
     final statusSnap = ref.watch(statusRepositoryProvider);
     final repo = ref.read(skillRepositoryProvider.notifier);
     final tabIndex =
-        ref.watch(skillTabProvider).clamp(kSkillTabLibrary, kSkillTabAgents);
+        ref.watch(skillTabProvider).clamp(kSkillTabLibrary, kSkillTabDiscover);
+    if (tabIndex != _lastTab) {
+      _reverseTab = tabIndex < _lastTab;
+      _lastTab = tabIndex;
+    }
     final selectedId = ref.watch(skillSelectedMachineIdProvider);
 
     final conn = ref.watch(activeConnectionProvider);
@@ -214,17 +246,20 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
           )
         : null;
 
+    final desktopEdit = isSkillDesktopEditMode(context);
     final showSegmentBar = !wide || !widget.managedByShell;
     final segmentBar = showSegmentBar
-        ? SegmentedToggle<int>(
-            compact: !wide,
-            value: tabIndex,
-            options: const [
-              (kSkillTabLibrary, '技能库'),
-              (kSkillTabDiscover, '发现安装'),
-              (kSkillTabAgents, '代理目录'),
-            ],
-            onChanged: _switchTab,
+        ? SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: SegmentedToggle<int>(
+              compact: !wide,
+              value: tabIndex,
+              options: const [
+                (kSkillTabLibrary, '技能库'),
+                (kSkillTabDiscover, '技能市场'),
+              ],
+              onChanged: _switchTab,
+            ),
           )
         : null;
 
@@ -234,13 +269,18 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
           machines: machines,
           selectedMachine: selectedMachine,
         ),
-      kSkillTabAgents => SkillsAgentsTab(
-          state: skillState,
-          machine: selectedMachine,
-        ),
       _ => SkillsLibraryTab(
           state: skillState,
           machine: selectedMachine,
+          onOpenAddSkill: desktopEdit
+              ? () => unawaited(
+                    showAddSkillSheet(
+                      context,
+                      machines: machines,
+                      selectedMachine: selectedMachine,
+                    ),
+                  )
+              : null,
           onOpenImport: (selectedMachine != null && selectedMachine.online)
               ? () => unawaited(_openImportWizard(selectedMachine))
               : null,
@@ -248,13 +288,14 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
         ),
     };
 
+    final hPad = qingyaHorizontalPadding(context);
     final listContent = SingleChildScrollView(
       controller: _scrollCtrl,
       physics: qingyaScrollPhysics(alwaysScrollable: true),
       padding: EdgeInsets.fromLTRB(
-        wide ? 24 : 16,
+        hPad,
         wide ? 16 : 12,
-        wide ? 24 : 16,
+        hPad,
         wide ? 40 : MediaQuery.paddingOf(context).bottom + 32,
       ),
       child: Column(
@@ -305,7 +346,8 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
           if (skillState.loading && !skillState.initialized)
             const QingyaListSkeleton(itemCount: 4, showMetricsStrip: false)
           else
-            QingyaFadeSwitcher(
+            QingyaSharedAxisSwitcher(
+              reverse: _reverseTab,
               child: KeyedSubtree(
                 key: ValueKey('skills_tab_$tabIndex'),
                 child: tabBody,
@@ -319,7 +361,7 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
         ? Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1360),
+              constraints: const BoxConstraints(maxWidth: kQingyaFluidMaxWidth),
               child: listContent,
             ),
           )
@@ -330,8 +372,7 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
 
     final headerTitle = (wide && widget.managedByShell)
         ? switch (tabIndex) {
-            kSkillTabDiscover => '发现安装',
-            kSkillTabAgents => '代理目录',
+            kSkillTabDiscover => '技能市场',
             _ => '技能库',
           }
         : '技能管理';
@@ -357,61 +398,45 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
                   )
                 : null,
             actions: [
+              if (wide && desktopEdit)
+                QingyaHeaderActionPill(
+                  label: '添加技能',
+                  icon: Icons.add_rounded,
+                  primary: true,
+                  onTap: busy
+                      ? null
+                      : () => unawaited(
+                            showAddSkillSheet(
+                              context,
+                              machines: machines,
+                              selectedMachine: selectedMachine,
+                            ),
+                          ),
+                ),
               if (wide &&
+                  desktopEdit &&
                   tabIndex == kSkillTabLibrary &&
                   selectedMachine != null &&
                   selectedMachine.online)
                 QingyaHeaderActionPill(
                   label: '一键导入',
                   icon: Icons.auto_fix_high_rounded,
-                  primary: true,
                   onTap: busy
                       ? null
                       : () => unawaited(_openImportWizard(selectedMachine)),
                 ),
-              if (wide && tabIndex == kSkillTabLibrary)
+              if (wide && desktopEdit && tabIndex == kSkillTabLibrary)
                 QingyaHeaderActionPill(
                   label: '检查更新',
                   icon: Icons.system_update_alt_rounded,
                   onTap: busy ? null : () => unawaited(_handleCheckUpdates()),
                 ),
-              if (wide &&
-                  tabIndex == kSkillTabAgents &&
-                  selectedMachine != null &&
-                  selectedMachine.online) ...[
-                QingyaHeaderActionPill(
-                  label: '重新扫描',
-                  icon: Icons.radar_rounded,
-                  primary: true,
-                  onTap: busy
-                      ? null
-                      : () => unawaited(
-                            repo.scanMachine(selectedMachine.machineId),
-                          ),
-                ),
-                QingyaHeaderActionPill(
-                  label: '快照回滚',
-                  icon: Icons.history_rounded,
-                  onTap: () => unawaited(
-                    showSkillSnapshotsSheet(
-                      context,
-                      ref,
-                      machineId: selectedMachine.machineId,
-                      machineName: selectedMachine.displayName,
-                    ),
-                  ),
-                ),
-              ],
               if (deviceMenu != null) deviceMenu,
               QingyaHeaderIconButton(
-                icon: Icons.sync_rounded,
-                tooltip: '触发同步',
+                icon: Icons.refresh_rounded,
+                tooltip: '刷新状态',
                 loading: skillState.loading || busy,
-                onTap: () => unawaited(
-                  repo.triggerSync(
-                    machineId: selectedMachine?.machineId ?? '',
-                  ),
-                ),
+                onTap: () => unawaited(repo.refreshAll()),
               ),
               QingyaHeaderIconButton(
                 icon: Icons.tune_rounded,

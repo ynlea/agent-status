@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../data/models/skill_models.dart';
 import '../../../data/repo/skill_repository.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/agent_icon.dart';
 import '../common/dashboard_card.dart';
@@ -14,25 +15,27 @@ import '../mcp/mcp_common_widgets.dart';
 import 'skill_common_widgets.dart';
 import 'skill_detail_drawer.dart';
 
-enum _SkillScopeFilter { all, global, deviceLocal, project }
+enum _SkillScopeFilter { all, global, deviceLocal }
 
-enum _SkillStatusFilter { all, updateAvailable, conflict, highRisk, disabled }
+enum _SkillStatusFilter { all, updateAvailable, conflict, disabled }
 
-/// Tab 1（技能库）：
-/// - 多机待同步/冲突飘条 + 搜索与作用域/代理/状态筛选
-/// - >= 1040px 采用 `McpDataTableCard` 数据表；< 1040px 自动切换为独立卡片列表
-/// - 手机端（< 720px）严格保持只读浏览 + 启停开关 + 触发同步边界
+/// Tab 1（技能库，对标「工具服务」简化实现）：
+/// - 仅展示当前设备默认作用域技能（全设备 + 仅本机），项目级技能彻底剥离至共用「项目」页
+/// - 筛选栏与「启用代理」列严格收敛为当前设备在「代理」页已接管的代理（视图过滤，不删除其他设备分配）
+/// - 宽屏（>=1040）呈现精简数据表并内置行内启停开关；中窄屏与手机端自动切为卡片列表
 class SkillsLibraryTab extends ConsumerStatefulWidget {
   const SkillsLibraryTab({
     super.key,
     required this.state,
     required this.machine,
+    this.onOpenAddSkill,
     this.onOpenImport,
     this.onJumpToDiscover,
   });
 
   final SkillState state;
   final SkillMachineStatus? machine;
+  final VoidCallback? onOpenAddSkill;
   final VoidCallback? onOpenImport;
   final VoidCallback? onJumpToDiscover;
 
@@ -58,25 +61,52 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
     final width = MediaQuery.sizeOf(context).width;
     final desktopEdit = isSkillDesktopEditMode(context);
     final useTable = width >= 1040;
+    final inlineToolbar = width >= 960;
+    final compactToolbar = width < 640;
     final repo = ref.read(skillRepositoryProvider.notifier);
     final selectedMid = widget.machine?.machineId ?? '';
-    final allSkills = widget.state.skills;
 
-    final knownAgents = <String>{
-      for (final a in widget.state.assignments) a.clientId,
-      for (final cl in widget.machine?.clients ?? const <SkillClientStatus>[])
-        cl.clientId,
-    }.toList()
-      ..sort();
-
-    final query = _searchCtrl.text.trim().toLowerCase();
-    final visible = allSkills.where((skill) {
+    // 剥离项目级技能（归属共用「项目」页）及不属于当前设备的单机技能
+    final defaultSkills = widget.state.skills.where((skill) {
+      if (skill.scope == kSkillScopeProject) return false;
       if (skill.scope == kSkillScopeDeviceLocal &&
           skill.machineId.isNotEmpty &&
           selectedMid.isNotEmpty &&
           skill.machineId != selectedMid) {
         return false;
       }
+      return true;
+    }).toList();
+
+    // 仅从当前设备在「代理」页已接管的代理生成筛选项
+    final managedAgents = selectedMid.isNotEmpty
+        ? (widget.state.settings.managedClientsFor(selectedMid)..sort())
+        : (<String>{
+            for (final list in widget.state.settings.managedClients.values)
+              ...list,
+          }.toList()
+          ..sort());
+    final activeAgentFilter =
+        managedAgents.contains(_agentFilter) ? _agentFilter : '';
+
+    final globalCount =
+        defaultSkills.where((s) => s.scope == kSkillScopeGlobal).length;
+    final localCount =
+        defaultSkills.where((s) => s.scope == kSkillScopeDeviceLocal).length;
+    final hasBothScopes = globalCount > 0 && localCount > 0;
+
+    final updateCount = defaultSkills.where((s) => s.updateAvailable).length;
+    final conflictSkillCount = defaultSkills
+        .where(
+          (s) => widget.state
+              .conflictsForSkill(s, machineId: selectedMid)
+              .isNotEmpty,
+        )
+        .length;
+    final disabledCount = defaultSkills.where((s) => !s.enabled).length;
+
+    final query = _searchCtrl.text.trim().toLowerCase();
+    final visible = defaultSkills.where((skill) {
       if (_scopeFilter == _SkillScopeFilter.global &&
           skill.scope != kSkillScopeGlobal) {
         return false;
@@ -85,15 +115,12 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
           skill.scope != kSkillScopeDeviceLocal) {
         return false;
       }
-      if (_scopeFilter == _SkillScopeFilter.project &&
-          skill.scope != kSkillScopeProject) {
-        return false;
-      }
-      if (_agentFilter.isNotEmpty) {
+      if (activeAgentFilter.isNotEmpty) {
         final enabled = widget.state.isAssignedEnabled(
           skill.id,
-          _agentFilter,
+          activeAgentFilter,
           machineId: selectedMid,
+          scope: kSkillScopeGlobal,
         );
         if (!enabled) return false;
       }
@@ -108,10 +135,6 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
       if (_statusFilter == _SkillStatusFilter.conflict && conflicts.isEmpty) {
         return false;
       }
-      if (_statusFilter == _SkillStatusFilter.highRisk &&
-          !skill.audit.isHighRisk) {
-        return false;
-      }
       if (_statusFilter == _SkillStatusFilter.disabled && skill.enabled) {
         return false;
       }
@@ -121,9 +144,22 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
       return true;
     }).toList();
 
+    final hasActiveFilter = _scopeFilter != _SkillScopeFilter.all ||
+        _statusFilter != _SkillStatusFilter.all ||
+        activeAgentFilter.isNotEmpty ||
+        query.isNotEmpty;
     final conflictCount = widget.state.totalConflictCount;
     final pendingCount = widget.state.pendingSyncMachineCount;
     final busy = widget.state.busyHint != null;
+
+    void resetFilters() {
+      _searchCtrl.clear();
+      setState(() {
+        _scopeFilter = _SkillScopeFilter.all;
+        _statusFilter = _SkillStatusFilter.all;
+        _agentFilter = '';
+      });
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -141,184 +177,313 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
           const QingyaDesktopOnlyHintCard(
             compact: true,
             title: '手机端为只读与快捷控台',
-            message: '支持查看 SKILL.md、审查文件清单、按代理启停与触发同步；安装、去重导入、冲突覆盖与删除请在轻芽桌面端操作。',
+            message: '支持查看 SKILL.md、审查文件清单、启停开关与触发同步；安装、导入、冲突覆盖与删除请在轻芽桌面端操作。',
           ),
           const SizedBox(height: 12),
         ],
-        _buildFilterToolbar(c, knownAgents),
-        const SizedBox(height: 12),
-        if (visible.isEmpty)
-          DashboardCard(
-            child: EmptyState(
-              compact: true,
-              icon: Icons.auto_awesome_outlined,
-              title: allSkills.isEmpty ? '技能库尚为空' : '没有符合筛选条件的技能',
-              subtitle: allSkills.isEmpty
-                  ? (desktopEdit
-                      ? '可点击「一键导入」纳管本机已有技能，或前往「发现安装」添加。'
-                      : '请在轻芽桌面端导入或安装技能后再于手机端查看与启停。')
-                  : '尝试清空搜索关键词或切换作用域与状态筛选。',
-              action: desktopEdit && allSkills.isEmpty
-                  ? Wrap(
-                      spacing: 8,
-                      children: [
-                        if (widget.onOpenImport != null)
-                          McpSoftActionButton(
-                            label: '一键导入',
-                            icon: Icons.auto_fix_high_rounded,
-                            primary: true,
-                            compact: true,
-                            onTap: widget.onOpenImport,
-                          ),
-                        if (widget.onJumpToDiscover != null)
-                          McpSoftActionButton(
-                            label: '发现安装',
-                            icon: Icons.explore_outlined,
-                            compact: true,
-                            onTap: widget.onJumpToDiscover,
-                          ),
-                      ],
-                    )
-                  : null,
-            ),
-          )
-        else if (useTable)
-          _buildDataTable(context, c, visible, selectedMid)
-        else
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              for (var i = 0; i < visible.length; i++) ...[
-                if (i > 0) const SizedBox(height: 10),
-                _buildMobileCard(
-                  context,
-                  c,
-                  visible[i],
-                  selectedMid,
-                  desktopEdit,
-                ),
-              ],
-            ],
+        if (defaultSkills.isNotEmpty || hasActiveFilter) ...[
+          _buildFilterToolbar(
+            c,
+            totalCount: defaultSkills.length,
+            globalCount: globalCount,
+            localCount: localCount,
+            hasBothScopes: hasBothScopes,
+            updateCount: updateCount,
+            conflictSkillCount: conflictSkillCount,
+            disabledCount: disabledCount,
+            managedAgents: managedAgents,
+            activeAgentFilter: activeAgentFilter,
+            hasActiveFilter: hasActiveFilter,
+            inlineToolbar: inlineToolbar,
+            compactToolbar: compactToolbar,
+            onReset: resetFilters,
           ),
+          const SizedBox(height: 12),
+        ],
+        QingyaFadeThroughSwitcher(
+          child: visible.isEmpty
+              ? KeyedSubtree(
+                  key: ValueKey(
+                    'skills-empty-${_scopeFilter.name}-${_statusFilter.name}-$activeAgentFilter-${defaultSkills.isEmpty}',
+                  ),
+                  child: DashboardCard(
+                    child: EmptyState(
+                      compact: true,
+                      icon: Icons.auto_awesome_outlined,
+                      title: defaultSkills.isEmpty ? '技能库尚为空' : '没有符合筛选条件的技能',
+                      subtitle: defaultSkills.isEmpty
+                          ? (desktopEdit
+                              ? '可点击「添加技能」粘贴地址或选择本地包安装，也可「一键导入」本机已有技能。'
+                              : '请在桌面端导入或安装技能后再于手机端查看与启停。')
+                          : '尝试清空搜索关键词或重置筛选条件。',
+                      action: defaultSkills.isEmpty
+                          ? (desktopEdit
+                              ? Wrap(
+                                  spacing: 8,
+                                  children: [
+                                    if (widget.onOpenAddSkill != null)
+                                      McpSoftActionButton(
+                                        label: '添加技能',
+                                        icon: Icons.add_rounded,
+                                        primary: true,
+                                        compact: true,
+                                        onTap: widget.onOpenAddSkill,
+                                      ),
+                                    if (widget.onOpenImport != null)
+                                      McpSoftActionButton(
+                                        label: '一键导入',
+                                        icon: Icons.auto_fix_high_rounded,
+                                        primary: widget.onOpenAddSkill == null,
+                                        compact: true,
+                                        onTap: widget.onOpenImport,
+                                      ),
+                                    if (widget.onJumpToDiscover != null)
+                                      McpSoftActionButton(
+                                        label: '技能市场',
+                                        icon: Icons.explore_outlined,
+                                        compact: true,
+                                        onTap: widget.onJumpToDiscover,
+                                      ),
+                                  ],
+                                )
+                              : null)
+                          : McpSoftActionButton(
+                              label: '重置筛选',
+                              compact: true,
+                              onTap: resetFilters,
+                            ),
+                    ),
+                  ),
+                )
+              : useTable
+                  ? KeyedSubtree(
+                      key: ValueKey(
+                        'skills-table-${_scopeFilter.name}-${_statusFilter.name}-$activeAgentFilter',
+                      ),
+                      child: _buildDataTable(
+                        context,
+                        c,
+                        visible,
+                        selectedMid,
+                        busy,
+                        repo,
+                      ),
+                    )
+                  : Column(
+                      key: ValueKey(
+                        'skills-cards-${_scopeFilter.name}-${_statusFilter.name}-$activeAgentFilter',
+                      ),
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (var i = 0; i < visible.length; i++) ...[
+                          if (i > 0) const SizedBox(height: 10),
+                          QingyaEntrance(
+                            key: ValueKey('skill-card-${visible[i].id}'),
+                            index: i,
+                            child: _buildMobileCard(
+                              context,
+                              c,
+                              visible[i],
+                              selectedMid,
+                              busy,
+                              repo,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+        ),
       ],
     );
   }
 
-  Widget _buildFilterToolbar(QingyaPalette c, List<String> knownAgents) {
+  Widget _buildFilterToolbar(
+    QingyaPalette c, {
+    required int totalCount,
+    required int globalCount,
+    required int localCount,
+    required bool hasBothScopes,
+    required int updateCount,
+    required int conflictSkillCount,
+    required int disabledCount,
+    required List<String> managedAgents,
+    required String activeAgentFilter,
+    required bool hasActiveFilter,
+    required bool inlineToolbar,
+    required bool compactToolbar,
+    required VoidCallback onReset,
+  }) {
+    final searchField = SizedBox(
+      height: 38,
+      child: TextField(
+        controller: _searchCtrl,
+        onChanged: (_) => setState(() {}),
+        style: TextStyle(fontSize: 13, color: c.textPrimary),
+        decoration: InputDecoration(
+          hintText: '搜索技能名称或说明...',
+          prefixIcon: Icon(
+            Icons.search_rounded,
+            size: 17,
+            color: c.textTertiary,
+          ),
+          suffixIcon: _searchCtrl.text.isEmpty
+              ? null
+              : IconButton(
+                  onPressed: () {
+                    _searchCtrl.clear();
+                    setState(() {});
+                  },
+                  icon: Icon(
+                    Icons.close_rounded,
+                    size: 15,
+                    color: c.textTertiary,
+                  ),
+                ),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: 8,
+          ),
+        ),
+      ),
+    );
+
+    final filterPills = Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        FilterPill(
+          label: '全部',
+          count: totalCount,
+          selected: _scopeFilter == _SkillScopeFilter.all &&
+              _statusFilter == _SkillStatusFilter.all &&
+              activeAgentFilter.isEmpty,
+          onTap: () => setState(() {
+            _scopeFilter = _SkillScopeFilter.all;
+            _statusFilter = _SkillStatusFilter.all;
+            _agentFilter = '';
+          }),
+        ),
+        if (hasBothScopes) ...[
+          FilterPill(
+            label: '全设备',
+            count: globalCount,
+            selected: _scopeFilter == _SkillScopeFilter.global,
+            onTap: () => setState(
+              () => _scopeFilter = _scopeFilter == _SkillScopeFilter.global
+                  ? _SkillScopeFilter.all
+                  : _SkillScopeFilter.global,
+            ),
+          ),
+          FilterPill(
+            label: '仅本机',
+            count: localCount,
+            dotColor: c.device,
+            selected: _scopeFilter == _SkillScopeFilter.deviceLocal,
+            onTap: () => setState(
+              () => _scopeFilter =
+                  _scopeFilter == _SkillScopeFilter.deviceLocal
+                      ? _SkillScopeFilter.all
+                      : _SkillScopeFilter.deviceLocal,
+            ),
+          ),
+        ],
+        if (updateCount > 0)
+          FilterPill(
+            label: '有更新',
+            count: updateCount,
+            dotColor: c.working,
+            selected: _statusFilter == _SkillStatusFilter.updateAvailable,
+            onTap: () => setState(
+              () => _statusFilter =
+                  _statusFilter == _SkillStatusFilter.updateAvailable
+                      ? _SkillStatusFilter.all
+                      : _SkillStatusFilter.updateAvailable,
+            ),
+          ),
+        if (conflictSkillCount > 0)
+          FilterPill(
+            label: '存在冲突',
+            count: conflictSkillCount,
+            dotColor: c.confirm,
+            selected: _statusFilter == _SkillStatusFilter.conflict,
+            onTap: () => setState(
+              () => _statusFilter =
+                  _statusFilter == _SkillStatusFilter.conflict
+                      ? _SkillStatusFilter.all
+                      : _SkillStatusFilter.conflict,
+            ),
+          ),
+        if (disabledCount > 0)
+          FilterPill(
+            label: '已停用',
+            count: disabledCount,
+            dotColor: c.offline,
+            selected: _statusFilter == _SkillStatusFilter.disabled,
+            onTap: () => setState(
+              () => _statusFilter =
+                  _statusFilter == _SkillStatusFilter.disabled
+                      ? _SkillStatusFilter.all
+                      : _SkillStatusFilter.disabled,
+            ),
+          ),
+        for (final cid in managedAgents)
+          FilterPill(
+            label: skillClientDisplayName(cid),
+            agent: skillClientAgentSlug(cid),
+            selected: activeAgentFilter == cid,
+            onTap: () => setState(
+              () => _agentFilter = activeAgentFilter == cid ? '' : cid,
+            ),
+          ),
+        if (hasActiveFilter)
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            onPressed: onReset,
+            child: const Text('重置', style: TextStyle(fontSize: 12)),
+          ),
+      ],
+    );
+
+    if (inlineToolbar) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          SizedBox(width: 280, child: searchField),
+          const SizedBox(width: 12),
+          Expanded(child: filterPills),
+        ],
+      );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        TextField(
-          controller: _searchCtrl,
-          onChanged: (_) => setState(() {}),
-          style: TextStyle(fontSize: 13.5, color: c.textPrimary),
-          decoration: InputDecoration(
-            hintText: '搜索技能名称、slug、标签或来源...',
-            hintStyle: TextStyle(fontSize: 13, color: c.textTertiary),
-            prefixIcon:
-                Icon(Icons.search_rounded, size: 18, color: c.textTertiary),
-            suffixIcon: _searchCtrl.text.isNotEmpty
-                ? IconButton(
-                    icon: Icon(
-                      Icons.close_rounded,
-                      size: 16,
-                      color: c.textTertiary,
-                    ),
-                    onPressed: () {
-                      _searchCtrl.clear();
-                      setState(() {});
-                    },
-                  )
-                : null,
-            isDense: true,
-            filled: true,
-            fillColor: c.card,
-            contentPadding:
-                const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(QingyaRadius.md),
-              borderSide: BorderSide(color: c.hairline),
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(QingyaRadius.md),
-              borderSide: BorderSide(color: c.hairline),
-            ),
-          ),
+        Row(
+          children: [
+            Expanded(child: searchField),
+            if (!compactToolbar && hasActiveFilter) ...[
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: onReset,
+                child: const Text('重置'),
+              ),
+            ],
+          ],
         ),
         const SizedBox(height: 10),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: [
-              FilterPill(
-                label: '全部作用域',
-                selected: _scopeFilter == _SkillScopeFilter.all,
-                onTap: () =>
-                    setState(() => _scopeFilter = _SkillScopeFilter.all),
-              ),
-              const SizedBox(width: 6),
-              FilterPill(
-                label: '全设备',
-                selected: _scopeFilter == _SkillScopeFilter.global,
-                onTap: () =>
-                    setState(() => _scopeFilter = _SkillScopeFilter.global),
-              ),
-              const SizedBox(width: 6),
-              FilterPill(
-                label: '仅本机',
-                selected: _scopeFilter == _SkillScopeFilter.deviceLocal,
-                onTap: () => setState(
-                  () => _scopeFilter = _SkillScopeFilter.deviceLocal,
-                ),
-              ),
-              const SizedBox(width: 6),
-              FilterPill(
-                label: '项目级',
-                selected: _scopeFilter == _SkillScopeFilter.project,
-                onTap: () =>
-                    setState(() => _scopeFilter = _SkillScopeFilter.project),
-              ),
-              const SizedBox(width: 12),
-              FilterPill(
-                label: '有更新',
-                selected: _statusFilter == _SkillStatusFilter.updateAvailable,
-                onTap: () => setState(
-                  () => _statusFilter =
-                      _statusFilter == _SkillStatusFilter.updateAvailable
-                          ? _SkillStatusFilter.all
-                          : _SkillStatusFilter.updateAvailable,
-                ),
-              ),
-              const SizedBox(width: 6),
-              FilterPill(
-                label: '存在冲突',
-                selected: _statusFilter == _SkillStatusFilter.conflict,
-                onTap: () => setState(
-                  () => _statusFilter =
-                      _statusFilter == _SkillStatusFilter.conflict
-                          ? _SkillStatusFilter.all
-                          : _SkillStatusFilter.conflict,
-                ),
-              ),
-              if (knownAgents.isNotEmpty) ...[
-                const SizedBox(width: 12),
-                for (final cid in knownAgents) ...[
-                  FilterPill(
-                    label: skillClientDisplayName(cid),
-                    agent: skillClientAgentSlug(cid),
-                    selected: _agentFilter == cid,
-                    onTap: () => setState(
-                      () => _agentFilter = _agentFilter == cid ? '' : cid,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                ],
-              ],
-            ],
-          ),
-        ),
+        filterPills,
       ],
     );
+  }
+
+  bool _shouldShowSlug(SkillRecord skill) {
+    final slug = skill.slug.trim();
+    if (slug.isEmpty) return false;
+    return slug.toLowerCase() != skill.displayName.trim().toLowerCase();
   }
 
   Widget _buildDataTable(
@@ -326,21 +491,32 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
     QingyaPalette c,
     List<SkillRecord> items,
     String selectedMid,
+    bool busy,
+    SkillRepository repo,
   ) {
     return McpDataTableCard(
       header: const Row(
         children: [
-          Expanded(flex: 32, child: McpTableHeadCell(label: '技能 / 说明')),
-          Expanded(flex: 14, child: McpTableHeadCell(label: '作用域')),
-          Expanded(flex: 16, child: McpTableHeadCell(label: '来源')),
+          Expanded(flex: 52, child: McpTableHeadCell(label: '技能')),
+          SizedBox(width: 16),
           Expanded(flex: 20, child: McpTableHeadCell(label: '启用代理')),
-          Expanded(flex: 14, child: McpTableHeadCell(label: '状态')),
-          SizedBox(width: 68, child: McpTableHeadCell(label: '操作', alignEnd: true)),
+          SizedBox(width: 16),
+          SizedBox(width: 112, child: McpTableHeadCell(label: '状态')),
+          SizedBox(width: 12),
+          SizedBox(
+            width: 82,
+            child: McpTableHeadCell(label: '操作', alignEnd: true),
+          ),
         ],
       ),
       rows: [
-        for (final skill in items)
-          _buildTableRow(context, c, skill, selectedMid),
+        for (var i = 0; i < items.length; i++)
+          QingyaEntrance(
+            key: ValueKey('skill-row-${items[i].id}'),
+            index: i,
+            offsetY: 6,
+            child: _buildTableRow(context, c, items[i], selectedMid, busy, repo),
+          ),
       ],
     );
   }
@@ -350,158 +526,250 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
     QingyaPalette c,
     SkillRecord skill,
     String selectedMid,
+    bool busy,
+    SkillRepository repo,
   ) {
     final enabledClients = widget.state.enabledClientsForSkill(
       skill.id,
       machineId: selectedMid,
+      scope: kSkillScopeGlobal,
+      managedOnly: selectedMid.isNotEmpty,
     );
     final conflicts = widget.state.conflictsForSkill(
       skill,
       machineId: selectedMid,
     );
+    final showSlug = _shouldShowSlug(skill);
+    final showScopeTag = skill.scope != kSkillScopeGlobal;
 
-    return InkWell(
-      onTap: () => unawaited(
-        showSkillDetailPanel(
-          context,
-          skill: skill,
-          machineId: selectedMid,
-          initialTab: conflicts.isNotEmpty ? 1 : 0,
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        hoverColor: c.surfaceSubtle.withValues(alpha: 0.45),
+        onTap: () => unawaited(
+          showSkillDetailPanel(
+            context,
+            skill: skill,
+            machineId: selectedMid,
+            initialTab: conflicts.isNotEmpty ? 1 : 0,
+          ),
         ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        child: Row(
-          children: [
-            Expanded(
-              flex: 32,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Flexible(
-                        child: Text(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+          child: Row(
+            children: [
+              Expanded(
+                flex: 52,
+                child: Row(
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                      ),
+                      alignment: Alignment.center,
+                      child: Icon(
+                        skillSemanticIcon(
+                          skill.slug,
                           skill.displayName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w600,
-                            color: c.textPrimary,
+                          skill.description,
+                        ),
+                        size: 17,
+                        color: skill.enabled ? c.textSecondary : c.textTertiary,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  skill.displayName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: skill.enabled
+                                        ? c.textPrimary
+                                        : c.textTertiary,
+                                  ),
+                                ),
+                              ),
+                              if (showSlug) ...[
+                                const SizedBox(width: 7),
+                                Text(
+                                  skill.slug,
+                                  style: qingyaMonoStyle(
+                                    size: 11,
+                                    color: c.textTertiary,
+                                    tabular: false,
+                                  ),
+                                ),
+                              ],
+                              if (showScopeTag) ...[
+                                const SizedBox(width: 7),
+                                SkillScopePill(scope: skill.scope),
+                              ],
+                            ],
                           ),
-                        ),
+                          if (skill.description.isNotEmpty) ...[
+                            const SizedBox(height: 3),
+                            Text(
+                              skill.description,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                height: 1.35,
+                                color: skill.enabled
+                                    ? c.textSecondary
+                                    : c.textTertiary,
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
-                      const SizedBox(width: 6),
-                      Text(
-                        skill.slug,
-                        style: qingyaMonoStyle(
-                          size: 11,
-                          color: c.textTertiary,
-                          tabular: false,
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (skill.description.isNotEmpty) ...[
-                    const SizedBox(height: 3),
-                    Text(
-                      skill.description,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, color: c.textSecondary),
                     ),
                   ],
-                ],
-              ),
-            ),
-            Expanded(
-              flex: 14,
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: SkillScopePill(scope: skill.scope),
-              ),
-            ),
-            Expanded(
-              flex: 16,
-              child: Text(
-                skillSourceKindLabel(
-                  skill.origin.kind,
-                  marketName: skill.origin.marketName,
                 ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 12.5, color: c.textSecondary),
               ),
-            ),
-            Expanded(
-              flex: 20,
-              child: enabledClients.isEmpty
-                  ? Text(
-                      '未分配代理',
-                      style: TextStyle(fontSize: 12, color: c.textTertiary),
-                    )
-                  : Wrap(
-                      spacing: 5,
-                      runSpacing: 4,
-                      children: [
-                        for (final cid in enabledClients.take(5))
-                          Tooltip(
-                            message: skillClientDisplayName(cid),
-                            child: AgentIcon(
-                              agent: skillClientAgentSlug(cid),
-                              size: 16,
-                              framed: true,
-                            ),
-                          ),
-                        if (enabledClients.length > 5)
-                          McpTagPill(
-                            label: '+${enabledClients.length - 5}',
-                            color: c.textSecondary,
-                            background: c.surfaceSubtle,
-                          ),
-                      ],
+              const SizedBox(width: 16),
+              Expanded(
+                flex: 20,
+                child: enabledClients.isEmpty
+                    ? Text(
+                        '未分配',
+                        style: TextStyle(fontSize: 12, color: c.textTertiary),
+                      )
+                    : Opacity(
+                        opacity: skill.enabled ? 1.0 : 0.45,
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            for (final cid in enabledClients.take(6))
+                              Tooltip(
+                                message: skillClientDisplayName(cid),
+                                child: AgentIcon(
+                                  agent: skillClientAgentSlug(cid),
+                                  size: 16,
+                                  framed: false,
+                                ),
+                              ),
+                            if (enabledClients.length > 6)
+                              Text(
+                                '+${enabledClients.length - 6}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: c.textTertiary,
+                                  fontFeatures: kTabularFigures,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+              ),
+              const SizedBox(width: 16),
+              SizedBox(
+                width: 112,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: _buildStatusIndicator(c, skill, conflicts),
+                ),
+              ),
+              const SizedBox(width: 12),
+              SizedBox(
+                width: 82,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    Transform.scale(
+                      scale: 0.78,
+                      child: Switch(
+                        value: skill.enabled,
+                        onChanged: busy
+                            ? null
+                            : (next) => unawaited(
+                                  repo.toggleSkillEnabled(skill, next),
+                                ),
+                      ),
                     ),
-            ),
-            Expanded(
-              flex: 14,
-              child: Wrap(
-                spacing: 4,
-                runSpacing: 4,
-                children: [
-                  if (conflicts.isNotEmpty)
-                    McpTagPill(
-                      label: '${conflicts.length} 冲突',
-                      color: c.confirm,
-                      background: c.confirmSoft,
-                    )
-                  else if (skill.updateAvailable)
-                    McpTagPill(
-                      label: '可更新',
-                      color: c.working,
-                      background: c.workingSoft,
-                    )
-                  else
-                    SkillAuditBadge(audit: skill.audit),
-                ],
-              ),
-            ),
-            SizedBox(
-              width: 68,
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: Text(
-                  '详情 ›',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                    color: c.primary,
-                  ),
+                    const SizedBox(width: 2),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 18,
+                      color: c.textTertiary,
+                    ),
+                  ],
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
+      ),
+    );
+  }
+
+  /// 异常优先的克制状态展示：常态通过仅用柔和圆点+次要文字，风险/冲突/更新才亮出语义胶囊。
+  Widget _buildStatusIndicator(
+    QingyaPalette c,
+    SkillRecord skill,
+    List<SkillConflict> conflicts,
+  ) {
+    if (!skill.enabled) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          McpStatusDot(color: c.offline, size: 6.5),
+          const SizedBox(width: 7),
+          Text(
+            '已停用',
+            style: TextStyle(fontSize: 12, color: c.textTertiary),
+          ),
+        ],
+      );
+    }
+    if (conflicts.isNotEmpty) {
+      return McpTagPill(
+        label: '${conflicts.length} 冲突',
+        color: c.confirm,
+        background: c.confirmSoft,
+      );
+    }
+    if (skill.updateAvailable) {
+      return McpTagPill(
+        label: '可更新',
+        color: c.working,
+        background: c.workingSoft,
+      );
+    }
+    final risk = skill.audit.riskLevel.trim().toLowerCase();
+    if (risk == kSkillAuditSeverityHigh || risk == kSkillAuditSeverityMedium) {
+      return SkillAuditBadge(audit: skill.audit);
+    }
+    return Tooltip(
+      message: risk == kSkillAuditSeverityLow ? '静态审计低危提示' : '静态安全审计通过',
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          McpStatusDot(
+            color: risk == kSkillAuditSeverityLow ? c.primary : c.done,
+            size: 6.5,
+          ),
+          const SizedBox(width: 7),
+          Text(
+            risk == kSkillAuditSeverityLow ? '低危提示' : '正常',
+            style: TextStyle(fontSize: 12, color: c.textSecondary),
+          ),
+        ],
       ),
     );
   }
@@ -511,16 +779,20 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
     QingyaPalette c,
     SkillRecord skill,
     String selectedMid,
-    bool desktopEdit,
+    bool busy,
+    SkillRepository repo,
   ) {
     final enabledClients = widget.state.enabledClientsForSkill(
       skill.id,
       machineId: selectedMid,
+      scope: kSkillScopeGlobal,
+      managedOnly: selectedMid.isNotEmpty,
     );
     final conflicts = widget.state.conflictsForSkill(
       skill,
       machineId: selectedMid,
     );
+    final showScopeTag = skill.scope != kSkillScopeGlobal;
 
     return DashboardCard(
       padding: const EdgeInsets.all(14),
@@ -538,24 +810,63 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
           children: [
             Row(
               children: [
-                Expanded(
-                  child: Text(
-                    skill.displayName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w600,
-                      color: c.textPrimary,
+                Container(
+                  width: 30,
+                  height: 30,
+                  decoration: BoxDecoration(
+                    color: c.surfaceSubtle,
+                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                  ),
+                  alignment: Alignment.center,
+                  child: Icon(
+                    skillSemanticIcon(
+                      skill.slug,
+                      skill.displayName,
+                      skill.description,
                     ),
+                    size: 16,
+                    color: skill.enabled ? c.textSecondary : c.textTertiary,
                   ),
                 ),
-                const SizedBox(width: 8),
-                SkillScopePill(scope: skill.scope),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          skill.displayName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: skill.enabled ? c.textPrimary : c.textTertiary,
+                          ),
+                        ),
+                      ),
+                      if (showScopeTag) ...[
+                        const SizedBox(width: 6),
+                        SkillScopePill(scope: skill.scope),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Transform.scale(
+                  scale: 0.78,
+                  child: Switch(
+                    value: skill.enabled,
+                    onChanged: busy
+                        ? null
+                        : (next) => unawaited(
+                              repo.toggleSkillEnabled(skill, next),
+                            ),
+                  ),
+                ),
               ],
             ),
             if (skill.description.isNotEmpty) ...[
-              const SizedBox(height: 5),
+              const SizedBox(height: 6),
               Text(
                 skill.description,
                 maxLines: 2,
@@ -563,42 +874,45 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
                 style: TextStyle(
                   fontSize: 12.5,
                   height: 1.45,
-                  color: c.textSecondary,
+                  color: skill.enabled ? c.textSecondary : c.textTertiary,
                 ),
               ),
             ],
             const SizedBox(height: 10),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
+            Row(
               children: [
-                McpTagPill(
-                  label: skillSourceKindLabel(
-                    skill.origin.kind,
-                    marketName: skill.origin.marketName,
-                  ),
-                  color: c.textSecondary,
-                  background: c.surfaceSubtle,
-                ),
-                if (conflicts.isNotEmpty)
-                  McpTagPill(
-                    label: '${conflicts.length} 冲突',
-                    color: c.confirm,
-                    background: c.confirmSoft,
-                  ),
-                if (skill.updateAvailable)
-                  McpTagPill(
-                    label: '有更新',
-                    color: c.working,
-                    background: c.workingSoft,
-                  ),
-                SkillAuditBadge(audit: skill.audit, hideWhenClean: true),
-                for (final cid in enabledClients.take(4))
-                  AgentIcon(
-                    agent: skillClientAgentSlug(cid),
-                    size: 15,
-                    framed: true,
+                _buildStatusIndicator(c, skill, conflicts),
+                const Spacer(),
+                if (enabledClients.isEmpty)
+                  Text(
+                    '未分配',
+                    style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                  )
+                else
+                  Opacity(
+                    opacity: skill.enabled ? 1.0 : 0.45,
+                    child: Wrap(
+                      spacing: 7,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        for (final cid in enabledClients.take(5))
+                          AgentIcon(
+                            agent: skillClientAgentSlug(cid),
+                            size: 15,
+                            framed: false,
+                          ),
+                        if (enabledClients.length > 5)
+                          Text(
+                            '+${enabledClients.length - 5}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.textTertiary,
+                              fontFeatures: kTabularFigures,
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
               ],
             ),

@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../domain/mcp_service_catalog.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/dashboard_card.dart';
 import '../common/glass_surface.dart';
@@ -553,111 +554,168 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
         ],
 
         // 服务主列表：宽屏数据表 / 中窄屏独立卡片
-        if (visibleServices.isEmpty)
-          DashboardCard(
-            child: EmptyState(
-              compact: true,
-              icon: hasActiveFilter
-                  ? Icons.search_off_rounded
-                  : Icons.extension_outlined,
-              title: hasActiveFilter ? '没有匹配的服务' : '还没有配置工具服务',
-              subtitle: hasActiveFilter
-                  ? '试试换个关键词，或清空筛选条件查看。'
-                  : (desktopEdit && importMachine != null
-                      ? '点右上角「一键导入」收拢本机已有配置，或点「添加服务」手动新增。'
-                      : '在轻芽桌面端导入或添加服务后，将自动同步到这里。'),
-              action: (!hasActiveFilter &&
-                      desktopEdit &&
-                      importMachine != null &&
-                      importMachine.online &&
-                      widget.onOpenImport != null)
-                  ? FilledButton.icon(
-                      onPressed: widget.onOpenImport,
-                      icon: const Icon(Icons.auto_fix_high_rounded, size: 16),
-                      label: const Text('一键导入'),
+        QingyaFadeThroughSwitcher(
+          child: visibleServices.isEmpty
+              ? KeyedSubtree(
+                  key: ValueKey(
+                    'mcp-svc-empty-${_scopeFilter.name}-${_statusFilter.name}-$hasActiveFilter',
+                  ),
+                  child: DashboardCard(
+                    child: EmptyState(
+                      compact: true,
+                      icon: hasActiveFilter
+                          ? Icons.search_off_rounded
+                          : Icons.extension_outlined,
+                      title: hasActiveFilter ? '没有匹配的服务' : '还没有配置工具服务',
+                      subtitle: hasActiveFilter
+                          ? '试试换个关键词，或清空筛选条件查看。'
+                          : (desktopEdit && importMachine != null
+                              ? '点右上角「一键导入」收拢本机已有配置，或点「添加服务」手动新增。'
+                              : '在轻芽桌面端导入或添加服务后，将自动同步到这里。'),
+                      action: (!hasActiveFilter &&
+                              desktopEdit &&
+                              importMachine != null &&
+                              importMachine.online &&
+                              widget.onOpenImport != null)
+                          ? FilledButton.icon(
+                              onPressed: widget.onOpenImport,
+                              icon: const Icon(
+                                Icons.auto_fix_high_rounded,
+                                size: 16,
+                              ),
+                              label: const Text('一键导入'),
+                            )
+                          : null,
+                    ),
+                  ),
+                )
+              : useTable
+                  ? KeyedSubtree(
+                      key: ValueKey(
+                        'mcp-svc-table-${_scopeFilter.name}-${_statusFilter.name}',
+                      ),
+                      child: McpDataTableCard(
+                        header: const Row(
+                          children: [
+                            Expanded(
+                              flex: 5,
+                              child: McpTableHeadCell(label: '服务'),
+                            ),
+                            SizedBox(width: 12),
+                            SizedBox(
+                              width: 164,
+                              child: McpTableHeadCell(label: '归属'),
+                            ),
+                            SizedBox(width: 12),
+                            SizedBox(
+                              width: 112,
+                              child: McpTableHeadCell(label: '状态'),
+                            ),
+                            SizedBox(width: 12),
+                            SizedBox(
+                              width: 78,
+                              child:
+                                  McpTableHeadCell(label: '工具', alignEnd: true),
+                            ),
+                            SizedBox(width: 12),
+                            SizedBox(
+                              width: 76,
+                              child:
+                                  McpTableHeadCell(label: '内存', alignEnd: true),
+                            ),
+                            SizedBox(width: 132),
+                          ],
+                        ),
+                        rows: [
+                          for (var i = 0; i < visibleServices.length; i++)
+                            QingyaEntrance(
+                              key: ValueKey(
+                                'mcp-svc-row-${visibleServices[i].serviceId}',
+                              ),
+                              index: i,
+                              offsetY: 6,
+                              child: _UnifiedServiceTableRow(
+                                item: visibleServices[i],
+                                busy: busy,
+                                onOpenDetail: openDetailFor(visibleServices[i]),
+                                onToggleEnabled: (v) =>
+                                    handleToggle(visibleServices[i], v),
+                                onWake: visibleServices[i]
+                                            .directTargetMachine ==
+                                        null
+                                    ? null
+                                    : () => unawaited(
+                                          repo.wakeService(
+                                            visibleServices[i]
+                                                .directTargetMachine!
+                                                .machineId,
+                                            visibleServices[i].serviceId,
+                                          ),
+                                        ),
+                                onSleep: visibleServices[i]
+                                            .directTargetMachine ==
+                                        null
+                                    ? null
+                                    : () => unawaited(
+                                          repo.sleepService(
+                                            visibleServices[i]
+                                                .directTargetMachine!
+                                                .machineId,
+                                            visibleServices[i].serviceId,
+                                          ),
+                                        ),
+                              ),
+                            ),
+                        ],
+                      ),
                     )
-                  : null,
-            ),
-          )
-        else if (useTable)
-          McpDataTableCard(
-            header: const Row(
-              children: [
-                Expanded(flex: 5, child: McpTableHeadCell(label: '服务')),
-                SizedBox(width: 12),
-                SizedBox(width: 164, child: McpTableHeadCell(label: '归属')),
-                SizedBox(width: 12),
-                SizedBox(width: 112, child: McpTableHeadCell(label: '状态')),
-                SizedBox(width: 12),
-                SizedBox(
-                  width: 78,
-                  child: McpTableHeadCell(label: '工具', alignEnd: true),
-                ),
-                SizedBox(width: 12),
-                SizedBox(
-                  width: 76,
-                  child: McpTableHeadCell(label: '内存', alignEnd: true),
-                ),
-                SizedBox(width: 132),
-              ],
-            ),
-            rows: [
-              for (final item in visibleServices)
-                _UnifiedServiceTableRow(
-                  item: item,
-                  busy: busy,
-                  onOpenDetail: openDetailFor(item),
-                  onToggleEnabled: (v) => handleToggle(item, v),
-                  onWake: item.directTargetMachine == null
-                      ? null
-                      : () => unawaited(
-                            repo.wakeService(
-                              item.directTargetMachine!.machineId,
-                              item.serviceId,
+                  : Column(
+                      key: ValueKey(
+                        'mcp-svc-cards-${_scopeFilter.name}-${_statusFilter.name}',
+                      ),
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (var i = 0; i < visibleServices.length; i++) ...[
+                          if (i > 0) const SizedBox(height: 10),
+                          QingyaEntrance(
+                            key: ValueKey(
+                              'mcp-svc-card-${visibleServices[i].serviceId}',
+                            ),
+                            index: i,
+                            child: _UnifiedServiceCard(
+                              item: visibleServices[i],
+                              busy: busy,
+                              onOpenDetail: openDetailFor(visibleServices[i]),
+                              onToggleEnabled: (v) =>
+                                  handleToggle(visibleServices[i], v),
+                              onWake: visibleServices[i].directTargetMachine ==
+                                      null
+                                  ? null
+                                  : () => unawaited(
+                                        repo.wakeService(
+                                          visibleServices[i]
+                                              .directTargetMachine!
+                                              .machineId,
+                                          visibleServices[i].serviceId,
+                                        ),
+                                      ),
+                              onSleep: visibleServices[i].directTargetMachine ==
+                                      null
+                                  ? null
+                                  : () => unawaited(
+                                        repo.sleepService(
+                                          visibleServices[i]
+                                              .directTargetMachine!
+                                              .machineId,
+                                          visibleServices[i].serviceId,
+                                        ),
+                                      ),
                             ),
                           ),
-                  onSleep: item.directTargetMachine == null
-                      ? null
-                      : () => unawaited(
-                            repo.sleepService(
-                              item.directTargetMachine!.machineId,
-                              item.serviceId,
-                            ),
-                          ),
-                ),
-            ],
-          )
-        else
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              for (var i = 0; i < visibleServices.length; i++) ...[
-                if (i > 0) const SizedBox(height: 10),
-                _UnifiedServiceCard(
-                  item: visibleServices[i],
-                  busy: busy,
-                  onOpenDetail: openDetailFor(visibleServices[i]),
-                  onToggleEnabled: (v) => handleToggle(visibleServices[i], v),
-                  onWake: visibleServices[i].directTargetMachine == null
-                      ? null
-                      : () => unawaited(
-                            repo.wakeService(
-                              visibleServices[i].directTargetMachine!.machineId,
-                              visibleServices[i].serviceId,
-                            ),
-                          ),
-                  onSleep: visibleServices[i].directTargetMachine == null
-                      ? null
-                      : () => unawaited(
-                            repo.sleepService(
-                              visibleServices[i].directTargetMachine!.machineId,
-                              visibleServices[i].serviceId,
-                            ),
-                          ),
-                ),
-              ],
-            ],
-          ),
+                        ],
+                      ],
+                    ),
+        ),
 
         // 活跃对话轻量折叠区（复用全站 QingyaCollapsibleSection）
         if (activeSessions.isNotEmpty) ...[

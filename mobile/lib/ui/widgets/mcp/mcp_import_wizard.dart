@@ -7,6 +7,7 @@ import '../../../data/repo/mcp_repository.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/glass_surface.dart';
+import 'mcp_common_widgets.dart';
 
 /// 一键扫描并聚合导入本机多渠道 MCP 配置向导弹窗。
 /// 打开后自动触发 16 类客户端扫描去重，勾选确认后直接导入并刷新当前服务列表。
@@ -517,13 +518,13 @@ class _McpImportWizardBodyState extends ConsumerState<_McpImportWizardBody> {
                   child: const Text('取消'),
                 ),
                 const SizedBox(width: 8),
-                FilledButton(
-                  onPressed: (_scanning || _importing || selectedCount == 0)
+                McpSoftActionButton(
+                  label: _importing ? '导入中…' : '确认导入 ($selectedCount)',
+                  primary: true,
+                  loading: _importing,
+                  onTap: (_scanning || _importing || selectedCount == 0)
                       ? null
                       : () => unawaited(_submitImport(candidates)),
-                  child: Text(
-                    _importing ? '导入中…' : '确认导入 ($selectedCount)',
-                  ),
                 ),
               ],
             ),

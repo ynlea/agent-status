@@ -603,6 +603,24 @@ extension McpRestApi on RestClient {
     return MCPClientApplyResult.fromJson(map);
   }
 
+  Future<MCPClientApplyResult> mcpUnapplyClient(
+    String machineId, {
+    required String client,
+    String targetPath = '',
+    String serverKey = '',
+  }) async {
+    final map = await _runMcpCommandJson(
+      machineId: machineId,
+      type: 'mcp_unapply_client',
+      payload: MCPCommandPayload(
+        client: client,
+        targetPath: targetPath,
+        serverKey: serverKey,
+      ),
+    );
+    return MCPClientApplyResult.fromJson(map);
+  }
+
   Future<MCPClientSnapshotsResult> mcpListSnapshots(
     String machineId, {
     String client = '',

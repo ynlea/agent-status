@@ -7,6 +7,7 @@ import '../../../data/models/skill_models.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../data/repo/skill_repository.dart';
 import '../../../data/repo/status_repository.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 import '../common/agent_icon.dart';
@@ -15,6 +16,7 @@ import '../common/desktop_only_hint_card.dart';
 import '../common/glass_surface.dart';
 import '../common/qingya_markdown_view.dart';
 import '../mcp/mcp_common_widgets.dart';
+import '../workspace/workspace_navigation.dart';
 import 'skill_common_widgets.dart';
 
 /// 双端统一的技能详情容器：
@@ -68,6 +70,7 @@ class SkillDetailDrawer extends ConsumerStatefulWidget {
 
 class _SkillDetailDrawerState extends ConsumerState<SkillDetailDrawer> {
   late int _tab = widget.initialTab.clamp(0, 2);
+  bool _reverseTab = false;
   bool _loadingDoc = false;
   SkillReadFileResult? _docResult;
 
@@ -455,7 +458,10 @@ class _SkillDetailDrawerState extends ConsumerState<SkillDetailDrawer> {
                             ),
                             (2, '文件清单 (${skill.files.length})'),
                           ],
-                          onChanged: (v) => setState(() => _tab = v),
+                          onChanged: (v) => setState(() {
+                            _reverseTab = v < _tab;
+                            _tab = v;
+                          }),
                         ),
                       ),
                     ),
@@ -478,20 +484,26 @@ class _SkillDetailDrawerState extends ConsumerState<SkillDetailDrawer> {
           Expanded(
             child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
-              child: switch (_tab) {
-                0 => _buildDocumentTab(context, c, skill),
-                1 => _buildDistributionTab(
-                    context,
-                    c,
-                    state,
-                    skill,
-                    activeMachine,
-                    machines,
-                    conflicts,
-                    desktopEdit,
-                  ),
-                _ => _buildFilesTab(context, c, skill),
-              },
+              child: QingyaSharedAxisSwitcher(
+                reverse: _reverseTab,
+                child: KeyedSubtree(
+                  key: ValueKey('skill-detail-tab-$_tab'),
+                  child: switch (_tab) {
+                    0 => _buildDocumentTab(context, c, skill),
+                    1 => _buildDistributionTab(
+                        context,
+                        c,
+                        state,
+                        skill,
+                        activeMachine,
+                        machines,
+                        conflicts,
+                        desktopEdit,
+                      ),
+                    _ => _buildFilesTab(context, c, skill),
+                  },
+                ),
+              ),
             ),
           ),
         ],
@@ -611,32 +623,36 @@ class _SkillDetailDrawerState extends ConsumerState<SkillDetailDrawer> {
     bool desktopEdit,
   ) {
     final repo = ref.read(skillRepositoryProvider.notifier);
-    final clients = activeMachine?.clients ?? const <SkillClientStatus>[];
+    final rawClients = activeMachine?.clients ?? const <SkillClientStatus>[];
+    final isProjectSkill = skill.scope == kSkillScopeProject;
+    final clients = [
+      for (final cl in rawClients)
+        if (isProjectSkill
+            ? (cl.environment == kSkillClientEnvProject &&
+                cl.projectId.trim() == skill.projectId.trim())
+            : cl.environment != kSkillClientEnvProject)
+          cl,
+    ];
+
+    // 严格收敛为当前设备在「代理」页已接管的代理清单，避免未接管历史代理混入开关列表
+    final managedForMachine = activeMachine != null
+        ? state.settings.managedClientsFor(activeMachine.machineId)
+        : <String>{
+            for (final list in state.settings.managedClients.values) ...list,
+          }.toList();
+    final managedSet = managedForMachine.toSet();
     final sharedDirs = <String, Set<String>>{};
     for (final cl in clients) {
-      if (cl.sharedWithClients.isNotEmpty) {
-        final key =
-            cl.canonicalDir.isNotEmpty ? cl.canonicalDir : cl.skillsDir;
-        sharedDirs.putIfAbsent(key, () => <String>{})
-          ..add(cl.clientId)
-          ..addAll(cl.sharedWithClients);
-      }
+      if (!managedSet.contains(cl.clientId)) continue;
+      final peers = cl.sharedWithClients.where(managedSet.contains).toList();
+      if (peers.isEmpty) continue;
+      final key = cl.canonicalDir.isNotEmpty ? cl.canonicalDir : cl.skillsDir;
+      sharedDirs.putIfAbsent(key, () => <String>{})
+        ..add(cl.clientId)
+        ..addAll(peers);
     }
-
-    // 合并设备探测到的代理与常用核心代理，确保无扫描结果时也可切换启停
-    final clientIds = <String>{
-      for (final cl in clients) cl.clientId,
-      for (final a in state.assignments)
-        if (a.skillId == skill.id) a.clientId,
-      if (clients.isEmpty) ...const [
-        'claude-code',
-        'codex',
-        'antigravity',
-        'cursor',
-        'opencode',
-      ],
-    }.toList()
-      ..sort();
+    sharedDirs.removeWhere((_, ids) => ids.length < 2);
+    final clientIds = managedForMachine.toList()..sort();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -696,22 +712,63 @@ class _SkillDetailDrawerState extends ConsumerState<SkillDetailDrawer> {
         DashboardCard(
           title: '编码代理启用矩阵',
           subtitle: activeMachine != null
-              ? '当前设备：${activeMachine.displayName}（支持手机端直接启停）'
-              : '全设备默认分发矩阵',
-          child: Column(
-            children: [
-              for (var i = 0; i < clientIds.length; i++) ...[
-                if (i > 0) Divider(height: 1, color: c.divider),
-                Builder(
-                  builder: (_) {
-                    final cid = clientIds[i];
-                    final matched =
-                        clients.where((e) => e.clientId == cid).firstOrNull;
-                    final enabled = state.isAssignedEnabled(
-                      skill.id,
-                      cid,
-                      machineId: activeMachine?.machineId ?? '',
-                    );
+              ? '当前设备：${activeMachine.displayName}（仅列出已接管代理）'
+              : '全设备默认分发矩阵（仅列出已接管代理）',
+          child: clientIds.isEmpty
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '当前设备尚未接管任何编码代理，请先前往「代理」页添加。',
+                          style: TextStyle(fontSize: 12.5, color: c.textTertiary),
+                        ),
+                      ),
+                      if (desktopEdit) ...[
+                        const SizedBox(width: 10),
+                        McpSoftActionButton(
+                          label: '前往代理页',
+                          icon: Icons.arrow_forward_rounded,
+                          primary: true,
+                          compact: true,
+                          onTap: () {
+                            final stack = QingyaDrawerStack.maybeOf(context);
+                            if (stack != null) {
+                              stack.closeAll();
+                            } else {
+                              Navigator.of(context).pop();
+                            }
+                            navigateToAgents(
+                              context,
+                              ref,
+                              machineId: activeMachine?.machineId,
+                            );
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                )
+              : Column(
+                  children: [
+                    for (var i = 0; i < clientIds.length; i++) ...[
+                      if (i > 0) Divider(height: 1, color: c.divider),
+                      Builder(
+                        builder: (_) {
+                          final cid = clientIds[i];
+                          final matched = clients
+                              .where((e) => e.clientId == cid)
+                              .firstOrNull;
+                          final enabled = state.isAssignedEnabled(
+                            skill.id,
+                            cid,
+                            machineId: activeMachine?.machineId ?? '',
+                            scope: normalizeSkillAssignmentScope(skill.scope),
+                            projectId: skill.scope == kSkillScopeProject
+                                ? skill.projectId
+                                : '',
+                          );
                     return Padding(
                       padding: const EdgeInsets.symmetric(vertical: 8),
                       child: Row(
@@ -1253,7 +1310,7 @@ class _ConflictResolutionCard extends StatelessWidget {
           if (conflict.message.isNotEmpty) ...[
             const SizedBox(height: 4),
             Text(
-              conflict.message,
+              skillConflictMessageText(conflict),
               style: TextStyle(
                 fontSize: 12,
                 height: 1.45,
@@ -1337,7 +1394,7 @@ class _AuditFindingsCard extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        audit.findings[i].title,
+                        skillAuditFindingTitle(audit.findings[i]),
                         style: TextStyle(
                           fontSize: 12.5,
                           fontWeight: FontWeight.w600,
@@ -1355,7 +1412,7 @@ class _AuditFindingsCard extends StatelessWidget {
                         ),
                       if (audit.findings[i].description.isNotEmpty)
                         Text(
-                          audit.findings[i].description,
+                          skillAuditFindingDescription(audit.findings[i]),
                           style: TextStyle(
                             fontSize: 11.5,
                             height: 1.4,

@@ -23,10 +23,6 @@ void main() {
     SharedPreferences.setMockInitialValues(const {'demo_mode': true});
     final prefs = await SharedPreferences.getInstance();
 
-    const machine = MCPMachineOverviewItem(
-      machineId: 'ynlea',
-      machineName: 'ynlea',
-    );
     final state = McpGatewayState(
       config: MCPConfigSnapshot(
         upstreams: [
@@ -73,6 +69,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
 
+    // 点击项目摘要卡片打开右侧项目详情抽屉，再点击「添加专属服务」
+    await tester.tap(find.text('轻芽'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('添加专属服务'));
     await tester.pumpAndSettle();
 
@@ -138,6 +137,8 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    await tester.tap(find.text('轻芽'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('添加专属服务'));
     await tester.pumpAndSettle();
 

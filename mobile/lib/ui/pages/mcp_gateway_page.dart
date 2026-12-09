@@ -10,6 +10,7 @@ import '../../data/repo/status_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/mcp_models.dart';
 import '../../domain/mcp_service_catalog.dart';
+import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
@@ -17,15 +18,13 @@ import '../widgets/common/glass_surface.dart';
 import '../widgets/common/skeleton.dart';
 import '../widgets/common/smooth_scroll.dart';
 import '../widgets/mcp/mcp_calls_tab.dart';
-import '../widgets/mcp/mcp_client_dialogs.dart';
-import '../widgets/mcp/mcp_clients_tab.dart';
 import '../widgets/mcp/mcp_common_widgets.dart';
 import '../widgets/mcp/mcp_editors.dart';
 import '../widgets/mcp/mcp_import_wizard.dart';
 import '../widgets/mcp/mcp_live_routing_panel.dart';
-import '../widgets/mcp/mcp_projects_tab.dart';
 import '../widgets/mcp/mcp_services_tab.dart';
 import '../widgets/mcp/mcp_settings_sheet.dart';
+import '../widgets/workspace/workspace_navigation.dart';
 
 /// 轻芽多设备 MCP 网关主页面（与总览 / 会话 / 设备 / 调用记录完全同源视觉与版心规范）：
 /// - 全 5 大子页统一按设备分视角展示，设备切换器固定置于顶栏右侧
@@ -51,6 +50,8 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
   final _scrollCtrl = QingyaScrollController();
   String _hydratedMachineId = '';
   String _syncedCallsMachineId = '';
+  int _lastTab = kMcpTabRouting;
+  bool _reverseTab = false;
 
   List<MCPMachineOverviewItem> _orderedMachines(McpGatewayState state) {
     final all = collectKnownMcpMachines(state);
@@ -93,9 +94,17 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
       if (!mounted) return;
       final initMid = widget.initialMachineId?.trim();
       if (initMid != null && initMid.isNotEmpty) {
-        ref.read(mcpSelectedMachineIdProvider.notifier).state = initMid;
+        syncWorkspaceMachineSelection(ref, initMid);
       }
       if (widget.initialTab != null) {
+        if (widget.initialTab == kMcpTabClients) {
+          navigateToAgents(context, ref, machineId: initMid);
+          return;
+        }
+        if (widget.initialTab == kMcpTabProjects) {
+          navigateToProjects(context, ref, machineId: initMid);
+          return;
+        }
         ref.read(mcpGatewayTabProvider.notifier).state =
             widget.initialTab!.clamp(kMcpTabRouting, kMcpTabCalls);
       }
@@ -162,7 +171,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
     if (trimmed.isEmpty) return;
     final prev = (ref.read(mcpSelectedMachineIdProvider) ?? '').trim();
     if (prev == trimmed) return;
-    ref.read(mcpSelectedMachineIdProvider.notifier).state = trimmed;
+    syncWorkspaceMachineSelection(ref, trimmed);
     final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
     final cur = ref.read(mcpGatewayRepositoryProvider);
     if (!cur.machineDetails.containsKey(trimmed)) {
@@ -180,7 +189,27 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
   }
 
   void _switchTab(int tab) {
+    if (tab == kMcpTabClients) {
+      navigateToAgents(
+        context,
+        ref,
+        machineId: ref.read(mcpSelectedMachineIdProvider),
+      );
+      return;
+    }
+    if (tab == kMcpTabProjects) {
+      navigateToProjects(
+        context,
+        ref,
+        machineId: ref.read(mcpSelectedMachineIdProvider),
+      );
+      return;
+    }
     final next = tab.clamp(kMcpTabRouting, kMcpTabCalls);
+    if (next != _lastTab) {
+      _reverseTab = next < _lastTab;
+      _lastTab = next;
+    }
     ref.read(mcpGatewayTabProvider.notifier).state = next;
     if (_scrollCtrl.hasClients) {
       _scrollCtrl.jumpTo(0);
@@ -286,15 +315,6 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
     }
   }
 
-  Future<void> _openCreateProject() async {
-    final created = await showMcpProjectEditorSheet(context);
-    if (created != null) {
-      await ref.read(mcpGatewayRepositoryProvider.notifier).upsertProject(
-            created,
-          );
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     if (widget.managedByShell) {
@@ -306,17 +326,26 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
   Widget _buildContent(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final viewport = viewportOf(context);
-    final wide = viewport != QingyaViewport.compact;
-    final expanded = viewport == QingyaViewport.expanded;
+    final wide = viewport.isWide;
+    final expanded = viewport.isExpanded;
+    final hPad = qingyaHorizontalPadding(context);
     final conn = ref.watch(activeConnectionProvider);
     final isLocalMode = conn.isLocalMode;
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     final connected =
         ref.watch(statusRepositoryProvider.select((s) => s.connected));
-    final tabIndex =
+    final rawTab =
         ref.watch(mcpGatewayTabProvider).clamp(kMcpTabRouting, kMcpTabCalls);
+    final tabIndex =
+        (rawTab == kMcpTabClients || rawTab == kMcpTabProjects)
+            ? kMcpTabRouting
+            : rawTab;
 
     ref.listen<int>(mcpGatewayTabProvider, (prev, next) {
+      if (prev != null && prev != next) {
+        _reverseTab = next < prev;
+        _lastTab = next;
+      }
       if (prev != next && _scrollCtrl.hasClients) {
         _scrollCtrl.jumpTo(0);
       }
@@ -407,13 +436,10 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
       mcpState,
       filterMachineId: selectedMachine?.machineId,
     ).length;
-    final projectsCount = mcpState.config?.projects.length ?? 0;
 
     final tabOptions = <(int, String)>[
       const (kMcpTabRouting, '实时路由'),
       (kMcpTabServices, serviceTotal > 0 ? '服务 ($serviceTotal)' : '服务'),
-      const (kMcpTabClients, '客户端'),
-      (kMcpTabProjects, projectsCount > 0 ? '项目 ($projectsCount)' : '项目'),
       const (kMcpTabCalls, '日志'),
     ];
 
@@ -430,47 +456,47 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
           )
         : null;
 
-    final Widget tabBody = switch (tabIndex) {
-      kMcpTabServices => McpServicesTab(
-          state: mcpState,
-          machine: selectedMachine,
-          onOpenImport: selectedMachine == null || !selectedMachine.online
-              ? null
-              : () => unawaited(_openImportWizard(selectedMachine)),
-          onJumpToClients: () => _switchTab(kMcpTabClients),
-        ),
-      kMcpTabClients => McpClientsTab(
-          state: mcpState,
-          machine: selectedMachine,
-        ),
-      kMcpTabProjects => McpProjectsTab(
-          state: mcpState,
-          machine: selectedMachine,
-          onCreateProject: () => unawaited(_openCreateProject()),
-        ),
-      kMcpTabCalls => McpCallsTab(
-          state: mcpState,
-          machine: selectedMachine,
-        ),
-      _ => McpLiveRoutingTab(
-          state: mcpState,
-          machine: selectedMachine,
-          liveActive: (widget.managedByShell
-                  ? ref.watch(mcpGatewayShellVisibleProvider)
-                  : true) &&
-              tabIndex == kMcpTabRouting,
-          onOpenImport: (m) => unawaited(_openImportWizard(m)),
-          onJumpToServices: () => _switchTab(kMcpTabServices),
-          onJumpToClients: () => _switchTab(kMcpTabClients),
-          onJumpToCalls: () => _switchTab(kMcpTabCalls),
-        ),
-    };
+    final isRoutingTab = tabIndex == kMcpTabRouting;
+    final isCallsTab = tabIndex == kMcpTabCalls;
+
+    Widget buildTabBody({double? availableHeight}) => switch (tabIndex) {
+          kMcpTabServices => McpServicesTab(
+              state: mcpState,
+              machine: selectedMachine,
+              onOpenImport: selectedMachine == null || !selectedMachine.online
+                  ? null
+                  : () => unawaited(_openImportWizard(selectedMachine)),
+              onJumpToClients: () => navigateToAgents(
+                context,
+                ref,
+                machineId: selectedMachine?.machineId,
+              ),
+            ),
+          kMcpTabCalls => McpCallsTab(
+              state: mcpState,
+              machine: selectedMachine,
+            ),
+          _ => McpLiveRoutingTab(
+              state: mcpState,
+              machine: selectedMachine,
+              liveActive: (widget.managedByShell
+                      ? ref.watch(mcpGatewayShellVisibleProvider)
+                      : true) &&
+                  tabIndex == kMcpTabRouting,
+              availableHeight: availableHeight,
+              onOpenImport: (m) => unawaited(_openImportWizard(m)),
+              onJumpToServices: () => _switchTab(kMcpTabServices),
+              onJumpToClients: () => navigateToAgents(
+                context,
+                ref,
+                machineId: selectedMachine?.machineId,
+              ),
+              onJumpToCalls: () => _switchTab(kMcpTabCalls),
+            ),
+        };
 
     final busy = mcpState.busyHint != null;
     final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
-
-    final isRoutingTab = tabIndex == kMcpTabRouting;
-    final isCallsTab = tabIndex == kMcpTabCalls;
     final callsFilter = mcpState.callsFilter;
     final callsTotal =
         mcpState.callsPage?.total ?? (mcpState.callsPage?.items.length ?? 0);
@@ -493,103 +519,115 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
           )
         : null;
 
-    final listContent = SingleChildScrollView(
-      controller: _scrollCtrl,
-      physics: qingyaScrollPhysics(alwaysScrollable: true),
-      padding: EdgeInsets.fromLTRB(
-        wide ? (isRoutingTab ? 28 : 24) : 16,
-        wide ? (isRoutingTab ? 14 : 16) : 12,
-        wide ? (isRoutingTab ? 28 : 24) : 16,
-        wide ? 40 : MediaQuery.paddingOf(context).bottom + 32,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          QingyaDisconnectBanner(
-            connected: connected,
-            error: mcpState.error,
-            connection: conn,
-            onRetry: () => unawaited(_refreshCurrentDevice(selectedMachine)),
+    Widget buildListContent({double? availableHeight}) => SingleChildScrollView(
+          controller: _scrollCtrl,
+          physics: qingyaScrollPhysics(alwaysScrollable: true),
+          padding: EdgeInsets.fromLTRB(
+            wide ? hPad : 16,
+            wide ? (isRoutingTab ? 10 : 16) : 12,
+            wide ? hPad : 16,
+            wide
+                ? (isRoutingTab ? 16 : 40)
+                : MediaQuery.paddingOf(context).bottom + 32,
           ),
-          // 手机端：页签分段条自然下沉至内容区顶部
-          if (!wide && segmentBar != null) ...[
-            segmentBar,
-            const SizedBox(height: 12),
-          ],
-          if (mcpState.busyHint != null) ...[
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              margin: const EdgeInsets.only(bottom: 12),
-              decoration: BoxDecoration(
-                color: c.primarySoft,
-                borderRadius: BorderRadius.circular(QingyaRadius.md),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              QingyaDisconnectBanner(
+                connected: connected,
+                error: mcpState.error,
+                connection: conn,
+                onRetry: () =>
+                    unawaited(_refreshCurrentDevice(selectedMachine)),
               ),
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: c.primary,
-                    ),
+              // 手机端：页签分段条自然下沉至内容区顶部
+              if (!wide && segmentBar != null) ...[
+                segmentBar,
+                const SizedBox(height: 12),
+              ],
+              if (mcpState.busyHint != null) ...[
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  margin: const EdgeInsets.only(bottom: 12),
+                  decoration: BoxDecoration(
+                    color: c.primarySoft,
+                    borderRadius: BorderRadius.circular(QingyaRadius.md),
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      mcpState.busyHint!,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                        color: c.primary,
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: c.primary,
+                        ),
                       ),
-                    ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          mcpState.busyHint!,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
+                            color: c.primary,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            ),
-          ],
-          if (mcpState.loading && !mcpState.initialized)
-            const QingyaListSkeleton(itemCount: 4, showMetricsStrip: true)
-          else
-            QingyaFadeSwitcher(
-              child: KeyedSubtree(
-                key: ValueKey('mcp_tab_$tabIndex'),
-                child: tabBody,
-              ),
-            ),
-        ],
-      ),
-    );
+                ),
+              ],
+              if (mcpState.loading && !mcpState.initialized)
+                const QingyaListSkeleton(itemCount: 4, showMetricsStrip: true)
+              else
+                QingyaSharedAxisSwitcher(
+                  reverse: _reverseTab,
+                  child: KeyedSubtree(
+                    key: ValueKey('mcp_tab_$tabIndex'),
+                    child: buildTabBody(availableHeight: availableHeight),
+                  ),
+                ),
+            ],
+          ),
+        );
 
     final scrollBody = wide
-        ? Align(
-            alignment: Alignment.topCenter,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: isRoutingTab ? 1440 : 1360,
-              ),
-              child: listContent,
-            ),
-          )
+        ? (isRoutingTab
+            // 实时路由舞台全幅贯通视口宽高，不施加额外 maxWidth 限制
+            ? LayoutBuilder(
+                builder: (context, constraints) => buildListContent(
+                  availableHeight: constraints.hasBoundedHeight
+                      ? constraints.maxHeight
+                      : null,
+                ),
+              )
+            : Align(
+                alignment: Alignment.topCenter,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: kQingyaFluidMaxWidth,
+                  ),
+                  child: buildListContent(),
+                ),
+              ))
         : QingyaRefreshIndicator(
             onRefresh: isCallsTab
                 ? () => repo.loadCalls(refreshAnalytics: true)
                 : () => _refreshCurrentDevice(selectedMachine),
-            child: listContent,
+            child: buildListContent(),
           );
 
     final headerTitle = (wide && widget.managedByShell)
         ? switch (tabIndex) {
             kMcpTabServices => '工具服务',
-            kMcpTabClients => '客户端',
-            kMcpTabProjects => '项目',
             kMcpTabCalls => '调用日志',
             _ => '实时路由',
           }
         : 'MCP 网关';
-    final showServiceActions =
-        tabIndex == kMcpTabRouting || tabIndex == kMcpTabServices;
+    final desktopEdit = isMcpDesktopEditMode(context);
+    final showServiceActions = tabIndex == kMcpTabServices && desktopEdit;
 
     // 顶栏底部副栏：调用日志中等宽屏放时间范围条（对齐调用记录页），独立路由页放页签分段条
     Widget? headerBottom;
@@ -665,22 +703,11 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
                   )
                 : null,
             actions: [
-              if (wide &&
-                  showServiceActions &&
-                  selectedMachine != null &&
-                  selectedMachine.online)
-                QingyaHeaderActionPill(
-                  label: '一键导入',
-                  icon: Icons.auto_fix_high_rounded,
-                  primary: true,
-                  onTap: busy
-                      ? null
-                      : () => unawaited(_openImportWizard(selectedMachine)),
-                ),
               if (wide && showServiceActions)
                 QingyaHeaderActionPill(
                   label: '添加服务',
                   icon: Icons.add_rounded,
+                  primary: true,
                   onTap: busy
                       ? null
                       : () => unawaited(
@@ -692,44 +719,15 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
                           ),
                 ),
               if (wide &&
-                  tabIndex == kMcpTabClients &&
+                  showServiceActions &&
                   selectedMachine != null &&
-                  selectedMachine.online) ...[
+                  selectedMachine.online)
                 QingyaHeaderActionPill(
-                  label: '导入旧配置',
+                  label: '一键导入',
                   icon: Icons.auto_fix_high_rounded,
                   onTap: busy
                       ? null
                       : () => unawaited(_openImportWizard(selectedMachine)),
-                ),
-                QingyaHeaderActionPill(
-                  label: '重新检测',
-                  icon: Icons.radar_rounded,
-                  primary: true,
-                  onTap: busy
-                      ? null
-                      : () =>
-                          unawaited(repo.scanClients(selectedMachine.machineId)),
-                ),
-                QingyaHeaderActionPill(
-                  label: '快照回滚',
-                  icon: Icons.history_rounded,
-                  onTap: () => unawaited(
-                    showMcpSnapshotsSheet(
-                      context,
-                      ref,
-                      machineId: selectedMachine.machineId,
-                      machineName: selectedMachine.machineName,
-                    ),
-                  ),
-                ),
-              ],
-              if (wide && tabIndex == kMcpTabProjects)
-                QingyaHeaderActionPill(
-                  label: '新建项目',
-                  icon: Icons.add_rounded,
-                  primary: true,
-                  onTap: busy ? null : () => unawaited(_openCreateProject()),
                 ),
               if (isCallsTab && expanded) callsRangeToggle,
               if (deviceMenu != null) deviceMenu,
@@ -776,7 +774,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
                   ),
               ] else if (wide)
                 QingyaHeaderIconButton(
-                  icon: Icons.sync_rounded,
+                  icon: Icons.refresh_rounded,
                   tooltip: '刷新状态',
                   loading: mcpState.loading || busy,
                   onTap: () =>

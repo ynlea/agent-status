@@ -820,12 +820,11 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 隐藏顶栏多机切换器
+        // 隐藏顶栏多机切换器；实时路由页保持干净顶栏不堆叠服务写操作
         expect(find.byType(McpHeaderDeviceMenu), findsNothing);
         expect(find.byTooltip('切换设备'), findsNothing);
-        // 单机工具操作保留
-        expect(find.text('一键导入'), findsOneWidget);
-        expect(find.text('添加服务'), findsOneWidget);
+        expect(find.text('一键导入'), findsNothing);
+        expect(find.text('添加服务'), findsNothing);
 
         // 实时路由 WS 客户端必须绑定本地回环端点与本地 machineId（绝不使用旧联机凭据）
         expect(createdClients, isNotEmpty);
@@ -834,6 +833,16 @@ void main() {
         expect(lastWs.apiKey, 'local-secret-48hex');
         expect(lastWs.machineId, 'local-win-1');
         expect(lastWs.connectCalled, isTrue);
+
+        // 切至「工具服务」页签后保留单机添加服务（主按钮）与一键导入能力
+        final element = tester.element(find.byType(McpGatewayPage));
+        ProviderScope.containerOf(element)
+            .read(mcpGatewayTabProvider.notifier)
+            .state = kMcpTabServices;
+        await tester.pumpAndSettle();
+        expect(find.byType(McpHeaderDeviceMenu), findsNothing);
+        expect(find.text('添加服务'), findsOneWidget);
+        expect(find.text('一键导入'), findsWidgets);
       },
     );
 

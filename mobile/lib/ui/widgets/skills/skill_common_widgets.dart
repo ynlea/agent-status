@@ -14,6 +14,8 @@ import '../common/dashboard_card.dart';
 import '../common/desktop_only_hint_card.dart';
 import '../mcp/mcp_common_widgets.dart';
 import '../prototype_widgets.dart';
+import '../workspace/workspace_navigation.dart';
+import 'skills_discover_tab.dart';
 
 /// 桌面与移动端技能管理能力边界（严格对齐 MCP 网关）：
 /// - 桌面宽屏（>= 720）：开放安装、去重导入、冲突覆盖、自定义目录、私有源与删除
@@ -21,28 +23,31 @@ import '../prototype_widgets.dart';
 bool isSkillDesktopEditMode(BuildContext context) =>
     isMcpDesktopEditMode(context);
 
-/// 统一跳转到技能管理页面（桌面切入 `/skills`，手机推入 `/mobile-skills`）。
+/// 统一跳转到技能管理页面（桌面切入 `/skills`，手机推入 `/mobile-skills`；代理目录已并入共用「代理」页）。
 void navigateToSkills(
   BuildContext context,
   WidgetRef ref, {
   String? machineId,
   int? tabIndex,
 }) {
+  if (tabIndex == kSkillTabAgents) {
+    navigateToAgents(context, ref, machineId: machineId);
+    return;
+  }
   if (machineId != null && machineId.trim().isNotEmpty) {
-    ref.read(skillSelectedMachineIdProvider.notifier).state = machineId.trim();
+    syncWorkspaceMachineSelection(ref, machineId);
   }
   if (tabIndex != null) {
     ref.read(skillTabProvider.notifier).state =
-        tabIndex.clamp(kSkillTabLibrary, kSkillTabAgents);
+        tabIndex.clamp(kSkillTabLibrary, kSkillTabDiscover);
   }
   final wide = isWideLayout(context);
   final params = <String, String>{
     if (machineId != null && machineId.trim().isNotEmpty)
       'machine': machineId.trim(),
     if (tabIndex != null)
-      'tab': switch (tabIndex.clamp(kSkillTabLibrary, kSkillTabAgents)) {
+      'tab': switch (tabIndex.clamp(kSkillTabLibrary, kSkillTabDiscover)) {
         kSkillTabDiscover => 'discover',
-        kSkillTabAgents => 'agents',
         _ => 'library',
       },
   };
@@ -111,7 +116,63 @@ void copySkillText(BuildContext context, String label, String value) {
     ..showSnackBar(SnackBar(content: Text('已复制$label')));
 }
 
+/// 根据技能标识、名称与描述返回克制统一的语义图标（技能库与技能市场共用）。
+IconData skillSemanticIcon(String slug, String name, String description) {
+  final key = '$slug $name $description'.toLowerCase();
+  if (key.contains('git') || key.contains('commit') || key.contains('review')) {
+    return Icons.account_tree_outlined;
+  }
+  if (key.contains('ssh') ||
+      key.contains('shell') ||
+      key.contains('cli') ||
+      key.contains('docker') ||
+      key.contains('azure') ||
+      key.contains('deploy') ||
+      key.contains('terminal')) {
+    return Icons.terminal_rounded;
+  }
+  if (key.contains('ui') ||
+      key.contains('ux') ||
+      key.contains('frontend') ||
+      key.contains('design') ||
+      key.contains('css') ||
+      key.contains('react') ||
+      key.contains('web')) {
+    return Icons.palette_outlined;
+  }
+  if (key.contains('image') || key.contains('photo') || key.contains('svg')) {
+    return Icons.image_outlined;
+  }
+  if (key.contains('search') ||
+      key.contains('browser') ||
+      key.contains('crawl') ||
+      key.contains('explore')) {
+    return Icons.travel_explore_rounded;
+  }
+  if (key.contains('note') ||
+      key.contains('doc') ||
+      key.contains('echo') ||
+      key.contains('write') ||
+      key.contains('markdown')) {
+    return Icons.edit_note_rounded;
+  }
+  if (key.contains('security') ||
+      key.contains('guard') ||
+      key.contains('audit') ||
+      key.contains('rbac')) {
+    return Icons.shield_outlined;
+  }
+  if (key.contains('code') ||
+      key.contains('arch') ||
+      key.contains('test') ||
+      key.contains('grill')) {
+    return Icons.code_rounded;
+  }
+  return Icons.auto_awesome_outlined;
+}
+
 /// 作用域徽章（全设备同步 / 仅本机 / 项目级）。
+/// 全设备同步作为常态使用中性灰底，仅本机与项目级使用语义浅色区分。
 class SkillScopePill extends StatelessWidget {
   const SkillScopePill({super.key, required this.scope});
 
@@ -121,7 +182,7 @@ class SkillScopePill extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final (Color fg, Color bg) = switch (scope.trim().toLowerCase()) {
-      kSkillScopeGlobal => (c.primary, c.primarySoft),
+      kSkillScopeDeviceLocal => (c.device, c.deviceSoft),
       kSkillScopeProject => (c.working, c.workingSoft),
       _ => (c.textSecondary, c.surfaceSubtle),
     };
@@ -524,8 +585,8 @@ class _SkillSettingsSectionState extends ConsumerState<SkillSettingsSection> {
             Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
             _SkillSettingsSwitchRow(
               value: settings.syncUniversalGlobalDir,
-              title: '同步通用全局目录 (~/.agents/skills)',
-              subtitle: '为共享标准目录的代理统一维护引用计数投影。',
+              title: '同步通用共享目录 (~/.agents/skills)',
+              subtitle: '开启后向共读该标准目录的编码代理同步全局技能。',
               onChanged: (v) => unawaited(
                 repo.updateSettings(
                   settings.copyWith(syncUniversalGlobalDir: v),
@@ -643,6 +704,148 @@ class _SkillSettingsSectionState extends ConsumerState<SkillSettingsSection> {
               ),
             ),
           ],
+        ),
+        const SizedBox(height: 18),
+        Row(
+          children: [
+            const Expanded(child: QingyaSectionCaption('自定义私有 Git 源')),
+            if (desktopEdit)
+              McpSoftActionButton(
+                label: '添加私有源',
+                icon: Icons.add_rounded,
+                compact: true,
+                onTap: () => unawaited(
+                  showSkillSourceEditorSheet(
+                    context,
+                    machines: state.machines,
+                  ),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        QingyaGroupCard(
+          children: state.sources.isEmpty
+              ? [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 14,
+                    ),
+                    child: Text(
+                      '尚未配置私有 Git 技能仓库。添加后可在「添加技能」弹窗中一键拉取内网或私有技能。',
+                      style: TextStyle(fontSize: 12.5, color: c.textTertiary),
+                    ),
+                  ),
+                ]
+              : [
+                  for (var i = 0; i < state.sources.length; i++) ...[
+                    if (i > 0)
+                      Divider(
+                        height: 1,
+                        indent: 16,
+                        endIndent: 16,
+                        color: c.divider,
+                      ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 12,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    Text(
+                                      state.sources[i].name,
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: c.textPrimary,
+                                      ),
+                                    ),
+                                    if (state.sources[i].allowPrivateNet)
+                                      McpTagPill(
+                                        label: '内网源',
+                                        color: c.textSecondary,
+                                        background: c.surfaceSubtle,
+                                      ),
+                                    if (state.sources[i].secretName.isNotEmpty)
+                                      McpTagPill(
+                                        label:
+                                            '密钥 ${state.sources[i].secretName}',
+                                        color: c.textSecondary,
+                                        background: c.surfaceSubtle,
+                                        mono: true,
+                                      ),
+                                  ],
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  state.sources[i].repoUrl,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: qingyaMonoStyle(
+                                    size: 11.5,
+                                    color: c.textTertiary,
+                                    tabular: false,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (desktopEdit) ...[
+                            IconButton(
+                              tooltip: '编辑私有源',
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () => unawaited(
+                                showSkillSourceEditorSheet(
+                                  context,
+                                  existing: state.sources[i],
+                                  machines: state.machines,
+                                ),
+                              ),
+                              icon: Icon(
+                                Icons.edit_outlined,
+                                size: 16,
+                                color: c.textSecondary,
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '删除私有源',
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () async {
+                                final ok = await showMcpConfirmDialog(
+                                  context,
+                                  title: '删除私有 Git 源',
+                                  message:
+                                      '确定删除私有源「${state.sources[i].name}」吗？已安装技能不会被删除。',
+                                  confirmLabel: '确认删除',
+                                  danger: true,
+                                );
+                                if (ok) {
+                                  await repo.deleteSource(state.sources[i].id);
+                                }
+                              },
+                              icon: Icon(
+                                Icons.delete_outline_rounded,
+                                size: 16,
+                                color: c.confirm,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
         ),
       ],
     );

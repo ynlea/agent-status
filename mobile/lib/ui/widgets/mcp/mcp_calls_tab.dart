@@ -8,6 +8,7 @@ import '../../../data/repo/status_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../domain/mcp_service_catalog.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 import '../common/dashboard_card.dart';
@@ -861,12 +862,17 @@ class _McpCallsTabState extends ConsumerState<McpCallsTab> {
               ],
             ),
             rows: [
-              for (final item in items)
-                _CallTableRow(
-                  call: item,
-                  projectName: projectsById[item.projectId]?.name ?? '',
-                  onTap: () => unawaited(
-                    showMcpCallDetailSheet(context, ref, summary: item),
+              for (var i = 0; i < items.length; i++)
+                QingyaEntrance(
+                  key: ValueKey('mcp-call-row-${items[i].callId}'),
+                  index: i,
+                  offsetY: 6,
+                  child: _CallTableRow(
+                    call: items[i],
+                    projectName: projectsById[items[i].projectId]?.name ?? '',
+                    onTap: () => unawaited(
+                      showMcpCallDetailSheet(context, ref, summary: items[i]),
+                    ),
                   ),
                 ),
             ],
@@ -877,10 +883,14 @@ class _McpCallsTabState extends ConsumerState<McpCallsTab> {
             children: [
               for (var i = 0; i < items.length; i++) ...[
                 if (i > 0) const SizedBox(height: 10),
-                _CompactCallCard(
-                  call: items[i],
-                  onTap: () => unawaited(
-                    showMcpCallDetailSheet(context, ref, summary: items[i]),
+                QingyaEntrance(
+                  key: ValueKey('mcp-call-card-${items[i].callId}'),
+                  index: i,
+                  child: _CompactCallCard(
+                    call: items[i],
+                    onTap: () => unawaited(
+                      showMcpCallDetailSheet(context, ref, summary: items[i]),
+                    ),
                   ),
                 ),
               ],

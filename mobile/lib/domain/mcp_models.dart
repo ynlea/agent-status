@@ -74,6 +74,7 @@ const kMCPLiveCallPhaseFinished = 'finished';
 
 const kMCPSnapshotKindApply = 'apply';
 const kMCPSnapshotKindPreRestore = 'pre_restore';
+const kMCPSnapshotKindRemove = 'remove';
 
 const kMCPImportTargetGlobal = 'global';
 const kMCPImportTargetDeviceOverride = 'device_override';
@@ -2586,6 +2587,28 @@ class MCPClientSetupStatus {
       pathStates: _listMap(json['path_states'], MCPClientPathState.fromJson),
     );
   }
+
+  MCPClientSetupStatus copyWith({
+    bool? installed,
+    bool? fileExists,
+    bool? configured,
+    String? serverKey,
+  }) {
+    return MCPClientSetupStatus(
+      client: client,
+      displayName: displayName,
+      format: format,
+      supported: supported,
+      installed: installed ?? this.installed,
+      defaultPath: defaultPath,
+      candidatePaths: candidatePaths,
+      fileExists: fileExists ?? this.fileExists,
+      configured: configured ?? this.configured,
+      serverKey: serverKey ?? this.serverKey,
+      reusableOldMcps: reusableOldMcps,
+      pathStates: pathStates,
+    );
+  }
 }
 
 class MCPClientSnapshot {
@@ -2904,6 +2927,20 @@ class MCPClientScanResult {
       clients: _listMap(json['clients'], MCPClientSetupStatus.fromJson),
       candidates: _listMap(json['candidates'], MCPImportCandidate.fromJson),
       scannedAt: _parseTime(json['scanned_at']),
+    );
+  }
+
+  MCPClientScanResult copyWith({
+    List<MCPClientSetupStatus>? clients,
+    List<MCPImportCandidate>? candidates,
+    DateTime? scannedAt,
+  }) {
+    return MCPClientScanResult(
+      machineId: machineId,
+      mcpBaseUrl: mcpBaseUrl,
+      clients: clients ?? this.clients,
+      candidates: candidates ?? this.candidates,
+      scannedAt: scannedAt ?? this.scannedAt,
     );
   }
 }
