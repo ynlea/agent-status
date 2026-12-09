@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:syncfusion_flutter_charts/charts.dart';
@@ -20,6 +19,7 @@ import '../widgets/charts/token_composition_bar.dart';
 import '../widgets/charts/usage_trend_chart.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
+import '../widgets/common/qingya_markdown_view.dart';
 import '../widgets/common/smooth_scroll.dart';
 import '../widgets/mcp/mcp_linkage_cards.dart';
 import '../widgets/status_dot.dart';
@@ -705,75 +705,10 @@ class SessionDetailPage extends ConsumerWidget {
                               ),
                             ),
                           )
-                        : MarkdownBody(
+                        : QingyaMarkdownView(
                             data: body,
                             selectable: true,
                             softLineBreak: true,
-                            styleSheet: MarkdownStyleSheet(
-                              p: TextStyle(
-                                fontSize: 14,
-                                height: 1.6,
-                                color: c.textPrimary,
-                              ),
-                              h1: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w600,
-                                color: c.textPrimary,
-                              ),
-                              h2: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                                color: c.textPrimary,
-                              ),
-                              h3: TextStyle(
-                                fontSize: 14.5,
-                                fontWeight: FontWeight.w600,
-                                color: c.textPrimary,
-                              ),
-                              strong: TextStyle(
-                                fontWeight: FontWeight.w600,
-                                color: c.textPrimary,
-                              ),
-                              code: qingyaMonoStyle(
-                                size: 12.5,
-                                color: c.primaryDark,
-                                tabular: false,
-                              ).copyWith(backgroundColor: c.primarySoft),
-                              codeblockDecoration: BoxDecoration(
-                                color: c.surfaceSubtle,
-                                borderRadius:
-                                    BorderRadius.circular(QingyaRadius.sm),
-                              ),
-                              codeblockPadding: const EdgeInsets.all(14),
-                              blockquote: TextStyle(
-                                fontSize: 13.5,
-                                height: 1.55,
-                                color: c.textSecondary,
-                              ),
-                              blockquoteDecoration: BoxDecoration(
-                                border: Border(
-                                  left: BorderSide(
-                                    color: c.primary,
-                                    width: 3,
-                                  ),
-                                ),
-                              ),
-                              blockquotePadding:
-                                  const EdgeInsets.fromLTRB(12, 4, 0, 4),
-                              listBullet: TextStyle(
-                                fontSize: 14,
-                                color: c.textPrimary,
-                              ),
-                              a: TextStyle(
-                                color: c.primary,
-                                decoration: TextDecoration.underline,
-                              ),
-                              horizontalRuleDecoration: BoxDecoration(
-                                border: Border(
-                                  top: BorderSide(color: c.divider, width: 1),
-                                ),
-                              ),
-                            ),
                           ),
                   ),
                 ],

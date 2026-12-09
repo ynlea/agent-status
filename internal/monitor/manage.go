@@ -200,6 +200,9 @@ func (p *CommandController) runMonitorCommand(cmd apitypes.MachineCommand) (stri
 		if isMCPCommand(cmd.Type) {
 			return p.runMCPCommand(cmd)
 		}
+		if isSkillCommand(cmd.Type) {
+			return p.runSkillCommand(cmd)
+		}
 		return "", fmt.Errorf("unsupported monitor command: %s", cmd.Type)
 	}
 }

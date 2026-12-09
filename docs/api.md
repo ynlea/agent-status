@@ -185,6 +185,8 @@ Unauthenticated liveness: plain `ok`.
 | `usage_updated` | `{ "machine_id", "agents", "accepted", "at" }` |
 | `quota_updated` | `{ "machine_id", "agents", "count", "at" }` |
 | `command_updated` | MachineCommand (`id`, `machine_id`, `type`, `status`, `stage`, `stage_message`, `progress`, `error_message`, `result_json`, timestamps) — emitted on enqueue, pull, progress, online confirmation, completion, and timeout |
+| `skill_config_updated` | `{ "version", "machine_id", "reason", "at" }` — pushed to App (`/api/v1/ws`) and Monitor (`/api/v1/monitor/ws`) whenever skill settings, records, assignments, or sources change |
+| `skill_status_updated` | `{ "machine_id", "status": SkillMachineStatus, "at" }` — pushed to App when a monitor reports updated local skill deployment or conflict state |
 | `error` | `{ "code", "message" }` |
 
 `notification.color`: `red` | `yellow` | `green` | `empty`.
@@ -258,7 +260,7 @@ Pre-shared key required on all routes. Used for monitor remote management comman
 
 - `GET /api/v1/monitor/ws?machine_id=...` — long-lived command channel (Bearer key). Server pushes `{type:"command_available"}` on enqueue; monitor should `commands/pull` immediately. Reconnect drains backlog.
 - `POST /api/v1/commands/pull` — lease pending commands for `machine_id` (serial running).
-- `POST /api/v1/commands/{id}/progress` — report intermediate remote-command / upgrade progress and renew lease. Body: `{ "machine_id", "stage", "stage_message", "progress", "extend_sec", "result_json" }`. Allowed `stage`: `queued` | `downloading` | `verifying` | `restarting` | `awaiting_online`; `progress` clamped to `0..100`, `extend_sec` clamped to `30..180`. Broadcasts WS `command_updated`.
+- `POST /api/v1/commands/{id}/progress` — report intermediate remote-command / upgrade progress and renew lease. Body: `{ "machine_id", "stage", "stage_message", "progress", "extend_sec", "result_json" }`. Allowed `stage`: `queued` | `downloading` | `verifying` | `restarting` | `awaiting_online` | `fetching` | `auditing` | `unpacking` | `syncing`; `progress` clamped to `0..100`, `extend_sec` clamped to `30..180`. Broadcasts WS `command_updated`.
 - `POST /api/v1/commands/{id}/result` — report terminal status (`succeeded` | `failed` | `rolled_back`) with optional `stage`, `stage_message`, `error_message`, `result_json`. For `self_update` with `restart_scheduled=true`, transitions to `running` + `awaiting_online` until the upgraded binary heartbeats via `POST /api/v1/report`.
 
 ### App
@@ -321,6 +323,65 @@ Uses `/api/v1/machines/{id}/commands`, `/api/v1/monitor/ws`, `/api/v1/commands/p
 - `POST /api/v1/quotas/report` — monitor batch upsert of subscription quota snapshots and per-machine diagnostics across 15 supported providers.
 - `GET /api/v1/quotas` (optional `machine_id`, `agent`) — returns `{ quotas, diagnostics }` for the client quota page and low-balance alerts.
 - Monitor command `refresh_quota` (optional `quota_agent`) — triggers an immediate remote quota refresh on a target machine.
+
+## Skill Management (v1)
+
+Centralized multi-device `SKILL.md` library, content-addressed bundle relay, versioned sync loop, optional public marketplace search, and Fail-Closed local deployment. Shared Go contract: `pkg/apitypes/skills.go`.
+
+### Control Plane REST
+
+| Endpoint | Methods | Description |
+|----------|---------|-------------|
+| `/api/v1/skills/config` | `GET` | Full configuration snapshot (`version`, `settings`, `skills`, `assignments`, `sources`, `machines`). |
+| `/api/v1/skills/settings` | `GET`, `PUT`, `PATCH` | Read, full-replace (`PUT`), or partial-merge (`PATCH`) global skill settings (`default_deploy_mode`, `enable_public_markets`, `enable_skills_sh`, `enable_clawhub`, `auto_check_updates`, `block_high_risk_by_default`, `agent_deploy_modes`, `custom_clients`). |
+| `/api/v1/skills` | `GET`, `POST` | List managed skill records (optional `?scope=&machine_id=&project_id=&q=`) or upsert a `SkillRecord`. |
+| `/api/v1/skills/{id}` | `GET`, `PUT`, `PATCH`, `DELETE` | Inspect, update, or remove a single skill record. |
+| `/api/v1/skills/assignments` | `GET`, `PUT`, `DELETE` | Query (`?skill_id=&machine_id=&client_id=&scope=&project_id=`), upsert, or delete skill enablement rules (`scope` is `global` or `project`; `device_local` skills use `scope: "global"` with `machine_id`). |
+| `/api/v1/skills/assignments/{id}` | `DELETE` | Delete one assignment by ID. |
+| `/api/v1/skills/assignments/batch` | `POST` | Atomically upsert multiple `SkillAssignment` items. |
+| `/api/v1/skills/sources` | `GET`, `POST` | List or create custom private Git sources (write-only `token` / `secret_value` encrypted at rest with AES-256-GCM; plaintext is never returned). |
+| `/api/v1/skills/sources/{id}` | `GET`, `PUT`, `PATCH`, `DELETE` | Inspect, update, or remove a custom source. |
+
+Every mutating endpoint atomically bumps `config_version` and emits WS `skill_config_updated` to both App and Monitor channels.
+
+### Content-Addressed Bundles
+
+Skill directory trees are stored on disk under `<dbDir>/skill-bundles/<sha256>.tar.gz` (overridable via `AGENT_STATUS_SKILL_BUNDLE_DIR`) rather than SQLite blobs, and `/api/v1/skills/bundles/` bypasses HTTP `gzip` response compression.
+
+- `POST /api/v1/skills/bundles` / `POST /api/v1/skills/bundles/{sha256}` — accepts raw `.tar.gz`/`.zip` or `multipart/form-data` (`file` or `bundle`), enforces hard archive limits (default `20 MiB` compressed, `64 MiB` uncompressed, `500` files) and blocks Zip-Slip/Tar-Slip, symlinks, hardlinks, and device nodes. Unpacks to a temporary directory, parses `SKILL.md`, computes deterministic CRLF-normalized `tree_sha256`, runs static security auditing, repacks canonical `.tar.gz`, and returns `SkillBundleUploadResponse` (with `bundle`, `audit`, `suggested_slug`, `markdown_body`, `warnings`).
+- `GET` / `HEAD /api/v1/skills/bundles/{sha256}` — validates strict 64-char lowercase hex SHA-256 and streams raw `application/gzip` with `X-Content-SHA256`. Unreferenced orphan bundles older than the GC grace period (1 hour) are cleaned up automatically.
+
+### Monitor Sync, Reporting & Machine Status
+
+- `GET /api/v1/skills/sync?machine_id=<id>[&since_version=<n>]` — returns `SkillConfigSyncEnvelope` (`settings`, `skills`, `assignments`, `sources`, `project_roots`, and machine-scoped `resolved_secrets`), or `304 Not Modified` when `since_version >= current_version`.
+- `POST /api/v1/skills/report` — monitor push of `SkillReportRequest` (`SkillMachineStatus` including detected agents, Orca/WSL targets, managed/unmanaged counts, and Fail-Closed `conflicts`); returns `{ "ok": true, "config_version": <latest> }` and broadcasts WS `skill_status_updated`.
+- `GET /api/v1/skills/machines` / `GET /api/v1/skills/machines/{machine_id}` — multi-machine skill sync overview and single-machine detail.
+- `POST /api/v1/skills/machines/{machine_id}/sync` / `POST /api/v1/skills/sync/trigger` — immediately push `skill_config_updated` wake-ups to one machine or all online monitors.
+
+### Discovery, Fetch Preview, Install, Import & Updates
+
+- `GET /api/v1/skills/discover?q=<query>&source=all|skills.sh|skills_sh|clawhub&limit=20` — proxies public search against `skills.sh` and `ClawHub` (max `limit=50`, 8s timeout; upstream endpoints overridable via `AGENT_STATUS_SKILLS_SH_SEARCH_URL` / `AGENT_STATUS_CLAWHUB_SEARCH_URL`). Returns `403` (`discovery_disabled`) with zero outbound requests when `enable_public_markets` is `false`.
+- `POST /api/v1/skills/fetch` (alias `POST /api/v1/skills/preview`) — parses universal paste inputs (`owner/repo`, `owner/repo@skill`, GitHub/GitLab/Gitee/Git URLs, `npx skills add ...`), enforces DNS + IP SSRF checks and hardened `git clone` (`core.hooksPath=/dev/null`, `core.symlinks=false`, `protocol.file.allow=never`), audits the skill, caches its canonical bundle, and returns `SkillFetchPreviewResponse` (or `available_paths` for multi-skill repos).
+- `POST /api/v1/skills/install` — persists a fetched or uploaded bundle as a `SkillRecord` (+ optional `assignments`). Server re-audits authoritatively and returns `422` (`high_risk_blocked`) when high-risk findings exist unless `allow_high_risk: true` (or `confirm_high_risk: true`) is explicitly passed.
+- `POST /api/v1/skills/import/commit` — atomically commits locally scanned skills and assignments uploaded by a monitor.
+- `POST /api/v1/skills/check-updates` — manually checks upstream Git commits (`git ls-remote`) for selected or all remote-tracked skills.
+
+### Skill Remote Monitor Commands (`app: "monitor"`, `payload.skill`)
+
+Dispatched via `POST /api/v1/machines/{id}/commands` with `CommandPayload.skill` (`SkillCommandPayload`). Long-running commands renew leases via `/progress` using stages `fetching | auditing | unpacking | syncing`; all results stay under the `256 KiB` `result_json` budget:
+
+| Command `type` | Purpose |
+|----------------|---------|
+| `skill_scan` | Read-only scan of local coding-agent skill directories (native, Orca multi-account, WSL, project roots) with `tree_sha256` deduplication and conflict detection. |
+| `skill_import_commit` | Pack, upload content-addressed bundles, commit selected local candidates to the hub, and optionally relink scattered copies. |
+| `skill_preview_apply` | Dry-run diff preview (`apply: false`) or immediate convergence apply (`apply: true`) against the synced desired state. |
+| `skill_fetch_source` | Fetch an intranet or private Git skill from a reachable monitor, run static audit, and upload the canonical bundle to the server. |
+| `skill_read_file` | Read-only on-demand preview of a single file inside a skill directory (capped at `48 KiB`, binary-safe). |
+| `skill_resolve_conflict` | Resolve a Fail-Closed disk conflict via `keep_local`, `adopt_to_hub`, or `snapshot_and_overwrite`. |
+| `skill_check_updates` | Check upstream updates from the target machine for locally reachable private sources. |
+| `skill_list_snapshots` | List rolling local skill directory snapshots (max 10 per machine). |
+| `skill_restore_snapshot` | Safely roll back a skill target directory from a snapshot ID (with `pre_restore` safety backup and optional CAS `expected_tree_sha256`). |
+
 
 
 

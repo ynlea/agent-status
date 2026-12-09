@@ -77,6 +77,14 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "skill":
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+			cliLogger := newMCPCLILogger(os.Stderr)
+			if err := runSkillSubcommand(cliLogger, os.Args[1:], os.Stdout); err != nil {
+				cliLogger.Error("技能管理命令执行失败", "错误", err)
+				os.Exit(1)
+			}
+			return
 		}
 	}
 
@@ -172,6 +180,7 @@ func main() {
 		stopEmbeddedOnce sync.Once
 		stopEngine       func()
 		stopMCP          func()
+		stopSkills       func()
 	)
 	stopEmbeddedServer := func() {
 		stopEmbeddedOnce.Do(func() {
@@ -185,11 +194,14 @@ func main() {
 			}
 		})
 	}
-	// 优雅退出严格按顺序收口：停监测循环 -> 停状态引擎 -> 排空并关闭 MCP 网关 -> 关闭内嵌本地服务与 SQLite 并移除就绪文件。
+	// 优雅退出严格按顺序收口：停监测循环 -> 停状态引擎 -> 停技能控制器 -> 排空并关闭 MCP 网关 -> 关闭内嵌本地服务与 SQLite 并移除就绪文件。
 	shutdownGracefully := func() {
 		cancel()
 		if stopEngine != nil {
 			stopEngine()
+		}
+		if stopSkills != nil {
+			stopSkills()
 		}
 		if stopMCP != nil {
 			stopMCP()
@@ -323,7 +335,26 @@ func main() {
 		})
 	}
 
-	// 监测端远程运维命令通道（self_update / usage config / status config & hooks / quota / mcp_*）。
+	// 本地技能管理控制器（仅在常驻监测模式下启动，负责同步环、归档下载与多代理 Fail-Closed 分发收敛）。
+	skillCtrl := monitor.NewSkillController(cfg, rep, logger)
+	if err := skillCtrl.Start(ctx); err != nil {
+		logger.Warn("本地技能控制器初始化降级", "错误", err)
+	}
+	var stopSkillsOnce sync.Once
+	stopSkills = func() {
+		stopSkillsOnce.Do(func() {
+			if skillCtrl == nil {
+				return
+			}
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shutCancel()
+			if err := skillCtrl.Close(shutCtx); err != nil {
+				logger.Warn("优雅关闭本地技能控制器出现警告", "错误", err)
+			}
+		})
+	}
+
+	// 监测端远程运维命令通道（self_update / usage config / status config & hooks / quota / mcp_* / skill_*）。
 	var restartRequested atomic.Bool
 	var restartCmdIDMu sync.Mutex
 	var restartCmdID string
@@ -334,6 +365,7 @@ func main() {
 		Quota:              qs,
 		State:              engine,
 		MCP:                mcpCtrl,
+		Skills:             skillCtrl,
 		Logger:             logger,
 		SelfUpdateExecPath: startupExePath,
 		DisableSelfUpdate:  *localServer,
@@ -372,6 +404,7 @@ func main() {
 			return
 		case <-ctx.Done():
 			if !*localServer && restartRequested.Load() {
+				stopSkills()
 				stopMCP()
 				stopEngine()
 				if monitor.IsSupervised() {

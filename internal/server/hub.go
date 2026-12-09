@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -653,4 +654,61 @@ func (h *Hub) snapshotAllMCPLiveInFlightLocked() []apitypes.MCPLiveCallEvent {
 		return out[i].StartedAt.After(out[j].StartedAt)
 	})
 	return out
+}
+
+// BroadcastSkillConfigUpdated 向全部在线 App 客户端广播技能配置版本变更事件。
+func (h *Hub) BroadcastSkillConfigUpdated(version int64, machineID, reason string) {
+	if h == nil {
+		return
+	}
+	h.Broadcast(apitypes.WSEvent{
+		Type: apitypes.WSSkillConfigUpdated,
+		Payload: apitypes.WSSkillConfigUpdatedPayload{
+			Version:   version,
+			MachineID: strings.TrimSpace(machineID),
+			Reason:    reason,
+			At:        time.Now().UTC(),
+		},
+	})
+}
+
+// BroadcastSkillStatusUpdated 向全部在线 App 客户端广播单台设备的技能同步与扫描状态变更事件。
+func (h *Hub) BroadcastSkillStatusUpdated(machineID string, status apitypes.SkillMachineStatus) {
+	mid := strings.TrimSpace(machineID)
+	if h == nil || mid == "" {
+		return
+	}
+	status.MachineID = mid
+	h.Broadcast(apitypes.WSEvent{
+		Type: apitypes.WSSkillStatusUpdated,
+		Payload: apitypes.WSSkillStatusUpdatedPayload{
+			MachineID: mid,
+			Status:    status,
+			At:        time.Now().UTC(),
+		},
+	})
+}
+
+// NotifyMonitorSkillConfigUpdated 向指定设备（machineID 非空）或全部在线监测端推送技能配置变更唤醒事件。
+func (h *Hub) NotifyMonitorSkillConfigUpdated(version int64, machineID, reason string) int {
+	if h == nil {
+		return 0
+	}
+	mid := strings.TrimSpace(machineID)
+	ev := apitypes.WSEvent{
+		Type: apitypes.WSSkillConfigUpdated,
+		Payload: apitypes.WSSkillConfigUpdatedPayload{
+			Version:   version,
+			MachineID: mid,
+			Reason:    reason,
+			At:        time.Now().UTC(),
+		},
+	}
+	if mid != "" {
+		if h.PushToMonitor(mid, ev) {
+			return 1
+		}
+		return 0
+	}
+	return h.BroadcastMonitors(ev)
 }

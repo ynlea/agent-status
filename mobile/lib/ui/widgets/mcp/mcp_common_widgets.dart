@@ -8,7 +8,9 @@ import '../../../domain/mcp_models.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
+import '../common/desktop_only_hint_card.dart';
 import '../common/glass_surface.dart';
+import '../common/header_device_menu.dart';
 
 /// 桌面与移动端能力边界判定：
 /// - 桌面宽屏（>= 720）：开放全部 Phase 1 + Phase 2 配置编辑、密钥/令牌管理与客户端接入能力
@@ -451,7 +453,7 @@ class McpInlineErrorBanner extends StatelessWidget {
   }
 }
 
-/// 手机端复杂编辑区域的克制中性提示条（避免满屏蓝色厚框抢占视觉重心）。
+/// 手机端复杂编辑区域的克制中性提示条（委托至 [QingyaDesktopOnlyHintCard]）。
 class McpDesktopOnlyHintCard extends StatelessWidget {
   const McpDesktopOnlyHintCard({
     super.key,
@@ -466,57 +468,10 @@ class McpDesktopOnlyHintCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.qingya;
-    return Container(
-      padding: EdgeInsets.symmetric(
-        horizontal: compact ? 12 : 14,
-        vertical: compact ? 9 : 11,
-      ),
-      decoration: BoxDecoration(
-        color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.65 : 0.85),
-        borderRadius: BorderRadius.circular(QingyaRadius.md),
-        border: Border.all(color: c.hairline, width: 0.85),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 1),
-            child: Icon(
-              Icons.laptop_mac_rounded,
-              size: compact ? 15 : 16,
-              color: c.textSecondary,
-            ),
-          ),
-          const SizedBox(width: 9),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: TextStyle(
-                    fontSize: compact ? 12 : 12.5,
-                    fontWeight: FontWeight.w600,
-                    color: c.textPrimary,
-                  ),
-                ),
-                if (subtitle.isNotEmpty) ...[
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      height: 1.4,
-                      color: c.textTertiary,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ],
-      ),
+    return QingyaDesktopOnlyHintCard(
+      title: title,
+      message: subtitle,
+      compact: compact,
     );
   }
 }
@@ -839,7 +794,7 @@ class McpStatusDot extends StatelessWidget {
   }
 }
 
-/// 顶栏右侧统一设备切换器（全网关 5 大子页共用，呈现当前设备运行状态与监听端口）。
+/// 顶栏右侧统一设备切换器（全网关 5 大子页共用，委托至 [QingyaHeaderDeviceMenu]）。
 class McpHeaderDeviceMenu extends StatelessWidget {
   const McpHeaderDeviceMenu({
     super.key,
@@ -869,121 +824,38 @@ class McpHeaderDeviceMenu extends StatelessWidget {
     return c.working;
   }
 
+  QingyaHeaderDeviceItem _toItem(QingyaPalette c, MCPMachineOverviewItem m) {
+    return QingyaHeaderDeviceItem(
+      id: m.machineId,
+      name: m.machineName,
+      online: m.online,
+      statusColor: _dotColor(c, m),
+      suffix: _extractPort(m.summary.listenAddr),
+      subtitle: m.online
+          ? [
+              mcpGatewayStateLabel(m.summary.state),
+              if (m.summary.listenAddr.trim().isNotEmpty)
+                m.summary.listenAddr.trim(),
+            ].join(' · ')
+          : '离线',
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final portText = _extractPort(selectedMachine.summary.listenAddr);
-    final showPort = !compact && portText.isNotEmpty;
-
-    return PopupMenuButton<String>(
-      tooltip: '切换设备',
-      initialValue: selectedMachine.machineId,
-      onSelected: onSelect,
-      position: PopupMenuPosition.under,
-      itemBuilder: (ctx) => [
-        for (final m in machines)
-          PopupMenuItem<String>(
-            value: m.machineId,
-            child: Row(
-              children: [
-                McpStatusDot(color: _dotColor(c, m), size: 7),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        m.machineName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: m.machineId == selectedMachine.machineId
-                              ? FontWeight.w600
-                              : FontWeight.w500,
-                        ),
-                      ),
-                      Text(
-                        m.online
-                            ? [
-                                mcpGatewayStateLabel(m.summary.state),
-                                if (m.summary.listenAddr.trim().isNotEmpty)
-                                  m.summary.listenAddr.trim(),
-                              ].join(' · ')
-                            : '离线',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 11, color: c.textTertiary),
-                      ),
-                    ],
-                  ),
-                ),
-                if (m.machineId == selectedMachine.machineId) ...[
-                  const SizedBox(width: 8),
-                  Icon(Icons.check_rounded, size: 16, color: c.primary),
-                ],
-              ],
-            ),
-          ),
-      ],
-      child: Container(
-        height: compact ? 34 : 34,
-        padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 12),
-        decoration: BoxDecoration(
-          color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.78 : 0.88),
-          borderRadius: BorderRadius.circular(QingyaRadius.pill),
-          border: Border.all(
-            color: c.hairline.withValues(alpha: 0.9),
-            width: 0.9,
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            McpStatusDot(
-              color: _dotColor(c, selectedMachine),
-              size: compact ? 6.5 : 7,
-            ),
-            SizedBox(width: compact ? 5 : 7),
-            ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: compact ? 84 : 148),
-              child: Text(
-                selectedMachine.machineName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: compact ? 11.5 : 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: c.textPrimary,
-                  height: 1.1,
-                ),
-              ),
-            ),
-            if (showPort) ...[
-              const SizedBox(width: 4),
-              Text(
-                portText,
-                style: qingyaMonoStyle(
-                  size: 11.5,
-                  color: c.textTertiary,
-                ),
-              ),
-            ],
-            SizedBox(width: compact ? 2 : 3),
-            Icon(
-              Icons.keyboard_arrow_down_rounded,
-              size: compact ? 14 : 16,
-              color: c.textTertiary,
-            ),
-          ],
-        ),
-      ),
+    final items = [for (final m in machines) _toItem(c, m)];
+    final selectedInList = items.any((e) => e.id == selectedMachine.machineId);
+    return QingyaHeaderDeviceMenu(
+      items: selectedInList ? items : [_toItem(c, selectedMachine), ...items],
+      selectedId: selectedMachine.machineId,
+      onSelect: onSelect,
+      compact: compact,
     );
   }
 }
 
-/// 多设备横向快速切换胶囊条（用于单机覆写、客户端接入等按设备操作页）。
+/// 多设备横向快速切换胶囊条（用于单机覆写、客户端接入等按设备操作页，委托至 [QingyaDeviceSelectorStrip]）。
 class McpDeviceSelectorStrip extends StatelessWidget {
   const McpDeviceSelectorStrip({
     super.key,
@@ -998,90 +870,23 @@ class McpDeviceSelectorStrip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (machines.isEmpty) return const SizedBox.shrink();
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        children: [
-          for (var i = 0; i < machines.length; i++) ...[
-            if (i > 0) const SizedBox(width: 8),
-            _DeviceChip(
-              machine: machines[i],
-              selected: machines[i].machineId == selectedMachineId,
-              onTap: () => onSelect(machines[i].machineId),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-class _DeviceChip extends StatelessWidget {
-  const _DeviceChip({
-    required this.machine,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final MCPMachineOverviewItem machine;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
     final c = context.qingya;
-    return Material(
-      color: selected ? c.textPrimary : c.card,
-      borderRadius: BorderRadius.circular(QingyaRadius.pill),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(QingyaRadius.pill),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(QingyaRadius.pill),
-            border: Border.all(
-              color: selected ? Colors.transparent : c.hairline,
-            ),
+    return QingyaDeviceSelectorStrip(
+      items: [
+        for (final m in machines)
+          QingyaHeaderDeviceItem(
+            id: m.machineId,
+            name: m.machineName,
+            online: m.online,
+            statusColor: m.online
+                ? (m.summary.isRunning ? c.done : c.working)
+                : c.offline,
+            hasBadge: m.summary.pendingSyncSessions > 0,
+            badgeColor: c.working,
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 7,
-                height: 7,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: machine.online
-                      ? (machine.summary.isRunning ? c.done : c.working)
-                      : c.offline,
-                ),
-              ),
-              const SizedBox(width: 7),
-              Text(
-                machine.machineName,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: selected ? c.card : c.textPrimary,
-                ),
-              ),
-              if (machine.summary.pendingSyncSessions > 0) ...[
-                const SizedBox(width: 6),
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration: BoxDecoration(
-                    color: c.working,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
+      ],
+      selectedId: selectedMachineId,
+      onSelect: onSelect,
     );
   }
 }

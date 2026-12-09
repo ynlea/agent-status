@@ -11,6 +11,7 @@ import '../../../data/desktop/desktop_platform.dart';
 import '../../../data/prefs/active_connection.dart';
 import '../../../data/prefs/settings_store.dart';
 import '../../../data/repo/mcp_repository.dart';
+import '../../../data/repo/skill_repository.dart';
 import '../../../data/repo/status_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
@@ -20,6 +21,7 @@ import '../../pages/session_detail_page.dart';
 import '../../shell/responsive_layout.dart';
 import '../mcp/mcp_common_widgets.dart';
 import '../mcp/mcp_settings_sheet.dart';
+import '../skills/skill_common_widgets.dart';
 import 'agent_icon.dart';
 import 'brand_mark.dart';
 import 'glass_surface.dart';
@@ -330,6 +332,38 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
         icon: Icons.tune_rounded,
         onSelect: () => closeAnd(() {
           navigateToMcpGatewaySettings(navCtx);
+        }),
+      ),
+      _PaletteItem(
+        kind: _PaletteItemKind.action,
+        title: '打开技能库',
+        icon: Icons.auto_awesome_outlined,
+        onSelect: () => closeAnd(() {
+          navigateToSkills(navCtx, ref, tabIndex: kSkillTabLibrary);
+        }),
+      ),
+      _PaletteItem(
+        kind: _PaletteItemKind.action,
+        title: '发现与安装技能',
+        icon: Icons.explore_outlined,
+        onSelect: () => closeAnd(() {
+          navigateToSkills(navCtx, ref, tabIndex: kSkillTabDiscover);
+        }),
+      ),
+      _PaletteItem(
+        kind: _PaletteItemKind.action,
+        title: '查看代理技能目录',
+        icon: Icons.folder_copy_outlined,
+        onSelect: () => closeAnd(() {
+          navigateToSkills(navCtx, ref, tabIndex: kSkillTabAgents);
+        }),
+      ),
+      _PaletteItem(
+        kind: _PaletteItemKind.action,
+        title: '打开技能管理设置',
+        icon: Icons.tune_rounded,
+        onSelect: () => closeAnd(() {
+          navigateToSkillSettings(navCtx);
         }),
       ),
       if (settings.islandSproutEnabled)

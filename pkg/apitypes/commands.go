@@ -42,6 +42,17 @@ const (
 	CommandTypeMCPDetectProxy      = "mcp_detect_proxy"
 	CommandTypeMCPTestProxy        = "mcp_test_proxy"
 
+	// 技能管理远程交互命令类型（app == "monitor"）
+	CommandTypeSkillScan            = "skill_scan"
+	CommandTypeSkillImportCommit    = "skill_import_commit"
+	CommandTypeSkillPreviewApply    = "skill_preview_apply"
+	CommandTypeSkillFetchSource     = "skill_fetch_source"
+	CommandTypeSkillReadFile        = "skill_read_file"
+	CommandTypeSkillResolveConflict = "skill_resolve_conflict"
+	CommandTypeSkillCheckUpdates    = "skill_check_updates"
+	CommandTypeSkillListSnapshots   = "skill_list_snapshots"
+	CommandTypeSkillRestoreSnapshot = "skill_restore_snapshot"
+
 	CommandStatusQueued     = "queued"
 	CommandStatusRunning    = "running"
 	CommandStatusSucceeded  = "succeeded"
@@ -59,6 +70,12 @@ const (
 	CommandStageCompleted      = "completed"       // 升级完成
 	CommandStageRolledBack     = "rolled_back"     // 新版异常，已自动回滚至旧版
 	CommandStageFailed         = "failed"          // 升级失败
+
+	// 技能管理长耗时远程命令进度阶段
+	CommandStageFetching  = "fetching"  // 拉取远程仓库或内容寻址归档
+	CommandStageAuditing  = "auditing"  // 执行静态安全审计与元数据解析
+	CommandStageUnpacking = "unpacking" // 安全解包并写入本地中央库
+	CommandStageSyncing   = "syncing"   // 向各编码代理目录同步分发
 )
 
 // ValidMonitorCommandType returns true for monitor self-management commands.
@@ -79,7 +96,12 @@ func ValidMonitorCommandType(t string) bool {
 		CommandTypeMCPGetServiceLogs, CommandTypeMCPClearServiceLogs,
 		CommandTypeMCPWakeService, CommandTypeMCPSleepService,
 		CommandTypeMCPSleepAllServices, CommandTypeMCPFlushPrefixCache,
-		CommandTypeMCPDetectProxy, CommandTypeMCPTestProxy:
+		CommandTypeMCPDetectProxy, CommandTypeMCPTestProxy,
+		CommandTypeSkillScan, CommandTypeSkillImportCommit,
+		CommandTypeSkillPreviewApply, CommandTypeSkillFetchSource,
+		CommandTypeSkillReadFile, CommandTypeSkillResolveConflict,
+		CommandTypeSkillCheckUpdates, CommandTypeSkillListSnapshots,
+		CommandTypeSkillRestoreSnapshot:
 		return true
 	default:
 		return false
@@ -105,7 +127,9 @@ func CommandTerminal(status string) bool {
 func ValidCommandProgressStage(stage string) bool {
 	switch stage {
 	case CommandStageQueued, CommandStageDownloading, CommandStageVerifying,
-		CommandStageRestarting, CommandStageAwaitingOnline:
+		CommandStageRestarting, CommandStageAwaitingOnline,
+		CommandStageFetching, CommandStageAuditing,
+		CommandStageUnpacking, CommandStageSyncing:
 		return true
 	default:
 		return false
@@ -114,24 +138,25 @@ func ValidCommandProgressStage(stage string) bool {
 
 // CommandPayload carries monitor remote-ops parameters.
 type CommandPayload struct {
-	TargetVersion        string            `json:"target_version,omitempty"`
-	DownloadURL          string            `json:"download_url,omitempty"`
-	SHA256               string            `json:"sha256,omitempty"`
-	UsageDisabledAgents  *[]string         `json:"usage_disabled_agents,omitempty"`
-	UsageWSLMode         *string           `json:"usage_wsl_mode,omitempty"`
-	UsageDirs            map[string]string `json:"usage_dirs,omitempty"`
-	ClearUsageDirs       bool              `json:"clear_usage_dirs,omitempty"`
-	ResetCursors         bool              `json:"reset_cursors,omitempty"`
-	StatusDisabledAgents *[]string         `json:"status_disabled_agents,omitempty"`
-	StatusModes          map[string]string `json:"status_modes,omitempty"`
-	ClearStatusModes     bool              `json:"clear_status_modes,omitempty"`
-	InstallAgents        []string          `json:"install_agents,omitempty"`
-	UninstallAgents      []string          `json:"uninstall_agents,omitempty"`
-	InstallAll           bool              `json:"install_all,omitempty"`
-	QuotaAgent           string            `json:"quota_agent,omitempty"`
-	QuotaDisabledAgents  *[]string          `json:"quota_disabled_agents,omitempty"`
-	QuotaIntervalSec     *int               `json:"quota_interval_sec,omitempty"`
-	MCP                  *MCPCommandPayload `json:"mcp,omitempty"`
+	TargetVersion        string               `json:"target_version,omitempty"`
+	DownloadURL          string               `json:"download_url,omitempty"`
+	SHA256               string               `json:"sha256,omitempty"`
+	UsageDisabledAgents  *[]string            `json:"usage_disabled_agents,omitempty"`
+	UsageWSLMode         *string              `json:"usage_wsl_mode,omitempty"`
+	UsageDirs            map[string]string    `json:"usage_dirs,omitempty"`
+	ClearUsageDirs       bool                 `json:"clear_usage_dirs,omitempty"`
+	ResetCursors         bool                 `json:"reset_cursors,omitempty"`
+	StatusDisabledAgents *[]string            `json:"status_disabled_agents,omitempty"`
+	StatusModes          map[string]string    `json:"status_modes,omitempty"`
+	ClearStatusModes     bool                 `json:"clear_status_modes,omitempty"`
+	InstallAgents        []string             `json:"install_agents,omitempty"`
+	UninstallAgents      []string             `json:"uninstall_agents,omitempty"`
+	InstallAll           bool                 `json:"install_all,omitempty"`
+	QuotaAgent           string               `json:"quota_agent,omitempty"`
+	QuotaDisabledAgents  *[]string            `json:"quota_disabled_agents,omitempty"`
+	QuotaIntervalSec     *int                 `json:"quota_interval_sec,omitempty"`
+	MCP                  *MCPCommandPayload   `json:"mcp,omitempty"`
+	Skill                *SkillCommandPayload `json:"skill,omitempty"`
 }
 
 // MachineCommand is a queued remote action for one machine.

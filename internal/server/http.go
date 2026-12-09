@@ -79,6 +79,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/sprout/notes/", s.requireAuth(s.handleSproutDayNote))
 	mux.HandleFunc("/api/v1/mcp/live/ws", s.handleMCPLiveWS)
 	mux.HandleFunc("/api/v1/mcp/", s.requireAuth(s.handleMCP))
+	mux.HandleFunc("/api/v1/skills", s.requireAuth(s.handleSkills))
+	mux.HandleFunc("/api/v1/skills/", s.requireAuth(s.handleSkills))
 	mux.HandleFunc("/api/v1/ws", s.handleWS)
 	mux.HandleFunc("/api/v1/monitor/ws", s.handleMonitorWS)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -134,6 +136,7 @@ func withGzip(next http.Handler) http.Handler {
 		if r.Method == http.MethodOptions || r.Method == http.MethodHead ||
 			strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
 			strings.HasPrefix(r.URL.Path, "/api/v1/releases/download") ||
+			strings.HasPrefix(r.URL.Path, "/api/v1/skills/bundles/") ||
 			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			next.ServeHTTP(w, r)
 			return

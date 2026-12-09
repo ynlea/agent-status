@@ -104,6 +104,7 @@ type CommandController struct {
 	Quota  *QuotaSyncer
 	State  *StateEngine
 	MCP    *MCPController
+	Skills *SkillController
 	Logger *slog.Logger
 
 	// OnRequestRestart 在 self_update 替换完成后触发，用于通知主进程优雅退出并拉起新版本。
@@ -315,6 +316,17 @@ func (p *CommandController) commandWSSession(stop <-chan struct{}) error {
 		case apitypes.WSMCPConfigUpdated:
 			if p.MCP != nil {
 				p.MCP.TriggerSync()
+			}
+		case apitypes.WSSkillConfigUpdated:
+			if p.Skills != nil {
+				var payload apitypes.WSSkillConfigUpdatedPayload
+				if err := json.Unmarshal(ev.Payload, &payload); err == nil {
+					if payload.MachineID == "" || payload.MachineID == p.Cfg.MachineID {
+						p.Skills.TriggerSync()
+					}
+				} else {
+					p.Skills.TriggerSync()
+				}
 			}
 		case apitypes.WSMCPLiveWatch:
 			if p.MCP != nil {

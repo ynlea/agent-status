@@ -9,7 +9,7 @@
 
 ### 统一监控多端编码 Agent 状态，实时洞察 Token 用量、成本与订阅额度
 
-多端状态 · 用量洞察 · 订阅额度 · 远程运维
+多端状态 · 用量洞察 · 订阅额度 · 技能管理 · 远程运维
 
 <br />
 
@@ -160,6 +160,7 @@ $s='https://<你的服务端地址>'; irm "$s/api/v1/install.ps1" -OutFile "$env
 
 - **多代理状态监控与远程运维**：内置覆盖 26 个主流编码 Agent（Claude Code、Codex、Antigravity、Gemini CLI、Copilot CLI、OpenCode、Pi、Oh My Pi、OmO、DeepSeek Harness、Kimi、Qwen、OpenClaw、Hermes、Cline、Roo Code、Kilo、Amp、Droid、Goose、Zed、Kiro、Grok、ZCode、CodeBuddy、WorkBuddy）的统一状态引擎与本地原子信号总线（`~/.agent-status/markers/`）；支持 `setup --all` 一键挂载与带备份卸载、一次性配对接入、客户端远程管理命令，以及服务端本地全量软件源自动同步。
 - **全链路用量洞察与订阅额度**：监测端双频只读增量扫描本地日志、压缩会话、SQLite 与 Windows WSL 发行版目录，准实时推送调用记录并幂等落库；客户端提供多周期趋势图、24 周日历热力图、7×24 工作节律、五段词元构成与交叉筛选多维排行；自动同步 OpenRouter / LiteLLM 模型价表估算费用，并支持 15 个代理渠道（Antigravity、Codex、Claude、Copilot、Gemini、Cline、Kilo、OpenCode、Kimi、Droid、Hermes、ZCode、Amp、Kiro、Grok）的订阅窗口额度监控与低余量预警。
+- **多代理技能管理与安全同步**：独立本地中央受管库（`~/.qingya/skills/`），配合服务端内容寻址归档中转（`<dbDir>/skill-bundles/<sha256>.tar.gz`）实现跨设备自动收敛；支持本机扫描去重导入、万能粘贴（`owner/repo`、`owner/repo@skill`、Git URL、`npx skills add`）、本地 `.zip`/`.tar.gz` 上传、私有 Git 源与可关闭的 `skills.sh`/`ClawHub` 在线检索；内置纯 Go 分级静态安全审计（硬阻断 Zip-Slip/Tar-Slip 与逃逸软链，检出隐藏 Unicode/Bidi、`curl | sh`、凭据外传与提示词覆盖）；严格采用 `merge` 单技能自适应分发（覆盖原生代理、`Orca` 多账号、`Windows`/`WSL` 分离目标与显式项目目录）、共享 `~/.agents/skills/` 引用计数仲裁、Fail-Closed 冲突三选一与滚动快照回滚，提供桌面端三标签页（`技能库 / 发现安装 / 代理目录`）、移动端快捷控台与 `agent-status-monitor skill` 命令行。
 - **跨端客户端与私有化边界**：桌面端支持可折叠侧栏、`Ctrl+K` 命令面板、桌面灵动岛与内置本机监测托管；移动端提供悬浮毛玻璃底栏、骨架屏平滑过渡与按设备/渠道/免打扰时段细化的本地通知；严格守住隐私边界，仅上报机器标识、项目短名、状态与短摘要，不上传对话全文或完整提示词。
 
 ## 架构概览
@@ -169,12 +170,14 @@ $s='https://<你的服务端地址>'; irm "$s/api/v1/install.ps1" -OutFile "$env
   └─ agent-status-monitor
        ├─ 统一状态引擎 (Hook / 插件 / 本地原子标记总线 / 文件监听)
        ├─ 被动用量扫描 (26 代理 JSONL · SQLite · WSL 双频增量采集)
-       └─ 订阅额度探针 (15 渠道 CLI / API 窗口余量)
+       ├─ 订阅额度探针 (15 渠道 CLI / API 窗口余量)
+       └─ 技能控制器 (本地中央库 ~/.qingya/skills · 自适应投影 · 快照回滚)
              │  HTTPS / Tailscale (Bearer Key · 一次性配对)
              ▼
        agent-status-server (Go 单二进制 · SQLite WAL)
          ├─ 状态汇总与 WebSocket 推送 (/api/v1/ws)
          ├─ 用量事件幂等入库与 OpenRouter 价表同步
+         ├─ 技能库元数据、内容寻址归档 (/api/v1/skills/bundles) 与版本同步
          ├─ 远程命令队列与本地全量软件源镜像 (/api/v1/releases)
          └─ 轻芽客户端 (Windows 桌面 + 灵动岛 / Android / Web)
 ```
@@ -186,9 +189,9 @@ $s='https://<你的服务端地址>'; irm "$s/api/v1/install.ps1" -OutFile "$env
 
 | 文档 | 内容 |
 | --- | --- |
-| [一键安装与本机管理](docs/install.md) | Linux / Windows 安装器、一次性配对接入、重建用量、26 代理日志目录与发版资产说明 |
+| [一键安装与本机管理](docs/install.md) | Linux / Windows 安装器、一次性配对接入、重建用量、26 代理日志目录、技能管理 CLI 与发版资产说明 |
 | [手动部署与运维](docs/deploy.md) | Go 源码与 Docker Compose 启动参数、Hook 挂载、WSL 配置、外网访问与隐私/通知策略 |
-| [API 契约（v1）](docs/api.md) | 认证方式、状态枚举、状态/用量/历史/额度 REST 接口与 WebSocket 事件格式 |
+| [API 契约（v1）](docs/api.md) | 认证方式、状态枚举、状态/用量/历史/额度/技能管理 REST 接口、远程命令与 WebSocket 事件格式 |
 | [OpenAPI 规范](api/openapi.yaml) | 机器可读的完整 HTTP 接口定义 |
 | [轻芽客户端说明](mobile/README.md) | Flutter 运行方式、Windows 桌面端打包脚本与本地联调指引 |
 | [示例配置](configs/monitor.example.json) | 监测端配置模板，以及 [Claude Hooks](configs/claude-hooks.example.json) / [DeepSeek Harness Hooks](configs/dsh-hooks.example.json) 示例 |

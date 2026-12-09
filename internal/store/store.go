@@ -125,5 +125,31 @@ type Store interface {
 	DeleteMCPCalls(machineID string, before *time.Time) (int64, error)
 	MCPAnalytics(q apitypes.MCPAnalyticsQuery) (apitypes.MCPAnalyticsResponse, error)
 
+	// 技能管理控制面持久化、同步信封构建与多设备状态上报接口。
+	GetSkillConfigSnapshot() (apitypes.SkillConfigSnapshot, error)
+	GetSkillConfigVersion() int64
+	GetSkillSettings() (apitypes.SkillSettings, error)
+	UpdateSkillSettings(s apitypes.SkillSettings) (apitypes.SkillSettings, int64, error)
+	ListSkillRecords() ([]apitypes.SkillRecord, error)
+	GetSkillRecord(id string) (apitypes.SkillRecord, error)
+	UpsertSkillRecord(rec apitypes.SkillRecord) (apitypes.SkillRecord, int64, error)
+	DeleteSkillRecord(id string) (int64, error)
+	ListSkillAssignments() ([]apitypes.SkillAssignment, error)
+	UpsertSkillAssignment(a apitypes.SkillAssignment) (apitypes.SkillAssignment, int64, error)
+	BatchUpsertSkillAssignments(items []apitypes.SkillAssignment) (int64, error)
+	DeleteSkillAssignment(id string) (int64, error)
+	DeleteSkillAssignmentByKey(skillID, machineID, clientID, targetKey, scope, projectID string) (int64, error)
+	ListSkillSources() ([]apitypes.SkillSource, error)
+	GetSkillSource(id string) (apitypes.SkillSource, error)
+	UpsertSkillSource(src apitypes.SkillSource, secretToken *string) (apitypes.SkillSource, int64, error)
+	DeleteSkillSource(id string) (int64, error)
+	ResolveSkillSourceToken(sourceID, machineID string) (string, error)
+	BuildSkillSyncEnvelope(machineID string) (apitypes.SkillConfigSyncEnvelope, error)
+	CommitSkillImport(req apitypes.SkillImportCommitRequest) (apitypes.SkillImportCommitResponse, error)
+	ApplySkillReport(req apitypes.SkillReportRequest) (int64, error)
+	ListSkillMachines() (apitypes.SkillMachinesOverviewResponse, error)
+	GetSkillMachineStatus(machineID string) (apitypes.SkillMachineStatus, error)
+	ListReferencedSkillBundleSHAs() (map[string]struct{}, error)
+
 	Close() error
 }
