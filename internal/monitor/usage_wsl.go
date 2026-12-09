@@ -118,8 +118,14 @@ func linuxDefaultUsageRootsForHome(home, agent string) []string {
 	switch strings.ToLower(strings.TrimSpace(agent)) {
 	case "claude":
 		add(filepath.Join(home, ".claude", "projects"))
+		for _, p := range orcaClaudeProjectRoots("linux", home, "", "", "", out) {
+			add(p)
+		}
 	case "codex":
 		add(filepath.Join(home, ".codex", "sessions"))
+		for _, p := range orcaCodexSessionRoots("linux", home, "", "", "", out) {
+			add(p)
+		}
 	case "pi":
 		add(filepath.Join(home, ".pi", "agent", "sessions"))
 	case "omp":
@@ -129,13 +135,16 @@ func linuxDefaultUsageRootsForHome(home, agent string) []string {
 		add(filepath.Join(home, ".senpi", "agent", "sessions"))
 	case "opencode":
 		add(filepath.Join(home, ".local", "share", "opencode"))
+		for _, p := range orcaOpenCodeDataRoots("linux", home, "", "", "", out) {
+			add(p)
+		}
 	case "gemini":
 		add(filepath.Join(home, ".gemini", "tmp"))
 	case "dsh":
 		add(filepath.Join(home, ".dsh", "sessions"))
 	case "antigravity":
-		for _, sub := range []string{"antigravity-cli", "antigravity", "antigravity-ide", "antigravity-insiders"} {
-			add(filepath.Join(home, ".gemini", sub))
+		for _, p := range linuxAntigravityRootsForHome(home) {
+			add(p)
 		}
 	case "copilot":
 		add(filepath.Join(home, ".copilot"))

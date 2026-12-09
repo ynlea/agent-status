@@ -670,21 +670,27 @@ func (e *StateEngine) collectCodexRollouts() []CodexSessionMeta {
 
 	roots := e.cfg.StatusDataRoots("codex")
 	var all []CodexSessionMeta
-	seen := make(map[string]struct{})
+	byID := make(map[string]int)
+	addOrKeepNewer := func(m CodexSessionMeta) {
+		if idx, dup := byID[m.Session.SessionID]; dup {
+			if m.Session.UpdatedAt.After(all[idx].Session.UpdatedAt) {
+				all[idx] = m
+			}
+			return
+		}
+		byID[m.Session.SessionID] = len(all)
+		all = append(all, m)
+	}
 
 	if cw != nil && cw.Ready() {
 		for _, m := range cw.SnapshotWithMeta() {
-			all = append(all, m)
-			seen[m.Session.SessionID] = struct{}{}
+			addOrKeepNewer(m)
 		}
-		// Scan any additional roots (e.g. WSL codex sessions on Windows).
+		// Scan any additional roots (e.g. WSL or Orca managed codex sessions).
 		for i := 1; i < len(roots); i++ {
 			extra, _ := ScanCodexWithMeta(roots[i])
 			for _, m := range extra {
-				if _, dup := seen[m.Session.SessionID]; !dup {
-					seen[m.Session.SessionID] = struct{}{}
-					all = append(all, m)
-				}
+				addOrKeepNewer(m)
 			}
 		}
 		return all
@@ -693,10 +699,7 @@ func (e *StateEngine) collectCodexRollouts() []CodexSessionMeta {
 	for _, r := range roots {
 		metas, _ := ScanCodexWithMeta(r)
 		for _, m := range metas {
-			if _, dup := seen[m.Session.SessionID]; !dup {
-				seen[m.Session.SessionID] = struct{}{}
-				all = append(all, m)
-			}
+			addOrKeepNewer(m)
 		}
 	}
 	return all

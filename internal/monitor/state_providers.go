@@ -771,10 +771,15 @@ func fallbackSingleWALSession(agent, dbPath string, latestMod, now time.Time) []
 }
 
 func scanAntigravityPassive(roots []string, now time.Time) []apitypes.Session {
-	var out []apitypes.Session
-	seen := make(map[string]struct{})
+	byID := make(map[string]apitypes.Session)
 	for _, root := range roots {
-		brainDir := filepath.Join(root, "brain")
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		brainDir := root
+		if !strings.EqualFold(filepath.Base(root), "brain") {
+			brainDir = filepath.Join(root, "brain")
+		}
 		convs, err := os.ReadDir(brainDir)
 		if err != nil {
 			continue
@@ -784,9 +789,6 @@ func scanAntigravityPassive(roots []string, now time.Time) []apitypes.Session {
 				continue
 			}
 			cid := conv.Name()
-			if _, dup := seen[cid]; dup {
-				continue
-			}
 			transcript := filepath.Join(brainDir, cid, ".system_generated", "logs", "transcript.jsonl")
 			fi, err := os.Stat(transcript)
 			if err != nil || fi.IsDir() {
@@ -796,7 +798,10 @@ func scanAntigravityPassive(roots []string, now time.Time) []apitypes.Session {
 			if now.Sub(mod) > passiveIdleDrop {
 				continue
 			}
-			seen[cid] = struct{}{}
+			// 同一会话同时存在于旧目录与 Orca 迁移槽位时，保留修改时间较新的活跃记录。
+			if prev, exists := byID[cid]; exists && !mod.After(prev.UpdatedAt) {
+				continue
+			}
 			state := apitypes.StateIdle
 			if now.Sub(mod) <= passiveWorkingWindow {
 				state = apitypes.StateWorking
@@ -805,7 +810,7 @@ func scanAntigravityPassive(roots []string, now time.Time) []apitypes.Session {
 			if len(display) > 12 {
 				display = "agy-" + display[:8]
 			}
-			out = append(out, apitypes.Session{
+			byID[cid] = apitypes.Session{
 				Agent:       "antigravity",
 				SessionID:   cid,
 				DisplayName: display,
@@ -813,9 +818,16 @@ func scanAntigravityPassive(roots []string, now time.Time) []apitypes.Session {
 				Confidence:  apitypes.ConfidenceInferred,
 				Source:      "antigravity-file",
 				UpdatedAt:   mod,
-			})
+			}
 		}
 	}
+	out := make([]apitypes.Session, 0, len(byID))
+	for _, sess := range byID {
+		out = append(out, sess)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].SessionID < out[j].SessionID
+	})
 	return out
 }
 

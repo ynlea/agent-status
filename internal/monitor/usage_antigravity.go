@@ -14,6 +14,109 @@ import (
 	"github.com/ynlea/agent-status/pkg/apitypes"
 )
 
+// defaultAntigravityRoots 收集 Antigravity 默认目录与 Orca 托管独立会话槽位目录。
+// 支持 Windows/macOS/Linux 的 orca/agy-sessions、跨盘回退 .gemini/sessions 与 Orca 托管账号目录。
+func defaultAntigravityRoots(goos, home, geminiCLIHome, appData, xdgConfigHome, orcaUserDataEnv string) []string {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]struct{}{}
+	add := func(p string) {
+		out = appendUniquePath(out, seen, p)
+	}
+
+	base := strings.TrimSpace(geminiCLIHome)
+	if base == "" {
+		base = filepath.Join(home, ".gemini")
+	}
+	for _, sub := range []string{"antigravity-cli", "antigravity", "antigravity-ide", "antigravity-insiders"} {
+		add(filepath.Join(base, sub))
+	}
+
+	// Orca v1.4.295+ 为每个 Antigravity 对话分配独立 --app-data-dir 槽位目录。
+	for _, orcaDir := range orcaUserDataDirs(goos, home, appData, xdgConfigHome, orcaUserDataEnv) {
+		for _, slot := range discoverAntigravitySlotDirs(filepath.Join(orcaDir, "agy-sessions")) {
+			add(slot)
+		}
+		// 兼容 Orca 托管 API Key / gcloud 账号的 Antigravity 目录（仅在真实存在时纳入）。
+		for _, managed := range []string{
+			filepath.Join(orcaDir, "antigravity-agy-chat", "antigravity-acp"),
+			filepath.Join(orcaDir, "antigravity-chat", "antigravity-acp"),
+		} {
+			if isAntigravityStoreDir(managed) {
+				add(managed)
+			}
+		}
+	}
+
+	// 兼容 Windows 跨盘符场景下 Orca 回退写入的 <geminiDir>/sessions/<slot>。
+	for _, slot := range discoverAntigravitySlotDirs(filepath.Join(base, "sessions")) {
+		add(slot)
+	}
+	defaultGemini := filepath.Join(home, ".gemini")
+	if filepath.Clean(base) != filepath.Clean(defaultGemini) {
+		for _, slot := range discoverAntigravitySlotDirs(filepath.Join(defaultGemini, "sessions")) {
+			add(slot)
+		}
+	}
+	return out
+}
+
+// linuxAntigravityRootsForHome 生成标准 Linux / WSL 家目录下的 Antigravity 扫描根（含 Orca 槽位）。
+func linuxAntigravityRootsForHome(home string) []string {
+	return defaultAntigravityRoots("linux", home, "", "", "", "")
+}
+
+// expandAntigravityOverrideRoots 在显式配置父容器目录（如 orca/agy-sessions）时自动展开有效槽位子目录。
+func expandAntigravityOverrideRoots(roots []string) []string {
+	var out []string
+	seen := map[string]struct{}{}
+	for _, r := range roots {
+		out = appendUniquePath(out, seen, r)
+		if !strings.EqualFold(filepath.Base(r), "brain") && !isAntigravityStoreDir(r) {
+			for _, slot := range discoverAntigravitySlotDirs(r) {
+				out = appendUniquePath(out, seen, slot)
+			}
+		}
+	}
+	return out
+}
+
+// discoverAntigravitySlotDirs 枚举容器目录下包含 brain 或 conversation_summaries.db 的有效槽位目录。
+func discoverAntigravitySlotDirs(container string) []string {
+	entries, err := os.ReadDir(container)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, ent := range entries {
+		name := ent.Name()
+		if name == "" || strings.HasPrefix(name, ".") {
+			continue
+		}
+		if !ent.IsDir() && ent.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		slotDir := filepath.Join(container, name)
+		if isAntigravityStoreDir(slotDir) {
+			out = append(out, slotDir)
+		}
+	}
+	return out
+}
+
+func isAntigravityStoreDir(dir string) bool {
+	if st, err := os.Stat(filepath.Join(dir, "brain")); err == nil && st.IsDir() {
+		return true
+	}
+	if st, err := os.Stat(filepath.Join(dir, "conversation_summaries.db")); err == nil && !st.IsDir() {
+		return true
+	}
+	return false
+}
+
 // CollectAntigravityUsageFiles 收集 Antigravity CLI / IDE 的会话 transcript.jsonl 日志。
 func CollectAntigravityUsageFiles(roots []string) []string {
 	var out []string
@@ -130,21 +233,22 @@ func loadAntigravityMeta(roots []string) map[string]antigravitySessionMeta {
 					var convID, rawURIs, title, agentName, parentID, status, rawNotIdle, rawKilled, rawLastMod string
 					if rows.Scan(&convID, &rawURIs, &title, &agentName, &parentID, &status, &rawNotIdle, &rawKilled, &rawLastMod) == nil && convID != "" {
 						m := out[convID]
-						if cwd := firstWorkspacePathFromURIs(rawURIs); cwd != "" {
+						rowMod := parseFlexibleTimestamp(rawLastMod, time.Time{})
+						isNewer := m.LastModifiedAt.IsZero() || (!rowMod.IsZero() && !rowMod.Before(m.LastModifiedAt))
+						if cwd := firstWorkspacePathFromURIs(rawURIs); cwd != "" && (m.Cwd == "" || isNewer) {
 							m.Cwd = cwd
 						}
-						if t := strings.TrimSpace(title); t != "" {
+						if t := strings.TrimSpace(title); t != "" && (m.Title == "" || isNewer) {
 							m.Title = t
 						}
-						if an := strings.TrimSpace(agentName); an != "" {
+						if an := strings.TrimSpace(agentName); an != "" && (m.AgentName == "" || isNewer) {
 							m.AgentName = an
 						}
-						if p := strings.TrimSpace(parentID); p != "" && p != convID {
+						if p := strings.TrimSpace(parentID); p != "" && p != convID && (m.ParentSessionID == "" || isNewer) {
 							m.ParentSessionID = p
 							parentMap[convID] = p
 						}
-						rowMod := parseFlexibleTimestamp(rawLastMod, time.Time{})
-						if m.LastModifiedAt.IsZero() || (!rowMod.IsZero() && !rowMod.Before(m.LastModifiedAt)) {
+						if isNewer {
 							if s := strings.TrimSpace(status); s != "" {
 								m.Status = s
 							}

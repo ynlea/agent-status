@@ -275,6 +275,24 @@ func TestWalkOwnerPIDSkipsShellWrappersAndMatchProcessAgentOrdering(t *testing.T
 	if slug := MatchProcessAgent("opencode", "/usr/local/bin/opencode"); slug != "opencode" {
 		t.Fatalf("opencode matched %q want opencode", slug)
 	}
+	// Windows Orca 启动的 agy.exe 带有 --gemini-dir 参数，不能误判为 gemini。
+	if slug := MatchProcessAgent("agy.exe", `C:\Users\18382\AppData\Local\agy\bin\agy.exe acp --gemini-dir C:\Users\18382\.gemini --app-data-dir ..\AppData\Roaming\orca\agy-sessions\92055d5ed8a7c36cfd32ed895a456637`); slug != "antigravity" {
+		t.Fatalf("windows agy.exe matched %q want antigravity", slug)
+	}
+	winAgyTree := map[int]struct {
+		ppid int
+		comm string
+	}{
+		20001: {ppid: 20002, comm: `C:\Windows\System32\cmd.exe`},
+		20002: {ppid: 20003, comm: "language_server.exe"},
+		20003: {ppid: 20004, comm: "agy.exe"},
+	}
+	if gotAgyWin := walkOwnerPID(20001, "antigravity", func(pid int) (int, string, bool) {
+		n, ok := winAgyTree[pid]
+		return n.ppid, n.comm, ok
+	}); gotAgyWin != 20003 {
+		t.Fatalf("windows agy.exe ownerPID=%d want 20003", gotAgyWin)
+	}
 }
 
 func TestHookEngineBackgroundTasksAndSubagentIsolation(t *testing.T) {

@@ -709,14 +709,23 @@ func (c *Config) UsageRoots(agent string) []string {
 func (c *Config) resolveAgentRoots(agent string) []string {
 	want := strings.ToLower(strings.TrimSpace(agent))
 	if override := c.UsageDirOverride(want); len(override) > 0 {
+		if want == "antigravity" {
+			return expandAntigravityOverrideRoots(override)
+		}
 		return override
 	}
 	var nativeRoots []string
 	switch want {
 	case "claude":
 		nativeRoots = splitExpandedPaths(c.ClaudeProjectsDir)
+		if c.usageAutoDiscover {
+			nativeRoots = appendOrcaNativeRoots("claude", nativeRoots)
+		}
 	case "codex":
 		nativeRoots = splitExpandedPaths(c.CodexSessionsDir)
+		if c.usageAutoDiscover {
+			nativeRoots = appendOrcaNativeRoots("codex", nativeRoots)
+		}
 	case "pi":
 		nativeRoots = splitExpandedPaths(c.PiSessionsDir)
 	default:
@@ -826,6 +835,16 @@ func defaultUsageRoots(agent string) []string {
 				}
 			}
 		}
+		for _, p := range orcaOpenCodeDataRoots(
+			runtime.GOOS,
+			home,
+			os.Getenv("APPDATA"),
+			os.Getenv("XDG_CONFIG_HOME"),
+			os.Getenv("ORCA_USER_DATA_PATH"),
+			out,
+		) {
+			add(p)
+		}
 	case "gemini":
 		if v := strings.TrimSpace(os.Getenv("GEMINI_CLI_HOME")); v != "" {
 			add(filepath.Join(v, "tmp"))
@@ -841,12 +860,15 @@ func defaultUsageRoots(agent string) []string {
 			add(filepath.Join(home, ".dsh", "sessions"))
 		}
 	case "antigravity":
-		base := strings.TrimSpace(os.Getenv("GEMINI_CLI_HOME"))
-		if base == "" {
-			base = filepath.Join(home, ".gemini")
-		}
-		for _, sub := range []string{"antigravity-cli", "antigravity", "antigravity-ide", "antigravity-insiders"} {
-			add(filepath.Join(base, sub))
+		for _, p := range defaultAntigravityRoots(
+			runtime.GOOS,
+			home,
+			os.Getenv("GEMINI_CLI_HOME"),
+			os.Getenv("APPDATA"),
+			os.Getenv("XDG_CONFIG_HOME"),
+			os.Getenv("ORCA_USER_DATA_PATH"),
+		) {
+			add(p)
 		}
 	case "copilot":
 		if v := strings.TrimSpace(os.Getenv("COPILOT_HOME")); v != "" {

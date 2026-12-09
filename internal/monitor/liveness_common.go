@@ -57,7 +57,7 @@ func walkOwnerPID(startPID int, agent string, lookup func(int) (int, string, boo
 			break
 		}
 		normComm := baseExeName(comm)
-		if want != "" && strings.Contains(normComm, want) {
+		if want != "" && (strings.Contains(normComm, want) || (want == "antigravity" && (normComm == "agy" || normComm == "agy.exe"))) {
 			return cur
 		}
 		if !isShellWrapperComm(normComm) && firstNonShell == 0 {
@@ -87,7 +87,7 @@ func MatchProcessAgent(comm, cmdline string) string {
 		{"omo", []string{"oh-my-opencode", "/omo", " omo", "omo.exe"}},
 		{"codebuddy", []string{"codebuddy"}},
 		{"workbuddy", []string{"workbuddy"}},
-		{"antigravity", []string{"antigravity", "/agy", " agy"}},
+		{"antigravity", []string{"antigravity", "/agy", `\agy`, " agy", "agy.exe"}},
 		{"openclaw", []string{"openclaw", "clawdbot"}},
 		{"opencode", []string{"opencode"}},
 		{"claude", []string{"claude"}},
