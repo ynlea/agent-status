@@ -18,6 +18,7 @@ class IslandIpcClient {
   final _shutdowns = StreamController<void>.broadcast();
   final _disconnected = StreamController<void>.broadcast();
 
+  HttpClient? _httpClient;
   WebSocket? _ws;
   StreamSubscription<dynamic>? _sub;
   bool _disposed = false;
@@ -46,10 +47,17 @@ class IslandIpcClient {
       queryParameters: {'token': token},
     ).toString();
 
+    // 本机回环 IPC 必须强制直连，避免系统 HTTP_PROXY / Clash 等代理劫持 127.0.0.1 导致子进程无法连通。
+    final httpClient = HttpClient()..findProxy = (_) => 'DIRECT';
+    _httpClient?.close(force: true);
+    _httpClient = httpClient;
+
     for (var attempt = 0; attempt < maxAttempts && !_disposed; attempt++) {
       try {
-        final ws = await WebSocket.connect(uri)
-            .timeout(const Duration(seconds: 2));
+        final ws = await WebSocket.connect(
+          uri,
+          customClient: httpClient,
+        ).timeout(const Duration(seconds: 2));
         if (_disposed) {
           await ws.close();
           return false;
@@ -70,6 +78,10 @@ class IslandIpcClient {
         }
       }
     }
+    if (identical(_httpClient, httpClient)) {
+      _httpClient = null;
+    }
+    httpClient.close(force: true);
     return false;
   }
 
@@ -159,8 +171,10 @@ class IslandIpcClient {
     _disposed = true;
     final sub = _sub;
     final ws = _ws;
+    final httpClient = _httpClient;
     _sub = null;
     _ws = null;
+    _httpClient = null;
     if (sub != null) {
       try {
         await sub.cancel();
@@ -171,6 +185,7 @@ class IslandIpcClient {
         await ws.close();
       } catch (_) {}
     }
+    httpClient?.close(force: true);
     await _snapshots.close();
     await _resets.close();
     await _shutdowns.close();

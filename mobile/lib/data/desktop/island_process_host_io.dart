@@ -36,6 +36,7 @@ class IslandProcessHost {
   bool _spawningChild = false;
   bool _shuttingDown = false;
   DateTime? _lastSpawnAttempt;
+  Timer? _respawnTimer;
   IslandRemoteSnapshot? _latestSnapshot;
   bool _pendingResetPresentation = false;
 
@@ -76,6 +77,7 @@ class IslandProcessHost {
     _latestSnapshot = null;
     _pendingResetPresentation = false;
     _lastSpawnAttempt = null;
+    _cancelRespawnTimer();
     await _closeClient();
     await _closeServer();
     _shuttingDown = false;
@@ -214,6 +216,7 @@ class IslandProcessHost {
   }
 
   Future<void> _attachClient(WebSocket ws) async {
+    _cancelRespawnTimer();
     await _closeClient();
     _client = ws;
     _clientSub = ws.listen(
@@ -222,12 +225,14 @@ class IslandProcessHost {
         if (identical(_client, ws)) {
           _client = null;
           _clientSub = null;
+          _scheduleRespawnIfVisible();
         }
       },
       onError: (_) {
         if (identical(_client, ws)) {
           _client = null;
           _clientSub = null;
+          _scheduleRespawnIfVisible();
         }
       },
       cancelOnError: true,
@@ -288,12 +293,21 @@ class IslandProcessHost {
     if (port == null || port <= 0 || _token.isEmpty) return;
 
     final alive = await _nativeIsChildAlive();
-    if (alive) return;
-
     final now = DateTime.now();
+    if (alive) {
+      // 子进程启动超过 6 秒仍未连上回环通信，视为异常卡死，回收后重启。
+      final stuck = _lastSpawnAttempt != null &&
+          now.difference(_lastSpawnAttempt!) >= const Duration(seconds: 6);
+      if (!stuck) return;
+      try {
+        await _processChannel.invokeMethod<bool>('terminateIslandProcess');
+      } catch (_) {}
+    }
+
     final minCooldown =
         urgent ? const Duration(milliseconds: 800) : const Duration(seconds: 3);
-    if (_lastSpawnAttempt != null &&
+    if (!alive &&
+        _lastSpawnAttempt != null &&
         now.difference(_lastSpawnAttempt!) < minCooldown) {
       return;
     }
@@ -301,13 +315,18 @@ class IslandProcessHost {
     _spawningChild = true;
     _lastSpawnAttempt = now;
     try {
-      await _processChannel.invokeMethod<bool>(
+      final ok = await _processChannel.invokeMethod<bool>(
         'spawnIslandProcess',
         <String, Object>{
           'port': port,
           'token': _token,
         },
       );
+      if (ok != true) {
+        debugPrint(
+          '[IslandProcessHost] spawnIslandProcess returned $ok (port=$port)',
+        );
+      }
     } catch (e) {
       debugPrint('[IslandProcessHost] spawnIslandProcess failed: $e');
     } finally {
@@ -326,7 +345,28 @@ class IslandProcessHost {
     }
   }
 
+  void _cancelRespawnTimer() {
+    _respawnTimer?.cancel();
+    _respawnTimer = null;
+  }
+
+  void _scheduleRespawnIfVisible() {
+    if (_shuttingDown || _client != null) return;
+    final snap = _latestSnapshot;
+    if (snap == null || !snap.enabled || !snap.visible) return;
+    if (!(isQingyaDesktop && Platform.isWindows)) return;
+    _respawnTimer?.cancel();
+    _respawnTimer = Timer(const Duration(milliseconds: 800), () {
+      _respawnTimer = null;
+      if (_shuttingDown || _client != null) return;
+      final latest = _latestSnapshot;
+      if (latest == null || !latest.enabled || !latest.visible) return;
+      unawaited(_ensureChildAlive(urgent: true));
+    });
+  }
+
   Future<void> _stopChildProcess({required bool keepServer}) async {
+    _cancelRespawnTimer();
     if (_client != null) {
       _sendRaw(<String, dynamic>{'type': 'shutdown'});
       await Future<void>.delayed(const Duration(milliseconds: 30));

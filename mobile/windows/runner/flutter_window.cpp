@@ -282,6 +282,9 @@ bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
     return false;
   }
+  // Win32Window::CreateWithStyle 建窗前会先调用一次 Destroy() 清理旧状态；
+  // 进入 OnCreate 时必须重置 destroying_，避免主窗整个生命周期被误判为正在销毁。
+  destroying_ = false;
 
   RECT frame = GetClientArea();
   const int init_w = std::max<int>(1, static_cast<int>(frame.right - frame.left));
@@ -331,6 +334,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (!GetHandle() && !flutter_controller_) {
+    Win32Window::OnDestroy();
+    return;
+  }
   destroying_ = true;
   TerminateIslandProcess();
   if (island_job_) {

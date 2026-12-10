@@ -18,7 +18,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // 在任何窗口创建前声明 Per-Monitor V2，避免高分屏被位图拉伸发糊。
   ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-  // Windows 上 Impeller 文字常比 Skia 更糊；发版默认关 Impeller（可用环境变量覆盖）。
+  // Windows 上 Impeller 在透明浮窗合成与文字清晰度上不如 Skia；
+  // Release 包会忽略 FLUTTER_ENGINE_SWITCHES，因此在 DartProject 上显式关闭。
   // 参见 flutter/flutter#165761 等。
   _putenv_s("FLUTTER_ENGINE_SWITCHES", "1");
   _putenv_s("FLUTTER_ENGINE_SWITCH_1", "enable-impeller=false");
@@ -50,6 +51,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
 
   flutter::DartProject project(L"data");
+  project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project, is_island_process);

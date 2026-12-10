@@ -17,6 +17,13 @@ import 'package:qingya/ui/widgets/common/qingya_sprout.dart';
 
 class _RealHttpOverrides extends HttpOverrides {}
 
+class _BrokenProxyHttpOverrides extends HttpOverrides {
+  @override
+  String findProxyFromEnvironment(Uri url, Map<String, String>? environment) {
+    return 'PROXY 127.0.0.1:1';
+  }
+}
+
 class _FakeIslandWindowBridge implements IslandWindowBridge {
   final List<
       ({
@@ -246,7 +253,7 @@ void main() {
         final endpoint = await host.startServerForTest();
 
         // 1. 错误令牌连接必须被拒绝。
-        final badClient = HttpClient();
+        final badClient = HttpClient()..findProxy = (_) => 'DIRECT';
         addTearDown(() => badClient.close(force: true));
         final badReq = await badClient.getUrl(
           Uri.parse(
@@ -327,6 +334,43 @@ void main() {
         expect(receivedSnaps, isNotEmpty);
         expect(hostEvents, isNotEmpty);
       }, _RealHttpOverrides());
+    });
+
+    test('bypasses system HTTP proxy when connecting to loopback IPC',
+        () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final host = IslandProcessHost.instance;
+        final endpoint = await host.startServerForTest();
+
+        await host.syncState(
+          const IslandRemoteSnapshot(
+            enabled: true,
+            visible: true,
+            connected: true,
+            onlineMachines: 1,
+          ),
+        );
+
+        final client = IslandIpcClient(
+          port: endpoint.port,
+          token: endpoint.token,
+        );
+        addTearDown(client.dispose);
+
+        final snapCompleter = Completer<IslandRemoteSnapshot>();
+        final snapSub = client.snapshots.listen((s) {
+          if (!snapCompleter.isCompleted) snapCompleter.complete(s);
+        });
+        addTearDown(snapSub.cancel);
+
+        final connected = await client.connect(maxAttempts: 3);
+        expect(connected, isTrue);
+
+        final snap =
+            await snapCompleter.future.timeout(const Duration(seconds: 2));
+        expect(snap.visible, isTrue);
+        expect(snap.onlineMachines, 1);
+      }, _BrokenProxyHttpOverrides());
     });
   });
 

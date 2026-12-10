@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -405,5 +406,16 @@ void main() {
 
     // testWidgets 在 tearDown 之前就会校验调试平台覆写是否已复位。
     debugDefaultTargetPlatformOverride = null;
+  });
+
+  test('Win32 FlutterWindow resets destroying_ in OnCreate after pre-create Destroy',
+      () {
+    final cpp = File('windows/runner/flutter_window.cpp').readAsStringSync();
+    final onCreateIdx = cpp.indexOf('bool FlutterWindow::OnCreate()');
+    final onDestroyIdx = cpp.indexOf('void FlutterWindow::OnDestroy()');
+    expect(onCreateIdx, greaterThanOrEqualTo(0));
+    expect(onDestroyIdx, greaterThan(onCreateIdx));
+    final onCreateBody = cpp.substring(onCreateIdx, onDestroyIdx);
+    expect(onCreateBody, contains('destroying_ = false;'));
   });
 }
