@@ -18,6 +18,7 @@ class QingyaWindowController {
   bool get isBackgroundDesired => false;
   int get showIntentSeq => 0;
   bool get isMainWindowForeground => false;
+  String get lastMonitorDevice => '';
 
   void setIslandPreferred(bool enabled) {}
   Future<void> syncThemeBrightness(

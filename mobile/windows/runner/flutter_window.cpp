@@ -10,10 +10,12 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "resource.h"
 #include "toast_notifier.h"
+#include "utils.h"
 
 namespace {
 
@@ -25,12 +27,25 @@ namespace {
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
 #endif
 
+#ifndef DWMWCP_DONOTROUND
+#define DWMWCP_DONOTROUND 1
+#endif
+
 #ifndef DWMWCP_ROUND
 #define DWMWCP_ROUND 2
 #endif
 
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+
+#ifndef DWMWA_COLOR_NONE
+#define DWMWA_COLOR_NONE 0xFFFFFFFEU
+#endif
+
 constexpr const char kGeometryChannelName[] = "qingya/window_geometry";
-constexpr const char kIslandChannelName[] = "qingya/island";
+constexpr const char kIslandProcessChannelName[] = "qingya/island_process";
+constexpr const char kIslandWindowChannelName[] = "qingya/island_window";
 constexpr const char kUpdaterChannelName[] = "qingya/updater";
 constexpr const char kNotificationChannelName[] = "qingya/notifications";
 
@@ -229,84 +244,34 @@ std::wstring Utf8ToWide(const std::string& utf8) {
   return wide;
 }
 
-bool ParseIslandSnapshot(const flutter::EncodableMap& map,
-                         IslandSnapshot* out) {
-  if (!out) return false;
-  IslandSnapshot snap;
-  TryGetBool(map, "enabled", &snap.enabled);
-  TryGetBool(map, "reducedMotion", &snap.reduced_motion);
-  TryGetBool(map, "connected", &snap.connected);
-  TryGetInt(map, "onlineMachines", &snap.online_machines);
-  TryGetInt(map, "workingSessions", &snap.working_sessions);
-  TryGetInt(map, "confirmCount", &snap.confirm_count);
-  TryGetInt(map, "workingCount", &snap.working_count);
-  TryGetInt(map, "doneCount", &snap.done_count);
-  TryGetString(map, "todayTokensText", &snap.today_tokens_text);
-  TryGetString(map, "todayCostText", &snap.today_cost_text);
-  TryGetBool(map, "sproutEnabled", &snap.sprout_enabled);
-  TryGetString(map, "sproutStage", &snap.sprout_stage);
-  TryGetInt(map, "sproutStageLevel", &snap.sprout_stage_level);
-  TryGetString(map, "sproutStageTag", &snap.sprout_stage_tag);
-  TryGetString(map, "sproutHintText", &snap.sprout_hint_text);
-  TryGetDouble(map, "sproutProgress", &snap.sprout_progress);
-  TryGetString(map, "sproutAssetFile", &snap.sprout_asset_file);
-  TryGetString(map, "sproutMood", &snap.sprout_mood);
-  TryGetString(map, "sproutPot", &snap.sprout_pot);
-
-  auto ann_it = map.find(flutter::EncodableValue("announcement"));
-  if (ann_it != map.end()) {
-    if (const auto* ann_map = TryAs<flutter::EncodableMap>(&ann_it->second)) {
-      snap.has_announcement = true;
-      TryGetString(*ann_map, "id", &snap.announcement.id);
-      TryGetString(*ann_map, "sessionKey", &snap.announcement.session_key);
-      TryGetString(*ann_map, "state", &snap.announcement.state);
-      TryGetString(*ann_map, "stateLabel", &snap.announcement.state_label);
-      TryGetString(*ann_map, "machineName", &snap.announcement.machine_name);
-      TryGetString(*ann_map, "agentSlug", &snap.announcement.agent_slug);
-      TryGetString(*ann_map, "agentShortCode",
-                   &snap.announcement.agent_short_code);
-      TryGetString(*ann_map, "agentLabel", &snap.announcement.agent_label);
-      TryGetString(*ann_map, "projectLabel", &snap.announcement.project_label);
-      TryGetString(*ann_map, "prompt", &snap.announcement.prompt);
-      TryGetInt(*ann_map, "durationSeconds",
-                &snap.announcement.duration_seconds);
+std::wstring GetCurrentExePath() {
+  std::vector<wchar_t> buf(MAX_PATH, L'\0');
+  while (buf.size() <= 32768U) {
+    const DWORD len = ::GetModuleFileNameW(
+        nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (len == 0) {
+      return L"";
     }
-  }
-
-  auto sess_it = map.find(flutter::EncodableValue("sessions"));
-  if (sess_it != map.end()) {
-    if (const auto* list = TryAs<flutter::EncodableList>(&sess_it->second)) {
-      snap.sessions.reserve(list->size());
-      for (const auto& entry : *list) {
-        const auto* item_map = TryAs<flutter::EncodableMap>(&entry);
-        if (!item_map) continue;
-        IslandSessionItem item;
-        TryGetString(*item_map, "machineId", &item.machine_id);
-        TryGetString(*item_map, "machineName", &item.machine_name);
-        TryGetString(*item_map, "agent", &item.agent);
-        TryGetString(*item_map, "agentShortCode", &item.agent_short_code);
-        TryGetString(*item_map, "agentLabel", &item.agent_label);
-        TryGetString(*item_map, "sessionId", &item.session_id);
-        TryGetString(*item_map, "projectLabel", &item.project_label);
-        TryGetString(*item_map, "state", &item.state);
-        TryGetString(*item_map, "stateLabel", &item.state_label);
-        TryGetString(*item_map, "prompt", &item.prompt);
-        TryGetString(*item_map, "durationText", &item.duration_text);
-        snap.sessions.push_back(std::move(item));
-      }
+    if (len < buf.size() - 1U) {
+      return std::wstring(buf.data(), len);
     }
+    buf.resize(buf.size() * 2U, L'\0');
   }
-
-  *out = std::move(snap);
-  return true;
+  return L"";
 }
 
 }  // namespace
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project,
+                             bool island_process_mode)
+    : project_(project), island_process_mode_(island_process_mode) {}
 
 FlutterWindow::~FlutterWindow() {
+  TerminateIslandProcess();
+  if (island_job_) {
+    ::CloseHandle(island_job_);
+    island_job_ = nullptr;
+  }
   if (bg_brush_) {
     ::DeleteObject(bg_brush_);
     bg_brush_ = nullptr;
@@ -318,61 +283,44 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
 
+  RECT frame = GetClientArea();
+  const int init_w = std::max<int>(1, static_cast<int>(frame.right - frame.left));
+  const int init_h = std::max<int>(1, static_cast<int>(frame.bottom - frame.top));
+
+  if (island_process_mode_) {
+    ApplyTransparentIslandChrome(GetHandle());
+
+    flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
+        init_w, init_h, project_);
+    if (!flutter_controller_->engine() || !flutter_controller_->view()) {
+      return false;
+    }
+    // Intentionally skip RegisterPlugins in --island mode: the child window
+    // renders pure Flutter UI and manages its own frameless transparent HWND
+    // via qingya/island_window without window_manager / tray_manager hooks.
+    SetupIslandWindowChannel();
+    SetChildContent(flutter_controller_->view()->GetNativeWindow(),
+                    /*focus=*/false);
+    // Stay hidden until the main process pushes visible=true via IPC.
+    flutter_controller_->ForceRedraw();
+    return true;
+  }
+
   bg_brush_ = ::CreateSolidBrush(bg_color_);
   ApplyModernWindowChrome(GetHandle());
 
-  RECT frame = GetClientArea();
-
-  // The size here must match the window dimensions to avoid unnecessary surface
-  // creation / destruction in the startup path.
   flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
-      frame.right - frame.left, frame.bottom - frame.top, project_);
+      init_w, init_h, project_);
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
   SetupWindowGeometryChannel();
-  SetupIslandChannel();
+  SetupIslandProcessChannel();
   SetupUpdaterChannel();
   SetupNotificationChannel();
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
-
-  // Create the independent layered Dynamic Island window (starts hidden).
-  island_window_ = std::make_unique<IslandWindow>();
-  IslandCallbacks island_cbs;
-  island_cbs.on_open_main = [this]() {
-    if (destroying_) return;
-    PresentMainWindow(/*maximize=*/false, /*preserve_state=*/true);
-    if (island_channel_) {
-      island_channel_->InvokeMethod("onOpenMain", nullptr);
-    }
-  };
-  island_cbs.on_open_session = [this](const std::string& machine_id,
-                                      const std::string& agent,
-                                      const std::string& session_id) {
-    if (destroying_) return;
-    PresentMainWindow(/*maximize=*/false, /*preserve_state=*/true);
-    if (island_channel_) {
-      flutter::EncodableMap args;
-      args[flutter::EncodableValue("machineId")] =
-          flutter::EncodableValue(machine_id);
-      args[flutter::EncodableValue("agent")] = flutter::EncodableValue(agent);
-      args[flutter::EncodableValue("sessionId")] =
-          flutter::EncodableValue(session_id);
-      island_channel_->InvokeMethod(
-          "onOpenSession", std::make_unique<flutter::EncodableValue>(args));
-    }
-  };
-  island_cbs.on_announcement_finished = [this](bool dismissed) {
-    if (destroying_ || !island_channel_) return;
-    flutter::EncodableMap args;
-    args[flutter::EncodableValue("dismissed")] =
-        flutter::EncodableValue(dismissed);
-    island_channel_->InvokeMethod(
-        "onAnnouncementFinished",
-        std::make_unique<flutter::EncodableValue>(args));
-  };
-  island_window_->Create(island_cbs);
+  SetChildContent(flutter_controller_->view()->GetNativeWindow(),
+                  /*focus=*/true);
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
@@ -384,9 +332,10 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   destroying_ = true;
-  if (island_window_) {
-    island_window_->Destroy();
-    island_window_.reset();
+  TerminateIslandProcess();
+  if (island_job_) {
+    ::CloseHandle(island_job_);
+    island_job_ = nullptr;
   }
   if (toast_notifier_) {
     toast_notifier_->Shutdown();
@@ -394,7 +343,8 @@ void FlutterWindow::OnDestroy() {
   }
   notification_channel_.reset();
   updater_channel_.reset();
-  island_channel_.reset();
+  island_window_channel_.reset();
+  island_process_channel_.reset();
   geometry_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -421,6 +371,50 @@ void FlutterWindow::ApplyModernWindowChrome(HWND hwnd) {
   const BOOL dark = dark_theme_ ? TRUE : FALSE;
   ::DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
                           sizeof(dark));
+}
+
+void FlutterWindow::ApplyTransparentIslandChrome(HWND hwnd) {
+  if (!hwnd) return;
+  // Zero DWM margins eliminate any square drop-shadow frame around the pill.
+  const MARGINS zero_margins{0, 0, 0, 0};
+  ::DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
+
+  // Prevent Windows 11 DWM from adding forced corner rounding or a 1px border
+  // around the transparent popup canvas.
+  const DWORD corner_pref = DWMWCP_DONOTROUND;
+  ::DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_pref,
+                          sizeof(corner_pref));
+  const COLORREF border_none = DWMWA_COLOR_NONE;
+  ::DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border_none,
+                          sizeof(border_none));
+
+  // Apply ACCENT_ENABLE_TRANSPARENTGRADIENT (same mechanism proven by
+  // window_manager.setBackgroundColor(Colors.transparent)) so Flutter's
+  // Skia/ANGLE compositor blends transparent pixels directly against DWM.
+  HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+  if (!user32) return;
+  struct AccentPolicy {
+    int accent_state;
+    int flags;
+    int color;
+    int animation_id;
+  };
+  struct WindowCompositionAttribData {
+    int attribute;
+    PVOID data;
+    ULONG data_size;
+  };
+  using SetWindowCompositionAttributeFn =
+      BOOL(WINAPI*)(HWND, WindowCompositionAttribData*);
+  auto fn = reinterpret_cast<SetWindowCompositionAttributeFn>(
+      ::GetProcAddress(user32, "SetWindowCompositionAttribute"));
+  if (fn) {
+    // 2 == ACCENT_ENABLE_TRANSPARENTGRADIENT, 19 == WCA_ACCENT_POLICY.
+    AccentPolicy policy{2, 2, 0, 0};
+    WindowCompositionAttribData data{
+        19, &policy, static_cast<ULONG>(sizeof(policy))};
+    fn(hwnd, &data);
+  }
 }
 
 void FlutterWindow::SetThemeBackground(uint32_t argb, bool dark) {
@@ -457,15 +451,28 @@ void FlutterWindow::SetupWindowGeometryChannel() {
       });
 }
 
-void FlutterWindow::SetupIslandChannel() {
-  island_channel_ =
+void FlutterWindow::SetupIslandProcessChannel() {
+  island_process_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
-          flutter_controller_->engine()->messenger(), kIslandChannelName,
+          flutter_controller_->engine()->messenger(), kIslandProcessChannelName,
           &flutter::StandardMethodCodec::GetInstance());
 
-  island_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
-    HandleIslandMethodCall(call, std::move(result));
-  });
+  island_process_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        HandleIslandProcessMethodCall(call, std::move(result));
+      });
+}
+
+void FlutterWindow::SetupIslandWindowChannel() {
+  island_window_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), kIslandWindowChannelName,
+          &flutter::StandardMethodCodec::GetInstance());
+
+  island_window_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        HandleIslandWindowMethodCall(call, std::move(result));
+      });
 }
 
 void FlutterWindow::SetupUpdaterChannel() {
@@ -597,56 +604,85 @@ void FlutterWindow::HandleUpdaterMethodCall(
   result->Success(flutter::EncodableValue(true));
 }
 
-void FlutterWindow::HandleIslandMethodCall(
+void FlutterWindow::HandleIslandProcessMethodCall(
     const flutter::MethodCall<flutter::EncodableValue>& call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   const auto& method = call.method_name();
   const auto* args = TryAs<flutter::EncodableMap>(call.arguments());
 
-  if (method == "updateState") {
-    if (!args) {
-      result->Error("invalid_args", "snapshot map is required");
+  if (method == "spawnIslandProcess") {
+    int port = 0;
+    std::string token;
+    if (!args || !TryGetInt(*args, "port", &port) || port <= 0 ||
+        port > 65535 || !TryGetString(*args, "token", &token) ||
+        token.empty()) {
+      result->Error("invalid_args", "valid port and token are required");
       return;
     }
-    IslandSnapshot snap;
-    ParseIslandSnapshot(*args, &snap);
-    island_enabled_ = snap.enabled;
-    if (island_window_) {
-      island_window_->UpdateSnapshot(snap);
-      bool explicit_visible = false;
-      const bool has_explicit_visible =
-          TryGetBool(*args, "visible", &explicit_visible);
-      if (!snap.enabled) {
-        island_window_->SetVisible(false, nullptr);
-      } else if (has_explicit_visible) {
-        island_window_->SetVisible(explicit_visible && main_backgrounded_,
-                                   ResolveMainMonitor());
-      } else if (main_backgrounded_ && main_shown_once_ && !destroying_) {
-        island_window_->SetVisible(true, ResolveMainMonitor());
-      }
-    }
+    result->Success(flutter::EncodableValue(SpawnIslandProcess(port, token)));
+    return;
+  }
+
+  if (method == "isIslandProcessAlive") {
+    result->Success(flutter::EncodableValue(IsIslandProcessAlive()));
+    return;
+  }
+
+  if (method == "terminateIslandProcess") {
+    TerminateIslandProcess();
     result->Success(flutter::EncodableValue(true));
     return;
   }
 
-  if (method == "setVisible") {
-    bool visible = false;
-    if (args) {
-      TryGetBool(*args, "visible", &visible);
+  if (method == "getMainMonitorDevice") {
+    const std::wstring device = GetMonitorDeviceName(ResolveMainMonitor());
+    result->Success(flutter::EncodableValue(Utf8FromUtf16(device.c_str())));
+    return;
+  }
+
+  result->NotImplemented();
+}
+
+void FlutterWindow::HandleIslandWindowMethodCall(
+    const flutter::MethodCall<flutter::EncodableValue>& call,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  const auto& method = call.method_name();
+  const auto* args = TryAs<flutter::EncodableMap>(call.arguments());
+
+  if (method == "positionIsland") {
+    double width = 108.0;
+    double height = 18.0;
+    std::string monitor_device;
+    bool lock_monitor = false;
+    bool ensure_visible = false;
+    if (!args || !TryGetDouble(*args, "width", &width) ||
+        !TryGetDouble(*args, "height", &height)) {
+      result->Error("invalid_args", "width and height are required");
+      return;
     }
-    if (island_window_) {
-      island_window_->SetVisible(visible && island_enabled_ && !destroying_,
-                                 ResolveMainMonitor());
-    }
+    TryGetString(*args, "monitorDevice", &monitor_device);
+    TryGetBool(*args, "lockMonitor", &lock_monitor);
+    TryGetBool(*args, "ensureVisible", &ensure_visible);
+    const bool ok = ApplyIslandPlacement(
+        width, height, Utf8ToWide(monitor_device), lock_monitor,
+        ensure_visible);
+    result->Success(flutter::EncodableValue(ok));
+    return;
+  }
+
+  if (method == "hideIsland") {
+    HideIslandWindow();
     result->Success(flutter::EncodableValue(true));
     return;
   }
 
-  if (method == "resetPresentation") {
-    if (island_window_) {
-      island_window_->ResetPresentation();
-    }
+  if (method == "exitIsland") {
     result->Success(flutter::EncodableValue(true));
+    if (HWND hwnd = GetHandle()) {
+      ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    } else {
+      ::PostQuitMessage(0);
+    }
     return;
   }
 
@@ -737,6 +773,91 @@ void FlutterWindow::HandleGeometryMethodCall(
   result->NotImplemented();
 }
 
+bool FlutterWindow::EnsureIslandJobObject() {
+  if (island_job_) {
+    return true;
+  }
+  HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+  if (!job) {
+    return false;
+  }
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+  info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if (!::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info,
+                                 sizeof(info))) {
+    ::CloseHandle(job);
+    return false;
+  }
+  island_job_ = job;
+  return true;
+}
+
+bool FlutterWindow::SpawnIslandProcess(int port, const std::string& token) {
+  if (destroying_ || island_process_mode_) {
+    return false;
+  }
+  TerminateIslandProcess();
+
+  const std::wstring exe_path = GetCurrentExePath();
+  if (exe_path.empty()) {
+    return false;
+  }
+
+  std::wstring exe_dir;
+  const size_t slash = exe_path.find_last_of(L"\\/");
+  if (slash != std::wstring::npos && slash > 0) {
+    exe_dir = exe_path.substr(0, slash);
+  }
+
+  std::wstring cmd = L"\"" + exe_path + L"\" --island --island-port=" +
+                     std::to_wstring(port) + L" --island-token=" +
+                     Utf8ToWide(token);
+  std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+  cmd_buf.push_back(L'\0');
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (!::CreateProcessW(exe_path.c_str(), cmd_buf.data(), nullptr, nullptr,
+                        FALSE, CREATE_SUSPENDED, nullptr,
+                        exe_dir.empty() ? nullptr : exe_dir.c_str(), &si,
+                        &pi)) {
+    return false;
+  }
+
+  if (EnsureIslandJobObject()) {
+    ::AssignProcessToJobObject(island_job_, pi.hProcess);
+  }
+  ::ResumeThread(pi.hThread);
+  ::CloseHandle(pi.hThread);
+  island_process_ = pi.hProcess;
+  return true;
+}
+
+bool FlutterWindow::IsIslandProcessAlive() {
+  if (!island_process_) {
+    return false;
+  }
+  const DWORD wait = ::WaitForSingleObject(island_process_, 0);
+  if (wait == WAIT_TIMEOUT) {
+    return true;
+  }
+  ::CloseHandle(island_process_);
+  island_process_ = nullptr;
+  return false;
+}
+
+void FlutterWindow::TerminateIslandProcess() {
+  if (!island_process_) {
+    return;
+  }
+  if (::WaitForSingleObject(island_process_, 0) == WAIT_TIMEOUT) {
+    ::TerminateProcess(island_process_, 0);
+  }
+  ::CloseHandle(island_process_);
+  island_process_ = nullptr;
+}
+
 HMONITOR FlutterWindow::ResolveMainMonitor() {
   if (!saved_main_monitor_device_.empty()) {
     if (HMONITOR matched = FindMonitorByDeviceName(saved_main_monitor_device_)) {
@@ -818,8 +939,6 @@ bool FlutterWindow::HideMainWindowToTray() {
 bool FlutterWindow::SetMaximized(bool maximized) {
   HWND hwnd = GetHandle();
   if (!hwnd) return false;
-  // Use native WM_SYSCOMMAND so Windows DWM runs the true maximize/restore
-  // zoom transition and updates WINDOWPLACEMENT cleanly.
   ::PostMessageW(hwnd, WM_SYSCOMMAND, maximized ? SC_MAXIMIZE : SC_RESTORE, 0);
   return true;
 }
@@ -829,18 +948,13 @@ bool FlutterWindow::PresentMainWindow(bool maximize, bool preserve_state) {
   if (!hwnd) return false;
 
   main_shown_once_ = true;
-  if (island_window_) {
-    island_window_->SetVisible(false, nullptr);
-  }
 
   if (::IsIconic(hwnd)) {
-    // True native restore animation straight from the taskbar.
     ::SendMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
     if (!preserve_state && maximize && !::IsZoomed(hwnd)) {
       ::PostMessageW(hwnd, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
     }
   } else if (!::IsWindowVisible(hwnd)) {
-    // Restoring from tray-hidden state: ensure saved rect is still on-screen.
     if (has_saved_main_rect_) {
       HMONITOR mon = ResolveMainMonitor();
       MONITORINFO mi{};
@@ -923,16 +1037,9 @@ bool FlutterWindow::CenterOnActiveDisplay(double logical_width,
 void FlutterWindow::NotifyMainBackgrounded(bool minimized) {
   if (destroying_ || !main_shown_once_) return;
   if (main_backgrounded_) {
-    if (island_window_ && island_enabled_ && !island_window_->IsVisible()) {
-      island_window_->SetVisible(true, ResolveMainMonitor());
-    }
     return;
   }
   main_backgrounded_ = true;
-  if (island_window_ && island_enabled_) {
-    island_window_->ResetPresentation();
-    island_window_->SetVisible(true, ResolveMainMonitor());
-  }
   PostVisibilitySync(/*visible=*/false, minimized, /*maximized=*/false);
 }
 
@@ -940,9 +1047,6 @@ void FlutterWindow::NotifyMainForegrounded() {
   if (destroying_) return;
   HWND hwnd = GetHandle();
   const bool maximized = (hwnd != nullptr && ::IsZoomed(hwnd) != FALSE);
-  if (island_window_) {
-    island_window_->SetVisible(false, nullptr);
-  }
   if (!main_backgrounded_) {
     return;
   }
@@ -955,6 +1059,8 @@ void FlutterWindow::PostVisibilitySync(bool visible, bool minimized,
   pending_vis_visible_ = visible;
   pending_vis_minimized_ = minimized;
   pending_vis_maximized_ = maximized;
+  pending_vis_monitor_device_ =
+      Utf8FromUtf16(GetMonitorDeviceName(ResolveMainMonitor()).c_str());
   if (HWND hwnd = GetHandle()) {
     ::PostMessageW(hwnd, kWmQingyaVisibilitySync, 0, 0);
   }
@@ -968,9 +1074,251 @@ void FlutterWindow::PostMaximizedSync(bool maximized) {
   }
 }
 
+HMONITOR FlutterWindow::ResolveIslandMonitor(
+    const std::wstring& preferred_device, bool lock_monitor) {
+  if (!preferred_device.empty()) {
+    if (HMONITOR matched = FindMonitorByDeviceName(preferred_device)) {
+      return matched;
+    }
+  }
+  if (!lock_monitor && !island_monitor_device_.empty()) {
+    if (HMONITOR matched = FindMonitorByDeviceName(island_monitor_device_)) {
+      return matched;
+    }
+  }
+  POINT cursor{};
+  if (::GetCursorPos(&cursor)) {
+    if (HMONITOR matched =
+            ::MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)) {
+      return matched;
+    }
+  }
+  if (HWND hwnd = GetHandle()) {
+    if (HMONITOR matched =
+            ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) {
+      return matched;
+    }
+  }
+  const POINT origin{0, 0};
+  return ::MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+}
+
+void FlutterWindow::ApplyPhysicalBounds(HWND hwnd, HWND insert_after,
+                                        const RECT& target, UINT extra_flags) {
+  const LONG width = std::max<LONG>(1, target.right - target.left);
+  const LONG height = std::max<LONG>(1, target.bottom - target.top);
+  const UINT flags = SWP_NOACTIVATE | extra_flags;
+
+  applying_island_bounds_ = true;
+  ::SetWindowPos(hwnd, insert_after, target.left, target.top, width, height,
+                 flags);
+
+  RECT actual{};
+  if (::GetWindowRect(hwnd, &actual) &&
+      (actual.left != target.left || actual.top != target.top ||
+       actual.right != target.right || actual.bottom != target.bottom)) {
+    ::SetWindowPos(hwnd, insert_after, target.left, target.top, width, height,
+                   SWP_NOACTIVATE |
+                       (insert_after == nullptr ? SWP_NOZORDER : 0U));
+  }
+  applying_island_bounds_ = false;
+}
+
+void FlutterWindow::CenterIslandClientArea(HWND hwnd, const RECT& work,
+                                           LONG phys_y) {
+  if (!hwnd) return;
+  RECT client{};
+  POINT client_origin{0, 0};
+  RECT win{};
+  if (!::GetClientRect(hwnd, &client) ||
+      !::ClientToScreen(hwnd, &client_origin) || !::GetWindowRect(hwnd, &win)) {
+    return;
+  }
+  const LONG client_w = std::max<LONG>(1, client.right - client.left);
+  const LONG client_h = std::max<LONG>(1, client.bottom - client.top);
+
+  if (flutter_controller_ && flutter_controller_->view()) {
+    HWND child = flutter_controller_->view()->GetNativeWindow();
+    if (child) {
+      RECT child_rect{};
+      if (!::GetClientRect(child, &child_rect) ||
+          (child_rect.right - child_rect.left) != client_w ||
+          (child_rect.bottom - child_rect.top) != client_h) {
+        ::MoveWindow(child, 0, 0, client_w, client_h, TRUE);
+      }
+    }
+  }
+
+  const LONG work_w = std::max<LONG>(1, work.right - work.left);
+  const LONG clamped_w = std::min(client_w, work_w);
+  const LONG desired_client_left = std::clamp(
+      work.left + (work_w - clamped_w) / 2, work.left, work.right - clamped_w);
+  const LONG dx = desired_client_left - client_origin.x;
+  const LONG dy = phys_y - win.top;
+  if (dx != 0 || dy != 0) {
+    applying_island_bounds_ = true;
+    ::SetWindowPos(hwnd, HWND_TOPMOST, win.left + dx, win.top + dy, 0, 0,
+                   SWP_NOACTIVATE | SWP_NOSIZE);
+    applying_island_bounds_ = false;
+  }
+}
+
+bool FlutterWindow::ApplyIslandPlacement(double logical_width,
+                                         double logical_height,
+                                         const std::wstring& preferred_device,
+                                         bool lock_monitor,
+                                         bool ensure_visible) {
+  HWND hwnd = GetHandle();
+  if (!hwnd) {
+    return false;
+  }
+
+  const double safe_w = std::clamp(logical_width, 1.0, 10000.0);
+  const double safe_h = std::clamp(logical_height, 1.0, 10000.0);
+
+  HMONITOR monitor = ResolveIslandMonitor(preferred_device, lock_monitor);
+  if (!monitor) {
+    return false;
+  }
+
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (!::GetMonitorInfoW(monitor, &mi)) {
+    return false;
+  }
+  island_monitor_device_ = mi.szDevice;
+  island_logical_w_ = safe_w;
+  island_logical_h_ = safe_h;
+
+  const RECT work = mi.rcWork;
+  const double scale = GetMonitorScale(monitor);
+  const LONG work_w = std::max<LONG>(1, work.right - work.left);
+  const LONG work_h = std::max<LONG>(1, work.bottom - work.top);
+  const LONG phys_w = std::min(ScaleToPhysical(safe_w, scale), work_w);
+  const LONG phys_h = std::min(ScaleToPhysical(safe_h, scale), work_h);
+  const LONG phys_x = std::clamp(work.left + (work_w - phys_w) / 2, work.left,
+                                 work.right - phys_w);
+  const LONG phys_y = std::clamp(work.top, work.top, work.bottom - phys_h);
+
+  const bool was_visible = (::IsWindowVisible(hwnd) != FALSE);
+  const RECT target{phys_x, phys_y, phys_x + phys_w, phys_y + phys_h};
+  ApplyPhysicalBounds(hwnd, HWND_TOPMOST, target, SWP_FRAMECHANGED);
+
+  if (ensure_visible && !was_visible) {
+    ApplyTransparentIslandChrome(hwnd);
+    applying_island_bounds_ = true;
+    ::ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    applying_island_bounds_ = false;
+    ApplyPhysicalBounds(hwnd, HWND_TOPMOST, target, 0U);
+  }
+  CenterIslandClientArea(hwnd, work, phys_y);
+  if (flutter_controller_) {
+    flutter_controller_->ForceRedraw();
+  }
+  return true;
+}
+
+void FlutterWindow::HideIslandWindow() {
+  island_monitor_device_.clear();
+  if (HWND hwnd = GetHandle()) {
+    if (::IsWindowVisible(hwnd)) {
+      ::ShowWindow(hwnd, SW_HIDE);
+    }
+  }
+}
+
 LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                                       WPARAM const wparam,
                                       LPARAM const lparam) noexcept {
+  if (island_process_mode_) {
+    switch (message) {
+      case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+
+      case WM_ACTIVATE:
+        // Never steal focus from the user's active application.
+        return 0;
+
+      case WM_NCCALCSIZE:
+        if (wparam == TRUE) {
+          return 0;
+        }
+        break;
+
+      case WM_NCACTIVATE:
+        return TRUE;
+
+      case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+        if (mmi) {
+          mmi->ptMinTrackSize.x = 1;
+          mmi->ptMinTrackSize.y = 1;
+        }
+        return 0;
+      }
+
+      case WM_ERASEBKGND:
+        // Transparent composition surface: skip opaque GDI background fill.
+        return 1;
+    }
+
+    // Give Flutter an opportunity to handle top-level window messages first
+    // (critical for WM_DPICHANGED so Flutter updates its devicePixelRatio
+    // before we re-anchor the island window in physical pixels).
+    if (flutter_controller_) {
+      std::optional<LRESULT> result =
+          flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
+                                                        lparam);
+      if (result) {
+        return *result;
+      }
+    }
+
+    switch (message) {
+      case WM_DWMCOMPOSITIONCHANGED:
+        ApplyTransparentIslandChrome(hwnd);
+        break;
+
+      case WM_DPICHANGED:
+        if (applying_island_bounds_) {
+          return 0;
+        }
+        if (island_logical_w_ > 0.0 && island_logical_h_ > 0.0) {
+          ApplyIslandPlacement(island_logical_w_, island_logical_h_, L"",
+                               /*lock_monitor=*/false,
+                               /*ensure_visible=*/false);
+        }
+        return 0;
+
+      case WM_DISPLAYCHANGE:
+        if (::IsWindowVisible(hwnd) && island_logical_w_ > 0.0 &&
+            island_logical_h_ > 0.0) {
+          ApplyIslandPlacement(island_logical_w_, island_logical_h_, L"",
+                               /*lock_monitor=*/false,
+                               /*ensure_visible=*/false);
+        }
+        break;
+
+      case WM_SETTINGCHANGE:
+        if (wparam == SPI_SETWORKAREA && ::IsWindowVisible(hwnd) &&
+            island_logical_w_ > 0.0 && island_logical_h_ > 0.0) {
+          ApplyIslandPlacement(island_logical_w_, island_logical_h_, L"",
+                               /*lock_monitor=*/false,
+                               /*ensure_visible=*/false);
+        }
+        break;
+
+      case WM_FONTCHANGE:
+        if (flutter_controller_) {
+          flutter_controller_->engine()->ReloadSystemFonts();
+        }
+        break;
+    }
+
+    return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+  }
+
+  // ── Main window mode ─────────────────────────────────────────────────────
   if (message == kWmQingyaToastActivated) {
     DrainToastActivations();
     return 0;
@@ -984,6 +1332,8 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
           flutter::EncodableValue(pending_vis_minimized_);
       args[flutter::EncodableValue("maximized")] =
           flutter::EncodableValue(pending_vis_maximized_);
+      args[flutter::EncodableValue("monitorDevice")] =
+          flutter::EncodableValue(pending_vis_monitor_device_);
       geometry_channel_->InvokeMethod(
           "onMainVisibilityChanged",
           std::make_unique<flutter::EncodableValue>(args));
@@ -1014,9 +1364,8 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   // Handle WM_NCCALCSIZE before window_manager so maximized insets use exact
-  // monitor work area (avoiding window_manager's uninitialized WINDOWPLACEMENT
-  // bug and hardcoded 8px DPI-unaware insets) while keeping native DWM
-  // rounded corners, drop shadows, and maximize/minimize animations intact.
+  // monitor work area while keeping native DWM rounded corners, drop shadows,
+  // and maximize/minimize animations intact.
   if (message == WM_NCCALCSIZE && wparam == TRUE && !::IsIconic(hwnd)) {
     const DWORD style =
         static_cast<DWORD>(::GetWindowLongPtrW(hwnd, GWL_STYLE));
@@ -1029,8 +1378,6 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         mi.cbSize = sizeof(mi);
         if (mon && ::GetMonitorInfoW(mon, &mi)) {
           params->rgrc[0] = mi.rcWork;
-          // Leave 1px bottom margin when an auto-hide taskbar occupies the
-          // full monitor so the taskbar can still be summoned.
           if (mi.rcWork.left == mi.rcMonitor.left &&
               mi.rcWork.top == mi.rcMonitor.top &&
               mi.rcWork.right == mi.rcMonitor.right &&
@@ -1065,8 +1412,7 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   // Track main window minimize / restore / maximize transitions directly on
-  // the Win32 thread so the independent IslandWindow animates on frame 0 in
-  // lockstep with Windows DWM.
+  // the Win32 thread so the child island process updates immediately.
   if (message == WM_SIZE) {
     if (wparam == SIZE_MINIMIZED) {
       NotifyMainBackgrounded(/*minimized=*/true);
@@ -1103,24 +1449,8 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     }
   }
 
-  switch (message) {
-    case WM_FONTCHANGE:
-      if (flutter_controller_) {
-        flutter_controller_->engine()->ReloadSystemFonts();
-      }
-      break;
-
-    case WM_DISPLAYCHANGE:
-      if (island_window_) {
-        island_window_->HandleDisplayEnvironmentChanged();
-      }
-      break;
-
-    case WM_SETTINGCHANGE:
-      if (wparam == SPI_SETWORKAREA && island_window_) {
-        island_window_->HandleDisplayEnvironmentChanged();
-      }
-      break;
+  if (message == WM_FONTCHANGE && flutter_controller_) {
+    flutter_controller_->engine()->ReloadSystemFonts();
   }
 
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);

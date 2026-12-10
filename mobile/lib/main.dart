@@ -11,10 +11,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app.dart';
 import 'data/desktop/desktop_platform.dart';
+import 'data/desktop/island_ipc_models.dart';
 import 'data/desktop/tray_controller.dart';
 import 'data/desktop/window_controller.dart';
 import 'data/prefs/settings_store.dart';
 import 'ui/desktop/desktop_host.dart';
+import 'ui/desktop/island_process_app.dart';
 
 /// Web 预览容器运行时支持通过同源 `/preview-config.json` 注入后端地址与密钥（不写入源码或镜像）。
 Future<void> _applyWebPreviewConfig(SharedPreferences prefs) async {
@@ -45,6 +47,13 @@ Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   // 开启触控按帧重采样，消除高刷屏慢滑时采样率与刷新率不同步造成的微抖动。
   GestureBinding.instance.resamplingEnabled = true;
+
+  // 独立灵动岛子进程入口：跳过托盘、本地监测托管与主窗路由，仅承载轻量化透明灵动岛。
+  final islandLaunch = parseIslandLaunchArgs(args);
+  if (!kIsWeb && isQingyaDesktop && islandLaunch != null) {
+    await runIslandProcessApp(islandLaunch);
+    return;
+  }
 
   if (!kIsWeb && !isQingyaDesktop) {
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));

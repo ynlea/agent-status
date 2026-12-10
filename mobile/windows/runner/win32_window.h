@@ -36,14 +36,22 @@ class Win32Window {
   // |Show| is called. Returns true if the window was created successfully.
   bool Create(const std::wstring& title, const Point& origin, const Size& size);
 
+  // Creates a win32 window with explicit Win32 style and extended style flags.
+  bool CreateWithStyle(const std::wstring& title,
+                       const Point& origin,
+                       const Size& size,
+                       DWORD style,
+                       DWORD ex_style);
+
   // Show the current window. Returns true if the window was successfully shown.
   bool Show();
 
   // Release OS resources associated with window.
   void Destroy();
 
-  // Inserts |content| into the window tree.
-  void SetChildContent(HWND content);
+  // Inserts |content| into the window tree. Pass |focus| = false for
+  // non-activating floating windows so startup never steals focus.
+  void SetChildContent(HWND content, bool focus = true);
 
   // Returns the backing Window handle to enable clients to set icon and other
   // window properties. Returns nullptr if the window has been destroyed.

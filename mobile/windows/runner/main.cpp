@@ -23,9 +23,20 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   _putenv_s("FLUTTER_ENGINE_SWITCHES", "1");
   _putenv_s("FLUTTER_ENGINE_SWITCH_1", "enable-impeller=false");
 
+  std::vector<std::string> command_line_arguments =
+      GetCommandLineArguments();
+  bool is_island_process = false;
+  for (const auto& arg : command_line_arguments) {
+    if (arg == "--island") {
+      is_island_process = true;
+      break;
+    }
+  }
+
   // Attach to console when present (e.g., 'flutter run') or create a
   // new console when running with a debugger.
-  if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent()) {
+  if (!is_island_process && !::AttachConsole(ATTACH_PARENT_PROCESS) &&
+      ::IsDebuggerPresent()) {
     CreateAndAttachConsole();
   }
 
@@ -33,25 +44,38 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // plugins.
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   // Pin explicit AppUserModelID early so taskbar & Windows Toast notifications
-  // always associate with Qingya.
-  ::SetCurrentProcessExplicitAppUserModelID(kQingyaAppUserModelId);
+  // always associate with Qingya (main process only).
+  if (!is_island_process) {
+    ::SetCurrentProcessExplicitAppUserModelID(kQingyaAppUserModelId);
+  }
 
   flutter::DartProject project(L"data");
-
-  std::vector<std::string> command_line_arguments =
-      GetCommandLineArguments();
-
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
-  FlutterWindow window(project);
-  Win32Window::Point origin(10, 10);
-  Win32Window::Size size(1280, 720);
-  // Title is also set from Dart via window_manager; keep a readable default.
-  if (!window.Create(L"Qingya", origin, size)) {
-    return EXIT_FAILURE;
+  FlutterWindow window(project, is_island_process);
+  if (is_island_process) {
+    Win32Window::Point origin(0, 0);
+    Win32Window::Size size(108, 18);
+    const DWORD style = static_cast<DWORD>(WS_POPUP);
+    const DWORD ex_style = static_cast<DWORD>(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE);
+    if (!window.CreateWithStyle(L"QingyaIsland", origin, size, style,
+                                ex_style)) {
+      ::CoUninitialize();
+      return EXIT_FAILURE;
+    }
+    window.SetQuitOnClose(true);
+  } else {
+    Win32Window::Point origin(10, 10);
+    Win32Window::Size size(1280, 720);
+    // Title is also set from Dart via window_manager; keep a readable default.
+    if (!window.Create(L"Qingya", origin, size)) {
+      ::CoUninitialize();
+      return EXIT_FAILURE;
+    }
+    // Close is handled in Dart (hide to tray / island). Only tray Exit destroys.
+    window.SetQuitOnClose(false);
   }
-  // Close is handled in Dart (hide to tray / island). Only tray Exit destroys.
-  window.SetQuitOnClose(false);
 
   ::MSG msg;
   while (::GetMessage(&msg, nullptr, 0, 0)) {

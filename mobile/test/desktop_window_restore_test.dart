@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qingya/data/desktop/island_controller.dart';
+import 'package:qingya/data/desktop/island_ipc_models.dart';
+import 'package:qingya/data/desktop/island_process_host_io.dart';
 import 'package:qingya/data/desktop/window_controller_io.dart';
 import 'package:qingya/data/prefs/settings_store.dart';
 import 'package:qingya/data/repo/status_repository.dart';
@@ -48,11 +50,11 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   const geometryChannel = MethodChannel('qingya/window_geometry');
-  const islandChannel = MethodChannel('qingya/island');
   const windowManagerChannel = MethodChannel('window_manager');
 
   late List<MethodCall> geometryCalls;
-  late List<MethodCall> islandCalls;
+  late List<IslandRemoteSnapshot> pushedSnapshots;
+  late int resetCount;
   late List<MethodCall> wmCalls;
   late bool nativeMinimized;
   late bool nativeMaximized;
@@ -62,7 +64,8 @@ void main() {
   setUp(() {
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     geometryCalls = <MethodCall>[];
-    islandCalls = <MethodCall>[];
+    pushedSnapshots = <IslandRemoteSnapshot>[];
+    resetCount = 0;
     wmCalls = <MethodCall>[];
     nativeMinimized = false;
     nativeMaximized = false;
@@ -72,6 +75,16 @@ void main() {
     QingyaWindowController.instance.resetForTest(
       ready: true,
       mode: DesktopWindowMode.normal,
+    );
+
+    IslandProcessHost.instance.configureForTest(
+      onSyncState: (snap) async {
+        pushedSnapshots.add(snap);
+      },
+      onResetPresentation: () async {
+        resetCount++;
+      },
+      onShutdown: () async {},
     );
 
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -110,12 +123,6 @@ void main() {
     });
 
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(islandChannel, (call) async {
-      islandCalls.add(call);
-      return true;
-    });
-
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(windowManagerChannel, (call) async {
       wmCalls.add(call);
       switch (call.method) {
@@ -129,18 +136,17 @@ void main() {
     });
   });
 
-  tearDown(() {
+  tearDown(() async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(geometryChannel, null);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(islandChannel, null);
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(windowManagerChannel, null);
+    await IslandProcessHost.instance.resetForTest();
     QingyaWindowController.instance.resetForTest();
     debugDefaultTargetPlatformOverride = null;
   });
 
-  test('minimizeMain uses native SC_MINIMIZE without morphing or unminimizing',
+  test('minimizeMain uses native SC_MINIMIZE and records monitor device',
       () async {
     final wc = QingyaWindowController.instance;
     wc.setIslandPreferred(true);
@@ -152,16 +158,18 @@ void main() {
     );
     expect(nativeMinimized, isTrue);
 
-    // 原生层发出最小化可见性事件 -> 自动进入独立灵动岛后台态，不触发任何窗口样式改写。
+    // 原生层发出最小化可见性事件 -> 自动进入独立灵动岛后台态并携带主窗所在显示器设备名。
     await wc.handleGeometryCallbackForTest(
       const MethodCall('onMainVisibilityChanged', {
         'visible': false,
         'minimized': true,
         'maximized': false,
+        'monitorDevice': r'\\.\DISPLAY2',
       }),
     );
     expect(wc.mode, DesktopWindowMode.island);
     expect(wc.isBackground, isTrue);
+    expect(wc.lastMonitorDevice, r'\\.\DISPLAY2');
     expect(
       wmCalls.where(
         (c) =>
@@ -265,7 +273,7 @@ void main() {
   });
 
   test(
-      'IslandController syncs snapshots to native island and handles openMain/openSession callbacks',
+      'IslandController syncs snapshots to child process host and handles remote events',
       () async {
     SharedPreferences.setMockInitialValues({
       'island_enabled': true,
@@ -295,25 +303,17 @@ void main() {
     final sub = islandCtrl.openSessionRequests.listen(openedSessions.add);
     addTearDown(sub.cancel);
 
-    // 1. 关主窗退后台 -> 重置岛形态、隐藏主窗，并把 visible=true 推给独立原生灵动岛。
+    // 1. 关主窗退后台 -> 重置岛形态、隐藏主窗，并将 visible=true 推给独立子进程宿主。
     final firstSeq = wc.showIntentSeq;
-    islandCalls.clear();
+    pushedSnapshots.clear();
+    resetCount = 0;
     await islandCtrl.onMainCloseRequested(expectedShowSeq: firstSeq);
     expect(wc.mode, DesktopWindowMode.island);
-    expect(
-      islandCalls.any((c) => c.method == 'resetPresentation'),
-      isTrue,
-    );
-    expect(
-      islandCalls.any(
-        (c) =>
-            c.method == 'updateState' && (c.arguments as Map)['visible'] == true,
-      ),
-      isTrue,
-    );
+    expect(resetCount, greaterThanOrEqualTo(1));
+    expect(pushedSnapshots.any((s) => s.visible && s.enabled), isTrue);
 
-    // 2. 后台收到新待确认会话 -> 推送带 announcement 的原生快照。
-    islandCalls.clear();
+    // 2. 后台收到新待确认会话 -> 推送带 announcement 的远端快照。
+    pushedSnapshots.clear();
     fakeRepo.push(
       const StatusSnapshot(
         connected: true,
@@ -332,29 +332,26 @@ void main() {
     );
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(
-      islandCalls.any(
-        (c) =>
-            c.method == 'updateState' &&
-            (c.arguments as Map)['announcement'] != null,
-      ),
+      pushedSnapshots.any((s) => s.announcement != null && s.visible),
       isTrue,
     );
 
-    // 3. 原生灵动岛点击某条会话 -> 向上层抛出定位请求。
-    await islandCtrl.handleNativeIslandCallbackForTest(
-      const MethodCall('onOpenSession', {
-        'machineId': 'm1',
-        'agent': 'claude',
-        'sessionId': 's1',
-      }),
+    // 3. 灵动岛子进程点击某条会话 -> 向上层抛出定位请求。
+    IslandProcessHost.instance.emitEventForTest(
+      const IslandRemoteEvent(
+        type: IslandRemoteEventType.openSession,
+        machineId: 'm1',
+        agent: 'claude',
+        sessionId: 's1',
+      ),
     );
     await Future<void>.delayed(const Duration(milliseconds: 10));
     expect(openedSessions, hasLength(1));
     expect(openedSessions.single.sessionId, 's1');
 
-    // 4. 原生灵动岛点击「主窗口」-> 恢复主窗并同步 visible=false。
-    await islandCtrl.handleNativeIslandCallbackForTest(
-      const MethodCall('onOpenMain'),
+    // 4. 灵动岛子进程点击「主窗口」-> 恢复主窗并同步 visible=false。
+    IslandProcessHost.instance.emitEventForTest(
+      const IslandRemoteEvent(type: IslandRemoteEventType.openMain),
     );
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(wc.mode, DesktopWindowMode.normal);

@@ -2,10 +2,8 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../domain/formatters.dart';
 import '../../domain/models.dart';
 import '../../domain/sprout_garden.dart';
 import '../../domain/sprout_growth.dart';
@@ -16,10 +14,12 @@ import '../repo/live_refresh_coordinator.dart';
 import '../repo/sprout_repository.dart';
 import '../repo/status_repository.dart';
 import 'desktop_platform.dart';
+import 'island_ipc_models.dart';
 import 'island_models.dart';
+import 'island_process_host.dart';
 import 'window_controller.dart';
 
-/// 原生灵动岛点击某条会话后请求打开的会话定位。
+/// 独立灵动岛子进程点击某条会话后请求打开的会话定位。
 class IslandOpenSessionRequest {
   const IslandOpenSessionRequest({
     required this.machineId,
@@ -32,11 +32,11 @@ class IslandOpenSessionRequest {
   final String sessionId;
 }
 
-/// 桌面灵动岛状态与原生通道同步控制器。
+/// 桌面灵动岛状态与独立子进程同步控制器。
 ///
-/// 负责会话过滤、通知队列去重、嫩芽成长快照与用量定时同步，并将最新展示状态
-/// 推送给独立的 Win32 分层透明原生灵动岛窗口（`qingya/island`），不再干涉主窗
-/// 尺寸、样式或组件树挂载。
+/// 负责会话过滤、通知队列去重、嫩芽成长快照与用量定时同步，并通过
+/// [IslandProcessHost] 将最新状态推送给独立的 `qingya.exe --island` 透明悬浮进程，
+/// 复用 Flutter 灵动岛界面且完全不干涉主窗尺寸、样式或组件树挂载。
 class IslandController extends StateNotifier<IslandViewModel> {
   IslandController(this._ref) : super(const IslandViewModel()) {
     if (!isQingyaDesktop) return;
@@ -45,7 +45,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
     _reducedMotion = initialSettings.reducedMotion;
     QingyaWindowController.instance
         .setIslandPreferred(initialSettings.islandEnabled);
-    _bindNativeChannel();
+    _eventSub = IslandProcessHost.instance.events.listen(_handleRemoteEvent);
 
     _ref.listen<StatusSnapshot>(statusRepositoryProvider, (prev, next) {
       if (_disposed) return;
@@ -82,7 +82,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       }
       if (prev?.reducedMotion != next.reducedMotion) {
         _reducedMotion = next.reducedMotion;
-        unawaited(_pushNativeSnapshot());
+        unawaited(_pushRemoteSnapshot());
       }
       final islandToggledOn = prev?.islandEnabled == false && next.islandEnabled;
       final islandRelevant = prev == null ||
@@ -147,19 +147,24 @@ class IslandController extends StateNotifier<IslandViewModel> {
       if (_disposed) return;
       if (mode == DesktopWindowMode.normal) {
         _suppressAnnouncements(seedBaseline: true);
-        unawaited(_pushNativeSnapshot(forceVisible: false));
+        unawaited(_pushRemoteSnapshot(forceVisible: false));
       } else if (mode == DesktopWindowMode.island) {
         if (_tokensDirtyWhileMainOpen) {
           _tokensDirtyWhileMainOpen = false;
           unawaited(_refreshTodayTokens());
         }
-        unawaited(_pushNativeSnapshot(forceVisible: true));
+        unawaited(
+          _pushRemoteSnapshot(
+            forceVisible: true,
+            resetPresentation: true,
+          ),
+        );
         if (!_playingAnnouncement && _announceQueue.isNotEmpty) {
           final snap = _ref.read(statusRepositoryProvider);
           _playNextAnnouncement(_filteredNow(), snap.connected);
         }
       } else {
-        unawaited(_pushNativeSnapshot(forceVisible: false));
+        unawaited(_pushRemoteSnapshot(forceVisible: false));
       }
     });
     _recompute(previousSessions: const [], nudge: false);
@@ -172,8 +177,6 @@ class IslandController extends StateNotifier<IslandViewModel> {
       },
     );
   }
-
-  static const MethodChannel _islandChannel = MethodChannel('qingya/island');
 
   final Ref _ref;
   List<Session> _lastAllSessions = const [];
@@ -192,7 +195,6 @@ class IslandController extends StateNotifier<IslandViewModel> {
   bool _playingAnnouncement = false;
   bool _hasSessionBaseline = false;
   bool _reducedMotion = false;
-  bool _channelBound = false;
   DesktopNotifyChannel _lastNotifyChannel = DesktopNotifyChannel.island;
   int _announcementSeq = 0;
   String? _activeAnnouncementId;
@@ -202,6 +204,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
   SproutVariety? _sproutVariety;
   SproutPot _sproutPot = SproutPot.terracotta;
   StreamSubscription<DesktopWindowMode>? _modeSub;
+  StreamSubscription<IslandRemoteEvent>? _eventSub;
   bool _disposed = false;
 
   Stream<IslandOpenSessionRequest> get openSessionRequests =>
@@ -210,61 +213,50 @@ class IslandController extends StateNotifier<IslandViewModel> {
   void setReducedMotion(bool reduced) {
     if (_reducedMotion == reduced) return;
     _reducedMotion = reduced;
-    unawaited(_pushNativeSnapshot());
+    unawaited(_pushRemoteSnapshot());
   }
 
-  void _bindNativeChannel() {
-    if (_channelBound) return;
-    _channelBound = true;
-    _islandChannel.setMethodCallHandler(_handleNativeIslandCallback);
-  }
+  void _handleRemoteEvent(IslandRemoteEvent event) {
+    if (_disposed) return;
+    switch (event.type) {
+      case IslandRemoteEventType.ready:
+        unawaited(_pushRemoteSnapshot());
+        break;
 
-  Future<dynamic> _handleNativeIslandCallback(MethodCall call) async {
-    if (_disposed) return null;
-    switch (call.method) {
-      case 'onOpenMain':
+      case IslandRemoteEventType.openMain:
         unawaited(QingyaWindowController.instance.showMain());
-        return true;
+        break;
 
-      case 'onOpenSession':
-        final args = call.arguments as Map<Object?, Object?>?;
-        final machineId = '${args?['machineId'] ?? ''}'.trim();
-        final agent = '${args?['agent'] ?? ''}'.trim();
-        final sessionId = '${args?['sessionId'] ?? ''}'.trim();
-        if (machineId.isNotEmpty &&
-            agent.isNotEmpty &&
-            sessionId.isNotEmpty &&
+      case IslandRemoteEventType.openSession:
+        if (event.machineId.isNotEmpty &&
+            event.agent.isNotEmpty &&
+            event.sessionId.isNotEmpty &&
             !_openSessionController.isClosed) {
           _openSessionController.add(
             IslandOpenSessionRequest(
-              machineId: machineId,
-              agent: agent,
-              sessionId: sessionId,
+              machineId: event.machineId,
+              agent: event.agent,
+              sessionId: event.sessionId,
             ),
           );
         } else {
           unawaited(QingyaWindowController.instance.showMain());
         }
-        return true;
+        break;
 
-      case 'onAnnouncementFinished':
-        final args = call.arguments as Map<Object?, Object?>?;
-        final dismissed = args?['dismissed'] == true;
-        if (dismissed) {
+      case IslandRemoteEventType.announcementFinished:
+        if (event.dismissed) {
           _dismissAnnouncement();
         } else {
           onAnnouncementFinished();
         }
-        return true;
-
-      default:
-        return null;
+        break;
     }
   }
 
   @visibleForTesting
-  Future<dynamic> handleNativeIslandCallbackForTest(MethodCall call) =>
-      _handleNativeIslandCallback(call);
+  void handleRemoteEventForTest(IslandRemoteEvent event) =>
+      _handleRemoteEvent(event);
 
   (int, int, int?) _liveStats(StatusSnapshot snapshot) {
     final online = snapshot.machines.where((m) => m.online).length;
@@ -422,7 +414,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       _activeAnnouncementId = null;
       _lastAllSessions = all;
       state = const IslandViewModel(enabled: false, phase: IslandPhase.hidden);
-      unawaited(_pushNativeSnapshot(forceVisible: false));
+      unawaited(_pushRemoteSnapshot(forceVisible: false));
       return;
     }
 
@@ -482,7 +474,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       connected: snapshot.connected,
       announcement: state.announcement,
     );
-    unawaited(_pushNativeSnapshot());
+    unawaited(_pushRemoteSnapshot());
   }
 
   void _playNextAnnouncement(List<Session> filtered, bool connected) {
@@ -496,7 +488,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
         pinned: false,
         connected: connected,
       );
-      unawaited(_pushNativeSnapshot());
+      unawaited(_pushRemoteSnapshot());
       return;
     }
     if (!QingyaWindowController.instance.isBackground) return;
@@ -513,9 +505,9 @@ class IslandController extends StateNotifier<IslandViewModel> {
       connected: connected,
       announcement: ann,
     );
-    unawaited(_pushNativeSnapshot(forceVisible: true));
+    unawaited(_pushRemoteSnapshot(forceVisible: true));
 
-    // 兜底计时器：若原生窗口未响应完成事件（如单测环境），超时自动推进队列。
+    // 兜底计时器：若子进程未及时回传结束事件，超时自动推进队列。
     _collapseTimer?.cancel();
     _collapseTimer = Timer(
       const Duration(seconds: kIslandAnnounceSeconds + 1),
@@ -565,7 +557,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       pinned: false,
       connected: snapshot.connected,
     );
-    unawaited(_pushNativeSnapshot());
+    unawaited(_pushRemoteSnapshot());
   }
 
   void _dismissAnnouncement() {
@@ -580,7 +572,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       pinned: false,
       connected: state.connected,
     );
-    unawaited(_pushNativeSnapshot());
+    unawaited(_pushRemoteSnapshot());
   }
 
   void _resetIslandPresentation() {
@@ -654,7 +646,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
 
   void expand() => onTap();
 
-  /// 主窗点击关闭按钮时：先重置岛形态与基线，再将主窗隐入后台，由原生层淡入独立灵动岛。
+  /// 主窗点击关闭按钮时：先重置岛形态与基线，再将主窗隐入后台并通知独立子进程显示灵动岛。
   Future<void> onMainCloseRequested({
     int? expectedShowSeq,
     bool keepTaskbar = false,
@@ -667,8 +659,8 @@ class IslandController extends StateNotifier<IslandViewModel> {
     final preferIsland = settings.islandEnabled;
     if (preferIsland) {
       _resetIslandPresentation();
-      await _invokeNativeResetPresentation();
-      await _pushNativeSnapshot(forceVisible: false);
+      await IslandProcessHost.instance.resetPresentation();
+      await _pushRemoteSnapshot(forceVisible: false);
     }
     await wc.hideToBackground(
       preferIsland: preferIsland,
@@ -677,107 +669,72 @@ class IslandController extends StateNotifier<IslandViewModel> {
     );
     if (_disposed || wc.showIntentSeq != closeShowSeq) return;
     if (preferIsland && wc.mode == DesktopWindowMode.island) {
-      await _pushNativeSnapshot(forceVisible: true);
+      await _pushRemoteSnapshot(
+        forceVisible: true,
+        resetPresentation: true,
+      );
     }
   }
 
-  Map<String, Object?> _buildNativePayload({bool? forceVisible}) {
+  IslandRemoteSnapshot _buildRemoteSnapshot({
+    bool? forceVisible,
+    bool resetPresentation = false,
+    String? monitorDevice,
+  }) {
     final vm = state;
     final wc = QingyaWindowController.instance;
-    final growth = vm.sproutGrowth;
-    final stageTag = growth.isMaxStage && growth.variety != null
-        ? 'Lv.${growth.stage.level} ${growth.variety!.labelZh}'
-        : growth.stage.shortTag;
-    final costText =
-        vm.todayCostUsd == null ? '' : formatUsd(vm.todayCostUsd);
     final visible = forceVisible ??
-        (vm.enabled && wc.mode == DesktopWindowMode.island && wc.isBackgroundDesired);
-
+        (vm.enabled &&
+            wc.mode == DesktopWindowMode.island &&
+            wc.isBackgroundDesired);
     final ann = vm.announcement;
-    Map<String, Object>? annMap;
-    if (ann != null && ann.line.trim().isNotEmpty) {
-      annMap = <String, Object>{
-        'id': _activeAnnouncementId ?? '${ann.sessionKey}|${ann.state.name}',
-        'sessionKey': ann.sessionKey,
-        'state': ann.state.name,
-        'stateLabel': ann.state.labelZh,
-        'machineName': ann.machineName,
-        'agentSlug': ann.agentSlug,
-        'agentShortCode': agentShortCode(ann.agentSlug),
-        'agentLabel': ann.agentLabel,
-        'projectLabel': ann.projectLabel,
-        'prompt': ann.prompt,
-        'durationSeconds': kIslandAnnounceSeconds,
-      };
-    }
+    final hasAnn = ann != null && ann.line.trim().isNotEmpty;
 
-    final sessionList = <Map<String, Object>>[
-      for (final s in vm.sessions.take(8))
-        () {
-          final a = IslandAnnouncement.fromSession(s);
-          return <String, Object>{
-            'machineId': s.machineId,
-            'machineName': a.machineName,
-            'agent': s.agent,
-            'agentShortCode': agentShortCode(s.agent),
-            'agentLabel': a.agentLabel,
-            'sessionId': s.sessionId,
-            'projectLabel': a.projectLabel,
-            'state': s.state.name,
-            'stateLabel': s.state.labelZh,
-            'prompt': a.prompt,
-            'durationText': formatDurationShort(s.startedAt),
-          };
-        }(),
-    ];
-
-    final sproutAssetFile = growth.isMaxStage && growth.variety != null
-        ? growth.variety!.assetFileName
-        : growth.stage.assetFileName;
-
-    return <String, Object?>{
-      'enabled': vm.enabled,
-      'visible': visible,
-      'reducedMotion': _reducedMotion,
-      'connected': vm.connected,
-      'onlineMachines': vm.onlineMachines,
-      'workingSessions': vm.workingSessions,
-      'confirmCount': vm.confirmCount,
-      'workingCount': vm.workingCount,
-      'doneCount': vm.doneCount,
-      'todayTokensText': IslandViewModel.formatLiveTokens(vm.todayTokens),
-      'todayCostText': costText,
-      'sproutEnabled': vm.sproutEnabled,
-      'sproutStage': growth.stage.slug,
-      'sproutStageLevel': growth.stage.level,
-      'sproutStageTag': stageTag,
-      'sproutHintText': growth.hintText,
-      'sproutProgress': growth.stageProgress,
-      'sproutAssetFile': sproutAssetFile,
-      'sproutMood': growth.mood.name,
-      'sproutPot': growth.equippedPot.name,
-      if (annMap != null) 'announcement': annMap,
-      'sessions': sessionList,
-    };
+    return IslandRemoteSnapshot(
+      enabled: vm.enabled,
+      visible: visible,
+      reducedMotion: _reducedMotion,
+      connected: vm.connected,
+      monitorDevice: monitorDevice ?? wc.lastMonitorDevice,
+      resetPresentation: resetPresentation,
+      onlineMachines: vm.onlineMachines,
+      workingSessions: vm.workingSessions,
+      todayTokens: vm.todayTokens,
+      todayCostUsd: vm.todayCostUsd,
+      todayEvents: vm.todayEvents,
+      sproutEnabled: vm.sproutEnabled,
+      sproutVariety: vm.sproutVariety,
+      sproutPot: vm.sproutPot,
+      announcementId: hasAnn
+          ? (_activeAnnouncementId ?? '${ann.sessionKey}|${ann.state.name}')
+          : null,
+      announcement: hasAnn ? ann : null,
+      sessions: vm.sessions.take(8).toList(growable: false),
+    );
   }
 
-  Future<void> _pushNativeSnapshot({bool? forceVisible}) async {
+  Future<void> _pushRemoteSnapshot({
+    bool? forceVisible,
+    bool resetPresentation = false,
+  }) async {
     if (_disposed || !isQingyaDesktop) return;
-    try {
-      await _islandChannel.invokeMethod<bool>(
-        'updateState',
-        _buildNativePayload(forceVisible: forceVisible),
-      );
-    } catch (_) {
-      // 非原生测试环境静默忽略
+    final wc = QingyaWindowController.instance;
+    var monitorDevice = wc.lastMonitorDevice;
+    final wantVisible = forceVisible ??
+        (state.enabled &&
+            wc.mode == DesktopWindowMode.island &&
+            wc.isBackgroundDesired);
+    if (wantVisible && monitorDevice.isEmpty) {
+      monitorDevice = await IslandProcessHost.instance.fetchMainMonitorDevice();
     }
-  }
-
-  Future<void> _invokeNativeResetPresentation() async {
-    if (_disposed || !isQingyaDesktop) return;
-    try {
-      await _islandChannel.invokeMethod<bool>('resetPresentation');
-    } catch (_) {}
+    if (_disposed) return;
+    await IslandProcessHost.instance.syncState(
+      _buildRemoteSnapshot(
+        forceVisible: forceVisible,
+        resetPresentation: resetPresentation,
+        monitorDevice: monitorDevice,
+      ),
+    );
   }
 
   @override
@@ -788,10 +745,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
     _usageTimer?.cancel();
     _announceQueue.clear();
     _playingAnnouncement = false;
-    if (_channelBound) {
-      _islandChannel.setMethodCallHandler(null);
-      _channelBound = false;
-    }
+    unawaited(_eventSub?.cancel() ?? Future.value());
     unawaited(_modeSub?.cancel() ?? Future.value());
     unawaited(_openSessionController.close());
     super.dispose();
