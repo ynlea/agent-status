@@ -179,6 +179,7 @@ class _ProjectsPageState extends ConsumerState<ProjectsPage> {
         : null;
 
     final hPad = qingyaHorizontalPadding(context);
+    // 固定槽位数量，避免 busyHint 显隐导致 ListView.builder 索引偏移并卸载项目列表
     final sections = <Widget>[
       QingyaDisconnectBanner(
         connected: statusConnected,
@@ -217,7 +218,9 @@ class _ProjectsPageState extends ConsumerState<ProjectsPage> {
               ),
             ],
           ),
-        ),
+        )
+      else
+        const SizedBox.shrink(),
       QingyaFadeThroughSwitcher(
         child: loading
             ? const KeyedSubtree(

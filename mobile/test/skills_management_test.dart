@@ -996,5 +996,114 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      'Async busyHint toggle during market previewFetch keeps SkillsDiscoverTab mounted and opens install review dialog',
+      (tester) async {
+        tester.view.physicalSize = const Size(1440, 960);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final prefs = await demoPrefs();
+        final container = ProviderContainer(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            skillRepositoryProvider.overrideWith(
+              (ref) => _AsyncBusyPreviewSkillRepository(ref),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: QingyaTheme.dark(),
+              home: const SkillsPage(
+                initialMachineId: 'm-mac',
+                initialTab: kSkillTabDiscover,
+                managedByShell: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('预检安装').first);
+        // 等待异步 previewFetch 设置 busyHint 触发重建后再返回结果
+        await tester.pump(const Duration(milliseconds: 10));
+        expect(find.text('正在拉取并执行静态安全审计...'), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 40));
+        await tester.pumpAndSettle();
+
+        // 确认 SkillsDiscoverTab 未因 busyHint 槽位偏移被卸载，且安装确认弹窗正常弹出
+        expect(find.text('安装前安全预检 · qu-ai-wei'), findsOneWidget);
+        expect(find.text('确认安装'), findsOneWidget);
+      },
+    );
   });
+}
+
+class _AsyncBusyPreviewSkillRepository extends SkillRepository {
+  _AsyncBusyPreviewSkillRepository(super.ref) {
+    state = const SkillState(
+      initialized: true,
+      config: SkillConfigSnapshot(
+        version: 1,
+        settings: SkillSettings(enablePublicMarkets: true),
+      ),
+      machines: [
+        SkillMachineStatus(
+          machineId: 'm-mac',
+          machineName: 'MacBook',
+          online: true,
+        ),
+      ],
+      discoverResponse: SkillSearchResponse(
+        query: 'qu-ai-wei',
+        items: [
+          SkillSearchResult(
+            id: 'lifelonglazylearner/qu-ai-wei/qu-ai-wei',
+            name: 'qu-ai-wei',
+            slug: 'qu-ai-wei',
+            description: 'Rewrite and humanize Simplified Chinese.',
+            market: kSkillMarketSkillsSh,
+            repo: 'lifelonglazylearner/qu-ai-wei',
+            installSpec: 'lifelonglazylearner/qu-ai-wei@qu-ai-wei',
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Future<void> ensureInitialized() async {}
+
+  @override
+  Future<SkillFetchPreviewResponse?> previewFetch(SkillFetchRequest req) async {
+    state = state.copyWith(busyHint: '正在拉取并执行静态安全审计...', clearError: true);
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    state = state.copyWith(clearBusyHint: true);
+    return SkillFetchPreviewResponse(
+      ok: true,
+      suggestedSlug: 'qu-ai-wei',
+      name: 'qu-ai-wei',
+      description: 'Rewrite and humanize Simplified Chinese.',
+      markdownBody: '# 去 AI 味',
+      origin: const SkillOrigin(
+        kind: kSkillSourceKindGitHub,
+        rawInput: 'lifelonglazylearner/qu-ai-wei@qu-ai-wei',
+        repoUrl: 'https://github.com/lifelonglazylearner/qu-ai-wei.git',
+        owner: 'lifelonglazylearner',
+        repo: 'qu-ai-wei',
+      ),
+      bundle: const SkillBundleMeta(
+        sha256: 'abc123',
+        fileCount: 1,
+        files: [SkillFileEntry(path: 'SKILL.md', size: 120)],
+      ),
+      audit: const SkillAuditSummary(riskLevel: kSkillAuditSeverityNone),
+    );
+  }
 }

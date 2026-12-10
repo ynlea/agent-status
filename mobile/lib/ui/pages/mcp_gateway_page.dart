@@ -520,6 +520,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
         : null;
 
     Widget buildListContent({double? availableHeight}) {
+      // 固定各槽位数量，避免 busyHint 显隐导致 ListView.builder 索引偏移并卸载当前子页
       final sections = <Widget>[
         QingyaDisconnectBanner(
           connected: connected,
@@ -528,10 +529,13 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
           onRetry: () => unawaited(_refreshCurrentDevice(selectedMachine)),
         ),
         // 手机端：页签分段条自然下沉至内容区顶部
-        if (!wide && segmentBar != null) ...[
-          segmentBar,
-          const SizedBox(height: 12),
-        ],
+        if (!wide && segmentBar != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: segmentBar,
+          )
+        else
+          const SizedBox.shrink(),
         if (mcpState.busyHint != null)
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -563,7 +567,9 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
                 ),
               ],
             ),
-          ),
+          )
+        else
+          const SizedBox.shrink(),
         if (mcpState.loading && !mcpState.initialized)
           const QingyaListSkeleton(itemCount: 4, showMetricsStrip: true)
         else

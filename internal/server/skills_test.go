@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net"
@@ -1233,6 +1234,56 @@ func TestLocateSkillDirInRepoNestedCategoryFallback(t *testing.T) {
 	}
 	if rel2 != "plugins/core/skills/review-v2" || !strings.HasSuffix(filepath.ToSlash(dir2), "/plugins/core/skills/review-v2") {
 		t.Fatalf("unexpected frontmatter match: dir=%q rel=%q", dir2, rel2)
+	}
+}
+
+func TestLocateSkillDirInRepoRootSkillFallback(t *testing.T) {
+	// 1. 单技能仓库将 SKILL.md 放在根目录，从 skills.sh 传入选择器（owner/repo@qu-ai-wei）应回落根目录。
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "SKILL.md"), []byte("---\nname: qu-ai-wei\ndescription: Root skill\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir, rel, _, err := locateSkillDirInRepo(root, "qu-ai-wei")
+	if err != nil {
+		t.Fatalf("locateSkillDirInRepo root single-skill fallback failed: %v", err)
+	}
+	if dir != realRoot || rel != "" {
+		t.Fatalf("expected root dir %q with empty rel, got dir=%q rel=%q", realRoot, dir, rel)
+	}
+
+	// 2. 即使根目录 SKILL.md 的 frontmatter name 与市场 slug 不同（如中文名），单技能根目录仍应匹配。
+	dirAlias, relAlias, _, err := locateSkillDirInRepo(root, "humanizer-zh")
+	if err != nil {
+		t.Fatalf("locateSkillDirInRepo root single-skill alias fallback failed: %v", err)
+	}
+	if dirAlias != realRoot || relAlias != "" {
+		t.Fatalf("expected root dir %q for alias selector, got dir=%q rel=%q", realRoot, dirAlias, relAlias)
+	}
+
+	// 3. 显式多段不存在子路径不应静默回落根目录。
+	if _, _, _, err := locateSkillDirInRepo(root, "nested/missing"); !errors.Is(err, errSkillMDNotFound) {
+		t.Fatalf("expected errSkillMDNotFound for explicit missing multi-segment subpath, got %v", err)
+	}
+
+	// 4. 根目录与子目录同时含 SKILL.md 时，仅当根目录 frontmatter name 匹配时回落根目录，否则不误匹配。
+	subDir := filepath.Join(root, "skills", "other-skill")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "SKILL.md"), []byte("---\nname: other-skill\ndescription: Sub skill\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirMixed, relMixed, _, err := locateSkillDirInRepo(root, "qu-ai-wei")
+	if err != nil || dirMixed != realRoot || relMixed != "" {
+		t.Fatalf("expected root frontmatter match in mixed repo, got dir=%q rel=%q err=%v", dirMixed, relMixed, err)
+	}
+	if _, _, _, err := locateSkillDirInRepo(root, "unrelated-skill"); !errors.Is(err, errSkillMDNotFound) {
+		t.Fatalf("expected errSkillMDNotFound for unmatched selector in mixed repo, got %v", err)
 	}
 }
 

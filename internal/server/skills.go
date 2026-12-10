@@ -1739,6 +1739,23 @@ func locateSkillDirInRepo(repoRoot, subpath string) (skillDir, resolvedSubpath s
 			if len(fmMatches) > 1 {
 				return "", "", fmMatches, nil
 			}
+
+			// 回退：单技能仓库将 SKILL.md 放在根目录（例如 skills.sh 传入 owner/repo@skill），
+			// 若根目录存在 SKILL.md 且 frontmatter name 匹配，或整个仓库仅有根目录这一个技能，则回落根目录。
+			if mdPath, hasRootMD := findSkillMDInDir(realRoot); hasRootMD {
+				rootMatched := len(foundRel) == 0
+				if !rootMatched {
+					if parsedMD, perr := skills.ParseSkillFile(mdPath); perr == nil && parsedMD != nil {
+						fmName := strings.TrimSpace(parsedMD.Frontmatter.Name)
+						if fmName != "" && (strings.EqualFold(fmName, trimmedSub) || (wantSlug != "" && slugifySkillName(fmName) == wantSlug)) {
+							rootMatched = true
+						}
+					}
+				}
+				if rootMatched {
+					return realRoot, "", nil, nil
+				}
+			}
 		}
 
 		return "", "", nil, fmt.Errorf("%w: subpath %q does not contain SKILL.md", errSkillMDNotFound, subpath)

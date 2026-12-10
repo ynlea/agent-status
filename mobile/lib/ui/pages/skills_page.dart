@@ -295,16 +295,20 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
     };
 
     final hPad = qingyaHorizontalPadding(context);
+    // 固定各槽位数量与顺序，避免 busyHint 显隐导致 ListView.builder 索引偏移、意外卸载子页并中断异步弹窗
     final sections = <Widget>[
       QingyaDisconnectBanner(
         connected: statusConnected,
         error: skillState.error,
         onRetry: () => unawaited(repo.refreshAll()),
       ),
-      if (!wide && segmentBar != null) ...[
-        segmentBar,
-        const SizedBox(height: 12),
-      ],
+      if (!wide && segmentBar != null)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: segmentBar,
+        )
+      else
+        const SizedBox.shrink(),
       if (skillState.busyHint != null)
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -336,7 +340,9 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
               ),
             ],
           ),
-        ),
+        )
+      else
+        const SizedBox.shrink(),
       if (skillState.loading && !skillState.initialized)
         const QingyaListSkeleton(itemCount: 4, showMetricsStrip: false)
       else

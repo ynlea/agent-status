@@ -128,6 +128,7 @@ Future<bool> previewAndReviewSkillInstall(
   final trimmed = input.trim();
   if (trimmed.isEmpty) return false;
   final repo = ref.read(skillRepositoryProvider.notifier);
+  final rootNav = Navigator.maybeOf(context, rootNavigator: true);
   final lower = trimmed.toLowerCase();
 
   onFetchingChanged?.call(true);
@@ -160,15 +161,20 @@ Future<bool> previewAndReviewSkillInstall(
   } finally {
     onFetchingChanged?.call(false);
   }
-  if (!context.mounted || preview == null) return false;
+  final dialogContext = context.mounted
+      ? context
+      : (rootNav != null && rootNav.mounted ? rootNav.context : null);
+  if (dialogContext == null || preview == null) return false;
   if (preview.availablePaths.isNotEmpty && preview.bundle.sha256.isEmpty) {
     final pickedPath =
-        await _showSkillSubpathPickerSheet(context, preview.availablePaths);
-    if (!context.mounted || pickedPath == null || pickedPath.trim().isEmpty) {
+        await _showSkillSubpathPickerSheet(dialogContext, preview.availablePaths);
+    if (!dialogContext.mounted ||
+        pickedPath == null ||
+        pickedPath.trim().isEmpty) {
       return false;
     }
     return previewAndReviewSkillInstall(
-      context,
+      dialogContext,
       ref,
       input: trimmed,
       sourceId: sourceId,
@@ -181,13 +187,13 @@ Future<bool> previewAndReviewSkillInstall(
   }
 
   final installed = await showSkillInstallReviewDialog(
-    context,
+    dialogContext,
     preview: preview,
     machines: machines,
     selectedMachine: selectedMachine,
   );
-  if (context.mounted && installed == true) {
-    ScaffoldMessenger.maybeOf(context)
+  if (dialogContext.mounted && installed == true) {
+    ScaffoldMessenger.maybeOf(dialogContext)
       ?..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text('已安装技能「${preview.name}」')));
     return true;
@@ -518,6 +524,7 @@ class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
         context,
         ref,
         input: item.installSpec,
+        subpath: item.subpath,
         machines: widget.machines,
         selectedMachine: widget.selectedMachine,
       );
@@ -922,6 +929,7 @@ class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
                   context,
                   ref,
                   input: item.installSpec,
+                  subpath: item.subpath,
                   machines: widget.machines,
                   selectedMachine: widget.selectedMachine,
                 ),
