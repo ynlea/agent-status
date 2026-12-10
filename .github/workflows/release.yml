@@ -420,8 +420,8 @@ jobs:
           printf '%s\n' "$MIRROR_SSH_KEY" > "$KEY_FILE"
           chmod 600 "$KEY_FILE"
           ssh-keyscan -p "$PORT" -H "$MIRROR_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null
-          SSH_OPTS=(-i "$KEY_FILE" -p "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes)
-          SCP_OPTS=(-i "$KEY_FILE" -P "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes)
+          SSH_OPTS=(-i "$KEY_FILE" -p "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=8 -o TCPKeepAlive=yes)
+          SCP_OPTS=(-i "$KEY_FILE" -P "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=8 -o TCPKeepAlive=yes)
 
           REMOTE_BASE="/home/${USER_NAME}/.local/share/agent-status"
           STAGE_DIR="${REMOTE_BASE}/releases/${TAG}.staging"
@@ -479,6 +479,7 @@ jobs:
                 url="${p}${url}"
               fi
               rm -f "$part"
+              echo "[try] ${name} (${p:-direct})" >&2
               if curl -fsSL --retry 2 --connect-timeout 10 --speed-time 20 --speed-limit 51200 --max-time 180 -o "$part" "$url" 2>/dev/null; then
                 local got
                 got="$(sha256sum "$part" | awk '{print $1}')"
