@@ -6,19 +6,21 @@
 #include <flutter/flutter_view_controller.h>
 #include <flutter/method_channel.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
+#include "island_window.h"
 #include "win32_window.h"
 
 class ToastNotifier;
 
-// A window that hosts a Flutter view and provides Win32 physical-pixel window
-// geometry control for the Dynamic Island across multi-monitor / mixed-DPI
-// setups.
+// Main application window hosting the Flutter view. Stays a standard
+// WS_OVERLAPPEDWINDOW throughout its entire lifetime so Windows DWM plays
+// native maximize, minimize, and taskbar animations without flicker, while an
+// independent layered IslandWindow handles the screen-top Dynamic Island.
 class FlutterWindow : public Win32Window {
  public:
-  // Creates a new FlutterWindow hosting a Flutter view running |project|.
   explicit FlutterWindow(const flutter::DartProject& project);
   virtual ~FlutterWindow();
 
@@ -34,6 +36,10 @@ class FlutterWindow : public Win32Window {
   void HandleGeometryMethodCall(
       const flutter::MethodCall<flutter::EncodableValue>& call,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void SetupIslandChannel();
+  void HandleIslandMethodCall(
+      const flutter::MethodCall<flutter::EncodableValue>& call,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void SetupUpdaterChannel();
   void HandleUpdaterMethodCall(
       const flutter::MethodCall<flutter::EncodableValue>& call,
@@ -44,76 +50,55 @@ class FlutterWindow : public Win32Window {
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void DrainToastActivations();
 
-  HMONITOR ResolveTargetMonitor(const std::wstring& preferred_device,
-                                bool prefer_saved_main,
-                                bool prefer_cursor);
+  void ApplyModernWindowChrome(HWND hwnd);
+  void SetThemeBackground(uint32_t argb, bool dark);
+  HMONITOR ResolveMainMonitor();
   bool CaptureMainBounds();
-  bool ApplyIslandPlacement(double logical_width, double logical_height,
-                            bool lock_monitor, bool ensure_visible);
-  bool RestoreMainBounds(double default_logical_w, double default_logical_h,
-                         double min_logical_w, double min_logical_h,
-                         bool from_island, bool* out_maximized);
-  bool PresentMainWindow(bool maximize, bool preserve_state);
-  bool UnminimizeWindow();
+  bool MinimizeMainWindow();
+  bool HideMainWindowToTray();
   bool SetMaximized(bool maximized);
+  bool PresentMainWindow(bool maximize, bool preserve_state);
   bool CenterOnActiveDisplay(double logical_width, double logical_height);
-  void ApplyIslandWindowStyle(HWND hwnd);
-  void RestoreMainWindowStyle(HWND hwnd);
-  void CenterIslandClientArea(HWND hwnd, const RECT& work, LONG phys_y);
-  void ApplyPhysicalBounds(HWND hwnd, HWND insert_after, const RECT& target,
-                           UINT extra_flags);
-  bool EnsureTaskbarProxyWindow();
-  bool SetTaskbarProxyVisible(bool visible);
-  void DestroyTaskbarProxyWindow();
-  void TriggerTaskbarProxyRestore();
-  static LRESULT CALLBACK TaskbarProxyWndProc(HWND hwnd, UINT message,
-                                              WPARAM wparam,
-                                              LPARAM lparam) noexcept;
 
-  // The project to run.
+  void NotifyMainBackgrounded(bool minimized);
+  void NotifyMainForegrounded();
+  void PostVisibilitySync(bool visible, bool minimized, bool maximized);
+  void PostMaximizedSync(bool maximized);
+
   flutter::DartProject project_;
-
-  // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
 
-  // Native window geometry channel for drift-free, mixed-DPI island placement.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       geometry_channel_;
-
-  // Native updater channel using ShellExecuteW for reliable UAC/installer launch.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      island_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       updater_channel_;
-
-  // Native Windows WinRT Toast notification channel & notifier.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       notification_channel_;
   std::unique_ptr<ToastNotifier> toast_notifier_;
+  std::unique_ptr<IslandWindow> island_window_;
 
-  // Island geometry state (protected against WM_DPICHANGED / SM_CXMIN clamping).
-  bool island_mode_ = false;
-  bool island_style_applied_ = false;
-  bool applying_native_bounds_ = false;
-  double island_logical_width_ = 0.0;
-  double island_logical_height_ = 0.0;
-  std::wstring island_monitor_device_;
+  // Main window background brush for zero-flash WM_ERASEBKGND during resize.
+  HBRUSH bg_brush_ = nullptr;
+  COLORREF bg_color_ = RGB(0xF6, 0xF5, 0xF2);
+  bool dark_theme_ = false;
 
-  // Last captured normal-mode physical bounds, Win32 style, and monitor device.
+  // Main window lifecycle & saved monitor/bounds tracking.
+  bool destroying_ = false;
+  bool main_shown_once_ = false;
+  bool main_backgrounded_ = false;
+  bool island_enabled_ = true;
+  bool last_reported_maximized_ = false;
   bool has_saved_main_rect_ = false;
-  bool has_saved_main_style_ = false;
-  bool has_saved_main_exstyle_ = false;
-  bool saved_had_appwindow_ = false;
   bool saved_main_maximized_ = false;
-  DWORD saved_main_style_ = 0;
   RECT saved_main_rect_{};
   std::wstring saved_main_monitor_device_;
 
-  // Minimized top-level Win32 proxy HWND that keeps Qingya's taskbar button
-  // alive when the main HWND morphs into the WS_EX_TOOLWINDOW Dynamic Island.
-  HWND taskbar_proxy_hwnd_ = nullptr;
-  bool taskbar_proxy_class_registered_ = false;
-  bool taskbar_proxy_visible_ = false;
-  bool updating_taskbar_proxy_ = false;
-  ULONGLONG taskbar_proxy_restore_tick_ = 0;
+  // Coalesced visibility notification payload for WM_APP dispatch.
+  bool pending_vis_visible_ = true;
+  bool pending_vis_minimized_ = false;
+  bool pending_vis_maximized_ = false;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

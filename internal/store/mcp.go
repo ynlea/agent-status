@@ -171,6 +171,7 @@ func ValidateAndNormalizeMCPUpstream(u apitypes.MCPUpstreamTemplate, forceScope 
 	u.Tools.Allow = cloneStringSlice(u.Tools.Allow)
 	u.Tools.Deny = cloneStringSlice(u.Tools.Deny)
 	u.Agents.Only = normalizeStringSliceLower(u.Agents.Only)
+	u.Agents.Deny = normalizeStringSliceLower(u.Agents.Deny)
 	if u.IdleSleepSec != nil {
 		v := *u.IdleSleepSec
 		u.IdleSleepSec = &v
@@ -838,6 +839,7 @@ func cloneMCPUpstreamTemplate(u apitypes.MCPUpstreamTemplate) apitypes.MCPUpstre
 	cp.Tools.Allow = cloneStringSlice(u.Tools.Allow)
 	cp.Tools.Deny = cloneStringSlice(u.Tools.Deny)
 	cp.Agents.Only = cloneStringSlice(u.Agents.Only)
+	cp.Agents.Deny = cloneStringSlice(u.Agents.Deny)
 	if u.IdleSleepSec != nil {
 		v := *u.IdleSleepSec
 		cp.IdleSleepSec = &v

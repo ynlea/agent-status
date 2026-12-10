@@ -7,8 +7,10 @@ import 'package:qingya/data/repo/usage_insight_repository.dart';
 import 'package:qingya/domain/models.dart';
 import 'package:qingya/theme/qingya_theme.dart';
 import 'package:qingya/ui/pages/usage_page.dart';
+import 'package:qingya/ui/widgets/usage_insight/usage_insight_charts.dart';
 import 'package:qingya/ui/widgets/usage_insight/usage_insight_drawer.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:syncfusion_flutter_charts/charts.dart';
 
 Widget _wrapDrawer({
   required UsageInsightRequest request,
@@ -586,6 +588,81 @@ void main() {
       final mTtftRect = tester.getRect(find.text('平均首字'));
       final mPeakRect = tester.getRect(find.text('峰值速度'));
       expect(mPeakRect.bottom - mTtftRect.top, lessThanOrEqualTo(92.0));
+    },
+  );
+
+  testWidgets(
+    'InsightMiniTrendChart recreates chart state across metric scale switches',
+    (tester) async {
+      final groups = <UsageBreakdownGroup>[
+        const UsageBreakdownGroup(
+          key: '2026-12-01',
+          metrics: UsageMetrics(
+            realUsage: 12000000,
+            estimatedCostUsd: 0.85,
+            avgTtftMs: 1120,
+            avgTps: 64.5,
+            eventCount: 12,
+            priced: true,
+          ),
+        ),
+        const UsageBreakdownGroup(
+          key: '2026-12-02',
+          metrics: UsageMetrics(
+            realUsage: 24500000,
+            estimatedCostUsd: 4.72,
+            avgTtftMs: 1480,
+            avgTps: 78.2,
+            eventCount: 24,
+            priced: true,
+          ),
+        ),
+        const UsageBreakdownGroup(
+          key: '2026-12-03',
+          metrics: UsageMetrics(
+            realUsage: 18200000,
+            estimatedCostUsd: 2.15,
+            avgTtftMs: 980,
+            avgTps: 71.0,
+            eventCount: 18,
+            priced: true,
+          ),
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: QingyaTheme.dark(),
+          home: Scaffold(
+            body: SizedBox(
+              width: 680,
+              height: 320,
+              child: InsightMiniTrendChart(
+                title: '按日消耗趋势',
+                groups: groups,
+                byHour: false,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final tokensKey =
+          tester.widget<SfCartesianChart>(find.byType(SfCartesianChart)).key;
+      expect(tokensKey, isNotNull);
+
+      for (final label in ['费用', '延时', '速度', '词元']) {
+        await tester.tap(find.text(label));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      }
+
+      await tester.tap(find.text('费用'));
+      await tester.pumpAndSettle();
+      final costKey =
+          tester.widget<SfCartesianChart>(find.byType(SfCartesianChart)).key;
+      expect(costKey, isNot(equals(tokensKey)));
     },
   );
 }

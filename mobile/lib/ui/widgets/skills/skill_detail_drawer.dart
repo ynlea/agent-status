@@ -343,11 +343,14 @@ class _SkillDetailDrawerState extends ConsumerState<SkillDetailDrawer> {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final state = ref.watch(skillRepositoryProvider);
-    final statusSnap = ref.watch(statusRepositoryProvider);
+    ref.watch(
+      statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
+    );
+    final statusMachines = ref.read(statusRepositoryProvider).machines;
     final skill = _resolveSkill(state);
     final desktopEdit = isSkillDesktopEditMode(context);
     final inDrawer = QingyaDrawerStack.maybeOf(context) != null;
-    final machines = collectKnownSkillMachines(state, statusSnap.machines);
+    final machines = collectKnownSkillMachines(state, statusMachines);
     final activeMachine = state.statusFor(widget.machineId) ??
         machines.where((m) => m.machineId == widget.machineId).firstOrNull ??
         machines.firstOrNull;

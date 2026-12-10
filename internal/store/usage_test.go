@@ -347,6 +347,137 @@ func TestUsageTZOffsetAndStackedAgentAndSession(t *testing.T) {
 	})
 }
 
+func TestUsageMultiDimTimeBreakdowns(t *testing.T) {
+	runCase := func(t *testing.T, st Store) {
+		t1 := time.Date(2026, 7, 19, 16, 30, 0, 0, time.UTC) // UTC+8 -> 2026-07-20T00
+		t2 := time.Date(2026, 7, 19, 17, 15, 0, 0, time.UTC) // UTC+8 -> 2026-07-20T01
+
+		_, _ = st.ApplyReport(apitypes.ReportRequest{
+			MachineID: "m1", MachineName: "Mac-Pro", Platform: "darwin", ReportedAt: t1,
+			Sessions: []apitypes.Session{{Agent: "claude", SessionID: "s1", Cwd: "/work/qingya", State: apitypes.StateWorking}},
+		})
+		_, _ = st.ApplyReport(apitypes.ReportRequest{
+			MachineID: "m2", MachineName: "Win-Desk", Platform: "windows", ReportedAt: t2,
+			Sessions: []apitypes.Session{{Agent: "codex", SessionID: "s2", Cwd: "D:\\proj\\agent-status", State: apitypes.StateWorking}},
+		})
+		acc, _ := st.ApplyUsageReport(apitypes.UsageReportRequest{
+			MachineID: "m1",
+			Events: []apitypes.UsageEvent{
+				{
+					DedupeKey: "dm1", Agent: "claude", Model: "claude-sonnet-4-5",
+					SessionID: "s1", Cwd: "/work/qingya", OccurredAt: t1,
+					InputTokens: 100, OutputTokens: 50, CacheHitTokens: 200,
+				},
+				{
+					DedupeKey: "dm2", Agent: "claude", Model: "gpt-5.2",
+					SessionID: "s1", Cwd: "/work/qingya", OccurredAt: t2,
+					InputTokens: 80, OutputTokens: 20,
+				},
+			},
+		})
+		acc2, _ := st.ApplyUsageReport(apitypes.UsageReportRequest{
+			MachineID: "m2",
+			Events: []apitypes.UsageEvent{
+				{
+					DedupeKey: "dm3", Agent: "codex", Model: "gpt-5.2",
+					SessionID: "s2", Cwd: "D:\\proj\\agent-status", OccurredAt: t2,
+					InputTokens: 300, OutputTokens: 40,
+				},
+			},
+		})
+		if acc != 2 || acc2 != 1 {
+			t.Fatalf("accepted=%d,%d want 2,1", acc, acc2)
+		}
+
+		from := t1.Add(-time.Hour)
+		to := t2.Add(time.Hour)
+
+		// 1) day_model & hour_model (UTC+8 hits SQLite hourly rollup fast path)
+		bdDayModel := st.UsageBreakdown(apitypes.UsageQuery{
+			From: from, To: to, GroupBy: "day_model", TZOffsetMin: 480,
+		})
+		if len(bdDayModel.Groups) != 2 ||
+			bdDayModel.Groups[0].Key != "2026-07-20|claude-sonnet-4-5" ||
+			bdDayModel.Groups[0].RealUsage != 350 ||
+			bdDayModel.Groups[1].Key != "2026-07-20|gpt-5.2" ||
+			bdDayModel.Groups[1].RealUsage != 440 {
+			t.Fatalf("day_model=%+v", bdDayModel.Groups)
+		}
+		bdHourModel := st.UsageBreakdown(apitypes.UsageQuery{
+			From: from, To: to, GroupBy: "hour_model", TZOffsetMin: 480,
+		})
+		if len(bdHourModel.Groups) != 2 ||
+			bdHourModel.Groups[0].Key != "2026-07-20T00|claude-sonnet-4-5" ||
+			bdHourModel.Groups[1].Key != "2026-07-20T01|gpt-5.2" {
+			t.Fatalf("hour_model=%+v", bdHourModel.Groups)
+		}
+
+		// 2) day_machine & hour_machine (must map machine_id -> machine_name)
+		bdDayMachine := st.UsageBreakdown(apitypes.UsageQuery{
+			From: from, To: to, GroupBy: "day_machine", TZOffsetMin: 480,
+		})
+		if len(bdDayMachine.Groups) != 2 ||
+			bdDayMachine.Groups[0].Key != "2026-07-20|Mac-Pro" ||
+			bdDayMachine.Groups[0].RealUsage != 450 ||
+			bdDayMachine.Groups[1].Key != "2026-07-20|Win-Desk" ||
+			bdDayMachine.Groups[1].RealUsage != 340 {
+			t.Fatalf("day_machine=%+v", bdDayMachine.Groups)
+		}
+		bdHourMachine := st.UsageBreakdown(apitypes.UsageQuery{
+			From: from, To: to, GroupBy: "hour_machine", TZOffsetMin: 480,
+		})
+		if len(bdHourMachine.Groups) != 3 ||
+			bdHourMachine.Groups[0].Key != "2026-07-20T00|Mac-Pro" ||
+			bdHourMachine.Groups[1].Key != "2026-07-20T01|Mac-Pro" ||
+			bdHourMachine.Groups[2].Key != "2026-07-20T01|Win-Desk" {
+			t.Fatalf("hour_machine=%+v", bdHourMachine.Groups)
+		}
+
+		// 3) day_project & hour_project (must preserve machineName\x1fcwd format)
+		bdDayProject := st.UsageBreakdown(apitypes.UsageQuery{
+			From: from, To: to, GroupBy: "day_project", TZOffsetMin: 480,
+		})
+		if len(bdDayProject.Groups) != 2 ||
+			bdDayProject.Groups[0].Key != "2026-07-20|Mac-Pro\x1f/work/qingya" ||
+			bdDayProject.Groups[0].RealUsage != 450 ||
+			bdDayProject.Groups[1].Key != "2026-07-20|Win-Desk\x1fD:\\proj\\agent-status" ||
+			bdDayProject.Groups[1].RealUsage != 340 {
+			t.Fatalf("day_project=%+v", bdDayProject.Groups)
+		}
+		bdHourProject := st.UsageBreakdown(apitypes.UsageQuery{
+			From: from, To: to, GroupBy: "hour_project", TZOffsetMin: 480,
+		})
+		if len(bdHourProject.Groups) != 3 ||
+			bdHourProject.Groups[0].Key != "2026-07-20T00|Mac-Pro\x1f/work/qingya" ||
+			bdHourProject.Groups[1].Key != "2026-07-20T01|Mac-Pro\x1f/work/qingya" ||
+			bdHourProject.Groups[2].Key != "2026-07-20T01|Win-Desk\x1fD:\\proj\\agent-status" {
+			t.Fatalf("hour_project=%+v", bdHourProject.Groups)
+		}
+
+		// 4) Non-hourly timezone offset (+330 / UTC+5:30) exercises SQLite detail fallback path
+		bdFallbackMachine := st.UsageBreakdown(apitypes.UsageQuery{
+			From: from, To: to, GroupBy: "day_machine", TZOffsetMin: 330,
+		})
+		if len(bdFallbackMachine.Groups) != 2 ||
+			bdFallbackMachine.Groups[0].Key != "2026-07-19|Mac-Pro" ||
+			bdFallbackMachine.Groups[1].Key != "2026-07-19|Win-Desk" {
+			t.Fatalf("fallback day_machine (+330)=%+v", bdFallbackMachine.Groups)
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		s, err := NewSQLite(filepath.Join(t.TempDir(), "multidim.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		runCase(t, s)
+	})
+	t.Run("memory", func(t *testing.T) {
+		runCase(t, NewMemory(50))
+	})
+}
+
 func TestListHistoryFiltered(t *testing.T) {
 	runCase := func(t *testing.T, st Store) {
 		now := time.Date(2026, 7, 20, 10, 0, 0, 0, time.UTC)

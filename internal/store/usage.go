@@ -255,7 +255,7 @@ func finalizeBreakdownFromCostMap(
 		out = append(out, row)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if groupBy == "day" || groupBy == "hour" || groupBy == "day_agent" || groupBy == "hour_agent" {
+		if isTimeBucketGroupBy(groupBy) {
 			return out[i].Key < out[j].Key
 		}
 		if out[i].RealUsage == out[j].RealUsage {
@@ -341,26 +341,59 @@ func groupKey(e apitypes.UsageEvent, groupBy string) string {
 	return groupKeyWithOffset(e, groupBy, 0)
 }
 
+func isTimeBucketGroupBy(groupBy string) bool {
+	switch groupBy {
+	case "day", "hour",
+		"day_agent", "hour_agent",
+		"day_model", "hour_model",
+		"day_project", "hour_project",
+		"day_machine", "hour_machine":
+		return true
+	default:
+		return false
+	}
+}
+
+func nonEmptyGroupPart(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "unknown"
+	}
+	return v
+}
+
 func groupKeyWithOffset(e apitypes.UsageEvent, groupBy string, tzOffsetMin int) string {
 	local := e.OccurredAt.UTC().Add(time.Duration(clampTZOffsetMin(tzOffsetMin)) * time.Minute)
 	switch strings.ToLower(groupBy) {
 	case "agent":
-		return e.Agent
+		return nonEmptyGroupPart(e.Agent)
 	case "machine":
-		return e.MachineID
+		return nonEmptyGroupPart(e.MachineID)
 	case "day":
 		return local.Format("2006-01-02")
 	case "hour":
 		return local.Format("2006-01-02T15")
 	case "day_agent":
-		return local.Format("2006-01-02") + "|" + e.Agent
+		return local.Format("2006-01-02") + "|" + nonEmptyGroupPart(e.Agent)
 	case "hour_agent":
-		return local.Format("2006-01-02T15") + "|" + e.Agent
+		return local.Format("2006-01-02T15") + "|" + nonEmptyGroupPart(e.Agent)
+	case "day_model":
+		return local.Format("2006-01-02") + "|" + nonEmptyGroupPart(e.Model)
+	case "hour_model":
+		return local.Format("2006-01-02T15") + "|" + nonEmptyGroupPart(e.Model)
+	case "day_machine":
+		return local.Format("2006-01-02") + "|" + nonEmptyGroupPart(e.MachineID)
+	case "hour_machine":
+		return local.Format("2006-01-02T15") + "|" + nonEmptyGroupPart(e.MachineID)
+	case "day_project":
+		return local.Format("2006-01-02") + "|" + projectGroupKey(e.MachineID, "", "", "", "")
+	case "hour_project":
+		return local.Format("2006-01-02T15") + "|" + projectGroupKey(e.MachineID, "", "", "", "")
 	case "project":
 		// Without session lookup; Memory overrides with cwd-aware key.
 		return projectGroupKey(e.MachineID, "", "", "", "")
 	default: // model
-		return e.Model
+		return nonEmptyGroupPart(e.Model)
 	}
 }
 
@@ -417,7 +450,7 @@ func finalizeBreakdown(lookup PriceLookup, q apitypes.UsageQuery, groupBy string
 	}
 	sort.Slice(out, func(i, j int) bool {
 		// time buckets keep chronological order for charts
-		if groupBy == "day" || groupBy == "hour" || groupBy == "day_agent" || groupBy == "hour_agent" {
+		if isTimeBucketGroupBy(groupBy) {
 			return out[i].Key < out[j].Key
 		}
 		if out[i].RealUsage == out[j].RealUsage {
@@ -470,9 +503,14 @@ func addEventToModelMap(byModel map[string]apitypes.UsageMetrics, e apitypes.Usa
 }
 
 func validateGroupBy(g string) string {
-	switch strings.ToLower(strings.TrimSpace(g)) {
-	case "agent", "model", "machine", "day", "hour", "project", "session", "day_agent", "hour_agent":
-		return strings.ToLower(g)
+	clean := strings.ToLower(strings.TrimSpace(g))
+	switch clean {
+	case "agent", "model", "machine", "day", "hour", "project", "session",
+		"day_agent", "hour_agent",
+		"day_model", "hour_model",
+		"day_project", "hour_project",
+		"day_machine", "hour_machine":
+		return clean
 	default:
 		return "model"
 	}

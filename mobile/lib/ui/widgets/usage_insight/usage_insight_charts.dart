@@ -88,6 +88,15 @@ class _InsightMiniTrendChartState extends State<InsightMiniTrendChart> {
     // 窄屏且指标项超过 2 个时将切换栏挪到标题下方，避免挤压标题。
     final toggleInBody = !isWideLayout(context) && options.length > 2;
 
+    // 按指标与时间窗重建图表状态，规避 Syncfusion SplineAreaSeries 复用同列表数据源时残留旧量级贝塞尔控制点的问题。
+    final chartKey = ValueKey<Object>((
+      _metric,
+      widget.byHour,
+      widget.groups.length,
+      widget.groups.isEmpty ? '' : widget.groups.first.key,
+      widget.groups.isEmpty ? '' : widget.groups.last.key,
+    ));
+
     final chartBody = widget.groups.isEmpty
         ? SizedBox(
             height: 120,
@@ -101,6 +110,7 @@ class _InsightMiniTrendChartState extends State<InsightMiniTrendChart> {
         : SizedBox(
             height: 178,
             child: SfCartesianChart(
+              key: chartKey,
               margin: const EdgeInsets.only(top: 6, right: 6),
               plotAreaBorderWidth: 0,
               primaryXAxis: CategoryAxis(
@@ -114,6 +124,7 @@ class _InsightMiniTrendChartState extends State<InsightMiniTrendChart> {
                 ),
               ),
               primaryYAxis: NumericAxis(
+                minimum: 0,
                 majorGridLines: MajorGridLines(
                   color: c.hairline,
                   width: 0.7,
@@ -179,6 +190,7 @@ class _InsightMiniTrendChartState extends State<InsightMiniTrendChart> {
                   color: color.withValues(alpha: 0.16),
                   borderColor: color,
                   borderWidth: 2,
+                  borderDrawMode: BorderDrawMode.top,
                   splineType: SplineType.monotonic,
                   markerSettings: MarkerSettings(
                     isVisible: widget.groups.length <= 16,
@@ -515,6 +527,13 @@ class _InsightDualCompareChartState extends State<InsightDualCompareChart> {
             SizedBox(
               height: 176,
               child: SfCartesianChart(
+                key: ValueKey<Object>((
+                  _byCost,
+                  widget.byHour,
+                  pts.length,
+                  pts.first.label,
+                  pts.last.label,
+                )),
                 margin: const EdgeInsets.only(top: 4, right: 6),
                 plotAreaBorderWidth: 0,
                 primaryXAxis: CategoryAxis(
@@ -528,6 +547,7 @@ class _InsightDualCompareChartState extends State<InsightDualCompareChart> {
                   ),
                 ),
                 primaryYAxis: NumericAxis(
+                  minimum: 0,
                   majorGridLines: MajorGridLines(
                     color: c.hairline,
                     width: 0.7,
@@ -610,6 +630,7 @@ class _InsightDualCompareChartState extends State<InsightDualCompareChart> {
                     color: c.primary.withValues(alpha: 0.14),
                     borderColor: c.primary,
                     borderWidth: 2,
+                    borderDrawMode: BorderDrawMode.top,
                     splineType: SplineType.monotonic,
                     animationDuration: 360,
                   ),

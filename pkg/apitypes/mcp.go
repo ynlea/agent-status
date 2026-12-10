@@ -317,9 +317,11 @@ type MCPToolFilterRules struct {
 	Deny  []string `json:"deny,omitempty"`
 }
 
-// MCPAgentVisibilityRules 控制哪些客户端/代理可见该上游服务；Only 为空表示对全部客户端可见。
+// MCPAgentVisibilityRules 控制哪些客户端/代理可见该上游服务；
+// Only 非空时仅允许列表内的代理可见，Deny 中的代理始终屏蔽（Deny 优先于 Only）。
 type MCPAgentVisibilityRules struct {
 	Only []string `json:"only,omitempty"`
+	Deny []string `json:"deny,omitempty"`
 }
 
 // MCPManagedProcessConfig 描述本地脚本/二进制托管进程生命周期配置（无 Docker）。

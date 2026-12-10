@@ -313,7 +313,7 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '管理编码代理',
+        title: '打开 Agent代理',
         icon: Icons.cable_outlined,
         onSelect: () => closeAnd(() {
           navigateToAgents(navCtx, ref);
@@ -321,7 +321,7 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '管理工作区项目',
+        title: '打开项目覆写',
         icon: Icons.folder_outlined,
         onSelect: () => closeAnd(() {
           navigateToProjects(navCtx, ref);
@@ -337,7 +337,7 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '管理网关工具服务',
+        title: '打开 MCP管理',
         icon: Icons.extension_outlined,
         onSelect: () => closeAnd(() {
           navigateToMcpGateway(navCtx, ref, tabIndex: kMcpTabServices);
@@ -353,7 +353,7 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '打开技能库',
+        title: '打开 SKILL管理',
         icon: Icons.auto_awesome_outlined,
         onSelect: () => closeAnd(() {
           navigateToSkills(navCtx, ref, tabIndex: kSkillTabLibrary);
@@ -361,7 +361,7 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '发现与安装技能',
+        title: '打开 SKILL市场',
         icon: Icons.explore_outlined,
         onSelect: () => closeAnd(() {
           navigateToSkills(navCtx, ref, tabIndex: kSkillTabDiscover);

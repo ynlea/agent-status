@@ -218,11 +218,20 @@ func TestTokensAuthFallbackAndClientAliases(t *testing.T) {
 		}
 	}
 
-	if !IsVisibleToAgent([]string{"claude-code"}, "Claude Code") {
+	if !IsVisibleToAgent(apitypes.MCPAgentVisibilityRules{Only: []string{"claude-code"}}, "Claude Code") {
 		t.Fatal("expected claude-code visible via alias")
 	}
-	if IsVisibleToAgent([]string{"claude-code"}, "unknown") {
+	if IsVisibleToAgent(apitypes.MCPAgentVisibilityRules{Only: []string{"claude-code"}}, "unknown") {
 		t.Fatal("expected unknown client blocked when agents.only is set")
+	}
+	if IsVisibleToAgent(apitypes.MCPAgentVisibilityRules{Deny: []string{"antigravity"}}, "agy") {
+		t.Fatal("expected denied client blocked via alias")
+	}
+	if !IsVisibleToAgent(apitypes.MCPAgentVisibilityRules{Deny: []string{"antigravity"}}, "codex") {
+		t.Fatal("expected non-denied client visible when only deny is set")
+	}
+	if IsVisibleToAgent(apitypes.MCPAgentVisibilityRules{Only: []string{"antigravity", "codex"}, Deny: []string{"antigravity"}}, "antigravity") {
+		t.Fatal("expected deny to override only")
 	}
 	if got := ResolveClientVisibilityID("", "agy", "default", "Cursor"); got != "antigravity" {
 		t.Fatalf("ResolveClientVisibilityID priority wrong: %q", got)

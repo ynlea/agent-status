@@ -936,7 +936,9 @@ class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
             children: [
               for (var i = 0; i < items.length; i++) ...[
                 if (i > 0) const SizedBox(height: 10),
-                buildCard(items[i], i, expandHeight: false),
+                RepaintBoundary(
+                  child: buildCard(items[i], i, expandHeight: false),
+                ),
               ],
             ],
           );
@@ -948,23 +950,25 @@ class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
           children: [
             for (var r = 0; r < rowCount; r++) ...[
               if (r > 0) const SizedBox(height: 12),
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (var col = 0; col < cols; col++) ...[
-                      if (col > 0) const SizedBox(width: 12),
-                      Expanded(
-                        child: r * cols + col < items.length
-                            ? buildCard(
-                                items[r * cols + col],
-                                r * cols + col,
-                                expandHeight: true,
-                              )
-                            : const SizedBox.shrink(),
-                      ),
+              RepaintBoundary(
+                child: IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var col = 0; col < cols; col++) ...[
+                        if (col > 0) const SizedBox(width: 12),
+                        Expanded(
+                          child: r * cols + col < items.length
+                              ? buildCard(
+                                  items[r * cols + col],
+                                  r * cols + col,
+                                  expandHeight: true,
+                                )
+                              : const SizedBox.shrink(),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
             ],

@@ -7,7 +7,7 @@ import '../../data/desktop/desktop_platform.dart';
 import '../../data/desktop/window_controller.dart';
 import '../../theme/qingya_theme.dart';
 
-/// 极简无重复自定义标题栏：仅保留无边框拖拽区与右侧系统窗口按钮，不再与侧边栏重复展示品牌名。
+/// 极简自定义标题栏：保留无边框拖拽区与右侧系统窗口按钮，最大化与最小化均走 Win32 原生动画。
 class DesktopTitleBar extends StatefulWidget {
   const DesktopTitleBar({super.key});
 
@@ -19,12 +19,18 @@ class DesktopTitleBar extends StatefulWidget {
 
 class _DesktopTitleBarState extends State<DesktopTitleBar> with WindowListener {
   bool _maximized = false;
+  StreamSubscription<bool>? _maxSub;
 
   @override
   void initState() {
     super.initState();
     if (isQingyaDesktop) {
       windowManager.addListener(this);
+      _maxSub = QingyaWindowController.instance.maximizedStream.listen((m) {
+        if (mounted && _maximized != m) {
+          setState(() => _maximized = m);
+        }
+      });
       unawaited(_syncMax());
     }
   }
@@ -33,6 +39,7 @@ class _DesktopTitleBarState extends State<DesktopTitleBar> with WindowListener {
   void dispose() {
     if (isQingyaDesktop) {
       windowManager.removeListener(this);
+      unawaited(_maxSub?.cancel() ?? Future.value());
     }
     super.dispose();
   }
@@ -40,18 +47,22 @@ class _DesktopTitleBarState extends State<DesktopTitleBar> with WindowListener {
   Future<void> _syncMax() async {
     try {
       final m = await QingyaWindowController.instance.isMaximized();
-      if (mounted) setState(() => _maximized = m);
+      if (mounted && _maximized != m) setState(() => _maximized = m);
     } catch (_) {}
   }
 
   @override
-  void onWindowMaximize() => _syncMax();
+  void onWindowMaximize() {
+    if (mounted && !_maximized) setState(() => _maximized = true);
+  }
 
   @override
-  void onWindowUnmaximize() => _syncMax();
+  void onWindowUnmaximize() {
+    if (mounted && _maximized) setState(() => _maximized = false);
+  }
 
   @override
-  void onWindowRestore() => _syncMax();
+  void onWindowRestore() => unawaited(_syncMax());
 
   @override
   Widget build(BuildContext context) {
@@ -75,9 +86,8 @@ class _DesktopTitleBarState extends State<DesktopTitleBar> with WindowListener {
                 onPanStart: (_) {
                   unawaited(windowManager.startDragging());
                 },
-                onDoubleTap: () async {
-                  await QingyaWindowController.instance.toggleMaximize();
-                  await _syncMax();
+                onDoubleTap: () {
+                  unawaited(QingyaWindowController.instance.toggleMaximize());
                 },
                 child: const SizedBox.expand(),
               ),
@@ -85,16 +95,14 @@ class _DesktopTitleBarState extends State<DesktopTitleBar> with WindowListener {
             _CaptionButton(
               icon: Icons.remove_rounded,
               onTap: () =>
-                  QingyaWindowController.instance.requestHideToBackground(),
+                  unawaited(QingyaWindowController.instance.minimizeMain()),
             ),
             _CaptionButton(
               icon: _maximized
                   ? Icons.fullscreen_exit_rounded
                   : Icons.crop_square_rounded,
-              onTap: () async {
-                await QingyaWindowController.instance.toggleMaximize();
-                await _syncMax();
-              },
+              onTap: () =>
+                  unawaited(QingyaWindowController.instance.toggleMaximize()),
             ),
             _CaptionButton(
               icon: Icons.close_rounded,

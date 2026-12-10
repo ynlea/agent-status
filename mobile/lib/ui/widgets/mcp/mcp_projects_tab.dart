@@ -445,7 +445,7 @@ class _ProjectSummaryCardGrid extends StatelessWidget {
             children: [
               for (var i = 0; i < projects.length; i++) ...[
                 if (i > 0) const SizedBox(height: 10),
-                buildCard(projects[i], i),
+                RepaintBoundary(child: buildCard(projects[i], i)),
               ],
             ],
           );
@@ -456,26 +456,31 @@ class _ProjectSummaryCardGrid extends StatelessWidget {
           children: [
             for (var r = 0; r < rowCount; r++) ...[
               if (r > 0) const SizedBox(height: 12),
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (var col = 0; col < cols; col++) ...[
-                      if (col > 0) const SizedBox(width: 12),
-                      Expanded(
-                        child: () {
-                          final idx = r * cols + col;
-                          if (idx < projects.length) {
-                            return buildCard(projects[idx], idx);
-                          }
-                          if (idx == projects.length && onAddProject != null) {
-                            return _AddProjectGhostCard(onTap: onAddProject!);
-                          }
-                          return const SizedBox.shrink();
-                        }(),
-                      ),
+              RepaintBoundary(
+                child: IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var col = 0; col < cols; col++) ...[
+                        if (col > 0) const SizedBox(width: 12),
+                        Expanded(
+                          child: () {
+                            final idx = r * cols + col;
+                            if (idx < projects.length) {
+                              return buildCard(projects[idx], idx);
+                            }
+                            if (idx == projects.length &&
+                                onAddProject != null) {
+                              return _AddProjectGhostCard(
+                                onTap: onAddProject!,
+                              );
+                            }
+                            return const SizedBox.shrink();
+                          }(),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
             ],

@@ -22,6 +22,7 @@ import '../shell/responsive_layout.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/skeleton.dart';
+import '../widgets/common/smooth_scroll.dart';
 import '../widgets/common/sprout_art.dart';
 import '../widgets/common/sprout_living_stage.dart';
 
@@ -48,6 +49,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
 
   late final AnimationController _sealStampCtrl;
   late final SproutGardenNotifier _sproutRepo;
+  late final QingyaScrollController _scrollCtrl = QingyaScrollController();
 
   @override
   void initState() {
@@ -71,6 +73,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
     if (!widget.managedByShell) {
       _sproutRepo.setPageVisible(false);
     }
+    _scrollCtrl.dispose();
     _sealStampCtrl.dispose();
     super.dispose();
   }
@@ -411,38 +414,33 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                   final rightColW =
                       splitDesktop ? (bodyW - colGap) * 13 / 24 : bodyW;
 
-                  return ListView(
-                    padding: EdgeInsets.fromLTRB(
-                      horizontalPad,
-                      16,
-                      horizontalPad,
-                      wide ? 32 : 40,
-                    ),
-                    children: [
-                      if (splitDesktop) ...[
-                        _GreenhousePulseBar(
-                          garden: garden,
-                          live: live,
-                        ),
-                        const SizedBox(height: 12),
-                        IntrinsicHeight(
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Expanded(
-                                flex: 11,
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    _buildHeroStageCard(
+                  final sections = <Widget>[
+                    if (splitDesktop) ...[
+                      _GreenhousePulseBar(
+                        garden: garden,
+                        live: live,
+                      ),
+                      const SizedBox(height: 12),
+                      IntrinsicHeight(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Expanded(
+                              flex: 11,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  RepaintBoundary(
+                                    child: _buildHeroStageCard(
                                       context,
                                       garden,
                                       live,
                                       innerWidth: leftColW - 36,
                                     ),
-                                    const SizedBox(height: 14),
-                                    Expanded(
+                                  ),
+                                  const SizedBox(height: 14),
+                                  Expanded(
+                                    child: RepaintBoundary(
                                       child: _buildShowcaseShelfCard(
                                         context,
                                         garden,
@@ -450,66 +448,83 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                                         stretchHeight: true,
                                       ),
                                     ),
-                                  ],
-                                ),
+                                  ),
+                                ],
                               ),
-                              SizedBox(width: colGap),
-                              Expanded(
-                                flex: 13,
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    _buildSummaryCard(
+                            ),
+                            SizedBox(width: colGap),
+                            Expanded(
+                              flex: 13,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  RepaintBoundary(
+                                    child: _buildSummaryCard(
                                       context,
                                       garden,
                                       innerWidth: rightColW - 32,
                                     ),
-                                    const SizedBox(height: 14),
-                                    _buildCalendarCard(
+                                  ),
+                                  const SizedBox(height: 14),
+                                  RepaintBoundary(
+                                    child: _buildCalendarCard(
                                       context,
                                       garden,
                                       months,
                                       activeMonth,
                                       compactCells: false,
                                     ),
-                                  ],
-                                ),
+                                  ),
+                                ],
                               ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
-                      ] else ...[
-                        _buildHeroStageCard(
-                          context,
-                          garden,
-                          live,
-                          innerWidth: bodyW - 36,
-                        ),
-                        const SizedBox(height: 14),
-                        _buildShowcaseShelfCard(
-                          context,
-                          garden,
-                          innerWidth: bodyW - 36,
-                        ),
-                        const SizedBox(height: 14),
-                        _buildSummaryCard(
-                          context,
-                          garden,
-                          innerWidth: bodyW - 32,
-                        ),
-                        const SizedBox(height: 14),
-                        _buildCalendarCard(
-                          context,
-                          garden,
-                          months,
-                          activeMonth,
-                          compactCells: availW < 520,
-                        ),
-                      ],
-                      const SizedBox(height: 20),
-                      _buildCollectionSection(context, garden),
+                      ),
+                    ] else ...[
+                      _buildHeroStageCard(
+                        context,
+                        garden,
+                        live,
+                        innerWidth: bodyW - 36,
+                      ),
+                      const SizedBox(height: 14),
+                      _buildShowcaseShelfCard(
+                        context,
+                        garden,
+                        innerWidth: bodyW - 36,
+                      ),
+                      const SizedBox(height: 14),
+                      _buildSummaryCard(
+                        context,
+                        garden,
+                        innerWidth: bodyW - 32,
+                      ),
+                      const SizedBox(height: 14),
+                      _buildCalendarCard(
+                        context,
+                        garden,
+                        months,
+                        activeMonth,
+                        compactCells: availW < 520,
+                      ),
                     ],
+                    const SizedBox(height: 20),
+                    _buildCollectionSection(context, garden),
+                  ];
+
+                  return ListView.builder(
+                    controller: _scrollCtrl,
+                    physics: qingyaScrollPhysics(alwaysScrollable: true),
+                    cacheExtent: kQingyaScrollCacheExtent,
+                    padding: EdgeInsets.fromLTRB(
+                      horizontalPad,
+                      16,
+                      horizontalPad,
+                      wide ? 32 : 40,
+                    ),
+                    itemCount: sections.length,
+                    itemBuilder: (context, index) => sections[index],
                   );
                 }
 

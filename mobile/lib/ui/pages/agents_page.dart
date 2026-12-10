@@ -11,6 +11,7 @@ import '../../data/repo/mcp_repository.dart';
 import '../../data/repo/skill_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../domain/mcp_models.dart';
+import '../../domain/mcp_service_catalog.dart';
 import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
@@ -25,6 +26,7 @@ import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/mcp/mcp_client_dialogs.dart';
 import '../widgets/mcp/mcp_common_widgets.dart';
+import '../widgets/skills/skill_common_widgets.dart';
 import '../widgets/skills/skills_agents_tab.dart';
 import '../widgets/workspace/workspace_navigation.dart';
 
@@ -298,14 +300,20 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
     final desktopEdit = isMcpDesktopEditMode(context);
     final conn = ref.watch(activeConnectionProvider);
     final isLocalMode = conn.isLocalMode;
-    final statusSnap = ref.watch(statusRepositoryProvider);
+    final statusConnected = ref.watch(
+      statusRepositoryProvider.select((s) => s.connected),
+    );
+    ref.watch(
+      statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
+    );
+    final statusMachines = ref.read(statusRepositoryProvider).machines;
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     final skillState = ref.watch(skillRepositoryProvider);
     final selectedMcpId = ref.watch(mcpSelectedMachineIdProvider);
     final selectedSkillId = ref.watch(skillSelectedMachineIdProvider);
 
     final machines = collectWorkspaceMachines(
-      statusMachines: statusSnap.machines,
+      statusMachines: statusMachines,
       mcpState: mcpState,
       skillState: skillState,
     );
@@ -409,193 +417,247 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
           )
         : null;
 
-    final listContent = SingleChildScrollView(
-      controller: _scrollCtrl,
-      physics: qingyaScrollPhysics(alwaysScrollable: true),
-      padding: EdgeInsets.fromLTRB(
-        qingyaHorizontalPadding(context),
-        wide ? 16 : 12,
-        qingyaHorizontalPadding(context),
-        wide ? 40 : MediaQuery.paddingOf(context).bottom + 32,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          QingyaDisconnectBanner(
-            connected: statusSnap.connected,
-            error: mcpState.error ?? skillState.error,
-            connection: conn,
-            onRetry: () => unawaited(_refreshAll(selected)),
-          ),
-          if (!desktopEdit) ...[
-            const QingyaDesktopOnlyHintCard(
-              compact: true,
-              title: '代理开关与配置请在桌面端操作',
-              message: '手机端可浏览已添加代理的接入与同步状态；添加代理、开关网关与技能同步请在桌面端操作。',
-            ),
-            const SizedBox(height: 12),
-          ],
-          if (busyHint != null) ...[
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              margin: const EdgeInsets.only(bottom: 12),
-              decoration: BoxDecoration(
-                color: c.surfaceSubtle,
-                borderRadius: BorderRadius.circular(QingyaRadius.md),
-                border: Border.all(color: c.hairline),
-              ),
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: c.textSecondary,
-                    ),
+    final hPad = qingyaHorizontalPadding(context);
+    final bottomPad = wide ? 40.0 : MediaQuery.paddingOf(context).bottom + 32.0;
+    final showAddGhostCard = desktopEdit &&
+        (selected?.online == true) &&
+        !busy &&
+        _filter == _AgentQuickFilter.all;
+    final totalAgentSlots = filteredEntries.length + (showAddGhostCard ? 1 : 0);
+
+    final listContent = LayoutBuilder(
+      builder: (context, constraints) {
+        final maxW = (constraints.maxWidth - hPad * 2)
+            .clamp(0.0, kQingyaFluidMaxWidth);
+        final cols = maxW >= 1880
+            ? 5
+            : (maxW >= 1360 ? 4 : (maxW >= 960 ? 3 : (maxW >= 600 ? 2 : 1)));
+        final colWidth = (maxW - (cols - 1) * 14.0) / cols;
+        final sideBySideSlots = colWidth >= 260;
+        final rowCount = cols == 1
+            ? totalAgentSlots
+            : (totalAgentSlots + cols - 1) ~/ cols;
+
+        Widget buildAgentSlot(int index) {
+          if (selected == null) return const SizedBox.shrink();
+          if (index < filteredEntries.length) {
+            final entry = filteredEntries[index];
+            return QingyaEntrance(
+              key: ValueKey('agent-card-${entry.clientId}'),
+              index: index,
+              child: _UnifiedAgentCard(
+                entry: entry,
+                desktopEdit: desktopEdit,
+                machineOnline: selected.online,
+                sideBySideSlots: sideBySideSlots,
+                togglingMcp: _togglingMcpIds.contains(entry.clientId),
+                togglingSkill: _togglingSkillIds.contains(entry.clientId),
+                onOpenDetail: () => unawaited(
+                  _openAgentDetailDrawer(
+                    machine: selected,
+                    entry: entry,
+                    tokens: tokens,
+                    defaultServerKey: defaultServerKey,
+                    currentVisibleIds: currentVisibleIds,
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      busyHint,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                        color: c.textSecondary,
+                ),
+                onToggleMcp: (v) => unawaited(
+                  _toggleMcpCapability(
+                    machine: selected,
+                    entry: entry,
+                    enable: v,
+                    defaultServerKey: defaultServerKey,
+                    currentVisibleIds: currentVisibleIds,
+                  ),
+                ),
+                onToggleSkill: (v) => unawaited(
+                  _toggleSkillCapability(
+                    machine: selected,
+                    entry: entry,
+                    enable: v,
+                    currentVisibleIds: currentVisibleIds,
+                  ),
+                ),
+              ),
+            );
+          }
+          if (showAddGhostCard && index == filteredEntries.length) {
+            return QingyaEntrance(
+              key: const ValueKey('agent-card-add-ghost'),
+              index: index,
+              child: _AddAgentGhostCard(
+                onTap: () => unawaited(
+                  showAddWorkspaceAgentSheet(
+                    context,
+                    machineId: selected.machineId,
+                    machineName: selected.displayName,
+                    machineOnline: selected.online,
+                    tokens: tokens,
+                    defaultServerKey: defaultServerKey,
+                    currentVisibleIds: currentVisibleIds,
+                  ),
+                ),
+              ),
+            );
+          }
+          return const SizedBox.shrink();
+        }
+
+        return CustomScrollView(
+          controller: _scrollCtrl,
+          physics: qingyaScrollPhysics(alwaysScrollable: true),
+          cacheExtent: kQingyaScrollCacheExtent,
+          slivers: [
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(hPad, wide ? 16 : 12, hPad, 0),
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    QingyaDisconnectBanner(
+                      connected: statusConnected,
+                      error: mcpState.error ?? skillState.error,
+                      connection: conn,
+                      onRetry: () => unawaited(_refreshAll(selected)),
+                    ),
+                    if (!desktopEdit) ...[
+                      const QingyaDesktopOnlyHintCard(
+                        compact: true,
+                        title: '代理开关与配置请在桌面端操作',
+                        message:
+                            '手机端可浏览已添加代理的接入与同步状态；添加代理、开关网关与技能同步请在桌面端操作。',
                       ),
-                    ),
-                  ),
-                ],
+                      const SizedBox(height: 12),
+                    ],
+                    if (busyHint != null) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        margin: const EdgeInsets.only(bottom: 12),
+                        decoration: BoxDecoration(
+                          color: c.surfaceSubtle,
+                          borderRadius: BorderRadius.circular(QingyaRadius.md),
+                          border: Border.all(color: c.hairline),
+                        ),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: c.textSecondary,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                busyHint,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: c.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    if (!loading && selected != null) ...[
+                      _WorkspacePulseBar(
+                        online: selected.online,
+                        wide: wide,
+                        desktopEdit: desktopEdit,
+                        busy: busy,
+                        totalAgents: entries.length,
+                        liveAgents: liveAgentCount,
+                        mcpConfiguredCount: mcpConfiguredCount,
+                        totalSyncedSkills: totalSyncedSkills,
+                        filter: _filter,
+                        onFilterChanged: (next) =>
+                            setState(() => _filter = next),
+                        onOpenRules: () =>
+                            unawaited(showMcpAgentRulesSheet(context)),
+                        onOpenSnapshots: () => unawaited(
+                          showWorkspaceSnapshotsSheet(
+                            context,
+                            machineId: selected.machineId,
+                            machineName: selected.displayName,
+                          ),
+                        ),
+                        onAddAgent: () => unawaited(
+                          showAddWorkspaceAgentSheet(
+                            context,
+                            machineId: selected.machineId,
+                            machineName: selected.displayName,
+                            machineOnline: selected.online,
+                            tokens: tokens,
+                            defaultServerKey: defaultServerKey,
+                            currentVisibleIds: currentVisibleIds,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                  ],
+                ),
               ),
             ),
-          ],
-          QingyaFadeThroughSwitcher(
-            child: loading
-                ? const KeyedSubtree(
+            if (loading)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
+                sliver: const SliverToBoxAdapter(
+                  child: KeyedSubtree(
                     key: ValueKey('agents-loading'),
                     child: QingyaListSkeleton(
                       itemCount: 4,
                       showMetricsStrip: false,
                     ),
-                  )
-                : selected == null
-                    ? KeyedSubtree(
-                        key: const ValueKey('agents-no-device'),
-                        child: DashboardCard(
-                          child: EmptyState(
-                            compact: true,
-                            icon: isLocalMode
-                                ? Icons.computer_outlined
-                                : Icons.devices_other_rounded,
-                            title: isLocalMode ? '正在等待本机服务就绪' : '暂无可管理设备',
-                            subtitle: isLocalMode
-                                ? '本机服务启动后即可添加并管理编码代理。'
-                                : '请先在设备页连接电脑后再管理编码代理。',
-                          ),
-                        ),
-                      )
-                    : Column(
-                        key: ValueKey(
-                          'agents-content-${selected.machineId}-${entries.isEmpty}',
-                        ),
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          // 无框轻芽工作区脉冲栏：左侧聚合脉冲指标，右侧按需筛选与路由规则入口。
-                          _WorkspacePulseBar(
-                            online: selected.online,
-                            wide: wide,
-                            desktopEdit: desktopEdit,
-                            busy: busy,
-                            totalAgents: entries.length,
-                            liveAgents: liveAgentCount,
-                            mcpConfiguredCount: mcpConfiguredCount,
-                            totalSyncedSkills: totalSyncedSkills,
-                            filter: _filter,
-                            onFilterChanged: (next) =>
-                                setState(() => _filter = next),
-                            onOpenRules: () =>
-                                unawaited(showMcpAgentRulesSheet(context)),
-                            onOpenSnapshots: () => unawaited(
-                              showWorkspaceSnapshotsSheet(
-                                context,
-                                machineId: selected.machineId,
-                                machineName: selected.displayName,
-                              ),
-                            ),
-                            onAddAgent: () => unawaited(
-                              showAddWorkspaceAgentSheet(
-                                context,
-                                machineId: selected.machineId,
-                                machineName: selected.displayName,
-                                machineOnline: selected.online,
-                                tokens: tokens,
-                                defaultServerKey: defaultServerKey,
-                                currentVisibleIds: currentVisibleIds,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          if (entries.isEmpty)
-                            DashboardCard(
-                              child: EmptyState(
-                                compact: true,
-                                icon: Icons.add_circle_outline_rounded,
-                                title: '尚未添加要管理的代理',
-                                subtitle:
-                                    '点击「添加代理」扫描本机已安装的编码代理，添加后可随时独立开关网关接入与技能同步。',
-                                action: (desktopEdit && selected.online)
-                                    ? McpSoftActionButton(
-                                        label: '添加代理',
-                                        icon: Icons.add_rounded,
-                                        primary: true,
-                                        compact: true,
-                                        onTap: () => unawaited(
-                                          showAddWorkspaceAgentSheet(
-                                            context,
-                                            machineId: selected.machineId,
-                                            machineName: selected.displayName,
-                                            machineOnline: selected.online,
-                                            tokens: tokens,
-                                            defaultServerKey: defaultServerKey,
-                                            currentVisibleIds:
-                                                currentVisibleIds,
-                                          ),
-                                        ),
-                                      )
-                                    : null,
-                              ),
-                            )
-                          else if (filteredEntries.isEmpty)
-                            DashboardCard(
-                              child: EmptyState(
-                                compact: true,
-                                icon: Icons.filter_list_off_rounded,
-                                title: _filter == _AgentQuickFilter.live
-                                    ? '当前没有在线连接的代理'
-                                    : '当前没有已同步技能的代理',
-                                subtitle: '切换筛选查看全部工作区代理，或进入卡片详情配置同步。',
-                                action: McpSoftActionButton(
-                                  label: '查看全部',
-                                  icon: Icons.grid_view_rounded,
-                                  compact: true,
-                                  onTap: () => setState(
-                                    () => _filter = _AgentQuickFilter.all,
-                                  ),
-                                ),
-                              ),
-                            )
-                          else
-                            _UnifiedAgentCardGrid(
-                              entries: filteredEntries,
-                              desktopEdit: desktopEdit,
-                              machineOnline: selected.online,
-                              showAddGhostCard: desktopEdit &&
-                                  selected.online &&
-                                  !busy &&
-                                  _filter == _AgentQuickFilter.all,
-                              togglingMcpIds: _togglingMcpIds,
-                              togglingSkillIds: _togglingSkillIds,
-                              onAddAgent: () => unawaited(
+                  ),
+                ),
+              )
+            else if (selected == null)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
+                sliver: SliverToBoxAdapter(
+                  child: KeyedSubtree(
+                    key: const ValueKey('agents-no-device'),
+                    child: DashboardCard(
+                      child: EmptyState(
+                        compact: true,
+                        icon: isLocalMode
+                            ? Icons.computer_outlined
+                            : Icons.devices_other_rounded,
+                        title: isLocalMode ? '正在等待本机服务就绪' : '暂无可管理设备',
+                        subtitle: isLocalMode
+                            ? '本机服务启动后即可添加并管理编码代理。'
+                            : '请先在设备页连接电脑后再管理编码代理。',
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else if (entries.isEmpty)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
+                sliver: SliverToBoxAdapter(
+                  child: DashboardCard(
+                    child: EmptyState(
+                      compact: true,
+                      icon: Icons.add_circle_outline_rounded,
+                      title: '尚未添加要管理的代理',
+                      subtitle:
+                          '点击「添加代理」扫描本机已安装的编码代理，添加后可随时独立开关网关接入与技能同步。',
+                      action: (desktopEdit && selected.online)
+                          ? McpSoftActionButton(
+                              label: '添加代理',
+                              icon: Icons.add_rounded,
+                              primary: true,
+                              compact: true,
+                              onTap: () => unawaited(
                                 showAddWorkspaceAgentSheet(
                                   context,
                                   machineId: selected.machineId,
@@ -606,38 +668,67 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
                                   currentVisibleIds: currentVisibleIds,
                                 ),
                               ),
-                              onOpenDetail: (entry) => unawaited(
-                                _openAgentDetailDrawer(
-                                  machine: selected,
-                                  entry: entry,
-                                  tokens: tokens,
-                                  defaultServerKey: defaultServerKey,
-                                  currentVisibleIds: currentVisibleIds,
-                                ),
-                              ),
-                              onToggleMcp: (entry, next) => unawaited(
-                                _toggleMcpCapability(
-                                  machine: selected,
-                                  entry: entry,
-                                  enable: next,
-                                  defaultServerKey: defaultServerKey,
-                                  currentVisibleIds: currentVisibleIds,
-                                ),
-                              ),
-                              onToggleSkill: (entry, next) => unawaited(
-                                _toggleSkillCapability(
-                                  machine: selected,
-                                  entry: entry,
-                                  enable: next,
-                                  currentVisibleIds: currentVisibleIds,
-                                ),
-                              ),
-                            ),
-                        ],
+                            )
+                          : null,
+                    ),
+                  ),
+                ),
+              )
+            else if (filteredEntries.isEmpty)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
+                sliver: SliverToBoxAdapter(
+                  child: DashboardCard(
+                    child: EmptyState(
+                      compact: true,
+                      icon: Icons.filter_list_off_rounded,
+                      title: _filter == _AgentQuickFilter.live
+                          ? '当前没有在线连接的代理'
+                          : '当前没有已同步技能的代理',
+                      subtitle: '切换筛选查看全部工作区代理，或进入卡片详情配置同步。',
+                      action: McpSoftActionButton(
+                        label: '查看全部',
+                        icon: Icons.grid_view_rounded,
+                        compact: true,
+                        onTap: () =>
+                            setState(() => _filter = _AgentQuickFilter.all),
                       ),
-          ),
-        ],
-      ),
+                    ),
+                  ),
+                ),
+              )
+            else
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
+                sliver: SliverList.builder(
+                  itemCount: rowCount,
+                  itemBuilder: (context, r) {
+                    if (cols == 1) {
+                      return Padding(
+                        padding: EdgeInsets.only(top: r == 0 ? 0 : 10),
+                        child: buildAgentSlot(r),
+                      );
+                    }
+                    return Padding(
+                      padding: EdgeInsets.only(top: r == 0 ? 0 : 14),
+                      child: IntrinsicHeight(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (var col = 0; col < cols; col++) ...[
+                              if (col > 0) const SizedBox(width: 14),
+                              Expanded(child: buildAgentSlot(r * cols + col)),
+                            ],
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+          ],
+        );
+      },
     );
 
     final scrollBody = wide
@@ -658,7 +749,7 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
       body: Column(
         children: [
           QingyaGlassHeader(
-            title: '代理',
+            title: 'Agent代理',
             loading: wide && (loading || busy),
             leading: (!wide && !widget.managedByShell)
                 ? QingyaHeaderIconButton(
@@ -1113,109 +1204,6 @@ class _WorkspacePulseBar extends StatelessWidget {
           actionButtons,
         ],
       ),
-    );
-  }
-}
-
-class _UnifiedAgentCardGrid extends StatelessWidget {
-  const _UnifiedAgentCardGrid({
-    required this.entries,
-    required this.desktopEdit,
-    required this.machineOnline,
-    required this.showAddGhostCard,
-    required this.togglingMcpIds,
-    required this.togglingSkillIds,
-    required this.onAddAgent,
-    required this.onOpenDetail,
-    required this.onToggleMcp,
-    required this.onToggleSkill,
-  });
-
-  final List<_UnifiedAgentEntry> entries;
-  final bool desktopEdit;
-  final bool machineOnline;
-  final bool showAddGhostCard;
-  final Set<String> togglingMcpIds;
-  final Set<String> togglingSkillIds;
-  final VoidCallback onAddAgent;
-  final ValueChanged<_UnifiedAgentEntry> onOpenDetail;
-  final void Function(_UnifiedAgentEntry entry, bool enable) onToggleMcp;
-  final void Function(_UnifiedAgentEntry entry, bool enable) onToggleSkill;
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final maxW = constraints.maxWidth;
-        final cols = maxW >= 1880
-            ? 5
-            : (maxW >= 1360 ? 4 : (maxW >= 960 ? 3 : (maxW >= 600 ? 2 : 1)));
-        final colWidth = (maxW - (cols - 1) * 14.0) / cols;
-        final sideBySideSlots = colWidth >= 260;
-        final totalSlots = entries.length + (showAddGhostCard ? 1 : 0);
-        final rowCount = (totalSlots + cols - 1) ~/ cols;
-
-        Widget buildSlot(int index) {
-          if (index < entries.length) {
-            final entry = entries[index];
-            return QingyaEntrance(
-              key: ValueKey('agent-card-${entry.clientId}'),
-              index: index,
-              child: _UnifiedAgentCard(
-                entry: entry,
-                desktopEdit: desktopEdit,
-                machineOnline: machineOnline,
-                sideBySideSlots: sideBySideSlots,
-                togglingMcp: togglingMcpIds.contains(entry.clientId),
-                togglingSkill: togglingSkillIds.contains(entry.clientId),
-                onOpenDetail: () => onOpenDetail(entry),
-                onToggleMcp: (v) => onToggleMcp(entry, v),
-                onToggleSkill: (v) => onToggleSkill(entry, v),
-              ),
-            );
-          }
-          if (showAddGhostCard && index == entries.length) {
-            return QingyaEntrance(
-              key: const ValueKey('agent-card-add-ghost'),
-              index: index,
-              child: _AddAgentGhostCard(onTap: onAddAgent),
-            );
-          }
-          return const SizedBox.shrink();
-        }
-
-        if (cols == 1) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              for (var i = 0; i < totalSlots; i++) ...[
-                if (i > 0) const SizedBox(height: 10),
-                buildSlot(i),
-              ],
-            ],
-          );
-        }
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (var r = 0; r < rowCount; r++) ...[
-              if (r > 0) const SizedBox(height: 14),
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (var col = 0; col < cols; col++) ...[
-                      if (col > 0) const SizedBox(width: 14),
-                      Expanded(child: buildSlot(r * cols + col)),
-                    ],
-                  ],
-                ),
-              ),
-            ],
-          ],
-        );
-      },
     );
   }
 }
@@ -1822,7 +1810,7 @@ class _DashedRRectBorderPainter extends CustomPainter {
       oldDelegate.color != color || oldDelegate.radius != radius;
 }
 
-/// 右侧代理详情抽屉：集中承载路径复制、分发模式、网关高级配置（含 Diff 预览）、单代理快照与移除代理。
+/// 右侧代理详情抽屉：三页签（基础信息 | MCP管理 | SKILL管理），集中承载能力配置、服务/技能按代理快捷开关与历史快照。
 class _AgentDetailDrawer extends ConsumerStatefulWidget {
   const _AgentDetailDrawer({
     required this.machineId,
@@ -1849,10 +1837,36 @@ class _AgentDetailDrawer extends ConsumerStatefulWidget {
 }
 
 class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
+  static const int _kDrawerDescMaxChars = 56;
+
+  int _tab = 0;
+  bool _reverseTab = false;
   bool _togglingMcp = false;
   bool _togglingSkill = false;
   bool _removing = false;
   bool _mcpAdvancedExpanded = false;
+  bool _batchUpdatingMcp = false;
+  bool _batchUpdatingSkills = false;
+  final TextEditingController _mcpSearchCtrl = TextEditingController();
+  final TextEditingController _skillSearchCtrl = TextEditingController();
+  final Set<String> _togglingMcpServiceIds = <String>{};
+  final Set<String> _togglingSkillIds = <String>{};
+
+  @override
+  void dispose() {
+    _mcpSearchCtrl.dispose();
+    _skillSearchCtrl.dispose();
+    super.dispose();
+  }
+
+  (String text, bool truncated) _truncateDesc(String raw) {
+    final normalized = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final runes = normalized.runes;
+    if (runes.length <= _kDrawerDescMaxChars) return (normalized, false);
+    final clipped =
+        String.fromCharCodes(runes.take(_kDrawerDescMaxChars)).trimRight();
+    return ('$clipped…', true);
+  }
 
   void _closeDrawer() {
     final stack = QingyaDrawerStack.maybeOf(context);
@@ -1927,6 +1941,148 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
     }
   }
 
+  Future<void> _toggleAgentMcpService(
+    McpAggregatedServiceItem item,
+    String clientId,
+    bool enabled,
+  ) async {
+    if (_togglingMcpServiceIds.contains(item.serviceId)) return;
+    final localTpl = item.singleDeviceLocalTemplate;
+    final globalTpl = item.globalTemplate;
+    if (localTpl == null && globalTpl == null) return;
+    setState(() => _togglingMcpServiceIds.add(item.serviceId));
+    try {
+      final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
+      if (localTpl != null) {
+        await repo.setDeviceLocalUpstreamAgentVisibility(
+          widget.machineId,
+          localTpl,
+          clientId,
+          enabled,
+        );
+      } else if (globalTpl != null) {
+        await repo.setGlobalUpstreamAgentVisibility(
+          globalTpl,
+          clientId,
+          enabled,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _togglingMcpServiceIds.remove(item.serviceId));
+      }
+    }
+  }
+
+  Future<void> _batchSetAgentMcpServices(
+    List<McpAggregatedServiceItem> items,
+    String clientId,
+    bool enabled,
+  ) async {
+    if (_batchUpdatingMcp) return;
+    final targets = [
+      for (final item in items)
+        if ((item.singleDeviceLocalTemplate ?? item.globalTemplate) != null &&
+            ((item.singleDeviceLocalTemplate ?? item.globalTemplate)!
+                    .agents
+                    .isVisibleTo(clientId) !=
+                enabled))
+          item,
+    ];
+    if (targets.isEmpty) return;
+    setState(() => _batchUpdatingMcp = true);
+    try {
+      final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
+      for (final item in targets) {
+        if (!mounted) break;
+        final localTpl = item.singleDeviceLocalTemplate;
+        final globalTpl = item.globalTemplate;
+        if (localTpl != null) {
+          await repo.setDeviceLocalUpstreamAgentVisibility(
+            widget.machineId,
+            localTpl,
+            clientId,
+            enabled,
+          );
+        } else if (globalTpl != null) {
+          await repo.setGlobalUpstreamAgentVisibility(
+            globalTpl,
+            clientId,
+            enabled,
+          );
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _batchUpdatingMcp = false);
+    }
+  }
+
+  Future<void> _toggleAgentSkill(
+    SkillRecord skill,
+    String clientId,
+    bool enabled,
+  ) async {
+    if (_togglingSkillIds.contains(skill.id)) return;
+    setState(() => _togglingSkillIds.add(skill.id));
+    try {
+      await ref.read(skillRepositoryProvider.notifier).toggleAssignment(
+            skillId: skill.id,
+            clientId: clientId,
+            enabled: enabled,
+            machineId: skill.scope == kSkillScopeDeviceLocal
+                ? (skill.machineId.isNotEmpty
+                    ? skill.machineId
+                    : widget.machineId)
+                : '',
+            scope: normalizeSkillAssignmentScope(skill.scope),
+            projectId: '',
+          );
+    } finally {
+      if (mounted) setState(() => _togglingSkillIds.remove(skill.id));
+    }
+  }
+
+  Future<void> _batchSetAgentSkills(
+    SkillState skillState,
+    List<SkillRecord> skills,
+    String clientId,
+    bool enabled,
+  ) async {
+    if (_batchUpdatingSkills) return;
+    final pending = <SkillAssignment>[];
+    for (final skill in skills) {
+      final current = skillState.isAssignedEnabled(
+        skill.id,
+        clientId,
+        machineId: widget.machineId,
+        scope: kSkillScopeGlobal,
+      );
+      if (current == enabled) continue;
+      pending.add(
+        SkillAssignment(
+          skillId: skill.id,
+          machineId: skill.scope == kSkillScopeDeviceLocal
+              ? (skill.machineId.isNotEmpty
+                  ? skill.machineId
+                  : widget.machineId)
+              : '',
+          clientId: clientId,
+          scope: normalizeSkillAssignmentScope(skill.scope),
+          enabled: enabled,
+        ),
+      );
+    }
+    if (pending.isEmpty) return;
+    setState(() => _batchUpdatingSkills = true);
+    try {
+      await ref
+          .read(skillRepositoryProvider.notifier)
+          .batchUpsertAssignments(pending);
+    } finally {
+      if (mounted) setState(() => _batchUpdatingSkills = false);
+    }
+  }
+
   Future<void> _confirmRemoveAgent(_UnifiedAgentEntry entry) async {
     final ok = await showMcpConfirmDialog(
       context,
@@ -1970,6 +2126,934 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
     }
   }
 
+  Widget _buildDrawerSearchField(
+    QingyaPalette c, {
+    required TextEditingController controller,
+    required String hintText,
+  }) {
+    return SizedBox(
+      height: 36,
+      child: TextField(
+        controller: controller,
+        onChanged: (_) => setState(() {}),
+        style: TextStyle(fontSize: 12.5, color: c.textPrimary),
+        decoration: InputDecoration(
+          hintText: hintText,
+          hintStyle: TextStyle(fontSize: 12.5, color: c.textTertiary),
+          filled: true,
+          fillColor: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.55 : 0.72),
+          prefixIcon: Icon(
+            Icons.search_rounded,
+            size: 16,
+            color: c.textTertiary,
+          ),
+          suffixIcon: controller.text.isEmpty
+              ? null
+              : IconButton(
+                  onPressed: () {
+                    controller.clear();
+                    setState(() {});
+                  },
+                  icon: Icon(
+                    Icons.close_rounded,
+                    size: 14,
+                    color: c.textTertiary,
+                  ),
+                ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            borderSide: BorderSide(color: c.hairline),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            borderSide: BorderSide(
+              color: c.primary.withValues(alpha: 0.72),
+              width: 1.2,
+            ),
+          ),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 10,
+            vertical: 6,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCapabilityNoticeBanner(
+    QingyaPalette c, {
+    required String message,
+    String? actionLabel,
+    bool actionBusy = false,
+    VoidCallback? onAction,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: c.workingSoft.withValues(alpha: c.isDark ? 0.5 : 0.85),
+        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+        border: Border.all(
+          color: c.working.withValues(alpha: 0.28),
+          width: 0.8,
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.info_outline_rounded,
+            size: 16,
+            color: c.working,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.4,
+                color: c.textPrimary,
+              ),
+            ),
+          ),
+          if (actionLabel != null && onAction != null) ...[
+            const SizedBox(width: 8),
+            QingyaInlineGhostPill(
+              label: actionBusy ? '处理中…' : actionLabel,
+              onTap: actionBusy ? () {} : onAction,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBasicInfoTab({
+    required BuildContext context,
+    required QingyaPalette c,
+    required _UnifiedAgentEntry entry,
+    required MCPClientSetupStatus? mcp,
+    required bool desktopEdit,
+    required String overrideMode,
+    required List<(String, String)> pathItems,
+    required Set<String> reloadHints,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 1. 独立能力开关
+        const _DrawerSectionTitle(title: '接管能力'),
+        const SizedBox(height: 8),
+        if (mcp != null) ...[
+          QingyaSwitchRow(
+            title: 'MCP 网关接入',
+            subtitle: mcp.configured
+                ? '已写入网关配置（服务键名 ${mcp.serverKey.isNotEmpty ? mcp.serverKey : widget.defaultServerKey}）'
+                : '开启后自动向该代理写入网关地址并备份原配置',
+            value: mcp.configured,
+            onChanged: (desktopEdit && widget.machineOnline && !_togglingMcp)
+                ? (v) => unawaited(_toggleMcp(entry, v))
+                : null,
+          ),
+          const SizedBox(height: 8),
+        ],
+        if (entry.supportsSkill)
+          QingyaSwitchRow(
+            title: '技能目录同步',
+            subtitle: entry.skillManaged
+                ? '已同步 ${entry.totalSkillManaged} 项技能${entry.totalSkillUnmanaged > 0 ? ' · 本地未纳管 ${entry.totalSkillUnmanaged}' : ''}${entry.totalSkillConflicts > 0 ? ' · ${entry.totalSkillConflicts} 项冲突待处理' : ''}'
+                : '开启后自动按 SKILL 分配关系向该代理投放技能',
+            value: entry.skillManaged,
+            onChanged: (desktopEdit && widget.machineOnline && !_togglingSkill)
+                ? (v) => unawaited(_toggleSkill(entry, v))
+                : null,
+          ),
+
+        // 2. 路径与生效说明
+        if (pathItems.isNotEmpty) ...[
+          const SizedBox(height: 20),
+          const _DrawerSectionTitle(title: '目录与配置路径'),
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: 6,
+            ),
+            decoration: BoxDecoration(
+              color: c.surfaceSubtle.withValues(
+                alpha: c.isDark ? 0.45 : 0.65,
+              ),
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+              border: Border.all(
+                color: c.hairline.withValues(alpha: 0.7),
+                width: 0.8,
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (var i = 0; i < pathItems.length; i++) ...[
+                  if (i > 0) Divider(height: 1, color: c.divider),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                pathItems[i].$1,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: c.textTertiary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              SelectableText(
+                                pathItems[i].$2,
+                                style: qingyaMonoStyle(
+                                  size: 12,
+                                  color: c.textPrimary,
+                                  tabular: false,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        QingyaInlineGhostPill(
+                          label: '复制',
+                          icon: Icons.copy_rounded,
+                          onTap: () => copyMcpText(
+                            context,
+                            pathItems[i].$1,
+                            pathItems[i].$2,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (reloadHints.isNotEmpty) ...[
+                  Divider(height: 1, color: c.divider),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Text(
+                      '生效说明：${reloadHints.join('；')}',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: c.textTertiary,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+
+        // 3. 技能分发策略
+        if (entry.supportsSkill && desktopEdit) ...[
+          const SizedBox(height: 20),
+          const _DrawerSectionTitle(title: '技能分发方式'),
+          const SizedBox(height: 8),
+          if (entry.allCrossBoundary)
+            Text(
+              '跨系统环境目录自动使用受管副本方式同步，确保目标环境可正常读取。',
+              style: TextStyle(fontSize: 12, color: c.textTertiary),
+            )
+          else
+            QingyaOptionPills<String>(
+              value: overrideMode,
+              options: const [
+                (kSkillDeployModeAuto, '自适应（优先软链）'),
+                (kSkillDeployModeSymlink, '软链接'),
+                (kSkillDeployModeCopy, '受管副本'),
+              ],
+              onChanged: (next) => unawaited(
+                ref
+                    .read(skillRepositoryProvider.notifier)
+                    .setAgentDeployMode(entry.clientId, next),
+              ),
+            ),
+        ],
+
+        // 4. 网关高级接入配置
+        if (mcp != null && desktopEdit && widget.machineOnline) ...[
+          const SizedBox(height: 20),
+          QingyaFormAdvancedSection(
+            title: '网关高级配置与差异预览',
+            summary: mcp.serverKey.isNotEmpty
+                ? '键名 ${mcp.serverKey}'
+                : '自定义键名 · 令牌绑定 · 配置差异',
+            expanded: _mcpAdvancedExpanded,
+            onToggle: () => setState(
+              () => _mcpAdvancedExpanded = !_mcpAdvancedExpanded,
+            ),
+            child: McpClientAdvancedConfigPanel(
+              machineId: widget.machineId,
+              clientStatus: mcp,
+              tokens: widget.tokens,
+              defaultServerKey: widget.defaultServerKey,
+              autoLoadPreview: false,
+              showSubmitButton: true,
+            ),
+          ),
+        ],
+
+        // 5. 快照与移除代理
+        const SizedBox(height: 24),
+        Divider(height: 1, color: c.divider),
+        const SizedBox(height: 16),
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            McpSoftActionButton(
+              label: '查看该代理历史快照',
+              icon: Icons.history_rounded,
+              compact: true,
+              onTap: () => unawaited(
+                showWorkspaceSnapshotsSheet(
+                  context,
+                  machineId: widget.machineId,
+                  machineName: widget.machineName,
+                  filterClientId: entry.clientId,
+                  filterClientName: entry.displayName,
+                  initialTab: mcp != null ? 0 : 1,
+                ),
+              ),
+            ),
+            if (desktopEdit)
+              McpSoftActionButton(
+                label: '移除代理',
+                icon: Icons.delete_outline_rounded,
+                danger: true,
+                compact: true,
+                loading: _removing,
+                onTap: _removing
+                    ? null
+                    : () => unawaited(_confirmRemoveAgent(entry)),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildMcpManageTab({
+    required QingyaPalette c,
+    required _UnifiedAgentEntry entry,
+    required MCPClientSetupStatus? mcp,
+    required List<McpAggregatedServiceItem> mcpServices,
+    required bool desktopEdit,
+  }) {
+    if (mcp == null) {
+      return const EmptyState(
+        compact: true,
+        icon: Icons.extension_off_outlined,
+        title: '当前代理未关联 MCP 网关',
+        subtitle: '该代理为自定义 SKILL 代理，暂不支持按代理分配 MCP 服务。',
+      );
+    }
+
+    final query = _mcpSearchCtrl.text.trim().toLowerCase();
+    final visibleServices = [
+      for (final item in mcpServices)
+        if (query.isEmpty ||
+            item.displayName.toLowerCase().contains(query) ||
+            item.upstreamId.toLowerCase().contains(query) ||
+            ((item.singleDeviceLocalTemplate ?? item.globalTemplate)
+                    ?.description
+                    .toLowerCase()
+                    .contains(query) ??
+                false))
+          item,
+    ];
+    final enabledCount = mcpServices.where((item) {
+      final tpl = item.singleDeviceLocalTemplate ?? item.globalTemplate;
+      return tpl != null && tpl.agents.isVisibleTo(entry.clientId);
+    }).length;
+    final canBatchEnable = visibleServices.any((item) {
+      final tpl = item.singleDeviceLocalTemplate ?? item.globalTemplate;
+      return tpl != null && !tpl.agents.isVisibleTo(entry.clientId);
+    });
+    final canBatchDisable = visibleServices.any((item) {
+      final tpl = item.singleDeviceLocalTemplate ?? item.globalTemplate;
+      return tpl != null && tpl.agents.isVisibleTo(entry.clientId);
+    });
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!mcp.configured) ...[
+          _buildCapabilityNoticeBanner(
+            c,
+            message: '当前代理尚未开启 MCP 网关接入，可先配置服务可见性，开启接入后立即生效。',
+            actionLabel: (desktopEdit && widget.machineOnline) ? '立即开启' : null,
+            actionBusy: _togglingMcp,
+            onAction: (desktopEdit && widget.machineOnline)
+                ? () => unawaited(_toggleMcp(entry, true))
+                : null,
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (mcpServices.isEmpty)
+          const EmptyState(
+            compact: true,
+            icon: Icons.extension_outlined,
+            title: '暂无可配置的 MCP 服务',
+            subtitle: '在左侧「MCP管理」中添加或导入服务后，可在此快捷启用或关闭。',
+          )
+        else ...[
+          _buildDrawerSearchField(
+            c,
+            controller: _mcpSearchCtrl,
+            hintText: '搜索 MCP 服务名称或说明...',
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '已启用 $enabledCount / ${mcpServices.length} 项 MCP 服务',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: c.textSecondary,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+              ),
+              if (desktopEdit && visibleServices.isNotEmpty) ...[
+                if (canBatchEnable)
+                  QingyaInlineGhostPill(
+                    label: _batchUpdatingMcp ? '处理中…' : '全部启用',
+                    onTap: _batchUpdatingMcp
+                        ? () {}
+                        : () => unawaited(
+                              _batchSetAgentMcpServices(
+                                visibleServices,
+                                entry.clientId,
+                                true,
+                              ),
+                            ),
+                  ),
+                if (canBatchEnable && canBatchDisable) const SizedBox(width: 6),
+                if (canBatchDisable)
+                  QingyaInlineGhostPill(
+                    label: '全部关闭',
+                    onTap: _batchUpdatingMcp
+                        ? () {}
+                        : () => unawaited(
+                              _batchSetAgentMcpServices(
+                                visibleServices,
+                                entry.clientId,
+                                false,
+                              ),
+                            ),
+                  ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (visibleServices.isEmpty)
+            const EmptyState(
+              compact: true,
+              icon: Icons.search_off_rounded,
+              title: '没有匹配的 MCP 服务',
+              subtitle: '请尝试更换搜索关键词。',
+            )
+          else
+            Container(
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle.withValues(
+                  alpha: c.isDark ? 0.42 : 0.62,
+                ),
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                border: Border.all(
+                  color: c.hairline.withValues(alpha: 0.72),
+                  width: 0.8,
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < visibleServices.length; i++) ...[
+                    if (i > 0) Divider(height: 1, color: c.divider),
+                    Builder(
+                      builder: (_) {
+                        final item = visibleServices[i];
+                        final tpl = item.singleDeviceLocalTemplate ??
+                            item.globalTemplate;
+                        final visibleForAgent =
+                            tpl?.agents.isVisibleTo(entry.clientId) ?? true;
+                        final serviceEnabled = item.effectiveEnabled;
+                        final desc = (tpl?.description ?? '').trim();
+                        final (shortDesc, truncated) = _truncateDesc(desc);
+                        final busyItem =
+                            _togglingMcpServiceIds.contains(item.serviceId) ||
+                                _batchUpdatingMcp;
+                        final effectiveActive =
+                            visibleForAgent && serviceEnabled;
+
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 32,
+                                height: 32,
+                                decoration: BoxDecoration(
+                                  color: c.card,
+                                  borderRadius:
+                                      BorderRadius.circular(QingyaRadius.sm),
+                                  border: Border.all(
+                                    color: c.hairline,
+                                    width: 0.7,
+                                  ),
+                                ),
+                                alignment: Alignment.center,
+                                child: Icon(
+                                  mcpServiceSemanticIcon(
+                                    item.upstreamId,
+                                    item.displayName,
+                                    item.transport,
+                                  ),
+                                  size: 16,
+                                  color: effectiveActive
+                                      ? c.textSecondary
+                                      : c.textTertiary,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Flexible(
+                                          child: Text(
+                                            item.displayName,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w600,
+                                              color: effectiveActive
+                                                  ? c.textPrimary
+                                                  : c.textTertiary,
+                                            ),
+                                          ),
+                                        ),
+                                        if (item.singleDeviceLocalTemplate !=
+                                            null) ...[
+                                          const SizedBox(width: 6),
+                                          McpTagPill(
+                                            label: '仅本机',
+                                            color: c.device,
+                                            background: c.deviceSoft,
+                                          ),
+                                        ],
+                                        if (!serviceEnabled) ...[
+                                          const SizedBox(width: 6),
+                                          McpTagPill(
+                                            label: '全局已停用',
+                                            color: c.textTertiary,
+                                            background: c.surfaceSubtle,
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                    if (shortDesc.isNotEmpty) ...[
+                                      const SizedBox(height: 2),
+                                      truncated
+                                          ? Tooltip(
+                                              message: desc,
+                                              waitDuration: const Duration(
+                                                milliseconds: 350,
+                                              ),
+                                              child: Text(
+                                                shortDesc,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  color: c.textTertiary,
+                                                ),
+                                              ),
+                                            )
+                                          : Text(
+                                              shortDesc,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                color: c.textTertiary,
+                                              ),
+                                            ),
+                                    ] else if (item.transport.isNotEmpty) ...[
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        mcpTransportLabel(item.transport)
+                                            .toUpperCase(),
+                                        style: qingyaMonoStyle(
+                                          size: 10.5,
+                                          color: c.textTertiary,
+                                          tabular: false,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Transform.scale(
+                                scale: 0.78,
+                                child: Switch(
+                                  value: visibleForAgent,
+                                  onChanged: (desktopEdit &&
+                                          tpl != null &&
+                                          !busyItem)
+                                      ? (next) => unawaited(
+                                            _toggleAgentMcpService(
+                                              item,
+                                              entry.clientId,
+                                              next,
+                                            ),
+                                          )
+                                      : null,
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ],
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildSkillManageTab({
+    required QingyaPalette c,
+    required _UnifiedAgentEntry entry,
+    required SkillState skillState,
+    required List<SkillRecord> managedSkills,
+    required bool desktopEdit,
+  }) {
+    if (!entry.supportsSkill) {
+      return const EmptyState(
+        compact: true,
+        icon: Icons.auto_awesome_outlined,
+        title: '当前代理暂不支持 SKILL 同步',
+        subtitle: '该代理目前仅支持 MCP 网关配置，未定义受管技能目录。',
+      );
+    }
+
+    final query = _skillSearchCtrl.text.trim().toLowerCase();
+    final visibleSkills = [
+      for (final skill in managedSkills)
+        if (query.isEmpty || skill.searchHaystack.contains(query)) skill,
+    ];
+    final enabledCount = managedSkills
+        .where(
+          (s) => skillState.isAssignedEnabled(
+            s.id,
+            entry.clientId,
+            machineId: widget.machineId,
+            scope: kSkillScopeGlobal,
+          ),
+        )
+        .length;
+    final canBatchEnable = visibleSkills.any(
+      (s) => !skillState.isAssignedEnabled(
+        s.id,
+        entry.clientId,
+        machineId: widget.machineId,
+        scope: kSkillScopeGlobal,
+      ),
+    );
+    final canBatchDisable = visibleSkills.any(
+      (s) => skillState.isAssignedEnabled(
+        s.id,
+        entry.clientId,
+        machineId: widget.machineId,
+        scope: kSkillScopeGlobal,
+      ),
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!entry.skillManaged) ...[
+          _buildCapabilityNoticeBanner(
+            c,
+            message: '当前代理尚未开启技能目录同步，可先勾选所需 SKILL，开启同步后将自动投放。',
+            actionLabel: (desktopEdit && widget.machineOnline) ? '立即开启' : null,
+            actionBusy: _togglingSkill,
+            onAction: (desktopEdit && widget.machineOnline)
+                ? () => unawaited(_toggleSkill(entry, true))
+                : null,
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (managedSkills.isEmpty)
+          const EmptyState(
+            compact: true,
+            icon: Icons.auto_awesome_outlined,
+            title: '暂无轻芽接管的 SKILL',
+            subtitle: '在左侧「SKILL管理」中添加或导入技能后，可在此快捷启用或关闭。',
+          )
+        else ...[
+          _buildDrawerSearchField(
+            c,
+            controller: _skillSearchCtrl,
+            hintText: '搜索 SKILL 名称或说明...',
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '已启用 $enabledCount / ${managedSkills.length} 项 SKILL',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: c.textSecondary,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+              ),
+              if (desktopEdit && visibleSkills.isNotEmpty) ...[
+                if (canBatchEnable)
+                  QingyaInlineGhostPill(
+                    label: _batchUpdatingSkills ? '处理中…' : '全部启用',
+                    onTap: _batchUpdatingSkills
+                        ? () {}
+                        : () => unawaited(
+                              _batchSetAgentSkills(
+                                skillState,
+                                visibleSkills,
+                                entry.clientId,
+                                true,
+                              ),
+                            ),
+                  ),
+                if (canBatchEnable && canBatchDisable) const SizedBox(width: 6),
+                if (canBatchDisable)
+                  QingyaInlineGhostPill(
+                    label: '全部关闭',
+                    onTap: _batchUpdatingSkills
+                        ? () {}
+                        : () => unawaited(
+                              _batchSetAgentSkills(
+                                skillState,
+                                visibleSkills,
+                                entry.clientId,
+                                false,
+                              ),
+                            ),
+                  ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (visibleSkills.isEmpty)
+            const EmptyState(
+              compact: true,
+              icon: Icons.search_off_rounded,
+              title: '没有匹配的 SKILL',
+              subtitle: '请尝试更换搜索关键词。',
+            )
+          else
+            Container(
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle.withValues(
+                  alpha: c.isDark ? 0.42 : 0.62,
+                ),
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                border: Border.all(
+                  color: c.hairline.withValues(alpha: 0.72),
+                  width: 0.8,
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < visibleSkills.length; i++) ...[
+                    if (i > 0) Divider(height: 1, color: c.divider),
+                    Builder(
+                      builder: (_) {
+                        final skill = visibleSkills[i];
+                        final assigned = skillState.isAssignedEnabled(
+                          skill.id,
+                          entry.clientId,
+                          machineId: widget.machineId,
+                          scope: kSkillScopeGlobal,
+                        );
+                        final conflicts = skillState.conflictsForSkill(
+                          skill,
+                          machineId: widget.machineId,
+                        );
+                        final desc = skill.description.trim();
+                        final (shortDesc, truncated) = _truncateDesc(desc);
+                        final busyItem = _togglingSkillIds.contains(skill.id) ||
+                            _batchUpdatingSkills;
+                        final effectiveActive = assigned && skill.enabled;
+
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 32,
+                                height: 32,
+                                decoration: BoxDecoration(
+                                  color: conflicts.isNotEmpty
+                                      ? c.confirmSoft
+                                      : c.card,
+                                  borderRadius:
+                                      BorderRadius.circular(QingyaRadius.sm),
+                                  border: Border.all(
+                                    color: conflicts.isNotEmpty
+                                        ? c.confirm.withValues(alpha: 0.28)
+                                        : c.hairline,
+                                    width: 0.7,
+                                  ),
+                                ),
+                                alignment: Alignment.center,
+                                child: Icon(
+                                  skillSemanticIcon(
+                                    skill.slug,
+                                    skill.displayName,
+                                    skill.description,
+                                  ),
+                                  size: 16,
+                                  color: conflicts.isNotEmpty
+                                      ? c.confirm
+                                      : (effectiveActive
+                                          ? c.textSecondary
+                                          : c.textTertiary),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Flexible(
+                                          child: Text(
+                                            skill.displayName,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w600,
+                                              color: effectiveActive
+                                                  ? c.textPrimary
+                                                  : c.textTertiary,
+                                            ),
+                                          ),
+                                        ),
+                                        if (skill.scope !=
+                                            kSkillScopeGlobal) ...[
+                                          const SizedBox(width: 6),
+                                          SkillScopePill(scope: skill.scope),
+                                        ],
+                                        if (!skill.enabled) ...[
+                                          const SizedBox(width: 6),
+                                          McpTagPill(
+                                            label: '全局已停用',
+                                            color: c.textTertiary,
+                                            background: c.surfaceSubtle,
+                                          ),
+                                        ] else if (conflicts.isNotEmpty) ...[
+                                          const SizedBox(width: 6),
+                                          McpTagPill(
+                                            label: '${conflicts.length} 冲突',
+                                            color: c.confirm,
+                                            background: c.confirmSoft,
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                    if (shortDesc.isNotEmpty) ...[
+                                      const SizedBox(height: 2),
+                                      truncated
+                                          ? Tooltip(
+                                              message: desc,
+                                              waitDuration: const Duration(
+                                                milliseconds: 350,
+                                              ),
+                                              child: Text(
+                                                shortDesc,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  color: c.textTertiary,
+                                                ),
+                                              ),
+                                            )
+                                          : Text(
+                                              shortDesc,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                color: c.textTertiary,
+                                              ),
+                                            ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Transform.scale(
+                                scale: 0.78,
+                                child: Switch(
+                                  value: assigned,
+                                  onChanged: (desktopEdit && !busyItem)
+                                      ? (next) => unawaited(
+                                            _toggleAgentSkill(
+                                              skill,
+                                              entry.clientId,
+                                              next,
+                                            ),
+                                          )
+                                      : null,
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ],
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
@@ -2005,6 +3089,36 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
     final overrideMode =
         skillState.settings.agentDeployModes[entry.clientId] ??
             (entry.customClient?.deployMode ?? kSkillDeployModeAuto);
+
+    final mcpServices = buildMcpAggregatedServices(
+      mcpState,
+      filterMachineId: widget.machineId,
+    );
+    final mcpEnabledCount = mcpServices.where((item) {
+      final tpl = item.singleDeviceLocalTemplate ?? item.globalTemplate;
+      return tpl != null && tpl.agents.isVisibleTo(entry.clientId);
+    }).length;
+
+    final managedSkills = skillState.skills.where((skill) {
+      if (skill.scope == kSkillScopeProject) return false;
+      if (skill.scope == kSkillScopeDeviceLocal &&
+          skill.machineId.isNotEmpty &&
+          widget.machineId.isNotEmpty &&
+          skill.machineId != widget.machineId) {
+        return false;
+      }
+      return true;
+    }).toList();
+    final skillEnabledCount = managedSkills
+        .where(
+          (s) => skillState.isAssignedEnabled(
+            s.id,
+            entry.clientId,
+            machineId: widget.machineId,
+            scope: kSkillScopeGlobal,
+          ),
+        )
+        .length;
 
     final pathItems = <(String, String)>[];
     if (mcp != null && mcp.defaultPath.trim().isNotEmpty) {
@@ -2063,283 +3177,140 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
             ),
             Divider(height: 1, color: c.divider),
           ],
-          Expanded(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // 1. 代理头部摘要
-                  Row(
-                    children: [
-                      AgentIcon(
-                        agent: skillClientAgentSlug(entry.clientId),
-                        size: 22,
-                        framed: true,
-                        frameSize: 42,
-                        borderRadius: QingyaRadius.md,
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    entry.displayName,
-                                    style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w700,
-                                      color: c.textPrimary,
-                                    ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // 代理头部摘要
+                Row(
+                  children: [
+                    AgentIcon(
+                      agent: skillClientAgentSlug(entry.clientId),
+                      size: 22,
+                      framed: true,
+                      frameSize: 42,
+                      borderRadius: QingyaRadius.md,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  entry.displayName,
+                                  style: TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w700,
+                                    color: c.textPrimary,
                                   ),
                                 ),
-                                if (entry.liveMcpConnected) ...[
-                                  const SizedBox(width: 8),
-                                  McpTagPill(
-                                    label: '网关在线',
-                                    color: c.done,
-                                    background: c.doneSoft,
-                                  ),
-                                ],
-                              ],
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              '标识 ${entry.clientId} · 设备 ${widget.machineName}',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: c.textTertiary,
                               ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (desktopEdit && entry.customClient != null)
-                        McpSoftActionButton(
-                          label: '编辑自定义代理',
-                          icon: Icons.edit_outlined,
-                          compact: true,
-                          onTap: () => unawaited(
-                            showCustomSkillClientDialog(
-                              context,
-                              existing: entry.customClient,
-                              machineId: widget.machineId,
-                              seedVisibleIds: widget.seedVisibleIds,
+                              if (entry.liveMcpConnected) ...[
+                                const SizedBox(width: 8),
+                                McpTagPill(
+                                  label: '网关在线',
+                                  color: c.done,
+                                  background: c.doneSoft,
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            '标识 ${entry.clientId} · 设备 ${widget.machineName}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: c.textTertiary,
                             ),
                           ),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 18),
-
-                  // 2. 独立能力开关
-                  _DrawerSectionTitle(title: '接管能力'),
-                  const SizedBox(height: 8),
-                  if (mcp != null) ...[
-                    QingyaSwitchRow(
-                      title: 'MCP 网关接入',
-                      subtitle: mcp.configured
-                          ? '已写入网关配置（服务键名 ${mcp.serverKey.isNotEmpty ? mcp.serverKey : widget.defaultServerKey}）'
-                          : '开启后自动向该代理写入网关地址并备份原配置',
-                      value: mcp.configured,
-                      onChanged: (desktopEdit &&
-                              widget.machineOnline &&
-                              !_togglingMcp)
-                          ? (v) => unawaited(_toggleMcp(entry, v))
-                          : null,
-                    ),
-                    const SizedBox(height: 8),
-                  ],
-                  if (entry.supportsSkill)
-                    QingyaSwitchRow(
-                      title: '技能目录同步',
-                      subtitle: entry.skillManaged
-                          ? '已同步 ${entry.totalSkillManaged} 项技能${entry.totalSkillUnmanaged > 0 ? ' · 本地未纳管 ${entry.totalSkillUnmanaged}' : ''}${entry.totalSkillConflicts > 0 ? ' · ${entry.totalSkillConflicts} 项冲突待处理' : ''}'
-                          : '开启后自动按技能库分配关系向该代理投放技能',
-                      value: entry.skillManaged,
-                      onChanged: (desktopEdit &&
-                              widget.machineOnline &&
-                              !_togglingSkill)
-                          ? (v) => unawaited(_toggleSkill(entry, v))
-                          : null,
-                    ),
-
-                  // 3. 路径与生效说明
-                  if (pathItems.isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    _DrawerSectionTitle(title: '目录与配置路径'),
-                    const SizedBox(height: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: c.surfaceSubtle.withValues(
-                          alpha: c.isDark ? 0.45 : 0.65,
-                        ),
-                        borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                        border: Border.all(
-                          color: c.hairline.withValues(alpha: 0.7),
-                          width: 0.8,
-                        ),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          for (var i = 0; i < pathItems.length; i++) ...[
-                            if (i > 0) Divider(height: 1, color: c.divider),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 8),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          pathItems[i].$1,
-                                          style: TextStyle(
-                                            fontSize: 11.5,
-                                            color: c.textTertiary,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 2),
-                                        SelectableText(
-                                          pathItems[i].$2,
-                                          style: qingyaMonoStyle(
-                                            size: 12,
-                                            color: c.textPrimary,
-                                            tabular: false,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  QingyaInlineGhostPill(
-                                    label: '复制',
-                                    icon: Icons.copy_rounded,
-                                    onTap: () => copyMcpText(
-                                      context,
-                                      pathItems[i].$1,
-                                      pathItems[i].$2,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                          if (reloadHints.isNotEmpty) ...[
-                            Divider(height: 1, color: c.divider),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 8),
-                              child: Text(
-                                '生效说明：${reloadHints.join('；')}',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: c.textTertiary,
-                                ),
-                              ),
-                            ),
-                          ],
                         ],
                       ),
                     ),
-                  ],
-
-                  // 4. 技能分发策略
-                  if (entry.supportsSkill && desktopEdit) ...[
-                    const SizedBox(height: 20),
-                    _DrawerSectionTitle(title: '技能分发方式'),
-                    const SizedBox(height: 8),
-                    if (entry.allCrossBoundary)
-                      Text(
-                        '跨系统环境目录自动使用受管副本方式同步，确保目标环境可正常读取。',
-                        style: TextStyle(fontSize: 12, color: c.textTertiary),
-                      )
-                    else
-                      QingyaOptionPills<String>(
-                        value: overrideMode,
-                        options: const [
-                          (kSkillDeployModeAuto, '自适应（优先软链）'),
-                          (kSkillDeployModeSymlink, '软链接'),
-                          (kSkillDeployModeCopy, '受管副本'),
-                        ],
-                        onChanged: (next) => unawaited(
-                          ref
-                              .read(skillRepositoryProvider.notifier)
-                              .setAgentDeployMode(entry.clientId, next),
-                        ),
-                      ),
-                  ],
-
-                  // 5. 网关高级接入配置
-                  if (mcp != null && desktopEdit && widget.machineOnline) ...[
-                    const SizedBox(height: 20),
-                    QingyaFormAdvancedSection(
-                      title: '网关高级配置与差异预览',
-                      summary: mcp.serverKey.isNotEmpty
-                          ? '键名 ${mcp.serverKey}'
-                          : '自定义键名 · 令牌绑定 · 配置差异',
-                      expanded: _mcpAdvancedExpanded,
-                      onToggle: () => setState(
-                        () => _mcpAdvancedExpanded = !_mcpAdvancedExpanded,
-                      ),
-                      child: McpClientAdvancedConfigPanel(
-                        machineId: widget.machineId,
-                        clientStatus: mcp,
-                        tokens: widget.tokens,
-                        defaultServerKey: widget.defaultServerKey,
-                        autoLoadPreview: false,
-                        showSubmitButton: true,
-                      ),
-                    ),
-                  ],
-
-                  // 6. 快照与移除代理
-                  const SizedBox(height: 24),
-                  Divider(height: 1, color: c.divider),
-                  const SizedBox(height: 16),
-                  Wrap(
-                    spacing: 10,
-                    runSpacing: 10,
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
+                    if (desktopEdit && entry.customClient != null)
                       McpSoftActionButton(
-                        label: '查看该代理历史快照',
-                        icon: Icons.history_rounded,
+                        label: '编辑自定义代理',
+                        icon: Icons.edit_outlined,
                         compact: true,
                         onTap: () => unawaited(
-                          showWorkspaceSnapshotsSheet(
+                          showCustomSkillClientDialog(
                             context,
+                            existing: entry.customClient,
                             machineId: widget.machineId,
-                            machineName: widget.machineName,
-                            filterClientId: entry.clientId,
-                            filterClientName: entry.displayName,
-                            initialTab: mcp != null ? 0 : 1,
+                            seedVisibleIds: widget.seedVisibleIds,
                           ),
                         ),
                       ),
-                      if (desktopEdit)
-                        McpSoftActionButton(
-                          label: '移除代理',
-                          icon: Icons.delete_outline_rounded,
-                          danger: true,
-                          compact: true,
-                          loading: _removing,
-                          onTap: _removing
-                              ? null
-                              : () => unawaited(_confirmRemoveAgent(entry)),
-                        ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: SegmentedToggle<int>(
+                    compact: true,
+                    value: _tab,
+                    options: [
+                      const (0, '基础信息'),
+                      (
+                        1,
+                        mcp != null && mcpServices.isNotEmpty
+                            ? 'MCP管理 ($mcpEnabledCount/${mcpServices.length})'
+                            : 'MCP管理',
+                      ),
+                      (
+                        2,
+                        entry.supportsSkill && managedSkills.isNotEmpty
+                            ? 'SKILL管理 ($skillEnabledCount/${managedSkills.length})'
+                            : 'SKILL管理',
+                      ),
                     ],
+                    onChanged: (v) => setState(() {
+                      _reverseTab = v < _tab;
+                      _tab = v;
+                    }),
                   ),
-                ],
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: c.divider),
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
+              child: QingyaSharedAxisSwitcher(
+                reverse: _reverseTab,
+                child: KeyedSubtree(
+                  key: ValueKey('agent-detail-tab-$_tab'),
+                  child: switch (_tab) {
+                    1 => _buildMcpManageTab(
+                        c: c,
+                        entry: entry,
+                        mcp: mcp,
+                        mcpServices: mcpServices,
+                        desktopEdit: desktopEdit,
+                      ),
+                    2 => _buildSkillManageTab(
+                        c: c,
+                        entry: entry,
+                        skillState: skillState,
+                        managedSkills: managedSkills,
+                        desktopEdit: desktopEdit,
+                      ),
+                    _ => _buildBasicInfoTab(
+                        context: context,
+                        c: c,
+                        entry: entry,
+                        mcp: mcp,
+                        desktopEdit: desktopEdit,
+                        overrideMode: overrideMode,
+                        pathItems: pathItems,
+                        reloadHints: reloadHints,
+                      ),
+                  },
+                ),
               ),
             ),
           ),

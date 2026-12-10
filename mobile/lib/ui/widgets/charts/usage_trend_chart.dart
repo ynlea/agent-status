@@ -64,6 +64,7 @@ class UsageTrendPoint {
     required this.title,
     required this.metrics,
     this.byAgent = const {},
+    this.byStack = const {},
   });
 
   final String label;
@@ -71,27 +72,30 @@ class UsageTrendPoint {
   final UsageMetrics metrics;
   final Map<String, UsageMetrics> byAgent;
 
-  double valueOf(UsageTrendMetric metric) => switch (metric) {
-        UsageTrendMetric.tokens => metrics.realUsage.toDouble(),
-        UsageTrendMetric.cost => metrics.estimatedCostUsd ?? 0.0,
-        UsageTrendMetric.events => metrics.eventCount.toDouble(),
-        UsageTrendMetric.hitRate => ((metrics.cacheHitRate ?? 0.0) * 100.0),
-        UsageTrendMetric.tps => metrics.avgTps ?? 0.0,
-        UsageTrendMetric.ttft => (metrics.avgTtftMs ?? 0).toDouble(),
+  /// 当前选中堆叠维度的明细（未显式传入时由调用方按维度决定是否回退到 byAgent）。
+  final Map<String, UsageMetrics> byStack;
+
+  static double metricValueOf(UsageMetrics m, UsageTrendMetric metric) =>
+      switch (metric) {
+        UsageTrendMetric.tokens => m.realUsage.toDouble(),
+        UsageTrendMetric.cost => m.estimatedCostUsd ?? 0.0,
+        UsageTrendMetric.events => m.eventCount.toDouble(),
+        UsageTrendMetric.hitRate => ((m.cacheHitRate ?? 0.0) * 100.0),
+        UsageTrendMetric.tps => m.avgTps ?? 0.0,
+        UsageTrendMetric.ttft => (m.avgTtftMs ?? 0).toDouble(),
       };
+
+  double valueOf(UsageTrendMetric metric) => metricValueOf(metrics, metric);
 
   double agentValueOf(String agent, UsageTrendMetric metric) {
     final m = byAgent[agent];
-    if (m == null) return 0;
-    return switch (metric) {
-      UsageTrendMetric.tokens => m.realUsage.toDouble(),
-      UsageTrendMetric.cost => m.estimatedCostUsd ?? 0.0,
-      UsageTrendMetric.events => m.eventCount.toDouble(),
-      UsageTrendMetric.hitRate => ((m.cacheHitRate ?? 0.0) * 100.0),
-      UsageTrendMetric.tps => m.avgTps ?? 0.0,
-      UsageTrendMetric.ttft => (m.avgTtftMs ?? 0).toDouble(),
-    };
+    return m == null ? 0 : metricValueOf(m, metric);
   }
+
+  Map<String, UsageMetrics> stackMapFor(UsageTrendStackDimension dim) =>
+      dim == UsageTrendStackDimension.agent
+          ? (byStack.isNotEmpty ? byStack : byAgent)
+          : byStack;
 }
 
 /// 将服务端返回的本地时区时间桶映射到前端槽位。
@@ -101,18 +105,34 @@ List<UsageTrendPoint> buildUsageTrendPoints({
   required bool byHour,
   required bool bucketed,
   required List<DateTime> slots,
+  UsageBreakdown? stackTrend,
+  UsageTrendStackDimension stackDimension = UsageTrendStackDimension.agent,
 }) {
   final raw = trend?.groups ?? const <UsageBreakdownGroup>[];
   final byKey = <String, UsageMetrics>{for (final g in raw) g.key: g.metrics};
 
-  final agentByKey = <String, Map<String, UsageMetrics>>{};
-  for (final g in agentTrend?.groups ?? const <UsageBreakdownGroup>[]) {
-    final sep = g.key.indexOf('|');
-    if (sep <= 0 || sep >= g.key.length - 1) continue;
-    final bucket = g.key.substring(0, sep);
-    final agent = g.key.substring(sep + 1).toLowerCase();
-    (agentByKey[bucket] ??= <String, UsageMetrics>{})[agent] = g.metrics;
+  Map<String, Map<String, UsageMetrics>> indexStacked(
+    UsageBreakdown? bd, {
+    required bool lowercaseItem,
+  }) {
+    final out = <String, Map<String, UsageMetrics>>{};
+    for (final g in bd?.groups ?? const <UsageBreakdownGroup>[]) {
+      final sep = g.key.indexOf('|');
+      if (sep <= 0 || sep >= g.key.length - 1) continue;
+      final bucket = g.key.substring(0, sep);
+      final rawItem = g.key.substring(sep + 1);
+      final item = lowercaseItem ? rawItem.toLowerCase() : rawItem;
+      (out[bucket] ??= <String, UsageMetrics>{})[item] = g.metrics;
+    }
+    return out;
   }
+
+  final agentByKey = indexStacked(agentTrend, lowercaseItem: true);
+  final stackByKey = stackDimension == UsageTrendStackDimension.agent
+      ? (stackTrend != null
+          ? indexStacked(stackTrend, lowercaseItem: true)
+          : agentByKey)
+      : indexStacked(stackTrend, lowercaseItem: false);
 
   String localHourKey(DateTime t) =>
       '${t.year.toString().padLeft(4, '0')}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')}T${t.hour.toString().padLeft(2, '0')}';
@@ -128,6 +148,11 @@ List<UsageTrendPoint> buildUsageTrendPoints({
   Map<String, UsageMetrics> lookupAgents(DateTime slot) {
     final key = byHour ? localHourKey(slot) : localDayKey(slot);
     return agentByKey[key] ?? const {};
+  }
+
+  Map<String, UsageMetrics> lookupStacks(DateTime slot) {
+    final key = byHour ? localHourKey(slot) : localDayKey(slot);
+    return stackByKey[key] ?? const {};
   }
 
   UsageMetrics sumMetrics(Iterable<UsageMetrics> list) {
@@ -261,6 +286,7 @@ List<UsageTrendPoint> buildUsageTrendPoints({
       final bEnd = i + 1 < starts.length ? starts[i + 1] : lastEnd;
       final list = <UsageMetrics>[];
       final agentBuckets = <String, List<UsageMetrics>>{};
+      final stackBuckets = <String, List<UsageMetrics>>{};
       var day = bStart;
       while (day.isBefore(bEnd)) {
         final m = lookupSlot(day);
@@ -268,17 +294,29 @@ List<UsageTrendPoint> buildUsageTrendPoints({
         for (final entry in lookupAgents(day).entries) {
           (agentBuckets[entry.key] ??= <UsageMetrics>[]).add(entry.value);
         }
+        if (stackDimension != UsageTrendStackDimension.agent) {
+          for (final entry in lookupStacks(day).entries) {
+            (stackBuckets[entry.key] ??= <UsageMetrics>[]).add(entry.value);
+          }
+        }
         day = day.add(const Duration(days: 1));
       }
+      final summedAgents = {
+        for (final e in agentBuckets.entries) e.key: sumMetrics(e.value),
+      };
+      final summedStacks = stackDimension == UsageTrendStackDimension.agent
+          ? summedAgents
+          : {
+              for (final e in stackBuckets.entries) e.key: sumMetrics(e.value),
+            };
       final endLabel = bEnd.subtract(const Duration(days: 1));
       out.add(
         UsageTrendPoint(
           label: '${bStart.month}/${bStart.day}',
           title: '${localDayKey(bStart)} ~ ${localDayKey(endLabel)}',
           metrics: sumMetrics(list),
-          byAgent: {
-            for (final e in agentBuckets.entries) e.key: sumMetrics(e.value),
-          },
+          byAgent: summedAgents,
+          byStack: summedStacks,
         ),
       );
     }
@@ -301,9 +339,62 @@ List<UsageTrendPoint> buildUsageTrendPoints({
             : localDayKey(slot),
         metrics: lookupSlot(slot),
         byAgent: lookupAgents(slot),
+        byStack: lookupStacks(slot),
       ),
   ];
 }
+
+const _kStackOtherKey = '__other__';
+
+/// 单条堆叠系列（已按 Top 5 +「其他」聚合，供图例、绘制器与悬停浮层共用）。
+class UsageTrendStackSeries {
+  const UsageTrendStackSeries({
+    required this.key,
+    required this.label,
+    required this.color,
+    required this.values,
+    this.tooltipLabel,
+    this.isOther = false,
+  });
+
+  final String key;
+  final String label;
+  final String? tooltipLabel;
+  final Color color;
+  final List<double> values;
+  final bool isOther;
+
+  double valueAt(int idx) => idx >= 0 && idx < values.length ? values[idx] : 0;
+}
+
+({String name, String? host}) _splitProjectStackKey(String raw) {
+  final parts = raw.split('\x1f');
+  final host = parts.length > 1 && parts.first.trim().isNotEmpty
+      ? parts.first.trim()
+      : null;
+  final rawPath = parts.length > 1 ? parts[1].trim() : raw.trim();
+  if (rawPath.isEmpty || rawPath == '未知项目') {
+    return (name: '未知项目', host: host);
+  }
+  final segs = rawPath
+      .replaceAll('\\', '/')
+      .split('/')
+      .where((e) => e.isNotEmpty)
+      .toList();
+  return (name: segs.isEmpty ? rawPath : segs.last, host: host);
+}
+
+List<Color> _stackPaletteForDim(QingyaPalette c) => [
+      c.primary,
+      c.agentClaude,
+      c.done,
+      c.agentPi,
+      c.working,
+      c.chartRose,
+    ];
+
+Color _stackOtherColor(QingyaPalette c) =>
+    c.isDark ? const Color(0xFF6B7280) : const Color(0xFF9CA3AF);
 
 /// 轻芽自研纯矢量 CustomPaint 交互式趋势图（支持双纵轴多指标叠加）：
 /// - 与活跃日历、工作节律共享发丝虚线网格、峰值金花锚点、毛玻璃磁吸读数与三套主题色板
@@ -326,6 +417,11 @@ class UsageTrendChartCard extends StatefulWidget {
     this.onMetricChanged,
     this.secondaryMetric,
     this.onSecondaryMetricChanged,
+    this.enableStackDimensions = false,
+    this.stackDimension = UsageTrendStackDimension.agent,
+    this.stackLoading = false,
+    this.onStackDimensionChanged,
+    this.onStyleChanged,
   });
 
   final List<UsageTrendPoint> points;
@@ -351,6 +447,13 @@ class UsageTrendChartCard extends StatefulWidget {
   final UsageTrendMetric? secondaryMetric;
   final ValueChanged<UsageTrendMetric?>? onSecondaryMetricChanged;
 
+  /// 是否启用四维堆叠切换栏（用量页开启：按渠道 / 按模型 / 按项目 / 按设备）。
+  final bool enableStackDimensions;
+  final UsageTrendStackDimension stackDimension;
+  final bool stackLoading;
+  final ValueChanged<UsageTrendStackDimension>? onStackDimensionChanged;
+  final ValueChanged<UsageTrendStyle>? onStyleChanged;
+
   @override
   State<UsageTrendChartCard> createState() => _UsageTrendChartCardState();
 }
@@ -359,7 +462,7 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
   late UsageTrendStyle _style;
   late UsageTrendMetric _metric;
   UsageTrendMetric? _secondaryMetric;
-  final Set<String> _focusedAgents = <String>{};
+  final Set<String> _focusedStackKeys = <String>{};
   bool _animateNext = true;
   bool _disarmScheduled = false;
   String _lastSlotSignature = '';
@@ -400,6 +503,8 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
     final metricChanged = widget.metric != null && widget.metric != _metric;
     final secondaryChanged =
         widget.secondaryMetric != oldWidget.secondaryMetric;
+    final dimChanged = widget.stackDimension != oldWidget.stackDimension;
+    final stackLoaded = oldWidget.stackLoading && !widget.stackLoading;
     if (metricChanged) {
       _metric = widget.metric!;
       _armAnimation();
@@ -408,7 +513,17 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
       _secondaryMetric = widget.secondaryMetric;
       _armAnimation();
     }
-    if (!metricChanged && !secondaryChanged && nextSig != _lastSlotSignature) {
+    if (dimChanged) {
+      _focusedStackKeys.clear();
+      _armAnimation();
+    } else if (stackLoaded) {
+      _armAnimation();
+    }
+    if (!metricChanged &&
+        !secondaryChanged &&
+        !dimChanged &&
+        !stackLoaded &&
+        nextSig != _lastSlotSignature) {
       // 仅在切换时间范围/槽位结构时播放入场变形动画，同时间窗的静默增量刷新原地更新不重播。
       _lastSlotSignature = nextSig;
       _armAnimation();
@@ -458,35 +573,144 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
     });
     widget.onMetricChanged?.call(primary);
     widget.onSecondaryMetricChanged?.call(normalizedSecondary);
+    if (styleChanged) {
+      widget.onStyleChanged?.call(UsageTrendStyle.area);
+    }
   }
 
-  void _toggleLegendAgent(String agent) {
+  void _toggleLegendKey(String key) {
     _armAnimation();
     setState(() {
-      if (_focusedAgents.contains(agent)) {
-        _focusedAgents.remove(agent);
+      if (_focusedStackKeys.contains(key)) {
+        _focusedStackKeys.remove(key);
       } else {
-        _focusedAgents.add(agent);
+        _focusedStackKeys.add(key);
       }
     });
   }
 
-  bool get _hasAgentData =>
-      widget.points.any((p) => p.byAgent.values.any((m) => m.realUsage > 0));
+  bool get _hasStackData => widget.points.any(
+        (p) => p
+            .stackMapFor(widget.stackDimension)
+            .values
+            .any((m) => m.realUsage > 0 || m.eventCount > 0),
+      );
 
-  List<String> _orderedAgents() {
-    final totals = <String, double>{};
+  bool get _hasAnyPointVolume => widget.points
+      .any((p) => p.metrics.realUsage > 0 || p.metrics.eventCount > 0);
+
+  List<UsageTrendStackSeries> _buildStackSeries(QingyaPalette c) {
+    final dim = widget.stackDimension;
+    final metricTotals = <String, double>{};
+    final usageTotals = <String, double>{};
     for (final p in widget.points) {
-      for (final e in p.byAgent.entries) {
-        final v = e.value.realUsage.toDouble();
-        if (v > 0 || e.value.eventCount > 0) {
-          totals[e.key] = (totals[e.key] ?? 0) + v;
+      for (final e in p.stackMapFor(dim).entries) {
+        final mv = UsageTrendPoint.metricValueOf(e.value, _metric);
+        final uv = e.value.realUsage.toDouble();
+        if (mv > 0 || uv > 0 || e.value.eventCount > 0) {
+          metricTotals[e.key] = (metricTotals[e.key] ?? 0) + mv;
+          usageTotals[e.key] = (usageTotals[e.key] ?? 0) + uv;
         }
       }
     }
-    final list = totals.keys.toList()
-      ..sort((a, b) => (totals[b] ?? 0).compareTo(totals[a] ?? 0));
-    return list.take(6).toList();
+    if (metricTotals.isEmpty) return const [];
+
+    final orderedKeys = metricTotals.keys.toList()
+      ..sort((a, b) {
+        final cmp = (metricTotals[b] ?? 0).compareTo(metricTotals[a] ?? 0);
+        if (cmp != 0) return cmp;
+        final uCmp = (usageTotals[b] ?? 0).compareTo(usageTotals[a] ?? 0);
+        if (uCmp != 0) return uCmp;
+        return a.compareTo(b);
+      });
+
+    // Top 5 独立着色，其余归并到中性灰「其他」，保持堆叠视觉清晰不杂乱。
+    const topLimit = 5;
+    final topKeys = orderedKeys.take(topLimit).toList();
+    final otherKeys = orderedKeys.length > topLimit
+        ? orderedKeys.sublist(topLimit)
+        : const <String>[];
+
+    // 项目维度若 Top 5 出现同名目录（跨设备同名仓库），自动附加设备名消歧。
+    final projectNameCounts = <String, int>{};
+    if (dim == UsageTrendStackDimension.project) {
+      for (final k in topKeys) {
+        final parsed = _splitProjectStackKey(k);
+        projectNameCounts[parsed.name] =
+            (projectNameCounts[parsed.name] ?? 0) + 1;
+      }
+    }
+
+    final palette = _stackPaletteForDim(c);
+    final specs = <UsageTrendStackSeries>[];
+    for (var i = 0; i < topKeys.length; i++) {
+      final key = topKeys[i];
+      String label;
+      String? tooltipLabel;
+      switch (dim) {
+        case UsageTrendStackDimension.agent:
+          label = agentDisplayName(key);
+        case UsageTrendStackDimension.model:
+          label = key.trim().isEmpty ? '未知模型' : key.trim();
+          tooltipLabel = label;
+        case UsageTrendStackDimension.project:
+          final parsed = _splitProjectStackKey(key);
+          final dup = (projectNameCounts[parsed.name] ?? 0) > 1;
+          label = dup && parsed.host != null
+              ? '${parsed.name} · ${parsed.host}'
+              : parsed.name;
+          final parts = key.split('\x1f');
+          tooltipLabel = parts.length > 1
+              ? '${parts[1]} (${parts.first})'
+              : key;
+        case UsageTrendStackDimension.machine:
+          label = key.trim().isEmpty ? '未知设备' : key.trim();
+          tooltipLabel = label;
+      }
+      final color = dim == UsageTrendStackDimension.agent
+          ? c.agentColor(key)
+          : palette[i % palette.length];
+      final values = <double>[
+        for (final p in widget.points)
+          () {
+            final m = p.stackMapFor(dim)[key];
+            return m == null ? 0.0 : UsageTrendPoint.metricValueOf(m, _metric);
+          }(),
+      ];
+      specs.add(
+        UsageTrendStackSeries(
+          key: key,
+          label: label,
+          tooltipLabel: tooltipLabel,
+          color: color,
+          values: values,
+        ),
+      );
+    }
+
+    if (otherKeys.isNotEmpty) {
+      final otherValues = <double>[
+        for (final p in widget.points)
+          otherKeys.fold<double>(0.0, (sum, k) {
+            final m = p.stackMapFor(dim)[k];
+            return sum +
+                (m == null ? 0.0 : UsageTrendPoint.metricValueOf(m, _metric));
+          }),
+      ];
+      if (otherValues.any((v) => v > 0)) {
+        specs.add(
+          UsageTrendStackSeries(
+            key: _kStackOtherKey,
+            label: '其他',
+            tooltipLabel: '其余 ${otherKeys.length} 项合并',
+            color: _stackOtherColor(c),
+            values: otherValues,
+            isOther: true,
+          ),
+        );
+      }
+    }
+    return specs;
   }
 
   ({double total, double peak, double avg, int activeSlots}) _computeStats() {
@@ -506,10 +730,13 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final canStack = _hasAgentData &&
-        _metric != UsageTrendMetric.hitRate &&
+    final isAdditiveMetric = _metric != UsageTrendMetric.hitRate &&
         _metric != UsageTrendMetric.tps &&
         _metric != UsageTrendMetric.ttft;
+    final canStack = isAdditiveMetric &&
+        (widget.enableStackDimensions
+            ? (_hasStackData || widget.stackLoading || _hasAnyPointVolume)
+            : _hasStackData);
     final effectiveStyle =
         ((_style == UsageTrendStyle.stackedAgent ||
                     _style == UsageTrendStyle.stackedArea) &&
@@ -523,11 +750,13 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
         (!isStacked && _secondaryMetric != null && _secondaryMetric != _metric)
             ? _secondaryMetric
             : null;
-    final agents = isStacked ? _orderedAgents() : const <String>[];
-    final activeAgents = _focusedAgents.isEmpty
-        ? agents
-        : agents.where(_focusedAgents.contains).toList();
-    final chartAgents = activeAgents.isEmpty ? agents : activeAgents;
+    final stackSeries =
+        isStacked ? _buildStackSeries(c) : const <UsageTrendStackSeries>[];
+    final activeStackSeries = _focusedStackKeys.isEmpty
+        ? stackSeries
+        : stackSeries.where((s) => _focusedStackKeys.contains(s.key)).toList();
+    final chartStackSeries =
+        activeStackSeries.isEmpty ? stackSeries : activeStackSeries;
     final stats = _computeStats();
     final accent = usageTrendMetricColor(c, _metric);
     final secondaryAccent = effectiveSecondary == null
@@ -537,25 +766,39 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
     final disableAnim = !_animateNext || QingyaMotion.isReduced(context);
     final animMs = disableAnim ? 0 : 360;
 
-    final chartArea = widget.points.isEmpty
-        ? Center(
-            child: Text(
-              '暂无趋势数据',
-              style: TextStyle(fontSize: 12, color: c.textTertiary),
-            ),
-          )
-        : QingyaTrendCanvas(
-            points: widget.points,
-            metric: _metric,
-            secondaryMetric: effectiveSecondary,
-            style: effectiveStyle,
-            accent: accent,
-            secondaryAccent: secondaryAccent,
-            agents: chartAgents,
-            avgValue: stats.avg,
-            peakValue: stats.peak,
-            animationDurationMs: animMs,
-          );
+    final Widget chartArea;
+    if (widget.points.isEmpty) {
+      chartArea = Center(
+        child: Text(
+          '暂无趋势数据',
+          style: TextStyle(fontSize: 12, color: c.textTertiary),
+        ),
+      );
+    } else if (isStacked && !widget.stackLoading && stackSeries.isEmpty) {
+      chartArea = Center(
+        child: Text(
+          '当前时间窗暂无${widget.stackDimension.label}堆叠数据',
+          style: TextStyle(fontSize: 12, color: c.textTertiary),
+        ),
+      );
+    } else {
+      chartArea = AnimatedOpacity(
+        duration: const Duration(milliseconds: 160),
+        opacity: isStacked && widget.stackLoading ? 0.52 : 1.0,
+        child: QingyaTrendCanvas(
+          points: widget.points,
+          metric: _metric,
+          secondaryMetric: effectiveSecondary,
+          style: effectiveStyle,
+          accent: accent,
+          secondaryAccent: secondaryAccent,
+          stackSeries: chartStackSeries,
+          avgValue: stats.avg,
+          peakValue: stats.peak,
+          animationDurationMs: animMs,
+        ),
+      );
+    }
 
     final wide = isWideLayout(context);
     final peakAvgText =
@@ -563,9 +806,11 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
     final styleToggle = _ChartStyleIconToggle(
       value: effectiveStyle,
       canStack: canStack,
+      multiDimStack: widget.enableStackDimensions,
       onChanged: (v) {
         _armAnimation();
         setState(() => _style = v);
+        widget.onStyleChanged?.call(v);
       },
     );
 
@@ -673,21 +918,39 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
             ),
             const SizedBox(height: 8),
           ],
-          if (agents.isNotEmpty) ...[
+          // 堆叠维度切换条（与双纵轴工具条互斥，仅在堆叠模式下展示）
+          if (widget.allowControls &&
+              widget.enableStackDimensions &&
+              isStacked &&
+              widget.points.isNotEmpty) ...[
+            _StackDimensionToolbar(
+              value: widget.stackDimension,
+              loading: widget.stackLoading,
+              onChanged: (dim) {
+                if (dim == widget.stackDimension) return;
+                _focusedStackKeys.clear();
+                _armAnimation();
+                widget.onStackDimensionChanged?.call(dim);
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+          if (stackSeries.isNotEmpty) ...[
             Wrap(
               spacing: 8,
               runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                for (final agent in agents)
+                for (final item in stackSeries)
                   Builder(
                     builder: (_) {
-                      final hasFocus = _focusedAgents.isNotEmpty;
-                      final focused = _focusedAgents.contains(agent);
+                      final hasFocus = _focusedStackKeys.isNotEmpty;
+                      final focused = _focusedStackKeys.contains(item.key);
                       final dimmed = hasFocus && !focused;
-                      return MouseRegion(
+                      final pill = MouseRegion(
                         cursor: SystemMouseCursors.click,
                         child: GestureDetector(
-                          onTap: () => _toggleLegendAgent(agent),
+                          onTap: () => _toggleLegendKey(item.key),
                           child: AnimatedOpacity(
                             duration: const Duration(milliseconds: 140),
                             opacity: dimmed ? 0.36 : 1.0,
@@ -713,21 +976,28 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
                                     width: 8,
                                     height: 8,
                                     decoration: BoxDecoration(
-                                      color: c.agentColor(agent),
+                                      color: item.color,
                                       borderRadius: BorderRadius.circular(2.5),
                                     ),
                                   ),
                                   const SizedBox(width: 5),
-                                  Text(
-                                    agentDisplayName(agent),
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      fontWeight: focused
-                                          ? FontWeight.w600
-                                          : FontWeight.w500,
-                                      color: focused
-                                          ? c.textPrimary
-                                          : c.textSecondary,
+                                  ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 164,
+                                    ),
+                                    child: Text(
+                                      item.label,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: focused
+                                            ? FontWeight.w600
+                                            : FontWeight.w500,
+                                        color: focused
+                                            ? c.textPrimary
+                                            : c.textSecondary,
+                                      ),
                                     ),
                                   ),
                                 ],
@@ -736,7 +1006,39 @@ class _UsageTrendChartCardState extends State<UsageTrendChartCard> {
                           ),
                         ),
                       );
+                      if (item.tooltipLabel != null &&
+                          item.tooltipLabel != item.label) {
+                        return Tooltip(
+                          message: item.tooltipLabel!,
+                          child: pill,
+                        );
+                      }
+                      return pill;
                     },
+                  ),
+                if (_focusedStackKeys.isNotEmpty)
+                  MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: GestureDetector(
+                      onTap: () {
+                        _armAnimation();
+                        setState(_focusedStackKeys.clear);
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 3,
+                        ),
+                        child: Text(
+                          '重置',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                            color: c.textTertiary,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
               ],
             ),
@@ -1022,6 +1324,92 @@ class _LegendSwatchPainter extends CustomPainter {
       oldDelegate.color != color || oldDelegate.dashed != dashed;
 }
 
+/// 堆叠维度分段栏（按渠道 / 按模型 / 按项目 / 按设备），仅在堆叠模式下展示。
+class _StackDimensionToolbar extends StatelessWidget {
+  const _StackDimensionToolbar({
+    required this.value,
+    required this.loading,
+    required this.onChanged,
+  });
+
+  final UsageTrendStackDimension value;
+  final bool loading;
+  final ValueChanged<UsageTrendStackDimension> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Row(
+      children: [
+        Flexible(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Container(
+              padding: const EdgeInsets.all(2.5),
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle,
+                borderRadius: BorderRadius.circular(QingyaRadius.sm),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final dim in UsageTrendStackDimension.values)
+                    InkWell(
+                      borderRadius: BorderRadius.circular(QingyaRadius.xs + 1),
+                      onTap: () => onChanged(dim),
+                      child: AnimatedContainer(
+                        duration:
+                            QingyaMotion.duration(context, QingyaMotion.fast),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: dim == value
+                              ? c.cardElevated
+                              : Colors.transparent,
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.xs + 1),
+                        ),
+                        child: Text(
+                          dim.label,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: dim == value
+                                ? FontWeight.w600
+                                : FontWeight.w500,
+                            color:
+                                dim == value ? c.textPrimary : c.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (loading) ...[
+          const SizedBox(width: 10),
+          SizedBox(
+            width: 11,
+            height: 11,
+            child: CircularProgressIndicator(
+              strokeWidth: 1.6,
+              color: c.textTertiary,
+            ),
+          ),
+          const SizedBox(width: 5),
+          Text(
+            '加载中',
+            style: TextStyle(fontSize: 11, color: c.textTertiary),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
 /// 纯矢量轻芽趋势画布（对外暴露 `animationDurationMs` 与 `Key('usage_trend_plot_area')` 便于精准测试）。
 class QingyaTrendCanvas extends StatefulWidget {
   const QingyaTrendCanvas({
@@ -1030,7 +1418,7 @@ class QingyaTrendCanvas extends StatefulWidget {
     required this.metric,
     required this.style,
     required this.accent,
-    required this.agents,
+    required this.stackSeries,
     required this.avgValue,
     required this.peakValue,
     required this.animationDurationMs,
@@ -1044,7 +1432,7 @@ class QingyaTrendCanvas extends StatefulWidget {
   final UsageTrendStyle style;
   final Color accent;
   final Color? secondaryAccent;
-  final List<String> agents;
+  final List<UsageTrendStackSeries> stackSeries;
   final double avgValue;
   final double peakValue;
   final int animationDurationMs;
@@ -1113,10 +1501,10 @@ class _QingyaTrendCanvasState extends State<QingyaTrendCanvas>
 
     final pValues = isStacked
         ? [
-            for (final p in pts)
-              widget.agents.fold<double>(
+            for (var i = 0; i < pts.length; i++)
+              widget.stackSeries.fold<double>(
                 0.0,
-                (sum, a) => sum + p.agentValueOf(a, widget.metric),
+                (sum, s) => sum + s.valueAt(i),
               ),
           ]
         : [for (final p in pts) p.valueOf(widget.metric)];
@@ -1249,7 +1637,7 @@ class _QingyaTrendCanvasState extends State<QingyaTrendCanvas>
                       style: widget.style,
                       accent: widget.accent,
                       secondaryAccent: widget.secondaryAccent,
-                      agents: widget.agents,
+                      stackSeries: widget.stackSeries,
                       fromNormP: _fromNormP,
                       toNormP: _toNormP,
                       fromNormS: _fromNormS,
@@ -1296,12 +1684,13 @@ class _QingyaTrendCanvasState extends State<QingyaTrendCanvas>
                         child: _TrackballTooltipCard(
                           palette: c,
                           point: widget.points[idx],
+                          pointIndex: idx,
                           metric: widget.metric,
                           secondaryMetric:
                               _hasSecondary ? widget.secondaryMetric : null,
                           accent: widget.accent,
                           secondaryAccent: widget.secondaryAccent,
-                          agents: isStacked ? widget.agents : const [],
+                          stackSeries: isStacked ? widget.stackSeries : const [],
                         ),
                       ),
                     );
@@ -1359,7 +1748,7 @@ class _QingyaTrendPainter extends CustomPainter {
     required this.style,
     required this.accent,
     required this.secondaryAccent,
-    required this.agents,
+    required this.stackSeries,
     required this.fromNormP,
     required this.toNormP,
     required this.fromNormS,
@@ -1381,7 +1770,7 @@ class _QingyaTrendPainter extends CustomPainter {
   final UsageTrendStyle style;
   final Color accent;
   final Color? secondaryAccent;
-  final List<String> agents;
+  final List<UsageTrendStackSeries> stackSeries;
   final List<double> fromNormP;
   final List<double> toNormP;
   final List<double> fromNormS;
@@ -1546,16 +1935,15 @@ class _QingyaTrendPainter extends CustomPainter {
         final cx = layout.xOf(i);
         final dim = activeIdx != null && activeIdx != i;
         var accY = r.bottom;
-        for (var ai = 0; ai < agents.length; ai++) {
-          final rawV = points[i].agentValueOf(agents[ai], metric) * t;
+        for (var si = 0; si < stackSeries.length; si++) {
+          final series = stackSeries[si];
+          final rawV = series.valueAt(i) * t;
           if (rawV <= 0) continue;
           final bh = (rawV / pCeiling).clamp(0.0, 1.0) * r.height;
           if (bh < 0.8) continue;
           final yTop = math.max(r.top, accY - bh);
-          final isTop = ai == agents.length - 1 ||
-              agents
-                  .skip(ai + 1)
-                  .every((a) => points[i].agentValueOf(a, metric) <= 0);
+          final isTop = si == stackSeries.length - 1 ||
+              stackSeries.skip(si + 1).every((s) => s.valueAt(i) <= 0);
           final rect = Rect.fromLTRB(
             cx - barW / 2,
             yTop,
@@ -1572,19 +1960,17 @@ class _QingyaTrendPainter extends CustomPainter {
           canvas.drawRRect(
             rr,
             Paint()
-              ..color = palette
-                  .agentColor(agents[ai])
-                  .withValues(alpha: dim ? 0.32 : 0.88),
+              ..color = series.color.withValues(alpha: dim ? 0.32 : 0.88),
           );
           accY = yTop;
         }
       }
     } else if (style == UsageTrendStyle.stackedArea) {
       var prevTops = List<double>.filled(n, r.bottom);
-      for (final agent in agents) {
+      for (final series in stackSeries) {
         final nextTops = <double>[];
         for (var i = 0; i < n; i++) {
-          final v = points[i].agentValueOf(agent, metric) * t;
+          final v = series.valueAt(i) * t;
           final dy = (v / pCeiling).clamp(0.0, 1.0) * r.height;
           nextTops.add(math.max(r.top, prevTops[i] - dy));
         }
@@ -1597,7 +1983,7 @@ class _QingyaTrendPainter extends CustomPainter {
           areaPath.lineTo(layout.xOf(i), prevTops[i]);
         }
         areaPath.close();
-        final agColor = palette.agentColor(agent);
+        final sColor = series.color;
         canvas.drawPath(
           areaPath,
           Paint()
@@ -1605,15 +1991,15 @@ class _QingyaTrendPainter extends CustomPainter {
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
               colors: [
-                agColor.withValues(alpha: palette.isDark ? 0.30 : 0.22),
-                agColor.withValues(alpha: 0.03),
+                sColor.withValues(alpha: palette.isDark ? 0.30 : 0.22),
+                sColor.withValues(alpha: 0.03),
               ],
             ).createShader(r),
         );
         canvas.drawPath(
           upperPath,
           Paint()
-            ..color = agColor
+            ..color = sColor
             ..style = PaintingStyle.stroke
             ..strokeWidth = 1.5
             ..strokeCap = StrokeCap.round,
@@ -1901,6 +2287,7 @@ class _QingyaTrendPainter extends CustomPainter {
         oldDelegate.secondaryAccent != secondaryAccent ||
         oldDelegate.pCeiling != pCeiling ||
         oldDelegate.sCeiling != sCeiling ||
+        !identical(oldDelegate.stackSeries, stackSeries) ||
         !identical(oldDelegate.points, points) ||
         !identical(oldDelegate.toNormP, toNormP) ||
         !identical(oldDelegate.toNormS, toNormS);
@@ -2100,10 +2487,12 @@ class _ChartStyleIconToggle extends StatelessWidget {
     required this.value,
     required this.canStack,
     required this.onChanged,
+    this.multiDimStack = false,
   });
 
   final UsageTrendStyle value;
   final bool canStack;
+  final bool multiDimStack;
   final ValueChanged<UsageTrendStyle> onChanged;
 
   @override
@@ -2113,7 +2502,11 @@ class _ChartStyleIconToggle extends StatelessWidget {
       (UsageTrendStyle.area, Icons.show_chart_rounded, '曲线面积'),
       (UsageTrendStyle.bar, Icons.bar_chart_rounded, '柱状图'),
       if (canStack)
-        (UsageTrendStyle.stackedAgent, Icons.stacked_bar_chart_rounded, '按渠道堆叠'),
+        (
+          UsageTrendStyle.stackedAgent,
+          Icons.stacked_bar_chart_rounded,
+          multiDimStack ? '堆叠图' : '按渠道堆叠',
+        ),
     ];
     return Container(
       padding: const EdgeInsets.all(3),
@@ -2167,20 +2560,22 @@ class _TrackballTooltipCard extends StatelessWidget {
   const _TrackballTooltipCard({
     required this.palette,
     required this.point,
+    required this.pointIndex,
     required this.metric,
     required this.accent,
-    required this.agents,
+    required this.stackSeries,
     this.secondaryMetric,
     this.secondaryAccent,
   });
 
   final QingyaPalette palette;
   final UsageTrendPoint point;
+  final int pointIndex;
   final UsageTrendMetric metric;
   final UsageTrendMetric? secondaryMetric;
   final Color accent;
   final Color? secondaryAccent;
-  final List<String> agents;
+  final List<UsageTrendStackSeries> stackSeries;
 
   @override
   Widget build(BuildContext context) {
@@ -2189,18 +2584,27 @@ class _TrackballTooltipCard extends StatelessWidget {
     const fg = Color(0xFFF6F5F2);
     const sub = Color(0xB8F6F5F2);
 
-    final activeAgents = <({String agent, double value})>[
-      for (final a in agents)
-        if (point.agentValueOf(a, metric) > 0)
-          (agent: a, value: point.agentValueOf(a, metric)),
-    ];
+    final activeItems = <({String label, Color color, double value, bool isOther})>[
+      for (final s in stackSeries)
+        if (s.valueAt(pointIndex) > 0)
+          (
+            label: s.label,
+            color: s.color,
+            value: s.valueAt(pointIndex),
+            isOther: s.isOther,
+          ),
+    ]..sort((a, b) {
+        if (a.isOther != b.isOther) return a.isOther ? 1 : -1;
+        return b.value.compareTo(a.value);
+      });
+    final activeTotal = activeItems.fold<double>(0.0, (s, e) => s + e.value);
 
     final showExtraCost = metric == UsageTrendMetric.tokens &&
         secondaryMetric != UsageTrendMetric.cost &&
         point.metrics.estimatedCostUsd != null;
 
     return Container(
-      constraints: const BoxConstraints(minWidth: 142, maxWidth: 214),
+      constraints: const BoxConstraints(minWidth: 148, maxWidth: 232),
       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
       decoration: BoxDecoration(
         color: bg,
@@ -2358,11 +2762,11 @@ class _TrackballTooltipCard extends StatelessWidget {
               ],
             ),
           ],
-          if (activeAgents.isNotEmpty) ...[
+          if (activeItems.isNotEmpty) ...[
             const SizedBox(height: 6),
             Container(height: 1, color: Colors.white.withValues(alpha: 0.1)),
             const SizedBox(height: 5),
-            for (final item in activeAgents)
+            for (final item in activeItems)
               Padding(
                 padding: const EdgeInsets.only(bottom: 2.5),
                 child: Row(
@@ -2372,14 +2776,14 @@ class _TrackballTooltipCard extends StatelessWidget {
                       width: 6,
                       height: 6,
                       decoration: BoxDecoration(
-                        color: c.agentColor(item.agent),
+                        color: item.color,
                         borderRadius: BorderRadius.circular(2),
                       ),
                     ),
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
-                        agentDisplayName(item.agent),
+                        item.label,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 10.5, color: sub),
@@ -2395,6 +2799,17 @@ class _TrackballTooltipCard extends StatelessWidget {
                         fontFeatures: kTabularFigures,
                       ),
                     ),
+                    if (activeItems.length > 1 && activeTotal > 0) ...[
+                      const SizedBox(width: 4),
+                      Text(
+                        '${(item.value / activeTotal * 100).round()}%',
+                        style: const TextStyle(
+                          fontSize: 9.5,
+                          color: sub,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),

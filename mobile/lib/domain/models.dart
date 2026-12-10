@@ -2781,3 +2781,18 @@ class UsageInsightData {
     );
   }
 }
+
+/// 趋势图堆叠拆解维度（按渠道 / 按模型 / 按项目 / 按设备）。
+enum UsageTrendStackDimension {
+  agent,
+  model,
+  project,
+  machine;
+
+  String get label => switch (this) {
+        UsageTrendStackDimension.agent => '按渠道',
+        UsageTrendStackDimension.model => '按模型',
+        UsageTrendStackDimension.project => '按项目',
+        UsageTrendStackDimension.machine => '按设备',
+      };
+}

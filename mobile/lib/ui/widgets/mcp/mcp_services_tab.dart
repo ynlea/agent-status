@@ -543,7 +543,7 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
                 ),
                 const SizedBox(width: 7),
                 Text(
-                  '工具服务（${visibleServices.length}）',
+                  'MCP服务（${visibleServices.length}）',
                   style: TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w600,

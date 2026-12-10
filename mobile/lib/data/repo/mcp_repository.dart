@@ -1134,6 +1134,84 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     }
   }
 
+  /// 快捷更新某个全局 MCP 服务对指定代理的可见性（乐观更新，失败自动回滚）。
+  Future<void> setGlobalUpstreamAgentVisibility(
+    MCPUpstreamTemplate upstream,
+    String clientId,
+    bool enabled,
+  ) async {
+    final nextAgents = upstream.agents.withAgentEnabled(clientId, enabled);
+    final updated = upstream.copyWith(
+      scope: kMCPScopeGlobal,
+      agents: nextAgents,
+      updatedAt: DateTime.now(),
+    );
+    if (_conn.demoMode) {
+      await upsertGlobalUpstream(updated);
+      return;
+    }
+    final client = _client();
+    if (client == null) return;
+    final rollback = state;
+    if (state.config != null) {
+      state = state.copyWith(
+        config: state.config!.copyWith(
+          upstreams: _upsertList(
+            state.config!.upstreams,
+            updated,
+            (u) => u.id == updated.id,
+          ),
+        ),
+        clearError: true,
+      );
+    }
+    try {
+      final resp = await client.upsertMcpUpstream(updated);
+      if (!mounted) return;
+      final saved = resp.upstream ?? updated;
+      _applyConfigPatch(
+        (cur) => cur.copyWith(
+          upstreams: _upsertList(
+            cur.upstreams,
+            saved,
+            (u) => u.id == saved.id,
+          ),
+        ),
+        version: resp.version,
+      );
+    } catch (e) {
+      if (mounted) {
+        state = rollback.copyWith(error: _friendlyError(e));
+      }
+    }
+  }
+
+  /// 快捷更新某台设备的本机 MCP 服务对指定代理的可见性（乐观更新，失败自动回滚）。
+  Future<void> setDeviceLocalUpstreamAgentVisibility(
+    String machineId,
+    MCPUpstreamTemplate localUpstream,
+    String clientId,
+    bool enabled,
+  ) async {
+    final existing = state.detailFor(machineId)?.override ??
+        state.config?.overrideFor(machineId) ??
+        MCPDeviceOverride(machineId: machineId);
+    final nextAgents = localUpstream.agents.withAgentEnabled(clientId, enabled);
+    final updated = localUpstream.copyWith(
+      agents: nextAgents,
+      updatedAt: DateTime.now(),
+    );
+    final nextLocals = _upsertList(
+      existing.localUpstreams,
+      updated,
+      (u) => u.id == updated.id && u.scope == updated.scope,
+    );
+    await upsertDeviceOverride(
+      existing.copyWith(localUpstreams: nextLocals),
+      optimistic: true,
+    );
+  }
+
   Future<void> deleteGlobalUpstream(String id) async {
     if (_conn.demoMode) {
       final cur = state.config ?? _buildDemoMcpState().config!;

@@ -41,7 +41,7 @@ type Store interface {
 	ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, duplicates int)
 	// UsageSummary aggregates metrics for the query window.
 	UsageSummary(q apitypes.UsageQuery) apitypes.UsageSummaryResponse
-	// UsageBreakdown aggregates metrics grouped by agent|model|machine|day|hour|project|day_agent|hour_agent.
+	// UsageBreakdown aggregates metrics grouped by agent|model|machine|day|hour|project|session|day_agent|hour_agent|day_model|hour_model|day_project|hour_project|day_machine|hour_machine.
 	UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakdownResponse
 	// UsageInsight returns rich single-entity/slice analytics (charts, metadata, top sessions, attribution) for drill-down drawers.
 	UsageInsight(q apitypes.UsageInsightQuery) apitypes.UsageInsightResponse

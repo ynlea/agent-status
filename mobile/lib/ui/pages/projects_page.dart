@@ -108,14 +108,20 @@ class _ProjectsPageState extends ConsumerState<ProjectsPage> {
     final wide = isWideLayout(context);
     final conn = ref.watch(activeConnectionProvider);
     final isLocalMode = conn.isLocalMode;
-    final statusSnap = ref.watch(statusRepositoryProvider);
+    final statusConnected = ref.watch(
+      statusRepositoryProvider.select((s) => s.connected),
+    );
+    ref.watch(
+      statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
+    );
+    final statusMachines = ref.read(statusRepositoryProvider).machines;
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     final skillState = ref.watch(skillRepositoryProvider);
     final selectedMcpId = ref.watch(mcpSelectedMachineIdProvider);
     final selectedSkillId = ref.watch(skillSelectedMachineIdProvider);
 
     final machines = collectWorkspaceMachines(
-      statusMachines: statusSnap.machines,
+      statusMachines: statusMachines,
       mcpState: mcpState,
       skillState: skillState,
     );
@@ -173,80 +179,80 @@ class _ProjectsPageState extends ConsumerState<ProjectsPage> {
         : null;
 
     final hPad = qingyaHorizontalPadding(context);
-    final listContent = SingleChildScrollView(
+    final sections = <Widget>[
+      QingyaDisconnectBanner(
+        connected: statusConnected,
+        error: mcpState.error ?? skillState.error,
+        connection: conn,
+        onRetry: () => unawaited(_refreshAll(selected)),
+      ),
+      if (busyHint != null)
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          margin: const EdgeInsets.only(bottom: 12),
+          decoration: BoxDecoration(
+            color: c.primarySoft,
+            borderRadius: BorderRadius.circular(QingyaRadius.md),
+          ),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: c.primary,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  busyHint,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: c.primary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      QingyaFadeThroughSwitcher(
+        child: loading
+            ? const KeyedSubtree(
+                key: ValueKey('projects-loading'),
+                child: QingyaListSkeleton(
+                  itemCount: 3,
+                  showMetricsStrip: false,
+                ),
+              )
+            : KeyedSubtree(
+                key: ValueKey(
+                  'projects-content-${selected?.machineId ?? 'none'}',
+                ),
+                child: McpProjectsTab(
+                  state: mcpState,
+                  machine: selected?.toMcpOverviewFallback(),
+                  onCreateProject: () =>
+                      unawaited(_openCreateProject(selected)),
+                ),
+              ),
+      ),
+    ];
+
+    final listContent = ListView.builder(
       controller: _scrollCtrl,
       physics: qingyaScrollPhysics(alwaysScrollable: true),
+      cacheExtent: kQingyaScrollCacheExtent,
       padding: EdgeInsets.fromLTRB(
         hPad,
         wide ? 16 : 12,
         hPad,
         wide ? 40 : MediaQuery.paddingOf(context).bottom + 32,
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          QingyaDisconnectBanner(
-            connected: statusSnap.connected,
-            error: mcpState.error ?? skillState.error,
-            connection: conn,
-            onRetry: () => unawaited(_refreshAll(selected)),
-          ),
-          if (busyHint != null) ...[
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              margin: const EdgeInsets.only(bottom: 12),
-              decoration: BoxDecoration(
-                color: c.primarySoft,
-                borderRadius: BorderRadius.circular(QingyaRadius.md),
-              ),
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: c.primary,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      busyHint,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                        color: c.primary,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-          QingyaFadeThroughSwitcher(
-            child: loading
-                ? const KeyedSubtree(
-                    key: ValueKey('projects-loading'),
-                    child: QingyaListSkeleton(
-                      itemCount: 3,
-                      showMetricsStrip: false,
-                    ),
-                  )
-                : KeyedSubtree(
-                    key: ValueKey(
-                      'projects-content-${selected?.machineId ?? 'none'}',
-                    ),
-                    child: McpProjectsTab(
-                      state: mcpState,
-                      machine: selected?.toMcpOverviewFallback(),
-                      onCreateProject: () =>
-                          unawaited(_openCreateProject(selected)),
-                    ),
-                  ),
-          ),
-        ],
-      ),
+      itemCount: sections.length,
+      itemBuilder: (context, index) => sections[index],
     );
 
     final scrollBody = wide
@@ -267,7 +273,7 @@ class _ProjectsPageState extends ConsumerState<ProjectsPage> {
       body: Column(
         children: [
           QingyaGlassHeader(
-            title: '项目',
+            title: '项目覆写',
             loading: wide && (loading || busy),
             leading: (!wide && !widget.managedByShell)
                 ? QingyaHeaderIconButton(

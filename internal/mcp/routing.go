@@ -106,7 +106,7 @@ func ResolveVisibleUpstreams(cfg *EffectiveConfig, autoMode bool, activeProject,
 			if !ru.Def.Enabled {
 				continue
 			}
-			if !IsVisibleToAgent(ru.Def.Agents.Only, visibilityAgent) {
+			if !IsVisibleToAgent(ru.Def.Agents, visibilityAgent) {
 				continue
 			}
 			byID[id] = ru
@@ -117,7 +117,7 @@ func ResolveVisibleUpstreams(cfg *EffectiveConfig, autoMode bool, activeProject,
 			if !ru.Def.Enabled {
 				continue
 			}
-			if !IsVisibleToAgent(ru.Def.Agents.Only, visibilityAgent) {
+			if !IsVisibleToAgent(ru.Def.Agents, visibilityAgent) {
 				continue
 			}
 			byID[id] = ru
@@ -837,7 +837,7 @@ func ValidateToolTargetLive(cfg *EffectiveConfig, target ToolRouteTarget, visibi
 	if !ru.Def.Enabled {
 		return fmt.Errorf("upstream %s is disabled", target.ServiceID)
 	}
-	if !IsVisibleToAgent(ru.Def.Agents.Only, visibilityAgent) {
+	if !IsVisibleToAgent(ru.Def.Agents, visibilityAgent) {
 		return fmt.Errorf("upstream %s is not visible to client %q", target.ServiceID, visibilityAgent)
 	}
 	if !autoMode && target.Scope != activeProject {

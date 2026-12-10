@@ -96,27 +96,58 @@ const _secondaryDestinations = <_NavDestination>[
   ),
 ];
 
-/// 工作区共用导航（合并原 MCP 客户端/项目 与 技能代理目录，供两侧共用）。
-const _workspaceDestinations = <(_NavDestination, int)>[
+enum _WorkspaceNavKind { branch, gateway, skill }
+
+/// 工作区桌面侧栏分组（Agent代理 / MCP管理 / SKILL管理 / SKILL市场 / 项目覆写）。
+const _workspaceDestinations = <(_NavDestination, _WorkspaceNavKind, int)>[
   (
     _NavDestination(
-      label: '代理',
+      label: 'Agent代理',
       icon: Icons.cable_outlined,
       activeIcon: Icons.cable_rounded,
     ),
+    _WorkspaceNavKind.branch,
     10,
   ),
   (
     _NavDestination(
-      label: '项目',
+      label: 'MCP管理',
+      icon: Icons.extension_outlined,
+      activeIcon: Icons.extension_rounded,
+    ),
+    _WorkspaceNavKind.gateway,
+    kMcpTabServices,
+  ),
+  (
+    _NavDestination(
+      label: 'SKILL管理',
+      icon: Icons.auto_awesome_outlined,
+      activeIcon: Icons.auto_awesome_rounded,
+    ),
+    _WorkspaceNavKind.skill,
+    kSkillTabLibrary,
+  ),
+  (
+    _NavDestination(
+      label: 'SKILL市场',
+      icon: Icons.explore_outlined,
+      activeIcon: Icons.explore_rounded,
+    ),
+    _WorkspaceNavKind.skill,
+    kSkillTabDiscover,
+  ),
+  (
+    _NavDestination(
+      label: '项目覆写',
       icon: Icons.folder_outlined,
       activeIcon: Icons.folder_rounded,
     ),
+    _WorkspaceNavKind.branch,
     11,
   ),
 ];
 
-/// MCP 网关桌面侧栏分组子导航（精简为实时路由 / 工具服务 / 调用日志）。
+/// MCP 网关运行态桌面侧栏分组（实时路由 / 调用日志）。
 const _gatewayDestinations = <(_NavDestination, int)>[
   (
     _NavDestination(
@@ -128,39 +159,11 @@ const _gatewayDestinations = <(_NavDestination, int)>[
   ),
   (
     _NavDestination(
-      label: '工具服务',
-      icon: Icons.extension_outlined,
-      activeIcon: Icons.extension_rounded,
-    ),
-    kMcpTabServices,
-  ),
-  (
-    _NavDestination(
       label: '调用日志',
       icon: Icons.swap_horiz_outlined,
       activeIcon: Icons.swap_horiz_rounded,
     ),
     kMcpTabCalls,
-  ),
-];
-
-/// 技能管理桌面侧栏分组子导航（技能库 / 技能市场）。
-const _skillDestinations = <(_NavDestination, int)>[
-  (
-    _NavDestination(
-      label: '技能库',
-      icon: Icons.auto_awesome_outlined,
-      activeIcon: Icons.auto_awesome_rounded,
-    ),
-    kSkillTabLibrary,
-  ),
-  (
-    _NavDestination(
-      label: '技能市场',
-      icon: Icons.explore_outlined,
-      activeIcon: Icons.explore_rounded,
-    ),
-    kSkillTabDiscover,
   ),
 ];
 
@@ -1487,25 +1490,65 @@ class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
                         onTap: () => onTap(7),
                       ),
 
-                    // 分组 3：工作区（MCP 与技能共用的代理与项目入口）
+                    // 分组 3：工作区（Agent代理 / MCP管理 / SKILL管理 / SKILL市场 / 项目覆写）
                     const SizedBox(height: 8),
                     _SidebarGroupHeader(
                       title: '工作区',
                       labelOpacity: labelOpacity,
                     ),
-                    for (final (dest, branchIndex) in _workspaceDestinations)
-                      _SidebarTile(
-                        key: _keyFor('branch_$branchIndex'),
-                        destination: dest,
-                        selected: index == branchIndex,
-                        useSharedIndicator: showScrollPill,
-                        collapsed: collapsed,
-                        labelOpacity: labelOpacity,
-                        badgeCount: 0,
-                        onTap: () => onTap(branchIndex),
-                      ),
+                    for (final (dest, kind, target) in _workspaceDestinations)
+                      switch (kind) {
+                        _WorkspaceNavKind.branch => _SidebarTile(
+                            key: _keyFor('branch_$target'),
+                            destination: dest,
+                            selected: index == target,
+                            useSharedIndicator: showScrollPill,
+                            collapsed: collapsed,
+                            labelOpacity: labelOpacity,
+                            badgeCount: 0,
+                            onTap: () => onTap(target),
+                          ),
+                        _WorkspaceNavKind.gateway => _SidebarTile(
+                            key: _keyFor('gateway_$target'),
+                            destination: dest,
+                            selected: index == 8 && gatewayTab == target,
+                            useSharedIndicator: showScrollPill,
+                            collapsed: collapsed,
+                            labelOpacity: labelOpacity,
+                            badgeCount: 0,
+                            onTap: () => onSelectGatewayTab(target),
+                          ),
+                        _WorkspaceNavKind.skill => _SidebarTile(
+                            key: _keyFor('skill_$target'),
+                            destination: dest,
+                            selected: index == 9 && skillTab == target,
+                            useSharedIndicator: showScrollPill,
+                            collapsed: collapsed,
+                            labelOpacity: labelOpacity,
+                            badgeCount: target == kSkillTabLibrary
+                                ? (skillConflictCount > 0
+                                    ? skillConflictCount
+                                    : skillPendingCount)
+                                : 0,
+                            badgeColor: target == kSkillTabLibrary
+                                ? (skillConflictCount > 0
+                                    ? c.confirm
+                                    : (skillPendingCount > 0
+                                        ? c.working
+                                        : null))
+                                : null,
+                            badgeSoft: target == kSkillTabLibrary
+                                ? (skillConflictCount > 0
+                                    ? c.confirmSoft
+                                    : (skillPendingCount > 0
+                                        ? c.workingSoft
+                                        : null))
+                                : null,
+                            onTap: () => onSelectSkillTab(target),
+                          ),
+                      },
 
-                    // 分组 4：MCP 网关（实时路由 / 工具服务 / 调用日志）
+                    // 分组 4：MCP 网关（实时路由 / 调用日志）
                     const SizedBox(height: 8),
                     _SidebarGroupHeader(
                       title: 'MCP 网关',
@@ -1537,40 +1580,6 @@ class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
                                     : null))
                             : null,
                         onTap: () => onSelectGatewayTab(gTab),
-                      ),
-
-                    // 分组 5：技能管理（技能库 / 发现安装）
-                    const SizedBox(height: 8),
-                    _SidebarGroupHeader(
-                      title: '技能管理',
-                      labelOpacity: labelOpacity,
-                    ),
-                    for (final (dest, sTab) in _skillDestinations)
-                      _SidebarTile(
-                        key: _keyFor('skill_$sTab'),
-                        destination: dest,
-                        selected: index == 9 && skillTab == sTab,
-                        useSharedIndicator: showScrollPill,
-                        collapsed: collapsed,
-                        labelOpacity: labelOpacity,
-                        badgeCount: sTab == kSkillTabLibrary
-                            ? (skillConflictCount > 0
-                                ? skillConflictCount
-                                : skillPendingCount)
-                            : 0,
-                        badgeColor: sTab == kSkillTabLibrary
-                            ? (skillConflictCount > 0
-                                ? c.confirm
-                                : (skillPendingCount > 0 ? c.working : null))
-                            : null,
-                        badgeSoft: sTab == kSkillTabLibrary
-                            ? (skillConflictCount > 0
-                                ? c.confirmSoft
-                                : (skillPendingCount > 0
-                                    ? c.workingSoft
-                                    : null))
-                            : null,
-                        onTap: () => onSelectSkillTab(sTab),
                       ),
                   ],
                 ),

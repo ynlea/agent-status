@@ -575,13 +575,26 @@ class QingyaGlassHeader extends StatelessWidget {
             ),
           );
 
-    // 真实吸顶毛玻璃：适度高斯模糊 + 顶部 1px 微柔光边 + 绘制边界隔离滚动开销；
-    // 精简动效模式下自动退回轻盈半透明实底。
+    // 轻透吸顶页头：柔和半透明分层底色 + 顶部微高光边 + 绘制边界隔离，
+    // 顶栏与滚动区垂直分栏不重叠，去掉无意义的实时离屏模糊以消除额外 GPU 渲染通道。
     final headerSurface = Container(
       decoration: BoxDecoration(
-        color: reducedMotion
-            ? c.glassSubtle
-            : c.scaffold.withValues(alpha: c.isDark ? 0.78 : 0.82),
+        color: c.scaffold.withValues(alpha: c.isDark ? 0.95 : 0.96),
+        gradient: reducedMotion
+            ? null
+            : LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: c.isDark
+                    ? [
+                        Colors.white.withValues(alpha: 0.03),
+                        Colors.transparent,
+                      ]
+                    : [
+                        Colors.white.withValues(alpha: 0.52),
+                        Colors.white.withValues(alpha: 0.0),
+                      ],
+              ),
         border: Border(
           top: BorderSide(
             color: c.isDark
@@ -596,20 +609,7 @@ class QingyaGlassHeader extends StatelessWidget {
       child: innerContent,
     );
 
-    final headerContainer = RepaintBoundary(
-      child: reducedMotion
-          ? headerSurface
-          : ClipRect(
-              child: BackdropFilter(
-                filter: ImageFilter.blur(
-                  sigmaX: 14,
-                  sigmaY: 14,
-                  tileMode: TileMode.clamp,
-                ),
-                child: headerSurface,
-              ),
-            ),
-    );
+    final headerContainer = RepaintBoundary(child: headerSurface);
 
     // 桌面宽屏刷新时在顶栏底缘叠放 2px 细柔光进度线，零额外占高。
     if (!wide) return headerContainer;

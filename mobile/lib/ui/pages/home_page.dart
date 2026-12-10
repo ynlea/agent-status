@@ -630,34 +630,21 @@ class _HomePageState extends ConsumerState<HomePage> {
           onViewAll: () => context.go('/sessions'),
         );
 
-    final listContent = ListView(
-      controller: _scrollCtrl,
-      physics: qingyaScrollPhysics(alwaysScrollable: true),
-      cacheExtent: kQingyaScrollCacheExtent,
-      padding: EdgeInsets.fromLTRB(
-        hPad,
-        16,
-        hPad,
-        wide ? 32 : kFloatingDockClearance,
+    // 按区块拆平并用 ListView.builder 懒加载，每块自动获得独立 RepaintBoundary，避免整页一次性布局重绘。
+    final sections = <Widget>[
+      QingyaDisconnectBanner(
+        connected: status.connected,
+        error: status.error,
+        connection: conn,
+        onRetry: _refreshAll,
       ),
-      children: [
-        QingyaDisconnectBanner(
-          connected: status.connected,
-          error: status.error,
-          connection: conn,
-          onRetry: _refreshAll,
-        ),
-        QingyaFadeSwitcher(
-          child: isColdLoading
-              ? const KeyedSubtree(
-                  key: ValueKey('home-skeleton'),
-                  child: QingyaHomeSkeleton(),
-                )
-              : Column(
-                  key: const ValueKey('home-content'),
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-        // 条件提醒条：仅存在待确认会话时出现（轻芽精密仪表条样式）
+      if (isColdLoading)
+        const KeyedSubtree(
+          key: ValueKey('home-skeleton'),
+          child: QingyaHomeSkeleton(),
+        )
+      else ...[
+        // 条件提醒条：仅存在待确认会话时出现（轻芽精密仪表条样式，用 Stack 侧边条替代 IntrinsicHeight）
         if (confirmCount > 0) ...[
           QingyaTapScale(
             onTap: () => _openSession(context, confirmSessions.first),
@@ -676,82 +663,80 @@ class _HomePageState extends ConsumerState<HomePage> {
                 child: InkWell(
                   hoverColor: c.confirmSoft.withValues(alpha: 0.45),
                   onTap: () => _openSession(context, confirmSessions.first),
-                  child: IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Container(width: 3, color: c.confirm),
-                        Expanded(
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 13,
-                              vertical: 11,
+                  child: Stack(
+                    children: [
+                      Positioned(
+                        left: 0,
+                        top: 0,
+                        bottom: 0,
+                        width: 3,
+                        child: ColoredBox(color: c.confirm),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 11, 13, 11),
+                        child: Row(
+                          children: [
+                            QingyaBreathingDot(
+                              color: c.confirm,
+                              size: 7.5,
+                              breathing: true,
                             ),
-                            child: Row(
-                              children: [
-                                QingyaBreathingDot(
+                            const SizedBox(width: 9),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: c.confirmSoft,
+                                borderRadius: BorderRadius.circular(
+                                  QingyaRadius.pill,
+                                ),
+                              ),
+                              child: Text(
+                                '$confirmCount 待确认',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
                                   color: c.confirm,
-                                  size: 7.5,
-                                  breathing: true,
+                                  fontFeatures: kTabularFigures,
                                 ),
-                                const SizedBox(width: 9),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 7,
-                                    vertical: 2,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: c.confirmSoft,
-                                    borderRadius: BorderRadius.circular(
-                                      QingyaRadius.pill,
-                                    ),
-                                  ),
-                                  child: Text(
-                                    '$confirmCount 待确认',
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
-                                      color: c.confirm,
-                                      fontFeatures: kTabularFigures,
-                                    ),
-                                  ),
+                              ),
+                            ),
+                            const SizedBox(width: 9),
+                            Expanded(
+                              child: Text(
+                                confirmSessions.first.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.textPrimary,
                                 ),
-                                const SizedBox(width: 9),
-                                Expanded(
-                                  child: Text(
-                                    confirmSessions.first.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                      color: c.textPrimary,
-                                    ),
-                                  ),
-                                ),
-                                if (wide) ...[
-                                  const SizedBox(width: 10),
-                                  Text(
-                                    '立即处理',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w500,
-                                      color: c.confirm,
-                                    ),
-                                  ),
-                                ],
-                                const SizedBox(width: 4),
-                                Icon(
-                                  Icons.chevron_right_rounded,
-                                  size: 17,
+                              ),
+                            ),
+                            if (wide) ...[
+                              const SizedBox(width: 10),
+                              Text(
+                                '立即处理',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
                                   color: c.confirm,
                                 ),
-                              ],
+                              ),
+                            ],
+                            const SizedBox(width: 4),
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 17,
+                              color: c.confirm,
                             ),
-                          ),
+                          ],
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -810,13 +795,25 @@ class _HomePageState extends ConsumerState<HomePage> {
             ),
           ),
         ] else if (wide) ...[
-          QingyaEntrance(index: 1, child: RepaintBoundary(child: trendCard(height: 224))),
+          QingyaEntrance(
+            index: 1,
+            child: RepaintBoundary(child: trendCard(height: 224)),
+          ),
           const SizedBox(height: 16),
-          QingyaEntrance(index: 2, child: RepaintBoundary(child: agentDistributionCard())),
+          QingyaEntrance(
+            index: 2,
+            child: RepaintBoundary(child: agentDistributionCard()),
+          ),
           const SizedBox(height: 16),
-          QingyaEntrance(index: 3, child: RepaintBoundary(child: deviceActivityCard())),
+          QingyaEntrance(
+            index: 3,
+            child: RepaintBoundary(child: deviceActivityCard()),
+          ),
           const SizedBox(height: 16),
-          QingyaEntrance(index: 4, child: RepaintBoundary(child: recentActivityCard())),
+          QingyaEntrance(
+            index: 4,
+            child: RepaintBoundary(child: recentActivityCard()),
+          ),
         ] else ...[
           QingyaEntrance(
             index: 1,
@@ -887,10 +884,21 @@ class _HomePageState extends ConsumerState<HomePage> {
           const SizedBox(height: 14),
           QingyaEntrance(index: 3, child: recentActivityCard()),
         ],
-                  ],
-                ),
-        ),
       ],
+    ];
+
+    final listContent = ListView.builder(
+      controller: _scrollCtrl,
+      physics: qingyaScrollPhysics(alwaysScrollable: true),
+      cacheExtent: kQingyaScrollCacheExtent,
+      padding: EdgeInsets.fromLTRB(
+        hPad,
+        16,
+        hPad,
+        wide ? 32 : kFloatingDockClearance,
+      ),
+      itemCount: sections.length,
+      itemBuilder: (context, index) => sections[index],
     );
 
     final scrollBody = wide

@@ -185,17 +185,18 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
-        // 桌面侧栏出现共用「工作区（代理 / 项目）」与精简后的「技能管理（技能库 / 技能市场）」
+        // 桌面侧栏出现重组后的「工作区（Agent代理 / MCP管理 / SKILL管理 / SKILL市场 / 项目覆写）」与「MCP 网关」
         expect(find.text('工作区'), findsOneWidget);
-        expect(find.text('代理'), findsOneWidget);
-        expect(find.text('项目'), findsOneWidget);
-        expect(find.text('技能管理'), findsOneWidget);
-        expect(find.text('技能库'), findsOneWidget);
-        expect(find.text('技能市场'), findsOneWidget);
+        expect(find.text('Agent代理'), findsOneWidget);
+        expect(find.text('MCP管理'), findsOneWidget);
+        expect(find.text('SKILL管理'), findsOneWidget);
+        expect(find.text('SKILL市场'), findsOneWidget);
+        expect(find.text('项目覆写'), findsOneWidget);
+        expect(find.text('技能管理'), findsNothing);
         expect(find.text('代理目录'), findsNothing);
 
-        // 切至「技能库」：验证 1360 版心数据表（含行内启停开关）、顶栏设备切换器、添加技能主按钮与一键导入按钮
-        await tester.tap(find.text('技能库'));
+        // 切至「SKILL管理」：验证 1360 版心数据表（含行内启停开关）、顶栏设备切换器、添加技能主按钮与一键导入按钮
+        await tester.tap(find.text('SKILL管理'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.byType(QingyaHeaderDeviceMenu), findsOneWidget);
@@ -215,14 +216,14 @@ void main() {
         await tester.tap(find.text('取消'));
         await tester.pumpAndSettle();
 
-        // 切至「技能市场」：纯净市场检索界面（粘贴地址归入添加技能弹窗，私有源归入设置页）
-        await tester.tap(find.text('技能市场'));
+        // 切至「SKILL市场」：纯净市场检索界面（粘贴地址归入添加技能弹窗，私有源归入设置页）
+        await tester.tap(find.text('SKILL市场'));
         await tester.pumpAndSettle();
         expect(find.text('搜索公开技能市场'), findsOneWidget);
         expect(find.text('自定义私有 Git 源'), findsNothing);
 
-        // 切至共用「代理」页并切换设备至 Linux-Dev：验证等高极简卡片（不铺开路径与底部模式条）与统一历史快照弹窗
-        await tester.tap(find.text('代理'));
+        // 切至共用「Agent代理」页并切换设备至 Linux-Dev：验证等高极简卡片（不铺开路径与底部模式条）与统一历史快照弹窗
+        await tester.tap(find.text('Agent代理'));
         await tester.pumpAndSettle();
         expect(find.byType(AgentsPage), findsOneWidget);
         expect(find.text('添加代理'), findsWidgets);
@@ -428,11 +429,11 @@ void main() {
         expect(find.text('冲突覆盖与回写请在桌面端裁决'), findsOneWidget);
         expect(find.text('备份后覆盖'), findsNothing);
 
-        // 关闭底部抽屉，切换至「技能市场」确认展示桌面引导提示且不包含虚假的代理/项目页签
+        // 关闭底部抽屉，切换至「SKILL市场」确认展示桌面引导提示且不包含虚假的代理/项目页签
         Navigator.of(tester.element(find.text('冲突覆盖与回写请在桌面端裁决'))).pop();
         await tester.pumpAndSettle();
-        expect(find.text('代理'), findsNothing);
-        await tester.tap(find.text('技能市场'));
+        expect(find.text('Agent代理'), findsNothing);
+        await tester.tap(find.text('SKILL市场'));
         await tester.pumpAndSettle();
         expect(find.text('搜索与安装技能请在桌面端操作'), findsOneWidget);
         expect(find.byKey(const ValueKey('skill_paste_input')), findsNothing);
@@ -490,7 +491,7 @@ void main() {
         expect(find.text('管理技能 ›'), findsOneWidget);
         expect(find.textContaining('冲突 1'), findsOneWidget);
 
-        // 切到手机窄屏验证 DevicesPage 顶栏状态条并排渲染「MCP 网关 ›」与「技能 ›」且无溢出
+        // 切到手机窄屏验证 DevicesPage 顶栏状态条并排渲染「MCP 网关 ›」与「SKILL管理 ›」且无溢出
         tester.view.physicalSize = const Size(390, 844);
         await tester.pumpWidget(
           ProviderScope(
@@ -504,7 +505,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.text('MCP 网关 ›'), findsOneWidget);
-        expect(find.text('技能 ›'), findsOneWidget);
+        expect(find.text('SKILL管理 ›'), findsOneWidget);
       },
     );
 

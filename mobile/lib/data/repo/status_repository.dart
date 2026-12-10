@@ -87,6 +87,36 @@ class StatusSnapshot {
     return items.join('\n');
   }
 
+  /// 工作区页面（代理、项目、技能）专用设备签名：仅关注设备增删、改名、平台与在线态，避免会话推送触发无关重建。
+  String get machinesWorkspaceSignature {
+    if (machines.isEmpty) return '';
+    final items = [
+      for (final m in machines)
+        '${m.machineId}|${m.machineName}|${m.platform}|${m.online ? 1 : 0}',
+    ]..sort();
+    return items.join('\n');
+  }
+
+  /// 单台设备详情页专用签名：隔离其他设备的会话与状态心跳，仅在目标设备或其会话变更时重建。
+  String machineDetailSignature(String machineId) {
+    Machine? target;
+    for (final m in machines) {
+      if (m.machineId == machineId) {
+        target = m;
+        break;
+      }
+    }
+    final machinePart = target == null
+        ? 'missing'
+        : '${target.machineName}|${target.platform}|${target.arch}|${target.version}|${target.binarySha256}|${target.online ? 1 : 0}|${target.lastSeenAt?.millisecondsSinceEpoch ?? 0}|${target.mcpGateway?.state ?? ''}|${target.mcpGateway?.activeSessions ?? 0}|${target.mcpGateway?.pendingSyncSessions ?? 0}';
+    final sessionParts = [
+      for (final s in sessions)
+        if (s.machineId == machineId && s.isRoot)
+          '${s.agent}|${s.sessionId}|${s.state.name}|${s.displayName}|${s.message}|${s.realUsage ?? -1}|${s.updatedAt?.millisecondsSinceEpoch ?? 0}',
+    ]..sort();
+    return '${connected ? 1 : 0}|${loading ? 1 : 0}|${error ?? ''}#$machinePart#${sessionParts.join(';')}';
+  }
+
   List<Session> get activeSessions => sortActiveSessions(
         sessions.where((s) => s.isRoot).map((s) {
           final m = machines.where((e) => e.machineId == s.machineId);

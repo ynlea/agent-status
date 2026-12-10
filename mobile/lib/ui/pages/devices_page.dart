@@ -578,590 +578,533 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
             .toList();
 
     final hPad = qingyaHorizontalPadding(context);
-    final listContent = ListView(
-      controller: _scrollCtrl,
-      physics: qingyaScrollPhysics(alwaysScrollable: true),
-      cacheExtent: kQingyaScrollCacheExtent,
-      padding: EdgeInsets.fromLTRB(
-        hPad,
-        16,
-        hPad,
-        wide ? 32 : kFloatingDockClearance,
-      ),
-      children: [
-        QingyaDisconnectBanner(
-          connected: status.connected,
-          error: status.error,
-          connection: conn,
-          onRetry: _refresh,
-        ),
-        if (_opHint != null) ...[
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-            decoration: BoxDecoration(
-              color: c.primarySoft,
-              borderRadius: BorderRadius.circular(QingyaRadius.md),
-            ),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 14,
-                  height: 14,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: c.primary,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    _opHint!,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                      color: c.primary,
+    final bottomPad = wide ? 32.0 : kFloatingDockClearance;
+    final listContent = LayoutBuilder(
+      builder: (context, constraints) {
+        final contentWidth = (constraints.maxWidth - hPad * 2)
+            .clamp(0.0, kQingyaFluidMaxWidth);
+        final showActivityCol = contentWidth >= 820;
+        final ultraTable = contentWidth >= 1400;
+
+        return CustomScrollView(
+          controller: _scrollCtrl,
+          physics: qingyaScrollPhysics(alwaysScrollable: true),
+          cacheExtent: kQingyaScrollCacheExtent,
+          slivers: [
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(hPad, 16, hPad, 0),
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    QingyaDisconnectBanner(
+                      connected: status.connected,
+                      error: status.error,
+                      connection: conn,
+                      onRetry: _refresh,
                     ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-        ],
-        if (visibleUpgrades.isNotEmpty) ...[
-          UpgradeFleetBanner(
-            commands: visibleUpgrades,
-            machineNames: machineNames,
-            onDismissOne: (id) =>
-                ref.read(upgradeRepositoryProvider.notifier).dismissCommand(id),
-            onDismissFinished: () =>
-                ref.read(upgradeRepositoryProvider.notifier).dismissFinished(),
-            onTapMachine: (mid) {
-              for (final m in machines) {
-                if (m.machineId == mid) {
-                  _openDevice(context, m);
-                  break;
-                }
-              }
-            },
-          ),
-          const SizedBox(height: 14),
-        ],
-        if (outdatedOnline.isNotEmpty && latestRel != null) ...[
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            decoration: BoxDecoration(
-              color: c.workingSoft,
-              borderRadius: BorderRadius.circular(QingyaRadius.md),
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.system_update_alt_rounded,
-                  size: 16,
-                  color: c.working,
-                ),
-                const SizedBox(width: 9),
-                Expanded(
-                  child: Text(
-                    '${outdatedOnline.length} 台设备可更新至 ${latestRel.tag}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                      color: c.working,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                TextButton(
-                  onPressed: () => _runBatchUpgrade(outdatedOnline, latestRel),
-                  style: TextButton.styleFrom(
-                    foregroundColor: c.working,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
-                    ),
-                    minimumSize: const Size(0, 32),
-                  ),
-                  child: const Text('一键升级'),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-        ],
-        QingyaFadeSwitcher(
-          child: (status.loading && machines.isEmpty)
-              ? KeyedSubtree(
-                  key: ValueKey('devices-skeleton-$useTable'),
-                  child: QingyaDevicesSkeleton(useTable: useTable),
-                )
-              : machines.isEmpty
-                  ? KeyedSubtree(
-                      key: const ValueKey('devices-empty'),
-                      child: DashboardCard(
-                        child: EmptyState(
-                          icon: Icons.dns_outlined,
-                          title: '还没有已接入的设备',
-                          subtitle: '生成配对命令并在目标电脑运行即可接入',
-                          action: FilledButton.icon(
-                            onPressed: () =>
-                                showAddDevicePairingDialog(context, ref),
-                            icon: const Icon(Icons.add_link_rounded, size: 17),
-                            label: const Text('添加设备'),
-                          ),
+                    if (_opHint != null) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 11,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.primarySoft,
+                          borderRadius: BorderRadius.circular(QingyaRadius.md),
+                        ),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: c.primary,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                _opHint!,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                  color: c.primary,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                    )
-                  : KeyedSubtree(
-                      key: ValueKey('devices-list-$useTable'),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          if (wide) ...[
-                            _DeviceFleetPulseBar(
-                              totalMachines: machines.length,
-                              onlineCount: onlineCount,
-                              activeSessions: fleetActiveSessions,
-                              confirmCount: fleetConfirmCount,
-                              todayUsage: fleetTodayUsage,
-                              todayCost: fleetTodayCost,
-                              priced: fleetPriced,
-                              gatewayRunningCount: gatewayRunningCount,
-                              filter: effectiveFilter,
-                              onFilterChanged: (next) =>
-                                  setState(() => _filter = next),
+                      const SizedBox(height: 14),
+                    ],
+                    if (visibleUpgrades.isNotEmpty) ...[
+                      UpgradeFleetBanner(
+                        commands: visibleUpgrades,
+                        machineNames: machineNames,
+                        onDismissOne: (id) => ref
+                            .read(upgradeRepositoryProvider.notifier)
+                            .dismissCommand(id),
+                        onDismissFinished: () => ref
+                            .read(upgradeRepositoryProvider.notifier)
+                            .dismissFinished(),
+                        onTapMachine: (mid) {
+                          for (final m in machines) {
+                            if (m.machineId == mid) {
+                              _openDevice(context, m);
+                              break;
+                            }
+                          }
+                        },
+                      ),
+                      const SizedBox(height: 14),
+                    ],
+                    if (outdatedOnline.isNotEmpty && latestRel != null) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.workingSoft,
+                          borderRadius: BorderRadius.circular(QingyaRadius.md),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.system_update_alt_rounded,
+                              size: 16,
+                              color: c.working,
                             ),
-                            const SizedBox(height: 12),
+                            const SizedBox(width: 9),
+                            Expanded(
+                              child: Text(
+                                '${outdatedOnline.length} 台设备可更新至 ${latestRel.tag}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                  color: c.working,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            TextButton(
+                              onPressed: () =>
+                                  _runBatchUpgrade(outdatedOnline, latestRel),
+                              style: TextButton.styleFrom(
+                                foregroundColor: c.working,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                                minimumSize: const Size(0, 32),
+                              ),
+                              child: const Text('一键升级'),
+                            ),
                           ],
-                          if (useTable)
-                            visibleMachines.isEmpty
-                                ? DashboardCard(
-                                    child: EmptyState(
-                                      compact: true,
-                                      icon: Icons.filter_list_off_rounded,
-                                      title: '当前筛选下暂无设备',
-                                      subtitle: '切换回全部设备以查看完整机群',
-                                      action: TextButton(
-                                        onPressed: () => setState(
-                                          () =>
-                                              _filter = _DeviceQuickFilter.all,
-                                        ),
-                                        child: const Text('显示全部设备'),
-                                      ),
-                                    ),
-                                  )
-                                : LayoutBuilder(
-                                    builder: (context, constraints) {
-                                      final showActivityCol =
-                                          constraints.maxWidth >= 820;
-                                      final ultraTable =
-                                          constraints.maxWidth >= 1400;
-                                      return Container(
-                                        decoration: BoxDecoration(
-                                          color: c.card,
-                                          borderRadius: BorderRadius.circular(
-                                            QingyaRadius.md,
-                                          ),
-                                          border: Border.all(color: c.hairline),
-                                          boxShadow: c.cardShadow,
-                                        ),
-                                        clipBehavior: Clip.antiAlias,
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.stretch,
-                                          children: [
-                                            Container(
-                                              height: 38,
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                horizontal: 16,
-                                              ),
-                                              decoration: BoxDecoration(
-                                                color: c.surfaceSubtle
-                                                    .withValues(alpha: 0.42),
-                                                border: Border(
-                                                  bottom: BorderSide(
-                                                    color: c.hairline,
-                                                    width: 0.8,
-                                                  ),
-                                                ),
-                                              ),
-                                              child: Row(
-                                                children: [
-                                                  Expanded(
-                                                    flex: 4,
-                                                    child: Text(
-                                                      '设备',
-                                                      style: TextStyle(
-                                                        fontSize: 11.5,
-                                                        fontWeight:
-                                                            FontWeight.w500,
-                                                        color: c.textTertiary,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  SizedBox(
-                                                    width:
-                                                        ultraTable ? 160 : 132,
-                                                    child: Text(
-                                                      '版本',
-                                                      style: TextStyle(
-                                                        fontSize: 11.5,
-                                                        fontWeight:
-                                                            FontWeight.w500,
-                                                        color: c.textTertiary,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  const SizedBox(width: 10),
-                                                  SizedBox(
-                                                    width: ultraTable ? 96 : 80,
-                                                    child: Text(
-                                                      '活跃',
-                                                      style: TextStyle(
-                                                        fontSize: 11.5,
-                                                        fontWeight:
-                                                            FontWeight.w500,
-                                                        color: c.textTertiary,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  if (showActivityCol) ...[
-                                                    const SizedBox(width: 10),
-                                                    SizedBox(
-                                                      width: ultraTable
-                                                          ? 196
-                                                          : 112,
-                                                      child: Text(
-                                                        '近 12 小时',
-                                                        style: TextStyle(
-                                                          fontSize: 11.5,
-                                                          fontWeight:
-                                                              FontWeight.w500,
-                                                          color: c.textTertiary,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ],
-                                                  const SizedBox(width: 12),
-                                                  SizedBox(
-                                                    width:
-                                                        ultraTable ? 208 : 152,
-                                                    child: Text(
-                                                      '今日用量',
-                                                      textAlign:
-                                                          TextAlign.right,
-                                                      style: TextStyle(
-                                                        fontSize: 11.5,
-                                                        fontWeight:
-                                                            FontWeight.w500,
-                                                        color: c.textTertiary,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  const SizedBox(width: 12),
-                                                  SizedBox(
-                                                    width: ultraTable ? 88 : 74,
-                                                    child: Text(
-                                                      '心跳',
-                                                      textAlign:
-                                                          TextAlign.right,
-                                                      style: TextStyle(
-                                                        fontSize: 11.5,
-                                                        fontWeight:
-                                                            FontWeight.w500,
-                                                        color: c.textTertiary,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  const SizedBox(width: 44),
-                                                ],
-                                              ),
-                                            ),
-                                            for (var i = 0;
-                                                i < visibleMachines.length;
-                                                i++) ...[
-                                              if (i > 0)
-                                                const QingyaDashedDivider(
-                                                  horizontalIndent: 16,
-                                                ),
-                                              QingyaEntrance(
-                                                key: ValueKey(
-                                                  'device-row-${visibleMachines[i].machineId}',
-                                                ),
-                                                index: i,
-                                                child: _DeviceFleetRow(
-                                                  machine: visibleMachines[i],
-                                                  sessions: status.sessionsFor(
-                                                    visibleMachines[i]
-                                                        .machineId,
-                                                  ),
-                                                  todayMetrics: todayMap[
-                                                          visibleMachines[i]
-                                                              .machineName] ??
-                                                      todayMap[
-                                                          visibleMachines[i]
-                                                              .machineId],
-                                                  hourly12: hourly12Map[
-                                                          visibleMachines[i]
-                                                              .machineId] ??
-                                                      const [],
-                                                  showActivityCol:
-                                                      showActivityCol,
-                                                  ultraTable: ultraTable,
-                                                  maxTodayUsage: maxTodayUsage,
-                                                  latestTag: latestRel?.tag,
-                                                  isOutdated:
-                                                      isMachineUpgradeAvailable(
-                                                    visibleMachines[i],
-                                                    latestRel,
-                                                  ),
-                                                  upgradeCommand: upgradeState
-                                                      .visibleForMachine(
-                                                    visibleMachines[i]
-                                                        .machineId,
-                                                  ),
-                                                  onTap: () => _openDevice(
-                                                    context,
-                                                    visibleMachines[i],
-                                                  ),
-                                                  onAction: (act) =>
-                                                      _handleRowAction(
-                                                    act,
-                                                    visibleMachines[i],
-                                                    latestRel,
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                            if (!conn.isLocalMode &&
-                                                effectiveFilter ==
-                                                    _DeviceQuickFilter.all) ...[
-                                              const QingyaDashedDivider(
-                                                horizontalIndent: 16,
-                                              ),
-                                              Material(
-                                                color: Colors.transparent,
-                                                child: InkWell(
-                                                  hoverColor: c.surfaceSubtle
-                                                      .withValues(alpha: 0.45),
-                                                  onTap: () =>
-                                                      showAddDevicePairingDialog(
-                                                    context,
-                                                    ref,
-                                                  ),
-                                                  child: Padding(
-                                                    padding: const EdgeInsets
-                                                        .symmetric(
-                                                      horizontal: 16,
-                                                      vertical: 11,
-                                                    ),
-                                                    child: Row(
-                                                      mainAxisAlignment:
-                                                          MainAxisAlignment
-                                                              .center,
-                                                      children: [
-                                                        Icon(
-                                                          Icons.add_rounded,
-                                                          size: 15,
-                                                          color: c.textTertiary,
-                                                        ),
-                                                        const SizedBox(
-                                                          width: 6,
-                                                        ),
-                                                        Text(
-                                                          '接入更多设备',
-                                                          style: TextStyle(
-                                                            fontSize: 12,
-                                                            fontWeight:
-                                                                FontWeight.w500,
-                                                            color:
-                                                                c.textTertiary,
-                                                          ),
-                                                        ),
-                                                      ],
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ],
-                                        ),
-                                      );
-                                    },
-                                  )
-                          else
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                    ],
+                    if (wide && !(status.loading && machines.isEmpty) && machines.isNotEmpty) ...[
+                      _DeviceFleetPulseBar(
+                        totalMachines: machines.length,
+                        onlineCount: onlineCount,
+                        activeSessions: fleetActiveSessions,
+                        confirmCount: fleetConfirmCount,
+                        todayUsage: fleetTodayUsage,
+                        todayCost: fleetTodayCost,
+                        priced: fleetPriced,
+                        gatewayRunningCount: gatewayRunningCount,
+                        filter: effectiveFilter,
+                        onFilterChanged: (next) =>
+                            setState(() => _filter = next),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                    if (!wide && !useTable && !(status.loading && machines.isEmpty) && machines.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(2, 0, 2, 10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
                               children: [
-                                if (!wide)
-                                  Padding(
-                                    padding:
-                                        const EdgeInsets.fromLTRB(2, 0, 2, 10),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Row(
-                                          children: [
-                                            if (onlineCount > 0 &&
-                                                fleetActiveSessions > 0)
-                                              QingyaBreathingDot(
-                                                color: fleetConfirmCount > 0
-                                                    ? c.confirm
-                                                    : c.done,
-                                                size: 7,
-                                                breathing: true,
-                                              )
-                                            else
-                                              OnlineDot(
-                                                online: onlineCount > 0,
-                                                size: 7,
-                                              ),
-                                            const SizedBox(width: 6),
-                                            Expanded(
-                                              child: Text(
-                                                '在线 $onlineCount / ${machines.length} 台',
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  fontSize: 12,
-                                                  fontWeight: FontWeight.w500,
-                                                  fontFeatures: kTabularFigures,
-                                                  color: c.textSecondary,
-                                                ),
-                                              ),
-                                            ),
-                                            if (fleetTodayUsage > 0)
-                                              Text(
-                                                '今日 ${formatTokens(fleetTodayUsage, empty: '0')}',
-                                                style: TextStyle(
-                                                  fontSize: 11.5,
-                                                  fontWeight: FontWeight.w500,
-                                                  fontFeatures: kTabularFigures,
-                                                  color: c.textTertiary,
-                                                ),
-                                              ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 8),
-                                        SingleChildScrollView(
-                                          scrollDirection: Axis.horizontal,
-                                          child: Row(
-                                            children: [
-                                              _MobileWorkspaceJumpPill(
-                                                icon: Icons.cable_outlined,
-                                                label: '代理 ›',
-                                                onTap: () => navigateToAgents(
-                                                  context,
-                                                  ref,
-                                                ),
-                                              ),
-                                              const SizedBox(width: 6),
-                                              _MobileWorkspaceJumpPill(
-                                                icon: Icons.folder_outlined,
-                                                label: '项目 ›',
-                                                onTap: () => navigateToProjects(
-                                                  context,
-                                                  ref,
-                                                ),
-                                              ),
-                                              const SizedBox(width: 6),
-                                              _MobileWorkspaceJumpPill(
-                                                icon: Icons.hub_outlined,
-                                                label: 'MCP 网关 ›',
-                                                onTap: () =>
-                                                    navigateToMcpGateway(
-                                                  context,
-                                                  ref,
-                                                ),
-                                              ),
-                                              const SizedBox(width: 6),
-                                              _MobileWorkspaceJumpPill(
-                                                icon:
-                                                    Icons.auto_awesome_outlined,
-                                                label: '技能 ›',
-                                                onTap: () => navigateToSkills(
-                                                  context,
-                                                  ref,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                if (visibleMachines.isEmpty)
-                                  DashboardCard(
-                                    child: EmptyState(
-                                      compact: true,
-                                      icon: Icons.filter_list_off_rounded,
-                                      title: '当前筛选下暂无设备',
-                                      action: TextButton(
-                                        onPressed: () => setState(
-                                          () =>
-                                              _filter = _DeviceQuickFilter.all,
-                                        ),
-                                        child: const Text('显示全部设备'),
-                                      ),
-                                    ),
+                                if (onlineCount > 0 && fleetActiveSessions > 0)
+                                  QingyaBreathingDot(
+                                    color: fleetConfirmCount > 0
+                                        ? c.confirm
+                                        : c.done,
+                                    size: 7,
+                                    breathing: true,
                                   )
                                 else
-                                  for (var i = 0;
-                                      i < visibleMachines.length;
-                                      i++) ...[
-                                    if (i > 0) const SizedBox(height: 12),
-                                    QingyaEntrance(
-                                      key: ValueKey(
-                                        'device-card-${visibleMachines[i].machineId}',
-                                      ),
-                                      index: i,
-                                      child: _DeviceCard(
-                                        machine: visibleMachines[i],
-                                        sessions: status.sessionsFor(
-                                          visibleMachines[i].machineId,
-                                        ),
-                                        todayMetrics: todayMap[
-                                                visibleMachines[i]
-                                                    .machineName] ??
-                                            todayMap[
-                                                visibleMachines[i].machineId],
-                                        hourly12: hourly12Map[
-                                                visibleMachines[i].machineId] ??
-                                            const [],
-                                        maxTodayUsage: maxTodayUsage,
-                                        latestTag: latestRel?.tag,
-                                        isOutdated: isMachineUpgradeAvailable(
-                                          visibleMachines[i],
-                                          latestRel,
-                                        ),
-                                        upgradeCommand:
-                                            upgradeState.visibleForMachine(
-                                          visibleMachines[i].machineId,
-                                        ),
-                                        onTap: () => _openDevice(
-                                          context,
-                                          visibleMachines[i],
-                                        ),
-                                        onAction: (act) => _handleRowAction(
-                                          act,
-                                          visibleMachines[i],
-                                          latestRel,
-                                        ),
-                                      ),
+                                  OnlineDot(
+                                    online: onlineCount > 0,
+                                    size: 7,
+                                  ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    '在线 $onlineCount / ${machines.length} 台',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                      fontFeatures: kTabularFigures,
+                                      color: c.textSecondary,
                                     ),
-                                  ],
+                                  ),
+                                ),
+                                if (fleetTodayUsage > 0)
+                                  Text(
+                                    '今日 ${formatTokens(fleetTodayUsage, empty: '0')}',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w500,
+                                      fontFeatures: kTabularFigures,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
                               ],
                             ),
-                        ],
+                            const SizedBox(height: 8),
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children: [
+                                  _MobileWorkspaceJumpPill(
+                                    icon: Icons.cable_outlined,
+                                    label: 'Agent代理 ›',
+                                    onTap: () => navigateToAgents(context, ref),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _MobileWorkspaceJumpPill(
+                                    icon: Icons.folder_outlined,
+                                    label: '项目覆写 ›',
+                                    onTap: () =>
+                                        navigateToProjects(context, ref),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _MobileWorkspaceJumpPill(
+                                    icon: Icons.hub_outlined,
+                                    label: 'MCP 网关 ›',
+                                    onTap: () =>
+                                        navigateToMcpGateway(context, ref),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _MobileWorkspaceJumpPill(
+                                    icon: Icons.auto_awesome_outlined,
+                                    label: 'SKILL管理 ›',
+                                    onTap: () => navigateToSkills(context, ref),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            if (status.loading && machines.isEmpty)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
+                sliver: SliverToBoxAdapter(
+                  child: KeyedSubtree(
+                    key: ValueKey('devices-skeleton-$useTable'),
+                    child: QingyaDevicesSkeleton(useTable: useTable),
+                  ),
+                ),
+              )
+            else if (machines.isEmpty)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
+                sliver: SliverToBoxAdapter(
+                  child: KeyedSubtree(
+                    key: const ValueKey('devices-empty'),
+                    child: DashboardCard(
+                      child: EmptyState(
+                        icon: Icons.dns_outlined,
+                        title: '还没有已接入的设备',
+                        subtitle: '生成配对命令并在目标电脑运行即可接入',
+                        action: FilledButton.icon(
+                          onPressed: () =>
+                              showAddDevicePairingDialog(context, ref),
+                          icon: const Icon(Icons.add_link_rounded, size: 17),
+                          label: const Text('添加设备'),
+                        ),
                       ),
                     ),
-        ),
-      ],
+                  ),
+                ),
+              )
+            else if (visibleMachines.isEmpty)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
+                sliver: SliverToBoxAdapter(
+                  child: DashboardCard(
+                    child: EmptyState(
+                      compact: true,
+                      icon: Icons.filter_list_off_rounded,
+                      title: '当前筛选下暂无设备',
+                      subtitle: useTable ? '切换回全部设备以查看完整机群' : null,
+                      action: TextButton(
+                        onPressed: () =>
+                            setState(() => _filter = _DeviceQuickFilter.all),
+                        child: const Text('显示全部设备'),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else if (useTable)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
+                sliver: DecoratedSliver(
+                  decoration: BoxDecoration(
+                    color: c.card,
+                    borderRadius: BorderRadius.circular(QingyaRadius.md),
+                    border: Border.all(color: c.hairline),
+                    boxShadow: c.cardShadow,
+                  ),
+                  sliver: SliverPadding(
+                    padding: const EdgeInsets.all(1),
+                    sliver: SliverMainAxisGroup(
+                      slivers: [
+                        SliverToBoxAdapter(
+                          child: Container(
+                            height: 38,
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            decoration: BoxDecoration(
+                              color: c.surfaceSubtle.withValues(alpha: 0.42),
+                              borderRadius: const BorderRadius.vertical(
+                                top: Radius.circular(QingyaRadius.md - 1),
+                              ),
+                              border: Border(
+                                bottom: BorderSide(
+                                  color: c.hairline,
+                                  width: 0.8,
+                                ),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  flex: 4,
+                                  child: Text(
+                                    '设备',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
+                                ),
+                                SizedBox(
+                                  width: ultraTable ? 160 : 132,
+                                  child: Text(
+                                    '版本',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                SizedBox(
+                                  width: ultraTable ? 96 : 80,
+                                  child: Text(
+                                    '活跃',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
+                                ),
+                                if (showActivityCol) ...[
+                                  const SizedBox(width: 10),
+                                  SizedBox(
+                                    width: ultraTable ? 196 : 112,
+                                    child: Text(
+                                      '近 12 小时',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w500,
+                                        color: c.textTertiary,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                                const SizedBox(width: 12),
+                                SizedBox(
+                                  width: ultraTable ? 208 : 152,
+                                  child: Text(
+                                    '今日用量',
+                                    textAlign: TextAlign.right,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                SizedBox(
+                                  width: ultraTable ? 88 : 74,
+                                  child: Text(
+                                    '心跳',
+                                    textAlign: TextAlign.right,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 44),
+                              ],
+                            ),
+                          ),
+                        ),
+                        SliverList.builder(
+                          itemCount: visibleMachines.length,
+                          itemBuilder: (context, i) {
+                            final m = visibleMachines[i];
+                            return Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                if (i > 0)
+                                  const QingyaDashedDivider(
+                                    horizontalIndent: 16,
+                                  ),
+                                QingyaEntrance(
+                                  key: ValueKey('device-row-${m.machineId}'),
+                                  index: i,
+                                  child: _DeviceFleetRow(
+                                    machine: m,
+                                    sessions: status.sessionsFor(m.machineId),
+                                    todayMetrics: todayMap[m.machineName] ??
+                                        todayMap[m.machineId],
+                                    hourly12:
+                                        hourly12Map[m.machineId] ?? const [],
+                                    showActivityCol: showActivityCol,
+                                    ultraTable: ultraTable,
+                                    maxTodayUsage: maxTodayUsage,
+                                    latestTag: latestRel?.tag,
+                                    isOutdated: isMachineUpgradeAvailable(
+                                      m,
+                                      latestRel,
+                                    ),
+                                    upgradeCommand: upgradeState
+                                        .visibleForMachine(m.machineId),
+                                    onTap: () => _openDevice(context, m),
+                                    onAction: (act) =>
+                                        _handleRowAction(act, m, latestRel),
+                                  ),
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                        if (!conn.isLocalMode &&
+                            effectiveFilter == _DeviceQuickFilter.all)
+                          SliverToBoxAdapter(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const QingyaDashedDivider(horizontalIndent: 16),
+                                Material(
+                                  color: Colors.transparent,
+                                  child: InkWell(
+                                    hoverColor: c.surfaceSubtle
+                                        .withValues(alpha: 0.45),
+                                    borderRadius: const BorderRadius.vertical(
+                                      bottom: Radius.circular(
+                                        QingyaRadius.md - 1,
+                                      ),
+                                    ),
+                                    onTap: () =>
+                                        showAddDevicePairingDialog(context, ref),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 16,
+                                        vertical: 11,
+                                      ),
+                                      child: Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          Icon(
+                                            Icons.add_rounded,
+                                            size: 15,
+                                            color: c.textTertiary,
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            '接入更多设备',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w500,
+                                              color: c.textTertiary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              )
+            else
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
+                sliver: SliverList.builder(
+                  itemCount: visibleMachines.length,
+                  itemBuilder: (context, i) {
+                    final m = visibleMachines[i];
+                    return Padding(
+                      padding: EdgeInsets.only(top: i == 0 ? 0 : 12),
+                      child: QingyaEntrance(
+                        key: ValueKey('device-card-${m.machineId}'),
+                        index: i,
+                        child: _DeviceCard(
+                          machine: m,
+                          sessions: status.sessionsFor(m.machineId),
+                          todayMetrics:
+                              todayMap[m.machineName] ?? todayMap[m.machineId],
+                          hourly12: hourly12Map[m.machineId] ?? const [],
+                          maxTodayUsage: maxTodayUsage,
+                          latestTag: latestRel?.tag,
+                          isOutdated: isMachineUpgradeAvailable(m, latestRel),
+                          upgradeCommand:
+                              upgradeState.visibleForMachine(m.machineId),
+                          onTap: () => _openDevice(context, m),
+                          onAction: (act) =>
+                              _handleRowAction(act, m, latestRel),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+          ],
+        );
+      },
     );
 
     final scrollBody = wide
@@ -2558,7 +2501,12 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
     final wide = isWideLayout(context);
     final conn = ref.watch(activeConnectionProvider);
     final isLocalSingle = widget.singleMachineMode || conn.isLocalMode;
-    final status = ref.watch(statusRepositoryProvider);
+    ref.watch(
+      statusRepositoryProvider.select(
+        (s) => s.machineDetailSignature(widget.machineId),
+      ),
+    );
+    final status = ref.read(statusRepositoryProvider);
     final upgradeState = ref.watch(upgradeRepositoryProvider);
     final machineUpgrade =
         isLocalSingle ? null : upgradeState.visibleForMachine(widget.machineId);

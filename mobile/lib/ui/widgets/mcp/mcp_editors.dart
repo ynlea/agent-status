@@ -666,7 +666,10 @@ class _McpUpstreamEditorState extends State<_McpUpstreamEditor> {
           allow: _splitCsv(_allowCtrl.text),
           deny: _splitCsv(_denyCtrl.text),
         ),
-        agents: MCPAgentVisibilityRules(only: _splitCsv(_agentsCtrl.text)),
+        agents: MCPAgentVisibilityRules(
+          only: _splitCsv(_agentsCtrl.text),
+          deny: widget.initial?.agents.deny ?? const [],
+        ),
         startupTimeoutSec: widget.initial?.startupTimeoutSec ?? 0,
         enabled: _enabled,
         sleepPolicy: _sleepPolicy,

@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:collection';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../domain/formatters.dart';
 import '../../domain/models.dart';
 import '../../domain/sprout_garden.dart';
 import '../../domain/sprout_growth.dart';
@@ -16,11 +19,34 @@ import 'desktop_platform.dart';
 import 'island_models.dart';
 import 'window_controller.dart';
 
-/// 单窗灵动岛：主窗 Overlay；关主窗后主窗变形为屏顶岛。
+/// 原生灵动岛点击某条会话后请求打开的会话定位。
+class IslandOpenSessionRequest {
+  const IslandOpenSessionRequest({
+    required this.machineId,
+    required this.agent,
+    required this.sessionId,
+  });
+
+  final String machineId;
+  final String agent;
+  final String sessionId;
+}
+
+/// 桌面灵动岛状态与原生通道同步控制器。
+///
+/// 负责会话过滤、通知队列去重、嫩芽成长快照与用量定时同步，并将最新展示状态
+/// 推送给独立的 Win32 分层透明原生灵动岛窗口（`qingya/island`），不再干涉主窗
+/// 尺寸、样式或组件树挂载。
 class IslandController extends StateNotifier<IslandViewModel> {
   IslandController(this._ref) : super(const IslandViewModel()) {
     if (!isQingyaDesktop) return;
-    _lastNotifyChannel = _ref.read(settingsProvider).desktopNotifyChannel;
+    final initialSettings = _ref.read(settingsProvider);
+    _lastNotifyChannel = initialSettings.desktopNotifyChannel;
+    _reducedMotion = initialSettings.reducedMotion;
+    QingyaWindowController.instance
+        .setIslandPreferred(initialSettings.islandEnabled);
+    _bindNativeChannel();
+
     _ref.listen<StatusSnapshot>(statusRepositoryProvider, (prev, next) {
       if (_disposed) return;
       _recompute(
@@ -37,7 +63,6 @@ class IslandController extends StateNotifier<IslandViewModel> {
     _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
       if (_disposed) return;
       if (prev?.endpointKey != next.endpointKey) {
-        // 切换本地/在线模式或服务端连接时清空旧统计与播报基线，避免跨环境残留数据。
         _todayTokens = 0;
         _todayCostUsd = null;
         _todayEvents = 0;
@@ -48,10 +73,16 @@ class IslandController extends StateNotifier<IslandViewModel> {
     });
     _ref.listen<AppSettings>(settingsProvider, (prev, next) {
       if (_disposed) return;
+      if (prev?.islandEnabled != next.islandEnabled) {
+        QingyaWindowController.instance.setIslandPreferred(next.islandEnabled);
+      }
       if (_lastNotifyChannel != next.desktopNotifyChannel) {
         _lastNotifyChannel = next.desktopNotifyChannel;
-        // 切换桌面提醒方式时清空岛上播报并重记基线，避免切回灵动岛时补发旧状态。
         _suppressAnnouncements(seedBaseline: true);
+      }
+      if (prev?.reducedMotion != next.reducedMotion) {
+        _reducedMotion = next.reducedMotion;
+        unawaited(_pushNativeSnapshot());
       }
       final islandToggledOn = prev?.islandEnabled == false && next.islandEnabled;
       final islandRelevant = prev == null ||
@@ -115,20 +146,20 @@ class IslandController extends StateNotifier<IslandViewModel> {
     _modeSub = QingyaWindowController.instance.modeStream.listen((mode) {
       if (_disposed) return;
       if (mode == DesktopWindowMode.normal) {
-        _islandEntryBlocked = false;
-        // 主窗打开：丢掉排队播报，避免关窗后把积压既有状态一口气上岛
         _suppressAnnouncements(seedBaseline: true);
-      } else if (mode == DesktopWindowMode.island && _tokensDirtyWhileMainOpen) {
-        _tokensDirtyWhileMainOpen = false;
-        unawaited(_refreshTodayTokens());
-      }
-      unawaited(_syncWindowShape());
-      // 进岛后若仍有合法排队，确保 HWND 已是播报尺寸再播
-      if (mode == DesktopWindowMode.island &&
-          !_playingAnnouncement &&
-          _announceQueue.isNotEmpty) {
-        final snap = _ref.read(statusRepositoryProvider);
-        _playNextAnnouncement(_filteredNow(), snap.connected);
+        unawaited(_pushNativeSnapshot(forceVisible: false));
+      } else if (mode == DesktopWindowMode.island) {
+        if (_tokensDirtyWhileMainOpen) {
+          _tokensDirtyWhileMainOpen = false;
+          unawaited(_refreshTodayTokens());
+        }
+        unawaited(_pushNativeSnapshot(forceVisible: true));
+        if (!_playingAnnouncement && _announceQueue.isNotEmpty) {
+          final snap = _ref.read(statusRepositoryProvider);
+          _playNextAnnouncement(_filteredNow(), snap.connected);
+        }
+      } else {
+        unawaited(_pushNativeSnapshot(forceVisible: false));
       }
     });
     _recompute(previousSessions: const [], nudge: false);
@@ -142,6 +173,8 @@ class IslandController extends StateNotifier<IslandViewModel> {
     );
   }
 
+  static const MethodChannel _islandChannel = MethodChannel('qingya/island');
+
   final Ref _ref;
   List<Session> _lastAllSessions = const [];
   final Queue<IslandAnnouncement> _announceQueue = Queue();
@@ -149,90 +182,95 @@ class IslandController extends StateNotifier<IslandViewModel> {
     debounce: const Duration(seconds: 2),
     minInterval: const Duration(seconds: 8),
   );
+  final _openSessionController =
+      StreamController<IslandOpenSessionRequest>.broadcast();
+
   Timer? _collapseTimer;
   Timer? _usageTimer;
   bool _tokensDirtyWhileMainOpen = false;
   bool _hovering = false;
   bool _playingAnnouncement = false;
-
-  /// 列表刚收起后强制停留在悬停胶囊，保证动画流畅。
-  bool _dwellHover = false;
-
-  /// 已建立会话基线后才做状态播报，避免首屏既有任务全量上岛。
   bool _hasSessionBaseline = false;
+  bool _reducedMotion = false;
+  bool _channelBound = false;
   DesktopNotifyChannel _lastNotifyChannel = DesktopNotifyChannel.island;
+  int _announcementSeq = 0;
+  String? _activeAnnouncementId;
   int? _todayTokens;
   double? _todayCostUsd;
   int _todayEvents = 0;
   SproutVariety? _sproutVariety;
   SproutPot _sproutPot = SproutPot.terracotta;
   StreamSubscription<DesktopWindowMode>? _modeSub;
-
-  /// 每次 morph 请求递增，旧 delayed shrink 看到过期值直接丢弃。
-  int _morphGen = 0;
-
-  /// 窗口形状请求版本。尺寸同步只提交最后一个版本的结果。
-  int _shapeGen = 0;
-
-  /// 所有窗口 API 调用共用一条尾部，保证 HWND 操作不并发。
-  Future<void> _windowOpTail = Future<void>.value();
-  Future<void>? _shapeSyncRunner;
-  bool _shapeSyncPending = false;
-  bool _islandEntryBlocked = false;
   bool _disposed = false;
 
-  void _invalidateAsyncWork() {
-    _morphGen++;
-    _shapeGen++;
-    // 不把 pending 清成 false：进行中的 shape 会因版本过期退出；
-    // 若期间又有 _syncWindowShape，drain 仍能再跑一轮最新目标。
-    _collapseTimer?.cancel();
+  Stream<IslandOpenSessionRequest> get openSessionRequests =>
+      _openSessionController.stream;
+
+  void setReducedMotion(bool reduced) {
+    if (_reducedMotion == reduced) return;
+    _reducedMotion = reduced;
+    unawaited(_pushNativeSnapshot());
   }
 
-  bool _isMorphCurrent(int generation) {
-    return !_disposed && generation == _morphGen && state.enabled;
+  void _bindNativeChannel() {
+    if (_channelBound) return;
+    _channelBound = true;
+    _islandChannel.setMethodCallHandler(_handleNativeIslandCallback);
   }
 
-  bool _isShapeCurrent(int generation) {
-    return !_disposed && generation == _shapeGen;
-  }
+  Future<dynamic> _handleNativeIslandCallback(MethodCall call) async {
+    if (_disposed) return null;
+    switch (call.method) {
+      case 'onOpenMain':
+        unawaited(QingyaWindowController.instance.showMain());
+        return true;
 
-  bool _isFormCurrent(int morphGeneration, int shapeGeneration) {
-    return _isMorphCurrent(morphGeneration) && _isShapeCurrent(shapeGeneration);
-  }
+      case 'onOpenSession':
+        final args = call.arguments as Map<Object?, Object?>?;
+        final machineId = '${args?['machineId'] ?? ''}'.trim();
+        final agent = '${args?['agent'] ?? ''}'.trim();
+        final sessionId = '${args?['sessionId'] ?? ''}'.trim();
+        if (machineId.isNotEmpty &&
+            agent.isNotEmpty &&
+            sessionId.isNotEmpty &&
+            !_openSessionController.isClosed) {
+          _openSessionController.add(
+            IslandOpenSessionRequest(
+              machineId: machineId,
+              agent: agent,
+              sessionId: sessionId,
+            ),
+          );
+        } else {
+          unawaited(QingyaWindowController.instance.showMain());
+        }
+        return true;
 
-  /// 将窗口调用串行化，并在排队期间失效时跳过旧操作。
-  Future<bool> _runWindowOperation(
-    Future<void> Function() operation, {
-    required bool Function() isCurrent,
-  }) async {
-    final previous = _windowOpTail;
-    final release = Completer<void>();
-    _windowOpTail = release.future;
-    try {
-      try {
-        await previous;
-      } catch (_) {
-        // 前一个窗口调用失败不应阻塞后续最新请求。
-      }
-      if (_disposed || !isCurrent()) return false;
-      await operation();
-      return true;
-    } catch (_) {
-      // 单次失败由后续最新请求校正，同时避免 unawaited 异常外溢。
-      return false;
-    } finally {
-      if (!release.isCompleted) release.complete();
+      case 'onAnnouncementFinished':
+        final args = call.arguments as Map<Object?, Object?>?;
+        final dismissed = args?['dismissed'] == true;
+        if (dismissed) {
+          _dismissAnnouncement();
+        } else {
+          onAnnouncementFinished();
+        }
+        return true;
+
+      default:
+        return null;
     }
   }
 
+  @visibleForTesting
+  Future<dynamic> handleNativeIslandCallbackForTest(MethodCall call) =>
+      _handleNativeIslandCallback(call);
+
   (int, int, int?) _liveStats(StatusSnapshot snapshot) {
     final online = snapshot.machines.where((m) => m.online).length;
-    // 只计 root，避免 Codex subagent 把 working 数抬高。
     final working = snapshot.sessions
         .where((s) => s.isRoot && s.state == SessionState.working)
         .length;
-    // 今日用量优先；未拉到前用会话用量总和兜底
     final tokens = _todayTokens ??
         snapshot.sessions.fold<int>(
           0,
@@ -309,7 +347,6 @@ class IslandController extends StateNotifier<IslandViewModel> {
 
   void _scheduleTokensRefresh() {
     if (_disposed || !isQingyaDesktop) return;
-    // 主窗打开时不展示灵动岛；进岛时若脏则拉一次，进岛期间仅靠 60 秒定时同步，避免实时推送高频打接口。
     _tokensDirtyWhileMainOpen = true;
   }
 
@@ -347,7 +384,9 @@ class IslandController extends StateNotifier<IslandViewModel> {
     } finally {
       _tokensGate.markCompleted(
         onPending: () {
-          if (_disposed || !QingyaWindowController.instance.isBackground) return;
+          if (_disposed || !QingyaWindowController.instance.isBackground) {
+            return;
+          }
           unawaited(_refreshTodayTokens());
         },
       );
@@ -363,7 +402,6 @@ class IslandController extends StateNotifier<IslandViewModel> {
     final snapshot = _ref.read(statusRepositoryProvider);
     final enabled = settings.islandEnabled;
     final all = snapshot.sessions;
-    // 先算 diff 再更新快照，避免 prev/next 被写成同一拍导致漏通知。
     final prevSnapshot = previousSessions.isEmpty
         ? List<Session>.of(_lastAllSessions)
         : previousSessions;
@@ -377,24 +415,23 @@ class IslandController extends StateNotifier<IslandViewModel> {
     );
 
     if (!enabled) {
-      _invalidateAsyncWork();
-      _islandEntryBlocked = false;
+      _collapseTimer?.cancel();
       _hovering = false;
-      _dwellHover = false;
       _announceQueue.clear();
       _playingAnnouncement = false;
+      _activeAnnouncementId = null;
       _lastAllSessions = all;
       state = const IslandViewModel(enabled: false, phase: IslandPhase.hidden);
-      unawaited(_syncWindowShape());
+      unawaited(_pushNativeSnapshot(forceVisible: false));
       return;
     }
 
-    // 首帧/冷启动：只记基线，不把既有会话当「新通知」
     if (!_hasSessionBaseline) {
       _lastAllSessions = List<Session>.of(all);
       _hasSessionBaseline = true;
       _announceQueue.clear();
       _playingAnnouncement = false;
+      _activeAnnouncementId = null;
     } else {
       final announcements = IslandViewModel.diffAnnouncements(
         previous: prevSnapshot,
@@ -405,7 +442,6 @@ class IslandController extends StateNotifier<IslandViewModel> {
         allowSession: (s) => _allowIslandAnnouncement(settings, s),
       );
 
-      // 仅主窗隐藏（岛/托盘）时上岛播报；主窗打开时只更新基线
       final inBackground = QingyaWindowController.instance.isBackground;
       if (nudge && inBackground) {
         for (final a in announcements) {
@@ -417,17 +453,14 @@ class IslandController extends StateNotifier<IslandViewModel> {
           if (!exists && !samePlaying) _announceQueue.add(a);
         }
       }
-
       _lastAllSessions = List<Session>.of(all);
     }
 
-    if (_playingAnnouncement || _announceQueue.isNotEmpty) {
-      if (!_playingAnnouncement &&
-          _announceQueue.isNotEmpty &&
-          QingyaWindowController.instance.isBackground) {
-        _playNextAnnouncement(filtered, snapshot.connected);
-        return;
-      }
+    if (!_playingAnnouncement &&
+        _announceQueue.isNotEmpty &&
+        QingyaWindowController.instance.isBackground) {
+      _playNextAnnouncement(filtered, snapshot.connected);
+      return;
     }
 
     var phase = state.phase;
@@ -436,7 +469,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       phase = IslandPhase.card;
     } else if (state.pinned) {
       phase = IslandPhase.card;
-    } else if (_hovering || _dwellHover) {
+    } else if (_hovering) {
       phase = IslandPhase.hover;
     } else {
       phase = IslandPhase.strip;
@@ -449,61 +482,53 @@ class IslandController extends StateNotifier<IslandViewModel> {
       connected: snapshot.connected,
       announcement: state.announcement,
     );
-    unawaited(_syncWindowShape());
+    unawaited(_pushNativeSnapshot());
   }
 
   void _playNextAnnouncement(List<Session> filtered, bool connected) {
     if (_disposed || !state.enabled) return;
     if (_announceQueue.isEmpty) {
       _playingAnnouncement = false;
-      unawaited(_morphToHover(force: true));
+      _activeAnnouncementId = null;
+      state = _vmFrom(
+        filtered,
+        phase: _hovering ? IslandPhase.hover : IslandPhase.strip,
+        pinned: false,
+        connected: connected,
+      );
+      unawaited(_pushNativeSnapshot());
       return;
     }
-    // 主窗前台不播，避免关窗后才把积压通知挤扁显示
-    if (!QingyaWindowController.instance.isBackground) {
-      return;
-    }
+    if (!QingyaWindowController.instance.isBackground) return;
+
     _playingAnnouncement = true;
     final ann = _announceQueue.removeFirst();
-    _morphGen++; // 取消进行中的 morph
-    _shapeGen++; // 播报尺寸优先于排队中的普通同步
-    _shapeSyncPending = false;
-    _collapseTimer?.cancel();
-    final announcementGen = _morphGen;
-    unawaited(() async {
-      final wc = QingyaWindowController.instance;
-      // 等进岛过渡结束，再拉到播报尺寸
-      var wait = 0;
-      while (wc.isReady && wc.mode != DesktopWindowMode.island && wait < 40) {
-        await Future<void>.delayed(const Duration(milliseconds: 25));
-        wait++;
-      }
-      if (!_isMorphCurrent(announcementGen) ||
-          wc.mode != DesktopWindowMode.island) {
-        return;
-      }
-      await _morphWindow(
-        targetPhase: IslandPhase.card,
-        targetPinned: false,
-        targetWinW: kIslandWindowAnnounceWidth,
-        targetWinH: kIslandWindowAnnounceHeight,
-        announcement: ann,
-      );
-    }());
+    _announcementSeq++;
+    _activeAnnouncementId = '${ann.sessionKey}|${ann.state.name}|$_announcementSeq';
+
+    state = _vmFrom(
+      filtered,
+      phase: IslandPhase.card,
+      pinned: false,
+      connected: connected,
+      announcement: ann,
+    );
+    unawaited(_pushNativeSnapshot(forceVisible: true));
+
+    // 兜底计时器：若原生窗口未响应完成事件（如单测环境），超时自动推进队列。
     _collapseTimer?.cancel();
     _collapseTimer = Timer(
-      const Duration(seconds: kIslandAnnounceSeconds),
+      const Duration(seconds: kIslandAnnounceSeconds + 1),
       onAnnouncementFinished,
     );
   }
 
-  /// 丢掉播报队列；[seedBaseline] 时把当前会话记为基线。
   void _suppressAnnouncements({required bool seedBaseline}) {
     if (_disposed) return;
-    _invalidateAsyncWork();
+    _collapseTimer?.cancel();
     _announceQueue.clear();
     _playingAnnouncement = false;
-    // 清掉正在展示的播报内容，避免主窗↔岛切换时残留卡片态
+    _activeAnnouncementId = null;
     if (state.announcement != null || state.phase == IslandPhase.card) {
       if (state.enabled && !state.pinned) {
         state = _vmFrom(
@@ -525,6 +550,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
 
   void onAnnouncementFinished() {
     if (_disposed || !state.enabled) return;
+    _collapseTimer?.cancel();
     final snapshot = _ref.read(statusRepositoryProvider);
     final filtered = _filteredNow();
     if (_announceQueue.isNotEmpty) {
@@ -532,205 +558,35 @@ class IslandController extends StateNotifier<IslandViewModel> {
       return;
     }
     _playingAnnouncement = false;
-    // 通知结束后也走胶囊，再计时收条
-    _collapseListToHover();
+    _activeAnnouncementId = null;
+    state = _vmFrom(
+      filtered,
+      phase: _hovering ? IslandPhase.hover : IslandPhase.strip,
+      pinned: false,
+      connected: snapshot.connected,
+    );
+    unawaited(_pushNativeSnapshot());
   }
 
-  /// 列表展开时的自动收起：只收到胶囊，不直接收到细条。
-  void _scheduleListCollapse() {
+  void _dismissAnnouncement() {
+    if (_disposed) return;
     _collapseTimer?.cancel();
-    _collapseTimer = Timer(const Duration(seconds: 10), () {
-      if (_disposed || !state.enabled) return;
-      if (_playingAnnouncement) return;
-      if (state.pinned || state.phase == IslandPhase.card) {
-        _collapseListToHover();
-      }
-    });
-  }
-
-  /// 胶囊 → 细条 的收起计时（列表收起后恢复）。
-  void _scheduleHoverToStrip({
-    Duration delay = const Duration(seconds: 3),
-  }) {
-    _collapseTimer?.cancel();
-    _collapseTimer = Timer(delay, () {
-      if (_disposed || !state.enabled) return;
-      if (_hovering || _playingAnnouncement || state.pinned) return;
-      if (state.phase != IslandPhase.hover && !_dwellHover) return;
-      _goStrip(animateHwnd: true);
-    });
-  }
-
-  /// 列表 / 通知 → 悬停胶囊（在线摘要），再恢复收条计时。
-  void _collapseListToHover() {
-    if (_disposed || !state.enabled) return;
-    _collapseTimer?.cancel();
+    _announceQueue.clear();
     _playingAnnouncement = false;
-    _dwellHover = true;
-    // 先清 pinned，避免 _morphToHover 被旧 pin 挡住（列表收不起的根因）
-    unawaited(_morphToHover(force: true));
-    if (!_hovering) {
-      _scheduleHoverToStrip();
-    }
-  }
-
-  /// 先瞬时放大 HWND（锚点固定），再切 UI 做单段尺寸动画。
-  Future<void> _morphToHover({bool force = false}) async {
-    if (_disposed || !state.enabled) return;
-    if (!force && state.pinned) return;
-    await _morphWindow(
-      targetPhase: IslandPhase.hover,
-      targetPinned: false,
-      targetWinW: kIslandWindowHoverWidth,
-      targetWinH: kIslandWindowHoverHeight,
-    );
-  }
-
-  Future<void> _morphToCard() async {
-    if (_disposed || !state.enabled) return;
-    await _morphWindow(
-      targetPhase: IslandPhase.card,
-      targetPinned: true,
-      targetWinW: kIslandWindowCardWidth,
-      targetWinH: kIslandWindowCardHeight,
-    );
-  }
-
-  /// 统一 morph：展开先 HWND 再 phase，收缩先 phase 再 HWND。
-  Future<void> _morphWindow({
-    required IslandPhase targetPhase,
-    required bool targetPinned,
-    required double targetWinW,
-    required double targetWinH,
-    bool clearAnnouncement = false,
-    IslandAnnouncement? announcement,
-  }) async {
-    if (_disposed || !state.enabled) return;
-    final gen = ++_morphGen;
-    final shapeGen = ++_shapeGen;
-    _shapeSyncPending = false;
-    _collapseTimer?.cancel();
-    final wc = QingyaWindowController.instance;
-
-    final curArea = (_appliedWinW ?? 0) * (_appliedWinH ?? 0);
-    final targetArea = targetWinW * targetWinH;
-    final expanding = targetArea >= curArea;
-
-    if (expanding) {
-      // 先放大 HWND，再切 phase，避免裁切
-      if (wc.isReady &&
-          wc.isBackgroundDesired &&
-          wc.mode == DesktopWindowMode.island) {
-        final applied = await _runWindowOperation(
-          () => wc.resizeIsland(width: targetWinW, height: targetWinH),
-          isCurrent: () =>
-              _isFormCurrent(gen, shapeGen) &&
-              wc.isBackgroundDesired &&
-              wc.mode == DesktopWindowMode.island,
-        );
-        if (!_isFormCurrent(gen, shapeGen)) return;
-        if (!applied ||
-            !wc.isBackgroundDesired ||
-            wc.mode != DesktopWindowMode.island) {
-          return;
-        }
-        _appliedWinW = targetWinW;
-        _appliedWinH = targetWinH;
-      }
-      if (!_isFormCurrent(gen, shapeGen)) return;
-      state = _vmFrom(
-        _filteredNow(),
-        phase: targetPhase,
-        pinned: targetPinned,
-        connected: state.connected,
-        announcement:
-            clearAnnouncement ? null : (announcement ?? state.announcement),
-      );
-      if (wc.mode != DesktopWindowMode.island && wc.isBackgroundDesired) {
-        unawaited(_syncWindowShape());
-      }
-    } else {
-      // 先切 phase（UI 开始缩小），动画结束后再收 HWND
-      _dwellHover = targetPhase == IslandPhase.hover;
-      if (!_isFormCurrent(gen, shapeGen)) return;
-      state = _vmFrom(
-        _filteredNow(),
-        phase: targetPhase,
-        pinned: targetPinned,
-        connected: state.connected,
-        announcement:
-            clearAnnouncement ? null : (announcement ?? state.announcement),
-      );
-      // 用 UI 动画时长对齐，而非固定 magic delay
-      final ms = targetPhase == IslandPhase.strip
-          ? kIslandCollapseMs
-          : kIslandCardCollapseMs;
-      await Future<void>.delayed(Duration(milliseconds: ms));
-      if (!_isFormCurrent(gen, shapeGen)) return;
-      if (_hovering || state.pinned || _playingAnnouncement) return;
-      if (wc.isReady &&
-          wc.isBackgroundDesired &&
-          wc.mode == DesktopWindowMode.island) {
-        final applied = await _runWindowOperation(
-          () => wc.resizeIsland(width: targetWinW, height: targetWinH),
-          isCurrent: () =>
-              _isFormCurrent(gen, shapeGen) &&
-              wc.isBackgroundDesired &&
-              wc.mode == DesktopWindowMode.island,
-        );
-        if (!_isFormCurrent(gen, shapeGen)) return;
-        if (!applied ||
-            !wc.isBackgroundDesired ||
-            wc.mode != DesktopWindowMode.island) {
-          return;
-        }
-        _appliedWinW = targetWinW;
-        _appliedWinH = targetWinH;
-      } else if (wc.isBackgroundDesired) {
-        unawaited(_syncWindowShape());
-      }
-    }
-  }
-
-  void _goStrip({required bool animateHwnd}) {
-    if (_disposed || !state.enabled) return;
-    _dwellHover = false;
-    _invalidateAsyncWork();
+    _activeAnnouncementId = null;
     state = _vmFrom(
       _filteredNow(),
-      phase: IslandPhase.strip,
+      phase: _hovering ? IslandPhase.hover : IslandPhase.strip,
       pinned: false,
       connected: state.connected,
     );
-    if (!animateHwnd) {
-      unawaited(_syncWindowShape());
-      return;
-    }
-    // 动画时长与 UI 对齐后缩 HWND
-    final gen = _morphGen;
-    Future<void>.delayed(
-      Duration(milliseconds: kIslandCollapseMs),
-      () {
-        if (!_isMorphCurrent(gen)) return;
-        if (_hovering || _dwellHover || state.pinned || _playingAnnouncement) {
-          return;
-        }
-        if (state.phase != IslandPhase.strip) return;
-        unawaited(_syncWindowShape());
-      },
-    );
+    unawaited(_pushNativeSnapshot());
   }
 
-  /// 主窗再进岛：清掉展开/钉住/积压播报，避免既有任务全量上岛与错位。
   void _resetIslandPresentation() {
     if (_disposed) return;
-    _invalidateAsyncWork();
-    _islandEntryBlocked = false;
+    _collapseTimer?.cancel();
     _hovering = false;
-    _dwellHover = false;
-    _appliedWinW = null;
-    _appliedWinH = null;
-    // 关主窗瞬间：以当前会话为基线，不回放主窗期间的「假新状态」
     _suppressAnnouncements(seedBaseline: true);
     if (!state.enabled) return;
     state = _vmFrom(
@@ -744,80 +600,61 @@ class IslandController extends StateNotifier<IslandViewModel> {
   void onHoverEnter() {
     if (_disposed || !state.enabled || _playingAnnouncement) return;
     _hovering = true;
-    _dwellHover = false;
     if (state.pinned) return;
-    _collapseTimer?.cancel();
-    unawaited(_morphToHover());
+    state = _vmFrom(
+      _filteredNow(),
+      phase: IslandPhase.hover,
+      pinned: false,
+      connected: state.connected,
+    );
   }
 
   void onHoverExit() {
     if (_disposed || !state.enabled || _playingAnnouncement) return;
     _hovering = false;
     if (state.pinned) return;
-    _dwellHover = true;
-    _scheduleHoverToStrip(delay: const Duration(milliseconds: 450));
+    state = _vmFrom(
+      _filteredNow(),
+      phase: IslandPhase.strip,
+      pinned: false,
+      connected: state.connected,
+    );
   }
 
   void onTap() {
     if (_disposed || !state.enabled) return;
-    // 通知播报中：点击 = 手动关闭当前通知
     if (_playingAnnouncement || state.hasAnnouncement) {
       _dismissAnnouncement();
       return;
     }
-    if (state.pinned) {
-      // 列表已开时再点空白区 → 收起回胶囊
-      _collapseListToHover();
-      return;
-    }
-    _dwellHover = false;
-    _collapseTimer?.cancel();
-    unawaited(_morphToCard().then((_) {
-      if (!_disposed && state.enabled && state.pinned) {
-        _scheduleListCollapse();
-      }
-    }));
-  }
-
-  /// 手动关掉当前通知（并清空排队，避免连播）。
-  void _dismissAnnouncement() {
-    if (_disposed) return;
-    _collapseTimer?.cancel();
-    _announceQueue.clear();
-    _playingAnnouncement = false;
-    _collapseListToHover();
+    final nextPinned = !state.pinned;
+    state = _vmFrom(
+      _filteredNow(),
+      phase: nextPinned ? IslandPhase.card : IslandPhase.hover,
+      pinned: nextPinned,
+      connected: state.connected,
+    );
   }
 
   void collapse() {
     if (_disposed) return;
-    if (!state.enabled) {
-      _invalidateAsyncWork();
-      _islandEntryBlocked = false;
-      _hovering = false;
-      _dwellHover = false;
-      _playingAnnouncement = false;
-      state = const IslandViewModel(enabled: false, phase: IslandPhase.hidden);
-      unawaited(_syncWindowShape());
-      return;
-    }
-    // 通知中点收起：等同关闭通知
+    if (!state.enabled) return;
     if (_playingAnnouncement || state.hasAnnouncement) {
       _dismissAnnouncement();
       return;
     }
-    // 从列表收起：必须回「x 台在线 · …」胶囊
-    if (state.pinned || state.phase == IslandPhase.card) {
-      _collapseListToHover();
-      return;
-    }
-    _collapseTimer?.cancel();
     _hovering = false;
-    _playingAnnouncement = false;
-    _goStrip(animateHwnd: true);
+    state = _vmFrom(
+      _filteredNow(),
+      phase: IslandPhase.strip,
+      pinned: false,
+      connected: state.connected,
+    );
   }
 
   void expand() => onTap();
 
+  /// 主窗点击关闭按钮时：先重置岛形态与基线，再将主窗隐入后台，由原生层淡入独立灵动岛。
   Future<void> onMainCloseRequested({
     int? expectedShowSeq,
     bool keepTaskbar = false,
@@ -828,184 +665,135 @@ class IslandController extends StateNotifier<IslandViewModel> {
     if (wc.showIntentSeq != closeShowSeq) return;
     final settings = _ref.read(settingsProvider);
     final preferIsland = settings.islandEnabled;
-    // 从主窗进岛前复位，避免上次展开态导致错位
     if (preferIsland) {
       _resetIslandPresentation();
+      await _invokeNativeResetPresentation();
+      await _pushNativeSnapshot(forceVisible: false);
     }
-    final ran = await _runWindowOperation(
-      () => wc.hideToBackground(
-        preferIsland: preferIsland,
-        expectedShowSeq: closeShowSeq,
-        keepTaskbar: keepTaskbar,
-      ),
-      isCurrent: () => !_disposed && wc.showIntentSeq == closeShowSeq,
+    await wc.hideToBackground(
+      preferIsland: preferIsland,
+      expectedShowSeq: closeShowSeq,
+      keepTaskbar: keepTaskbar,
     );
-    if (!ran ||
-        _disposed ||
-        !preferIsland ||
-        wc.showIntentSeq != closeShowSeq ||
-        wc.mode != DesktopWindowMode.island) {
-      return;
+    if (_disposed || wc.showIntentSeq != closeShowSeq) return;
+    if (preferIsland && wc.mode == DesktopWindowMode.island) {
+      await _pushNativeSnapshot(forceVisible: true);
     }
-    // 关窗进岛后再用控制器目标尺寸校准一次，避免细条 HWND 残留错误高度。
-    _appliedWinW = null;
-    _appliedWinH = null;
-    await _syncWindowShape();
   }
 
-  /// 当前已应用的岛 HWND 尺寸，避免重复 setBounds。
-  double? _appliedWinW;
-  double? _appliedWinH;
-
-  (double, double) _targetWindowSize() {
-    // 列表卡片（点击钉住）
-    final listCard = state.pinned ||
-        (state.phase == IslandPhase.card && !state.hasAnnouncement);
-    if (listCard) {
-      return (kIslandWindowCardWidth, kIslandWindowCardHeight);
-    }
-    // 通知播报：宽胶囊
-    if (state.hasAnnouncement || _playingAnnouncement) {
-      return (kIslandWindowAnnounceWidth, kIslandWindowAnnounceHeight);
-    }
-    // 悬停胶囊（含列表收起后的短暂停留）
-    if (state.phase == IslandPhase.hover || _hovering || _dwellHover) {
-      return (kIslandWindowHoverWidth, kIslandWindowHoverHeight);
-    }
-    // 细条：HWND 贴内容，不留透明挡点击区
-    return (kIslandWindowStripWidth, kIslandWindowStripHeight);
-  }
-
-  Future<void> _applyWindowShape(int request) async {
-    if (!_isShapeCurrent(request) || !isQingyaDesktop) return;
+  Map<String, Object?> _buildNativePayload({bool? forceVisible}) {
+    final vm = state;
     final wc = QingyaWindowController.instance;
-    if (!wc.isReady) return;
-    if (wc.mode == DesktopWindowMode.island) {
-      _islandEntryBlocked = false;
+    final growth = vm.sproutGrowth;
+    final stageTag = growth.isMaxStage && growth.variety != null
+        ? 'Lv.${growth.stage.level} ${growth.variety!.labelZh}'
+        : growth.stage.shortTag;
+    final costText =
+        vm.todayCostUsd == null ? '' : formatUsd(vm.todayCostUsd);
+    final visible = forceVisible ??
+        (vm.enabled && wc.mode == DesktopWindowMode.island && wc.isBackgroundDesired);
+
+    final ann = vm.announcement;
+    Map<String, Object>? annMap;
+    if (ann != null && ann.line.trim().isNotEmpty) {
+      annMap = <String, Object>{
+        'id': _activeAnnouncementId ?? '${ann.sessionKey}|${ann.state.name}',
+        'sessionKey': ann.sessionKey,
+        'state': ann.state.name,
+        'stateLabel': ann.state.labelZh,
+        'machineName': ann.machineName,
+        'agentSlug': ann.agentSlug,
+        'agentShortCode': agentShortCode(ann.agentSlug),
+        'agentLabel': ann.agentLabel,
+        'projectLabel': ann.projectLabel,
+        'prompt': ann.prompt,
+        'durationSeconds': kIslandAnnounceSeconds,
+      };
     }
 
-    // 主窗打开或已请求打开主窗：不显示岛，也不触发任何进岛或尺寸同步。
-    if (wc.mode == DesktopWindowMode.normal || !wc.isBackgroundDesired) {
-      if (_isShapeCurrent(request)) {
-        _appliedWinW = null;
-        _appliedWinH = null;
-      }
-      return;
-    }
+    final sessionList = <Map<String, Object>>[
+      for (final s in vm.sessions.take(8))
+        () {
+          final a = IslandAnnouncement.fromSession(s);
+          return <String, Object>{
+            'machineId': s.machineId,
+            'machineName': a.machineName,
+            'agent': s.agent,
+            'agentShortCode': agentShortCode(s.agent),
+            'agentLabel': a.agentLabel,
+            'sessionId': s.sessionId,
+            'projectLabel': a.projectLabel,
+            'state': s.state.name,
+            'stateLabel': s.state.labelZh,
+            'prompt': a.prompt,
+            'durationText': formatDurationShort(s.startedAt),
+          };
+        }(),
+    ];
 
-    if (!state.isVisible) {
-      if (wc.mode != DesktopWindowMode.hidden) {
-        final hidden = await _runWindowOperation(
-          wc.hideCompletely,
-          isCurrent: () =>
-              _isShapeCurrent(request) &&
-              wc.isBackgroundDesired &&
-              wc.mode != DesktopWindowMode.normal,
-        );
-        if (!hidden || !_isShapeCurrent(request)) return;
-      }
-      if (_isShapeCurrent(request)) {
-        _appliedWinW = null;
-        _appliedWinH = null;
-      }
-      return;
-    }
+    final sproutAssetFile = growth.isMaxStage && growth.variety != null
+        ? growth.variety!.assetFileName
+        : growth.stage.assetFileName;
 
-    final target = _targetWindowSize();
-    final w = target.$1;
-    final h = target.$2;
-    bool targetStillCurrent() {
-      return _isShapeCurrent(request) &&
-          wc.isBackgroundDesired &&
-          wc.mode != DesktopWindowMode.normal &&
-          state.isVisible &&
-          _targetWindowSize() == (w, h);
-    }
-
-    if (wc.mode != DesktopWindowMode.island) {
-      if (_islandEntryBlocked) return;
-      final entered = await _runWindowOperation(
-        () => wc.enterIslandMode(width: w, height: h),
-        isCurrent: targetStillCurrent,
-      );
-      if (!entered) return;
-      if (wc.mode != DesktopWindowMode.island) {
-        // 仅实际执行过进岛且最终落到 hidden 时视为失败。旧请求在排队中
-        // 被新请求取消时不能误触发熔断，否则最新请求也无法进岛。
-        if (wc.mode == DesktopWindowMode.hidden && state.isVisible) {
-          _islandEntryBlocked = true;
-        }
-        // 进岛内部失败时停止自动重试，不写回已应用尺寸。
-        if (!state.isVisible) {
-          _appliedWinW = null;
-          _appliedWinH = null;
-        }
-        return;
-      }
-      if (!targetStillCurrent()) return;
-      _islandEntryBlocked = false;
-      _appliedWinW = w;
-      _appliedWinH = h;
-      return;
-    }
-
-    if (_appliedWinW == w && _appliedWinH == h) return;
-    final resized = await _runWindowOperation(
-      () => wc.resizeIsland(width: w, height: h),
-      isCurrent: () =>
-          targetStillCurrent() && wc.mode == DesktopWindowMode.island,
-    );
-    if (!resized ||
-        !targetStillCurrent() ||
-        wc.mode != DesktopWindowMode.island) {
-      return;
-    }
-    _appliedWinW = w;
-    _appliedWinH = h;
+    return <String, Object?>{
+      'enabled': vm.enabled,
+      'visible': visible,
+      'reducedMotion': _reducedMotion,
+      'connected': vm.connected,
+      'onlineMachines': vm.onlineMachines,
+      'workingSessions': vm.workingSessions,
+      'confirmCount': vm.confirmCount,
+      'workingCount': vm.workingCount,
+      'doneCount': vm.doneCount,
+      'todayTokensText': IslandViewModel.formatLiveTokens(vm.todayTokens),
+      'todayCostText': costText,
+      'sproutEnabled': vm.sproutEnabled,
+      'sproutStage': growth.stage.slug,
+      'sproutStageLevel': growth.stage.level,
+      'sproutStageTag': stageTag,
+      'sproutHintText': growth.hintText,
+      'sproutProgress': growth.stageProgress,
+      'sproutAssetFile': sproutAssetFile,
+      'sproutMood': growth.mood.name,
+      'sproutPot': growth.equippedPot.name,
+      if (annMap != null) 'announcement': annMap,
+      'sessions': sessionList,
+    };
   }
 
-  /// 请求一次最新窗口形状；已有执行中的请求会在完成后重新取目标。
-  Future<void> _syncWindowShape() {
-    if (_disposed || !isQingyaDesktop) return Future<void>.value();
-    _shapeGen++;
-    _shapeSyncPending = true;
-    final running = _shapeSyncRunner;
-    if (running != null) return running;
-
-    final runner = _drainWindowShape();
-    _shapeSyncRunner = runner;
-    return runner;
-  }
-
-  Future<void> _drainWindowShape() async {
+  Future<void> _pushNativeSnapshot({bool? forceVisible}) async {
+    if (_disposed || !isQingyaDesktop) return;
     try {
-      while (!_disposed) {
-        if (!_shapeSyncPending) break;
-        _shapeSyncPending = false;
-        final request = _shapeGen;
-        await _applyWindowShape(request);
-        // invalidate 会抬 gen；若期间又有 sync，pending 为 true，继续跑最新目标。
-      }
-    } finally {
-      final again = !_disposed && _shapeSyncPending;
-      _shapeSyncRunner = null;
-      if (again) {
-        // finally 释放执行器后，把尾部请求重新挂上。
-        unawaited(_syncWindowShape());
-      }
+      await _islandChannel.invokeMethod<bool>(
+        'updateState',
+        _buildNativePayload(forceVisible: forceVisible),
+      );
+    } catch (_) {
+      // 非原生测试环境静默忽略
     }
+  }
+
+  Future<void> _invokeNativeResetPresentation() async {
+    if (_disposed || !isQingyaDesktop) return;
+    try {
+      await _islandChannel.invokeMethod<bool>('resetPresentation');
+    } catch (_) {}
   }
 
   @override
   void dispose() {
     _disposed = true;
     _tokensGate.dispose();
-    _invalidateAsyncWork();
-    _announceQueue.clear();
-    _playingAnnouncement = false;
     _collapseTimer?.cancel();
     _usageTimer?.cancel();
+    _announceQueue.clear();
+    _playingAnnouncement = false;
+    if (_channelBound) {
+      _islandChannel.setMethodCallHandler(null);
+      _channelBound = false;
+    }
     unawaited(_modeSub?.cancel() ?? Future.value());
+    unawaited(_openSessionController.close());
     super.dispose();
   }
 }

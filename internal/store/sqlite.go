@@ -884,9 +884,11 @@ func (s *SQLiteStore) UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakd
 		s.enrichBreakdownTiming(q, "session", &resp, 0, false)
 		return resp
 	}
-	if groupBy == "project" {
-		resp := s.usageBreakdownByProject(q)
-		s.enrichBreakdownTiming(q, "project", &resp, 0, false)
+	if groupBy == "project" || groupBy == "day_project" || groupBy == "hour_project" {
+		resp := s.usageBreakdownByProject(q, groupBy)
+		if groupBy == "project" {
+			s.enrichBreakdownTiming(q, "project", &resp, 0, false)
+		}
 		return resp
 	}
 	if resp, totalTimed, ok := s.usageBreakdownFast(q, groupBy); ok {
@@ -912,6 +914,11 @@ func (s *SQLiteStore) UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakd
 		hourExpr = "strftime('%Y-%m-%dT%H', substr(occurred_at, 1, 19), '" + mod + "')"
 	}
 
+	var machineNames map[string]string
+	if groupBy == "day_machine" || groupBy == "hour_machine" {
+		machineNames = s.loadMachineNameMap()
+	}
+
 	var groupExpr string
 	switch groupBy {
 	case "agent":
@@ -924,6 +931,14 @@ func (s *SQLiteStore) UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakd
 		groupExpr = dayExpr + " || '|' || agent"
 	case "hour_agent":
 		groupExpr = hourExpr + " || '|' || agent"
+	case "day_model":
+		groupExpr = dayExpr + " || '|' || model"
+	case "hour_model":
+		groupExpr = hourExpr + " || '|' || model"
+	case "day_machine":
+		groupExpr = dayExpr + " || '|' || machine_id"
+	case "hour_machine":
+		groupExpr = hourExpr + " || '|' || machine_id"
 	default:
 		groupExpr = "model"
 	}
@@ -948,6 +963,19 @@ func (s *SQLiteStore) UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakd
 		var cw1h, in, outn, reason, cw, ch, n int64
 		if err := rows.Scan(&gkey, &model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n); err != nil {
 			continue
+		}
+		if groupBy == "day_machine" || groupBy == "hour_machine" {
+			if parts := strings.SplitN(gkey, "|", 2); len(parts) == 2 {
+				mname := strings.TrimSpace(machineNames[parts[1]])
+				if mname == "" {
+					mname = nonEmptyGroupPart(parts[1])
+				}
+				gkey = parts[0] + "|" + mname
+			}
+		} else if groupBy == "day_agent" || groupBy == "hour_agent" || groupBy == "day_model" || groupBy == "hour_model" {
+			if parts := strings.SplitN(gkey, "|", 2); len(parts) == 2 {
+				gkey = parts[0] + "|" + nonEmptyGroupPart(parts[1])
+			}
 		}
 		if gkey == "" {
 			gkey = "unknown"
@@ -1151,32 +1179,51 @@ GROUP BY machine_id, model, prompt_tier, has_rep`
 	return finalizeBreakdownFromCostMap(s.LookupModelPrice, q, "machine", groups, nil)
 }
 
-// usageBreakdownByProject 先按 (machine_id, agent, session_id, model) 聚合，再在内存中映射项目目录（避免每行三表 JOIN）。
-func (s *SQLiteStore) usageBreakdownByProject(q apitypes.UsageQuery) apitypes.UsageBreakdownResponse {
+// usageBreakdownByProject 先按 (时间桶可选, machine_id, agent, session_id, model) 聚合，再在内存中映射项目目录（避免每行三表 JOIN）。
+func (s *SQLiteStore) usageBreakdownByProject(q apitypes.UsageQuery, groupBy string) apitypes.UsageBreakdownResponse {
 	clause, args := s.usageWhere(q)
+	bucketExpr := "''"
+	groupByBucket := ""
+	if groupBy == "day_project" || groupBy == "hour_project" {
+		tzOffset := clampTZOffsetMin(q.TZOffsetMin)
+		if groupBy == "day_project" {
+			bucketExpr = "substr(occurred_at, 1, 10)"
+			if tzOffset != 0 {
+				bucketExpr = fmt.Sprintf("strftime('%%Y-%%m-%%d', substr(occurred_at, 1, 19), '%+d minutes')", tzOffset)
+			}
+		} else {
+			bucketExpr = "substr(occurred_at, 1, 13)"
+			if tzOffset != 0 {
+				bucketExpr = fmt.Sprintf("strftime('%%Y-%%m-%%dT%%H', substr(occurred_at, 1, 19), '%+d minutes')", tzOffset)
+			}
+		}
+		groupByBucket = "bucket, "
+	}
+
 	sqlStr := `
 SELECT
+  ` + bucketExpr + ` AS bucket,
   machine_id, agent, COALESCE(session_id,''), model, prompt_tier,
   CASE WHEN reported_cost_usd > 0 THEN 1 ELSE 0 END AS has_rep,
   COALESCE(SUM(reported_cost_usd),0), COALESCE(SUM(cache_write_1h_tokens),0),
   COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0),
   COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(cache_hit_tokens),0), COALESCE(COUNT(*),0)
 FROM usage_events` + clause + `
-GROUP BY machine_id, agent, COALESCE(session_id,''), model, prompt_tier, has_rep`
+GROUP BY ` + groupByBucket + `machine_id, agent, COALESCE(session_id,''), model, prompt_tier, has_rep`
 
 	machineNames, projMeta, liveMeta := s.loadProjectAndSessionMetaMaps()
 	rows, err := s.rdb().Query(sqlStr, args...)
 	if err != nil {
-		return finalizeBreakdownFromCostMap(s.LookupModelPrice, q, "project", map[string]map[usageCostKey]usageCostBucket{}, nil)
+		return finalizeBreakdownFromCostMap(s.LookupModelPrice, q, groupBy, map[string]map[usageCostKey]usageCostBucket{}, nil)
 	}
 	defer rows.Close()
 	groups := map[string]map[usageCostKey]usageCostBucket{}
 	for rows.Next() {
-		var mid, agent, sid, model string
+		var bucket, mid, agent, sid, model string
 		var tier, hasRep int
 		var repCost float64
 		var cw1h, in, outn, reason, cw, ch, n int64
-		if err := rows.Scan(&mid, &agent, &sid, &model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n); err != nil {
+		if err := rows.Scan(&bucket, &mid, &agent, &sid, &model, &tier, &hasRep, &repCost, &cw1h, &in, &outn, &reason, &cw, &ch, &n); err != nil {
 			continue
 		}
 		rk := rollupTargetKey{mid, agent, sid}
@@ -1202,12 +1249,15 @@ GROUP BY machine_id, agent, COALESCE(session_id,''), model, prompt_tier, has_rep
 			cwd = "未知项目"
 		}
 		gkey := mname + "\x1f" + cwd
+		if groupBy == "day_project" || groupBy == "hour_project" {
+			gkey = bucket + "|" + gkey
+		}
 		if groups[gkey] == nil {
 			groups[gkey] = map[usageCostKey]usageCostBucket{}
 		}
 		addRowToCostMap(groups[gkey], model, tier, hasRep == 1, repCost, cw1h, in, outn, reason, cw, ch, n)
 	}
-	return finalizeBreakdownFromCostMap(s.LookupModelPrice, q, "project", groups, nil)
+	return finalizeBreakdownFromCostMap(s.LookupModelPrice, q, groupBy, groups, nil)
 }
 
 // usageWherePrefixed is like usageWhere but qualifies columns with a table prefix (e.g. "e.").

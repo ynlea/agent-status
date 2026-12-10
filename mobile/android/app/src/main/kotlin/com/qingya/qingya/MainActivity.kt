@@ -236,14 +236,19 @@ class MainActivity : FlutterActivity() {
         handleNotificationOpenIntent(intent)
     }
 
-    /// 优先申请当前分辨率下的最高屏幕刷新率（90/120/144Hz），避免高刷安卓机型默认锁 60Hz。
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        requestHighRefreshRate()
+    }
+
+    /// 优先锁定当前分辨率下的最高屏幕刷新率（90/120/144Hz），避免高刷与 LTPO 安卓机型回落到 60Hz。
+    @Suppress("DEPRECATION")
     private fun requestHighRefreshRate() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         runCatching {
             val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                display
+                display ?: windowManager.defaultDisplay
             } else {
-                @Suppress("DEPRECATION")
                 windowManager.defaultDisplay
             } ?: return
             val active = currentDisplay.mode
@@ -253,11 +258,12 @@ class MainActivity : FlutterActivity() {
                         it.physicalHeight == active.physicalHeight
                 }
                 .maxByOrNull { it.refreshRate } ?: return
-            if (best.modeId != window.attributes.preferredDisplayModeId &&
-                best.refreshRate > active.refreshRate + 0.5f
+            val lp = window.attributes
+            if (lp.preferredDisplayModeId != best.modeId ||
+                kotlin.math.abs(lp.preferredRefreshRate - best.refreshRate) > 0.1f
             ) {
-                val lp = window.attributes
                 lp.preferredDisplayModeId = best.modeId
+                lp.preferredRefreshRate = best.refreshRate
                 window.attributes = lp
             }
         }
@@ -272,6 +278,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        requestHighRefreshRate()
         MonitorConfigStore.setAppForeground(this, true)
         ensureMonitorFromDisk("onResume")
     }

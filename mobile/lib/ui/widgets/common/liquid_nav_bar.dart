@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -28,8 +27,8 @@ class LiquidNavItem {
   final Color? badgeColor;
 }
 
-/// 手机端悬浮液态毛玻璃胶囊底栏：
-/// - 4 项超宽留白入口 + 高斯模糊玻璃壳 + 顶部微高光边与弥散阴影
+/// 手机端悬浮轻磨砂胶囊底栏：
+/// - 4 项超宽留白入口 + 轻磨砂半透明玻璃壳（无逐帧离屏高斯模糊）+ 顶部微高光边与弥散阴影
 /// - 选中胶囊具备液态弹性拉伸滑移（点击切换与手指横向滑动均平滑形变落位）
 class LiquidGlassNavBar extends StatefulWidget {
   const LiquidGlassNavBar({
@@ -171,37 +170,31 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
               ),
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(QingyaRadius.pill),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(
-                    sigmaX: 16,
-                    sigmaY: 16,
-                    tileMode: TileMode.clamp,
-                  ),
                 child: Container(
                   padding: const EdgeInsets.all(4),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(QingyaRadius.pill),
-                    color: c.isDark
-                        ? c.glass.withValues(alpha: 0.80)
-                        : c.glass.withValues(alpha: 0.84),
+                    color: (Color.lerp(c.cardElevated, c.glass, 0.35) ??
+                            c.cardElevated)
+                        .withValues(alpha: c.isDark ? 0.93 : 0.95),
                     gradient: LinearGradient(
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
                       colors: c.isDark
                           ? [
-                              Colors.white.withValues(alpha: 0.10),
+                              Colors.white.withValues(alpha: 0.11),
                               Colors.white.withValues(alpha: 0.02),
                             ]
                           : [
-                              Colors.white.withValues(alpha: 0.72),
-                              Colors.white.withValues(alpha: 0.30),
+                              Colors.white.withValues(alpha: 0.88),
+                              Colors.white.withValues(alpha: 0.56),
                             ],
                     ),
                     border: Border.all(
                       color: c.isDark
                           ? Colors.white.withValues(alpha: 0.16)
-                          : Colors.white.withValues(alpha: 0.85),
-                      width: 1.0,
+                          : c.hairline,
+                      width: 0.9,
                     ),
                   ),
                   child: LayoutBuilder(
@@ -346,7 +339,6 @@ class _LiquidGlassNavBarState extends State<LiquidGlassNavBar>
             ),
           ),
         ),
-      ),
       ),
     );
   }

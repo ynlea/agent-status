@@ -47,6 +47,30 @@ class _UsagePageState extends ConsumerState<UsagePage> {
   final _scrollCtrl = QingyaScrollController();
   UsageTrendMetric _selectedMetric = UsageTrendMetric.tokens;
   UsageTrendMetric? _secondaryMetric = UsageTrendMetric.hitRate;
+  UsageTrendStackDimension _stackDimension = UsageTrendStackDimension.agent;
+  bool _trendStacked = false;
+
+  void _selectStackDimension(UsageTrendStackDimension next) {
+    if (next == _stackDimension) return;
+    setState(() => _stackDimension = next);
+    unawaited(
+      ref
+          .read(usageRepositoryProvider.notifier)
+          .setActiveStackDimension(_trendStacked ? next : null),
+    );
+  }
+
+  void _handleTrendStyleChanged(UsageTrendStyle style) {
+    final stacked = style == UsageTrendStyle.stackedAgent ||
+        style == UsageTrendStyle.stackedArea;
+    if (stacked == _trendStacked) return;
+    _trendStacked = stacked;
+    unawaited(
+      ref
+          .read(usageRepositoryProvider.notifier)
+          .setActiveStackDimension(stacked ? _stackDimension : null),
+    );
+  }
 
   void _selectPrimaryMetric(UsageTrendMetric next) {
     if (next == _selectedMetric) return;
@@ -510,6 +534,8 @@ class _UsagePageState extends ConsumerState<UsagePage> {
     final trendPoints = buildUsageTrendPoints(
       trend: snap.trend,
       agentTrend: snap.agentTrend,
+      stackTrend: snap.stackTrendFor(_stackDimension),
+      stackDimension: _stackDimension,
       byHour: q.trendByHour,
       bucketed: q.trendBucketed,
       slots: q.trendSlots(),
@@ -785,6 +811,11 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         secondaryMetric: _secondaryMetric,
         showMetricTabs: false,
         showDualControls: true,
+        enableStackDimensions: true,
+        stackDimension: _stackDimension,
+        stackLoading: snap.loadingStackDimension == _stackDimension,
+        onStackDimensionChanged: _selectStackDimension,
+        onStyleChanged: _handleTrendStyleChanged,
         onMetricChanged: _selectPrimaryMetric,
         onSecondaryMetricChanged: (next) =>
             setState(() => _secondaryMetric = next),

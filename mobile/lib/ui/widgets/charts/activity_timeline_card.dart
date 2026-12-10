@@ -178,176 +178,164 @@ class _TimelineRow extends StatelessWidget {
       onTap: onTap,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
-        child: IntrinsicHeight(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // 竖向时间轴圆点与连线
-              SizedBox(
-                width: 18,
-                child: Column(
-                  children: [
-                    const SizedBox(height: 5),
-                    Container(
-                      width: 7.5,
-                      height: 7.5,
-                      decoration: BoxDecoration(
-                        color: toColor,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    if (!isLast)
-                      Expanded(
-                        child: Container(
-                          width: 1.5,
-                          margin: const EdgeInsets.only(top: 4),
-                          color: c.divider,
-                        ),
-                      ),
-                  ],
+        // 用 Stack 叠放左侧竖向连线替代 IntrinsicHeight，单遍布局更轻盈。
+        child: Stack(
+          children: [
+            Positioned(
+              left: 5.25,
+              top: 5,
+              child: Container(
+                width: 7.5,
+                height: 7.5,
+                decoration: BoxDecoration(
+                  color: toColor,
+                  shape: BoxShape.circle,
                 ),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Padding(
-                  padding: EdgeInsets.only(bottom: isLast ? 2 : 10),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+            ),
+            if (!isLast)
+              Positioned(
+                left: 8.25,
+                top: 16.5,
+                bottom: 0,
+                width: 1.5,
+                child: ColoredBox(color: c.divider),
+              ),
+            Padding(
+              padding: EdgeInsets.only(left: 26, bottom: isLast ? 2 : 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
                     children: [
-                      Row(
-                        children: [
-                          if (!singleSession && entry.fromState != null) ...[
-                            Text(
-                              entry.fromState!.labelZh,
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: c.stateColor(entry.fromState!),
-                              ),
-                            ),
-                            Padding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 4),
-                              child: Icon(
-                                Icons.arrow_forward_rounded,
-                                size: 11,
-                                color: c.textTertiary,
-                              ),
-                            ),
-                          ],
-                          Text(
-                            entry.toState.labelZh,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w700,
-                              color: toColor,
-                            ),
-                          ),
-                          if (entry.durationSec > 0) ...[
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 5.5,
-                                vertical: 1,
-                              ),
-                              decoration: BoxDecoration(
-                                color: c.surfaceSubtle,
-                                borderRadius:
-                                    BorderRadius.circular(QingyaRadius.pill),
-                              ),
-                              child: Text(
-                                '耗时 ${formatDurationSeconds(entry.durationSec)}',
-                                style: TextStyle(
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w500,
-                                  color: c.textSecondary,
-                                  fontFeatures: kTabularFigures,
-                                ),
-                              ),
-                            ),
-                          ],
-                          if (!singleSession) ...[
-                            const SizedBox(width: 6),
-                            AgentIcon(agent: entry.agent, size: 13),
-                            const SizedBox(width: 4),
-                            Flexible(
-                              child: Text(
-                                agentDisplayName(entry.agent),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: c.agentColor(entry.agent),
-                                ),
-                              ),
-                            ),
-                          ] else
-                            const Spacer(),
-                          if (!singleSession) const SizedBox(width: 6),
-                          Text(
-                            formatRelativeTime(entry.at, empty: ''),
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              color: c.textTertiary,
-                              fontFeatures: kTabularFigures,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        primaryText,
-                        maxLines: fullText ? null : 2,
-                        overflow: fullText
-                            ? TextOverflow.visible
-                            : TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: singleSession && detailText.isEmpty
-                              ? FontWeight.w500
-                              : FontWeight.w600,
-                          color: singleSession && detailText.isEmpty
-                              ? c.textSecondary
-                              : c.textPrimary,
-                          height: 1.4,
-                        ),
-                      ),
-                      if (secondaryDetail.isNotEmpty) ...[
-                        const SizedBox(height: 2),
+                      if (!singleSession && entry.fromState != null) ...[
                         Text(
-                          secondaryDetail,
-                          maxLines: fullText ? null : 2,
-                          overflow: fullText
-                              ? TextOverflow.visible
-                              : TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: c.textSecondary,
-                            height: 1.35,
-                          ),
-                        ),
-                      ],
-                      if (!singleSession && metaLine.isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          metaLine,
-                          maxLines: fullText ? null : 1,
-                          overflow: fullText
-                              ? TextOverflow.visible
-                              : TextOverflow.ellipsis,
+                          entry.fromState!.labelZh,
                           style: TextStyle(
                             fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: c.stateColor(entry.fromState!),
+                          ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          child: Icon(
+                            Icons.arrow_forward_rounded,
+                            size: 11,
                             color: c.textTertiary,
                           ),
                         ),
                       ],
+                      Text(
+                        entry.toState.labelZh,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: toColor,
+                        ),
+                      ),
+                      if (entry.durationSec > 0) ...[
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5.5,
+                            vertical: 1,
+                          ),
+                          decoration: BoxDecoration(
+                            color: c.surfaceSubtle,
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.pill),
+                          ),
+                          child: Text(
+                            '耗时 ${formatDurationSeconds(entry.durationSec)}',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w500,
+                              color: c.textSecondary,
+                              fontFeatures: kTabularFigures,
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (!singleSession) ...[
+                        const SizedBox(width: 6),
+                        AgentIcon(agent: entry.agent, size: 13),
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            agentDisplayName(entry.agent),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: c.agentColor(entry.agent),
+                            ),
+                          ),
+                        ),
+                      ] else
+                        const Spacer(),
+                      if (!singleSession) const SizedBox(width: 6),
+                      Text(
+                        formatRelativeTime(entry.at, empty: ''),
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: c.textTertiary,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
                     ],
                   ),
-                ),
+                  const SizedBox(height: 3),
+                  Text(
+                    primaryText,
+                    maxLines: fullText ? null : 2,
+                    overflow:
+                        fullText ? TextOverflow.visible : TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: singleSession && detailText.isEmpty
+                          ? FontWeight.w500
+                          : FontWeight.w600,
+                      color: singleSession && detailText.isEmpty
+                          ? c.textSecondary
+                          : c.textPrimary,
+                      height: 1.4,
+                    ),
+                  ),
+                  if (secondaryDetail.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      secondaryDetail,
+                      maxLines: fullText ? null : 2,
+                      overflow: fullText
+                          ? TextOverflow.visible
+                          : TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: c.textSecondary,
+                        height: 1.35,
+                      ),
+                    ),
+                  ],
+                  if (!singleSession && metaLine.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      metaLine,
+                      maxLines: fullText ? null : 1,
+                      overflow: fullText
+                          ? TextOverflow.visible
+                          : TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: c.textTertiary,
+                      ),
+                    ),
+                  ],
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

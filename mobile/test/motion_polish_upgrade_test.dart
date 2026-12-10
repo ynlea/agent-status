@@ -37,18 +37,18 @@ void main() {
   }
 
   testWidgets(
-    'Settings reduced motion toggle persists and merges into QingyaMotionScope and GlassHeader fallback',
+    'Settings reduced motion toggle persists and merges into QingyaMotionScope while header stays blur-free',
     (tester) async {
       final prefs = await pumpDesktopApp(tester);
 
-      // 默认关闭精简动效：吸顶页头渲染真实毛玻璃（BackdropFilter）。
+      // 默认关闭精简动效：吸顶页头不再挂逐帧 BackdropFilter，保持轻透半透明分层与顶部微高光。
       expect(prefs.getBool('reduced_motion'), isNot(true));
       expect(
         find.descendant(
           of: find.byType(QingyaGlassHeader),
           matching: find.byType(BackdropFilter),
         ),
-        findsWidgets,
+        findsNothing,
       );
 
       // 切到「设置」并选中「外观与显示」分组，确保精简动效开关可见。
@@ -87,7 +87,7 @@ void main() {
       expect(prefs.getBool('reduced_motion'), isTrue);
 
       // 应用内精简动效已联动 QingyaMotionScope 与 MediaQuery.disableAnimations，
-      // 吸顶毛玻璃页头自动退回半透明实底（不再挂 BackdropFilter）。
+      // 吸顶页头继续保持无 BackdropFilter 的轻盈半透明底。
       final ctx = tester.element(find.byType(QingyaGlassHeader).first);
       expect(QingyaMotion.isReducedNow(ctx), isTrue);
       expect(MediaQuery.disableAnimationsOf(ctx), isTrue);

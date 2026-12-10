@@ -1185,7 +1185,7 @@ class SkillRepository extends StateNotifier<SkillState> {
     }
     final client = _client();
     if (client == null) return false;
-    state = state.copyWith(busyHint: '正在更新项目技能分配...', clearError: true);
+    state = state.copyWith(busyHint: '正在批量更新技能分配...', clearError: true);
     try {
       final res = await client.batchUpsertSkillAssignments(normalized);
       if (!mounted) return false;

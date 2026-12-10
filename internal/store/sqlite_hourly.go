@@ -448,10 +448,13 @@ func shiftUTCHourKey(hourUTC string, tzOffsetMin int, byHour bool) string {
 	return t.Format("2006-01-02")
 }
 
-// usageBreakdownFast 使用按小时物化汇总表毫秒级计算 model/agent/machine/day/hour/day_agent/hour_agent。
+// usageBreakdownFast 使用按小时物化汇总表毫秒级计算 model/agent/machine/day/hour 及按日/按小时的 agent/model/machine 堆叠。
 func (s *SQLiteStore) usageBreakdownFast(q apitypes.UsageQuery, groupBy string) (apitypes.UsageBreakdownResponse, int64, bool) {
+	if groupBy == "project" || groupBy == "day_project" || groupBy == "hour_project" || groupBy == "session" {
+		return apitypes.UsageBreakdownResponse{}, 0, false
+	}
 	tzOffset := clampTZOffsetMin(q.TZOffsetMin)
-	needsTimeShift := groupBy == "day" || groupBy == "hour" || groupBy == "day_agent" || groupBy == "hour_agent"
+	needsTimeShift := isTimeBucketGroupBy(groupBy)
 	if needsTimeShift && tzOffset%60 != 0 {
 		return apitypes.UsageBreakdownResponse{}, 0, false
 	}
@@ -461,7 +464,7 @@ func (s *SQLiteStore) usageBreakdownFast(q apitypes.UsageQuery, groupBy string) 
 	}
 
 	var machineNames map[string]string
-	if groupBy == "machine" {
+	if groupBy == "machine" || groupBy == "day_machine" || groupBy == "hour_machine" {
 		machineNames = s.loadMachineNameMap()
 	}
 
@@ -479,42 +482,58 @@ func (s *SQLiteStore) usageBreakdownFast(q apitypes.UsageQuery, groupBy string) 
 	case "day_agent", "hour_agent":
 		selectKey = "hour_utc || '|' || agent"
 		groupCols = "hour_utc, agent, model, prompt_tier, has_rep"
+	case "day_model", "hour_model":
+		selectKey = "hour_utc || '|' || model"
+		groupCols = "hour_utc, model, prompt_tier, has_rep"
+	case "day_machine", "hour_machine":
+		selectKey = "hour_utc || '|' || machine_id"
+		groupCols = "hour_utc, machine_id, model, prompt_tier, has_rep"
 	default: // model
 		selectKey = "model"
 		groupCols = "model, prompt_tier, has_rep"
 	}
 
+	resolveMachineName := func(mid string) string {
+		if name := strings.TrimSpace(machineNames[mid]); name != "" {
+			return name
+		}
+		return nonEmptyGroupPart(mid)
+	}
+
 	resolveGroupKey := func(rawKey string) string {
 		switch groupBy {
 		case "machine":
-			if name := machineNames[rawKey]; name != "" {
-				return name
-			}
-			if rawKey == "" {
-				return "unknown"
-			}
-			return rawKey
+			return resolveMachineName(rawKey)
 		case "day":
 			return shiftUTCHourKey(rawKey, tzOffset, false)
 		case "hour":
 			return shiftUTCHourKey(rawKey, tzOffset, true)
-		case "day_agent":
+		case "day_agent", "day_model":
 			parts := strings.SplitN(rawKey, "|", 2)
 			if len(parts) == 2 {
-				return shiftUTCHourKey(parts[0], tzOffset, false) + "|" + parts[1]
+				return shiftUTCHourKey(parts[0], tzOffset, false) + "|" + nonEmptyGroupPart(parts[1])
 			}
 			return rawKey
-		case "hour_agent":
+		case "hour_agent", "hour_model":
 			parts := strings.SplitN(rawKey, "|", 2)
 			if len(parts) == 2 {
-				return shiftUTCHourKey(parts[0], tzOffset, true) + "|" + parts[1]
+				return shiftUTCHourKey(parts[0], tzOffset, true) + "|" + nonEmptyGroupPart(parts[1])
+			}
+			return rawKey
+		case "day_machine":
+			parts := strings.SplitN(rawKey, "|", 2)
+			if len(parts) == 2 {
+				return shiftUTCHourKey(parts[0], tzOffset, false) + "|" + resolveMachineName(parts[1])
+			}
+			return rawKey
+		case "hour_machine":
+			parts := strings.SplitN(rawKey, "|", 2)
+			if len(parts) == 2 {
+				return shiftUTCHourKey(parts[0], tzOffset, true) + "|" + resolveMachineName(parts[1])
 			}
 			return rawKey
 		default:
-			if rawKey == "" {
-				return "unknown"
-			}
-			return rawKey
+			return nonEmptyGroupPart(rawKey)
 		}
 	}
 
@@ -594,6 +613,10 @@ GROUP BY `+groupCols, args...)
 		edgeExpr = "substr(occurred_at, 1, 13)"
 	case "day_agent", "hour_agent":
 		edgeExpr = "substr(occurred_at, 1, 13) || '|' || agent"
+	case "day_model", "hour_model":
+		edgeExpr = "substr(occurred_at, 1, 13) || '|' || model"
+	case "day_machine", "hour_machine":
+		edgeExpr = "substr(occurred_at, 1, 13) || '|' || machine_id"
 	default:
 		edgeExpr = "model"
 	}

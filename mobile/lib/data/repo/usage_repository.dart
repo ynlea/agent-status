@@ -167,6 +167,16 @@ class UsageQueryState {
   String get trendGroupBy => trendByHour ? 'hour' : 'day';
   String get agentTrendGroupBy => trendByHour ? 'hour_agent' : 'day_agent';
 
+  String stackTrendGroupBy(UsageTrendStackDimension dim) {
+    final prefix = trendByHour ? 'hour' : 'day';
+    return switch (dim) {
+      UsageTrendStackDimension.agent => '${prefix}_agent',
+      UsageTrendStackDimension.model => '${prefix}_model',
+      UsageTrendStackDimension.project => '${prefix}_project',
+      UsageTrendStackDimension.machine => '${prefix}_machine',
+    };
+  }
+
   /// 稳定的缓存维度键：按本地日期隔离「今日」缓存，避免跨天串用旧数据。
   String get cacheRangeKey => cacheRangeKeyAt(DateTime.now());
 
@@ -196,6 +206,8 @@ class UsageSnapshot {
     this.machineBreakdown,
     this.trend,
     this.agentTrend,
+    this.stackTrends = const {},
+    this.loadingStackDimension,
     this.heatmap,
     this.rhythmHourly,
     this.availableAgents = const [],
@@ -218,6 +230,12 @@ class UsageSnapshot {
   /// 按时间桶 × 代理分色堆叠数据（hour_agent / day_agent）。
   final UsageBreakdown? agentTrend;
 
+  /// 按模型/项目/设备按需拉取并按当前查询范围缓存的堆叠数据（agent 复用 agentTrend）。
+  final Map<UsageTrendStackDimension, UsageBreakdown> stackTrends;
+
+  /// 当前正在按需拉取的堆叠维度（仅控制趋势卡内轻量加载态，不触发整页骨架）。
+  final UsageTrendStackDimension? loadingStackDimension;
+
   /// 近 24 周按日用量（活跃日历热力图）。
   final UsageBreakdown? heatmap;
 
@@ -229,6 +247,9 @@ class UsageSnapshot {
   final bool loading;
   final bool fromCache;
   final String? error;
+
+  UsageBreakdown? stackTrendFor(UsageTrendStackDimension dim) =>
+      dim == UsageTrendStackDimension.agent ? agentTrend : stackTrends[dim];
 
   UsageSnapshot copyWith({
     UsageQueryState? query,
@@ -244,6 +265,10 @@ class UsageSnapshot {
     UsageBreakdown? machineBreakdown,
     UsageBreakdown? trend,
     UsageBreakdown? agentTrend,
+    Map<UsageTrendStackDimension, UsageBreakdown>? stackTrends,
+    bool clearStackTrends = false,
+    UsageTrendStackDimension? loadingStackDimension,
+    bool clearLoadingStackDimension = false,
     UsageBreakdown? heatmap,
     UsageBreakdown? rhythmHourly,
     List<String>? availableAgents,
@@ -271,6 +296,12 @@ class UsageSnapshot {
           clearData ? null : (machineBreakdown ?? this.machineBreakdown),
       trend: clearData ? null : (trend ?? this.trend),
       agentTrend: clearData ? null : (agentTrend ?? this.agentTrend),
+      stackTrends: clearData || clearStackTrends
+          ? const {}
+          : (stackTrends ?? this.stackTrends),
+      loadingStackDimension: clearData || clearLoadingStackDimension
+          ? null
+          : (loadingStackDimension ?? this.loadingStackDimension),
       heatmap: clearData ? null : (heatmap ?? this.heatmap),
       rhythmHourly: clearData ? null : (rhythmHourly ?? this.rhythmHourly),
       availableAgents:
@@ -392,6 +423,9 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
   DateTime? _rhythmLoadedAt;
   String? _lastAgentsScope;
   DateTime? _agentsLoadedAt;
+  String? _stackTrendsScope;
+  int _stackReqSeq = 0;
+  UsageTrendStackDimension? _activeNonAgentStackDim;
 
   ActiveConnection get _conn => _ref.read(activeConnectionProvider);
   PageAutoRefreshInterval get autoRefreshInterval => _autoRefreshInterval;
@@ -430,6 +464,103 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
     _rhythmLoadedAt = null;
     _lastAgentsScope = null;
     _agentsLoadedAt = null;
+    _stackTrendsScope = null;
+    _stackReqSeq++;
+  }
+
+  String _rangeScopeFor(ActiveConnection c, UsageQueryState q, DateTime now) {
+    final rangeKey = q.cacheRangeKeyAt(now);
+    return '${c.cacheScope}|$rangeKey|${q.machineId ?? ''}|${q.agent ?? ''}|${q.trendGroupBy}';
+  }
+
+  /// 同步趋势图当前激活的堆叠维度：切回单曲线/柱状或按渠道时停止自动跟刷；选到模型/项目/设备时按需拉取并按当前查询范围缓存。
+  Future<void> setActiveStackDimension(UsageTrendStackDimension? dim) async {
+    final nonAgent =
+        (dim == null || dim == UsageTrendStackDimension.agent) ? null : dim;
+    _activeNonAgentStackDim = nonAgent;
+    if (nonAgent == null) {
+      if (state.loadingStackDimension != null) {
+        state = state.copyWith(clearLoadingStackDimension: true);
+      }
+      return;
+    }
+    await loadStackTrend(nonAgent);
+  }
+
+  /// 按需拉取模型/项目/设备维度的按日/按小时堆叠数据（同一查询范围命中缓存时直接复用，不触发整页骨架）。
+  Future<void> loadStackTrend(
+    UsageTrendStackDimension dim, {
+    bool force = false,
+  }) async {
+    if (dim == UsageTrendStackDimension.agent) {
+      if (state.loadingStackDimension != null) {
+        state = state.copyWith(clearLoadingStackDimension: true);
+      }
+      return;
+    }
+    final c = _conn;
+    final now = DateTime.now();
+    final q = state.query;
+    final rangeScope = _rangeScopeFor(c, q, now);
+    final (trendFrom, trendTo) = q.trendWindow(now);
+
+    if (!force &&
+        _stackTrendsScope == rangeScope &&
+        state.stackTrends.containsKey(dim)) {
+      if (state.loadingStackDimension != null) {
+        state = state.copyWith(clearLoadingStackDimension: true);
+      }
+      return;
+    }
+
+    if (c.demoMode) {
+      final demoBd = _demoStackTrend(
+        dim,
+        trendFrom,
+        trendTo,
+        byHour: q.trendByHour,
+      );
+      final nextMap = Map<UsageTrendStackDimension, UsageBreakdown>.of(
+        _stackTrendsScope == rangeScope ? state.stackTrends : const {},
+      )..[dim] = demoBd;
+      _stackTrendsScope = rangeScope;
+      state = state.copyWith(
+        stackTrends: nextMap,
+        clearLoadingStackDimension: true,
+      );
+      return;
+    }
+
+    if (!c.canRequestApi) return;
+
+    final stackSeq = ++_stackReqSeq;
+    final expectedMainSeq = _reqSeq;
+    state = state.copyWith(loadingStackDimension: dim);
+
+    try {
+      final client = _clientFactory(c.baseUrl, c.apiKey);
+      final bd = await client.fetchUsageBreakdown(
+        from: trendFrom,
+        to: trendTo,
+        groupBy: q.stackTrendGroupBy(dim),
+        machineId: q.machineId,
+        agent: q.agent,
+      );
+      if (!mounted || stackSeq != _stackReqSeq || expectedMainSeq != _reqSeq) {
+        return;
+      }
+      final nextMap = Map<UsageTrendStackDimension, UsageBreakdown>.of(
+        _stackTrendsScope == rangeScope ? state.stackTrends : const {},
+      )..[dim] = bd;
+      _stackTrendsScope = rangeScope;
+      state = state.copyWith(
+        stackTrends: nextMap,
+        clearLoadingStackDimension: true,
+      );
+    } catch (_) {
+      if (!mounted || stackSeq != _stackReqSeq) return;
+      state = state.copyWith(clearLoadingStackDimension: true);
+    }
   }
 
   void _cancelPendingCacheWrite() {
@@ -648,6 +779,7 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
           final age = nowStart.difference(cached.savedAt);
           final invalidatedByLive = _lastLiveUpdateAt != null &&
               !cached.savedAt.isAfter(_lastLiveUpdateAt!);
+          final invalidateStacks = _stackTrendsScope != rangeScope;
           state = state.copyWith(
             loading: !cached.isComplete,
             fromCache: true,
@@ -663,6 +795,8 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
             machineBreakdown: cached.machineBreakdown ?? state.machineBreakdown,
             trend: cached.trend,
             agentTrend: cached.agentTrend,
+            clearStackTrends: invalidateStacks,
+            clearLoadingStackDimension: invalidateStacks,
             heatmap: cached.heatmap ?? state.heatmap,
             rhythmHourly: cached.rhythmHourly ?? state.rhythmHourly,
             availableAgents: cached.availableAgents.isNotEmpty
@@ -670,6 +804,9 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
                 : state.availableAgents,
             clearError: true,
           );
+          if (invalidateStacks) {
+            _stackTrendsScope = rangeScope;
+          }
           if (cached.heatmap != null) {
             _lastHeatmapScope = heatmapScope;
             _heatmapLoadedAt = cached.savedAt;
@@ -688,6 +825,9 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
               age <= _freshCacheWindow) {
             _lastRangeScope = rangeScope;
             _rangeLoadedAt = cached.savedAt;
+            if (_activeNonAgentStackDim != null) {
+              unawaited(loadStackTrend(_activeNonAgentStackDim!));
+            }
             return;
           }
         } else {
@@ -703,6 +843,16 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         final prevWin = q.previousWindow(nowStart);
         _lastRangeScope = rangeScope;
         _rangeLoadedAt = DateTime.now();
+        final demoStacks = <UsageTrendStackDimension, UsageBreakdown>{
+          if (_activeNonAgentStackDim != null)
+            _activeNonAgentStackDim!: _demoStackTrend(
+              _activeNonAgentStackDim!,
+              trendFrom,
+              trendTo,
+              byHour: q.trendByHour,
+            ),
+        };
+        _stackTrendsScope = rangeScope;
         state = state.copyWith(
           loading: false,
           fromCache: false,
@@ -723,6 +873,8 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
           trend: _demoTrend(trendFrom, trendTo, byHour: q.trendByHour),
           agentTrend:
               _demoAgentTrend(trendFrom, trendTo, byHour: q.trendByHour),
+          stackTrends: demoStacks,
+          clearLoadingStackDimension: true,
           heatmap: _demoHeatmap(),
           rhythmHourly: _demoRhythmHourly(),
           availableAgents: const [
@@ -1023,6 +1175,8 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         _lastAgentsScope = agentsScope;
         _agentsLoadedAt = nowDone;
       }
+      final invalidateStacks =
+          _stackTrendsScope != rangeScope || forceNetwork;
       final nextState = state.copyWith(
         loading: false,
         fromCache: false,
@@ -1038,11 +1192,16 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         machineBreakdown: machineBreakdown,
         trend: trend,
         agentTrend: agentTrend,
+        clearStackTrends: invalidateStacks,
+        clearLoadingStackDimension: invalidateStacks,
         heatmap: heatmap,
         rhythmHourly: rhythmHourly,
         availableAgents: availableAgents,
         clearError: true,
       );
+      if (invalidateStacks) {
+        _stackTrendsScope = rangeScope;
+      }
       final cachedPayload = CachedUsage(
         savedAt: nowDone,
         summary: summary,
@@ -1067,11 +1226,19 @@ class UsageRepository extends StateNotifier<UsageSnapshot> {
         UiInteractionGate.instance.runWhenIdle('usage_silent', () {
           if (!mounted || seq != _reqSeq) return;
           state = nextState;
+          if (_activeNonAgentStackDim != null) {
+            unawaited(loadStackTrend(_activeNonAgentStackDim!, force: true));
+          }
         });
         _scheduleCacheWrite(cacheKey, cachedPayload);
       } else {
         _cancelPendingCacheWrite();
         state = nextState;
+        if (_activeNonAgentStackDim != null &&
+            (invalidateStacks ||
+                !state.stackTrends.containsKey(_activeNonAgentStackDim!))) {
+          unawaited(loadStackTrend(_activeNonAgentStackDim!, force: true));
+        }
         await _cache.write(cacheKey, cachedPayload);
       }
     } catch (e) {
@@ -1575,10 +1742,23 @@ bool _sameStringList(List<String> a, List<String> b) {
   return true;
 }
 
+bool _sameStackTrends(
+  Map<UsageTrendStackDimension, UsageBreakdown> a,
+  Map<UsageTrendStackDimension, UsageBreakdown> b,
+) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (final e in a.entries) {
+    if (!_sameUsageBreakdown(e.value, b[e.key])) return false;
+  }
+  return true;
+}
+
 bool _sameUsageSnapshotData(UsageSnapshot a, UsageSnapshot b) {
   return a.loading == b.loading &&
       a.fromCache == b.fromCache &&
       a.error == b.error &&
+      a.loadingStackDimension == b.loadingStackDimension &&
       _sameUsageSummary(a.summary, b.summary) &&
       _sameUsageSummary(a.previousSummary, b.previousSummary) &&
       _sameUsageBreakdown(a.breakdown, b.breakdown) &&
@@ -1589,6 +1769,7 @@ bool _sameUsageSnapshotData(UsageSnapshot a, UsageSnapshot b) {
       _sameUsageBreakdown(a.machineBreakdown, b.machineBreakdown) &&
       _sameUsageBreakdown(a.trend, b.trend) &&
       _sameUsageBreakdown(a.agentTrend, b.agentTrend) &&
+      _sameStackTrends(a.stackTrends, b.stackTrends) &&
       _sameUsageBreakdown(a.heatmap, b.heatmap) &&
       _sameUsageBreakdown(a.rhythmHourly, b.rhythmHourly) &&
       _sameStringList(a.availableAgents, b.availableAgents);
@@ -2224,6 +2405,86 @@ UsageBreakdown _demoAgentTrend(
     from: from,
     to: to,
     groupBy: byHour ? 'hour_agent' : 'day_agent',
+    groups: out,
+  );
+}
+
+UsageBreakdown _demoStackTrend(
+  UsageTrendStackDimension dim,
+  DateTime from,
+  DateTime to, {
+  required bool byHour,
+}) {
+  if (dim == UsageTrendStackDimension.agent) {
+    return _demoAgentTrend(from, to, byHour: byHour);
+  }
+  final base = _demoTrend(from, to, byHour: byHour);
+  final out = <UsageBreakdownGroup>[];
+  final items = switch (dim) {
+    UsageTrendStackDimension.model => const [
+        ('claude-sonnet-4-5', 0.36),
+        ('gpt-5.2', 0.24),
+        ('deepseek-v4', 0.14),
+        ('claude-opus-4-1', 0.11),
+        ('gemini-2.5-pro', 0.08),
+        ('qwen3-coder', 0.07),
+      ],
+    UsageTrendStackDimension.project => const [
+        ('MacBook-Pro\x1f/work/agent-status', 0.34),
+        ('MacBook-Pro\x1f/work/qingya-web', 0.22),
+        ('Win-Desk\x1fD:\\proj\\docs-engine', 0.16),
+        ('Linux-Box\x1f/srv/api-gateway', 0.12),
+        ('MacBook-Pro\x1f/work/design-tokens', 0.09),
+        ('Win-Desk\x1fD:\\proj\\cli-tools', 0.07),
+      ],
+    UsageTrendStackDimension.machine => const [
+        ('MacBook-Pro', 0.52),
+        ('Win-Desk', 0.31),
+        ('Linux-Box', 0.17),
+      ],
+    UsageTrendStackDimension.agent => const <(String, double)>[],
+  };
+
+  for (var idx = 0; idx < base.groups.length; idx++) {
+    final g = base.groups[idx];
+    final m = g.metrics;
+    final weights = <double>[];
+    var sumW = 0.0;
+    for (var j = 0; j < items.length; j++) {
+      final w = items[j].$2 + (((idx * (j + 2) + j) % 5) - 2) * 0.015;
+      final clamped = w < 0.02 ? 0.02 : w;
+      weights.add(clamped);
+      sumW += clamped;
+    }
+    for (var j = 0; j < items.length; j++) {
+      final ratio = weights[j] / sumW;
+      final real = (m.realUsage * ratio).round();
+      final inp = (m.inputTokens * ratio).round();
+      final outTok = (m.outputTokens * ratio).round();
+      final cache = (m.cacheHitTokens * ratio).round();
+      out.add(
+        UsageBreakdownGroup(
+          key: '${g.key}|${items[j].$1}',
+          metrics: UsageMetrics(
+            inputTokens: inp,
+            outputTokens: outTok,
+            cacheHitTokens: cache,
+            realUsage: real,
+            cacheHitRate: m.cacheHitRate,
+            estimatedCostUsd:
+                m.estimatedCostUsd == null ? null : m.estimatedCostUsd! * ratio,
+            eventCount: (m.eventCount * ratio).round().clamp(1, 999),
+            priced: m.priced,
+          ),
+        ),
+      );
+    }
+  }
+  final prefix = byHour ? 'hour' : 'day';
+  return UsageBreakdown(
+    from: from,
+    to: to,
+    groupBy: '${prefix}_${dim.name}',
     groups: out,
   );
 }

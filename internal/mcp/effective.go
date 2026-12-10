@@ -229,6 +229,9 @@ func cloneUpstreamTemplate(in apitypes.MCPUpstreamTemplate) apitypes.MCPUpstream
 	if len(in.Agents.Only) > 0 {
 		out.Agents.Only = append([]string(nil), in.Agents.Only...)
 	}
+	if len(in.Agents.Deny) > 0 {
+		out.Agents.Deny = append([]string(nil), in.Agents.Deny...)
+	}
 	if in.IdleSleepSec != nil {
 		v := *in.IdleSleepSec
 		out.IdleSleepSec = &v

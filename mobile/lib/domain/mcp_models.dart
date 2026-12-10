@@ -417,17 +417,139 @@ class MCPToolFilterRules {
       };
 }
 
+/// 规范化 MCP 代理可见性规则中的客户端标识（与后端 NormalizeVisibilityAgentID 对齐）。
+String normalizeMcpVisibilityAgentId(String raw) {
+  final s = raw.trim().toLowerCase();
+  if (s.isEmpty || s == 'unknown' || s == 'default') return 'unknown';
+  final collapsed = s.replaceAll(RegExp(r'[\s_]+'), '-');
+  return switch (collapsed) {
+    'claude' || 'claude-code' || 'cc' => 'claude-code',
+    'codex' || 'codex-mcp-client' || 'openai-codex' => 'codex',
+    'cursor' ||
+    'cursor-agent' ||
+    'cursor-local' ||
+    'cursor-cli' ||
+    'cursor-vscode' =>
+      'cursor',
+    'antigravity' ||
+    'antigravity-app' ||
+    'antigravity-agent' ||
+    'antigravity-cli' ||
+    'antigravity-client' ||
+    'agy' =>
+      'antigravity',
+    'windsurf' || 'windsurf-ide' || 'codeium-windsurf' => 'windsurf',
+    'vscode' || 'vs-code' || 'visual-studio-code' => 'vscode',
+    'opencode' || 'open-code' => 'opencode',
+    'gemini' || 'gemini-cli' => 'gemini-cli',
+    'kimi' || 'kimi-code' || 'kimi-cli' => 'kimi',
+    'kiro' || 'kiro-cli' || 'kiro-ide' => 'kiro-cli',
+    'pi' || 'pi-mcp-adapter' || 'pi-desktop' => 'pi',
+    'trae' || 'trae-ide' || 'trae-cn' => 'trae',
+    'qoder' || 'qoder-cli' || 'qodercli' || 'qoder-cn' => 'qoder',
+    'zcode' || 'z-code' => 'zcode',
+    'codebuddy' || 'code-buddy' || 'codebuddy-ai' || 'codebuddy-cli' =>
+      'codebuddy',
+    'workbuddy' ||
+    'workbuddy-ai' ||
+    'work-buddy' ||
+    'workbuddyai' ||
+    'workbuddy-intl' =>
+      'workbuddy',
+    'dsh' || 'deepseek-harness' || 'dsh-desktop' => 'dsh',
+    _ => s,
+  };
+}
+
 class MCPAgentVisibilityRules {
-  const MCPAgentVisibilityRules({this.only = const []});
+  const MCPAgentVisibilityRules({
+    this.only = const [],
+    this.deny = const [],
+  });
 
   final List<String> only;
+  final List<String> deny;
+
+  bool get isEmpty => only.isEmpty && deny.isEmpty;
+
+  /// 判断当前可见性规则是否允许目标代理看到该上游服务（与后端 IsVisibleToAgent 一致）。
+  bool isVisibleTo(String clientId) {
+    if (only.isEmpty && deny.isEmpty) return true;
+    final target = normalizeMcpVisibilityAgentId(clientId);
+    if (deny.isNotEmpty && target != 'unknown') {
+      for (final entry in deny) {
+        if (normalizeMcpVisibilityAgentId(entry) == target) {
+          return false;
+        }
+      }
+    }
+    if (only.isEmpty) return true;
+    if (target == 'unknown') return false;
+    for (final entry in only) {
+      if (normalizeMcpVisibilityAgentId(entry) == target) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 生成针对单个代理开启或关闭可见性后的新规则，保证白名单与黑名单组合语义不漂移。
+  MCPAgentVisibilityRules withAgentEnabled(String clientId, bool enabled) {
+    final target = normalizeMcpVisibilityAgentId(clientId);
+    if (target == 'unknown') return this;
+    final nextOnly = List<String>.from(only);
+    final nextDeny = List<String>.from(deny);
+
+    if (enabled) {
+      nextDeny.removeWhere((e) => normalizeMcpVisibilityAgentId(e) == target);
+      if (nextOnly.isNotEmpty &&
+          !nextOnly.any((e) => normalizeMcpVisibilityAgentId(e) == target)) {
+        nextOnly.add(target);
+      }
+    } else {
+      if (nextOnly.isNotEmpty) {
+        final remaining = nextOnly
+            .where((e) => normalizeMcpVisibilityAgentId(e) != target)
+            .toList();
+        if (remaining.isNotEmpty) {
+          // 白名单中还有其他代理时直接移出当前代理，无需重复写入黑名单。
+          nextOnly
+            ..clear()
+            ..addAll(remaining);
+          nextDeny.removeWhere((e) => normalizeMcpVisibilityAgentId(e) == target);
+        } else if (!nextDeny
+            .any((e) => normalizeMcpVisibilityAgentId(e) == target)) {
+          // 白名单仅含当前代理时不能清空 only（否则会变成全代理可见），改为加入 deny 屏蔽。
+          nextDeny.add(target);
+        }
+      } else if (!nextDeny
+          .any((e) => normalizeMcpVisibilityAgentId(e) == target)) {
+        nextDeny.add(target);
+      }
+    }
+    return MCPAgentVisibilityRules(only: nextOnly, deny: nextDeny);
+  }
+
+  MCPAgentVisibilityRules copyWith({
+    List<String>? only,
+    List<String>? deny,
+  }) {
+    return MCPAgentVisibilityRules(
+      only: only ?? this.only,
+      deny: deny ?? this.deny,
+    );
+  }
 
   factory MCPAgentVisibilityRules.fromJson(Map<String, dynamic> json) {
-    return MCPAgentVisibilityRules(only: _strList(json['only']));
+    return MCPAgentVisibilityRules(
+      only: _strList(json['only']),
+      deny: _strList(json['deny']),
+    );
   }
 
   Map<String, dynamic> toJson() => {
         if (only.isNotEmpty) 'only': only,
+        if (deny.isNotEmpty) 'deny': deny,
       };
 }
 

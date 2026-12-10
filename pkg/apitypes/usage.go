@@ -221,7 +221,7 @@ type UsageQuery struct {
 	MachineID   string
 	Agent       string
 	Model       string
-	GroupBy     string // agent | model | machine | day | hour | project | session | day_agent | hour_agent
+	GroupBy     string // agent | model | machine | day | hour | project | session | day_agent | hour_agent | day_model | hour_model | day_project | hour_project | day_machine | hour_machine
 	TZOffsetMin int    // optional client timezone offset east of UTC in minutes (e.g. 480 for UTC+8)
 }
 

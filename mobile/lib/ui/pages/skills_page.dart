@@ -207,7 +207,13 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
     final c = context.qingya;
     final wide = isWideLayout(context);
     final skillState = ref.watch(skillRepositoryProvider);
-    final statusSnap = ref.watch(statusRepositoryProvider);
+    final statusConnected = ref.watch(
+      statusRepositoryProvider.select((s) => s.connected),
+    );
+    ref.watch(
+      statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
+    );
+    final statusMachines = ref.read(statusRepositoryProvider).machines;
     final repo = ref.read(skillRepositoryProvider.notifier);
     final tabIndex =
         ref.watch(skillTabProvider).clamp(kSkillTabLibrary, kSkillTabDiscover);
@@ -219,7 +225,7 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
 
     final conn = ref.watch(activeConnectionProvider);
     final isLocalMode = conn.isLocalMode;
-    final machines = collectKnownSkillMachines(skillState, statusSnap.machines);
+    final machines = collectKnownSkillMachines(skillState, statusMachines);
     final selectedMachine = _resolveSelectedMachine(machines, selectedId, conn);
     final busy = skillState.busyHint != null;
 
@@ -255,8 +261,8 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
               compact: !wide,
               value: tabIndex,
               options: const [
-                (kSkillTabLibrary, '技能库'),
-                (kSkillTabDiscover, '技能市场'),
+                (kSkillTabLibrary, 'SKILL管理'),
+                (kSkillTabDiscover, 'SKILL市场'),
               ],
               onChanged: _switchTab,
             ),
@@ -289,72 +295,72 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
     };
 
     final hPad = qingyaHorizontalPadding(context);
-    final listContent = SingleChildScrollView(
+    final sections = <Widget>[
+      QingyaDisconnectBanner(
+        connected: statusConnected,
+        error: skillState.error,
+        onRetry: () => unawaited(repo.refreshAll()),
+      ),
+      if (!wide && segmentBar != null) ...[
+        segmentBar,
+        const SizedBox(height: 12),
+      ],
+      if (skillState.busyHint != null)
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          margin: const EdgeInsets.only(bottom: 12),
+          decoration: BoxDecoration(
+            color: c.primarySoft,
+            borderRadius: BorderRadius.circular(QingyaRadius.md),
+          ),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: c.primary,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  skillState.busyHint!,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: c.primary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      if (skillState.loading && !skillState.initialized)
+        const QingyaListSkeleton(itemCount: 4, showMetricsStrip: false)
+      else
+        QingyaSharedAxisSwitcher(
+          reverse: _reverseTab,
+          child: KeyedSubtree(
+            key: ValueKey('skills_tab_$tabIndex'),
+            child: tabBody,
+          ),
+        ),
+    ];
+
+    final listContent = ListView.builder(
       controller: _scrollCtrl,
       physics: qingyaScrollPhysics(alwaysScrollable: true),
+      cacheExtent: kQingyaScrollCacheExtent,
       padding: EdgeInsets.fromLTRB(
         hPad,
         wide ? 16 : 12,
         hPad,
         wide ? 40 : MediaQuery.paddingOf(context).bottom + 32,
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          QingyaDisconnectBanner(
-            connected: statusSnap.connected,
-            error: skillState.error,
-            onRetry: () => unawaited(repo.refreshAll()),
-          ),
-          if (!wide && segmentBar != null) ...[
-            segmentBar,
-            const SizedBox(height: 12),
-          ],
-          if (skillState.busyHint != null) ...[
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              margin: const EdgeInsets.only(bottom: 12),
-              decoration: BoxDecoration(
-                color: c.primarySoft,
-                borderRadius: BorderRadius.circular(QingyaRadius.md),
-              ),
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: c.primary,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      skillState.busyHint!,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                        color: c.primary,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-          if (skillState.loading && !skillState.initialized)
-            const QingyaListSkeleton(itemCount: 4, showMetricsStrip: false)
-          else
-            QingyaSharedAxisSwitcher(
-              reverse: _reverseTab,
-              child: KeyedSubtree(
-                key: ValueKey('skills_tab_$tabIndex'),
-                child: tabBody,
-              ),
-            ),
-        ],
-      ),
+      itemCount: sections.length,
+      itemBuilder: (context, index) => sections[index],
     );
 
     final scrollBody = wide
@@ -372,10 +378,10 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
 
     final headerTitle = (wide && widget.managedByShell)
         ? switch (tabIndex) {
-            kSkillTabDiscover => '技能市场',
-            _ => '技能库',
+            kSkillTabDiscover => 'SKILL市场',
+            _ => 'SKILL管理',
           }
-        : '技能管理';
+        : 'SKILL管理';
 
     return Scaffold(
       backgroundColor: c.scaffold,

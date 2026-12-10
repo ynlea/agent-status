@@ -221,7 +221,7 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
                     child: EmptyState(
                       compact: true,
                       icon: Icons.auto_awesome_outlined,
-                      title: defaultSkills.isEmpty ? '技能库尚为空' : '没有符合筛选条件的技能',
+                      title: defaultSkills.isEmpty ? 'SKILL 列表尚为空' : '没有符合筛选条件的技能',
                       subtitle: defaultSkills.isEmpty
                           ? (desktopEdit
                               ? '可点击「添加技能」粘贴地址或选择本地包安装，也可「一键导入」本机已有技能。'
@@ -250,7 +250,7 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
                                       ),
                                     if (widget.onJumpToDiscover != null)
                                       McpSoftActionButton(
-                                        label: '技能市场',
+                                        label: 'SKILL市场',
                                         icon: Icons.explore_outlined,
                                         compact: true,
                                         onTap: widget.onJumpToDiscover,
@@ -288,16 +288,18 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
                       children: [
                         for (var i = 0; i < visible.length; i++) ...[
                           if (i > 0) const SizedBox(height: 10),
-                          QingyaEntrance(
-                            key: ValueKey('skill-card-${visible[i].id}'),
-                            index: i,
-                            child: _buildMobileCard(
-                              context,
-                              c,
-                              visible[i],
-                              selectedMid,
-                              busy,
-                              repo,
+                          RepaintBoundary(
+                            child: QingyaEntrance(
+                              key: ValueKey('skill-card-${visible[i].id}'),
+                              index: i,
+                              child: _buildMobileCard(
+                                context,
+                                c,
+                                visible[i],
+                                selectedMid,
+                                busy,
+                                repo,
+                              ),
                             ),
                           ),
                         ],
@@ -505,6 +507,23 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
     );
   }
 
+  static const int _kTableDescMaxChars = 64;
+  static const double _kTableDescMaxWidth = 420;
+  static const int _kCardDescMaxChars = 72;
+
+  /// 将技能描述折叠为单行并按字符上限截断，避免长说明撑满列表视觉带宽。
+  (String text, bool truncated) _truncateDescription(
+    String raw, {
+    required int maxChars,
+  }) {
+    final normalized = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final runes = normalized.runes;
+    if (runes.length <= maxChars) return (normalized, false);
+    final clipped =
+        String.fromCharCodes(runes.take(maxChars)).trimRight();
+    return ('$clipped…', true);
+  }
+
   bool _shouldShowSlug(SkillRecord skill) {
     final slug = skill.slug.trim();
     if (slug.isEmpty) return false;
@@ -658,17 +677,41 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
                           ),
                           if (skill.description.isNotEmpty) ...[
                             const SizedBox(height: 3),
-                            Text(
-                              skill.description,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                height: 1.35,
-                                color: skill.enabled
-                                    ? c.textSecondary
-                                    : c.textTertiary,
-                              ),
+                            Builder(
+                              builder: (_) {
+                                final fullDesc = skill.description
+                                    .replaceAll(RegExp(r'\s+'), ' ')
+                                    .trim();
+                                final (shortDesc, truncated) =
+                                    _truncateDescription(
+                                  fullDesc,
+                                  maxChars: _kTableDescMaxChars,
+                                );
+                                final textWidget = ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    maxWidth: _kTableDescMaxWidth,
+                                  ),
+                                  child: Text(
+                                    shortDesc,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      height: 1.35,
+                                      color: skill.enabled
+                                          ? c.textSecondary
+                                          : c.textTertiary,
+                                    ),
+                                  ),
+                                );
+                                if (!truncated) return textWidget;
+                                return Tooltip(
+                                  message: fullDesc,
+                                  waitDuration:
+                                      const Duration(milliseconds: 350),
+                                  child: textWidget,
+                                );
+                              },
                             ),
                           ],
                         ],
@@ -928,7 +971,10 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
                   if (skill.description.isNotEmpty) ...[
                     const SizedBox(height: 6),
                     Text(
-                      skill.description,
+                      _truncateDescription(
+                        skill.description,
+                        maxChars: _kCardDescMaxChars,
+                      ).$1,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(

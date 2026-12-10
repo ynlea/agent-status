@@ -153,301 +153,335 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
     }
 
     final hPad = qingyaHorizontalPadding(context);
-    final listContent = ListView(
-      controller: _scrollCtrl,
-      physics: qingyaScrollPhysics(alwaysScrollable: true),
-      cacheExtent: kQingyaScrollCacheExtent,
-      padding: EdgeInsets.fromLTRB(
-        hPad,
-        16,
-        hPad,
-        36,
-      ),
-      children: [
-        if (quotaState.error != null && quotaState.error!.isNotEmpty) ...[
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            margin: const EdgeInsets.only(bottom: 14),
-            decoration: BoxDecoration(
-              color: c.confirmSoft,
-              borderRadius: BorderRadius.circular(QingyaRadius.md),
-            ),
-            child: Row(
-              children: [
-                Icon(Icons.error_outline_rounded, size: 16, color: c.confirm),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '拉取额度失败：${quotaState.error}',
-                    style: TextStyle(fontSize: 12.5, color: c.confirm),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-        if (machineIds.length > 1) ...[
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _MachineFilterChip(
-                  label: '全部设备',
-                  selected: activeMachine.isEmpty,
-                  onTap: () => setState(() => _selectedMachineId = ''),
-                ),
-                for (final mid in machineIds) ...[
-                  const SizedBox(width: 8),
-                  _MachineFilterChip(
-                    label: machineNameMap[mid] ?? mid,
-                    selected: activeMachine == mid,
-                    onTap: () => setState(() => _selectedMachineId = mid),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(height: 12),
-        ],
-        if (mergedList.isNotEmpty) ...[
-          _QuotaPulseBar(
-            totalCount: mergedList.length,
-            healthyCount: healthyCount,
-            attentionCount: attentionCount,
-            criticalCount: criticalCount,
-            filter: effectiveFilter,
-            showFilter: attentionCount > 0 && mergedList.length >= 2,
-            onFilterChanged: (next) => setState(() => _filter = next),
-          ),
-          const SizedBox(height: 12),
-        ],
-        QingyaFadeSwitcher(
-          child: mergedList.isEmpty && quotaState.loading
-              ? const KeyedSubtree(
-                  key: ValueKey('quotas-loading'),
-                  child: QingyaQuotasSkeleton(),
-                )
-              : mergedList.isEmpty
-                  ? const KeyedSubtree(
-                      key: ValueKey('quotas-empty'),
-                      child: DashboardCard(
-                        child: EmptyState(
-                          icon: Icons.donut_large_rounded,
-                          title: '暂未检测到已登录的订阅代理',
-                          subtitle: '在线设备登录受支持的代理后，会自动采集并显示 5 小时与周限额',
+    final listContent = LayoutBuilder(
+      builder: (context, constraints) {
+        final maxW = (constraints.maxWidth - hPad * 2)
+            .clamp(0.0, kQingyaFluidMaxWidth);
+        final rawCols = maxW >= 1840
+            ? 5
+            : (maxW >= 1340
+                ? 4
+                : (maxW >= 900 ? 3 : (maxW >= 560 ? 2 : 1)));
+        final cols = (visibleList.length >= 2 && visibleList.length < rawCols)
+            ? visibleList.length
+            : rawCols;
+        const gap = 12.0;
+        final rowCount = cols == 1
+            ? visibleList.length
+            : (visibleList.length + cols - 1) ~/ cols;
+
+        return CustomScrollView(
+          controller: _scrollCtrl,
+          physics: qingyaScrollPhysics(alwaysScrollable: true),
+          cacheExtent: kQingyaScrollCacheExtent,
+          slivers: [
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(hPad, 16, hPad, 0),
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (quotaState.error != null &&
+                        quotaState.error!.isNotEmpty) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        margin: const EdgeInsets.only(bottom: 14),
+                        decoration: BoxDecoration(
+                          color: c.confirmSoft,
+                          borderRadius: BorderRadius.circular(QingyaRadius.md),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.error_outline_rounded,
+                              size: 16,
+                              color: c.confirm,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '拉取额度失败：${quotaState.error}',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: c.confirm,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                    )
-                  : KeyedSubtree(
-                      key: ValueKey('quotas-data-$activeMachine'),
-                      child: LayoutBuilder(
-                        builder: (context, constraints) {
-                          final maxW = constraints.maxWidth;
-                          final rawCols = maxW >= 1840
-                              ? 5
-                              : (maxW >= 1340
-                                  ? 4
-                                  : (maxW >= 900
-                                      ? 3
-                                      : (maxW >= 560 ? 2 : 1)));
-                          final cols = (visibleList.length >= 2 &&
-                                  visibleList.length < rawCols)
-                              ? visibleList.length
-                              : rawCols;
-                          const gap = 12.0;
-
-                          if (cols == 1) {
-                            return Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                    ],
+                    if (machineIds.length > 1) ...[
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            _MachineFilterChip(
+                              label: '全部设备',
+                              selected: activeMachine.isEmpty,
+                              onTap: () =>
+                                  setState(() => _selectedMachineId = ''),
+                            ),
+                            for (final mid in machineIds) ...[
+                              const SizedBox(width: 8),
+                              _MachineFilterChip(
+                                label: machineNameMap[mid] ?? mid,
+                                selected: activeMachine == mid,
+                                onTap: () =>
+                                    setState(() => _selectedMachineId = mid),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                    if (mergedList.isNotEmpty) ...[
+                      _QuotaPulseBar(
+                        totalCount: mergedList.length,
+                        healthyCount: healthyCount,
+                        attentionCount: attentionCount,
+                        criticalCount: criticalCount,
+                        filter: effectiveFilter,
+                        showFilter: attentionCount > 0 && mergedList.length >= 2,
+                        onFilterChanged: (next) =>
+                            setState(() => _filter = next),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            if (mergedList.isEmpty && quotaState.loading)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 36),
+                sliver: const SliverToBoxAdapter(
+                  child: KeyedSubtree(
+                    key: ValueKey('quotas-loading'),
+                    child: QingyaQuotasSkeleton(),
+                  ),
+                ),
+              )
+            else if (mergedList.isEmpty)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 36),
+                sliver: const SliverToBoxAdapter(
+                  child: KeyedSubtree(
+                    key: ValueKey('quotas-empty'),
+                    child: DashboardCard(
+                      child: EmptyState(
+                        icon: Icons.donut_large_rounded,
+                        title: '暂未检测到已登录的订阅代理',
+                        subtitle: '在线设备登录受支持的代理后，会自动采集并显示 5 小时与周限额',
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(
+                  hPad,
+                  0,
+                  hPad,
+                  diagGroups.isNotEmpty ? 0 : 36,
+                ),
+                sliver: SliverList.builder(
+                  itemCount: rowCount,
+                  itemBuilder: (context, r) {
+                    if (cols == 1) {
+                      final item = visibleList[r];
+                      return Padding(
+                        padding: EdgeInsets.only(top: r == 0 ? 0 : gap),
+                        child: QingyaEntrance(
+                          key: ValueKey(
+                            'quota-$activeMachine-${item.primary.machineId}-${item.primary.agent}',
+                          ),
+                          index: r,
+                          child: AgentQuotaTile(
+                            merged: item,
+                            now: _now,
+                            elevated: true,
+                            onTap: () => unawaited(
+                              showQuotaDetailSheet(
+                                context: context,
+                                ref: ref,
+                                merged: item,
+                                now: _now,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    }
+                    return Padding(
+                      padding: EdgeInsets.only(top: r == 0 ? 0 : gap),
+                      child: IntrinsicHeight(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (var col = 0; col < cols; col++) ...[
+                              if (col > 0) const SizedBox(width: gap),
+                              Expanded(
+                                child: r * cols + col < visibleList.length
+                                    ? () {
+                                        final idx = r * cols + col;
+                                        final item = visibleList[idx];
+                                        return QingyaEntrance(
+                                          key: ValueKey(
+                                            'quota-$activeMachine-${item.primary.machineId}-${item.primary.agent}',
+                                          ),
+                                          index: idx,
+                                          child: AgentQuotaTile(
+                                            merged: item,
+                                            now: _now,
+                                            elevated: true,
+                                            onTap: () => unawaited(
+                                              showQuotaDetailSheet(
+                                                context: context,
+                                                ref: ref,
+                                                merged: item,
+                                                now: _now,
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      }()
+                                    : const SizedBox.shrink(),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            if (diagGroups.isNotEmpty)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 14, hPad, 36),
+                sliver: SliverToBoxAdapter(
+                  child: DashboardCard(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        InkWell(
+                          borderRadius: BorderRadius.circular(QingyaRadius.xs),
+                          onTap: () => setState(
+                            () => _showDiagnostics = !_showDiagnostics,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Row(
                               children: [
-                                for (var idx = 0;
-                                    idx < visibleList.length;
-                                    idx++) ...[
-                                  if (idx > 0) const SizedBox(height: gap),
-                                  QingyaEntrance(
-                                    key: ValueKey(
-                                      'quota-$activeMachine-${visibleList[idx].primary.machineId}-${visibleList[idx].primary.agent}',
+                                Icon(
+                                  _showDiagnostics
+                                      ? Icons.expand_less_rounded
+                                      : Icons.expand_more_rounded,
+                                  size: 18,
+                                  color: c.textTertiary,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    '已安装但未登录 / 未启用的代理（${diagGroups.fold<int>(0, (sum, g) => sum + g.items.length)} 项）',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.textSecondary,
                                     ),
-                                    index: idx,
-                                    child: AgentQuotaTile(
-                                      merged: visibleList[idx],
-                                      now: _now,
-                                      elevated: true,
-                                      onTap: () => unawaited(
-                                        showQuotaDetailSheet(
-                                          context: context,
-                                          ref: ref,
-                                          merged: visibleList[idx],
-                                          now: _now,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            );
-                          }
-
-                          final rowCount =
-                              (visibleList.length + cols - 1) ~/ cols;
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              for (var r = 0; r < rowCount; r++) ...[
-                                if (r > 0) const SizedBox(height: gap),
-                                IntrinsicHeight(
-                                  child: Row(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
-                                    children: [
-                                      for (var col = 0; col < cols; col++) ...[
-                                        if (col > 0) const SizedBox(width: gap),
-                                        Expanded(
-                                          child: r * cols + col <
-                                                  visibleList.length
-                                              ? () {
-                                                  final idx = r * cols + col;
-                                                  final item = visibleList[idx];
-                                                  return QingyaEntrance(
-                                                    key: ValueKey(
-                                                      'quota-$activeMachine-${item.primary.machineId}-${item.primary.agent}',
-                                                    ),
-                                                    index: idx,
-                                                    child: AgentQuotaTile(
-                                                      merged: item,
-                                                      now: _now,
-                                                      elevated: true,
-                                                      onTap: () => unawaited(
-                                                        showQuotaDetailSheet(
-                                                          context: context,
-                                                          ref: ref,
-                                                          merged: item,
-                                                          now: _now,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  );
-                                                }()
-                                              : const SizedBox.shrink(),
-                                        ),
-                                      ],
-                                    ],
                                   ),
                                 ),
                               ],
-                            ],
-                          );
-                        },
-                      ),
-                    ),
-        ),
-        if (diagGroups.isNotEmpty) ...[
-          const SizedBox(height: 14),
-          DashboardCard(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                InkWell(
-                  borderRadius: BorderRadius.circular(QingyaRadius.xs),
-                  onTap: () =>
-                      setState(() => _showDiagnostics = !_showDiagnostics),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 2),
-                    child: Row(
-                      children: [
-                        Icon(
-                          _showDiagnostics
-                              ? Icons.expand_less_rounded
-                              : Icons.expand_more_rounded,
-                          size: 18,
-                          color: c.textTertiary,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            '已安装但未登录 / 未启用的代理（${diagGroups.fold<int>(0, (sum, g) => sum + g.items.length)} 项）',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w500,
-                              color: c.textSecondary,
                             ),
                           ),
+                        ),
+                        AnimatedSize(
+                          duration:
+                              QingyaMotion.duration(context, QingyaMotion.fast),
+                          curve: QingyaMotion.enterCurve,
+                          alignment: Alignment.topCenter,
+                          child: _showDiagnostics
+                              ? Column(
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    const SizedBox(height: 10),
+                                    const QingyaDashedDivider(),
+                                    const SizedBox(height: 10),
+                                    for (var gi = 0;
+                                        gi < diagGroups.length;
+                                        gi++) ...[
+                                      if (gi > 0) ...[
+                                        const SizedBox(height: 8),
+                                        const QingyaDashedDivider(),
+                                        const SizedBox(height: 8),
+                                      ],
+                                      if (diagGroups.length > 1) ...[
+                                        Text(
+                                          diagGroups[gi].machineName,
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: c.textTertiary,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 6),
+                                      ],
+                                      for (final d in diagGroups[gi].items)
+                                        Padding(
+                                          padding:
+                                              const EdgeInsets.only(bottom: 5),
+                                          child: Row(
+                                            children: [
+                                              AgentIcon(
+                                                agent: d.agent,
+                                                size: 14,
+                                              ),
+                                              const SizedBox(width: 7),
+                                              Text(
+                                                agentDisplayName(d.agent),
+                                                style: TextStyle(
+                                                  fontSize: 12.5,
+                                                  fontWeight: FontWeight.w500,
+                                                  color: c.textPrimary,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 10),
+                                              Expanded(
+                                                child: Text(
+                                                  d.message.isNotEmpty
+                                                      ? d.message
+                                                      : d.status,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  textAlign: TextAlign.end,
+                                                  style: TextStyle(
+                                                    fontSize: 12,
+                                                    color: c.textTertiary,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                    ],
+                                  ],
+                                )
+                              : const SizedBox.shrink(),
                         ),
                       ],
                     ),
                   ),
                 ),
-                AnimatedSize(
-                  duration: QingyaMotion.duration(context, QingyaMotion.fast),
-                  curve: QingyaMotion.enterCurve,
-                  alignment: Alignment.topCenter,
-                  child: _showDiagnostics
-                      ? Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            const SizedBox(height: 10),
-                            const QingyaDashedDivider(),
-                            const SizedBox(height: 10),
-                            for (var gi = 0; gi < diagGroups.length; gi++) ...[
-                              if (gi > 0) ...[
-                                const SizedBox(height: 8),
-                                const QingyaDashedDivider(),
-                                const SizedBox(height: 8),
-                              ],
-                              if (diagGroups.length > 1) ...[
-                                Text(
-                                  diagGroups[gi].machineName,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: c.textTertiary,
-                                  ),
-                                ),
-                                const SizedBox(height: 6),
-                              ],
-                              for (final d in diagGroups[gi].items)
-                                Padding(
-                                  padding: const EdgeInsets.only(bottom: 5),
-                                  child: Row(
-                                    children: [
-                                      AgentIcon(agent: d.agent, size: 14),
-                                      const SizedBox(width: 7),
-                                      Text(
-                                        agentDisplayName(d.agent),
-                                        style: TextStyle(
-                                          fontSize: 12.5,
-                                          fontWeight: FontWeight.w500,
-                                          color: c.textPrimary,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 10),
-                                      Expanded(
-                                        child: Text(
-                                          d.message.isNotEmpty
-                                              ? d.message
-                                              : d.status,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          textAlign: TextAlign.end,
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: c.textTertiary,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                            ],
-                          ],
-                        )
-                      : const SizedBox.shrink(),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ],
+              ),
+          ],
+        );
+      },
     );
 
     final scrollBody = wide

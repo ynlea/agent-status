@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -42,6 +43,8 @@ Future<void> _applyWebPreviewConfig(SharedPreferences prefs) async {
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 开启触控按帧重采样，消除高刷屏慢滑时采样率与刷新率不同步造成的微抖动。
+  GestureBinding.instance.resamplingEnabled = true;
 
   if (!kIsWeb && !isQingyaDesktop) {
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));

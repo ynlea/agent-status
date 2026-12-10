@@ -439,8 +439,8 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
 
     final tabOptions = <(int, String)>[
       const (kMcpTabRouting, '实时路由'),
-      (kMcpTabServices, serviceTotal > 0 ? '服务 ($serviceTotal)' : '服务'),
-      const (kMcpTabCalls, '日志'),
+      (kMcpTabServices, serviceTotal > 0 ? 'MCP管理 ($serviceTotal)' : 'MCP管理'),
+      const (kMcpTabCalls, '调用日志'),
     ];
 
     final showInlineSegmentBar = !wide || !widget.managedByShell;
@@ -519,79 +519,79 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
           )
         : null;
 
-    Widget buildListContent({double? availableHeight}) => SingleChildScrollView(
-          controller: _scrollCtrl,
-          physics: qingyaScrollPhysics(alwaysScrollable: true),
-          padding: EdgeInsets.fromLTRB(
-            wide ? hPad : 16,
-            wide ? (isRoutingTab ? 10 : 16) : 12,
-            wide ? hPad : 16,
-            wide
-                ? (isRoutingTab ? 16 : 40)
-                : MediaQuery.paddingOf(context).bottom + 32,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              QingyaDisconnectBanner(
-                connected: connected,
-                error: mcpState.error,
-                connection: conn,
-                onRetry: () =>
-                    unawaited(_refreshCurrentDevice(selectedMachine)),
-              ),
-              // 手机端：页签分段条自然下沉至内容区顶部
-              if (!wide && segmentBar != null) ...[
-                segmentBar,
-                const SizedBox(height: 12),
-              ],
-              if (mcpState.busyHint != null) ...[
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                  margin: const EdgeInsets.only(bottom: 12),
-                  decoration: BoxDecoration(
-                    color: c.primarySoft,
-                    borderRadius: BorderRadius.circular(QingyaRadius.md),
+    Widget buildListContent({double? availableHeight}) {
+      final sections = <Widget>[
+        QingyaDisconnectBanner(
+          connected: connected,
+          error: mcpState.error,
+          connection: conn,
+          onRetry: () => unawaited(_refreshCurrentDevice(selectedMachine)),
+        ),
+        // 手机端：页签分段条自然下沉至内容区顶部
+        if (!wide && segmentBar != null) ...[
+          segmentBar,
+          const SizedBox(height: 12),
+        ],
+        if (mcpState.busyHint != null)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            margin: const EdgeInsets.only(bottom: 12),
+            decoration: BoxDecoration(
+              color: c.primarySoft,
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
+            ),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: c.primary,
                   ),
-                  child: Row(
-                    children: [
-                      SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: c.primary,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          mcpState.busyHint!,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w500,
-                            color: c.primary,
-                          ),
-                        ),
-                      ),
-                    ],
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    mcpState.busyHint!,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: c.primary,
+                    ),
                   ),
                 ),
               ],
-              if (mcpState.loading && !mcpState.initialized)
-                const QingyaListSkeleton(itemCount: 4, showMetricsStrip: true)
-              else
-                QingyaSharedAxisSwitcher(
-                  reverse: _reverseTab,
-                  child: KeyedSubtree(
-                    key: ValueKey('mcp_tab_$tabIndex'),
-                    child: buildTabBody(availableHeight: availableHeight),
-                  ),
-                ),
-            ],
+            ),
           ),
-        );
+        if (mcpState.loading && !mcpState.initialized)
+          const QingyaListSkeleton(itemCount: 4, showMetricsStrip: true)
+        else
+          QingyaSharedAxisSwitcher(
+            reverse: _reverseTab,
+            child: KeyedSubtree(
+              key: ValueKey('mcp_tab_$tabIndex'),
+              child: buildTabBody(availableHeight: availableHeight),
+            ),
+          ),
+      ];
+
+      return ListView.builder(
+        controller: _scrollCtrl,
+        physics: qingyaScrollPhysics(alwaysScrollable: true),
+        cacheExtent: kQingyaScrollCacheExtent,
+        padding: EdgeInsets.fromLTRB(
+          wide ? hPad : 16,
+          wide ? (isRoutingTab ? 10 : 16) : 12,
+          wide ? hPad : 16,
+          wide
+              ? (isRoutingTab ? 16 : 40)
+              : MediaQuery.paddingOf(context).bottom + 32,
+        ),
+        itemCount: sections.length,
+        itemBuilder: (context, index) => sections[index],
+      );
+    }
 
     final scrollBody = wide
         ? (isRoutingTab
@@ -621,7 +621,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
 
     final headerTitle = (wide && widget.managedByShell)
         ? switch (tabIndex) {
-            kMcpTabServices => '工具服务',
+            kMcpTabServices => 'MCP管理',
             kMcpTabCalls => '调用日志',
             _ => '实时路由',
           }

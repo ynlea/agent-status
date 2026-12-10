@@ -621,39 +621,54 @@ func (m *Memory) UsageBreakdown(q apitypes.UsageQuery) apitypes.UsageBreakdownRe
 	}
 	groups := map[string]map[usageCostKey]usageCostBucket{}
 	timings := map[string]*TimingAggregator{}
+	resolveProjectKey := func(e apitypes.UsageEvent) string {
+		name := ""
+		if mac, ok := m.machines[e.MachineID]; ok {
+			name = mac.MachineName
+		}
+		cwd, display := "", ""
+		sk := sessionKey{e.MachineID, e.Agent, e.SessionID}
+		if p, ok := m.sessionProjects[sk]; ok {
+			if p.MachineName != "" {
+				name = p.MachineName
+			}
+			cwd = p.Cwd
+			display = p.DisplayName
+		} else if sess, ok := m.sessions[sk]; ok {
+			if sess.MachineName != "" {
+				name = sess.MachineName
+			}
+			cwd = sess.Cwd
+			display = sess.DisplayName
+		}
+		return projectGroupKey(e.MachineID, name, cwd, display, e.SessionID)
+	}
+	resolveMachineKey := func(e apitypes.UsageEvent) string {
+		if mac, ok := m.machines[e.MachineID]; ok && strings.TrimSpace(mac.MachineName) != "" {
+			return strings.TrimSpace(mac.MachineName)
+		}
+		return nonEmptyGroupPart(e.MachineID)
+	}
+	tzDur := time.Duration(clampTZOffsetMin(q.TZOffsetMin)) * time.Minute
 	for _, e := range m.usage {
 		if !eventMatches(e, q) {
 			continue
 		}
 		var gk string
-		if groupBy == "project" {
-			name := ""
-			if mac, ok := m.machines[e.MachineID]; ok {
-				name = mac.MachineName
-			}
-			cwd, display := "", ""
-			sk := sessionKey{e.MachineID, e.Agent, e.SessionID}
-			if p, ok := m.sessionProjects[sk]; ok {
-				if p.MachineName != "" {
-					name = p.MachineName
-				}
-				cwd = p.Cwd
-				display = p.DisplayName
-			} else if sess, ok := m.sessions[sk]; ok {
-				if sess.MachineName != "" {
-					name = sess.MachineName
-				}
-				cwd = sess.Cwd
-				display = sess.DisplayName
-			}
-			gk = projectGroupKey(e.MachineID, name, cwd, display, e.SessionID)
-		} else if groupBy == "machine" {
-			if mac, ok := m.machines[e.MachineID]; ok && strings.TrimSpace(mac.MachineName) != "" {
-				gk = mac.MachineName
-			} else {
-				gk = e.MachineID
-			}
-		} else {
+		switch groupBy {
+		case "project":
+			gk = resolveProjectKey(e)
+		case "day_project":
+			gk = e.OccurredAt.UTC().Add(tzDur).Format("2006-01-02") + "|" + resolveProjectKey(e)
+		case "hour_project":
+			gk = e.OccurredAt.UTC().Add(tzDur).Format("2006-01-02T15") + "|" + resolveProjectKey(e)
+		case "machine":
+			gk = resolveMachineKey(e)
+		case "day_machine":
+			gk = e.OccurredAt.UTC().Add(tzDur).Format("2006-01-02") + "|" + resolveMachineKey(e)
+		case "hour_machine":
+			gk = e.OccurredAt.UTC().Add(tzDur).Format("2006-01-02T15") + "|" + resolveMachineKey(e)
+		default:
 			gk = groupKeyWithOffset(e, groupBy, q.TZOffsetMin)
 		}
 		if groups[gk] == nil {

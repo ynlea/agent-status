@@ -8,6 +8,7 @@ project(runner LANGUAGES CXX)
 # Any new source files that you add to the application should be added here.
 add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
+  "island_window.cpp"
   "main.cpp"
   "toast_notifier.cpp"
   "utils.cpp"
@@ -39,11 +40,14 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
 target_link_libraries(${BINARY_NAME} PRIVATE
   "advapi32.lib"
+  "d2d1.lib"
   "dwmapi.lib"
+  "dwrite.lib"
   "ole32.lib"
   "propsys.lib"
   "runtimeobject.lib"
   "shell32.lib"
+  "windowscodecs.lib"
 )
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 

@@ -230,7 +230,7 @@ class DeviceWorkspaceCard extends ConsumerWidget {
         runSpacing: 8,
         children: [
           McpSoftActionButton(
-            label: agentCount > 0 ? '代理 ($agentCount) ›' : '代理 ›',
+            label: agentCount > 0 ? 'Agent代理 ($agentCount) ›' : 'Agent代理 ›',
             icon: Icons.cable_outlined,
             compact: true,
             onTap: () {
@@ -239,7 +239,7 @@ class DeviceWorkspaceCard extends ConsumerWidget {
             },
           ),
           McpSoftActionButton(
-            label: projectCount > 0 ? '项目 ($projectCount) ›' : '项目 ›',
+            label: projectCount > 0 ? '项目覆写 ($projectCount) ›' : '项目覆写 ›',
             icon: Icons.folder_outlined,
             compact: true,
             onTap: () {

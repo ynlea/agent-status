@@ -1537,83 +1537,87 @@ class _SubagentTreeRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    return IntrinsicHeight(
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          SizedBox(
-            width: 20,
+    // 用 Stack 叠放左侧竖向连线替代 IntrinsicHeight，避免滚动时二次测量高度。
+    return Stack(
+      children: [
+        Positioned(
+          left: 9.25,
+          top: 0,
+          height: 14,
+          width: 1.5,
+          child: ColoredBox(color: c.divider),
+        ),
+        Positioned(
+          left: 6,
+          top: 14,
+          child: StatusDot(state: child.state, size: 8),
+        ),
+        if (!isLast)
+          Positioned(
+            left: 9.25,
+            top: 22,
+            bottom: 0,
+            width: 1.5,
+            child: ColoredBox(color: c.divider),
+          ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(28, 0, 0, isLast ? 0 : 8),
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+            decoration: BoxDecoration(
+              color: c.surfaceSubtle.withValues(alpha: 0.65),
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+            ),
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(width: 1.5, height: 14, color: c.divider),
-                StatusDot(state: child.state, size: 8),
-                if (!isLast)
-                  Expanded(
-                    child: Container(width: 1.5, color: c.divider),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        child.displayName.isNotEmpty
+                            ? child.displayName
+                            : child.sessionId,
+                        softWrap: true,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      formatTokens(child.realUsage),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                        color: c.textSecondary,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  [
+                    child.state.labelZh,
+                    if (child.message.trim().isNotEmpty) child.message.trim(),
+                  ].join(' · '),
+                  softWrap: true,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: c.textSecondary,
+                    height: 1.45,
                   ),
+                ),
               ],
             ),
           ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Container(
-              margin: EdgeInsets.only(bottom: isLast ? 0 : 8),
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-              decoration: BoxDecoration(
-                color: c.surfaceSubtle.withValues(alpha: 0.65),
-                borderRadius: BorderRadius.circular(QingyaRadius.sm),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(
-                        child: Text(
-                          child.displayName.isNotEmpty
-                              ? child.displayName
-                              : child.sessionId,
-                          softWrap: true,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: c.textPrimary,
-                            height: 1.35,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        formatTokens(child.realUsage),
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w500,
-                          color: c.textSecondary,
-                          fontFeatures: kTabularFigures,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    [
-                      child.state.labelZh,
-                      if (child.message.trim().isNotEmpty) child.message.trim(),
-                    ].join(' · '),
-                    softWrap: true,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: c.textSecondary,
-                      height: 1.45,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }

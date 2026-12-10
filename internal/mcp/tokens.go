@@ -323,15 +323,26 @@ func CanonicalMonitorAgentSlug(raw string) string {
 }
 
 // IsVisibleToAgent 判断上游服务是否对目标规范客户端可见。
-func IsVisibleToAgent(only []string, normalizedClient string) bool {
-	if len(only) == 0 {
+// 规则：Deny 优先屏蔽；若 Only 非空则仅允许列表内代理可见；均为空时对全部客户端可见。
+func IsVisibleToAgent(rules apitypes.MCPAgentVisibilityRules, normalizedClient string) bool {
+	if len(rules.Only) == 0 && len(rules.Deny) == 0 {
 		return true
 	}
 	client := NormalizeVisibilityAgentID(normalizedClient)
+	if len(rules.Deny) > 0 && client != "unknown" {
+		for _, entry := range rules.Deny {
+			if NormalizeVisibilityAgentID(entry) == client {
+				return false
+			}
+		}
+	}
+	if len(rules.Only) == 0 {
+		return true
+	}
 	if client == "unknown" {
 		return false
 	}
-	for _, entry := range only {
+	for _, entry := range rules.Only {
 		if NormalizeVisibilityAgentID(entry) == client {
 			return true
 		}

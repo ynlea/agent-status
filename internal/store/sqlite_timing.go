@@ -251,6 +251,10 @@ FROM usage_events`+whereClause, args...)
 			dayExpr = "strftime('%Y-%m-%d', substr(occurred_at, 1, 19), '" + mod + "')"
 			hourExpr = "strftime('%Y-%m-%dT%H', substr(occurred_at, 1, 19), '" + mod + "')"
 		}
+		var machineNames map[string]string
+		if groupBy == "day_machine" || groupBy == "hour_machine" {
+			machineNames = s.loadMachineNameMap()
+		}
 		var groupExpr string
 		switch groupBy {
 		case "agent":
@@ -263,6 +267,14 @@ FROM usage_events`+whereClause, args...)
 			groupExpr = dayExpr + " || '|' || agent"
 		case "hour_agent":
 			groupExpr = hourExpr + " || '|' || agent"
+		case "day_model":
+			groupExpr = dayExpr + " || '|' || model"
+		case "hour_model":
+			groupExpr = hourExpr + " || '|' || model"
+		case "day_machine":
+			groupExpr = dayExpr + " || '|' || machine_id"
+		case "hour_machine":
+			groupExpr = hourExpr + " || '|' || machine_id"
 		default:
 			groupExpr = "model"
 		}
@@ -278,6 +290,19 @@ FROM usage_events`+whereClause, args...)
 			var outn, reason, dur, ttft, stream int64
 			if rows.Scan(&gkey, &outn, &reason, &dur, &ttft, &stream) != nil {
 				continue
+			}
+			if groupBy == "day_machine" || groupBy == "hour_machine" {
+				if parts := strings.SplitN(gkey, "|", 2); len(parts) == 2 {
+					mname := strings.TrimSpace(machineNames[parts[1]])
+					if mname == "" {
+						mname = nonEmptyGroupPart(parts[1])
+					}
+					gkey = parts[0] + "|" + mname
+				}
+			} else if groupBy == "day_agent" || groupBy == "hour_agent" || groupBy == "day_model" || groupBy == "hour_model" {
+				if parts := strings.SplitN(gkey, "|", 2); len(parts) == 2 {
+					gkey = parts[0] + "|" + nonEmptyGroupPart(parts[1])
+				}
 			}
 			if gkey == "" {
 				gkey = "unknown"
