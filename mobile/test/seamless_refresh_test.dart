@@ -17,7 +17,6 @@ import 'package:qingya/ui/widgets/charts/activity_heatmap_card.dart';
 import 'package:qingya/ui/widgets/charts/rhythm_grid_card.dart';
 import 'package:qingya/ui/widgets/charts/usage_trend_chart.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:syncfusion_flutter_charts/charts.dart';
 
 class _ControlledUsageClient extends RestClient {
   _ControlledUsageClient()
@@ -500,9 +499,10 @@ void main() {
       ];
     }
 
-    double currentSeriesAnim() {
-      final chart = tester.widget<SfCartesianChart>(find.byType(SfCartesianChart));
-      return chart.series.first.animationDuration;
+    int currentSeriesAnim() {
+      final canvas =
+          tester.widget<QingyaTrendCanvas>(find.byType(QingyaTrendCanvas));
+      return canvas.animationDurationMs;
     }
 
     await tester.pumpWidget(

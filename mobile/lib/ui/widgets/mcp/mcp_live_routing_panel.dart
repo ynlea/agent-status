@@ -14,6 +14,7 @@ import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/agent_icon.dart';
 import '../common/brand_mark.dart';
+import '../common/dashboard_card.dart';
 import '../common/glass_surface.dart';
 import 'mcp_call_detail_sheet.dart';
 import 'mcp_common_widgets.dart';
@@ -2599,7 +2600,7 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
                     ],
                   ),
                 ),
-                Divider(height: 1, color: c.divider),
+                const QingyaDashedDivider(),
                 IntrinsicHeight(
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2658,14 +2659,21 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
           Row(
             children: [
               if (data.accent != null) ...[
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration: BoxDecoration(
-                    color: data.accent,
-                    shape: BoxShape.circle,
+                if (data.label == '网关状态' && data.accent == c.done)
+                  QingyaBreathingDot(
+                    color: data.accent!,
+                    size: 6,
+                    breathing: true,
+                  )
+                else
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: data.accent,
+                      shape: BoxShape.circle,
+                    ),
                   ),
-                ),
                 const SizedBox(width: 6),
               ],
               Expanded(
@@ -2714,11 +2722,31 @@ class _BorderlessTelemetryLedger extends StatelessWidget {
             const SizedBox(height: 7),
             ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 168),
-              child: QingyaProgressBar(
-                value: data.ratio!.clamp(0.0, 1.0),
-                height: 2.5,
-                color: c.done,
-                trackColor: c.surfaceSubtle,
+              child: Container(
+                height: 3.5,
+                decoration: BoxDecoration(
+                  color: c.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                ),
+                alignment: Alignment.centerLeft,
+                child: data.ratio! <= 0
+                    ? null
+                    : FractionallySizedBox(
+                        widthFactor: data.ratio!.clamp(0.05, 1.0),
+                        child: Container(
+                          height: 3.5,
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: [
+                                c.done.withValues(alpha: 0.70),
+                                c.done,
+                              ],
+                            ),
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.pill),
+                          ),
+                        ),
+                      ),
               ),
             ),
           ],
@@ -2966,7 +2994,9 @@ class _ClientNodeCard extends StatelessWidget {
                             ),
                           ],
                         ),
-                        const SizedBox(height: 10),
+                        const SizedBox(height: 9),
+                        const QingyaDashedDivider(),
+                        const SizedBox(height: 8),
                         Row(
                           children: [
                             Expanded(
@@ -3591,7 +3621,9 @@ class _ServiceNodeCard extends StatelessWidget {
                             ),
                           ],
                         ),
-                        SizedBox(height: spacious ? 9 : 7),
+                        SizedBox(height: spacious ? 8 : 6.5),
+                        const QingyaDashedDivider(),
+                        SizedBox(height: spacious ? 7.5 : 6),
                         Row(
                           children: [
                             Expanded(

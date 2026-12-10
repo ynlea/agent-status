@@ -70,44 +70,31 @@ void main() {
       final chartRect = tester.getRect(find.byType(UsageTrendChartCard));
       final hoverY = chartRect.top + chartRect.height * 0.55;
 
-      // Interpolate plot area X directly from the first (00:00) and last (14:00)
-      // rendered axis ticks, or find the 08:00 and 10:00 axis ticks directly.
-      // Note: Syncfusion renders axis labels via CustomPainter, so compute plot
-      // bounds by locating the chart's RenderBehaviorArea inside the render tree.
-      Rect? plotRect;
-      void visit(RenderObject node) {
-        if (node.runtimeType.toString() == 'RenderBehaviorArea' &&
-            node is RenderBox) {
-          final topLeft = node.localToGlobal(Offset.zero);
-          plotRect = topLeft & node.size;
-          return;
-        }
-        node.visitChildren(visit);
-      }
-
-      visit(tester.renderObject(find.byType(UsageTrendChartCard)));
-      expect(plotRect, isNotNull);
+      final plotFinder = find.byKey(const Key('usage_trend_plot_area'));
+      expect(plotFinder, findsOneWidget);
+      final plotRect = tester.getRect(plotFinder);
       // Confirm Y-axis occupies meaningful left offset (> 30px) just like real UI.
-      expect(plotRect!.left - chartRect.left, greaterThan(30));
+      expect(plotRect.left - chartRect.left, greaterThan(30));
 
       final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
       await gesture.addPointer(location: Offset.zero);
       addTearDown(gesture.removePointer);
 
       // Hover directly over slot 8 (08:00 out of 0..14 -> 8/14 of plot width).
-      final x08 = plotRect!.left + plotRect!.width * (8 / 14);
+      final x08 = plotRect.left + plotRect.width * (8 / 14);
       await gesture.moveTo(Offset(x08, hoverY));
       await tester.pump();
       expect(find.text('12-07 08:00'), findsOneWidget);
 
       // Hover directly over slot 10 (10:00 out of 0..14 -> 10/14 of plot width).
-      final x10 = plotRect!.left + plotRect!.width * (10 / 14);
+      final x10 = plotRect.left + plotRect.width * (10 / 14);
       await gesture.moveTo(Offset(x10, hoverY));
       await tester.pump();
       expect(find.text('12-07 10:00'), findsOneWidget);
 
       // Hover directly over slot 0 (00:00 -> plot left edge).
-      await gesture.moveTo(Offset(plotRect!.left + 2, hoverY));
+      final x00 = plotRect.left + 2;
+      await gesture.moveTo(Offset(x00, hoverY));
       await tester.pump();
       expect(find.text('12-07 00:00'), findsOneWidget);
 

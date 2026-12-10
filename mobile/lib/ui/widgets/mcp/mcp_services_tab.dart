@@ -357,16 +357,19 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
             children: [
               Expanded(
                 child: SizedBox(
-                  height: 40,
+                  height: 38,
                   child: TextField(
                     controller: _searchCtrl,
                     onChanged: (_) => setState(() {}),
-                    style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+                    style: TextStyle(fontSize: 13, color: c.textPrimary),
                     decoration: InputDecoration(
                       hintText: '搜索服务名、标识或命令',
+                      hintStyle: TextStyle(fontSize: 13, color: c.textTertiary),
+                      filled: true,
+                      fillColor: c.card,
                       prefixIcon: Icon(
                         Icons.search_rounded,
-                        size: 18,
+                        size: 17,
                         color: c.textTertiary,
                       ),
                       suffixIcon: _searchCtrl.text.isEmpty
@@ -378,13 +381,24 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
                               },
                               icon: Icon(
                                 Icons.close_rounded,
-                                size: 16,
+                                size: 15,
                                 color: c.textTertiary,
                               ),
                             ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(QingyaRadius.md),
+                        borderSide: BorderSide(color: c.hairline),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(QingyaRadius.md),
+                        borderSide: BorderSide(
+                          color: c.primary.withValues(alpha: 0.72),
+                          width: 1.2,
+                        ),
+                      ),
                       contentPadding: const EdgeInsets.symmetric(
                         horizontal: 12,
-                        vertical: 9,
+                        vertical: 8,
                       ),
                     ),
                   ),
@@ -519,15 +533,21 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
           ),
           const SizedBox(height: 10),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 2),
+            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
             child: Row(
               children: [
+                QingyaBreathingDot(
+                  color: runningCount > 0 ? c.done : c.textTertiary,
+                  size: 6.5,
+                  breathing: runningCount > 0,
+                ),
+                const SizedBox(width: 7),
                 Text(
                   '工具服务（${visibleServices.length}）',
                   style: TextStyle(
-                    fontSize: 12,
+                    fontSize: 12.5,
                     fontWeight: FontWeight.w600,
-                    color: c.textSecondary,
+                    color: c.textPrimary,
                     fontFeatures: kTabularFigures,
                   ),
                 ),
@@ -726,7 +746,11 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 for (var i = 0; i < activeSessions.length; i++) ...[
-                  if (i > 0) Divider(height: 14, color: c.divider),
+                  if (i > 0)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 6),
+                      child: QingyaDashedDivider(),
+                    ),
                   InkWell(
                     borderRadius: BorderRadius.circular(QingyaRadius.sm),
                     onTap: () => unawaited(
@@ -1264,11 +1288,23 @@ class _UnifiedServiceCard extends StatelessWidget {
     final canSleep =
         canDirectLifecycle && runtime.status == kMCPLifecycleRunning;
 
+    final Color? topAccent = item.isFailed
+        ? c.confirm
+        : (enabled
+            ? (runtime?.status == kMCPLifecycleRunning
+                ? c.done.withValues(alpha: 0.78)
+                : (runtime?.status == kMCPLifecycleSleeping
+                    ? c.working.withValues(alpha: 0.65)
+                    : c.done.withValues(alpha: 0.42)))
+            : null);
+
     return QingyaTapScale(
       onTap: onOpenDetail,
       child: Container(
         decoration: BoxDecoration(
-          color: c.card,
+          color: item.isFailed
+              ? Color.lerp(c.card, c.confirm, c.isDark ? 0.06 : 0.025)
+              : c.card,
           borderRadius: BorderRadius.circular(QingyaRadius.md),
           border: Border.all(
             color: item.isFailed
@@ -1283,74 +1319,86 @@ class _UnifiedServiceCard extends StatelessWidget {
           child: InkWell(
             hoverColor: c.surfaceSubtle.withValues(alpha: 0.45),
             onTap: onOpenDetail,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 13, 12, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (topAccent != null)
+                  SizedBox(
+                    height: item.isFailed ? 2.2 : 1.8,
+                    child: ColoredBox(color: topAccent),
+                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Container(
-                        width: 36,
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: c.surfaceSubtle,
-                          borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                        ),
-                        alignment: Alignment.center,
-                        child: Icon(
-                          mcpServiceSemanticIcon(
-                            item.upstreamId,
-                            item.displayName,
-                            item.transport,
-                          ),
-                          size: 18,
-                          color: enabled ? c.textPrimary : c.textTertiary,
-                        ),
-                      ),
-                      const SizedBox(width: 11),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              item.displayName,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                                color: enabled ? c.textPrimary : c.textTertiary,
-                              ),
+                      Row(
+                        children: [
+                          Container(
+                            width: 36,
+                            height: 36,
+                            decoration: BoxDecoration(
+                              color: c.surfaceSubtle,
+                              borderRadius:
+                                  BorderRadius.circular(QingyaRadius.sm),
+                              border: Border.all(color: c.hairline, width: 0.7),
                             ),
-                            const SizedBox(height: 2),
-                            Text(
-                              subtitle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: hasError ? c.confirm : c.textTertiary,
+                            alignment: Alignment.center,
+                            child: Icon(
+                              mcpServiceSemanticIcon(
+                                item.upstreamId,
+                                item.displayName,
+                                item.transport,
                               ),
+                              size: 18,
+                              color: enabled ? c.textPrimary : c.textTertiary,
+                            ),
+                          ),
+                          const SizedBox(width: 11),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  item.displayName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                    color: enabled
+                                        ? c.textPrimary
+                                        : c.textTertiary,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  subtitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: hasError
+                                        ? c.confirm
+                                        : c.textTertiary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (item.canToggle) ...[
+                            const SizedBox(width: 6),
+                            Switch(
+                              value: enabled,
+                              onChanged: busy ? null : onToggleEnabled,
                             ),
                           ],
-                        ),
+                        ],
                       ),
-                      if (item.canToggle) ...[
-                        const SizedBox(width: 6),
-                        Switch(
-                          value: enabled,
-                          onChanged: busy ? null : onToggleEnabled,
-                        ),
-                      ],
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Divider(
-                    height: 1,
-                    color: c.divider.withValues(alpha: 0.72),
-                  ),
-                  const SizedBox(height: 8),
+                      const SizedBox(height: 10),
+                      const QingyaDashedDivider(),
+                      const SizedBox(height: 8),
                   Row(
                     children: [
                       Expanded(
@@ -1452,6 +1500,8 @@ class _UnifiedServiceCard extends StatelessWidget {
                   ),
                 ],
               ),
+            ),
+              ],
             ),
           ),
         ),

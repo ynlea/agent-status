@@ -240,11 +240,16 @@ class AgentQuotaTile extends StatefulWidget {
     required this.merged,
     required this.now,
     required this.onTap,
+    this.elevated = false,
   });
 
   final MergedAgentQuota merged;
   final DateTime now;
   final VoidCallback onTap;
+
+  /// 为 true 时以独立轻芽卡片形态呈现（用于订阅额度页网格，消除框套框）；
+  /// 为 false 时保持轻嵌入式底块（用于用量页与设备详情内嵌）。
+  final bool elevated;
 
   @override
   State<AgentQuotaTile> createState() => _AgentQuotaTileState();
@@ -265,187 +270,272 @@ class _AgentQuotaTileState extends State<AgentQuotaTile> {
     final shownBuckets = _showIdle ? snap.buckets : activeBuckets;
     final machines = widget.merged.machineNames;
 
+    double? minRem;
+    for (final b in snap.buckets) {
+      final r = b.effectiveRemainingPct;
+      if (r != null && (minRem == null || r < minRem)) {
+        minRem = r;
+      }
+    }
+    final isCritical =
+        snap.isAuthExpired || snap.isRateLimited || (minRem != null && minRem < 15);
+    final isWarning = !isCritical &&
+        (!snap.isHealthy || (minRem != null && minRem < 35));
+    final Color? topAccent = !widget.elevated
+        ? null
+        : (isCritical
+            ? c.confirm
+            : (isWarning
+                ? c.working.withValues(alpha: 0.92)
+                : c.done.withValues(alpha: 0.55)));
+
+    final radius =
+        BorderRadius.circular(widget.elevated ? QingyaRadius.md : QingyaRadius.sm);
+    final cardBg = widget.elevated
+        ? (isCritical
+            ? Color.lerp(c.card, c.confirm, c.isDark ? 0.06 : 0.025)!
+            : c.card)
+        : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.55 : 0.7);
+    final idleBorder = isCritical
+        ? c.confirm.withValues(alpha: c.isDark ? 0.42 : 0.32)
+        : (isWarning && widget.elevated
+            ? c.working.withValues(alpha: c.isDark ? 0.34 : 0.24)
+            : c.hairline);
+    final hoverBorder = isCritical
+        ? c.confirm.withValues(alpha: 0.52)
+        : c.cardHoverBorder;
+
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: QingyaTapScale(
         onTap: widget.onTap,
         pressedScale: 0.985,
-        child: Material(
-          color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.55 : 0.7),
-          borderRadius: BorderRadius.circular(QingyaRadius.sm),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(QingyaRadius.sm),
-            onTap: widget.onTap,
-            child: AnimatedContainer(
-              duration: QingyaMotion.duration(context, QingyaMotion.micro),
-              curve: QingyaMotion.enterCurve,
-              padding: const EdgeInsets.all(13),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                border: Border.all(
-                  color: snap.isAuthExpired
-                      ? c.confirm.withValues(alpha: 0.45)
-                      : (_hovered ? c.cardHoverBorder : c.hairline),
-                ),
-              ),
+        child: AnimatedContainer(
+          duration: QingyaMotion.duration(context, QingyaMotion.micro),
+          curve: QingyaMotion.enterCurve,
+          decoration: BoxDecoration(
+            color: cardBg,
+            borderRadius: radius,
+            border: Border.all(
+              color: _hovered ? hoverBorder : idleBorder,
+            ),
+            boxShadow: widget.elevated
+                ? (_hovered ? c.cardHoverShadow : c.cardShadow)
+                : null,
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              hoverColor: c.surfaceSubtle.withValues(alpha: 0.34),
+              onTap: widget.onTap,
               child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  AgentIcon(
-                    agent: snap.agent,
-                    size: 16,
-                    framed: true,
-                    frameSize: 26,
-                    borderRadius: 7,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
+                  if (topAccent != null)
+                    SizedBox(
+                      height: isCritical ? 2.2 : 1.8,
+                      child: ColoredBox(color: topAccent),
+                    ),
+                  Padding(
+                    padding: EdgeInsets.all(widget.elevated ? 15 : 13),
                     child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Row(
                           children: [
-                            Flexible(
-                              child: Text(
-                                agentDisplayName(snap.agent),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: c.textPrimary,
-                                ),
+                            AgentIcon(
+                              agent: snap.agent,
+                              size: 16,
+                              framed: true,
+                              frameSize: widget.elevated ? 30 : 26,
+                              borderRadius: widget.elevated ? 8 : 7,
+                            ),
+                            const SizedBox(width: 9),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          agentDisplayName(snap.agent),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize:
+                                                widget.elevated ? 14 : 13.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: c.textPrimary,
+                                          ),
+                                        ),
+                                      ),
+                                      if (snap.planTier.isNotEmpty) ...[
+                                        const SizedBox(width: 6),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6.5,
+                                            vertical: 1.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: agentColor.withValues(
+                                              alpha: c.isDark ? 0.18 : 0.11,
+                                            ),
+                                            borderRadius: BorderRadius.circular(
+                                              QingyaRadius.pill,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            snap.planTier,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 10.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: agentColor,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                  if (snap.accountLabel.isNotEmpty ||
+                                      machines.isNotEmpty) ...[
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      [
+                                        if (snap.accountLabel.isNotEmpty)
+                                          snap.accountLabel,
+                                        if (machines.isNotEmpty)
+                                          machines.length == 1
+                                              ? machines.first
+                                              : '${machines.first} 等${machines.length}台',
+                                      ].join(' · '),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: c.textTertiary,
+                                      ),
+                                    ),
+                                  ],
+                                ],
                               ),
                             ),
-                            if (snap.planTier.isNotEmpty) ...[
+                            if (badge.isNotEmpty) ...[
                               const SizedBox(width: 6),
                               Container(
                                 padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 1.5,
+                                  horizontal: 7,
+                                  vertical: 2.5,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: agentColor.withValues(alpha: 0.14),
+                                  color: snap.isAuthExpired || snap.isRateLimited
+                                      ? c.confirmSoft
+                                      : c.workingSoft,
                                   borderRadius:
-                                      BorderRadius.circular(QingyaRadius.xs),
+                                      BorderRadius.circular(QingyaRadius.pill),
                                 ),
                                 child: Text(
-                                  snap.planTier,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
+                                  badge,
                                   style: TextStyle(
                                     fontSize: 10.5,
                                     fontWeight: FontWeight.w600,
-                                    color: agentColor,
+                                    color:
+                                        snap.isAuthExpired || snap.isRateLimited
+                                            ? c.confirm
+                                            : c.working,
                                   ),
+                                ),
+                              ),
+                            ] else if (widget.elevated) ...[
+                              const SizedBox(width: 4),
+                              AnimatedSlide(
+                                offset: _hovered
+                                    ? const Offset(0.14, 0)
+                                    : Offset.zero,
+                                duration: QingyaMotion.duration(
+                                  context,
+                                  QingyaMotion.micro,
+                                ),
+                                curve: QingyaMotion.enterCurve,
+                                child: Icon(
+                                  Icons.chevron_right_rounded,
+                                  size: 16,
+                                  color: _hovered
+                                      ? c.textSecondary
+                                      : c.textTertiary,
                                 ),
                               ),
                             ],
                           ],
                         ),
-                        if (snap.accountLabel.isNotEmpty ||
-                            machines.isNotEmpty) ...[
-                          const SizedBox(height: 1),
+                        if (snap.errorReason.isNotEmpty && !snap.isHealthy) ...[
+                          const SizedBox(height: 9),
                           Text(
-                            [
-                              if (snap.accountLabel.isNotEmpty)
-                                snap.accountLabel,
-                              if (machines.isNotEmpty)
-                                machines.length == 1
-                                    ? machines.first
-                                    : '${machines.first} 等${machines.length}台',
-                            ].join(' · '),
-                            maxLines: 1,
+                            snap.errorReason,
+                            maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 11,
-                              color: c.textTertiary,
+                              fontSize: 11.5,
+                              color: snap.isAuthExpired ? c.confirm : c.working,
+                            ),
+                          ),
+                        ],
+                        if (shownBuckets.isNotEmpty) ...[
+                          SizedBox(height: widget.elevated ? 12 : 10),
+                          const QingyaDashedDivider(),
+                          SizedBox(height: widget.elevated ? 11 : 10),
+                          for (var i = 0; i < shownBuckets.length; i++) ...[
+                            if (i > 0) const SizedBox(height: 10),
+                            _QuotaBucketBar(
+                              bucket: shownBuckets[i],
+                              now: widget.now,
+                            ),
+                          ],
+                        ],
+                        if (idleBuckets.isNotEmpty) ...[
+                          const SizedBox(height: 10),
+                          GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => setState(() => _showIdle = !_showIdle),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    _showIdle
+                                        ? Icons.expand_less_rounded
+                                        : Icons.expand_more_rounded,
+                                    size: 15,
+                                    color: c.textTertiary,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    _showIdle
+                                        ? '收起未消耗分组'
+                                        : '另有 ${idleBuckets.length} 项未消耗（100%）',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         ],
                       ],
                     ),
                   ),
-                  if (badge.isNotEmpty)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: snap.isAuthExpired
-                            ? c.confirmSoft
-                            : c.workingSoft,
-                        borderRadius: BorderRadius.circular(QingyaRadius.xs),
-                      ),
-                      child: Text(
-                        badge,
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w600,
-                          color: snap.isAuthExpired ? c.confirm : c.working,
-                        ),
-                      ),
-                    ),
                 ],
               ),
-              if (snap.errorReason.isNotEmpty && !snap.isHealthy) ...[
-                const SizedBox(height: 8),
-                Text(
-                  snap.errorReason,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: snap.isAuthExpired ? c.confirm : c.working,
-                  ),
-                ),
-              ],
-              if (shownBuckets.isNotEmpty) ...[
-                const SizedBox(height: 10),
-                for (var i = 0; i < shownBuckets.length; i++) ...[
-                  if (i > 0) const SizedBox(height: 9),
-                  _QuotaBucketBar(
-                    bucket: shownBuckets[i],
-                    now: widget.now,
-                  ),
-                ],
-              ],
-              if (idleBuckets.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                GestureDetector(
-                  onTap: () => setState(() => _showIdle = !_showIdle),
-                  child: Row(
-                    children: [
-                      Icon(
-                        _showIdle
-                            ? Icons.expand_less_rounded
-                            : Icons.expand_more_rounded,
-                        size: 15,
-                        color: c.textTertiary,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        _showIdle
-                            ? '收起未消耗分组'
-                            : '另有 ${idleBuckets.length} 项未消耗（100%）',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: c.textTertiary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ],
+            ),
           ),
         ),
-      ),
-    ),
       ),
     );
   }
@@ -503,6 +593,7 @@ class _QuotaBucketBar extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 10.5,
                     color: c.textTertiary,
+                    fontFeatures: kTabularFigures,
                   ),
                 ),
               ],
@@ -520,44 +611,67 @@ class _QuotaBucketBar extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 5),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final w = constraints.maxWidth;
-              final fraction = rem != null ? (rem / 100.0).clamp(0.0, 1.0) : 0.0;
-              return SizedBox(
-                height: 6,
-                child: Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    Positioned.fill(
-                      child: QingyaProgressBar(
-                        value: fraction,
-                        color: barColor,
-                        trackColor: c.divider,
-                        height: 6,
-                      ),
-                    ),
-                    // 匀速消耗参考刻度线：当前剩余低于该刻度线意味着消耗偏快。
-                    if (expectedFrac != null &&
-                        expectedFrac > 0.02 &&
-                        expectedFrac < 0.98)
-                      Positioned(
-                        left: (w * expectedFrac - 1).clamp(0.0, w - 2),
-                        top: -1,
-                        child: Container(
-                          width: 2,
-                          height: 8,
-                          decoration: BoxDecoration(
-                            color: c.textPrimary.withValues(alpha: 0.72),
-                            borderRadius: BorderRadius.circular(1),
+          const SizedBox(height: 5.5),
+          SizedBox(
+            height: 8,
+            child: Stack(
+              clipBehavior: Clip.none,
+              alignment: Alignment.centerLeft,
+              children: [
+                Container(
+                  height: 5.5,
+                  width: double.infinity,
+                  decoration: BoxDecoration(
+                    color: c.isDark
+                        ? c.surfaceSubtle.withValues(alpha: 0.95)
+                        : c.divider.withValues(alpha: 0.88),
+                    borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                  ),
+                  alignment: Alignment.centerLeft,
+                  child: (rem == null || rem <= 0)
+                      ? null
+                      : FractionallySizedBox(
+                          widthFactor: (rem / 100.0).clamp(0.03, 1.0),
+                          child: Container(
+                            height: 5.5,
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                colors: [
+                                  barColor.withValues(alpha: 0.72),
+                                  barColor,
+                                ],
+                              ),
+                              borderRadius:
+                                  BorderRadius.circular(QingyaRadius.pill),
+                            ),
+                          ),
+                        ),
+                ),
+                // 匀速消耗参考刻度线：当前剩余低于该刻度线意味着消耗偏快。
+                if (expectedFrac != null &&
+                    expectedFrac > 0.02 &&
+                    expectedFrac < 0.98)
+                  Align(
+                    alignment: Alignment(expectedFrac * 2 - 1, 0),
+                    child: Tooltip(
+                      message: '匀速消耗参考位置',
+                      waitDuration: const Duration(milliseconds: 120),
+                      child: Container(
+                        width: 3,
+                        height: 9,
+                        decoration: BoxDecoration(
+                          color: c.textPrimary.withValues(alpha: 0.75),
+                          borderRadius: BorderRadius.circular(1.5),
+                          border: Border.all(
+                            color: c.card.withValues(alpha: 0.85),
+                            width: 0.6,
                           ),
                         ),
                       ),
-                  ],
-                ),
-              );
-            },
+                    ),
+                  ),
+              ],
+            ),
           ),
         ],
       ),

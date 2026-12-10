@@ -257,7 +257,7 @@ class RecentSessionsCard extends StatelessWidget {
         : Column(
             children: [
               for (var i = 0; i < items.length; i++) ...[
-                if (i > 0) Divider(height: 1, color: c.divider),
+                if (i > 0) const QingyaDashedDivider(horizontalIndent: 2),
                 _RecentSessionRow(
                   item: items[i],
                   onTap: () => onTapSession(items[i]),
@@ -316,118 +316,137 @@ class _RecentSessionRow extends StatelessWidget {
     final primaryMetric = costText.isNotEmpty ? costText : usageText;
     final secondaryTime = formatRelativeTime(item.activeAt, empty: '');
 
-    return InkWell(
-      borderRadius: BorderRadius.circular(8),
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: AgentIcon(agent: item.agent, size: 17),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          item.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: c.textPrimary,
-                            height: 1.3,
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        hoverColor: c.surfaceSubtle.withValues(alpha: 0.65),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Container(
+                  width: 26,
+                  height: 26,
+                  decoration: BoxDecoration(
+                    color: c.surfaceSubtle,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(
+                      color: item.isConfirmSnippet
+                          ? c.confirm.withValues(alpha: 0.32)
+                          : c.hairline,
+                      width: 0.7,
+                    ),
+                  ),
+                  alignment: Alignment.center,
+                  child: AgentIcon(agent: item.agent, size: 15),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            item.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: c.textPrimary,
+                              height: 1.3,
+                            ),
                           ),
                         ),
-                      ),
-                      if (item.liveState != null &&
-                          item.liveState != SessionState.idle) ...[
-                        const SizedBox(width: 6),
-                        StateBadge(
-                          state: item.liveState!,
-                          compact: true,
-                        ),
+                        if (item.liveState != null &&
+                            item.liveState != SessionState.idle) ...[
+                          const SizedBox(width: 6),
+                          StateBadge(
+                            state: item.liveState!,
+                            compact: true,
+                          ),
+                        ],
                       ],
+                    ),
+                    if (item.liveSnippet.isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        item.liveSnippet,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: item.isConfirmSnippet
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                          color: item.isConfirmSnippet
+                              ? c.confirm
+                              : c.textSecondary,
+                        ),
+                      ),
                     ],
-                  ),
-                  if (item.liveSnippet.isNotEmpty) ...[
-                    const SizedBox(height: 3),
+                    if (metaParts.isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        metaParts.join(' · '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: c.textTertiary,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  if (primaryMetric.isNotEmpty)
                     Text(
-                      item.liveSnippet,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                      primaryMetric,
                       style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: item.isConfirmSnippet
-                            ? FontWeight.w600
-                            : FontWeight.w400,
-                        color: item.isConfirmSnippet
-                            ? c.confirm
-                            : c.textSecondary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    )
+                  else if (usageText.isNotEmpty)
+                    Text(
+                      usageText,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                        fontFeatures: kTabularFigures,
                       ),
                     ),
-                  ],
-                  if (metaParts.isNotEmpty) ...[
-                    const SizedBox(height: 3),
+                  if (secondaryTime.isNotEmpty) ...[
+                    SizedBox(height: primaryMetric.isNotEmpty ? 3 : 2),
                     Text(
-                      metaParts.join(' · '),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                      secondaryTime,
                       style: TextStyle(
-                        fontSize: 11,
+                        fontSize: 10.5,
                         color: c.textTertiary,
+                        fontFeatures: kTabularFigures,
                       ),
                     ),
                   ],
                 ],
               ),
-            ),
-            const SizedBox(width: 10),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                if (primaryMetric.isNotEmpty)
-                  Text(
-                    primaryMetric,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: c.textPrimary,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  )
-                else if (usageText.isNotEmpty)
-                  Text(
-                    usageText,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: c.textPrimary,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                if (secondaryTime.isNotEmpty) ...[
-                  SizedBox(height: primaryMetric.isNotEmpty ? 3 : 2),
-                  Text(
-                    secondaryTime,
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      color: c.textTertiary,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

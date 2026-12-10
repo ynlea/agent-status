@@ -4,13 +4,14 @@ import 'package:flutter/material.dart';
 
 import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/dashboard_card.dart';
 import '../empty_state.dart';
 import '../status_dot.dart';
 
-/// 12 格设备活跃细条带（借鉴 oh-my-cpa ProviderActivityStrip）：
-/// 每格代表近 12 小时内的 1 小时，空闲为淡灰轨道，有量按平方根强度着色。
+/// 12 格轻芽设备活跃微脉冲节律带：
+/// 每格代表近 12 小时内的 1 小时，空闲为极轻底轨微粒，有量则按平方根强度拔高成圆润胶囊柱。
 class DeviceMiniActivityBar extends StatelessWidget {
   const DeviceMiniActivityBar({
     super.key,
@@ -38,13 +39,15 @@ class DeviceMiniActivityBar extends StatelessWidget {
     final now = DateTime.now();
     final endHour = DateTime(now.year, now.month, now.day, now.hour);
     final activeBase = hasConfirm ? c.confirm : (online ? c.done : c.primary);
+    final idleH = math.max(2.5, height * 0.24);
 
     return SizedBox(
       height: height,
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
         children: [
           for (var i = 0; i < buckets.length; i++) ...[
-            if (i > 0) const SizedBox(width: 2),
+            if (i > 0) const SizedBox(width: 2.5),
             Expanded(
               child: Builder(
                 builder: (_) {
@@ -53,29 +56,49 @@ class DeviceMiniActivityBar extends StatelessWidget {
                       endHour.subtract(Duration(hours: buckets.length - 1 - i));
                   final hourLabel =
                       '${hourDt.hour.toString().padLeft(2, '0')}:00';
-                  final Color fill;
-                  if (v <= 0 || peak <= 0) {
-                    fill = c.isDark
-                        ? c.surfaceSubtle
-                        : c.divider.withValues(alpha: 0.9);
-                  } else {
-                    final norm = math.sqrt((v / peak).clamp(0.0, 1.0));
-                    fill = Color.lerp(
-                      c.surfaceSubtle,
-                      activeBase,
-                      0.32 + 0.68 * norm,
-                    )!;
-                  }
+                  final isIdle = v <= 0 || peak <= 0;
+                  final norm = isIdle
+                      ? 0.0
+                      : math.sqrt((v / peak).clamp(0.0, 1.0));
+                  final barH = isIdle
+                      ? idleH
+                      : (height * (0.36 + 0.64 * norm))
+                          .clamp(idleH + 1.0, height)
+                          .toDouble();
+                  final isPeak = !isIdle && v == peak;
+                  final topColor = isIdle
+                      ? (c.isDark
+                          ? c.surfaceSubtle.withValues(alpha: 0.95)
+                          : c.divider.withValues(alpha: 0.95))
+                      : Color.lerp(
+                          activeBase.withValues(alpha: c.isDark ? 0.42 : 0.36),
+                          activeBase,
+                          isPeak ? 1.0 : (0.28 + 0.68 * norm),
+                        )!;
+                  final bottomColor = isIdle
+                      ? topColor
+                      : topColor.withValues(alpha: c.isDark ? 0.62 : 0.72);
                   return Tooltip(
                     message: v > 0
                         ? '$hourLabel · ${formatTokens(v, empty: '0')}'
                         : '$hourLabel · 空闲',
                     waitDuration: const Duration(milliseconds: 100),
-                    child: Container(
-                      height: height,
-                      decoration: BoxDecoration(
-                        color: fill,
-                        borderRadius: BorderRadius.circular(2.5),
+                    child: Align(
+                      alignment: Alignment.bottomCenter,
+                      child: Container(
+                        height: barH,
+                        decoration: BoxDecoration(
+                          color: isIdle ? topColor : null,
+                          gradient: isIdle
+                              ? null
+                              : LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [topColor, bottomColor],
+                                ),
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.pill),
+                        ),
                       ),
                     ),
                   );
@@ -143,7 +166,7 @@ class DeviceActivityStripCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           for (var i = 0; i < sorted.length; i++) ...[
-            if (i > 0) Divider(height: 1, color: c.divider),
+            if (i > 0) const QingyaDashedDivider(horizontalIndent: 4),
             _DeviceStripRow(
               machine: sorted[i],
               activeSessions: sessions
@@ -176,7 +199,16 @@ class DeviceActivityStripCard extends StatelessWidget {
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (sorted.isNotEmpty)
+          if (sorted.isNotEmpty) ...[
+            Container(
+              width: 6,
+              height: 6,
+              decoration: BoxDecoration(
+                color: onlineCount > 0 ? c.done : c.offline,
+                shape: BoxShape.circle,
+              ),
+            ),
+            const SizedBox(width: 5),
             Text(
               '$onlineCount / ${sorted.length} 在线',
               style: TextStyle(
@@ -185,6 +217,7 @@ class DeviceActivityStripCard extends StatelessWidget {
                 fontFeatures: kTabularFigures,
               ),
             ),
+          ],
           if (onViewAll != null) ...[
             const SizedBox(width: 6),
             TextButton(
@@ -239,7 +272,14 @@ class _DeviceStripRow extends StatelessWidget {
               final narrow = constraints.maxWidth < 360;
               final headerRow = Row(
                 children: [
-                  OnlineDot(online: machine.online, size: 7.5),
+                  if (machine.online && activeSessions.isNotEmpty)
+                    QingyaBreathingDot(
+                      color: confirmCount > 0 ? c.confirm : c.done,
+                      size: 7.5,
+                      breathing: true,
+                    )
+                  else
+                    OnlineDot(online: machine.online, size: 7.5),
                   const SizedBox(width: 9),
                   Expanded(
                     child: Text(

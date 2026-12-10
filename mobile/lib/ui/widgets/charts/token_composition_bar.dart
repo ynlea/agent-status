@@ -6,12 +6,13 @@ import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
+import '../../shell/responsive_layout.dart';
 import '../common/agent_icon.dart';
 import '../common/dashboard_card.dart';
 
-/// 五段词元解剖条卡（借鉴 oh-my-cpa TokenAnatomyStrip）：
-/// - 顶部 12px 精致分段色条，下方桌面 5 列横排 / 窄屏自动转 5 行键值
-/// - 悬停或点选任意分段时，其余分段平滑淡化至 38%，聚焦当前读数
+/// 五段词元解剖条卡（轻芽胶囊脉络带 + 顶栏缓存节省徽标）：
+/// - 顶部独立圆润胶囊分段（段间留白呼吸缝），悬停或点选任意段时平滑增高抬起、其余淡化聚焦
+/// - 当存在缓存命中节省时，于卡片顶栏呈现柔和胶囊徽标，保持版面紧凑均衡
 class TokenAnatomyStripCard extends StatefulWidget {
   const TokenAnatomyStripCard({
     super.key,
@@ -42,7 +43,7 @@ class _TokenAnatomyStripCardState extends State<TokenAnatomyStripCard> {
       ('新增输入', m.inputTokens, c.primary),
       ('缓存写入', m.cacheWriteTokens, c.agentPi),
       ('输出生成', m.outputTokens, c.working),
-      if (m.reasoningTokens > 0) ('深度推理', m.reasoningTokens, c.agentOpencode),
+      if (m.reasoningTokens > 0) ('深度推理', m.reasoningTokens, c.agentClaude),
     ];
     final total = math.max(
       1,
@@ -50,6 +51,18 @@ class _TokenAnatomyStripCardState extends State<TokenAnatomyStripCard> {
     );
     final hasAny = segments.any((e) => e.$2 > 0);
     final hitRate = m.cacheHitRate;
+    final savedUsd = m.cacheSavedUsd;
+    final visibleIndices = [
+      for (var i = 0; i < segments.length; i++)
+        if (segments[i].$2 > 0) i,
+    ];
+    final flexValues = <int, int>{
+      for (final i in visibleIndices)
+        i: ((segments[i].$2 / total) * 1000).round().clamp(24, 1000),
+    };
+
+    final showHeaderSaved =
+        isWideLayout(context) && savedUsd != null && savedUsd > 0;
 
     return DashboardCard(
       title: widget.title,
@@ -70,6 +83,33 @@ class _TokenAnatomyStripCardState extends State<TokenAnatomyStripCard> {
                 fontFeatures: kTabularFigures,
               ),
             ),
+            if (showHeaderSaved) ...[
+              const SizedBox(width: 7),
+              Tooltip(
+                message: m.estimatedCostUsd != null && m.estimatedCostUsd! > 0
+                    ? '缓存命中估算节省 ${formatCacheSavedUsd(savedUsd)}（无缓存约 ${formatUsd(m.estimatedCostUsd! + savedUsd)}）'
+                    : '缓存命中估算节省费用',
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: c.done.withValues(alpha: c.isDark ? 0.16 : 0.10),
+                    borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                  ),
+                  child: Text(
+                    '省 ${formatCacheSavedUsd(savedUsd)}',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: c.done,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                ),
+              ),
+            ],
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8),
               child: Text(
@@ -95,54 +135,79 @@ class _TokenAnatomyStripCardState extends State<TokenAnatomyStripCard> {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // 顶部 12px 连续分段色条
-              ClipRRect(
-                borderRadius: BorderRadius.circular(QingyaRadius.xs),
-                child: SizedBox(
-                  height: 12,
-                  child: !hasAny
-                      ? ColoredBox(color: c.surfaceSubtle)
-                      : Row(
-                          children: [
-                            for (var i = 0; i < segments.length; i++)
-                              if (segments[i].$2 > 0)
-                                Expanded(
-                                  flex: ((segments[i].$2 / total) * 1000)
-                                      .round()
-                                      .clamp(16, 1000),
+              // 顶部独立胶囊脉络带（段间 3px 呼吸缝，悬停平滑增高）
+              SizedBox(
+                height: 14,
+                child: !hasAny
+                    ? Center(
+                        child: Container(
+                          height: 10,
+                          decoration: BoxDecoration(
+                            color: c.surfaceSubtle,
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.pill),
+                          ),
+                        ),
+                      )
+                    : Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          for (var k = 0; k < visibleIndices.length; k++) ...[
+                            if (k > 0) const SizedBox(width: 3),
+                            Builder(
+                              builder: (_) {
+                                final i = visibleIndices[k];
+                                final isAct = _active == i;
+                                final isDim = _active != -1 && !isAct;
+                                return Expanded(
+                                  flex: flexValues[i]!,
                                   child: MouseRegion(
+                                    cursor: SystemMouseCursors.click,
                                     onEnter: (_) => setState(() => _active = i),
                                     onExit: (_) => setState(() => _active = -1),
                                     child: GestureDetector(
                                       behavior: HitTestBehavior.opaque,
                                       onTap: () => _toggle(i),
-                                      child: AnimatedOpacity(
-                                        duration:
-                                            const Duration(milliseconds: 140),
-                                        opacity: _active == -1 || _active == i
-                                            ? 1.0
-                                            : 0.35,
-                                        child: Container(
-                                          margin: const EdgeInsets.only(
-                                            right: 2,
+                                      child: Center(
+                                        child: AnimatedOpacity(
+                                          duration: QingyaMotion.duration(
+                                            context,
+                                            QingyaMotion.fast,
                                           ),
-                                          color: segments[i].$3,
+                                          opacity: isDim ? 0.30 : 1.0,
+                                          child: AnimatedContainer(
+                                            duration: QingyaMotion.duration(
+                                              context,
+                                              QingyaMotion.fast,
+                                            ),
+                                            curve: QingyaMotion.enterCurve,
+                                            height: isAct ? 14 : 10,
+                                            decoration: BoxDecoration(
+                                              color: segments[i].$3,
+                                              borderRadius:
+                                                  BorderRadius.circular(
+                                                QingyaRadius.pill,
+                                              ),
+                                            ),
+                                          ),
                                         ),
                                       ),
                                     ),
                                   ),
-                                ),
+                                );
+                              },
+                            ),
                           ],
-                        ),
-                ),
+                        ],
+                      ),
               ),
-              SizedBox(height: wideBar ? 16 : 12),
+              SizedBox(height: wideBar ? 14 : 10),
               if (wideBar)
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     for (var i = 0; i < segments.length; i++) ...[
-                      if (i > 0) const SizedBox(width: 16),
+                      if (i > 0) const SizedBox(width: 10),
                       Expanded(
                         child: _AnatomyColumn(
                           label: segments[i].$1,
@@ -221,39 +286,48 @@ class _AnatomyColumn extends StatelessWidget {
         onTap: onTap,
         child: AnimatedOpacity(
           duration: const Duration(milliseconds: 140),
-          opacity: dimmed ? 0.38 : 1.0,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: color,
-                      borderRadius: BorderRadius.circular(2.5),
-                    ),
-                  ),
-                  const SizedBox(width: 7),
-                  Expanded(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-                        color: active ? c.textPrimary : c.textSecondary,
+          opacity: dimmed ? 0.36 : 1.0,
+          child: AnimatedContainer(
+            duration: QingyaMotion.duration(context, QingyaMotion.fast),
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+            decoration: BoxDecoration(
+              color: active ? c.surfaceSubtle : Colors.transparent,
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+              border: Border.all(
+                color: active ? c.hairline : Colors.transparent,
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: color,
+                        shape: BoxShape.circle,
                       ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Padding(
-                padding: const EdgeInsets.only(left: 15),
-                child: Wrap(
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight:
+                              active ? FontWeight.w600 : FontWeight.w500,
+                          color: active ? c.textPrimary : c.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                Wrap(
                   spacing: 6,
                   runSpacing: 2,
                   crossAxisAlignment: WrapCrossAlignment.center,
@@ -261,25 +335,25 @@ class _AnatomyColumn extends StatelessWidget {
                     Text(
                       value,
                       style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w700,
                         color: c.textPrimary,
-                        letterSpacing: -0.2,
+                        letterSpacing: -0.25,
                         fontFeatures: kTabularFigures,
                       ),
                     ),
                     Text(
                       share,
                       style: TextStyle(
-                        fontSize: 12,
+                        fontSize: 11.5,
                         color: c.textTertiary,
                         fontFeatures: kTabularFigures,
                       ),
                     ),
                   ],
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

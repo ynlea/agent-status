@@ -530,6 +530,15 @@ class _ToolBreakdownRow extends StatelessWidget {
       children: [
         Row(
           children: [
+            Container(
+              width: 6,
+              height: 6,
+              decoration: BoxDecoration(
+                color: color,
+                shape: BoxShape.circle,
+              ),
+            ),
+            const SizedBox(width: 7),
             Expanded(
               child: Text(
                 group.displayLabel,
@@ -567,13 +576,29 @@ class _ToolBreakdownRow extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 5),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(QingyaRadius.pill),
-          child: LinearProgressIndicator(
-            value: ratio,
-            minHeight: 4,
-            backgroundColor: c.surfaceSubtle,
-            valueColor: AlwaysStoppedAnimation<Color>(color),
+        Container(
+          height: 4,
+          decoration: BoxDecoration(
+            color: c.surfaceSubtle,
+            borderRadius: BorderRadius.circular(QingyaRadius.pill),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: FractionallySizedBox(
+              widthFactor: ratio,
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                  gradient: LinearGradient(
+                    colors: [
+                      color.withValues(alpha: 0.65),
+                      color,
+                    ],
+                  ),
+                ),
+              ),
+            ),
           ),
         ),
       ],

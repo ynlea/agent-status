@@ -314,19 +314,44 @@ class _SparklinePainter extends CustomPainter {
         begin: Alignment.topCenter,
         end: Alignment.bottomCenter,
         colors: [
-          color.withValues(alpha: 0.16),
-          color.withValues(alpha: 0.0),
+          color.withValues(alpha: 0.22),
+          color.withValues(alpha: 0.02),
         ],
       ).createShader(Rect.fromLTWH(0, 0, size.width, size.height));
     canvas.drawPath(fillPath, fillPaint);
 
+    // 贴底基线：零值段用淡灰发丝呈现，仅对活跃非零段点亮主题色笔触，避免长时间零值染亮整条底边。
+    final basePaint = Paint()
+      ..color = trackColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0;
+    canvas.drawLine(
+      Offset(0, size.height - bottomPad),
+      Offset(size.width, size.height - bottomPad),
+      basePaint,
+    );
+
     final strokePaint = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.6
+      ..strokeWidth = 1.65
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
-    canvas.drawPath(linePath, strokePaint);
+
+    if (pts.length == 1) {
+      canvas.drawPath(linePath, strokePaint);
+    } else {
+      for (var i = 0; i < pts.length - 1; i++) {
+        if (values[i] <= 0 && values[i + 1] <= 0) continue;
+        final p0 = pts[i];
+        final p1 = pts[i + 1];
+        final midX = (p0.dx + p1.dx) / 2;
+        final seg = Path()
+          ..moveTo(p0.dx, p0.dy)
+          ..cubicTo(midX, p0.dy, midX, p1.dy, p1.dx, p1.dy);
+        canvas.drawPath(seg, strokePaint);
+      }
+    }
 
     if (clippedReveal) {
       canvas.restore();
@@ -397,19 +422,24 @@ class InteractiveStatTileData<T> {
 
 /// 联动指标卡组：
 /// - 同一行所有卡片锁定统一数字基线、统一副说明高度与统一固定高度
-/// - 支持点选联动（选中卡轻抬起并呈现底部细色条，驱动下方图表切换）
-/// - 可选在底部渲染迷你趋势折线（总览页）
+/// - 支持点选联动（选中卡轻抬起并呈现底部实色细条，驱动下方主轴切换）
+/// - 支持可选双指标叠加（点击角标将第二个指标叠入右辅轴，底部以虚线色条区分）
+/// - 可选在底部渲染迷你趋势折线
 class InteractiveStatTiles<T> extends StatelessWidget {
   const InteractiveStatTiles({
     super.key,
     required this.tiles,
     this.selectedId,
+    this.secondaryId,
     this.onSelect,
+    this.onToggleSecondary,
   });
 
   final List<InteractiveStatTileData<T>> tiles;
   final T? selectedId;
+  final T? secondaryId;
   final ValueChanged<T>? onSelect;
+  final ValueChanged<T>? onToggleSecondary;
 
   @override
   Widget build(BuildContext context) {
@@ -423,7 +453,7 @@ class InteractiveStatTiles<T> extends StatelessWidget {
         final horizontal = availW >= 620 || tiles.length <= 2;
         final spacious = availW >= 1500;
         final rowHeight = hasAnySparkline
-            ? (spacious ? 158.0 : (horizontal ? 148.0 : 138.0))
+            ? (spacious ? 148.0 : (horizontal ? 138.0 : 130.0))
             : (hasAnySubtext
                 ? (spacious ? 122.0 : (horizontal ? 114.0 : 106.0))
                 : (spacious ? 104.0 : (horizontal ? 96.0 : 92.0)));
@@ -431,13 +461,17 @@ class InteractiveStatTiles<T> extends StatelessWidget {
         Widget buildTile(InteractiveStatTileData<T> tile) {
           final isSelectable = onSelect != null || tile.onTap != null;
           final isSelected = selectedId != null && selectedId == tile.id;
-          final isDimmed = selectedId != null && !isSelected;
+          final isSecondary =
+              secondaryId != null && secondaryId == tile.id && !isSelected;
+          final isDimmed = selectedId != null && !isSelected && !isSecondary;
 
           return _StatTileCard(
             tile: tile,
             selectable: isSelectable,
             selected: isSelected,
+            secondary: isSecondary,
             dimmed: isDimmed,
+            showSecondaryControl: onToggleSecondary != null,
             reserveSubtext: hasAnySubtext,
             reserveSparkline: hasAnySparkline,
             compact: !horizontal || availW < 760,
@@ -446,6 +480,9 @@ class InteractiveStatTiles<T> extends StatelessWidget {
               tile.onTap?.call();
               onSelect?.call(tile.id);
             },
+            onToggleSecondary: onToggleSecondary == null
+                ? null
+                : () => onToggleSecondary!(tile.id),
           );
         }
 
@@ -496,23 +533,29 @@ class _StatTileCard<T> extends StatefulWidget {
     required this.tile,
     required this.selectable,
     required this.selected,
+    required this.secondary,
     required this.dimmed,
+    required this.showSecondaryControl,
     required this.reserveSubtext,
     required this.reserveSparkline,
     required this.compact,
     required this.spacious,
     required this.onTap,
+    this.onToggleSecondary,
   });
 
   final InteractiveStatTileData<T> tile;
   final bool selectable;
   final bool selected;
+  final bool secondary;
   final bool dimmed;
+  final bool showSecondaryControl;
   final bool reserveSubtext;
   final bool reserveSparkline;
   final bool compact;
   final bool spacious;
   final VoidCallback onTap;
+  final VoidCallback? onToggleSecondary;
 
   @override
   State<_StatTileCard<T>> createState() => _StatTileCardState<T>();
@@ -544,10 +587,19 @@ class _StatTileCardState<T> extends State<_StatTileCard<T>> {
     final c = context.qingya;
     final tile = widget.tile;
     final selected = widget.selected;
+    final secondary = widget.secondary;
     final dimmed = widget.dimmed;
     final compact = widget.compact;
     final spacious = widget.spacious;
     final accent = tile.accent ?? c.primary;
+    // 未选中的卡片用克制低饱和中性色点缀微曲线，仅主轴与辅轴卡片点亮强调色，保持石墨纸白冷静质感。
+    final isActiveCard = !widget.showSecondaryControl || selected || secondary;
+    final sparkColor = isActiveCard
+        ? accent
+        : c.textTertiary.withValues(alpha: c.isDark ? 0.45 : 0.40);
+    final dotColor = isActiveCard
+        ? accent
+        : c.textTertiary.withValues(alpha: c.isDark ? 0.55 : 0.48);
     final deltaColor = tile.deltaTrend > 0
         ? c.trendUp
         : (tile.deltaTrend < 0 ? c.trendDown : c.textTertiary);
@@ -555,9 +607,9 @@ class _StatTileCardState<T> extends State<_StatTileCard<T>> {
     final inner = Padding(
       padding: EdgeInsets.fromLTRB(
         compact ? 14 : 16,
-        compact ? 12 : 14,
-        compact ? 14 : 16,
         compact ? 11 : 12,
+        compact ? 14 : 16,
+        compact ? 9 : 10,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -571,7 +623,10 @@ class _StatTileCardState<T> extends State<_StatTileCard<T>> {
                   width: 6,
                   height: 6,
                   decoration: BoxDecoration(
-                    color: accent,
+                    color: secondary ? Colors.transparent : dotColor,
+                    border: secondary
+                        ? Border.all(color: accent, width: 1.5)
+                        : null,
                     shape: BoxShape.circle,
                   ),
                 ),
@@ -589,7 +644,79 @@ class _StatTileCardState<T> extends State<_StatTileCard<T>> {
                   ),
                 ),
               ),
-              if (tile.badge != null && tile.badge!.isNotEmpty) ...[
+              if (widget.showSecondaryControl) ...[
+                const SizedBox(width: 6),
+                if (selected)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 1.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: c.isDark ? 0.18 : 0.10),
+                      borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                    ),
+                    child: Text(
+                      '主轴',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                        color: accent,
+                        height: 1.2,
+                      ),
+                    ),
+                  )
+                else
+                  InkWell(
+                    borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                    onTap: widget.onToggleSecondary,
+                    child: ValueListenableBuilder<bool>(
+                      valueListenable: _hovered,
+                      builder: (context, cardHovered, _) {
+                        return AnimatedContainer(
+                          duration:
+                              QingyaMotion.duration(context, QingyaMotion.fast),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: secondary
+                                ? accent
+                                    .withValues(alpha: c.isDark ? 0.18 : 0.10)
+                                : (cardHovered
+                                    ? c.surfaceSubtle
+                                    : Colors.transparent),
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.pill),
+                            border: Border.all(
+                              color: secondary
+                                  ? accent.withValues(alpha: 0.42)
+                                  : (cardHovered
+                                      ? c.hairline
+                                      : Colors.transparent),
+                            ),
+                          ),
+                          child: Text(
+                            secondary ? '× 辅轴' : '+ 叠加',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: secondary
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: secondary
+                                  ? accent
+                                  : c.textTertiary.withValues(
+                                      alpha: cardHovered ? 0.95 : 0.62,
+                                    ),
+                              height: 1.2,
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+              ] else if (tile.badge != null && tile.badge!.isNotEmpty) ...[
                 const SizedBox(width: 6),
                 Text(
                   tile.badge!,
@@ -668,16 +795,16 @@ class _StatTileCardState<T> extends State<_StatTileCard<T>> {
           // 迷你折线微图
           if (widget.reserveSparkline)
             Padding(
-              padding: const EdgeInsets.only(top: 4),
+              padding: const EdgeInsets.only(top: 2),
               child: tile.sparkline != null
                   ? QingyaSparkline(
                       values: tile.sparkline!,
                       labels: tile.sparklineLabels,
-                      color: accent,
-                      height: spacious ? 38 : 30,
+                      color: sparkColor,
+                      height: spacious ? 34 : 26,
                       valueFormatter: tile.sparklineFormatter,
                     )
-                  : SizedBox(height: spacious ? 38 : 30),
+                  : SizedBox(height: spacious ? 34 : 26),
             ),
         ],
       ),
@@ -685,7 +812,7 @@ class _StatTileCardState<T> extends State<_StatTileCard<T>> {
 
     final contentChild = AnimatedOpacity(
       duration: QingyaMotion.duration(context, QingyaMotion.fast),
-      opacity: dimmed ? 0.76 : 1.0,
+      opacity: dimmed ? 0.88 : 1.0,
       child: widget.selectable
           ? Material(
               color: Colors.transparent,
@@ -706,8 +833,10 @@ class _StatTileCardState<T> extends State<_StatTileCard<T>> {
         child: contentChild,
         builder: (context, hovered, child) {
           final borderColor = selected
-              ? c.selectBorder
-              : (hovered ? c.cardHoverBorder : c.hairline);
+              ? accent.withValues(alpha: c.isDark ? 0.52 : 0.40)
+              : (secondary
+                  ? accent.withValues(alpha: c.isDark ? 0.46 : 0.36)
+                  : (hovered ? c.cardHoverBorder : c.hairline));
           final shadow = selected
               ? c.selectedShadow
               : (hovered ? c.cardHoverShadow : c.cardShadow);
@@ -738,25 +867,46 @@ class _StatTileCardState<T> extends State<_StatTileCard<T>> {
                         duration:
                             QingyaMotion.duration(context, QingyaMotion.micro),
                         height: 1,
-                        color: selected || hovered
+                        color: selected || secondary || hovered
                             ? c.topHighlightHover
                             : c.topHighlight,
                       ),
                     ),
                   ),
+                // 有迷你折线时将选中指示线移至顶部，避免与底部折线基线重叠打架。
                 if (selected)
                   Positioned(
                     left: 14,
                     right: 14,
-                    bottom: 0,
+                    top: widget.reserveSparkline ? 0 : null,
+                    bottom: widget.reserveSparkline ? null : 0,
                     child: IgnorePointer(
                       child: Container(
                         height: 2,
                         decoration: BoxDecoration(
                           color: accent,
-                          borderRadius: const BorderRadius.vertical(
-                            top: Radius.circular(2),
-                          ),
+                          borderRadius: widget.reserveSparkline
+                              ? const BorderRadius.vertical(
+                                  bottom: Radius.circular(2),
+                                )
+                              : const BorderRadius.vertical(
+                                  top: Radius.circular(2),
+                                ),
+                        ),
+                      ),
+                    ),
+                  )
+                else if (secondary)
+                  Positioned(
+                    left: 14,
+                    right: 14,
+                    top: widget.reserveSparkline ? 1 : null,
+                    bottom: widget.reserveSparkline ? null : 1,
+                    child: IgnorePointer(
+                      child: SizedBox(
+                        height: 2,
+                        child: CustomPaint(
+                          painter: _DashedAccentBarPainter(color: accent),
                         ),
                       ),
                     ),
@@ -772,6 +922,31 @@ class _StatTileCardState<T> extends State<_StatTileCard<T>> {
         ? QingyaTapScale(onTap: widget.onTap, child: card)
         : card;
   }
+}
+
+class _DashedAccentBarPainter extends CustomPainter {
+  const _DashedAccentBarPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 2.0
+      ..strokeCap = StrokeCap.round;
+    var x = 0.0;
+    final y = size.height * 0.5;
+    while (x < size.width) {
+      final end = math.min(x + 5.0, size.width);
+      canvas.drawLine(Offset(x, y), Offset(end, y), paint);
+      x += 9.0;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedAccentBarPainter oldDelegate) =>
+      oldDelegate.color != color;
 }
 
 /// 定高防抖图表容器（借鉴 oh-my-cpa ChartSurface）：

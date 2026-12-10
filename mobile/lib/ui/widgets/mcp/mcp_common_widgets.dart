@@ -9,6 +9,7 @@ import '../../../domain/models.dart';
 import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
+import '../common/dashboard_card.dart';
 import '../common/desktop_only_hint_card.dart';
 import '../common/glass_surface.dart';
 import '../common/header_device_menu.dart';
@@ -336,20 +337,22 @@ class McpDataTableCard extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Container(
-          height: 40,
+          height: 38,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           decoration: BoxDecoration(
-            color: c.surfaceSubtle.withValues(alpha: 0.55),
-            border: Border(bottom: BorderSide(color: c.divider)),
+            color: c.surfaceSubtle.withValues(alpha: 0.42),
+            border: Border(
+              bottom: BorderSide(color: c.hairline, width: 0.8),
+            ),
           ),
           child: header,
         ),
         for (var i = 0; i < rows.length; i++) ...[
-          if (i > 0) Divider(height: 1, color: c.divider),
+          if (i > 0) const QingyaDashedDivider(horizontalIndent: 16),
           rows[i],
         ],
         if (footer != null) ...[
-          Divider(height: 1, color: c.divider),
+          const QingyaDashedDivider(horizontalIndent: 16),
           footer!,
         ],
       ],

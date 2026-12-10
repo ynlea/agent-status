@@ -99,8 +99,11 @@ class McpProjectsTab extends ConsumerStatefulWidget {
   ConsumerState<McpProjectsTab> createState() => _McpProjectsTabState();
 }
 
+enum _ProjectQuickFilter { all, mapped }
+
 class _McpProjectsTabState extends ConsumerState<McpProjectsTab> {
   String _lastHydrateMachineId = '';
+  _ProjectQuickFilter _filter = _ProjectQuickFilter.all;
 
   MCPMachineOverviewItem? _activeMachine() {
     if (widget.machine != null) return widget.machine;
@@ -170,7 +173,6 @@ class _McpProjectsTabState extends ConsumerState<McpProjectsTab> {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.qingya;
     final wide = isWideLayout(context);
     final desktopEdit = isMcpDesktopEditMode(context);
     final skillState = ref.watch(skillRepositoryProvider);
@@ -182,9 +184,29 @@ class _McpProjectsTabState extends ConsumerState<McpProjectsTab> {
     final override = selectedMid.isNotEmpty
         ? resolveMachineOverride(widget.state, selectedMid)
         : null;
+    final projectRoots = override?.projectRoots ?? const <String, String>{};
     final mappedCount = projects
-        .where((p) => (override?.projectRoots[p.id] ?? '').trim().isNotEmpty)
+        .where((p) => (projectRoots[p.id] ?? '').trim().isNotEmpty)
         .length;
+    final totalServices = projects.fold<int>(
+      0,
+      (sum, p) => sum + p.upstreams.length,
+    );
+    final totalSkills = projects.fold<int>(
+      0,
+      (sum, p) => sum + skillState.skillsForProject(p.id).length,
+    );
+    final showMappedFilter = selectedMid.isNotEmpty &&
+        projects.length >= 2 &&
+        mappedCount > 0 &&
+        mappedCount < projects.length;
+    final effectiveFilter =
+        showMappedFilter ? _filter : _ProjectQuickFilter.all;
+    final visibleProjects = effectiveFilter == _ProjectQuickFilter.mapped
+        ? projects
+            .where((p) => (projectRoots[p.id] ?? '').trim().isNotEmpty)
+            .toList()
+        : projects;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -197,32 +219,17 @@ class _McpProjectsTabState extends ConsumerState<McpProjectsTab> {
           ),
           const SizedBox(height: 12),
         ],
-        DashboardCard(
-          padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
-          child: Row(
-            children: [
-              McpStatusDot(
-                color: projects.isNotEmpty ? c.done : c.textTertiary,
-                size: 7,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  projects.isEmpty
-                      ? '按代码仓库隔离管理专属工具服务与项目级技能'
-                      : '工作区 ${projects.length} 个项目${selectedMid.isNotEmpty ? ' · 当前设备已映射 $mappedCount 个目录' : ''}',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: c.textSecondary,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
-              ),
-              if (!wide && desktopEdit) ...[
-                const SizedBox(width: 8),
-                McpSoftActionButton(
+        _ProjectsPulseBar(
+          totalProjects: projects.length,
+          mappedCount: mappedCount,
+          hasActiveMachine: selectedMid.isNotEmpty,
+          totalServices: totalServices,
+          totalSkills: totalSkills,
+          showFilter: showMappedFilter,
+          filter: effectiveFilter,
+          onFilterChanged: (next) => setState(() => _filter = next),
+          trailingAction: (!wide && desktopEdit)
+              ? McpSoftActionButton(
                   label: '新建项目',
                   icon: Icons.add_rounded,
                   primary: true,
@@ -230,12 +237,10 @@ class _McpProjectsTabState extends ConsumerState<McpProjectsTab> {
                   onTap: busy
                       ? null
                       : () => unawaited(_createProject(targetMachine)),
-                ),
-              ],
-            ],
-          ),
+                )
+              : null,
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
         if (projects.isEmpty)
           DashboardCard(
             child: EmptyState(
@@ -258,14 +263,134 @@ class _McpProjectsTabState extends ConsumerState<McpProjectsTab> {
           )
         else
           _ProjectSummaryCardGrid(
-            projects: projects,
-            projectRoots: override?.projectRoots ?? const <String, String>{},
+            projects: visibleProjects,
+            projectRoots: projectRoots,
             hasActiveMachine: selectedMid.isNotEmpty,
             skillState: skillState,
             onOpenProject: (p) =>
                 unawaited(_openProjectDetail(p, targetMachine)),
+            onAddProject: (wide &&
+                    desktopEdit &&
+                    effectiveFilter == _ProjectQuickFilter.all)
+                ? () => unawaited(_createProject(targetMachine))
+                : null,
           ),
       ],
+    );
+  }
+}
+
+class _ProjectsPulseBar extends StatelessWidget {
+  const _ProjectsPulseBar({
+    required this.totalProjects,
+    required this.mappedCount,
+    required this.hasActiveMachine,
+    required this.totalServices,
+    required this.totalSkills,
+    required this.showFilter,
+    required this.filter,
+    required this.onFilterChanged,
+    this.trailingAction,
+  });
+
+  final int totalProjects;
+  final int mappedCount;
+  final bool hasActiveMachine;
+  final int totalServices;
+  final int totalSkills;
+  final bool showFilter;
+  final _ProjectQuickFilter filter;
+  final ValueChanged<_ProjectQuickFilter> onFilterChanged;
+  final Widget? trailingAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+
+    Widget statSpan(String value, String label, {Color? valueColor}) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: valueColor ?? c.textPrimary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+          const SizedBox(width: 3),
+          Text(
+            label,
+            style: TextStyle(fontSize: 12, color: c.textTertiary),
+          ),
+        ],
+      );
+    }
+
+    Widget dotSep() => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Text('·', style: TextStyle(color: c.textTertiary)),
+        );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(
+            child: Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              runSpacing: 6,
+              children: [
+                QingyaBreathingDot(
+                  color: totalProjects > 0 ? c.done : c.textTertiary,
+                  size: 7,
+                  breathing: false,
+                ),
+                const SizedBox(width: 8),
+                if (totalProjects == 0)
+                  Text(
+                    '按代码仓库隔离管理专属工具服务与项目级技能',
+                    style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+                  )
+                else ...[
+                  statSpan('$totalProjects', '个项目'),
+                  if (hasActiveMachine) ...[
+                    dotSep(),
+                    statSpan(
+                      '$mappedCount/$totalProjects',
+                      '已映射目录',
+                      valueColor: mappedCount > 0 ? c.done : c.textTertiary,
+                    ),
+                  ],
+                  dotSep(),
+                  statSpan('$totalServices', '专属服务'),
+                  dotSep(),
+                  statSpan('$totalSkills', '项目技能'),
+                ],
+              ],
+            ),
+          ),
+          if (showFilter) ...[
+            const SizedBox(width: 12),
+            SegmentedToggle<_ProjectQuickFilter>(
+              compact: true,
+              value: filter,
+              options: const [
+                (_ProjectQuickFilter.all, '全部'),
+                (_ProjectQuickFilter.mapped, '已映射'),
+              ],
+              onChanged: onFilterChanged,
+            ),
+          ],
+          if (trailingAction != null) ...[
+            const SizedBox(width: 8),
+            trailingAction!,
+          ],
+        ],
+      ),
     );
   }
 }
@@ -277,6 +402,7 @@ class _ProjectSummaryCardGrid extends StatelessWidget {
     required this.hasActiveMachine,
     required this.skillState,
     required this.onOpenProject,
+    this.onAddProject,
   });
 
   final List<MCPProject> projects;
@@ -284,6 +410,7 @@ class _ProjectSummaryCardGrid extends StatelessWidget {
   final bool hasActiveMachine;
   final SkillState skillState;
   final ValueChanged<MCPProject> onOpenProject;
+  final VoidCallback? onAddProject;
 
   @override
   Widget build(BuildContext context) {
@@ -293,7 +420,8 @@ class _ProjectSummaryCardGrid extends StatelessWidget {
         final cols = maxW >= 1720
             ? 4
             : (maxW >= 980 ? 3 : (maxW >= 600 ? 2 : 1));
-        final rowCount = (projects.length + cols - 1) ~/ cols;
+        final totalSlots = projects.length + (onAddProject != null ? 1 : 0);
+        final rowCount = (totalSlots + cols - 1) ~/ cols;
 
         Widget buildCard(MCPProject project, int index) {
           final mappedPath = (projectRoots[project.id] ?? '').trim();
@@ -335,9 +463,16 @@ class _ProjectSummaryCardGrid extends StatelessWidget {
                     for (var col = 0; col < cols; col++) ...[
                       if (col > 0) const SizedBox(width: 12),
                       Expanded(
-                        child: r * cols + col < projects.length
-                            ? buildCard(projects[r * cols + col], r * cols + col)
-                            : const SizedBox.shrink(),
+                        child: () {
+                          final idx = r * cols + col;
+                          if (idx < projects.length) {
+                            return buildCard(projects[idx], idx);
+                          }
+                          if (idx == projects.length && onAddProject != null) {
+                            return _AddProjectGhostCard(onTap: onAddProject!);
+                          }
+                          return const SizedBox.shrink();
+                        }(),
                       ),
                     ],
                   ],
@@ -351,7 +486,7 @@ class _ProjectSummaryCardGrid extends StatelessWidget {
   }
 }
 
-/// 严格等高的极简项目摘要卡片（与代理卡片 1:1 保持同一秩序）。
+/// 严格等高的轻芽项目摘要卡片（与代理卡片 1:1 保持同一秩序与顶部细色线）。
 class _ProjectSummaryCard extends StatelessWidget {
   const _ProjectSummaryCard({
     required this.project,
@@ -375,109 +510,186 @@ class _ProjectSummaryCard extends StatelessWidget {
     final hasPath = mappedPath.isNotEmpty;
 
     return DashboardCard(
-      padding: const EdgeInsets.all(14),
+      padding: EdgeInsets.zero,
       onTap: onTap,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Row(
-            children: [
-              Container(
-                width: 34,
-                height: 34,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: accent.withValues(alpha: c.isDark ? 0.18 : 0.12),
-                  borderRadius: BorderRadius.circular(QingyaRadius.sm),
+          SizedBox(
+            height: 2,
+            child: ColoredBox(
+              color: hasPath
+                  ? accent.withValues(alpha: 0.84)
+                  : accent.withValues(alpha: 0.36),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 13, 14, 13),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: accent.withValues(alpha: c.isDark ? 0.16 : 0.10),
+                        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                        border: Border.all(
+                          color:
+                              accent.withValues(alpha: c.isDark ? 0.28 : 0.20),
+                          width: 0.7,
+                        ),
+                      ),
+                      child: Icon(Icons.folder_rounded, size: 17, color: accent),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                    ),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 17,
+                      color: c.textTertiary,
+                    ),
+                  ],
                 ),
-                child: Icon(Icons.folder_rounded, size: 17, color: accent),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: c.textPrimary,
+                const SizedBox(height: 11),
+                Container(
+                  height: 33,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  alignment: Alignment.centerLeft,
+                  decoration: BoxDecoration(
+                    color: c.surfaceSubtle.withValues(
+                      alpha: c.isDark ? 0.45 : 0.68,
+                    ),
+                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                    border: Border.all(color: c.hairline, width: 0.65),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        hasPath
+                            ? Icons.folder_open_rounded
+                            : Icons.link_off_rounded,
+                        size: 13.5,
+                        color: hasPath ? c.textSecondary : c.textTertiary,
+                      ),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          hasPath
+                              ? mappedPath
+                              : (hasActiveMachine ? '未映射当前设备目录' : '暂无在线设备映射'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: hasPath
+                              ? qingyaMonoStyle(
+                                  size: 11.5,
+                                  color: c.textSecondary,
+                                  tabular: false,
+                                )
+                              : TextStyle(
+                                  fontSize: 12,
+                                  color: c.textTertiary,
+                                ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              ),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 17,
-                color: c.textTertiary,
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Container(
-            height: 34,
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            alignment: Alignment.centerLeft,
-            decoration: BoxDecoration(
-              color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.45 : 0.72),
-              borderRadius: BorderRadius.circular(QingyaRadius.sm),
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  hasPath
-                      ? Icons.folder_open_rounded
-                      : Icons.link_off_rounded,
-                  size: 13.5,
-                  color: hasPath ? c.textSecondary : c.textTertiary,
+                const SizedBox(height: 11),
+                const QingyaDashedDivider(),
+                const SizedBox(height: 9),
+                Row(
+                  children: [
+                    Text(
+                      '${project.upstreams.length} 专属服务 · $skillCount 项目技能',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: c.textSecondary,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                    const Spacer(),
+                    if (project.disabledTools.isNotEmpty)
+                      Text(
+                        '禁用 ${project.disabledTools.length} 工具',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: c.textTertiary,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
+                  ],
                 ),
-                const SizedBox(width: 7),
-                Expanded(
-                  child: Text(
-                    hasPath
-                        ? mappedPath
-                        : (hasActiveMachine ? '未映射当前设备目录' : '暂无在线设备映射'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: hasPath
-                        ? qingyaMonoStyle(
-                            size: 11.5,
-                            color: c.textSecondary,
-                            tabular: false,
-                          )
-                        : TextStyle(
-                            fontSize: 12,
-                            color: c.textTertiary,
-                          ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 末尾虚线幽灵新建卡：与代理页「添加更多代理」保持 1:1 轻量呼吸节奏。
+class _AddProjectGhostCard extends StatelessWidget {
+  const _AddProjectGhostCard({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return QingyaTapScale(
+      onTap: onTap,
+      pressedScale: 0.985,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(QingyaRadius.md),
+          hoverColor: c.surfaceSubtle.withValues(alpha: 0.55),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
+              border: Border.all(
+                color: c.hairline.withValues(alpha: c.isDark ? 0.9 : 1.0),
+                width: 1,
+              ),
+              color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.22 : 0.35),
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.add_rounded, size: 20, color: c.textTertiary),
+                const SizedBox(height: 6),
+                Text(
+                  '新建更多项目',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: c.textTertiary,
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Text(
-                '${project.upstreams.length} 专属服务 · $skillCount 项目技能',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: c.textSecondary,
-                  fontFeatures: kTabularFigures,
-                ),
-              ),
-              const Spacer(),
-              if (project.disabledTools.isNotEmpty)
-                Text(
-                  '禁用 ${project.disabledTools.length} 工具',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: c.textTertiary,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
-            ],
-          ),
-        ],
+        ),
       ),
     );
   }

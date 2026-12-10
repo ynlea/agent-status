@@ -7,10 +7,10 @@ import '../../theme/qingya_theme.dart';
 import 'common/dashboard_card.dart';
 import 'common/glass_surface.dart';
 
-/// 紧致层次感实时会话卡：
-/// - 按实际内容自然收紧高度（告别 184px 固定空洞），同行由外层 IntrinsicHeight 自动齐底
-/// - 左侧极细状态色条 + 极淡角光区分紧急度，工作/待确认配克制脉动微点
-/// - 底部细分隔线托住时长、用量与子会话指标，手机与桌面双端清爽可读
+/// 轻芽紧致层次感实时会话卡：
+/// - 按实际内容自然收紧高度（告别固定空洞），同行由外层 IntrinsicHeight 自动齐底
+/// - 顶部 2px 极细语义色线 + 轻柔胶囊状态标取代厚重侧边条，工作/待确认配克制脉动微点
+/// - 底部轻芽虚线发丝分隔线托住时长、用量与子会话指标，手机与桌面双端清爽可读
 class SessionCard extends StatefulWidget {
   const SessionCard({
     super.key,
@@ -76,7 +76,7 @@ class _SessionCardState extends State<SessionCard> {
         isUrgent && session.attentionReason.trim().isNotEmpty;
 
     final baseBg = isUrgent
-        ? Color.lerp(c.card, c.confirm, c.isDark ? 0.08 : 0.035)!
+        ? Color.lerp(c.card, c.confirm, c.isDark ? 0.075 : 0.03)!
         : c.card;
     final idleBorderColor = widget.selected
         ? c.primary
@@ -86,30 +86,19 @@ class _SessionCardState extends State<SessionCard> {
     final hoverBorderColor = widget.selected
         ? c.primary
         : (isLive
-            ? stateColor.withValues(alpha: c.isDark ? 0.42 : 0.34)
-            : c.border);
-    final gradient = isLive
-        ? LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            stops: const [0.0, 0.42, 1.0],
-            colors: [
-              Color.lerp(
-                baseBg,
-                stateColor,
-                c.isDark
-                    ? (isUrgent ? 0.13 : 0.08)
-                    : (isUrgent ? 0.065 : 0.04),
-              )!,
-              baseBg,
-              baseBg,
-            ],
-          )
-        : null;
+            ? stateColor.withValues(alpha: c.isDark ? 0.44 : 0.34)
+            : c.cardHoverBorder);
+    final Color? topAccentColor = widget.selected
+        ? c.primary
+        : switch (session.state) {
+            SessionState.confirm => c.confirm,
+            SessionState.working => c.working.withValues(alpha: 0.92),
+            SessionState.done => c.done.withValues(alpha: 0.48),
+            SessionState.idle => null,
+          };
 
-    final accentWidth = isUrgent ? 3.0 : 2.5;
     final padH = widget.compact ? 12.0 : 14.0;
-    final padV = widget.compact ? 10.0 : 12.0;
+    final padV = widget.compact ? 10.0 : 11.5;
 
     final cardContent = Material(
       color: Colors.transparent,
@@ -118,25 +107,23 @@ class _SessionCardState extends State<SessionCard> {
         onTap: widget.onTap,
         child: Stack(
           children: [
-            // 左侧极克制状态色条（不占正文字宽，远看一眼辨清状态）
-            Positioned(
-              left: 0,
-              top: 10,
-              bottom: 10,
-              child: Container(
-                width: accentWidth,
-                decoration: BoxDecoration(
-                  color: stateColor.withValues(
-                    alpha: isLive ? 0.90 : 0.55,
-                  ),
-                  borderRadius: const BorderRadius.horizontal(
-                    right: Radius.circular(3),
-                  ),
+            if (topAccentColor != null)
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 0,
+                child: SizedBox(
+                  height: isUrgent || widget.selected ? 2.2 : 1.8,
+                  child: ColoredBox(color: topAccentColor),
                 ),
               ),
-            ),
             Padding(
-              padding: EdgeInsets.fromLTRB(padH + 2, padV, padH, padV - 1),
+              padding: EdgeInsets.fromLTRB(
+                padH,
+                padV + (topAccentColor != null ? 1.5 : 0.0),
+                padH,
+                padV - 1,
+              ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -146,13 +133,14 @@ class _SessionCardState extends State<SessionCard> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      // 第一层：轻状态指示 + 渠道标 + 相对时间
+                      // 第一层：轻胶囊状态指示 + 渠道标 + 相对时间
                       Row(
                         children: [
                           _SessionStateDotLabel(
                             state: session.state,
                             color: stateColor,
                             animate: isLive,
+                            pill: isLive,
                           ),
                           Padding(
                             padding: const EdgeInsets.symmetric(
@@ -211,7 +199,7 @@ class _SessionCardState extends State<SessionCard> {
                           ),
                         ),
                       ],
-                      SizedBox(height: widget.compact ? 6 : 8),
+                      SizedBox(height: widget.compact ? 6 : 7.5),
                       // 第二层：标题做视觉重心 + 项目/设备紧贴其下
                       Text(
                         session.title,
@@ -240,16 +228,13 @@ class _SessionCardState extends State<SessionCard> {
                       ],
                     ],
                   ),
-                  SizedBox(height: widget.compact ? 9 : 11),
-                  // 第三层：细分隔线托住轻量化指标行与进入箭头
+                  SizedBox(height: widget.compact ? 8 : 10),
+                  // 第三层：轻芽虚线发丝分隔线托住轻量化指标行与进入箭头
                   Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Container(
-                        height: 0.7,
-                        color: c.divider.withValues(alpha: 0.72),
-                      ),
-                      const SizedBox(height: 8),
+                      const QingyaDashedDivider(),
+                      const SizedBox(height: 7.5),
                       Row(
                         crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
@@ -269,6 +254,7 @@ class _SessionCardState extends State<SessionCard> {
                                   _MetaTag(
                                     icon: Icons.toll_rounded,
                                     label: formatTokens(session.realUsage),
+                                    emphasis: true,
                                   ),
                                 if (widget.subagentCount > 0)
                                   _MetaTag(
@@ -325,7 +311,6 @@ class _SessionCardState extends State<SessionCard> {
             curve: QingyaMotion.enterCurve,
             decoration: BoxDecoration(
               color: baseBg,
-              gradient: gradient,
               borderRadius: BorderRadius.circular(QingyaRadius.md),
               border: Border.all(
                 color: hovered ? hoverBorderColor : idleBorderColor,
@@ -334,7 +319,7 @@ class _SessionCardState extends State<SessionCard> {
               boxShadow: hovered ? c.cardHoverShadow : c.cardShadow,
             ),
             clipBehavior: Clip.antiAlias,
-            child: c.isDark
+            child: (c.isDark && topAccentColor == null)
                 ? Stack(
                     children: [
                       child!,
@@ -370,33 +355,45 @@ class _SessionStateDotLabel extends StatelessWidget {
     required this.state,
     required this.color,
     required this.animate,
+    this.pill = false,
   });
 
   final SessionState state;
   final Color color;
   final bool animate;
+  final bool pill;
 
   @override
   Widget build(BuildContext context) {
-    return Row(
+    final c = context.qingya;
+    final content = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         QingyaBreathingDot(
           color: color,
-          size: 6.5,
+          size: 6,
           breathing: animate,
         ),
-        const SizedBox(width: 5.5),
+        const SizedBox(width: 5),
         Text(
           state.labelZh,
           style: TextStyle(
-            fontSize: 11.5,
+            fontSize: 11,
             fontWeight: FontWeight.w600,
             color: color,
             height: 1.1,
           ),
         ),
       ],
+    );
+    if (!pill) return content;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: c.isDark ? 0.16 : 0.10),
+        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+      ),
+      child: content,
     );
   }
 }
@@ -406,16 +403,18 @@ class _MetaTag extends StatelessWidget {
     required this.icon,
     required this.label,
     this.accent,
+    this.emphasis = false,
   });
 
   final IconData icon;
   final String label;
   final Color? accent;
+  final bool emphasis;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final fg = accent ?? c.textTertiary;
+    final fg = accent ?? (emphasis ? c.textSecondary : c.textTertiary);
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -425,7 +424,7 @@ class _MetaTag extends StatelessWidget {
           label,
           style: TextStyle(
             fontSize: 11.5,
-            fontWeight: FontWeight.w500,
+            fontWeight: emphasis ? FontWeight.w600 : FontWeight.w500,
             color: fg,
             fontFeatures: kTabularFigures,
           ),

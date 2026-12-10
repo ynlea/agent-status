@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:motor/motor.dart';
 
@@ -905,6 +907,9 @@ class CompactPerfItem {
     required this.accent,
     this.valueColor,
     this.active = false,
+    this.secondary = false,
+    this.gaugeProgress,
+    this.gaugeReversed = false,
     this.tag,
     this.hint,
     this.tooltip,
@@ -916,6 +921,15 @@ class CompactPerfItem {
   final Color accent;
   final Color? valueColor;
   final bool active;
+
+  /// 是否作为右轴辅指标叠加显示于主趋势图。
+  final bool secondary;
+
+  /// 可选三段区间脉搏游标进度（0.0..1.0）；未传入时保持极简纯文本单行高度。
+  final double? gaugeProgress;
+
+  /// false: 左绿中黄右红（如首字延时）；true: 左红中黄右绿（如生成速度/命中）。
+  final bool gaugeReversed;
   final String? tag;
   final String? hint;
   final String? tooltip;
@@ -942,53 +956,125 @@ class CompactPerfStrip extends StatelessWidget {
         final availW = constraints.maxWidth;
         final singleRow = availW >= 680;
         final showDetailHint = availW >= 1080;
+        final anyHasGauge = items.any((e) => e.gaugeProgress != null);
 
         Widget buildCell(CompactPerfItem item) {
+          final isHighlighted = item.active || item.secondary;
           final bg = item.active
               ? item.accent.withValues(alpha: c.isDark ? 0.14 : 0.08)
-              : Colors.transparent;
+              : (item.secondary
+                  ? item.accent.withValues(alpha: c.isDark ? 0.09 : 0.055)
+                  : Colors.transparent);
 
           final hasTag = singleRow && item.tag != null && item.tag!.isNotEmpty;
           final hasHint =
               showDetailHint && item.hint != null && item.hint!.isNotEmpty;
 
-          Widget content = Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: singleRow ? 14 : 12,
-              vertical: singleRow ? 10 : 9,
-            ),
-            child: Row(
-              children: [
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration: BoxDecoration(
-                    color: item.accent,
-                    shape: BoxShape.circle,
+          final mainRow = Row(
+            children: [
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: item.secondary ? Colors.transparent : item.accent,
+                  border: item.secondary
+                      ? Border.all(color: item.accent, width: 1.5)
+                      : null,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                item.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: singleRow ? 12 : 11.5,
+                  fontWeight: isHighlighted ? FontWeight.w600 : FontWeight.w500,
+                  color: isHighlighted ? item.accent : c.textSecondary,
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (singleRow) ...[
+                Flexible(
+                  flex: 2,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: QingyaRollingText(
+                      text: item.value,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: item.valueColor ?? c.textPrimary,
+                        height: 1.1,
+                        letterSpacing: -0.2,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
                   ),
                 ),
-                const SizedBox(width: 6),
-                Text(
-                  item.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: singleRow ? 12 : 11.5,
-                    fontWeight: item.active ? FontWeight.w600 : FontWeight.w500,
-                    color: item.active ? item.accent : c.textSecondary,
+                if (hasTag) ...[
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isHighlighted
+                              ? item.accent
+                                  .withValues(alpha: c.isDark ? 0.24 : 0.14)
+                              : c.surfaceSubtle,
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.pill),
+                        ),
+                        child: Text(
+                          item.tag!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w600,
+                            color: isHighlighted
+                                ? item.accent
+                                : c.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                if (singleRow) ...[
-                  Flexible(
-                    flex: 2,
+                ] else if (hasHint) ...[
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      item.hint!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.end,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: c.textTertiary,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                  ),
+                ],
+              ] else
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerRight,
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
-                      alignment: Alignment.centerLeft,
+                      alignment: Alignment.centerRight,
                       child: QingyaRollingText(
                         text: item.value,
+                        textAlign: TextAlign.right,
                         style: TextStyle(
-                          fontSize: 14.5,
+                          fontSize: 13.5,
                           fontWeight: FontWeight.w700,
                           color: item.valueColor ?? c.textPrimary,
                           height: 1.1,
@@ -998,78 +1084,32 @@ class CompactPerfStrip extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (hasTag) ...[
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Align(
-                        alignment: Alignment.centerRight,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 1.5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: item.active
-                                ? item.accent
-                                    .withValues(alpha: c.isDark ? 0.24 : 0.14)
-                                : c.surfaceSubtle,
-                            borderRadius:
-                                BorderRadius.circular(QingyaRadius.pill),
-                          ),
-                          child: Text(
-                            item.tag!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w600,
-                              color:
-                                  item.active ? item.accent : c.textSecondary,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ] else if (hasHint) ...[
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        item.hint!,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.end,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: c.textTertiary,
-                          fontFeatures: kTabularFigures,
-                        ),
-                      ),
-                    ),
-                  ],
-                ] else
-                  Expanded(
-                    child: Align(
-                      alignment: Alignment.centerRight,
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: Alignment.centerRight,
-                        child: QingyaRollingText(
-                          text: item.value,
-                          textAlign: TextAlign.right,
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w700,
-                            color: item.valueColor ?? c.textPrimary,
-                            height: 1.1,
-                            letterSpacing: -0.2,
-                            fontFeatures: kTabularFigures,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
+                ),
+            ],
+          );
+
+          Widget content = Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: singleRow ? 14 : 12,
+              vertical: anyHasGauge
+                  ? (singleRow ? 6.5 : 6.0)
+                  : (singleRow ? 10 : 9),
             ),
+            child: anyHasGauge
+                ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      mainRow,
+                      const SizedBox(height: 4.5),
+                      _MicroPulseGauge(
+                        progress: item.gaugeProgress,
+                        reversed: item.gaugeReversed,
+                        accent: item.valueColor ?? item.accent,
+                      ),
+                    ],
+                  )
+                : mainRow,
           );
 
           if (item.onTap != null) {
@@ -1085,7 +1125,7 @@ class CompactPerfStrip extends StatelessWidget {
                 ),
               ),
             );
-          } else if (item.active) {
+          } else if (isHighlighted) {
             content = ColoredBox(color: bg, child: content);
           }
 
@@ -1148,4 +1188,162 @@ class CompactPerfStrip extends StatelessWidget {
       },
     );
   }
+}
+
+/// 性能脉搏微刻度轨：低饱和三段色带 + 带描边的当前档位游标点（无样本时保留淡轨以对齐同行基线）。
+class _MicroPulseGauge extends StatelessWidget {
+  const _MicroPulseGauge({
+    required this.progress,
+    required this.reversed,
+    required this.accent,
+  });
+
+  final double? progress;
+  final bool reversed;
+  final Color accent;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final hasValue = progress != null;
+    final t = (progress ?? 0.0).clamp(0.04, 0.96);
+    final colors = reversed
+        ? [
+            c.confirm.withValues(alpha: hasValue ? (c.isDark ? 0.34 : 0.28) : 0.12),
+            c.working.withValues(alpha: hasValue ? (c.isDark ? 0.34 : 0.28) : 0.12),
+            c.done.withValues(alpha: hasValue ? (c.isDark ? 0.38 : 0.32) : 0.12),
+          ]
+        : [
+            c.done.withValues(alpha: hasValue ? (c.isDark ? 0.38 : 0.32) : 0.12),
+            c.working.withValues(alpha: hasValue ? (c.isDark ? 0.34 : 0.28) : 0.12),
+            c.confirm.withValues(alpha: hasValue ? (c.isDark ? 0.34 : 0.28) : 0.12),
+          ];
+
+    return SizedBox(
+      height: 8,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final w = constraints.maxWidth;
+          final dotX = (w * t).clamp(4.0, math.max(4.0, w - 4.0)).toDouble();
+          return Stack(
+            clipBehavior: Clip.none,
+            alignment: Alignment.centerLeft,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                child: SizedBox(
+                  height: 3.5,
+                  width: w,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(flex: 38, child: ColoredBox(color: colors[0])),
+                      const SizedBox(width: 1.5),
+                      Expanded(flex: 32, child: ColoredBox(color: colors[1])),
+                      const SizedBox(width: 1.5),
+                      Expanded(flex: 30, child: ColoredBox(color: colors[2])),
+                    ],
+                  ),
+                ),
+              ),
+              if (hasValue)
+                Positioned(
+                  left: dotX - 4.0,
+                  child: Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: accent,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: c.card, width: 1.5),
+                      boxShadow: [
+                        BoxShadow(
+                          color: accent.withValues(alpha: 0.28),
+                          blurRadius: 4,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// 轻芽品牌虚线发丝分隔线：替代生硬实线分割，保持卡片与列表的精巧纸墨呼吸感。
+class QingyaDashedDivider extends StatelessWidget {
+  const QingyaDashedDivider({
+    super.key,
+    this.color,
+    this.height = 1,
+    this.dashWidth = 3.5,
+    this.dashGap = 3.5,
+    this.horizontalIndent = 0,
+  });
+
+  final Color? color;
+  final double height;
+  final double dashWidth;
+  final double dashGap;
+  final double horizontalIndent;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final lineColor = color ??
+        (c.isDark
+            ? c.hairline.withValues(alpha: 0.9)
+            : c.divider.withValues(alpha: 0.95));
+    return Padding(
+      padding: EdgeInsets.symmetric(horizontal: horizontalIndent),
+      child: SizedBox(
+        height: height,
+        width: double.infinity,
+        child: CustomPaint(
+          painter: _QingyaDashedLinePainter(
+            color: lineColor,
+            dashWidth: dashWidth,
+            dashGap: dashGap,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _QingyaDashedLinePainter extends CustomPainter {
+  const _QingyaDashedLinePainter({
+    required this.color,
+    required this.dashWidth,
+    required this.dashGap,
+  });
+
+  final Color color;
+  final double dashWidth;
+  final double dashGap;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = size.height.clamp(0.7, 1.5)
+      ..strokeCap = StrokeCap.round;
+    final y = size.height / 2;
+    var x = 0.0;
+    final step = dashWidth + dashGap;
+    while (x < size.width) {
+      final end = math.min(x + dashWidth, size.width);
+      canvas.drawLine(Offset(x, y), Offset(end, y), paint);
+      x += step;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _QingyaDashedLinePainter oldDelegate) =>
+      oldDelegate.color != color ||
+      oldDelegate.dashWidth != dashWidth ||
+      oldDelegate.dashGap != dashGap;
 }

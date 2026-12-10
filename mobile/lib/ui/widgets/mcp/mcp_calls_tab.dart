@@ -593,20 +593,23 @@ class _McpCallsTabState extends ConsumerState<McpCallsTab> {
           const SizedBox(height: 12),
         ],
 
-        // 42px 搜索栏 + 重置按钮（与调用记录页 1:1 对齐）
+        // 38px 轻芽圆角搜索栏 + 实时同步脉搏与重置按钮（与调用记录页 1:1 对齐）
         Row(
           children: [
             Expanded(
               child: SizedBox(
-                height: 42,
+                height: 38,
                 child: TextField(
                   controller: _searchCtrl,
-                  style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+                  style: TextStyle(fontSize: 13, color: c.textPrimary),
                   decoration: InputDecoration(
                     hintText: '搜索工具名、服务、设备或报错',
+                    hintStyle: TextStyle(fontSize: 13, color: c.textTertiary),
+                    filled: true,
+                    fillColor: c.card,
                     prefixIcon: Icon(
                       Icons.search_rounded,
-                      size: 18,
+                      size: 17,
                       color: c.textTertiary,
                     ),
                     suffixIcon: _searchCtrl.text.isEmpty
@@ -619,13 +622,24 @@ class _McpCallsTabState extends ConsumerState<McpCallsTab> {
                             },
                             icon: Icon(
                               Icons.close_rounded,
-                              size: 16,
+                              size: 15,
                               color: c.textTertiary,
                             ),
                           ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(QingyaRadius.md),
+                      borderSide: BorderSide(color: c.hairline),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(QingyaRadius.md),
+                      borderSide: BorderSide(
+                        color: c.primary.withValues(alpha: 0.72),
+                        width: 1.2,
+                      ),
+                    ),
                     contentPadding: const EdgeInsets.symmetric(
                       horizontal: 12,
-                      vertical: 10,
+                      vertical: 8,
                     ),
                   ),
                   onChanged: (v) {
@@ -639,10 +653,42 @@ class _McpCallsTabState extends ConsumerState<McpCallsTab> {
                 ),
               ),
             ),
+            if (wide && wsConnected && !filter.hasCustomDate) ...[
+              const SizedBox(width: 12),
+              Container(
+                height: 38,
+                padding: const EdgeInsets.symmetric(horizontal: 11),
+                decoration: BoxDecoration(
+                  color: c.card,
+                  borderRadius: BorderRadius.circular(QingyaRadius.md),
+                  border: Border.all(color: c.hairline),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    QingyaBreathingDot(
+                      color: c.done,
+                      size: 6.5,
+                      breathing: true,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '实时同步',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             if (filter.hasAny) ...[
               const SizedBox(width: 8),
-              TextButton(
-                onPressed: () {
+              InkWell(
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                onTap: () {
                   _searchCtrl.clear();
                   setState(() {});
                   _applyFilter(
@@ -651,54 +697,76 @@ class _McpCallsTabState extends ConsumerState<McpCallsTab> {
                     ),
                   );
                 },
-                child: const Text('重置'),
+                child: Container(
+                  height: 38,
+                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                  decoration: BoxDecoration(
+                    color: c.surfaceSubtle,
+                    borderRadius: BorderRadius.circular(QingyaRadius.md),
+                    border: Border.all(color: c.hairline),
+                  ),
+                  alignment: Alignment.center,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.close_rounded,
+                        size: 13.5,
+                        color: c.textSecondary,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '重置',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ],
           ],
         ),
 
-        // 已启用筛选条件的 InputChip 摘要条（与调用记录页完全一致）
+        // 已启用筛选条件的轻芽柔色胶囊摘要条（与调用记录页完全一致）
         if (hasAnyChip) ...[
           const SizedBox(height: 10),
           Wrap(
-            spacing: 8,
-            runSpacing: 8,
+            spacing: 7,
+            runSpacing: 7,
             children: [
               if (filter.status.isNotEmpty)
-                InputChip(
-                  label: Text(mcpCallStatusLabel(filter.status)),
-                  onDeleted: () => _applyFilter(filter.copyWith(status: '')),
+                _McpFilterPill(
+                  label: mcpCallStatusLabel(filter.status),
+                  onRemove: () => _applyFilter(filter.copyWith(status: '')),
                 ),
               if (filter.client.isNotEmpty)
-                InputChip(
-                  label: Text(
-                    clientOptions[filter.client] ??
-                        mcpClientDisplayName(filter.client),
-                  ),
-                  onDeleted: () => _applyFilter(filter.copyWith(client: '')),
+                _McpFilterPill(
+                  label: clientOptions[filter.client] ??
+                      mcpClientDisplayName(filter.client),
+                  onRemove: () => _applyFilter(filter.copyWith(client: '')),
                 ),
               if (filter.upstreamId.isNotEmpty)
-                InputChip(
-                  label: Text(
-                    serviceOptions[filter.upstreamId] ?? filter.upstreamId,
-                  ),
-                  onDeleted: () =>
+                _McpFilterPill(
+                  label: serviceOptions[filter.upstreamId] ?? filter.upstreamId,
+                  onRemove: () =>
                       _applyFilter(filter.copyWith(upstreamId: '')),
                 ),
               if (filter.projectId.isNotEmpty)
-                InputChip(
-                  label: Text(
-                    projectsById[filter.projectId]?.name.isNotEmpty == true
-                        ? projectsById[filter.projectId]!.name
-                        : filter.projectId,
-                  ),
-                  onDeleted: () =>
+                _McpFilterPill(
+                  label: projectsById[filter.projectId]?.name.isNotEmpty == true
+                      ? projectsById[filter.projectId]!.name
+                      : filter.projectId,
+                  onRemove: () =>
                       _applyFilter(filter.copyWith(projectId: '')),
                 ),
               if (filter.hasCustomDate)
-                InputChip(
-                  label: Text(filter.customDateLabel ?? '自定义日期'),
-                  onDeleted: () => _applyFilter(
+                _McpFilterPill(
+                  label: filter.customDateLabel ?? '自定义日期',
+                  onRemove: () => _applyFilter(
                     filter.copyWith(
                       range: McpCallsRange.day7,
                       clearCustomDate: true,
@@ -727,13 +795,10 @@ class _McpCallsTabState extends ConsumerState<McpCallsTab> {
                 ),
                 if (wsConnected && !filter.hasCustomDate) ...[
                   const SizedBox(width: 8),
-                  Container(
-                    width: 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      color: c.done,
-                      shape: BoxShape.circle,
-                    ),
+                  QingyaBreathingDot(
+                    color: c.done,
+                    size: 6,
+                    breathing: true,
                   ),
                   const SizedBox(width: 5),
                   Text(
@@ -774,7 +839,7 @@ class _McpCallsTabState extends ConsumerState<McpCallsTab> {
               MetricStripItem(
                 label: '最常用工具',
                 value: topGroup != null ? topGroup.displayLabel : '—',
-                accent: c.agentOpencode,
+                accent: c.agentClaude,
                 subtext: topGroup != null ? '${topGroup.callCount} 次调用' : null,
               ),
             ],
@@ -1180,17 +1245,24 @@ class _CompactCallCard extends StatelessWidget {
         ? '${formatMemoryBytes(call.requestBytes, empty: '0B')} → ${formatMemoryBytes(call.responseBytes, empty: '0B')}'
         : '';
 
+    final isErr = call.status == kMCPCallStatusFailed ||
+        call.status == kMCPCallStatusToolError;
+    final topAccent = isErr
+        ? c.confirm
+        : (call.status == kMCPCallStatusBlocked
+            ? c.working
+            : c.done.withValues(alpha: 0.45));
+
     return QingyaTapScale(
       onTap: onTap,
       child: Container(
         decoration: BoxDecoration(
-          color: c.card,
+          color: isErr
+              ? Color.lerp(c.card, c.confirm, c.isDark ? 0.055 : 0.022)
+              : c.card,
           borderRadius: BorderRadius.circular(QingyaRadius.md),
           border: Border.all(
-            color: (call.status == kMCPCallStatusFailed ||
-                    call.status == kMCPCallStatusToolError)
-                ? c.confirm.withValues(alpha: 0.30)
-                : c.hairline,
+            color: isErr ? c.confirm.withValues(alpha: 0.30) : c.hairline,
           ),
           boxShadow: c.cardShadow,
         ),
@@ -1200,117 +1272,186 @@ class _CompactCallCard extends StatelessWidget {
           child: InkWell(
             hoverColor: c.surfaceSubtle.withValues(alpha: 0.45),
             onTap: onTap,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  height: isErr ? 2.2 : 1.6,
+                  child: ColoredBox(color: topAccent),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 11, 12, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Expanded(
-                        child: Text(
-                          call.toolName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: qingyaMonoStyle(
-                            size: 13,
-                            weight: FontWeight.w600,
-                            color: c.textPrimary,
-                            tabular: false,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      McpCallStatusPill(status: call.status),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Row(
-                    children: [
-                      AgentBadge(agent: agentSlug, compact: true),
-                      if (call.machineName.isNotEmpty) ...[
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6),
-                          child: Text(
-                            '·',
-                            style: TextStyle(color: c.textTertiary),
-                          ),
-                        ),
-                        Expanded(
-                          child: Text(
-                            [
-                              call.machineName,
-                              if (call.upstreamId.isNotEmpty) call.upstreamId,
-                            ].join(' · '),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: c.textSecondary,
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              call.toolName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: qingyaMonoStyle(
+                                size: 13,
+                                weight: FontWeight.w600,
+                                color: c.textPrimary,
+                                tabular: false,
+                              ),
                             ),
                           ),
-                        ),
-                      ] else
-                        const Spacer(),
-                      const SizedBox(width: 8),
-                      Text(
-                        formatDateTimeCompact(call.occurredAt),
-                        style: qingyaMonoStyle(
-                          size: 11,
-                          color: c.textTertiary,
-                        ),
+                          const SizedBox(width: 8),
+                          McpCallStatusPill(status: call.status),
+                        ],
                       ),
-                    ],
-                  ),
-                  if (call.errorSummary.isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      call.errorSummary,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11.5, color: c.confirm),
-                    ),
-                  ],
-                  const SizedBox(height: 8),
-                  Divider(height: 1, color: c.divider.withValues(alpha: 0.72)),
-                  const SizedBox(height: 7),
-                  Row(
-                    children: [
-                      Text(
-                        formatDurationMs(call.durationMs),
-                        style: qingyaMonoStyle(
-                          size: 11.5,
-                          weight: FontWeight.w600,
-                          color: durationColor,
-                        ),
-                      ),
-                      if (bytesHint.isNotEmpty) ...[
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            bytesHint,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          AgentBadge(agent: agentSlug, compact: true),
+                          if (call.machineName.isNotEmpty) ...[
+                            Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 6),
+                              child: Text(
+                                '·',
+                                style: TextStyle(color: c.textTertiary),
+                              ),
+                            ),
+                            Expanded(
+                              child: Text(
+                                [
+                                  call.machineName,
+                                  if (call.upstreamId.isNotEmpty)
+                                    call.upstreamId,
+                                ].join(' · '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: c.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ] else
+                            const Spacer(),
+                          const SizedBox(width: 8),
+                          Text(
+                            formatDateTimeCompact(call.occurredAt),
                             style: qingyaMonoStyle(
-                              size: 10.5,
+                              size: 11,
                               color: c.textTertiary,
                             ),
                           ),
+                        ],
+                      ),
+                      if (call.errorSummary.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          call.errorSummary,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11.5, color: c.confirm),
                         ),
-                      ] else
-                        const Spacer(),
-                      Icon(
-                        Icons.chevron_right_rounded,
-                        size: 16,
-                        color: c.textTertiary,
+                      ],
+                      const SizedBox(height: 8),
+                      const QingyaDashedDivider(),
+                      const SizedBox(height: 7),
+                      Row(
+                        children: [
+                          Text(
+                            formatDurationMs(call.durationMs),
+                            style: qingyaMonoStyle(
+                              size: 11.5,
+                              weight: FontWeight.w600,
+                              color: durationColor,
+                            ),
+                          ),
+                          if (bytesHint.isNotEmpty) ...[
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                bytesHint,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: qingyaMonoStyle(
+                                  size: 10.5,
+                                  color: c.textTertiary,
+                                ),
+                              ),
+                            ),
+                          ] else
+                            const Spacer(),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 16,
+                            color: c.textTertiary,
+                          ),
+                        ],
                       ),
                     ],
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _McpFilterPill extends StatelessWidget {
+  const _McpFilterPill({
+    required this.label,
+    required this.onRemove,
+  });
+
+  final String label;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(10, 4, 6, 4),
+      decoration: BoxDecoration(
+        color: c.primarySoft.withValues(alpha: c.isDark ? 0.45 : 0.72),
+        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+        border: Border.all(
+          color: c.primary.withValues(alpha: c.isDark ? 0.34 : 0.22),
+          width: 0.7,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 180),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
+                color: c.primary,
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          InkWell(
+            borderRadius: BorderRadius.circular(QingyaRadius.pill),
+            onTap: onRemove,
+            child: Padding(
+              padding: const EdgeInsets.all(2),
+              child: Icon(
+                Icons.close_rounded,
+                size: 13,
+                color: c.primary.withValues(alpha: 0.85),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

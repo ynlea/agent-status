@@ -46,6 +46,24 @@ class UsagePage extends ConsumerStatefulWidget {
 class _UsagePageState extends ConsumerState<UsagePage> {
   final _scrollCtrl = QingyaScrollController();
   UsageTrendMetric _selectedMetric = UsageTrendMetric.tokens;
+  UsageTrendMetric? _secondaryMetric = UsageTrendMetric.hitRate;
+
+  void _selectPrimaryMetric(UsageTrendMetric next) {
+    if (next == _selectedMetric) return;
+    setState(() {
+      if (_secondaryMetric == next) {
+        _secondaryMetric = _selectedMetric;
+      }
+      _selectedMetric = next;
+    });
+  }
+
+  void _toggleSecondaryMetric(UsageTrendMetric target) {
+    if (target == _selectedMetric) return;
+    setState(() {
+      _secondaryMetric = _secondaryMetric == target ? null : target;
+    });
+  }
 
   @override
   void dispose() {
@@ -596,9 +614,19 @@ class _UsagePageState extends ConsumerState<UsagePage> {
       final hitDelta = _ppDelta(m.cacheHitRate, prev?.cacheHitRate);
       final eventsDelta = _pctDelta(m.eventCount, prev?.eventCount);
 
+      final hasSpark = trendPoints.length >= 2;
+      final sparkLabels = hasSpark
+          ? [for (final p in trendPoints) p.label]
+          : const <String>[];
+      List<double>? sparkFor(UsageTrendMetric metric) => hasSpark
+          ? [for (final p in trendPoints) p.valueOf(metric)]
+          : null;
+
       final statTiles = InteractiveStatTiles<UsageTrendMetric>(
         selectedId: _selectedMetric,
-        onSelect: (metric) => setState(() => _selectedMetric = metric),
+        secondaryId: _secondaryMetric,
+        onSelect: _selectPrimaryMetric,
+        onToggleSecondary: _toggleSecondaryMetric,
         tiles: [
           InteractiveStatTileData<UsageTrendMetric>(
             id: UsageTrendMetric.tokens,
@@ -606,9 +634,13 @@ class _UsagePageState extends ConsumerState<UsagePage> {
             value: formatTokens(m.realUsage, empty: '0'),
             deltaText: tokensDelta?.text,
             deltaTrend: tokensDelta?.trend ?? 0,
-            accent: c.primary,
+            accent: usageTrendMetricColor(c, UsageTrendMetric.tokens),
             subtext:
                 '入 ${formatTokens(m.inputTokens, empty: '0')} · 出 ${formatTokens(m.outputTotal, empty: '0')}',
+            sparkline: sparkFor(UsageTrendMetric.tokens),
+            sparklineLabels: sparkLabels,
+            sparklineFormatter: (v) =>
+                formatUsageTrendValue(UsageTrendMetric.tokens, v),
           ),
           InteractiveStatTileData<UsageTrendMetric>(
             id: UsageTrendMetric.cost,
@@ -616,9 +648,13 @@ class _UsagePageState extends ConsumerState<UsagePage> {
             value: formatUsd(m.estimatedCostUsd, priced: m.priced),
             deltaText: costDelta?.text,
             deltaTrend: costDelta?.trend ?? 0,
-            accent: c.agentOpencode,
+            accent: usageTrendMetricColor(c, UsageTrendMetric.cost),
             badge: m.priced ? null : '部分未定价',
             subtext: m.priced ? '按定价表估算' : '含未定价模型',
+            sparkline: sparkFor(UsageTrendMetric.cost),
+            sparklineLabels: sparkLabels,
+            sparklineFormatter: (v) =>
+                formatUsageTrendValue(UsageTrendMetric.cost, v),
           ),
           InteractiveStatTileData<UsageTrendMetric>(
             id: UsageTrendMetric.hitRate,
@@ -627,10 +663,14 @@ class _UsagePageState extends ConsumerState<UsagePage> {
             valueColor: c.cacheRateColor(m.cacheHitRate),
             deltaText: hitDelta?.text,
             deltaTrend: hitDelta?.trend ?? 0,
-            accent: c.cacheRateColor(m.cacheHitRate),
+            accent: usageTrendMetricColor(c, UsageTrendMetric.hitRate),
             subtext: m.cacheSavedUsd != null && m.cacheSavedUsd! > 0
                 ? '命中 ${formatTokens(m.cacheHitTokens, empty: '0')} · 省 ${formatCacheSavedUsd(m.cacheSavedUsd)}'
                 : '命中 ${formatTokens(m.cacheHitTokens, empty: '0')}',
+            sparkline: sparkFor(UsageTrendMetric.hitRate),
+            sparklineLabels: sparkLabels,
+            sparklineFormatter: (v) =>
+                formatUsageTrendValue(UsageTrendMetric.hitRate, v),
           ),
           InteractiveStatTileData<UsageTrendMetric>(
             id: UsageTrendMetric.events,
@@ -638,10 +678,14 @@ class _UsagePageState extends ConsumerState<UsagePage> {
             value: formatCompactInt(m.eventCount),
             deltaText: eventsDelta?.text,
             deltaTrend: eventsDelta?.trend ?? 0,
-            accent: c.agentPi,
+            accent: usageTrendMetricColor(c, UsageTrendMetric.events),
             subtext: m.eventCount > 0
                 ? '均次 ${formatTokens((m.realUsage / m.eventCount).round(), empty: '0')}'
                 : null,
+            sparkline: sparkFor(UsageTrendMetric.events),
+            sparklineLabels: sparkLabels,
+            sparklineFormatter: (v) =>
+                formatUsageTrendValue(UsageTrendMetric.events, v),
           ),
         ],
       );
@@ -651,51 +695,70 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         if (m.p90TtftMs != null) 'P90 ${formatTtftMs(m.p90TtftMs)}',
         if (m.ttftCount > 0) '${m.ttftCount} 次样本',
       ];
+      final ttftAccent = m.avgTtftMs != null && m.avgTtftMs! > 0
+          ? c.ttftColor(m.avgTtftMs)
+          : usageTrendMetricColor(c, UsageTrendMetric.ttft);
+      final tpsAccent = m.avgTps != null && m.avgTps! > 0
+          ? c.tpsColor(m.avgTps)
+          : usageTrendMetricColor(c, UsageTrendMetric.tps);
+      final peakTpsAccent = m.peakTps != null && m.peakTps! > 0
+          ? c.tpsColor(m.peakTps)
+          : c.done;
       final performanceStrip = CompactPerfStrip(
         items: [
           CompactPerfItem(
             label: '平均首字',
             value: formatTtftMs(m.avgTtftMs),
-            accent: m.avgTtftMs != null && m.avgTtftMs! > 0
-                ? c.ttftColor(m.avgTtftMs)
-                : c.working,
+            accent: ttftAccent,
             valueColor: c.ttftColor(m.avgTtftMs),
             active: _selectedMetric == UsageTrendMetric.ttft,
+            secondary: _secondaryMetric == UsageTrendMetric.ttft,
+            gaugeProgress: m.avgTtftMs != null && m.avgTtftMs! > 0
+                ? (m.avgTtftMs! / 15000.0).clamp(0.06, 0.94)
+                : null,
+            gaugeReversed: false,
             hint: m.p50TtftMs != null ? 'P50 ${formatTtftMs(m.p50TtftMs)}' : null,
             tooltip: ttftTooltipParts.isEmpty
-                ? '点击在下方趋势图查看首字延时'
-                : '${ttftTooltipParts.join(' · ')}（点击切换首字趋势）',
-            onTap: () => setState(() => _selectedMetric = UsageTrendMetric.ttft),
+                ? '点击将首字延时叠加至右轴对比'
+                : '${ttftTooltipParts.join(' · ')}（点击叠加/取消右轴对比）',
+            onTap: () => _toggleSecondaryMetric(UsageTrendMetric.ttft),
           ),
           CompactPerfItem(
             label: '平均速度',
             value: formatTps(m.avgTps),
-            accent: m.avgTps != null && m.avgTps! > 0
-                ? c.tpsColor(m.avgTps)
-                : c.agentCodex,
+            accent: tpsAccent,
             valueColor: c.tpsColor(m.avgTps),
             active: _selectedMetric == UsageTrendMetric.tps,
+            secondary: _secondaryMetric == UsageTrendMetric.tps,
+            gaugeProgress: m.avgTps != null && m.avgTps! > 0
+                ? (m.avgTps! / 200.0).clamp(0.06, 0.94)
+                : null,
+            gaugeReversed: true,
             tooltip: m.tpsCount > 0
-                ? '${m.tpsCount} 次样本（点击切换速度趋势）'
-                : '点击在下方趋势图查看生成速度',
-            onTap: () => setState(() => _selectedMetric = UsageTrendMetric.tps),
+                ? '${m.tpsCount} 次样本（点击叠加/取消右轴对比）'
+                : '点击将生成速度叠加至右轴对比',
+            onTap: () => _toggleSecondaryMetric(UsageTrendMetric.tps),
           ),
           CompactPerfItem(
             label: '峰值速度',
             value: formatTps(m.peakTps),
-            accent: m.peakTps != null && m.peakTps! > 0
-                ? c.tpsColor(m.peakTps)
-                : c.done,
+            accent: peakTpsAccent,
             valueColor: c.tpsColor(m.peakTps),
+            gaugeProgress: m.peakTps != null && m.peakTps! > 0
+                ? (m.peakTps! / 280.0).clamp(0.06, 0.94)
+                : null,
+            gaugeReversed: true,
             tooltip: m.peakTps != null && m.peakTps! > 0
-                ? '持续流式峰值（点击切换速度趋势）'
+                ? '持续流式峰值（点击叠加速度趋势）'
                 : '暂无峰值样本',
-            onTap: () => setState(() => _selectedMetric = UsageTrendMetric.tps),
+            onTap: () => _toggleSecondaryMetric(UsageTrendMetric.tps),
           ),
           CompactPerfItem(
             label: '缓存节省',
             value: formatCacheSavedUsd(m.cacheSavedUsd),
-            accent: c.agentOpencode,
+            accent: c.done,
+            gaugeProgress: m.cacheHitRate?.clamp(0.06, 0.94).toDouble(),
+            gaugeReversed: true,
             hint: m.cacheHitTokens > 0
                 ? '命中 ${formatTokens(m.cacheHitTokens, empty: '0')}'
                 : null,
@@ -706,19 +769,25 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         ],
       );
 
-      final trendSubtitle = switch (_selectedMetric) {
-        UsageTrendMetric.tps => '生成速度（tok/s）',
-        UsageTrendMetric.ttft => '首字延时（TTFT）',
-        _ => null,
-      };
+      final trendSubtitle = _secondaryMetric != null
+          ? null
+          : switch (_selectedMetric) {
+              UsageTrendMetric.tps => '生成速度（tok/s）',
+              UsageTrendMetric.ttft => '首字延时（TTFT）',
+              _ => null,
+            };
       final trendCard = UsageTrendChartCard(
         title: q.trendByHour ? '按小时趋势' : '消耗趋势',
         subtitle: trendSubtitle,
         points: trendPoints,
-        height: ultraWide ? 360 : (expanded ? 292 : 220),
+        height: ultraWide ? 360 : (expanded ? 292 : 228),
         metric: _selectedMetric,
+        secondaryMetric: _secondaryMetric,
         showMetricTabs: false,
-        onMetricChanged: (metric) => setState(() => _selectedMetric = metric),
+        showDualControls: true,
+        onMetricChanged: _selectPrimaryMetric,
+        onSecondaryMetricChanged: (next) =>
+            setState(() => _secondaryMetric = next),
       );
 
       final anatomyCard = TokenAnatomyStripCard(metrics: m);

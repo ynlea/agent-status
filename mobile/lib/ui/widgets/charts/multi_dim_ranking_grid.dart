@@ -224,7 +224,7 @@ class MultiDimRankingGrid extends StatelessWidget {
   }
 }
 
-class RankingSlotCard extends StatelessWidget {
+class RankingSlotCard extends StatefulWidget {
   const RankingSlotCard({
     super.key,
     required this.title,
@@ -244,7 +244,14 @@ class RankingSlotCard extends StatelessWidget {
   final bool expandChild;
   final void Function(UsageBreakdownGroup group)? onTapGroup;
 
-  double _valueOf(UsageMetrics m) => switch (metric) {
+  @override
+  State<RankingSlotCard> createState() => _RankingSlotCardState();
+}
+
+class _RankingSlotCardState extends State<RankingSlotCard> {
+  int? _hoveredIdx;
+
+  double _valueOf(UsageMetrics m) => switch (widget.metric) {
         UsageTrendMetric.tokens => m.realUsage.toDouble(),
         UsageTrendMetric.cost => m.estimatedCostUsd ?? 0.0,
         UsageTrendMetric.events => m.eventCount.toDouble(),
@@ -253,13 +260,18 @@ class RankingSlotCard extends StatelessWidget {
         UsageTrendMetric.ttft => (m.avgTtftMs ?? 0).toDouble(),
       };
 
-  bool _hasMetricValue(UsageMetrics m) => switch (metric) {
+  bool _hasMetricValue(UsageMetrics m) => switch (widget.metric) {
         UsageTrendMetric.tps => m.avgTps != null && m.avgTps! > 0,
         UsageTrendMetric.ttft => m.avgTtftMs != null && m.avgTtftMs! > 0,
         _ => true,
       };
 
-  String _formatMetric(UsageMetrics m) => switch (metric) {
+  bool get _isAdditiveMetric =>
+      widget.metric == UsageTrendMetric.tokens ||
+      widget.metric == UsageTrendMetric.cost ||
+      widget.metric == UsageTrendMetric.events;
+
+  String _formatMetric(UsageMetrics m) => switch (widget.metric) {
         UsageTrendMetric.tokens => formatTokens(m.realUsage, empty: '0'),
         UsageTrendMetric.cost =>
           formatUsd(m.estimatedCostUsd, priced: m.priced),
@@ -272,8 +284,8 @@ class RankingSlotCard extends StatelessWidget {
   String _displayName(UsageBreakdownGroup g) {
     final k = g.key.trim();
     if (k.isEmpty) return '未命名';
-    if (dimension == 'agent') return agentDisplayName(k);
-    if (dimension == 'project') {
+    if (widget.dimension == 'agent') return agentDisplayName(k);
+    if (widget.dimension == 'project') {
       final parts = k.split('\x1f');
       final rawPath = parts.length > 1 ? parts[1] : k;
       final norm = rawPath.replaceAll('\\', '/').trim();
@@ -284,7 +296,7 @@ class RankingSlotCard extends StatelessWidget {
   }
 
   String? _subLabel(UsageBreakdownGroup g) {
-    if (dimension == 'project') {
+    if (widget.dimension == 'project') {
       final parts = g.key.split('\x1f');
       if (parts.length > 1 && parts[0].trim().isNotEmpty) {
         return parts[0].trim();
@@ -293,19 +305,24 @@ class RankingSlotCard extends StatelessWidget {
     return null;
   }
 
+  Color _itemColor(QingyaPalette c, UsageBreakdownGroup g, int index) {
+    if (widget.dimension == 'agent') return c.agentColor(g.key);
+    return c.chartSeries[index % c.chartSeries.length];
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final sorted = [...groups]..sort((a, b) {
+    final sorted = [...widget.groups]..sort((a, b) {
         final aHas = _hasMetricValue(a.metrics);
         final bHas = _hasMetricValue(b.metrics);
         if (aHas != bHas) return aHas ? -1 : 1;
-        if (metric == UsageTrendMetric.ttft) {
+        if (widget.metric == UsageTrendMetric.ttft) {
           return _valueOf(a.metrics).compareTo(_valueOf(b.metrics));
         }
         return _valueOf(b.metrics).compareTo(_valueOf(a.metrics));
       });
-    final top = sorted.take(expandChild ? 10 : 6).toList();
+    final top = sorted.take(widget.expandChild ? 10 : 6).toList();
     final total = sorted.fold<double>(
       0.0,
       (sum, g) => sum + math.max(0.0, _valueOf(g.metrics)),
@@ -317,7 +334,120 @@ class RankingSlotCard extends StatelessWidget {
             top.map((g) => _valueOf(g.metrics)).reduce(math.max),
           );
     final hasSelection =
-        selectedKey != null && selectedKey!.trim().isNotEmpty;
+        widget.selectedKey != null && widget.selectedKey!.trim().isNotEmpty;
+    final showRibbon = _isAdditiveMetric && total > 0 && top.isNotEmpty;
+
+    String? trailingText;
+    if (sorted.isNotEmpty) {
+      if (showRibbon && sorted.length >= 3) {
+        final top3Sum = sorted
+            .take(3)
+            .fold<double>(0.0, (sum, g) => sum + math.max(0.0, _valueOf(g.metrics)));
+        final top3Pct = (top3Sum / total * 100).round().clamp(0, 100);
+        trailingText = 'Top 3 占 $top3Pct%';
+      } else {
+        trailingText = '${sorted.length} 项';
+      }
+    }
+
+    Widget? ribbonWidget;
+    if (showRibbon) {
+      final visibleRibbon = <({int index, double value, Color color})>[
+        for (var i = 0; i < top.length && i < 6; i++)
+          if (_valueOf(top[i].metrics) > 0)
+            (
+              index: i,
+              value: _valueOf(top[i].metrics),
+              color: _itemColor(c, top[i], i),
+            ),
+      ];
+      final covered = visibleRibbon.fold<double>(0.0, (s, e) => s + e.value);
+      final remainder = math.max(0.0, total - covered);
+      if (visibleRibbon.isNotEmpty) {
+        ribbonWidget = Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: SizedBox(
+            height: 8,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                for (var k = 0; k < visibleRibbon.length; k++) ...[
+                  if (k > 0) const SizedBox(width: 2.5),
+                  Builder(
+                    builder: (_) {
+                      final seg = visibleRibbon[k];
+                      final isH = _hoveredIdx == seg.index;
+                      final isDim =
+                          _hoveredIdx != null && _hoveredIdx != seg.index;
+                      return Expanded(
+                        flex: ((seg.value / total) * 1000)
+                            .round()
+                            .clamp(22, 1000),
+                        child: MouseRegion(
+                          cursor: SystemMouseCursors.click,
+                          onEnter: (_) =>
+                              setState(() => _hoveredIdx = seg.index),
+                          onExit: (_) => setState(() => _hoveredIdx = null),
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: widget.onTapGroup == null
+                                ? null
+                                : () => widget.onTapGroup!(top[seg.index]),
+                            child: Center(
+                              child: AnimatedOpacity(
+                                duration: QingyaMotion.duration(
+                                  context,
+                                  QingyaMotion.fast,
+                                ),
+                                opacity: isDim ? 0.25 : 1.0,
+                                child: AnimatedContainer(
+                                  duration: QingyaMotion.duration(
+                                    context,
+                                    QingyaMotion.fast,
+                                  ),
+                                  height: isH ? 7.5 : 5.0,
+                                  decoration: BoxDecoration(
+                                    color: seg.color,
+                                    borderRadius: BorderRadius.circular(
+                                      QingyaRadius.pill,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ],
+                if (remainder > total * 0.015) ...[
+                  const SizedBox(width: 2.5),
+                  Expanded(
+                    flex: ((remainder / total) * 1000).round().clamp(16, 1000),
+                    child: Center(
+                      child: AnimatedOpacity(
+                        duration:
+                            QingyaMotion.duration(context, QingyaMotion.fast),
+                        opacity: _hoveredIdx != null ? 0.22 : 0.72,
+                        child: Container(
+                          height: 5.0,
+                          decoration: BoxDecoration(
+                            color: c.surfaceSubtle,
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.pill),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      }
+    }
 
     Widget body;
     if (top.isEmpty) {
@@ -338,14 +468,14 @@ class RankingSlotCard extends StatelessWidget {
               name: _displayName(top[i]),
               subtitle: _subLabel(top[i]),
               valueText: _formatMetric(top[i].metrics),
-              valueColor: switch (metric) {
+              valueColor: switch (widget.metric) {
                 UsageTrendMetric.hitRate =>
                   c.cacheRateColor(top[i].metrics.cacheHitRate),
                 UsageTrendMetric.tps => c.tpsColor(top[i].metrics.avgTps),
                 UsageTrendMetric.ttft => c.ttftColor(top[i].metrics.avgTtftMs),
                 _ => c.textPrimary,
               },
-              shareText: switch (metric) {
+              shareText: switch (widget.metric) {
                 UsageTrendMetric.hitRate =>
                   formatTokens(top[i].metrics.realUsage, empty: '0'),
                 UsageTrendMetric.tps => top[i].metrics.tpsCount > 0
@@ -361,39 +491,67 @@ class RankingSlotCard extends StatelessWidget {
               barRatio: !_hasMetricValue(top[i].metrics)
                   ? 0.0
                   : (_valueOf(top[i].metrics) / peak).clamp(0.04, 1.0),
-              dotColor: dimension == 'agent'
-                  ? c.agentColor(top[i].key)
-                  : (dimension == 'model'
-                      ? c.chartSeries[i % c.chartSeries.length]
-                      : null),
-              agentSlug: dimension == 'agent' ? top[i].key : null,
-              modelName: dimension == 'model' ? top[i].key : null,
+              dotColor: showRibbon
+                  ? _itemColor(c, top[i], i)
+                  : (widget.dimension == 'agent'
+                      ? c.agentColor(top[i].key)
+                      : (widget.dimension == 'model'
+                          ? c.chartSeries[i % c.chartSeries.length]
+                          : null)),
+              agentSlug: widget.dimension == 'agent' ? top[i].key : null,
+              modelName: widget.dimension == 'model' ? top[i].key : null,
               selected: hasSelection &&
-                  top[i].key.toLowerCase() == selectedKey!.toLowerCase(),
-              dimmed: hasSelection &&
-                  top[i].key.toLowerCase() != selectedKey!.toLowerCase(),
-              monoName: dimension == 'model',
-              onTap: onTapGroup == null ? null : () => onTapGroup!(top[i]),
+                  top[i].key.toLowerCase() == widget.selectedKey!.toLowerCase(),
+              hovered: _hoveredIdx == i,
+              dimmed: (hasSelection &&
+                      top[i].key.toLowerCase() !=
+                          widget.selectedKey!.toLowerCase()) ||
+                  (_hoveredIdx != null && _hoveredIdx != i),
+              monoName: widget.dimension == 'model',
+              onHover: showRibbon
+                  ? (inside) =>
+                      setState(() => _hoveredIdx = inside ? i : null)
+                  : null,
+              onTap: widget.onTapGroup == null
+                  ? null
+                  : () => widget.onTapGroup!(top[i]),
             ),
           ],
         ],
       );
-      body = expandChild
-          ? SingleChildScrollView(
-              physics: const BouncingScrollPhysics(),
-              child: list,
-            )
-          : list;
+      if (widget.expandChild) {
+        body = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (ribbonWidget != null) ribbonWidget,
+            Expanded(
+              child: SingleChildScrollView(
+                physics: const BouncingScrollPhysics(),
+                child: list,
+              ),
+            ),
+          ],
+        );
+      } else {
+        body = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (ribbonWidget != null) ribbonWidget,
+            list,
+          ],
+        );
+      }
     }
 
     return DashboardCard(
-      title: title,
-      expandChild: expandChild,
-      trailing: sorted.isNotEmpty
+      title: widget.title,
+      expandChild: widget.expandChild,
+      trailing: trailingText != null
           ? Text(
-              '${sorted.length} 项',
+              trailingText,
               style: TextStyle(
-                fontSize: 12,
+                fontSize: 11.5,
                 color: c.textTertiary,
                 fontFeatures: kTabularFigures,
               ),
@@ -416,8 +574,10 @@ class _RankingRowItem extends StatelessWidget {
     this.agentSlug,
     this.modelName,
     this.selected = false,
+    this.hovered = false,
     this.dimmed = false,
     this.monoName = false,
+    this.onHover,
     this.onTap,
   });
 
@@ -431,23 +591,29 @@ class _RankingRowItem extends StatelessWidget {
   final String? agentSlug;
   final String? modelName;
   final bool selected;
+  final bool hovered;
   final bool dimmed;
   final bool monoName;
+  final ValueChanged<bool>? onHover;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    return QingyaTapScale(
+    final rowContent = QingyaTapScale(
       onTap: onTap,
       pressedScale: 0.985,
       child: AnimatedOpacity(
         duration: QingyaMotion.duration(context, QingyaMotion.fast),
-        opacity: dimmed ? 0.45 : 1.0,
+        opacity: dimmed ? 0.38 : 1.0,
         child: AnimatedContainer(
           duration: QingyaMotion.duration(context, QingyaMotion.fast),
           decoration: BoxDecoration(
-            color: selected ? c.selectSurface : Colors.transparent,
+            color: selected
+                ? c.selectSurface
+                : (hovered
+                    ? c.surfaceSubtle.withValues(alpha: 0.72)
+                    : Colors.transparent),
             borderRadius: BorderRadius.circular(QingyaRadius.sm),
             border: selected ? Border.all(color: c.selectBorder) : null,
             boxShadow: selected ? c.selectedShadow : null,
@@ -677,6 +843,12 @@ class _RankingRowItem extends StatelessWidget {
         ),
       ),
       ),
+    );
+    if (onHover == null) return rowContent;
+    return MouseRegion(
+      onEnter: (_) => onHover!(true),
+      onExit: (_) => onHover!(false),
+      child: rowContent,
     );
   }
 }

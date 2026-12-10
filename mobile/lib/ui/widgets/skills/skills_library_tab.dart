@@ -182,6 +182,17 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
           const SizedBox(height: 12),
         ],
         if (defaultSkills.isNotEmpty || hasActiveFilter) ...[
+          if (desktopEdit && defaultSkills.isNotEmpty) ...[
+            _SkillLibraryPulseBar(
+              totalCount: defaultSkills.length,
+              enabledCount: defaultSkills.length - disabledCount,
+              updateCount: updateCount,
+              conflictCount: conflictSkillCount,
+              visibleCount: visible.length,
+              hasActiveFilter: hasActiveFilter,
+            ),
+            const SizedBox(height: 10),
+          ],
           _buildFilterToolbar(
             c,
             totalCount: defaultSkills.length,
@@ -321,6 +332,9 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
         style: TextStyle(fontSize: 13, color: c.textPrimary),
         decoration: InputDecoration(
           hintText: '搜索技能名称或说明...',
+          hintStyle: TextStyle(fontSize: 13, color: c.textTertiary),
+          filled: true,
+          fillColor: c.card,
           prefixIcon: Icon(
             Icons.search_rounded,
             size: 17,
@@ -339,6 +353,17 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
                     color: c.textTertiary,
                   ),
                 ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(QingyaRadius.md),
+            borderSide: BorderSide(color: c.hairline),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(QingyaRadius.md),
+            borderSide: BorderSide(
+              color: c.primary.withValues(alpha: 0.72),
+              width: 1.2,
+            ),
+          ),
           contentPadding: const EdgeInsets.symmetric(
             horizontal: 12,
             vertical: 8,
@@ -566,8 +591,18 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
                       width: 34,
                       height: 34,
                       decoration: BoxDecoration(
-                        color: c.surfaceSubtle,
+                        color: (skill.enabled && conflicts.isEmpty)
+                            ? c.surfaceSubtle
+                            : (conflicts.isNotEmpty
+                                ? c.confirmSoft
+                                : c.surfaceSubtle),
                         borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                        border: Border.all(
+                          color: conflicts.isNotEmpty
+                              ? c.confirm.withValues(alpha: 0.28)
+                              : c.hairline,
+                          width: 0.7,
+                        ),
                       ),
                       alignment: Alignment.center,
                       child: Icon(
@@ -577,7 +612,9 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
                           skill.description,
                         ),
                         size: 17,
-                        color: skill.enabled ? c.textSecondary : c.textTertiary,
+                        color: conflicts.isNotEmpty
+                            ? c.confirm
+                            : (skill.enabled ? c.textSecondary : c.textTertiary),
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -794,10 +831,18 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
     );
     final showScopeTag = skill.scope != kSkillScopeGlobal;
 
+    final Color? topAccent = conflicts.isNotEmpty
+        ? c.confirm
+        : (skill.updateAvailable
+            ? c.working.withValues(alpha: 0.85)
+            : (skill.enabled ? c.done.withValues(alpha: 0.50) : null));
+
     return DashboardCard(
-      padding: const EdgeInsets.all(14),
+      padding: EdgeInsets.zero,
+      borderColor: conflicts.isNotEmpty
+          ? c.confirm.withValues(alpha: 0.32)
+          : null,
       child: InkWell(
-        borderRadius: BorderRadius.circular(QingyaRadius.sm),
         onTap: () => unawaited(
           showSkillDetailPanel(
             context,
@@ -806,118 +851,241 @@ class _SkillsLibraryTabState extends ConsumerState<SkillsLibraryTab> {
           ),
         ),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Row(
-              children: [
-                Container(
-                  width: 30,
-                  height: 30,
-                  decoration: BoxDecoration(
-                    color: c.surfaceSubtle,
-                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                  ),
-                  alignment: Alignment.center,
-                  child: Icon(
-                    skillSemanticIcon(
-                      skill.slug,
-                      skill.displayName,
-                      skill.description,
-                    ),
-                    size: 16,
-                    color: skill.enabled ? c.textSecondary : c.textTertiary,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Row(
+            if (topAccent != null)
+              SizedBox(
+                height: conflicts.isNotEmpty ? 2.2 : 1.8,
+                child: ColoredBox(color: topAccent),
+              ),
+            Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
                     children: [
-                      Flexible(
-                        child: Text(
-                          skill.displayName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                            color: skill.enabled ? c.textPrimary : c.textTertiary,
+                      Container(
+                        width: 30,
+                        height: 30,
+                        decoration: BoxDecoration(
+                          color: c.surfaceSubtle,
+                          borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                          border: Border.all(color: c.hairline, width: 0.7),
+                        ),
+                        alignment: Alignment.center,
+                        child: Icon(
+                          skillSemanticIcon(
+                            skill.slug,
+                            skill.displayName,
+                            skill.description,
                           ),
+                          size: 16,
+                          color:
+                              skill.enabled ? c.textSecondary : c.textTertiary,
                         ),
                       ),
-                      if (showScopeTag) ...[
-                        const SizedBox(width: 6),
-                        SkillScopePill(scope: skill.scope),
-                      ],
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                skill.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                  color: skill.enabled
+                                      ? c.textPrimary
+                                      : c.textTertiary,
+                                ),
+                              ),
+                            ),
+                            if (showScopeTag) ...[
+                              const SizedBox(width: 6),
+                              SkillScopePill(scope: skill.scope),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Transform.scale(
+                        scale: 0.78,
+                        child: Switch(
+                          value: skill.enabled,
+                          onChanged: busy
+                              ? null
+                              : (next) => unawaited(
+                                    repo.toggleSkillEnabled(skill, next),
+                                  ),
+                        ),
+                      ),
                     ],
                   ),
-                ),
-                const SizedBox(width: 4),
-                Transform.scale(
-                  scale: 0.78,
-                  child: Switch(
-                    value: skill.enabled,
-                    onChanged: busy
-                        ? null
-                        : (next) => unawaited(
-                              repo.toggleSkillEnabled(skill, next),
-                            ),
-                  ),
-                ),
-              ],
-            ),
-            if (skill.description.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              Text(
-                skill.description,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  height: 1.45,
-                  color: skill.enabled ? c.textSecondary : c.textTertiary,
-                ),
-              ),
-            ],
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                _buildStatusIndicator(c, skill, conflicts),
-                const Spacer(),
-                if (enabledClients.isEmpty)
-                  Text(
-                    '未分配',
-                    style: TextStyle(fontSize: 11.5, color: c.textTertiary),
-                  )
-                else
-                  Opacity(
-                    opacity: skill.enabled ? 1.0 : 0.45,
-                    child: Wrap(
-                      spacing: 7,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        for (final cid in enabledClients.take(5))
-                          AgentIcon(
-                            agent: skillClientAgentSlug(cid),
-                            size: 15,
-                            framed: false,
-                          ),
-                        if (enabledClients.length > 5)
-                          Text(
-                            '+${enabledClients.length - 5}',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: c.textTertiary,
-                              fontFeatures: kTabularFigures,
-                            ),
-                          ),
-                      ],
+                  if (skill.description.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      skill.description,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        height: 1.45,
+                        color: skill.enabled ? c.textSecondary : c.textTertiary,
+                      ),
                     ),
+                  ],
+                  const SizedBox(height: 8),
+                  const QingyaDashedDivider(),
+                  const SizedBox(height: 7),
+                  Row(
+                    children: [
+                      _buildStatusIndicator(c, skill, conflicts),
+                      const Spacer(),
+                      if (enabledClients.isEmpty)
+                        Text(
+                          '未分配',
+                          style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                        )
+                      else
+                        Opacity(
+                          opacity: skill.enabled ? 1.0 : 0.45,
+                          child: Wrap(
+                            spacing: 7,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              for (final cid in enabledClients.take(5))
+                                AgentIcon(
+                                  agent: skillClientAgentSlug(cid),
+                                  size: 15,
+                                  framed: false,
+                                ),
+                              if (enabledClients.length > 5)
+                                Text(
+                                  '+${enabledClients.length - 5}',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: c.textTertiary,
+                                    fontFeatures: kTabularFigures,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                    ],
                   ),
-              ],
+                ],
+              ),
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _SkillLibraryPulseBar extends StatelessWidget {
+  const _SkillLibraryPulseBar({
+    required this.totalCount,
+    required this.enabledCount,
+    required this.updateCount,
+    required this.conflictCount,
+    required this.visibleCount,
+    required this.hasActiveFilter,
+  });
+
+  final int totalCount;
+  final int enabledCount;
+  final int updateCount;
+  final int conflictCount;
+  final int visibleCount;
+  final bool hasActiveFilter;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final dotColor = conflictCount > 0
+        ? c.confirm
+        : (updateCount > 0
+            ? c.working
+            : (enabledCount > 0 ? c.done : c.textTertiary));
+
+    Widget statSpan(String value, String label, {Color? valueColor}) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: valueColor ?? c.textPrimary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+          const SizedBox(width: 3),
+          Text(
+            label,
+            style: TextStyle(fontSize: 12, color: c.textTertiary),
+          ),
+        ],
+      );
+    }
+
+    Widget dotSep() => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Text('·', style: TextStyle(color: c.textTertiary)),
+        );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+      child: Row(
+        children: [
+          Expanded(
+            child: Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              runSpacing: 6,
+              children: [
+                QingyaBreathingDot(
+                  color: dotColor,
+                  size: 7,
+                  breathing: conflictCount > 0,
+                ),
+                const SizedBox(width: 8),
+                statSpan('$totalCount', '项技能'),
+                dotSep(),
+                statSpan(
+                  '$enabledCount/$totalCount',
+                  '已启用',
+                  valueColor: enabledCount > 0 ? c.done : c.textTertiary,
+                ),
+                if (updateCount > 0) ...[
+                  dotSep(),
+                  statSpan('$updateCount', '可更新', valueColor: c.working),
+                ],
+                if (conflictCount > 0) ...[
+                  dotSep(),
+                  statSpan('$conflictCount', '存在冲突', valueColor: c.confirm),
+                ],
+              ],
+            ),
+          ),
+          if (hasActiveFilter) ...[
+            const SizedBox(width: 10),
+            Text(
+              '匹配 $visibleCount 项',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: c.textTertiary,
+                fontFeatures: kTabularFigures,
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

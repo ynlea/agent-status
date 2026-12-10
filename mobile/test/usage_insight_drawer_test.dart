@@ -561,7 +561,7 @@ void main() {
 
       await tester.tap(find.text('平均速度'));
       await tester.pumpAndSettle();
-      expect(find.text('生成速度（tok/s）'), findsOneWidget);
+      expect(find.text('右轴 · 生成速度'), findsOneWidget);
 
       // 2. 手机 360px + 1.25x 字号：紧凑 2×2 排布且零溢出
       tester.view.physicalSize = const Size(360, 800);

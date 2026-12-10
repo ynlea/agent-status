@@ -1526,20 +1526,30 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                   ],
                 ),
         ),
-        Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+        const QingyaDashedDivider(horizontalIndent: 16),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
           child: wide
               ? Row(
                   children: [
                     Expanded(
-                      child: Text(
-                        '色板风格',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w500,
-                          color: c.textPrimary,
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '色板风格',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          _PaletteSwatchRow(
+                            preset: settings.colorPreset,
+                            isDark: c.isDark,
+                          ),
+                        ],
                       ),
                     ),
                     SegmentedToggle<AppColorPreset>(
@@ -1557,13 +1567,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
               : Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Text(
-                      '色板风格',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                        color: c.textPrimary,
-                      ),
+                    Row(
+                      children: [
+                        Text(
+                          '色板风格',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                            color: c.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        _PaletteSwatchRow(
+                          preset: settings.colorPreset,
+                          isDark: c.isDark,
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 10),
                     Align(
@@ -1582,7 +1601,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                   ],
                 ),
         ),
-        Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+        const QingyaDashedDivider(horizontalIndent: 16),
         _SettingsSwitchRow(
           label: '轻芽温室',
           subtitle: isQingyaDesktop
@@ -1592,7 +1611,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
           onChanged: (value) =>
               saveLocal(settings.copyWith(islandSproutEnabled: value)),
         ),
-        Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
+        const QingyaDashedDivider(horizontalIndent: 16),
         _SettingsSwitchRow(
           label: '精简动效',
           subtitle: '收敛位移、弹性与循环动效，并与系统“减弱动态效果”联动生效',
@@ -2214,7 +2233,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                 showChevron: !splitSettings,
                 onTap: () => _openSection(SettingsSection.connection),
               ),
-              Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+              const QingyaDashedDivider(horizontalIndent: 16),
               _SettingsHubEntryRow(
                 icon: Icons.hub_outlined,
                 accent: c.done,
@@ -2224,7 +2243,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                 showChevron: !splitSettings,
                 onTap: () => _openSection(SettingsSection.gateway),
               ),
-              Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+              const QingyaDashedDivider(horizontalIndent: 16),
               _SettingsHubEntryRow(
                 icon: Icons.auto_awesome_outlined,
                 accent: c.primary,
@@ -2249,17 +2268,17 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                 showChevron: !splitSettings,
                 onTap: () => _openSection(SettingsSection.notifications),
               ),
-              Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+              const QingyaDashedDivider(horizontalIndent: 16),
               _SettingsHubEntryRow(
                 icon: Icons.palette_outlined,
-                accent: c.agentOpencode,
+                accent: c.agentClaude,
                 title: '外观与显示',
                 subtitle: appearanceBrief,
                 selected: selectedSection == SettingsSection.appearance,
                 showChevron: !splitSettings,
                 onTap: () => _openSection(SettingsSection.appearance),
               ),
-              Divider(height: 1, indent: 60, endIndent: 16, color: c.divider),
+              const QingyaDashedDivider(horizontalIndent: 16),
               _SettingsHubEntryRow(
                 icon: Icons.info_outline_rounded,
                 accent: c.agentPi,
@@ -2386,8 +2405,51 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                       builder: (context, navCtrl) => ListView(
                         controller: navCtrl,
                         physics: qingyaScrollPhysics(),
-                        padding: const EdgeInsets.fromLTRB(0, 24, 20, 32),
+                        padding: const EdgeInsets.fromLTRB(0, 20, 20, 32),
                         children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(10, 0, 10, 14),
+                            child: Row(
+                              children: [
+                                QingyaBreathingDot(
+                                  color: settings.demoMode
+                                      ? c.working
+                                      : (snapshot.connected
+                                          ? c.done
+                                          : c.offline),
+                                  size: 6.5,
+                                  breathing: !settings.demoMode &&
+                                      snapshot.connected,
+                                ),
+                                const SizedBox(width: 7),
+                                Expanded(
+                                  child: Text(
+                                    settings.demoMode
+                                        ? '演示模式'
+                                        : (isLocalMode ? '本地单机' : '联机模式'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: c.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                                Text(
+                                  versionLabel,
+                                  style: qingyaMonoStyle(
+                                    size: 10.5,
+                                    color: c.textTertiary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const Padding(
+                            padding: EdgeInsets.fromLTRB(10, 0, 10, 14),
+                            child: QingyaDashedDivider(),
+                          ),
                           const _DesktopSettingsNavHeader('服务与网关'),
                           _DesktopSettingsNavItem(
                             icon: Icons.dns_outlined,
@@ -2438,12 +2500,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                             onTap: () => _openSection(SettingsSection.about),
                           ),
                           if (settings.demoMode) ...[
-                            Padding(
-                              padding: const EdgeInsets.symmetric(
+                            const Padding(
+                              padding: EdgeInsets.symmetric(
                                 horizontal: 10,
                                 vertical: 14,
                               ),
-                              child: Divider(height: 1, color: c.divider),
+                              child: QingyaDashedDivider(),
                             ),
                             _DesktopSettingsNavItem(
                               icon: Icons.logout_rounded,
@@ -2464,7 +2526,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                   VerticalDivider(
                     width: 1,
                     thickness: 1,
-                    color: c.hairline,
+                    color: c.hairline.withValues(alpha: 0.72),
                   ),
                   Expanded(
                     child: QingyaSharedAxisSwitcher(
@@ -2479,7 +2541,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                             controller: detailCtrl,
                             physics: qingyaScrollPhysics(),
                             cacheExtent: kQingyaScrollCacheExtent,
-                            padding: const EdgeInsets.fromLTRB(36, 24, 0, 40),
+                            padding: const EdgeInsets.fromLTRB(36, 22, 0, 40),
                             children: [
                               Align(
                                 alignment: Alignment.topLeft,
@@ -2510,7 +2572,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                                           fontFeatures: kTabularFigures,
                                         ),
                                       ),
-                                      const SizedBox(height: 20),
+                                      const SizedBox(height: 14),
+                                      const QingyaDashedDivider(),
+                                      const SizedBox(height: 18),
                                       ...buildSectionChildren(selected),
                                     ],
                                   ),
@@ -2786,12 +2850,18 @@ class _SettingsHubEntryRow extends StatelessWidget {
                   decoration: BoxDecoration(
                     color: accent.withValues(
                       alpha: selected
-                          ? (c.isDark ? 0.28 : 0.18)
-                          : (c.isDark ? 0.18 : 0.12),
+                          ? (c.isDark ? 0.24 : 0.15)
+                          : (c.isDark ? 0.16 : 0.10),
                     ),
                     borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                    border: Border.all(
+                      color: accent.withValues(
+                        alpha: c.isDark ? 0.28 : 0.18,
+                      ),
+                      width: 0.7,
+                    ),
                   ),
-                  child: Icon(icon, size: 18, color: accent),
+                  child: Icon(icon, size: 17.5, color: accent),
                 ),
                 const SizedBox(width: 12),
                 Expanded(
@@ -3101,6 +3171,46 @@ class _TimeSlotButton extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _PaletteSwatchRow extends StatelessWidget {
+  const _PaletteSwatchRow({
+    required this.preset,
+    required this.isDark,
+  });
+
+  final AppColorPreset preset;
+  final bool isDark;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final p = QingyaPalette.resolve(
+      isDark ? Brightness.dark : Brightness.light,
+      preset,
+    );
+    final dots = <Color>[p.scaffold, p.primary, p.done, p.working];
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < dots.length; i++) ...[
+          if (i > 0) const SizedBox(width: 4),
+          Container(
+            width: 9,
+            height: 9,
+            decoration: BoxDecoration(
+              color: dots[i],
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: c.hairline,
+                width: 0.8,
+              ),
+            ),
+          ),
+        ],
+      ],
     );
   }
 }

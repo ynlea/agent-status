@@ -349,6 +349,14 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
         roots.where((s) => s.state == SessionState.working).length;
     final doneTotal = roots.where((s) => s.state == SessionState.done).length;
     final activeTotal = confirmTotal + workingTotal + doneTotal;
+    final activeUsageTotal = roots
+        .where((s) => s.state.isActive)
+        .fold<int>(0, (acc, s) => acc + (s.realUsage ?? 0));
+    final activeMachineCount = roots
+        .where((s) => s.state.isActive && s.machineId.isNotEmpty)
+        .map((s) => s.machineId)
+        .toSet()
+        .length;
 
     final agentOptions = buildUsageAgentOptions(
       [for (final s in roots) s.agent],
@@ -485,6 +493,33 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                         ref.read(statusRepositoryProvider.notifier).refresh(),
                       ),
                     ),
+                    // 宽屏无框轻芽实时脉搏栏（对齐代理页风格，紧凑呈现实时分布、消耗与快捷重置）
+                    if (wide && showControls) ...[
+                      _SessionsPulseBar(
+                        activeTotal: activeTotal,
+                        confirmTotal: confirmTotal,
+                        workingTotal: workingTotal,
+                        doneTotal: doneTotal,
+                        visibleCount: filtered.length,
+                        activeUsageTotal: activeUsageTotal,
+                        activeMachineCount: activeMachineCount,
+                        hasAnyFilter: hasAnyFilter,
+                        onResetFilters: () {
+                          _searchCtrl.clear();
+                          _searchFocus.unfocus();
+                          setState(() {
+                            _query = '';
+                            _searchExpanded = false;
+                            _statusFilter = _SessionStatusFilter.all;
+                            _agentFilter = '';
+                            _machineFilter = '';
+                            _includeIdle = false;
+                            _sort = _SessionSort.updated;
+                          });
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                    ],
                     // 手机端单行紧凑工具条（保持顶栏纯图标统一契约，点击搜索向左平滑展开输入框）
                     if (!wide && showControls) ...[
                       LayoutBuilder(
@@ -2098,6 +2133,8 @@ class _HistorySessionCard extends StatelessWidget {
                     ),
                   ],
                   const SizedBox(height: 10),
+                  const QingyaDashedDivider(),
+                  const SizedBox(height: 8),
                   Row(
                     children: [
                       Expanded(
@@ -2708,6 +2745,165 @@ class _SessionSortMenu extends StatelessWidget {
                 ],
               ),
             ),
+    );
+  }
+}
+
+/// 宽屏实时会话无框轻芽脉搏栏：与代理页保持同一视觉韵律，紧凑汇报活跃分布与累计消耗。
+class _SessionsPulseBar extends StatelessWidget {
+  const _SessionsPulseBar({
+    required this.activeTotal,
+    required this.confirmTotal,
+    required this.workingTotal,
+    required this.doneTotal,
+    required this.visibleCount,
+    required this.activeUsageTotal,
+    required this.activeMachineCount,
+    required this.hasAnyFilter,
+    required this.onResetFilters,
+  });
+
+  final int activeTotal;
+  final int confirmTotal;
+  final int workingTotal;
+  final int doneTotal;
+  final int visibleCount;
+  final int activeUsageTotal;
+  final int activeMachineCount;
+  final bool hasAnyFilter;
+  final VoidCallback onResetFilters;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final dotColor = confirmTotal > 0
+        ? c.confirm
+        : (workingTotal > 0
+            ? c.working
+            : (activeTotal > 0 ? c.done : c.textTertiary));
+    final breathing = confirmTotal > 0 || workingTotal > 0;
+
+    Widget statSpan(String value, String label, {Color? valueColor}) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: valueColor ?? c.textPrimary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+          if (label.isNotEmpty) ...[
+            const SizedBox(width: 3),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                color: c.textTertiary,
+              ),
+            ),
+          ],
+        ],
+      );
+    }
+
+    Widget dotSep() => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Text('·', style: TextStyle(color: c.textTertiary)),
+        );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(
+            child: Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              runSpacing: 6,
+              children: [
+                QingyaBreathingDot(
+                  color: dotColor,
+                  size: 7,
+                  breathing: breathing,
+                ),
+                const SizedBox(width: 8),
+                statSpan('$activeTotal', '个实时会话'),
+                if (confirmTotal > 0) ...[
+                  dotSep(),
+                  statSpan('$confirmTotal', '待确认', valueColor: c.confirm),
+                ],
+                if (workingTotal > 0) ...[
+                  dotSep(),
+                  statSpan('$workingTotal', '工作中', valueColor: c.working),
+                ],
+                if (doneTotal > 0) ...[
+                  dotSep(),
+                  statSpan('$doneTotal', '已完成', valueColor: c.done),
+                ],
+                if (activeUsageTotal > 0) ...[
+                  dotSep(),
+                  statSpan(
+                    formatTokens(activeUsageTotal, empty: '0'),
+                    '累计用量',
+                  ),
+                ],
+                if (activeMachineCount > 1) ...[
+                  dotSep(),
+                  statSpan('$activeMachineCount', '台设备'),
+                ],
+              ],
+            ),
+          ),
+          if (hasAnyFilter) ...[
+            const SizedBox(width: 12),
+            Text(
+              '匹配 $visibleCount 条',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: c.textTertiary,
+                fontFeatures: kTabularFigures,
+              ),
+            ),
+            const SizedBox(width: 8),
+            InkWell(
+              borderRadius: BorderRadius.circular(QingyaRadius.pill),
+              onTap: onResetFilters,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                decoration: BoxDecoration(
+                  color: c.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                  border: Border.all(color: c.hairline, width: 0.7),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.close_rounded,
+                      size: 12,
+                      color: c.textSecondary,
+                    ),
+                    const SizedBox(width: 3),
+                    Text(
+                      '重置筛选',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

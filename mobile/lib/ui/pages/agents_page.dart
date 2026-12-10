@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -95,9 +96,12 @@ class AgentsPage extends ConsumerStatefulWidget {
   ConsumerState<AgentsPage> createState() => _AgentsPageState();
 }
 
+enum _AgentQuickFilter { all, live, withSkills }
+
 class _AgentsPageState extends ConsumerState<AgentsPage> {
   final _scrollCtrl = QingyaScrollController();
   String _hydratedMachineId = '';
+  _AgentQuickFilter _filter = _AgentQuickFilter.all;
   final Set<String> _togglingMcpIds = <String>{};
   final Set<String> _togglingSkillIds = <String>{};
 
@@ -364,7 +368,18 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
 
     final mcpConfiguredCount =
         entries.where((e) => e.mcpClient?.configured == true).length;
-    final skillManagedCount = entries.where((e) => e.skillManaged).length;
+    final liveAgentCount = entries.where((e) => e.liveMcpConnected).length;
+    final totalSyncedSkills = entries.fold<int>(
+      0,
+      (sum, e) => sum + (e.skillManaged ? e.totalSkillManaged : 0),
+    );
+    final filteredEntries = switch (_filter) {
+      _AgentQuickFilter.all => entries,
+      _AgentQuickFilter.live =>
+        entries.where((e) => e.liveMcpConnected).toList(),
+      _AgentQuickFilter.withSkills =>
+        entries.where((e) => e.skillManaged && e.totalSkillManaged > 0).toList(),
+    };
 
     final deviceMenu = (!isLocalMode && selected != null && machines.isNotEmpty)
         ? QingyaHeaderDeviceMenu(
@@ -485,86 +500,41 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
                         ),
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          DashboardCard(
-                            padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
-                            child: Row(
-                              children: [
-                                McpStatusDot(
-                                  color: !selected.online
-                                      ? c.offline
-                                      : (entries.isNotEmpty
-                                          ? c.done
-                                          : c.textTertiary),
-                                  size: 7,
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    entries.isEmpty
-                                        ? '默认不改动任何代理，点击「添加代理」选择本机要管理的编程助手'
-                                        : '工作区 ${entries.length} 个代理 · 网关启用 $mcpConfiguredCount · 技能同步 $skillManagedCount',
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      color: c.textSecondary,
-                                      fontFeatures: kTabularFigures,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                McpSoftActionButton(
-                                  label: '路由规则',
-                                  icon: Icons.content_copy_rounded,
-                                  compact: true,
-                                  onTap: () =>
-                                      unawaited(showMcpAgentRulesSheet(context)),
-                                ),
-                                if (!wide && selected.online) ...[
-                                  const SizedBox(width: 6),
-                                  McpSoftActionButton(
-                                    label: '历史快照',
-                                    icon: Icons.history_rounded,
-                                    compact: true,
-                                    onTap: () => unawaited(
-                                      showWorkspaceSnapshotsSheet(
-                                        context,
-                                        machineId: selected.machineId,
-                                        machineName: selected.displayName,
-                                      ),
-                                    ),
-                                  ),
-                                  if (desktopEdit) ...[
-                                    const SizedBox(width: 6),
-                                    McpSoftActionButton(
-                                      label: '添加代理',
-                                      icon: Icons.add_rounded,
-                                      primary: true,
-                                      compact: true,
-                                      onTap: busy
-                                          ? null
-                                          : () => unawaited(
-                                                showAddWorkspaceAgentSheet(
-                                                  context,
-                                                  machineId: selected.machineId,
-                                                  machineName:
-                                                      selected.displayName,
-                                                  machineOnline:
-                                                      selected.online,
-                                                  tokens: tokens,
-                                                  defaultServerKey:
-                                                      defaultServerKey,
-                                                  currentVisibleIds:
-                                                      currentVisibleIds,
-                                                ),
-                                              ),
-                                    ),
-                                  ],
-                                ],
-                              ],
+                          // 无框轻芽工作区脉冲栏：左侧聚合脉冲指标，右侧按需筛选与路由规则入口。
+                          _WorkspacePulseBar(
+                            online: selected.online,
+                            wide: wide,
+                            desktopEdit: desktopEdit,
+                            busy: busy,
+                            totalAgents: entries.length,
+                            liveAgents: liveAgentCount,
+                            mcpConfiguredCount: mcpConfiguredCount,
+                            totalSyncedSkills: totalSyncedSkills,
+                            filter: _filter,
+                            onFilterChanged: (next) =>
+                                setState(() => _filter = next),
+                            onOpenRules: () =>
+                                unawaited(showMcpAgentRulesSheet(context)),
+                            onOpenSnapshots: () => unawaited(
+                              showWorkspaceSnapshotsSheet(
+                                context,
+                                machineId: selected.machineId,
+                                machineName: selected.displayName,
+                              ),
+                            ),
+                            onAddAgent: () => unawaited(
+                              showAddWorkspaceAgentSheet(
+                                context,
+                                machineId: selected.machineId,
+                                machineName: selected.displayName,
+                                machineOnline: selected.online,
+                                tokens: tokens,
+                                defaultServerKey: defaultServerKey,
+                                currentVisibleIds: currentVisibleIds,
+                              ),
                             ),
                           ),
-                          const SizedBox(height: 14),
+                          const SizedBox(height: 12),
                           if (entries.isEmpty)
                             DashboardCard(
                               child: EmptyState(
@@ -595,13 +565,47 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
                                     : null,
                               ),
                             )
+                          else if (filteredEntries.isEmpty)
+                            DashboardCard(
+                              child: EmptyState(
+                                compact: true,
+                                icon: Icons.filter_list_off_rounded,
+                                title: _filter == _AgentQuickFilter.live
+                                    ? '当前没有在线连接的代理'
+                                    : '当前没有已同步技能的代理',
+                                subtitle: '切换筛选查看全部工作区代理，或进入卡片详情配置同步。',
+                                action: McpSoftActionButton(
+                                  label: '查看全部',
+                                  icon: Icons.grid_view_rounded,
+                                  compact: true,
+                                  onTap: () => setState(
+                                    () => _filter = _AgentQuickFilter.all,
+                                  ),
+                                ),
+                              ),
+                            )
                           else
                             _UnifiedAgentCardGrid(
-                              entries: entries,
+                              entries: filteredEntries,
                               desktopEdit: desktopEdit,
                               machineOnline: selected.online,
+                              showAddGhostCard: desktopEdit &&
+                                  selected.online &&
+                                  !busy &&
+                                  _filter == _AgentQuickFilter.all,
                               togglingMcpIds: _togglingMcpIds,
                               togglingSkillIds: _togglingSkillIds,
+                              onAddAgent: () => unawaited(
+                                showAddWorkspaceAgentSheet(
+                                  context,
+                                  machineId: selected.machineId,
+                                  machineName: selected.displayName,
+                                  machineOnline: selected.online,
+                                  tokens: tokens,
+                                  defaultServerKey: defaultServerKey,
+                                  currentVisibleIds: currentVisibleIds,
+                                ),
+                              ),
                               onOpenDetail: (entry) => unawaited(
                                 _openAgentDetailDrawer(
                                   machine: selected,
@@ -939,13 +943,189 @@ List<_UnifiedAgentEntry> _buildUnifiedAgents({
   return out;
 }
 
+/// 无框轻芽工作区脉冲栏：去掉空洞长白条，用紧凑等宽数字、呼吸绿点与按需筛选取代。
+class _WorkspacePulseBar extends StatelessWidget {
+  const _WorkspacePulseBar({
+    required this.online,
+    required this.wide,
+    required this.desktopEdit,
+    required this.busy,
+    required this.totalAgents,
+    required this.liveAgents,
+    required this.mcpConfiguredCount,
+    required this.totalSyncedSkills,
+    required this.filter,
+    required this.onFilterChanged,
+    required this.onOpenRules,
+    required this.onOpenSnapshots,
+    required this.onAddAgent,
+  });
+
+  final bool online;
+  final bool wide;
+  final bool desktopEdit;
+  final bool busy;
+  final int totalAgents;
+  final int liveAgents;
+  final int mcpConfiguredCount;
+  final int totalSyncedSkills;
+  final _AgentQuickFilter filter;
+  final ValueChanged<_AgentQuickFilter> onFilterChanged;
+  final VoidCallback onOpenRules;
+  final VoidCallback onOpenSnapshots;
+  final VoidCallback onAddAgent;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+
+    Widget statSpan(String value, String label, {Color? valueColor}) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: valueColor ?? c.textPrimary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+          const SizedBox(width: 3),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              color: c.textTertiary,
+            ),
+          ),
+        ],
+      );
+    }
+
+    Widget dotSep() => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Text('·', style: TextStyle(color: c.textTertiary)),
+        );
+
+    final summaryRow = Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      runSpacing: 6,
+      children: [
+        if (!online)
+          McpStatusDot(color: c.offline, size: 7)
+        else if (liveAgents > 0)
+          QingyaBreathingDot(color: c.done, size: 7)
+        else
+          McpStatusDot(
+            color: totalAgents > 0 ? c.done : c.textTertiary,
+            size: 7,
+          ),
+        const SizedBox(width: 8),
+        if (totalAgents == 0)
+          Text(
+            '默认不改动任何代理，点击「添加代理」选择要管理的编程助手',
+            style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+          )
+        else ...[
+          statSpan('$totalAgents', '个代理'),
+          if (liveAgents > 0) ...[
+            dotSep(),
+            statSpan('$liveAgents', '在线', valueColor: c.done),
+          ],
+          dotSep(),
+          statSpan('$mcpConfiguredCount/$totalAgents', '网关接入'),
+          dotSep(),
+          statSpan(
+            '$totalSyncedSkills',
+            '项技能已同步',
+            valueColor: totalSyncedSkills > 0 ? c.textPrimary : c.textTertiary,
+          ),
+        ],
+      ],
+    );
+
+    final filterControl = totalAgents >= 2
+        ? SegmentedToggle<_AgentQuickFilter>(
+            compact: true,
+            value: filter,
+            options: const [
+              (_AgentQuickFilter.all, '全部'),
+              (_AgentQuickFilter.live, '在线'),
+              (_AgentQuickFilter.withSkills, '含技能'),
+            ],
+            onChanged: onFilterChanged,
+          )
+        : null;
+
+    final actionButtons = Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        if (filterControl != null) filterControl,
+        McpSoftActionButton(
+          label: '路由规则',
+          icon: Icons.content_copy_rounded,
+          compact: true,
+          onTap: onOpenRules,
+        ),
+        if (!wide && online) ...[
+          McpSoftActionButton(
+            label: '历史快照',
+            icon: Icons.history_rounded,
+            compact: true,
+            onTap: onOpenSnapshots,
+          ),
+          if (desktopEdit)
+            McpSoftActionButton(
+              label: '添加代理',
+              icon: Icons.add_rounded,
+              primary: true,
+              compact: true,
+              onTap: busy ? null : onAddAgent,
+            ),
+        ],
+      ],
+    );
+
+    if (wide) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+        child: Row(
+          children: [
+            Expanded(child: summaryRow),
+            const SizedBox(width: 12),
+            actionButtons,
+          ],
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          summaryRow,
+          const SizedBox(height: 10),
+          actionButtons,
+        ],
+      ),
+    );
+  }
+}
+
 class _UnifiedAgentCardGrid extends StatelessWidget {
   const _UnifiedAgentCardGrid({
     required this.entries,
     required this.desktopEdit,
     required this.machineOnline,
+    required this.showAddGhostCard,
     required this.togglingMcpIds,
     required this.togglingSkillIds,
+    required this.onAddAgent,
     required this.onOpenDetail,
     required this.onToggleMcp,
     required this.onToggleSkill,
@@ -954,8 +1134,10 @@ class _UnifiedAgentCardGrid extends StatelessWidget {
   final List<_UnifiedAgentEntry> entries;
   final bool desktopEdit;
   final bool machineOnline;
+  final bool showAddGhostCard;
   final Set<String> togglingMcpIds;
   final Set<String> togglingSkillIds;
+  final VoidCallback onAddAgent;
   final ValueChanged<_UnifiedAgentEntry> onOpenDetail;
   final void Function(_UnifiedAgentEntry entry, bool enable) onToggleMcp;
   final void Function(_UnifiedAgentEntry entry, bool enable) onToggleSkill;
@@ -967,33 +1149,48 @@ class _UnifiedAgentCardGrid extends StatelessWidget {
         final maxW = constraints.maxWidth;
         final cols = maxW >= 1880
             ? 5
-            : (maxW >= 1400 ? 4 : (maxW >= 980 ? 3 : (maxW >= 600 ? 2 : 1)));
-        final rowCount = (entries.length + cols - 1) ~/ cols;
+            : (maxW >= 1360 ? 4 : (maxW >= 960 ? 3 : (maxW >= 600 ? 2 : 1)));
+        final colWidth = (maxW - (cols - 1) * 14.0) / cols;
+        final sideBySideSlots = colWidth >= 260;
+        final totalSlots = entries.length + (showAddGhostCard ? 1 : 0);
+        final rowCount = (totalSlots + cols - 1) ~/ cols;
 
-        Widget buildCard(_UnifiedAgentEntry entry, int index) {
-          return QingyaEntrance(
-            key: ValueKey('agent-card-${entry.clientId}'),
-            index: index,
-            child: _UnifiedAgentCard(
-              entry: entry,
-              desktopEdit: desktopEdit,
-              machineOnline: machineOnline,
-              togglingMcp: togglingMcpIds.contains(entry.clientId),
-              togglingSkill: togglingSkillIds.contains(entry.clientId),
-              onOpenDetail: () => onOpenDetail(entry),
-              onToggleMcp: (v) => onToggleMcp(entry, v),
-              onToggleSkill: (v) => onToggleSkill(entry, v),
-            ),
-          );
+        Widget buildSlot(int index) {
+          if (index < entries.length) {
+            final entry = entries[index];
+            return QingyaEntrance(
+              key: ValueKey('agent-card-${entry.clientId}'),
+              index: index,
+              child: _UnifiedAgentCard(
+                entry: entry,
+                desktopEdit: desktopEdit,
+                machineOnline: machineOnline,
+                sideBySideSlots: sideBySideSlots,
+                togglingMcp: togglingMcpIds.contains(entry.clientId),
+                togglingSkill: togglingSkillIds.contains(entry.clientId),
+                onOpenDetail: () => onOpenDetail(entry),
+                onToggleMcp: (v) => onToggleMcp(entry, v),
+                onToggleSkill: (v) => onToggleSkill(entry, v),
+              ),
+            );
+          }
+          if (showAddGhostCard && index == entries.length) {
+            return QingyaEntrance(
+              key: const ValueKey('agent-card-add-ghost'),
+              index: index,
+              child: _AddAgentGhostCard(onTap: onAddAgent),
+            );
+          }
+          return const SizedBox.shrink();
         }
 
         if (cols == 1) {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              for (var i = 0; i < entries.length; i++) ...[
+              for (var i = 0; i < totalSlots; i++) ...[
                 if (i > 0) const SizedBox(height: 10),
-                buildCard(entries[i], i),
+                buildSlot(i),
               ],
             ],
           );
@@ -1003,18 +1200,14 @@ class _UnifiedAgentCardGrid extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             for (var r = 0; r < rowCount; r++) ...[
-              if (r > 0) const SizedBox(height: 12),
+              if (r > 0) const SizedBox(height: 14),
               IntrinsicHeight(
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     for (var col = 0; col < cols; col++) ...[
-                      if (col > 0) const SizedBox(width: 12),
-                      Expanded(
-                        child: r * cols + col < entries.length
-                            ? buildCard(entries[r * cols + col], r * cols + col)
-                            : const SizedBox.shrink(),
-                      ),
+                      if (col > 0) const SizedBox(width: 14),
+                      Expanded(child: buildSlot(r * cols + col)),
                     ],
                   ],
                 ),
@@ -1027,13 +1220,15 @@ class _UnifiedAgentCardGrid extends StatelessWidget {
   }
 }
 
-/// 严格等高的极简代理卡片：
-/// 仅包含头部与两行对称的能力开关（网关 / 技能），点击卡片空白处打开右侧详情抽屉。
+/// 轻芽三层精密仪表代理卡片：
+/// - 去掉双灰框套娃与高饱和蓝开关墙，拉开「在线主力 / 有技能同步 / 静默待命」视觉层次
+/// - 头部展示身份与活度摘要，中部以手账发丝虚线分隔，底部对称双列物理拨档槽直切网关与技能
 class _UnifiedAgentCard extends StatelessWidget {
   const _UnifiedAgentCard({
     required this.entry,
     required this.desktopEdit,
     required this.machineOnline,
+    required this.sideBySideSlots,
     required this.togglingMcp,
     required this.togglingSkill,
     required this.onOpenDetail,
@@ -1044,6 +1239,7 @@ class _UnifiedAgentCard extends StatelessWidget {
   final _UnifiedAgentEntry entry;
   final bool desktopEdit;
   final bool machineOnline;
+  final bool sideBySideSlots;
   final bool togglingMcp;
   final bool togglingSkill;
   final VoidCallback onOpenDetail;
@@ -1055,112 +1251,275 @@ class _UnifiedAgentCard extends StatelessWidget {
     final c = context.qingya;
     final mcp = entry.mcpClient;
     final mcpOn = mcp?.configured == true;
+    final isLive = entry.liveMcpConnected;
+    final hasSkills = entry.skillManaged && entry.totalSkillManaged > 0;
+    final hasConflicts = entry.totalSkillConflicts > 0;
+    final isIdleZero = !isLive && !hasSkills;
     final canToggleMcp =
         desktopEdit && machineOnline && mcp != null && !togglingMcp;
     final canToggleSkill =
         desktopEdit && machineOnline && entry.supportsSkill && !togglingSkill;
 
-    final String mcpSummary;
+    final String mcpStatusLabel;
     if (mcp == null) {
-      mcpSummary = '仅技能目录';
-    } else if (entry.liveMcpConnected) {
-      mcpSummary = '在线连接';
+      mcpStatusLabel = '仅技能';
+    } else if (isLive) {
+      mcpStatusLabel = '已连接';
     } else if (mcpOn) {
-      mcpSummary = '已启用';
+      mcpStatusLabel = '已启用';
     } else {
-      mcpSummary = '未启用';
+      mcpStatusLabel = '未启用';
     }
 
-    final String skillSummary;
+    final String skillStatusLabel;
     if (!entry.supportsSkill) {
-      skillSummary = '不支持';
+      skillStatusLabel = '不支持';
     } else if (entry.skillManaged) {
-      skillSummary = '已同步 ${entry.totalSkillManaged}';
+      skillStatusLabel = '${entry.totalSkillManaged} 项';
     } else {
-      skillSummary = '未启用';
+      skillStatusLabel = '未启用';
     }
 
-    return DashboardCard(
-      padding: const EdgeInsets.all(14),
-      onTap: onOpenDetail,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              AgentIcon(
-                agent: skillClientAgentSlug(entry.clientId),
-                size: 18,
-                framed: true,
-                frameSize: 34,
-                borderRadius: QingyaRadius.sm,
+    // 副行活度摘要（严格不暴露本机目录路径，仅呈现一眼可读的运行与同步活度）
+    Widget buildActivitySubtitle() {
+      if (isLive) {
+        return Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 1.5),
+              decoration: BoxDecoration(
+                color: c.done.withValues(alpha: c.isDark ? 0.16 : 0.11),
+                borderRadius: BorderRadius.circular(QingyaRadius.pill),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        entry.displayName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
-                        ),
-                      ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  QingyaBreathingDot(color: c.done, size: 5.5),
+                  const SizedBox(width: 5),
+                  Text(
+                    '在线连接',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: c.done,
+                      height: 1.2,
                     ),
-                    if (entry.customClient != null) ...[
-                      const SizedBox(width: 6),
-                      McpTagPill(
-                        label: '自定义',
-                        color: c.textTertiary,
-                        background: c.surfaceSubtle,
-                      ),
-                    ],
-                    if (entry.liveMcpConnected) ...[
-                      const SizedBox(width: 6),
-                      McpStatusDot(color: c.done, size: 7),
-                    ],
-                    if (entry.totalSkillConflicts > 0) ...[
-                      const SizedBox(width: 6),
-                      McpTagPill(
-                        label: '${entry.totalSkillConflicts} 冲突',
-                        color: c.confirm,
-                        background: c.confirmSoft,
-                      ),
-                    ],
-                  ],
+                  ),
+                ],
+              ),
+            ),
+            if (hasSkills) ...[
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  '${entry.totalSkillManaged} 项技能',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: c.textSecondary,
+                    fontFeatures: kTabularFigures,
+                  ),
                 ),
               ),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 17,
-                color: c.textTertiary,
-              ),
             ],
+          ],
+        );
+      }
+      if (hasSkills) {
+        return Text(
+          mcpOn
+              ? '网关就绪 · ${entry.totalSkillManaged} 项受管技能'
+              : '已同步 ${entry.totalSkillManaged} 项受管技能',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 11.5,
+            color: c.textSecondary,
+            fontFeatures: kTabularFigures,
           ),
-          const SizedBox(height: 12),
-          _CapabilitySwitchRow(
-            label: '网关',
-            statusText: mcpSummary,
-            active: mcpOn || entry.liveMcpConnected,
-            supported: mcp != null,
-            value: mcpOn,
-            busy: togglingMcp,
-            onChanged: canToggleMcp ? onToggleMcp : null,
+        );
+      }
+      if (mcpOn || entry.skillManaged) {
+        return Text(
+          entry.skillManaged ? '已接入 · 暂无受管技能' : '已接入网关',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 11.5,
+            color: c.textTertiary,
           ),
-          const SizedBox(height: 8),
-          _CapabilitySwitchRow(
-            label: '技能',
-            statusText: skillSummary,
-            active: entry.skillManaged,
-            supported: entry.supportsSkill,
-            value: entry.skillManaged,
-            busy: togglingSkill,
-            onChanged: canToggleSkill ? onToggleSkill : null,
+        );
+      }
+      return Text(
+        '待配置',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: 11.5,
+          color: c.textTertiary,
+        ),
+      );
+    }
+
+    final cardBorderColor = hasConflicts
+        ? c.confirm.withValues(alpha: c.isDark ? 0.45 : 0.36)
+        : (isLive
+            ? c.done.withValues(alpha: c.isDark ? 0.44 : 0.38)
+            : null);
+
+    return DashboardCard(
+      padding: EdgeInsets.zero,
+      borderColor: cardBorderColor,
+      onTap: onOpenDetail,
+      child: Stack(
+        children: [
+          // 在线主力或冲突代理在顶部点亮 2px 轻芽微光细线，一眼拉开视觉层级。
+          if (isLive || hasConflicts)
+            Positioned(
+              left: 16,
+              right: 16,
+              top: 0,
+              child: IgnorePointer(
+                child: Container(
+                  height: 2,
+                  decoration: BoxDecoration(
+                    color: hasConflicts ? c.confirm : c.done,
+                    borderRadius: const BorderRadius.vertical(
+                      bottom: Radius.circular(2),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(15, 14, 15, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // 1. 身份与活度头部
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Opacity(
+                      opacity: isIdleZero && !mcpOn && !entry.skillManaged
+                          ? 0.68
+                          : 1.0,
+                      child: AgentIcon(
+                        agent: skillClientAgentSlug(entry.clientId),
+                        size: 19,
+                        framed: true,
+                        frameSize: 36,
+                        borderRadius: QingyaRadius.sm,
+                      ),
+                    ),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  entry.displayName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                    color: c.textPrimary,
+                                    letterSpacing: -0.1,
+                                  ),
+                                ),
+                              ),
+                              if (entry.customClient != null) ...[
+                                const SizedBox(width: 6),
+                                McpTagPill(
+                                  label: '自定义',
+                                  color: c.textTertiary,
+                                  background: c.surfaceSubtle,
+                                ),
+                              ],
+                              if (hasConflicts) ...[
+                                const SizedBox(width: 6),
+                                McpTagPill(
+                                  label: '${entry.totalSkillConflicts} 冲突',
+                                  color: c.confirm,
+                                  background: c.confirmSoft,
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 3.5),
+                          buildActivitySubtitle(),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 17,
+                      color: c.textTertiary.withValues(alpha: 0.72),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 13),
+                // 2. 手账发丝虚线分隔（呼应活跃日历、星盘与趋势曲线）
+                _DashedHorizontalDivider(color: c.divider),
+                const SizedBox(height: 10),
+                // 3. 底部对称双列轻控槽（去灰框套娃，克制低饱和微开关）
+                Builder(
+                  builder: (context) {
+                    final mcpSlot = _CapabilityToggleSlot(
+                      label: '网关',
+                      statusText: mcpStatusLabel,
+                      emphasized: isLive,
+                      mutedZero: false,
+                      supported: mcp != null,
+                      value: mcpOn,
+                      busy: togglingMcp,
+                      onChanged: canToggleMcp ? onToggleMcp : null,
+                    );
+                    final skillSlot = _CapabilityToggleSlot(
+                      label: '技能',
+                      statusText: skillStatusLabel,
+                      emphasized: hasSkills,
+                      mutedZero:
+                          entry.skillManaged && entry.totalSkillManaged == 0,
+                      supported: entry.supportsSkill,
+                      value: entry.skillManaged,
+                      busy: togglingSkill,
+                      onChanged: canToggleSkill ? onToggleSkill : null,
+                    );
+                    if (!sideBySideSlots) {
+                      return Column(
+                        children: [
+                          mcpSlot,
+                          const SizedBox(height: 8),
+                          skillSlot,
+                        ],
+                      );
+                    }
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        Expanded(child: mcpSlot),
+                        Container(
+                          width: 1,
+                          height: 24,
+                          margin: const EdgeInsets.symmetric(horizontal: 10),
+                          color: c.divider,
+                        ),
+                        Expanded(child: skillSlot),
+                      ],
+                    );
+                  },
+                ),
+              ],
+            ),
           ),
         ],
       ),
@@ -1168,11 +1527,13 @@ class _UnifiedAgentCard extends StatelessWidget {
   }
 }
 
-class _CapabilitySwitchRow extends StatelessWidget {
-  const _CapabilitySwitchRow({
+/// 轻芽单格能力拨档槽：保留真实 Switch 语义，采用克制低饱和轨道色区分「活跃起效 / 已配置待命 / 关闭」。
+class _CapabilityToggleSlot extends StatelessWidget {
+  const _CapabilityToggleSlot({
     required this.label,
     required this.statusText,
-    required this.active,
+    required this.emphasized,
+    required this.mutedZero,
     required this.supported,
     required this.value,
     required this.busy,
@@ -1181,7 +1542,10 @@ class _CapabilitySwitchRow extends StatelessWidget {
 
   final String label;
   final String statusText;
-  final bool active;
+
+  /// 真正起效态（在线连接 / 已同步 > 0 技能）点亮轻芽嫩芽绿，其余启用态收敛为克制中性墨灰。
+  final bool emphasized;
+  final bool mutedZero;
   final bool supported;
   final bool value;
   final bool busy;
@@ -1190,67 +1554,272 @@ class _CapabilitySwitchRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    return Container(
-      height: 36,
-      padding: const EdgeInsets.symmetric(horizontal: 10),
-      decoration: BoxDecoration(
-        color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.45 : 0.72),
-        borderRadius: BorderRadius.circular(QingyaRadius.sm),
-      ),
-      child: Row(
-        children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
+    final statusColor = emphasized
+        ? c.done
+        : (mutedZero || !value ? c.textTertiary : c.textSecondary);
+
+    final activeTrack = emphasized
+        ? c.done.withValues(alpha: c.isDark ? 0.78 : 0.88)
+        : Color.lerp(c.textTertiary, c.primary, 0.30)!
+            .withValues(alpha: c.isDark ? 0.54 : 0.46);
+    final inactiveTrack =
+        c.surfaceSubtle.withValues(alpha: c.isDark ? 0.90 : 1.0);
+
+    return Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w500,
+                  color: c.textTertiary,
+                  height: 1.2,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                statusText,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: emphasized ? FontWeight.w600 : FontWeight.w500,
+                  color: statusColor,
+                  fontFeatures: kTabularFigures,
+                  height: 1.2,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 4),
+        if (busy)
+          SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(
+              strokeWidth: 1.8,
               color: c.textSecondary,
             ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              statusText,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: active ? FontWeight.w500 : FontWeight.w400,
-                color: active ? c.textSecondary : c.textTertiary,
-                fontFeatures: kTabularFigures,
+          )
+        else if (!supported)
+          Text(
+            '—',
+            style: TextStyle(fontSize: 12, color: c.textTertiary),
+          )
+        else
+          SizedBox(
+            width: 36,
+            height: 24,
+            child: Transform.scale(
+              scale: 0.66,
+              alignment: Alignment.centerRight,
+              child: Switch(
+                value: value,
+                onChanged: onChanged,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                thumbColor: WidgetStateProperty.resolveWith((states) {
+                  if (states.contains(WidgetState.selected)) {
+                    return Colors.white;
+                  }
+                  return c.isDark ? c.textSecondary : c.card;
+                }),
+                trackColor: WidgetStateProperty.resolveWith((states) {
+                  if (states.contains(WidgetState.selected)) {
+                    return activeTrack;
+                  }
+                  return inactiveTrack;
+                }),
+                trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+                  if (states.contains(WidgetState.selected)) {
+                    return Colors.transparent;
+                  }
+                  return c.border.withValues(alpha: 0.72);
+                }),
+                trackOutlineWidth: const WidgetStatePropertyAll(1.2),
               ),
             ),
           ),
-          if (busy)
-            SizedBox(
-              width: 14,
-              height: 14,
-              child: CircularProgressIndicator(
-                strokeWidth: 1.8,
-                color: c.textSecondary,
+      ],
+    );
+  }
+}
+
+/// 卡片内手账发丝水平虚线。
+class _DashedHorizontalDivider extends StatelessWidget {
+  const _DashedHorizontalDivider({required this.color});
+
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 1,
+      child: CustomPaint(painter: _DashedHLinePainter(color: color)),
+    );
+  }
+}
+
+class _DashedHLinePainter extends CustomPainter {
+  const _DashedHLinePainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 0.95;
+    var x = 0.0;
+    final y = size.height * 0.5;
+    while (x < size.width) {
+      final end = math.min(x + 3.5, size.width);
+      canvas.drawLine(Offset(x, y), Offset(end, y), paint);
+      x += 7.0;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedHLinePainter oldDelegate) =>
+      oldDelegate.color != color;
+}
+
+/// 网格末尾发丝虚线「添加更多代理」占位卡：填补多列末行空位并把入口带到视线终点。
+class _AddAgentGhostCard extends StatefulWidget {
+  const _AddAgentGhostCard({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  State<_AddAgentGhostCard> createState() => _AddAgentGhostCardState();
+}
+
+class _AddAgentGhostCardState extends State<_AddAgentGhostCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final stroke = _hovered
+        ? c.primary.withValues(alpha: c.isDark ? 0.56 : 0.48)
+        : c.border.withValues(alpha: c.isDark ? 0.72 : 0.85);
+
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: QingyaTapScale(
+        onTap: widget.onTap,
+        pressedScale: 0.985,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: CustomPaint(
+            painter: _DashedRRectBorderPainter(
+              color: stroke,
+              radius: QingyaRadius.md,
+            ),
+            child: AnimatedContainer(
+              duration: QingyaMotion.duration(context, QingyaMotion.fast),
+              constraints: const BoxConstraints(minHeight: 112),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              decoration: BoxDecoration(
+                color: _hovered
+                    ? c.card.withValues(alpha: c.isDark ? 0.55 : 0.72)
+                    : c.card.withValues(alpha: c.isDark ? 0.22 : 0.35),
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
               ),
-            )
-          else if (!supported)
-            Text(
-              '—',
-              style: TextStyle(fontSize: 12, color: c.textTertiary),
-            )
-          else
-            SizedBox(
-              height: 24,
-              child: Transform.scale(
-                scale: 0.76,
-                alignment: Alignment.centerRight,
-                child: Switch.adaptive(
-                  value: value,
-                  onChanged: onChanged,
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    AnimatedContainer(
+                      duration:
+                          QingyaMotion.duration(context, QingyaMotion.fast),
+                      width: 30,
+                      height: 30,
+                      decoration: BoxDecoration(
+                        color: _hovered ? c.primarySoft : c.surfaceSubtle,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        Icons.add_rounded,
+                        size: 17,
+                        color: _hovered ? c.primary : c.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      '添加更多代理',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: _hovered ? c.textPrimary : c.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '扫描本机已安装的编程助手',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: c.textTertiary,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
-        ],
+          ),
+        ),
       ),
     );
   }
+}
+
+class _DashedRRectBorderPainter extends CustomPainter {
+  const _DashedRRectBorderPainter({
+    required this.color,
+    required this.radius,
+  });
+
+  final Color color;
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.1;
+    final path = Path()
+      ..addRRect(
+        RRect.fromRectAndRadius(
+          Offset.zero & size,
+          Radius.circular(radius),
+        ),
+      );
+    for (final metric in path.computeMetrics()) {
+      var dist = 0.0;
+      while (dist < metric.length) {
+        final next = math.min(dist + 4.5, metric.length);
+        canvas.drawPath(metric.extractPath(dist, next), paint);
+        dist += 8.5;
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedRRectBorderPainter oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.radius != radius;
 }
 
 /// 右侧代理详情抽屉：集中承载路径复制、分发模式、网关高级配置（含 Diff 预览）、单代理快照与移除代理。

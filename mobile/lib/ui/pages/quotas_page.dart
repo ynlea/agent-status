@@ -19,9 +19,11 @@ import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/quota_section.dart';
 
+enum _QuotaQuickFilter { all, attention }
+
 /// 独立的订阅额度中心页：
 /// - 桌面端在侧栏「订阅额度」直达；手机端从顶栏快捷按钮或预警条进入（不占用底栏 4 项）
-/// - 主体仅展示已登录代理的实时订阅额度，底部可按需展开查看已安装未登录代理诊断
+/// - 去掉厚重外框套内框，以无框轻芽脉搏栏 + 独立悬浮卡片网格呈现，底部按需折叠展示未登录诊断
 class QuotasPage extends ConsumerStatefulWidget {
   const QuotasPage({super.key});
 
@@ -34,6 +36,7 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
   Timer? _clockTimer;
   DateTime _now = DateTime.now();
   String _selectedMachineId = '';
+  _QuotaQuickFilter _filter = _QuotaQuickFilter.all;
   bool _showDiagnostics = false;
 
   @override
@@ -104,6 +107,34 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
             .where((q) => q.machineId == activeMachine)
             .toList();
     final mergedList = mergeQuotasForDisplay(filteredQuotas);
+
+    bool needsAttention(MergedAgentQuota m) {
+      final s = m.primary;
+      if (s.isAuthExpired || s.isRateLimited || !s.isHealthy) return true;
+      for (final b in s.buckets) {
+        final r = b.effectiveRemainingPct;
+        if (r != null && r < 35) return true;
+      }
+      return false;
+    }
+
+    var criticalCount = 0;
+    var attentionCount = 0;
+    for (final m in mergedList) {
+      final s = m.primary;
+      final isCrit = s.isAuthExpired ||
+          s.isRateLimited ||
+          s.buckets.any((b) => (b.effectiveRemainingPct ?? 100) < 15);
+      if (isCrit) criticalCount++;
+      if (needsAttention(m)) attentionCount++;
+    }
+    final healthyCount = mergedList.length - attentionCount;
+    final effectiveFilter = (attentionCount == 0 || mergedList.length < 2)
+        ? _QuotaQuickFilter.all
+        : _filter;
+    final visibleList = effectiveFilter == _QuotaQuickFilter.attention
+        ? mergedList.where(needsAttention).toList()
+        : mergedList;
 
     // 汇总未登录但已安装（或已禁用）的诊断项，便于按需排查。
     final diagGroups = <({String machineId, String machineName, List<QuotaDiagnostic> items})>[];
@@ -176,7 +207,19 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
               ],
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
+        ],
+        if (mergedList.isNotEmpty) ...[
+          _QuotaPulseBar(
+            totalCount: mergedList.length,
+            healthyCount: healthyCount,
+            attentionCount: attentionCount,
+            criticalCount: criticalCount,
+            filter: effectiveFilter,
+            showFilter: attentionCount > 0 && mergedList.length >= 2,
+            onFilterChanged: (next) => setState(() => _filter = next),
+          ),
+          const SizedBox(height: 12),
         ],
         QingyaFadeSwitcher(
           child: mergedList.isEmpty && quotaState.loading
@@ -197,60 +240,104 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                     )
                   : KeyedSubtree(
                       key: ValueKey('quotas-data-$activeMachine'),
-                      child: DashboardCard(
-                        title: '已登录代理',
-                        subtitle:
-                            '当前共 ${mergedList.length} 个已登录账号 · 倒计时本地实时计算，点击卡片可查看明细或远程刷新',
-                        child: LayoutBuilder(
-                          builder: (context, constraints) {
-                            final maxW = constraints.maxWidth;
-                            final rawCols = maxW >= 1840
-                                ? 5
-                                : (maxW >= 1340
-                                    ? 4
-                                    : (maxW >= 900
-                                        ? 3
-                                        : (maxW >= 560 ? 2 : 1)));
-                            final cols = (mergedList.length >= 3 &&
-                                    mergedList.length < rawCols)
-                                ? mergedList.length
-                                : rawCols;
-                            const gap = 12.0;
-                            final cardW = cols == 1
-                                ? maxW
-                                : (maxW - gap * (cols - 1)) / cols;
-                            return Wrap(
-                              spacing: gap,
-                              runSpacing: gap,
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final maxW = constraints.maxWidth;
+                          final rawCols = maxW >= 1840
+                              ? 5
+                              : (maxW >= 1340
+                                  ? 4
+                                  : (maxW >= 900
+                                      ? 3
+                                      : (maxW >= 560 ? 2 : 1)));
+                          final cols = (visibleList.length >= 2 &&
+                                  visibleList.length < rawCols)
+                              ? visibleList.length
+                              : rawCols;
+                          const gap = 12.0;
+
+                          if (cols == 1) {
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
                                 for (var idx = 0;
-                                    idx < mergedList.length;
-                                    idx++)
-                                  SizedBox(
-                                    width: cardW,
-                                    child: QingyaEntrance(
-                                      key: ValueKey(
-                                        'quota-$activeMachine-${mergedList[idx].primary.machineId}-${mergedList[idx].primary.agent}',
-                                      ),
-                                      index: idx,
-                                      child: AgentQuotaTile(
-                                        merged: mergedList[idx],
-                                        now: _now,
-                                        onTap: () => unawaited(
-                                          showQuotaDetailSheet(
-                                            context: context,
-                                            ref: ref,
-                                            merged: mergedList[idx],
-                                            now: _now,
-                                          ),
+                                    idx < visibleList.length;
+                                    idx++) ...[
+                                  if (idx > 0) const SizedBox(height: gap),
+                                  QingyaEntrance(
+                                    key: ValueKey(
+                                      'quota-$activeMachine-${visibleList[idx].primary.machineId}-${visibleList[idx].primary.agent}',
+                                    ),
+                                    index: idx,
+                                    child: AgentQuotaTile(
+                                      merged: visibleList[idx],
+                                      now: _now,
+                                      elevated: true,
+                                      onTap: () => unawaited(
+                                        showQuotaDetailSheet(
+                                          context: context,
+                                          ref: ref,
+                                          merged: visibleList[idx],
+                                          now: _now,
                                         ),
                                       ),
                                     ),
                                   ),
+                                ],
                               ],
                             );
-                          },
-                        ),
+                          }
+
+                          final rowCount =
+                              (visibleList.length + cols - 1) ~/ cols;
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              for (var r = 0; r < rowCount; r++) ...[
+                                if (r > 0) const SizedBox(height: gap),
+                                IntrinsicHeight(
+                                  child: Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      for (var col = 0; col < cols; col++) ...[
+                                        if (col > 0) const SizedBox(width: gap),
+                                        Expanded(
+                                          child: r * cols + col <
+                                                  visibleList.length
+                                              ? () {
+                                                  final idx = r * cols + col;
+                                                  final item = visibleList[idx];
+                                                  return QingyaEntrance(
+                                                    key: ValueKey(
+                                                      'quota-$activeMachine-${item.primary.machineId}-${item.primary.agent}',
+                                                    ),
+                                                    index: idx,
+                                                    child: AgentQuotaTile(
+                                                      merged: item,
+                                                      now: _now,
+                                                      elevated: true,
+                                                      onTap: () => unawaited(
+                                                        showQuotaDetailSheet(
+                                                          context: context,
+                                                          ref: ref,
+                                                          merged: item,
+                                                          now: _now,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  );
+                                                }()
+                                              : const SizedBox.shrink(),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ],
+                          );
+                        },
                       ),
                     ),
         ),
@@ -299,10 +386,12 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             const SizedBox(height: 10),
+                            const QingyaDashedDivider(),
+                            const SizedBox(height: 10),
                             for (var gi = 0; gi < diagGroups.length; gi++) ...[
                               if (gi > 0) ...[
                                 const SizedBox(height: 8),
-                                Divider(height: 1, color: c.divider),
+                                const QingyaDashedDivider(),
                                 const SizedBox(height: 8),
                               ],
                               if (diagGroups.length > 1) ...[
@@ -404,6 +493,116 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
             ],
           ),
           Expanded(child: scrollBody),
+        ],
+      ),
+    );
+  }
+}
+
+class _QuotaPulseBar extends StatelessWidget {
+  const _QuotaPulseBar({
+    required this.totalCount,
+    required this.healthyCount,
+    required this.attentionCount,
+    required this.criticalCount,
+    required this.filter,
+    required this.showFilter,
+    required this.onFilterChanged,
+  });
+
+  final int totalCount;
+  final int healthyCount;
+  final int attentionCount;
+  final int criticalCount;
+  final _QuotaQuickFilter filter;
+  final bool showFilter;
+  final ValueChanged<_QuotaQuickFilter> onFilterChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final dotColor = criticalCount > 0
+        ? c.confirm
+        : (attentionCount > 0 ? c.working : c.done);
+
+    Widget statSpan(String value, String label, {Color? valueColor}) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: valueColor ?? c.textPrimary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+          if (label.isNotEmpty) ...[
+            const SizedBox(width: 3),
+            Text(
+              label,
+              style: TextStyle(fontSize: 12, color: c.textTertiary),
+            ),
+          ],
+        ],
+      );
+    }
+
+    Widget dotSep() => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Text('·', style: TextStyle(color: c.textTertiary)),
+        );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(
+            child: Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              runSpacing: 6,
+              children: [
+                QingyaBreathingDot(
+                  color: dotColor,
+                  size: 7,
+                  breathing: criticalCount > 0 || attentionCount > 0,
+                ),
+                const SizedBox(width: 8),
+                statSpan('$totalCount', '个订阅账号'),
+                if (attentionCount > 0) ...[
+                  dotSep(),
+                  statSpan(
+                    '$attentionCount',
+                    '需关注',
+                    valueColor: criticalCount > 0 ? c.confirm : c.working,
+                  ),
+                ],
+                if (healthyCount > 0 && attentionCount > 0) ...[
+                  dotSep(),
+                  statSpan('$healthyCount', '充裕', valueColor: c.done),
+                ],
+                dotSep(),
+                Text(
+                  '倒计时实时计算 · 点击卡片看明细',
+                  style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                ),
+              ],
+            ),
+          ),
+          if (showFilter) ...[
+            const SizedBox(width: 12),
+            SegmentedToggle<_QuotaQuickFilter>(
+              compact: true,
+              value: filter,
+              options: const [
+                (_QuotaQuickFilter.all, '全部'),
+                (_QuotaQuickFilter.attention, '需关注'),
+              ],
+              onChanged: onFilterChanged,
+            ),
+          ],
         ],
       ),
     );

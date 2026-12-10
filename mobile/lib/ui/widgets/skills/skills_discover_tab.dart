@@ -697,6 +697,9 @@ class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
             style: TextStyle(fontSize: 13, color: c.textPrimary),
             decoration: InputDecoration(
               hintText: '搜索 skills.sh / ClawHub 公开技能…',
+              hintStyle: TextStyle(fontSize: 13, color: c.textTertiary),
+              filled: true,
+              fillColor: c.card,
               prefixIcon: Icon(
                 Icons.search_rounded,
                 size: 17,
@@ -715,6 +718,17 @@ class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
                         color: c.textTertiary,
                       ),
                     ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                borderSide: BorderSide(color: c.hairline),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                borderSide: BorderSide(
+                  color: c.primary.withValues(alpha: 0.72),
+                  width: 1.2,
+                ),
+              ),
               contentPadding: const EdgeInsets.symmetric(
                 horizontal: 12,
                 vertical: 8,
@@ -798,35 +812,44 @@ class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
     SkillSearchResponse marketResp,
   ) {
     final queryText = marketResp.query.trim();
-    return Row(
-      children: [
-        Expanded(
-          child: Text(
-            queryText.isEmpty
-                ? '共 ${marketResp.items.length} 个公开技能 · 按热度排序'
-                : '「$queryText」共 ${marketResp.items.length} 个结果 · 点击卡片可查看完整说明',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 12,
-              color: c.textTertiary,
-              fontFeatures: kTabularFigures,
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: Row(
+        children: [
+          QingyaBreathingDot(
+            color: marketResp.items.isNotEmpty ? c.done : c.textTertiary,
+            size: 6.5,
+            breathing: false,
+          ),
+          const SizedBox(width: 7),
+          Expanded(
+            child: Text(
+              queryText.isEmpty
+                  ? '共 ${marketResp.items.length} 个公开技能 · 按热度排序'
+                  : '「$queryText」共 ${marketResp.items.length} 个结果 · 点击卡片可查看完整说明',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: c.textTertiary,
+                fontFeatures: kTabularFigures,
+              ),
             ),
           ),
-        ),
-        if (marketResp.warnings.isNotEmpty) ...[
-          const SizedBox(width: 10),
-          Tooltip(
-            message: marketResp.warnings.join('\n'),
-            child: McpTagPill(
-              label: '部分数据源受限',
-              color: c.working,
-              background: c.workingSoft,
-              icon: Icons.info_outline_rounded,
+          if (marketResp.warnings.isNotEmpty) ...[
+            const SizedBox(width: 10),
+            Tooltip(
+              message: marketResp.warnings.join('\n'),
+              child: McpTagPill(
+                label: '部分数据源受限',
+                color: c.working,
+                background: c.workingSoft,
+                icon: Icons.info_outline_rounded,
+              ),
             ),
-          ),
+          ],
         ],
-      ],
+      ),
     );
   }
 
@@ -1003,10 +1026,15 @@ class _MarketSkillCardState extends State<_MarketSkillCard> {
             color: _hovered ? c.cardElevated : c.card,
             borderRadius: BorderRadius.circular(QingyaRadius.md),
             border: Border.all(
-              color: _hovered ? c.cardHoverBorder : c.hairline,
+              color: _hovered
+                  ? c.cardHoverBorder
+                  : (widget.installed
+                      ? c.done.withValues(alpha: c.isDark ? 0.32 : 0.24)
+                      : c.hairline),
             ),
             boxShadow: _hovered ? c.cardHoverShadow : c.cardShadow,
           ),
+          clipBehavior: Clip.antiAlias,
           child: Material(
             color: Colors.transparent,
             borderRadius: BorderRadius.circular(QingyaRadius.md),
@@ -1014,167 +1042,200 @@ class _MarketSkillCardState extends State<_MarketSkillCard> {
             child: InkWell(
               onTap: widget.onTap,
               hoverColor: Colors.transparent,
-              child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 15, 16, 14),
               child: Column(
                 mainAxisSize:
                     widget.expandHeight ? MainAxisSize.max : MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Container(
-                        width: 34,
-                        height: 34,
-                        decoration: BoxDecoration(
-                          color: c.surfaceSubtle,
-                          borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                        ),
-                        alignment: Alignment.center,
-                        child: Icon(
-                          skillSemanticIcon(
-                            item.slug,
-                            item.name,
-                            item.description,
-                          ),
-                          size: 17,
-                          color: c.textSecondary,
-                        ),
-                      ),
-                      const SizedBox(width: 11),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              item.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                                color: c.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              provenance,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: qingyaMonoStyle(
-                                size: 11.5,
-                                color: c.textTertiary,
-                                tabular: false,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      if (widget.installed)
-                        McpTagPill(
-                          label: '已安装',
-                          color: c.done,
-                          background: c.doneSoft,
-                          icon: Icons.check_rounded,
-                        )
-                      else
-                        McpSoftActionButton(
-                          label: '预检安装',
-                          compact: true,
-                          onTap: widget.onPreviewInstall,
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 11),
-                  Text(
-                    hasDesc ? item.description.trim() : fallbackDesc,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      height: 1.48,
-                      color: hasDesc ? c.textSecondary : c.textTertiary,
+                  if (widget.installed)
+                    SizedBox(
+                      height: 2,
+                      child: ColoredBox(color: c.done.withValues(alpha: 0.78)),
                     ),
-                  ),
-                  if (widget.expandHeight) const Spacer(),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Wrap(
-                          spacing: 6,
-                          runSpacing: 4,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            McpTagPill(
-                              label: item.market == kSkillMarketClawHub
-                                  ? 'ClawHub'
-                                  : item.market,
-                              color: c.textTertiary,
-                              background: c.surfaceSubtle,
-                            ),
-                            for (final tag in item.tags.take(2))
-                              McpTagPill(
-                                label: tag,
-                                color: c.textTertiary,
-                                background: c.surfaceSubtle.withValues(
-                                  alpha: 0.6,
+                  () {
+                    final inner = Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 13),
+                      child: Column(
+                        mainAxisSize: widget.expandHeight
+                            ? MainAxisSize.max
+                            : MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Container(
+                                width: 34,
+                                height: 34,
+                                decoration: BoxDecoration(
+                                  color: widget.installed
+                                      ? c.doneSoft.withValues(
+                                          alpha: c.isDark ? 0.45 : 0.72,
+                                        )
+                                      : c.surfaceSubtle,
+                                  borderRadius:
+                                      BorderRadius.circular(QingyaRadius.sm),
+                                  border: Border.all(
+                                    color: widget.installed
+                                        ? c.done.withValues(
+                                            alpha: c.isDark ? 0.30 : 0.22,
+                                          )
+                                        : c.hairline,
+                                    width: 0.7,
+                                  ),
+                                ),
+                                alignment: Alignment.center,
+                                child: Icon(
+                                  skillSemanticIcon(
+                                    item.slug,
+                                    item.name,
+                                    item.description,
+                                  ),
+                                  size: 17,
+                                  color: widget.installed
+                                      ? c.done
+                                      : c.textSecondary,
                                 ),
                               ),
-                          ],
-                        ),
-                      ),
-                      if (item.installs > 0 || item.stars > 0) ...[
-                        const SizedBox(width: 8),
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (item.installs > 0) ...[
-                              Icon(
-                                Icons.download_outlined,
-                                size: 13,
-                                color: c.textTertiary,
-                              ),
-                              const SizedBox(width: 3),
-                              Text(
-                                formatCompactInt(item.installs),
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: c.textSecondary,
-                                  fontFeatures: kTabularFigures,
+                              const SizedBox(width: 11),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      item.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w600,
+                                        color: c.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      provenance,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: qingyaMonoStyle(
+                                        size: 11.5,
+                                        color: c.textTertiary,
+                                        tabular: false,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                            ],
-                            if (item.installs > 0 && item.stars > 0)
                               const SizedBox(width: 10),
-                            if (item.stars > 0) ...[
-                              Icon(
-                                Icons.star_outline_rounded,
-                                size: 13.5,
-                                color: c.textTertiary,
-                              ),
-                              const SizedBox(width: 2),
-                              Text(
-                                formatCompactInt(item.stars),
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: c.textSecondary,
-                                  fontFeatures: kTabularFigures,
+                              if (widget.installed)
+                                McpTagPill(
+                                  label: '已安装',
+                                  color: c.done,
+                                  background: c.doneSoft,
+                                  icon: Icons.check_rounded,
+                                )
+                              else
+                                McpSoftActionButton(
+                                  label: '预检安装',
+                                  compact: true,
+                                  onTap: widget.onPreviewInstall,
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 11),
+                          Text(
+                            hasDesc ? item.description.trim() : fallbackDesc,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              height: 1.48,
+                              color: hasDesc ? c.textSecondary : c.textTertiary,
+                            ),
+                          ),
+                          if (widget.expandHeight) const Spacer(),
+                          const SizedBox(height: 11),
+                          const QingyaDashedDivider(),
+                          const SizedBox(height: 9),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    McpTagPill(
+                                      label: item.market == kSkillMarketClawHub
+                                          ? 'ClawHub'
+                                          : item.market,
+                                      color: c.textTertiary,
+                                      background: c.surfaceSubtle,
+                                    ),
+                                    for (final tag in item.tags.take(2))
+                                      McpTagPill(
+                                        label: tag,
+                                        color: c.textTertiary,
+                                        background: c.surfaceSubtle.withValues(
+                                          alpha: 0.6,
+                                        ),
+                                      ),
+                                  ],
                                 ),
                               ),
+                              if (item.installs > 0 || item.stars > 0) ...[
+                                const SizedBox(width: 8),
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (item.installs > 0) ...[
+                                      Icon(
+                                        Icons.download_outlined,
+                                        size: 13,
+                                        color: c.textTertiary,
+                                      ),
+                                      const SizedBox(width: 3),
+                                      Text(
+                                        formatCompactInt(item.installs),
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: c.textSecondary,
+                                          fontFeatures: kTabularFigures,
+                                        ),
+                                      ),
+                                    ],
+                                    if (item.installs > 0 && item.stars > 0)
+                                      const SizedBox(width: 10),
+                                    if (item.stars > 0) ...[
+                                      Icon(
+                                        Icons.star_outline_rounded,
+                                        size: 13.5,
+                                        color: c.textTertiary,
+                                      ),
+                                      const SizedBox(width: 2),
+                                      Text(
+                                        formatCompactInt(item.stars),
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: c.textSecondary,
+                                          fontFeatures: kTabularFigures,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ],
                             ],
-                          ],
-                        ),
-                      ],
-                    ],
-                  ),
+                          ),
+                        ],
+                      ),
+                    );
+                    return widget.expandHeight ? Expanded(child: inner) : inner;
+                  }(),
                 ],
               ),
             ),
           ),
-        ),
       ),
     ),
     );

@@ -443,6 +443,22 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
           ? '命中 ${formatTokens(sum.cacheHitTokens, empty: '0')} · 省 ${formatCacheSavedUsd(sum.cacheSavedUsd)}'
           : formatTokens(sum.cacheHitTokens, empty: '0');
 
+      final double? ttftGauge =
+          wide && sum.avgTtftMs != null && sum.avgTtftMs! > 0
+              ? (sum.avgTtftMs! / 5000.0).clamp(0.04, 1.0)
+              : null;
+      final double? avgTpsGauge = wide && sum.avgTps != null && sum.avgTps! > 0
+          ? (sum.avgTps! / 200.0).clamp(0.04, 1.0)
+          : null;
+      final double? peakTpsGauge =
+          wide && sum.peakTps != null && sum.peakTps! > 0
+              ? (sum.peakTps! / 280.0).clamp(0.04, 1.0)
+              : null;
+      final double? cacheGauge =
+          wide && sum.cacheHitRate != null && sum.cacheHitRate! > 0
+              ? sum.cacheHitRate!.clamp(0.04, 1.0)
+              : null;
+
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -463,7 +479,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
               MetricStripItem(
                 label: '估算费用',
                 value: formatUsd(sum.estimatedCostUsd, priced: sum.priced),
-                accent: c.agentOpencode,
+                accent: c.agentClaude,
                 badge: sum.priced ? null : '部分未定价',
               ),
               MetricStripItem(
@@ -487,6 +503,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                     ? 'P50 ${formatTtftMs(sum.p50TtftMs)}'
                     : null,
                 tooltip: ttftSub,
+                gaugeProgress: ttftGauge,
               ),
               CompactPerfItem(
                 label: '平均速度',
@@ -494,6 +511,8 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                 accent: c.tpsColor(sum.avgTps),
                 valueColor: c.tpsColor(sum.avgTps),
                 tooltip: tpsSub,
+                gaugeProgress: avgTpsGauge,
+                gaugeReversed: true,
               ),
               CompactPerfItem(
                 label: '峰值速度',
@@ -503,17 +522,21 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                 tooltip: sum.peakTps != null && sum.peakTps! > 0
                     ? '持续流式峰值'
                     : null,
+                gaugeProgress: peakTpsGauge,
+                gaugeReversed: true,
               ),
               CompactPerfItem(
                 label: '缓存节省',
                 value: formatCacheSavedUsd(sum.cacheSavedUsd),
-                accent: c.agentOpencode,
+                accent: c.done,
                 hint: sum.cacheHitTokens > 0
                     ? '命中 ${formatTokens(sum.cacheHitTokens, empty: '0')}'
                     : null,
                 tooltip: sum.cacheHitTokens > 0
                     ? '命中 ${formatTokens(sum.cacheHitTokens, empty: '0')}'
                     : null,
+                gaugeProgress: cacheGauge,
+                gaugeReversed: true,
               ),
             ],
           ),
@@ -581,16 +604,22 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                   children: [
                     Expanded(
                       child: SizedBox(
-                        height: 42,
+                        height: 38,
                         child: TextField(
                           controller: _searchCtrl,
                           onChanged: _onSearchChanged,
-                          style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+                          style: TextStyle(fontSize: 13, color: c.textPrimary),
                           decoration: InputDecoration(
                             hintText: '搜索模型、会话或设备',
+                            hintStyle: TextStyle(
+                              fontSize: 13,
+                              color: c.textTertiary,
+                            ),
+                            filled: true,
+                            fillColor: c.card,
                             prefixIcon: Icon(
                               Icons.search_rounded,
-                              size: 18,
+                              size: 17,
                               color: c.textTertiary,
                             ),
                             suffixIcon: _searchCtrl.text.isEmpty
@@ -603,22 +632,70 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                                     },
                                     icon: Icon(
                                       Icons.close_rounded,
-                                      size: 16,
+                                      size: 15,
                                       color: c.textTertiary,
                                     ),
                                   ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius:
+                                  BorderRadius.circular(QingyaRadius.md),
+                              borderSide: BorderSide(color: c.hairline),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius:
+                                  BorderRadius.circular(QingyaRadius.md),
+                              borderSide: BorderSide(
+                                color: c.primary.withValues(alpha: 0.72),
+                                width: 1.2,
+                              ),
+                            ),
                             contentPadding: const EdgeInsets.symmetric(
                               horizontal: 12,
-                              vertical: 10,
+                              vertical: 8,
                             ),
                           ),
                         ),
                       ),
                     ),
+                    if (wide &&
+                        state.initialized &&
+                        wsConnected &&
+                        q.range != UsageEventsRange.custom) ...[
+                      const SizedBox(width: 12),
+                      Container(
+                        height: 38,
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
+                        decoration: BoxDecoration(
+                          color: c.card,
+                          borderRadius: BorderRadius.circular(QingyaRadius.md),
+                          border: Border.all(color: c.hairline),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            QingyaBreathingDot(
+                              color: c.done,
+                              size: 6.5,
+                              breathing: true,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              '实时同步',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: c.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                     if (q.activeFilterCount > 0 || q.hasCustomDate) ...[
                       const SizedBox(width: 8),
-                      TextButton(
-                        onPressed: () {
+                      InkWell(
+                        borderRadius: BorderRadius.circular(QingyaRadius.md),
+                        onTap: () {
                           _searchCtrl.clear();
                           setState(() {});
                           unawaited(
@@ -627,7 +704,36 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                                 .resetFilters(),
                           );
                         },
-                        child: const Text('重置'),
+                        child: Container(
+                          height: 38,
+                          padding: const EdgeInsets.symmetric(horizontal: 11),
+                          decoration: BoxDecoration(
+                            color: c.surfaceSubtle,
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.md),
+                            border: Border.all(color: c.hairline),
+                          ),
+                          alignment: Alignment.center,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.close_rounded,
+                                size: 13.5,
+                                color: c.textSecondary,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                '重置',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                  color: c.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     ],
                   ],
@@ -635,41 +741,37 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                 if (hasAnyChip) ...[
                   const SizedBox(height: 10),
                   Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
+                    spacing: 7,
+                    runSpacing: 7,
                     children: [
                       if (q.sessionId.isNotEmpty)
-                        InputChip(
-                          label: Text(
-                            q.sessionLabel.isNotEmpty
-                                ? q.sessionLabel
-                                : q.sessionId,
-                          ),
-                          onDeleted: () => _apply(q.copyWith(clearSession: true)),
+                        _QingyaFilterPill(
+                          label: q.sessionLabel.isNotEmpty
+                              ? q.sessionLabel
+                              : q.sessionId,
+                          onRemove: () => _apply(q.copyWith(clearSession: true)),
                         ),
                       if (machineValue.isNotEmpty)
-                        InputChip(
-                          label: Text(
-                            machines
-                                .firstWhere((e) => e.machineId == machineValue)
-                                .machineName,
-                          ),
-                          onDeleted: () => _apply(q.copyWith(machineId: '')),
+                        _QingyaFilterPill(
+                          label: machines
+                              .firstWhere((e) => e.machineId == machineValue)
+                              .machineName,
+                          onRemove: () => _apply(q.copyWith(machineId: '')),
                         ),
                       if (agentValue.isNotEmpty)
-                        InputChip(
-                          label: Text(agentDisplayName(agentValue)),
-                          onDeleted: () => _apply(q.copyWith(agent: '')),
+                        _QingyaFilterPill(
+                          label: agentDisplayName(agentValue),
+                          onRemove: () => _apply(q.copyWith(agent: '')),
                         ),
                       if (modelValue.isNotEmpty)
-                        InputChip(
-                          label: Text(modelValue),
-                          onDeleted: () => _apply(q.copyWith(model: '')),
+                        _QingyaFilterPill(
+                          label: modelValue,
+                          onRemove: () => _apply(q.copyWith(model: '')),
                         ),
                       if (q.hasCustomDate)
-                        InputChip(
-                          label: Text(q.customDateLabel ?? '自定义日期'),
-                          onDeleted: () => _apply(
+                        _QingyaFilterPill(
+                          label: q.customDateLabel ?? '自定义日期',
+                          onRemove: () => _apply(
                             q.copyWith(
                               range: UsageEventsRange.day1,
                               clearCustomDate: true,
@@ -697,13 +799,10 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                         if (wsConnected &&
                             q.range != UsageEventsRange.custom) ...[
                           const SizedBox(width: 8),
-                          Container(
-                            width: 6,
-                            height: 6,
-                            decoration: BoxDecoration(
-                              color: c.done,
-                              shape: BoxShape.circle,
-                            ),
+                          QingyaBreathingDot(
+                            color: c.done,
+                            size: 6,
+                            breathing: true,
                           ),
                           const SizedBox(width: 5),
                           Text(
@@ -822,14 +921,16 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                   slivers: [
                     SliverToBoxAdapter(
                       child: Container(
-                        height: 40,
+                        height: 38,
                         padding: const EdgeInsets.symmetric(horizontal: 16),
                         decoration: BoxDecoration(
-                          color: c.surfaceSubtle.withValues(alpha: 0.55),
+                          color: c.surfaceSubtle.withValues(alpha: 0.42),
                           borderRadius: const BorderRadius.vertical(
                             top: Radius.circular(QingyaRadius.md - 1),
                           ),
-                          border: Border(bottom: BorderSide(color: c.divider)),
+                          border: Border(
+                            bottom: BorderSide(color: c.hairline, width: 0.8),
+                          ),
                         ),
                         child: Row(
                           children: [
@@ -944,7 +1045,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            Divider(height: 1, color: c.divider),
+                            const QingyaDashedDivider(horizontalIndent: 16),
                             row,
                           ],
                         );
@@ -1760,6 +1861,8 @@ class _CompactRecordCard extends StatelessWidget {
                     ),
                   ],
                   const SizedBox(height: 9),
+                  const QingyaDashedDivider(),
+                  const SizedBox(height: 8),
                   LayoutBuilder(
                     builder: (context, constraints) {
                       const gap = 10.0;
@@ -2331,47 +2434,108 @@ class _DetailKVRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      decoration: isLast
-          ? null
-          : BoxDecoration(border: Border(bottom: BorderSide(color: c.divider))),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 82,
-            child: Text(
-              label,
-              style: TextStyle(fontSize: 12, color: c.textTertiary),
-            ),
-          ),
-          Expanded(
-            child: SelectableText(
-              value,
-              textAlign: TextAlign.end,
-              style: qingyaMonoStyle(
-                size: 11.5,
-                color: c.textSecondary,
-                tabular: false,
-              ),
-            ),
-          ),
-          if (onCopy != null) ...[
-            const SizedBox(width: 6),
-            InkWell(
-              borderRadius: BorderRadius.circular(QingyaRadius.xs),
-              onTap: onCopy,
-              child: Padding(
-                padding: const EdgeInsets.all(4),
-                child: Icon(
-                  Icons.copy_rounded,
-                  size: 13.5,
-                  color: c.textTertiary,
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 82,
+                child: Text(
+                  label,
+                  style: TextStyle(fontSize: 12, color: c.textTertiary),
                 ),
               ),
+              Expanded(
+                child: SelectableText(
+                  value,
+                  textAlign: TextAlign.end,
+                  style: qingyaMonoStyle(
+                    size: 11.5,
+                    color: c.textSecondary,
+                    tabular: false,
+                  ),
+                ),
+              ),
+              if (onCopy != null) ...[
+                const SizedBox(width: 6),
+                InkWell(
+                  borderRadius: BorderRadius.circular(QingyaRadius.xs),
+                  onTap: onCopy,
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: Icon(
+                      Icons.copy_rounded,
+                      size: 13.5,
+                      color: c.textTertiary,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        if (!isLast) const QingyaDashedDivider(),
+      ],
+    );
+  }
+}
+
+/// 轻芽柔色筛选胶囊：替代厚重默认 Material InputChip，清晰可一键清除。
+class _QingyaFilterPill extends StatelessWidget {
+  const _QingyaFilterPill({
+    required this.label,
+    required this.onRemove,
+  });
+
+  final String label;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(10, 4, 6, 4),
+      decoration: BoxDecoration(
+        color: c.primarySoft.withValues(alpha: c.isDark ? 0.45 : 0.72),
+        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+        border: Border.all(
+          color: c.primary.withValues(alpha: c.isDark ? 0.34 : 0.22),
+          width: 0.7,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 180),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
+                color: c.primary,
+              ),
             ),
-          ],
+          ),
+          const SizedBox(width: 4),
+          InkWell(
+            borderRadius: BorderRadius.circular(QingyaRadius.pill),
+            onTap: onRemove,
+            child: Padding(
+              padding: const EdgeInsets.all(2),
+              child: Icon(
+                Icons.close_rounded,
+                size: 13,
+                color: c.primary.withValues(alpha: 0.85),
+              ),
+            ),
+          ),
         ],
       ),
     );

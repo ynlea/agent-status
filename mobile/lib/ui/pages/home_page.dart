@@ -325,7 +325,7 @@ class _HomePageState extends ConsumerState<HomePage> {
                 ),
           deltaText: costDelta?.text,
           deltaTrend: costDelta?.trend ?? 0,
-          accent: c.agentOpencode,
+          accent: usageTrendMetricColor(c, UsageTrendMetric.cost),
           subtext: todayMetrics == null
               ? '按今日小时曲线'
               : '${formatCompactInt(todayMetrics.eventCount)} 次调用',
@@ -338,7 +338,9 @@ class _HomePageState extends ConsumerState<HomePage> {
           id: 'sessions',
           label: '当前活跃',
           value: '${activeSessions.length}',
-          accent: confirmCount > 0 ? c.confirm : c.working,
+          accent: confirmCount > 0
+              ? c.confirm
+              : (workingCount > 0 ? c.working : c.done),
           badge: confirmCount > 0
               ? '$confirmCount 待确认'
               : (workingCount > 0 ? '$workingCount 进行中' : null),
@@ -389,11 +391,48 @@ class _HomePageState extends ConsumerState<HomePage> {
         );
       }
       final shown = sortedAgentGroups.take(maxItems).toList();
+      final ribbonSegments = <({Color color, int weight})>[
+        for (final g in shown)
+          if (g.metrics.realUsage > 0)
+            (
+              color: c.agentColor(g.key),
+              weight: (g.metrics.realUsage * 1000 / totalAgentUsage)
+                  .round()
+                  .clamp(24, 1000),
+            ),
+      ];
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (ribbonSegments.length >= 2) ...[
+            SizedBox(
+              height: 6,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < ribbonSegments.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 2.5),
+                    Expanded(
+                      flex: ribbonSegments[i].weight,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: ribbonSegments[i].color.withValues(
+                                alpha: c.isDark ? 0.88 : 0.84,
+                              ),
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            const QingyaDashedDivider(),
+            const SizedBox(height: 8),
+          ],
           for (var i = 0; i < shown.length; i++) ...[
-            if (i > 0) const SizedBox(height: 8),
+            if (i > 0) const SizedBox(height: 6),
             Builder(
               builder: (_) {
                 final g = shown[i];
@@ -405,87 +444,103 @@ class _HomePageState extends ConsumerState<HomePage> {
                   color: Colors.transparent,
                   child: InkWell(
                     borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                    hoverColor: c.surfaceSubtle.withValues(alpha: 0.7),
+                    hoverColor: c.surfaceSubtle.withValues(alpha: 0.72),
                     onTap: () => navigateToFilteredHistory(
                       context,
                       ref,
                       agent: g.key,
                       range: SessionHistoryRange.today,
                     ),
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final barW = (constraints.maxWidth * ratio)
-                            .clamp(10.0, constraints.maxWidth);
-                        return Stack(
-                          alignment: Alignment.centerLeft,
-                          children: [
-                            AnimatedContainer(
-                              duration: QingyaMotion.duration(
-                                context,
-                                QingyaMotion.progress,
-                              ),
-                              curve: QingyaMotion.enterCurve,
-                              width: barW,
-                              height: 36,
-                              decoration: BoxDecoration(
-                                color: color.withValues(
-                                  alpha: c.isDark ? 0.16 : 0.10,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 4,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            children: [
+                              AgentIcon(agent: g.key, size: 15),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  agentDisplayName(g.key),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: c.textPrimary,
+                                  ),
                                 ),
-                                borderRadius:
-                                    BorderRadius.circular(QingyaRadius.sm),
                               ),
-                            ),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 11,
-                                vertical: 8,
+                              Text(
+                                formatTokens(
+                                  g.metrics.realUsage,
+                                  empty: '0',
+                                ),
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.textPrimary,
+                                  fontFeatures: kTabularFigures,
+                                ),
                               ),
-                              child: Row(
-                                children: [
-                                  AgentIcon(agent: g.key, size: 16),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      agentDisplayName(g.key),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w500,
-                                        color: c.textPrimary,
-                                      ),
+                              SizedBox(
+                                width: 40,
+                                child: Text(
+                                  '${(share * 100).toStringAsFixed(0)}%',
+                                  textAlign: TextAlign.right,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: c.textTertiary,
+                                    fontFeatures: kTabularFigures,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          LayoutBuilder(
+                            builder: (context, constraints) {
+                              final barW = (constraints.maxWidth * ratio)
+                                  .clamp(8.0, constraints.maxWidth)
+                                  .toDouble();
+                              return Container(
+                                height: 3.5,
+                                decoration: BoxDecoration(
+                                  color: c.surfaceSubtle,
+                                  borderRadius:
+                                      BorderRadius.circular(QingyaRadius.pill),
+                                ),
+                                alignment: Alignment.centerLeft,
+                                child: AnimatedContainer(
+                                  duration: QingyaMotion.duration(
+                                    context,
+                                    QingyaMotion.progress,
+                                  ),
+                                  curve: QingyaMotion.enterCurve,
+                                  width: barW,
+                                  height: 3.5,
+                                  decoration: BoxDecoration(
+                                    gradient: LinearGradient(
+                                      colors: [
+                                        color.withValues(alpha: 0.72),
+                                        color,
+                                      ],
+                                    ),
+                                    borderRadius: BorderRadius.circular(
+                                      QingyaRadius.pill,
                                     ),
                                   ),
-                                  Text(
-                                    formatTokens(
-                                      g.metrics.realUsage,
-                                      empty: '0',
-                                    ),
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                      color: c.textPrimary,
-                                      fontFeatures: kTabularFigures,
-                                    ),
-                                  ),
-                                  SizedBox(
-                                    width: 44,
-                                    child: Text(
-                                      '${(share * 100).toStringAsFixed(0)}%',
-                                      textAlign: TextAlign.right,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: c.textTertiary,
-                                        fontFeatures: kTabularFigures,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        );
-                      },
+                                ),
+                              );
+                            },
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 );
@@ -602,53 +657,98 @@ class _HomePageState extends ConsumerState<HomePage> {
                   key: const ValueKey('home-content'),
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-        // 条件提醒条：仅存在待确认会话时出现
+        // 条件提醒条：仅存在待确认会话时出现（轻芽精密仪表条样式）
         if (confirmCount > 0) ...[
           QingyaTapScale(
             onTap: () => _openSession(context, confirmSessions.first),
             child: Container(
               decoration: BoxDecoration(
-                color: c.confirmSoft,
+                color: Color.lerp(c.card, c.confirm, c.isDark ? 0.10 : 0.045),
                 borderRadius: BorderRadius.circular(QingyaRadius.md),
                 border: Border.all(
-                  color: c.confirm.withValues(alpha: 0.25),
+                  color: c.confirm.withValues(alpha: c.isDark ? 0.36 : 0.24),
                 ),
+                boxShadow: c.cardShadow,
               ),
+              clipBehavior: Clip.antiAlias,
               child: Material(
                 color: Colors.transparent,
                 child: InkWell(
-                  borderRadius: BorderRadius.circular(QingyaRadius.md),
+                  hoverColor: c.confirmSoft.withValues(alpha: 0.45),
                   onTap: () => _openSession(context, confirmSessions.first),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 12,
-                    ),
+                  child: IntrinsicHeight(
                     child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        QingyaBreathingDot(
-                          color: c.confirm,
-                          size: 8,
-                          breathing: true,
-                        ),
-                        const SizedBox(width: 10),
+                        Container(width: 3, color: c.confirm),
                         Expanded(
-                          child: Text(
-                            '$confirmCount 个待确认 · ${confirmSessions.first.title}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: c.confirm,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 13,
+                              vertical: 11,
+                            ),
+                            child: Row(
+                              children: [
+                                QingyaBreathingDot(
+                                  color: c.confirm,
+                                  size: 7.5,
+                                  breathing: true,
+                                ),
+                                const SizedBox(width: 9),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: c.confirmSoft,
+                                    borderRadius: BorderRadius.circular(
+                                      QingyaRadius.pill,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    '$confirmCount 待确认',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: c.confirm,
+                                      fontFeatures: kTabularFigures,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 9),
+                                Expanded(
+                                  child: Text(
+                                    confirmSessions.first.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: c.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                                if (wide) ...[
+                                  const SizedBox(width: 10),
+                                  Text(
+                                    '立即处理',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.confirm,
+                                    ),
+                                  ),
+                                ],
+                                const SizedBox(width: 4),
+                                Icon(
+                                  Icons.chevron_right_rounded,
+                                  size: 17,
+                                  color: c.confirm,
+                                ),
+                              ],
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Icon(
-                          Icons.chevron_right_rounded,
-                          size: 18,
-                          color: c.confirm,
                         ),
                       ],
                     ),

@@ -420,6 +420,11 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                     ),
                     children: [
                       if (splitDesktop) ...[
+                        _GreenhousePulseBar(
+                          garden: garden,
+                          live: live,
+                        ),
+                        const SizedBox(height: 12),
                         IntrinsicHeight(
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -777,14 +782,23 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                 ),
             ],
           ),
-          const SizedBox(height: 7),
+          const SizedBox(height: 8),
           GestureDetector(
             onTap: _triggerPlantBounce,
             behavior: HitTestBehavior.opaque,
             child: AnimatedSwitcher(
               duration: QingyaMotion.duration(context, QingyaMotion.standard),
-              child: Align(
+              child: Container(
                 key: ValueKey(whisper),
+                padding: const EdgeInsets.only(left: 10, top: 1, bottom: 1),
+                decoration: BoxDecoration(
+                  border: Border(
+                    left: BorderSide(
+                      color: accent.withValues(alpha: c.isDark ? 0.55 : 0.45),
+                      width: 2,
+                    ),
+                  ),
+                ),
                 alignment: Alignment.centerLeft,
                 child: Text(
                   whisper,
@@ -927,20 +941,37 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
               ],
             ),
             const SizedBox(height: 7),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(QingyaRadius.pill),
+            Container(
+              height: 5.5,
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle,
+                borderRadius: BorderRadius.circular(QingyaRadius.pill),
+              ),
+              alignment: Alignment.centerLeft,
               child: TweenAnimationBuilder<double>(
                 tween: Tween<double>(
                   end: (effectiveScore / 260.0).clamp(0.0, 1.0),
                 ),
                 duration: const Duration(milliseconds: 320),
                 curve: Curves.easeOutCubic,
-                builder: (context, val, _) => LinearProgressIndicator(
-                  value: val,
-                  minHeight: 5,
-                  color: c.done,
-                  backgroundColor: c.surfaceSubtle,
-                ),
+                builder: (context, val, _) => val <= 0.005
+                    ? const SizedBox.shrink()
+                    : FractionallySizedBox(
+                        widthFactor: val.clamp(0.03, 1.0),
+                        child: Container(
+                          height: 5.5,
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: [
+                                c.done.withValues(alpha: 0.72),
+                                c.done,
+                              ],
+                            ),
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.pill),
+                          ),
+                        ),
+                      ),
               ),
             ),
             const SizedBox(height: 12),
@@ -984,20 +1015,74 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
             ],
           ),
           const SizedBox(height: 7),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(QingyaRadius.pill),
-            child: TweenAnimationBuilder<double>(
-              tween: Tween<double>(end: pityRatio),
-              duration: const Duration(milliseconds: 320),
-              curve: Curves.easeOutCubic,
-              builder: (context, val, _) => LinearProgressIndicator(
-                value: val,
-                minHeight: 5,
-                color: c.working,
-                backgroundColor: c.surfaceSubtle,
+          if (pityTarget <= 12)
+            SizedBox(
+              height: 6,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var step = 0; step < pityTarget; step++) ...[
+                    if (step > 0) const SizedBox(width: 3),
+                    Expanded(
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 240),
+                        decoration: BoxDecoration(
+                          color: step < pityCount
+                              ? Color.lerp(
+                                  c.working.withValues(alpha: 0.72),
+                                  c.working,
+                                  (step + 1) / pityTarget,
+                                )
+                              : (step == pityTarget - 1
+                                  ? c.workingSoft
+                                  : c.surfaceSubtle),
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.pill),
+                          border: step == pityTarget - 1 && step >= pityCount
+                              ? Border.all(
+                                  color: c.working.withValues(alpha: 0.42),
+                                  width: 0.8,
+                                )
+                              : null,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            )
+          else
+            Container(
+              height: 5.5,
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle,
+                borderRadius: BorderRadius.circular(QingyaRadius.pill),
+              ),
+              alignment: Alignment.centerLeft,
+              child: TweenAnimationBuilder<double>(
+                tween: Tween<double>(end: pityRatio),
+                duration: const Duration(milliseconds: 320),
+                curve: Curves.easeOutCubic,
+                builder: (context, val, _) => val <= 0.005
+                    ? const SizedBox.shrink()
+                    : FractionallySizedBox(
+                        widthFactor: val.clamp(0.03, 1.0),
+                        child: Container(
+                          height: 5.5,
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: [
+                                c.working.withValues(alpha: 0.72),
+                                c.working,
+                              ],
+                            ),
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.pill),
+                          ),
+                        ),
+                      ),
               ),
             ),
-          ),
         ],
       );
     }
@@ -1006,63 +1091,80 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
     final compactMobile = cardW < 420;
 
     return DashboardCard(
-      padding: const EdgeInsets.all(18),
+      padding: EdgeInsets.zero,
+      backgroundColor: Color.lerp(c.card, accent, c.isDark ? 0.045 : 0.018),
+      borderColor: canDrawNow
+          ? c.working.withValues(alpha: c.isDark ? 0.34 : 0.25)
+          : null,
       expandChild: stretchHeight,
-      child: compactMobile
-          ? Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    buildPedestal(104, 124),
-                    const SizedBox(width: 14),
-                    Expanded(child: buildHeaderAndPoem(compact: true)),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                buildActionRow(),
-                const SizedBox(height: 14),
-                Divider(height: 1, color: c.divider),
-                const SizedBox(height: 13),
-                buildFlatProgressSection(),
-              ],
-            )
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisAlignment: stretchHeight
-                  ? MainAxisAlignment.spaceBetween
-                  : MainAxisAlignment.start,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    buildPedestal(144, 166),
-                    const SizedBox(width: 18),
-                    Expanded(
-                      child: Column(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: stretchHeight ? MainAxisSize.max : MainAxisSize.min,
+        children: [
+          SizedBox(
+            height: 2,
+            child: ColoredBox(color: accent.withValues(alpha: 0.78)),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(18),
+            child: compactMobile
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          buildHeaderAndPoem(compact: false),
-                          const SizedBox(height: 12),
-                          buildActionRow(),
+                          buildPedestal(104, 124),
+                          const SizedBox(width: 14),
+                          Expanded(child: buildHeaderAndPoem(compact: true)),
                         ],
                       ),
-                    ),
-                  ],
-                ),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const SizedBox(height: 16),
-                    Divider(height: 1, color: c.divider),
-                    const SizedBox(height: 14),
-                    buildFlatProgressSection(),
-                  ],
-                ),
-              ],
-            ),
+                      const SizedBox(height: 12),
+                      buildActionRow(),
+                      const SizedBox(height: 14),
+                      const QingyaDashedDivider(),
+                      const SizedBox(height: 13),
+                      buildFlatProgressSection(),
+                    ],
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisAlignment: stretchHeight
+                        ? MainAxisAlignment.spaceBetween
+                        : MainAxisAlignment.start,
+                    children: [
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          buildPedestal(144, 166),
+                          const SizedBox(width: 18),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                buildHeaderAndPoem(compact: false),
+                                const SizedBox(height: 12),
+                                buildActionRow(),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const SizedBox(height: 16),
+                          const QingyaDashedDivider(),
+                          const SizedBox(height: 14),
+                          buildFlatProgressSection(),
+                        ],
+                      ),
+                    ],
+                  ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -1354,6 +1456,16 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                   color: c.textPrimary,
                 ),
               ),
+              const Spacer(),
+              if (shelf.isNotEmpty)
+                Text(
+                  '${shelf.length} 株陈列',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: c.textTertiary,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
             ],
           ),
           const SizedBox(height: 12),
@@ -1380,6 +1492,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
         label: '累计绽放',
         value: '${summary.totalBlooms} 朵',
         sub: null,
+        accent: c.done,
       ),
       (
         label: '连续活跃',
@@ -1387,6 +1500,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
         sub: summary.longestStreak > summary.currentStreak
             ? '最长 ${summary.longestStreak} 天'
             : null,
+        accent: c.working,
       ),
       (
         label: '单日最高',
@@ -1394,11 +1508,13 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
         sub: summary.bestDay.length >= 10
             ? summary.bestDay.substring(5)
             : null,
+        accent: c.primary,
       ),
       (
         label: '活跃天数',
         value: '${summary.totalActiveDays} 天',
         sub: null,
+        accent: c.textTertiary,
       ),
     ];
 
@@ -1413,12 +1529,18 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
               child: Row(
                 children: [
                   for (var i = 0; i < cells.length; i++) ...[
-                    if (i > 0) Container(width: 1, color: c.divider),
+                    if (i > 0)
+                      Container(
+                        width: 1,
+                        margin: const EdgeInsets.symmetric(vertical: 4),
+                        color: c.divider.withValues(alpha: 0.72),
+                      ),
                     Expanded(
                       child: _StatTile(
                         label: cells[i].label,
                         value: cells[i].value,
                         sub: cells[i].sub,
+                        accent: cells[i].accent,
                       ),
                     ),
                   ],
@@ -1436,22 +1558,28 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                           label: cells[0].label,
                           value: cells[0].value,
                           sub: cells[0].sub,
+                          accent: cells[0].accent,
                         ),
                       ),
-                      Container(width: 1, color: c.divider),
+                      Container(
+                        width: 1,
+                        margin: const EdgeInsets.symmetric(vertical: 4),
+                        color: c.divider.withValues(alpha: 0.72),
+                      ),
                       Expanded(
                         child: _StatTile(
                           label: cells[1].label,
                           value: cells[1].value,
                           sub: cells[1].sub,
+                          accent: cells[1].accent,
                         ),
                       ),
                     ],
                   ),
                 ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  child: Divider(height: 1, color: c.divider),
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 10),
+                  child: QingyaDashedDivider(),
                 ),
                 IntrinsicHeight(
                   child: Row(
@@ -1461,14 +1589,20 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                           label: cells[2].label,
                           value: cells[2].value,
                           sub: cells[2].sub,
+                          accent: cells[2].accent,
                         ),
                       ),
-                      Container(width: 1, color: c.divider),
+                      Container(
+                        width: 1,
+                        margin: const EdgeInsets.symmetric(vertical: 4),
+                        color: c.divider.withValues(alpha: 0.72),
+                      ),
                       Expanded(
                         child: _StatTile(
                           label: cells[3].label,
                           value: cells[3].value,
                           sub: cells[3].sub,
+                          accent: cells[3].accent,
                         ),
                       ),
                     ],
@@ -1478,7 +1612,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
             ),
           if (summary.nextLevelBlooms > 0) ...[
             const SizedBox(height: 13),
-            Divider(height: 1, color: c.divider),
+            const QingyaDashedDivider(),
             const SizedBox(height: 11),
             Wrap(
               alignment: WrapAlignment.spaceBetween,
@@ -1501,12 +1635,29 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                 ),
               ],
             ),
-            const SizedBox(height: 6),
-            QingyaProgressBar(
-              value: summary.treeProgress,
-              height: 4,
-              color: c.primary,
-              trackColor: c.surfaceSubtle,
+            const SizedBox(height: 7),
+            Container(
+              height: 4.5,
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle,
+                borderRadius: BorderRadius.circular(QingyaRadius.pill),
+              ),
+              alignment: Alignment.centerLeft,
+              child: summary.treeProgress <= 0
+                  ? null
+                  : FractionallySizedBox(
+                      widthFactor: summary.treeProgress.clamp(0.04, 1.0),
+                      child: Container(
+                        height: 4.5,
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            colors: [c.done, c.primary],
+                          ),
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.pill),
+                        ),
+                      ),
+                    ),
             ),
           ],
         ],
@@ -1585,10 +1736,20 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
               borderRadius: BorderRadius.circular(QingyaRadius.sm),
               border: isToday
                   ? Border.all(
-                      color: c.primary.withValues(alpha: 0.75),
-                      width: 1.2,
+                      color: c.primary.withValues(alpha: 0.78),
+                      width: 1.25,
                     )
-                  : null,
+                  : (isBloom
+                      ? Border.all(
+                          color: c.done.withValues(alpha: c.isDark ? 0.24 : 0.16),
+                          width: 0.75,
+                        )
+                      : (isDrawPending
+                          ? Border.all(
+                              color: c.working.withValues(alpha: 0.32),
+                              width: 0.85,
+                            )
+                          : null)),
             ),
             child: hasActivity
                 ? Column(
@@ -1749,6 +1910,8 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
             ],
           ),
           const SizedBox(height: 10),
+          const QingyaDashedDivider(),
+          const SizedBox(height: 8),
           Row(
             children: [
               for (final w in weekLabels)
@@ -1885,78 +2048,117 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
         final v = item.variety;
         final rarityColor = _rarityColor(c, v.rarity);
         return DashboardCard(
-          padding: const EdgeInsets.all(14),
+          padding: EdgeInsets.zero,
+          borderColor: item.unlocked
+              ? rarityColor.withValues(alpha: c.isDark ? 0.26 : 0.18)
+              : null,
           expandChild: true,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(
-                children: [
-                  _SmallTagPill(
-                    text: v.rarity.labelZh,
-                    color: item.unlocked ? rarityColor : c.textTertiary,
-                    softColor: (item.unlocked ? rarityColor : c.textTertiary)
-                        .withValues(alpha: 0.12),
+              if (item.unlocked)
+                SizedBox(
+                  height: 2,
+                  child: ColoredBox(
+                    color: rarityColor.withValues(alpha: 0.78),
                   ),
-                  const Spacer(),
-                  if (item.unlocked)
-                    Text(
-                      '×${item.count}',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        color: c.textTertiary,
-                        fontFeatures: kTabularFigures,
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Center(
-                child: QingyaPlantArt(
-                  stage: SproutStage.bloom,
-                  variety: v,
-                  mood: item.unlocked ? SproutMood.done : SproutMood.offline,
-                  size: 64,
-                  locked: !item.unlocked,
                 ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                v.labelZh,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
-                  color: item.unlocked ? c.textPrimary : c.textTertiary,
-                ),
-              ),
-              const SizedBox(height: 4),
               Expanded(
-                child: Text(
-                  item.unlocked ? v.poemZh : v.conditionZh,
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 11,
-                    height: 1.38,
-                    color: c.textTertiary,
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          _SmallTagPill(
+                            text: v.rarity.labelZh,
+                            color: item.unlocked ? rarityColor : c.textTertiary,
+                            softColor:
+                                (item.unlocked ? rarityColor : c.textTertiary)
+                                    .withValues(alpha: 0.12),
+                          ),
+                          const Spacer(),
+                          if (item.unlocked)
+                            Text(
+                              '×${item.count}',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: c.textTertiary,
+                                fontFeatures: kTabularFigures,
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Center(
+                        child: Container(
+                          width: 72,
+                          height: 72,
+                          decoration: item.unlocked
+                              ? BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: rarityColor.withValues(
+                                    alpha: c.isDark ? 0.10 : 0.06,
+                                  ),
+                                )
+                              : null,
+                          alignment: Alignment.center,
+                          child: QingyaPlantArt(
+                            stage: SproutStage.bloom,
+                            variety: v,
+                            mood: item.unlocked
+                                ? SproutMood.done
+                                : SproutMood.offline,
+                            size: 62,
+                            locked: !item.unlocked,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        v.labelZh,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: item.unlocked ? c.textPrimary : c.textTertiary,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Expanded(
+                        child: Text(
+                          item.unlocked ? v.poemZh : v.conditionZh,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 11,
+                            height: 1.35,
+                            color: c.textTertiary,
+                          ),
+                        ),
+                      ),
+                      if (item.unlocked && item.firstDay.isNotEmpty) ...[
+                        const QingyaDashedDivider(),
+                        const SizedBox(height: 5),
+                        Text(
+                          item.firstDay,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: c.textTertiary,
+                            fontFeatures: kTabularFigures,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
               ),
-              if (item.unlocked && item.firstDay.isNotEmpty)
-                Text(
-                  item.firstDay,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    color: c.textTertiary,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
             ],
           ),
         );
@@ -1984,77 +2186,110 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
       itemBuilder: (context, idx) {
         final item = garden.badges[idx];
         final b = item.badge;
+        final badgeAccent = item.featured
+            ? c.working
+            : (item.unlocked ? c.done.withValues(alpha: 0.58) : null);
         return DashboardCard(
-          padding: const EdgeInsets.all(14),
+          padding: EdgeInsets.zero,
+          borderColor: item.featured
+              ? c.working.withValues(alpha: c.isDark ? 0.36 : 0.28)
+              : null,
           expandChild: true,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Center(
-                child: QingyaMilestoneBadgeArt(
-                  badge: b,
-                  size: 50,
-                  unlocked: item.unlocked,
+              if (badgeAccent != null)
+                SizedBox(
+                  height: 2,
+                  child: ColoredBox(color: badgeAccent),
                 ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                b.labelZh,
-                textAlign: TextAlign.center,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
-                  color: item.unlocked ? c.textPrimary : c.textTertiary,
-                ),
-              ),
-              const SizedBox(height: 4),
               Expanded(
-                child: Text(
-                  b.conditionZh,
-                  textAlign: TextAlign.center,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11,
-                    height: 1.35,
-                    color: c.textTertiary,
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 60,
+                          height: 60,
+                          decoration: item.unlocked
+                              ? BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: (item.featured ? c.working : c.done)
+                                      .withValues(alpha: c.isDark ? 0.11 : 0.07),
+                                )
+                              : null,
+                          alignment: Alignment.center,
+                          child: QingyaMilestoneBadgeArt(
+                            badge: b,
+                            size: 48,
+                            unlocked: item.unlocked,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 7),
+                      Text(
+                        b.labelZh,
+                        textAlign: TextAlign.center,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: item.unlocked ? c.textPrimary : c.textTertiary,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Expanded(
+                        child: Text(
+                          b.conditionZh,
+                          textAlign: TextAlign.center,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            height: 1.35,
+                            color: c.textTertiary,
+                          ),
+                        ),
+                      ),
+                      if (item.unlocked)
+                        FilledButton.tonal(
+                          onPressed: () =>
+                              _handleFeatureBadge(item.featured ? null : b),
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(0, 30),
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            textStyle: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          child: Text(item.featured ? '展示中' : '设为角标'),
+                        )
+                      else ...[
+                        QingyaProgressBar(
+                          value: item.ratio,
+                          height: 4,
+                          color: c.done,
+                          trackColor: c.surfaceSubtle,
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${item.progress} / ${item.target}',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: c.textTertiary,
+                            fontFeatures: kTabularFigures,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
               ),
-              if (item.unlocked)
-                FilledButton.tonal(
-                  onPressed: () =>
-                      _handleFeatureBadge(item.featured ? null : b),
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(0, 30),
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    textStyle: const TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  child: Text(item.featured ? '展示中' : '设为角标'),
-                )
-              else ...[
-                QingyaProgressBar(
-                  value: item.ratio,
-                  height: 4,
-                  color: c.done,
-                  trackColor: c.surfaceSubtle,
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '${item.progress} / ${item.target}',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    color: c.textTertiary,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
-              ],
             ],
           ),
         );
@@ -2083,78 +2318,112 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
         final item = garden.pots[idx];
         final p = item.pot;
         return DashboardCard(
-          padding: const EdgeInsets.all(14),
+          padding: EdgeInsets.zero,
+          borderColor: item.equipped
+              ? c.done.withValues(alpha: c.isDark ? 0.38 : 0.30)
+              : null,
           expandChild: true,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Center(
-                child: QingyaPotArt(
-                  pot: p,
-                  size: 64,
-                  locked: !item.unlocked,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                p.labelZh,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
-                  color: item.unlocked ? c.textPrimary : c.textTertiary,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Expanded(
-                child: Text(
-                  p.descriptionZh,
-                  textAlign: TextAlign.center,
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11,
-                    height: 1.35,
-                    color: c.textTertiary,
-                  ),
-                ),
-              ),
               if (item.equipped)
-                FilledButton(
-                  onPressed: null,
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(0, 30),
-                    textStyle: const TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  child: const Text('使用中'),
-                )
-              else if (item.unlocked)
-                FilledButton.tonal(
-                  onPressed: () => _handleEquipPot(p),
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(0, 30),
-                    textStyle: const TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  child: const Text('更换'),
-                )
-              else
-                Text(
-                  '${garden.summary.totalBlooms} / ${item.requiredBlooms} 朵解锁',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: c.textTertiary,
-                    fontFeatures: kTabularFigures,
+                SizedBox(
+                  height: 2,
+                  child: ColoredBox(color: c.done),
+                ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 72,
+                          height: 72,
+                          decoration: item.unlocked
+                              ? BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: (item.equipped ? c.done : c.surfaceSubtle)
+                                      .withValues(
+                                        alpha: item.equipped
+                                            ? (c.isDark ? 0.11 : 0.07)
+                                            : (c.isDark ? 0.45 : 0.65),
+                                      ),
+                                )
+                              : null,
+                          alignment: Alignment.center,
+                          child: QingyaPotArt(
+                            pot: p,
+                            size: 62,
+                            locked: !item.unlocked,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        p.labelZh,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: item.unlocked ? c.textPrimary : c.textTertiary,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Expanded(
+                        child: Text(
+                          p.descriptionZh,
+                          textAlign: TextAlign.center,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            height: 1.35,
+                            color: c.textTertiary,
+                          ),
+                        ),
+                      ),
+                      if (item.equipped)
+                        FilledButton(
+                          onPressed: null,
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(0, 30),
+                            textStyle: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          child: const Text('使用中'),
+                        )
+                      else if (item.unlocked)
+                        FilledButton.tonal(
+                          onPressed: () => _handleEquipPot(p),
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(0, 30),
+                            textStyle: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          child: const Text('更换'),
+                        )
+                      else
+                        Text(
+                          '${garden.summary.totalBlooms} / ${item.requiredBlooms} 朵解锁',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: c.textTertiary,
+                            fontFeatures: kTabularFigures,
+                          ),
+                        ),
+                    ],
                   ),
                 ),
+              ),
             ],
           ),
         );
@@ -3126,12 +3395,125 @@ class _DarkCardStat extends StatelessWidget {
   }
 }
 
+class _GreenhousePulseBar extends StatelessWidget {
+  const _GreenhousePulseBar({
+    required this.garden,
+    required this.live,
+  });
+
+  final SproutGardenSnapshot garden;
+  final SproutGrowthState live;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final todaySpec = garden.todaySpecimen;
+    final drawnVariety = garden.lottery.todayVariety ?? todaySpec?.variety;
+    final drawnToday = garden.lottery.drawnToday ||
+        (todaySpec?.isBloom == true && drawnVariety != null);
+    final effectiveScore = math.max(live.score, todaySpec?.score ?? 0);
+    final canDrawNow =
+        !drawnToday && (garden.lottery.canDrawToday || effectiveScore >= 260);
+    final dotColor = canDrawNow ? c.working : c.done;
+    final skyPhase = GreenhouseSkyPhase.fromHour(DateTime.now().hour);
+
+    Widget statSpan(String value, String label, {Color? valueColor}) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: valueColor ?? c.textPrimary,
+              fontFeatures: kTabularFigures,
+            ),
+          ),
+          if (label.isNotEmpty) ...[
+            const SizedBox(width: 3),
+            Text(
+              label,
+              style: TextStyle(fontSize: 12, color: c.textTertiary),
+            ),
+          ],
+        ],
+      );
+    }
+
+    Widget dotSep() => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Text('·', style: TextStyle(color: c.textTertiary)),
+        );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(
+            child: Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              runSpacing: 6,
+              children: [
+                QingyaBreathingDot(
+                  color: dotColor,
+                  size: 7,
+                  breathing: canDrawNow || drawnToday,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '${skyPhase.labelZh}温室',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: c.textPrimary,
+                  ),
+                ),
+                dotSep(),
+                statSpan(
+                  '${garden.unlockedVarietyCount}/${SproutVariety.values.length}',
+                  '品种图鉴',
+                ),
+                dotSep(),
+                statSpan(
+                  '${garden.unlockedBadgeCount}/${SproutBadgeKind.values.length}',
+                  '里程碑',
+                ),
+                dotSep(),
+                Text(
+                  garden.profile.equippedPot.labelZh,
+                  style: TextStyle(fontSize: 12, color: c.textTertiary),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          _SmallTagPill(
+            text: canDrawNow
+                ? '今日可抽花'
+                : (drawnToday ? '今日已绽放' : '今日生长中'),
+            color: canDrawNow ? c.working : c.done,
+            softColor: canDrawNow ? c.workingSoft : c.doneSoft,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _StatTile extends StatelessWidget {
-  const _StatTile({required this.label, required this.value, this.sub});
+  const _StatTile({
+    required this.label,
+    required this.value,
+    this.sub,
+    this.accent,
+  });
 
   final String label;
   final String value;
   final String? sub;
+  final Color? accent;
 
   @override
   Widget build(BuildContext context) {
@@ -3152,12 +3534,30 @@ class _StatTile extends StatelessWidget {
               fontFeatures: kTabularFigures,
             ),
           ),
-          const SizedBox(height: 2),
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 11, color: c.textTertiary),
+          const SizedBox(height: 3),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (accent != null) ...[
+                Container(
+                  width: 4.5,
+                  height: 4.5,
+                  decoration: BoxDecoration(
+                    color: accent,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 4),
+              ],
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, color: c.textTertiary),
+                ),
+              ),
+            ],
           ),
           if (sub != null) ...[
             const SizedBox(height: 1),
