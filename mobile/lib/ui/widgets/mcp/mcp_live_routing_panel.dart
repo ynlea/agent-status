@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../data/api/mcp_live_ws_client.dart';
 import '../../../data/prefs/active_connection.dart';
 import '../../../data/repo/mcp_repository.dart';
+import '../../../data/repo/status_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../domain/mcp_service_catalog.dart';
@@ -98,7 +99,11 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
 
   MCPMachineOverviewItem? _activeMachine() {
     if (widget.machine != null) return widget.machine;
-    final all = collectKnownMcpMachines(widget.state);
+    final all = collectKnownMcpMachines(
+      widget.state,
+      allowedMachineIds:
+          ref.read(statusRepositoryProvider).authoritativeMachineIds,
+    );
     return all.where((m) => m.online).firstOrNull ?? all.firstOrNull;
   }
 

@@ -58,6 +58,8 @@ type UsageSyncer struct {
 	Cfg    *Config
 	Rep    *Reporter
 	Logger *slog.Logger
+	// AccountResolver 按代理返回当前活跃登录账号键（通常由 QuotaSyncer.CurrentAccountKey 注入）。
+	AccountResolver func(agent string) string
 
 	mu    sync.Mutex
 	state usageState
@@ -249,6 +251,62 @@ func (u *UsageSyncer) SyncOnce() error {
 	var patchBatch []apitypes.UsageTimingPatch
 	var ctxBatch []apitypes.SessionContextBreakdown
 	ctxCutoff := now.Add(-contextSnapshotActiveWindow)
+	// 本轮各代理当前活跃账号键缓存，避免同一轮扫描反复读本地凭证文件。
+	tickAccounts := map[string]string{}
+	resolveLiveAccount := func(agent string) string {
+		ag := strings.ToLower(strings.TrimSpace(agent))
+		if ag == "" {
+			return ""
+		}
+		if cached, ok := tickAccounts[ag]; ok {
+			return cached
+		}
+		accKey := ""
+		if u.AccountResolver != nil {
+			accKey = strings.TrimSpace(u.AccountResolver(ag))
+		}
+		if accKey == "" || accKey == "default" {
+			accKey = ResolveLocalAgentAccountKey(QuotaFetchEnv{Cfg: u.Cfg, Now: now}, ag, "")
+		}
+		if accKey == "default" {
+			accKey = ""
+		}
+		tickAccounts[ag] = accKey
+		return accKey
+	}
+	// stampAccountKeys 为新采集的事件补齐所属账号键：
+	// 1) 多账号隔离目录下的事件直接按槽位自身凭证归属（含历史回扫）；
+	// 2) 常规目录仅对稳态增量或 30 分钟内的近期事件打上当前活跃账号键，避免旧历史误归到当前号。
+	stampAccountKeys := func(srcPath string, evs []apitypes.UsageEvent) {
+		if len(evs) == 0 {
+			return
+		}
+		isoChecked := false
+		isoKey := ""
+		for i := range evs {
+			if strings.TrimSpace(evs[i].AccountKey) != "" {
+				continue
+			}
+			ag := strings.ToLower(strings.TrimSpace(evs[i].Agent))
+			if ag == "" {
+				continue
+			}
+			if !isoChecked {
+				isoKey = resolveIsolatedAccountKeyFromPath(ag, srcPath)
+				isoChecked = true
+			}
+			if isoKey != "" {
+				evs[i].AccountKey = isoKey
+				continue
+			}
+			if !u.state.BackfillDone && !evs[i].OccurredAt.IsZero() && now.Sub(evs[i].OccurredAt) > 30*time.Minute {
+				continue
+			}
+			if k := resolveLiveAccount(ag); k != "" {
+				evs[i].AccountKey = k
+			}
+		}
+	}
 	// pending holds file advances that must not stick if their events fail to upload.
 	type pendingAdvance struct {
 		path   string
@@ -436,6 +494,7 @@ func (u *UsageSyncer) SyncOnce() error {
 				ContextSize:  ctxSizeNext,
 			}
 			if len(events) > 0 || len(ctxSnaps) > 0 {
+				stampAccountKeys(path, events)
 				batch = append(batch, events...)
 				ctxBatch = append(ctxBatch, ctxSnaps...)
 				pending = append(pending, pendingAdvance{path: path, cur: next, hermes: hermesDelta, cum: cumDelta})
@@ -537,6 +596,7 @@ func (u *UsageSyncer) SyncOnce() error {
 				ContextSize:  ctxSizeNext,
 			}
 			if len(events) > 0 || len(ctxSnaps) > 0 {
+				stampAccountKeys(path, events)
 				batch = append(batch, events...)
 				ctxBatch = append(ctxBatch, ctxSnaps...)
 				pending = append(pending, pendingAdvance{path: path, cur: next, cum: cumDelta})
@@ -744,6 +804,7 @@ func (u *UsageSyncer) SyncOnce() error {
 			ContextSize:  ctxSizeNext,
 		}
 		if len(events) > 0 || len(ctxSnaps) > 0 {
+			stampAccountKeys(path, events)
 			batch = append(batch, events...)
 			ctxBatch = append(ctxBatch, ctxSnaps...)
 			pending = append(pending, pendingAdvance{path: path, cur: next})

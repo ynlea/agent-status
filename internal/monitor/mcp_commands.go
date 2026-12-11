@@ -151,8 +151,9 @@ func (c *MCPController) HandleCommand(ctx context.Context, cmd apitypes.MachineC
 		if err != nil {
 			return "", err
 		}
-		c.RefreshClientStatuses()
+		c.patchCachedClientStatus(res.Client, res.Configured, res.ServerKey, res.TargetPath)
 		c.signalReport()
+		c.triggerClientStatusesRefreshAsync()
 		return marshalCompactJSON(res)
 
 	case apitypes.CommandTypeMCPUnapplyClient:
@@ -164,8 +165,9 @@ func (c *MCPController) HandleCommand(ctx context.Context, cmd apitypes.MachineC
 		if err != nil {
 			return "", err
 		}
-		c.RefreshClientStatuses()
+		c.patchCachedClientStatus(res.Client, res.Configured, res.ServerKey, res.TargetPath)
 		c.signalReport()
+		c.triggerClientStatusesRefreshAsync()
 		return marshalCompactJSON(res)
 
 	case apitypes.CommandTypeMCPListSnapshots:

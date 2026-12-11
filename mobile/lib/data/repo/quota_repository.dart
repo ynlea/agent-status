@@ -45,13 +45,28 @@ class QuotaState {
   List<QuotaDiagnostic> diagnosticsForMachine(String machineId) =>
       diagnostics[machineId] ?? const [];
 
-  /// 筛选低于预警阈值或登录过期的额度项（供总览页轻量提醒）。
-  List<AgentQuotaSnapshot> lowOrExpired({double thresholdPct = 20.0}) {
-    return quotas.where((q) {
-      if (q.isAuthExpired) return true;
-      final low = q.lowestRemainingPct;
-      return low != null && low < thresholdPct;
-    }).toList();
+  /// 筛选低于预警阈值或登录过期的额度项（先排除已隐藏代理，再按同账号合并去重，避免多台设备重复计数）。
+  List<AgentQuotaSnapshot> lowOrExpired({
+    double thresholdPct = 20.0,
+    Iterable<String> hiddenAgents = const [],
+  }) {
+    final hiddenSet = {
+      for (final a in hiddenAgents)
+        if (a.trim().isNotEmpty) a.trim().toLowerCase(),
+    };
+    final visibleQuotas = hiddenSet.isEmpty
+        ? quotas
+        : quotas
+            .where((q) => !hiddenSet.contains(q.agent.trim().toLowerCase()))
+            .toList();
+    final merged = mergeQuotasForDisplay(visibleQuotas);
+    return [
+      for (final m in merged)
+        if (m.primary.isAuthExpired ||
+            (m.primary.lowestRemainingPct != null &&
+                m.primary.lowestRemainingPct! < thresholdPct))
+          m.primary,
+    ];
   }
 }
 
@@ -202,6 +217,61 @@ class QuotaRepository extends StateNotifier<QuotaState> {
     await Future<void>.delayed(const Duration(milliseconds: 900));
     await refresh(silent: true);
     return cmd.isSuccess;
+  }
+
+  /// 拉取指定合并账号卡片下各限额桶当前周期对应的本地监测用量与估算金额。
+  Future<Map<String, QuotaWindowBucketUsage>> fetchWindowUsage(
+    MergedAgentQuota merged,
+  ) async {
+    final snap = merged.primary;
+    if (snap.buckets.isEmpty) return const {};
+    final c = _conn;
+    if (c.demoMode) {
+      return _demoWindowUsage(snap);
+    }
+    if (!c.canRequestApi) return const {};
+    try {
+      final client = RestClient(baseUrl: c.baseUrl, apiKey: c.apiKey);
+      return await client.fetchQuotaWindowUsage(
+        agent: snap.agent,
+        accountKey: snap.accountKey,
+        machineIds: merged.machineIds,
+        buckets: snap.buckets,
+      );
+    } catch (_) {
+      // 兼容旧版服务端或临时网络抖动，不阻断额度明细弹层展示。
+      return const {};
+    }
+  }
+
+  Map<String, QuotaWindowBucketUsage> _demoWindowUsage(AgentQuotaSnapshot snap) {
+    final out = <String, QuotaWindowBucketUsage>{};
+    for (final b in snap.buckets) {
+      if (b.idle) {
+        out[b.id] = QuotaWindowBucketUsage(
+          bucketId: b.id,
+          supported: true,
+          estimatedCostUsd: 0,
+          priced: true,
+        );
+        continue;
+      }
+      final isWeekly = b.window == 'weekly' || b.windowMinutes >= 10000;
+      final usedRatio = (b.effectiveUsedPct ?? 25) / 100.0;
+      final baseTok = isWeekly ? 140000000 : 18000000;
+      final tokens = (baseTok * usedRatio).round();
+      final cost = isWeekly ? 48.0 * usedRatio : 6.4 * usedRatio;
+      out[b.id] = QuotaWindowBucketUsage(
+        bucketId: b.id,
+        supported: true,
+        realUsage: tokens,
+        estimatedCostUsd: cost,
+        priced: true,
+        eventCount: isWeekly ? 164 : 28,
+        accountMatched: true,
+      );
+    }
+    return out;
   }
 
   QuotaState _demoState() {

@@ -19,6 +19,7 @@ import 'package:qingya/ui/pages/mcp_gateway_page.dart';
 import 'package:qingya/ui/pages/projects_page.dart';
 import 'package:qingya/ui/pages/session_detail_page.dart';
 import 'package:qingya/ui/pages/usage_page.dart';
+import 'package:qingya/ui/widgets/charts/movers_comparison_card.dart';
 import 'package:qingya/ui/widgets/common/header_device_menu.dart';
 import 'package:qingya/ui/widgets/mcp/mcp_common_widgets.dart';
 import 'package:qingya/ui/widgets/mcp/mcp_editors.dart';
@@ -585,6 +586,51 @@ void main() {
           scrollable: find.byType(Scrollable).first,
         );
         expect(find.text('网关工具调用分布'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'UsagePage ultraWide bottom analytics row aligns MoversComparisonCard and UsageMcpSummaryCard height',
+      (tester) async {
+        tester.view.physicalSize = const Size(1920, 1080);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues(const {'demo_mode': true});
+        final prefs = await SharedPreferences.getInstance();
+
+        for (final theme in [QingyaTheme.dark(), QingyaTheme.light()]) {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+              child: MaterialApp(
+                theme: theme,
+                home: const UsagePage(),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+
+          await tester.scrollUntilVisible(
+            find.text('网关工具调用分布'),
+            400,
+            scrollable: find.byType(Scrollable).first,
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+
+          final moversFinder = find.byType(MoversComparisonCard);
+          final mcpFinder = find.byType(UsageMcpSummaryCard);
+          expect(moversFinder, findsOneWidget);
+          expect(mcpFinder, findsOneWidget);
+
+          final moversRect = tester.getRect(moversFinder);
+          final mcpRect = tester.getRect(mcpFinder);
+          expect(mcpRect.top, closeTo(moversRect.top, 0.5));
+          expect(mcpRect.bottom, closeTo(moversRect.bottom, 0.5));
+          expect(mcpRect.height, closeTo(moversRect.height, 0.5));
+        }
       },
     );
 

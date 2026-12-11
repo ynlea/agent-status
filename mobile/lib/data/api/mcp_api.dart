@@ -76,6 +76,27 @@ extension McpRestApi on RestClient {
     );
   }
 
+  /// 原子批量更新多个全局/本机上游服务对单个代理的可见性规则。
+  Future<MCPAgentVisibilityBatchResponse> batchUpdateMcpAgentVisibility({
+    required String clientId,
+    required List<MCPAgentVisibilityBatchItem> items,
+  }) async {
+    final res = await httpClient
+        .post(
+          apiUri('/api/v1/mcp/agents/visibility/batch'),
+          headers: apiHeaders(json: true),
+          body: jsonEncode({
+            'client_id': clientId,
+            'items': [for (final item in items) item.toJson()],
+          }),
+        )
+        .timeout(const Duration(seconds: 25));
+    ensureOk(res);
+    return MCPAgentVisibilityBatchResponse.fromJson(
+      await decodeJsonObject(res.body),
+    );
+  }
+
   Future<List<MCPProject>> fetchMcpProjects() async {
     final res = await httpClient
         .get(apiUri('/api/v1/mcp/projects'), headers: apiHeaders())

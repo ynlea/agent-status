@@ -108,6 +108,28 @@ func (q *QuotaSyncer) Diagnostics() []apitypes.QuotaDiagnostic {
 	return out
 }
 
+// CurrentAccountKey 返回本机最近一次已识别的代理账号键（排除 default），供用量采集零开销复用。
+func (q *QuotaSyncer) CurrentAccountKey(agent string) string {
+	if q == nil {
+		return ""
+	}
+	slug := strings.ToLower(strings.TrimSpace(agent))
+	if slug == "" {
+		return ""
+	}
+	q.mu.Lock()
+	snap, ok := q.cache.Snapshots[slug]
+	q.mu.Unlock()
+	if !ok {
+		return ""
+	}
+	k := strings.TrimSpace(snap.AccountKey)
+	if k == "" || k == "default" {
+		return ""
+	}
+	return k
+}
+
 // Collect 并发采集所有（或指定）代理的订阅额度，不主动上报服务端。
 func (q *QuotaSyncer) Collect(ctx context.Context, agentFilter string, force bool) ([]apitypes.AgentQuotaSnapshot, []apitypes.QuotaDiagnostic) {
 	filter := strings.ToLower(strings.TrimSpace(agentFilter))
@@ -222,6 +244,9 @@ func (q *QuotaSyncer) Collect(ctx context.Context, agentFilter string, force boo
 					snap.Buckets = prev.Buckets
 					if snap.PlanTier == "" {
 						snap.PlanTier = prev.PlanTier
+					}
+					if (snap.AccountKey == "" || snap.AccountKey == "default") && prev.AccountKey != "" && prev.AccountKey != "default" {
+						snap.AccountKey = prev.AccountKey
 					}
 					if snap.AccountLabel == "" {
 						snap.AccountLabel = prev.AccountLabel

@@ -147,7 +147,7 @@ void main() {
       expect(tester.getSize(quotasHeader).height, equals(homeHeight));
       expect(
         iconButtonsIn(quotasHeader).map((b) => b.tooltip).toList(),
-        ['返回'],
+        ['返回', '显示配置'],
       );
       await tester.tap(find.byTooltip('返回').last);
       await tester.pumpAndSettle();

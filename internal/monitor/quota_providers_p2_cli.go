@@ -86,6 +86,9 @@ func (p *AmpQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) QuotaFe
 			_ = json.Unmarshal(body, &doc)
 			txt := firstNonEmpty(doc.Result.DisplayText, doc.DisplayText, string(body))
 			if snap, ok := parseAmpDisplayText(txt, now); ok {
+				if snap.AccountKey == "" || snap.AccountKey == "default" {
+					snap.AccountKey, snap.AccountLabel = resolveQuotaAccount("amp", "", "", "", apiKey)
+				}
 				snap.Source = "api"
 				return QuotaFetchResult{
 					Snapshot:   snap,
@@ -95,9 +98,10 @@ func (p *AmpQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) QuotaFe
 			}
 		}
 		if code == 401 || code == 403 {
+			accKey, accLabel := resolveQuotaAccount("amp", "", "", "", apiKey)
 			return QuotaFetchResult{
 				Snapshot: apitypes.AgentQuotaSnapshot{
-					Agent: "amp", AccountKey: "default", Source: "api",
+					Agent: "amp", AccountKey: accKey, AccountLabel: accLabel, Source: "api",
 					Status: apitypes.QuotaStatusAuthExpired, ErrorReason: "Amp 访问令牌已失效", CapturedAt: now,
 				},
 				Diagnostic: apitypes.QuotaDiagnostic{Agent: "amp", Installed: true, LoggedIn: false, Source: "api", Status: "auth_expired", Message: "Amp 令牌无效或已过期"},
@@ -233,10 +237,10 @@ func parseAmpDisplayText(raw string, now time.Time) (apitypes.AgentQuotaSnapshot
 	if len(buckets) == 0 {
 		return apitypes.AgentQuotaSnapshot{}, false
 	}
-	accLabel := redactEmail(accEmail)
+	accKey, accLabel := resolveQuotaAccount("amp", "", accEmail, "", "")
 	return apitypes.AgentQuotaSnapshot{
 		Agent:        "amp",
-		AccountKey:   firstNonEmpty(accLabel, "default"),
+		AccountKey:   accKey,
 		AccountLabel: accLabel,
 		PlanTier:     firstNonEmpty(planTier, "Amp"),
 		Status:       apitypes.QuotaStatusOK,
@@ -304,6 +308,15 @@ func (p *KiroQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) QuotaF
 			}, reqBody)
 			if err == nil && code == 200 {
 				if snap, ok := parseKiroUsageLimitsJSON(body, now); ok {
+					// 若额度接口未返回邮箱，且本机有 kiro-cli，则调用 whoami 补齐邮箱以统一跨机账号标识。
+					if snap.AccountLabel == "" && binErr == nil && bin != "" {
+						if wEmail, wUser := p.queryWhoami(ctx, bin); wEmail != "" || wUser != "" {
+							snap.AccountKey, snap.AccountLabel = resolveQuotaAccount("kiro", wEmail, wUser, profileARN, token)
+						}
+					}
+					if snap.AccountKey == "" || snap.AccountKey == "default" {
+						snap.AccountKey, snap.AccountLabel = resolveQuotaAccount("kiro", "", "", profileARN, token)
+					}
 					return QuotaFetchResult{
 						Snapshot:   snap,
 						Diagnostic: apitypes.QuotaDiagnostic{Agent: "kiro", Installed: true, LoggedIn: true, Source: "api", Status: "ok"},
@@ -312,9 +325,10 @@ func (p *KiroQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) QuotaF
 				}
 			}
 			if code == 429 {
+				accKey, accLabel := resolveQuotaAccount("kiro", "", "", profileARN, token)
 				return QuotaFetchResult{
 					Snapshot: apitypes.AgentQuotaSnapshot{
-						Agent: "kiro", AccountKey: "default", Source: "api",
+						Agent: "kiro", AccountKey: accKey, AccountLabel: accLabel, Source: "api",
 						Status: apitypes.QuotaStatusRateLimited, ErrorReason: "Kiro 额度接口限流", CapturedAt: now,
 					},
 					Diagnostic: apitypes.QuotaDiagnostic{Agent: "kiro", Installed: true, LoggedIn: true, Source: "api", Status: "rate_limited", Message: "Kiro 接口限流"},
@@ -345,6 +359,8 @@ func (p *KiroQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) QuotaF
 		}
 		if err == nil {
 			if snap, ok := parseKiroCLIText(text, now); ok {
+				wEmail, wUser := p.queryWhoami(ctx, bin)
+				snap.AccountKey, snap.AccountLabel = resolveQuotaAccount("kiro", wEmail, wUser, profileARN, token)
 				return QuotaFetchResult{
 					Snapshot:   snap,
 					Diagnostic: apitypes.QuotaDiagnostic{Agent: "kiro", Installed: true, LoggedIn: true, Source: "cli", Status: "ok"},
@@ -501,15 +517,56 @@ func parseKiroUsageLimitsJSON(raw []byte, now time.Time) (apitypes.AgentQuotaSna
 	}
 	sub := mapField(doc, "subscriptionInfo")
 	planTier := firstNonEmpty(strField(sub, "subscriptionTitle"), strField(doc, "subscriptionTitle"), "Kiro")
+	userInfo := mapField(doc, "userInfo")
+	if userInfo == nil {
+		userInfo = mapField(doc, "user_info")
+	}
+	email := strField(userInfo, "email")
+	userID := idStringField(userInfo, "userId", "user_id")
+	accKey, accLabel := resolveQuotaAccount("kiro", email, "", userID, "")
 	return apitypes.AgentQuotaSnapshot{
-		Agent:      "kiro",
-		AccountKey: "default",
-		PlanTier:   planTier,
-		Source:     "api",
-		Status:     apitypes.QuotaStatusOK,
-		Buckets:    buckets,
-		CapturedAt: now,
+		Agent:        "kiro",
+		AccountKey:   accKey,
+		AccountLabel: accLabel,
+		PlanTier:     planTier,
+		Source:       "api",
+		Status:       apitypes.QuotaStatusOK,
+		Buckets:      buckets,
+		CapturedAt:   now,
 	}, true
+}
+
+var (
+	kiroWhoamiEmailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	kiroWhoamiUserRe  = regexp.MustCompile(`(?im)^\s*(?:username|user|account|identity)\s*[:=]\s*([^\s\r\n]+)`)
+)
+
+func (p *KiroQuotaProvider) queryWhoami(ctx context.Context, bin string) (email, username string) {
+	var stdout []byte
+	var err error
+	if p.runCmd != nil {
+		stdout, _, err = p.runCmd(ctx, bin, []string{"whoami"})
+	} else {
+		stdout, _, err = runSafeCommand(ctx, 5*time.Second, bin, []string{"whoami"}, nil, nil)
+	}
+	if err != nil || len(bytes.TrimSpace(stdout)) == 0 {
+		return "", ""
+	}
+	return parseKiroWhoamiText(string(stdout))
+}
+
+func parseKiroWhoamiText(raw string) (email, username string) {
+	text := strings.TrimSpace(stripANSI(raw))
+	if text == "" {
+		return "", ""
+	}
+	if m := kiroWhoamiEmailRe.FindString(text); m != "" {
+		return strings.TrimSpace(m), ""
+	}
+	if m := kiroWhoamiUserRe.FindStringSubmatch(text); len(m) >= 2 {
+		return "", strings.TrimSpace(m[1])
+	}
+	return "", ""
 }
 
 var (
@@ -593,9 +650,15 @@ func (p *GrokQuotaProvider) authFilePath(env QuotaFetchEnv) string {
 func (p *GrokQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) QuotaFetchResult {
 	now := env.now()
 	bin, binErr := env.lookPath("grok")
-	authTok, email, planHint, expired, hasAuth := readGrokAuthFile(p.authFilePath(env), now)
+	authTok, email, userID, planHint, expired, hasAuth := readGrokAuthFile(p.authFilePath(env), now)
 	if envTok := strings.TrimSpace(env.getenv("GROK_OAUTH_TOKEN")); envTok != "" && !strings.HasPrefix(envTok, "xai-") {
 		authTok = envTok
+		if email == "" {
+			email = extractJWTEmail(envTok)
+		}
+		if userID == "" {
+			userID = extractJWTSubject(envTok)
+		}
 		expired = false
 		hasAuth = true
 	}
@@ -612,6 +675,9 @@ func (p *GrokQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) QuotaF
 		}
 		if err == nil && len(billingRaw) > 0 {
 			if snap, ok := parseGrokBillingJSON(billingRaw, email, planHint, "rpc", now); ok {
+				if snap.AccountKey == "" || snap.AccountKey == "default" {
+					snap.AccountKey, snap.AccountLabel = resolveQuotaAccount("grok", email, "", userID, authTok)
+				}
 				return QuotaFetchResult{
 					Snapshot:   snap,
 					Diagnostic: apitypes.QuotaDiagnostic{Agent: "grok", Installed: true, LoggedIn: true, Source: "rpc", Status: "ok"},
@@ -634,6 +700,9 @@ func (p *GrokQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) QuotaF
 		}, nil)
 		if err == nil && code == 200 {
 			if snap, ok := parseGrokBillingJSON(body, email, planHint, "oauth", now); ok {
+				if snap.AccountKey == "" || snap.AccountKey == "default" {
+					snap.AccountKey, snap.AccountLabel = resolveQuotaAccount("grok", email, "", userID, authTok)
+				}
 				return QuotaFetchResult{
 					Snapshot:   snap,
 					Diagnostic: apitypes.QuotaDiagnostic{Agent: "grok", Installed: true, LoggedIn: true, Source: "oauth", Status: "ok"},
@@ -642,10 +711,10 @@ func (p *GrokQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) QuotaF
 			}
 		}
 		if code == 401 || code == 403 {
-			accLabel := redactEmail(email)
+			accKey, accLabel := resolveQuotaAccount("grok", email, "", userID, authTok)
 			return QuotaFetchResult{
 				Snapshot: apitypes.AgentQuotaSnapshot{
-					Agent: "grok", AccountKey: firstNonEmpty(accLabel, "default"), AccountLabel: accLabel,
+					Agent: "grok", AccountKey: accKey, AccountLabel: accLabel,
 					Source: "oauth", Status: apitypes.QuotaStatusAuthExpired, ErrorReason: "Grok 登录已过期，请运行 grok login", CapturedAt: now,
 				},
 				Diagnostic: apitypes.QuotaDiagnostic{Agent: "grok", Installed: true, LoggedIn: false, Source: "oauth", Status: "auth_expired", Message: "Grok 令牌失效"},
@@ -659,10 +728,10 @@ func (p *GrokQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) QuotaF
 			}
 		}
 	} else if hasAuth && expired {
-		accLabel := redactEmail(email)
+		accKey, accLabel := resolveQuotaAccount("grok", email, "", userID, authTok)
 		return QuotaFetchResult{
 			Snapshot: apitypes.AgentQuotaSnapshot{
-				Agent: "grok", AccountKey: firstNonEmpty(accLabel, "default"), AccountLabel: accLabel,
+				Agent: "grok", AccountKey: accKey, AccountLabel: accLabel,
 				Source: "oauth", Status: apitypes.QuotaStatusAuthExpired, ErrorReason: "Grok 登录令牌已过期，请运行 grok login", CapturedAt: now,
 			},
 			Diagnostic: apitypes.QuotaDiagnostic{Agent: "grok", Installed: true, LoggedIn: false, Source: "oauth", Status: "auth_expired", Message: "Grok 本地令牌已过期"},
@@ -680,14 +749,14 @@ func (p *GrokQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) QuotaF
 	}
 }
 
-func readGrokAuthFile(path string, now time.Time) (token, email, planHint string, expired, found bool) {
+func readGrokAuthFile(path string, now time.Time) (token, email, userID, planHint string, expired, found bool) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return "", "", "", false, false
+		return "", "", "", "", false, false
 	}
 	var doc map[string]interface{}
 	if json.Unmarshal(raw, &doc) != nil {
-		return "", "", "", false, false
+		return "", "", "", "", false, false
 	}
 	var entry map[string]interface{}
 	for k, v := range doc {
@@ -704,15 +773,16 @@ func readGrokAuthFile(path string, now time.Time) (token, email, planHint string
 		}
 	}
 	if entry == nil {
-		return "", "", "", false, false
+		return "", "", "", "", false, false
 	}
 	token = strings.TrimSpace(strField(entry, "key"))
-	email = strings.TrimSpace(strField(entry, "email"))
+	email = firstNonEmpty(strField(entry, "email"), extractJWTEmail(token))
+	userID = firstNonEmpty(idStringField(entry, "user_id", "userId", "account_id", "sub"), extractJWTSubject(token))
 	planHint = strings.TrimSpace(strField(entry, "auth_mode"))
 	if exp := parseFlexTime(entry["expires_at"]); exp != nil && exp.Before(now) {
 		expired = true
 	}
-	return token, email, planHint, expired, token != ""
+	return token, email, userID, planHint, expired, token != ""
 }
 
 func queryGrokAgentRPC(ctx context.Context, bin string) ([]byte, error) {
@@ -804,10 +874,12 @@ func parseGrokBillingJSON(raw []byte, email, planHint, source string, now time.T
 	if len(buckets) == 0 {
 		return apitypes.AgentQuotaSnapshot{}, false
 	}
-	accLabel := redactEmail(email)
+	docEmail := firstNonEmpty(email, strField(doc, "email"), strField(mapField(doc, "user"), "email"))
+	docUserID := firstNonEmpty(idStringField(doc, "user_id", "userId", "account_id"), idStringField(mapField(doc, "user"), "id", "user_id", "userId"))
+	accKey, accLabel := resolveQuotaAccount("grok", docEmail, "", docUserID, "")
 	return apitypes.AgentQuotaSnapshot{
 		Agent:        "grok",
-		AccountKey:   firstNonEmpty(accLabel, "default"),
+		AccountKey:   accKey,
 		AccountLabel: accLabel,
 		PlanTier:     planTier,
 		Source:       source,

@@ -267,6 +267,37 @@ func runMCPStoreSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("unexpected zero override: %+v err=%v", emptyOv, err)
 		}
 
+		// 批量更新全局与单机本机上游的代理可见性（仅触发一次版本递增）。
+		if _, _, err := st.UpsertMCPUpstream(apitypes.MCPUpstreamTemplate{
+			ID:        "docs",
+			Scope:     apitypes.MCPScopeGlobal,
+			Transport: apitypes.MCPTransportStreamableHTTP,
+			URL:       "https://docs.example.com/mcp",
+			Enabled:   true,
+		}); err != nil {
+			t.Fatalf("seed global upstream for batch visibility failed: %v", err)
+		}
+		verBefore := st.GetMCPConfigVersion()
+		batchRes, err := st.BatchUpdateMCPAgentVisibility(apitypes.MCPAgentVisibilityBatchRequest{
+			ClientID: "Claude Code",
+			Items: []apitypes.MCPAgentVisibilityBatchItem{
+				{Scope: apitypes.MCPScopeGlobal, UpstreamID: "docs", Enabled: false},
+				{Scope: "device_local", MachineID: "linux-headless", UpstreamID: "fs", Enabled: false},
+			},
+		})
+		if err != nil {
+			t.Fatalf("BatchUpdateMCPAgentVisibility failed: %v", err)
+		}
+		if !batchRes.OK || batchRes.Version != verBefore+1 || len(batchRes.UpdatedUpstreams) != 1 || len(batchRes.UpdatedOverrides) != 1 {
+			t.Fatalf("unexpected batchRes: %+v (verBefore=%d)", batchRes, verBefore)
+		}
+		if len(batchRes.UpdatedUpstreams[0].Agents.Deny) != 1 || batchRes.UpdatedUpstreams[0].Agents.Deny[0] != "claude-code" {
+			t.Fatalf("expected global docs denied for claude-code, got %+v", batchRes.UpdatedUpstreams[0].Agents)
+		}
+		if len(batchRes.UpdatedOverrides[0].LocalUpstreams) != 1 || len(batchRes.UpdatedOverrides[0].LocalUpstreams[0].Agents.Deny) != 1 || batchRes.UpdatedOverrides[0].LocalUpstreams[0].Agents.Deny[0] != "claude-code" {
+			t.Fatalf("expected local fs denied for claude-code, got %+v", batchRes.UpdatedOverrides[0].LocalUpstreams)
+		}
+
 		// 全局与机级密钥：列表脱敏，同步包解密且机级覆盖全局。
 		gMeta, _, err := st.UpsertMCPSecret("global", "API_KEY", "global key", "sk-global-1234567890abcd")
 		if err != nil || gMeta.MaskedHint != "sk-···abcd" || !gMeta.HasValue {

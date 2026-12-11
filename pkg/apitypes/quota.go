@@ -105,6 +105,52 @@ type QuotaUpdatedPayload struct {
 	At        time.Time `json:"at"`
 }
 
+// QuotaWindowUsageBucketSpec 描述待统计的单个限额桶时间窗与模型池维度。
+type QuotaWindowUsageBucketSpec struct {
+	ID            string     `json:"id"`
+	Group         string     `json:"group,omitempty"`
+	Label         string     `json:"label,omitempty"`
+	Window        string     `json:"window"`
+	WindowMinutes int        `json:"window_minutes,omitempty"`
+	ResetsAt      *time.Time `json:"resets_at,omitempty"`
+	Idle          bool       `json:"idle,omitempty"`
+}
+
+// QuotaWindowUsageRequest 请求计算某个订阅账号各限额桶在当前周期内的本地监测用量与估算金额。
+type QuotaWindowUsageRequest struct {
+	Agent      string                       `json:"agent"`
+	AccountKey string                       `json:"account_key,omitempty"`
+	MachineIDs []string                     `json:"machine_ids,omitempty"`
+	Buckets    []QuotaWindowUsageBucketSpec `json:"buckets"`
+	Now        *time.Time                   `json:"now,omitempty"`
+}
+
+// QuotaWindowBucketUsage 表示单个限额桶在当前周期内对应的本地监测用量与估算费用。
+type QuotaWindowBucketUsage struct {
+	BucketID         string     `json:"bucket_id"`
+	WindowStart      *time.Time `json:"window_start,omitempty"`
+	WindowEnd        *time.Time `json:"window_end,omitempty"`
+	Supported        bool       `json:"supported"`
+	RealUsage        int64      `json:"real_usage"`
+	InputTokens      int64      `json:"input_tokens"`
+	OutputTokens     int64      `json:"output_tokens"`
+	ReasoningTokens  int64      `json:"reasoning_tokens,omitempty"`
+	CacheWriteTokens int64      `json:"cache_write_tokens,omitempty"`
+	CacheHitTokens   int64      `json:"cache_hit_tokens,omitempty"`
+	EstimatedCostUSD *float64   `json:"estimated_cost_usd,omitempty"`
+	Priced           bool       `json:"priced"`
+	EventCount       int64      `json:"event_count"`
+	AccountMatched   bool       `json:"account_matched,omitempty"`
+	FallbackMatched  bool       `json:"fallback_matched,omitempty"`
+}
+
+// QuotaWindowUsageResponse 是 POST /api/v1/quotas/window-usage 的返回体。
+type QuotaWindowUsageResponse struct {
+	Agent      string                   `json:"agent"`
+	AccountKey string                   `json:"account_key,omitempty"`
+	Buckets    []QuotaWindowBucketUsage `json:"buckets"`
+}
+
 // ValidQuotaStatus 校验状态字段是否在约定枚举范围内。
 func ValidQuotaStatus(status string) bool {
 	switch status {

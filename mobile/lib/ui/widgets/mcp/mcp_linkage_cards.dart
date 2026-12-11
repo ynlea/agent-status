@@ -244,6 +244,7 @@ class SessionMcpCallsCard extends ConsumerWidget {
       0,
       (best, s) => s.toolCount > best ? s.toolCount : best,
     );
+    final connectionGroups = groupSessionMcpConnections(activeConnections);
     final machineName = liveDetail?.machineName ?? '';
 
     void jumpToGateway(int tabIndex) {
@@ -294,7 +295,7 @@ class SessionMcpCallsCard extends ConsumerWidget {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  for (final conn in activeConnections)
+                  for (final group in connectionGroups)
                     InkWell(
                       borderRadius: BorderRadius.circular(QingyaRadius.sm),
                       onTap: () => unawaited(
@@ -302,7 +303,7 @@ class SessionMcpCallsCard extends ConsumerWidget {
                           context,
                           machineId: machineId,
                           machineName: machineName,
-                          session: conn,
+                          session: group.primary,
                         ),
                       ),
                       child: Container(
@@ -321,15 +322,15 @@ class SessionMcpCallsCard extends ConsumerWidget {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             McpStatusDot(
-                              color: conn.inFlightCalls > 0
+                              color: group.primary.inFlightCalls > 0
                                   ? c.primary
-                                  : (conn.pendingSync ? c.working : c.done),
+                                  : (group.primary.pendingSync
+                                      ? c.working
+                                      : c.done),
                             ),
                             const SizedBox(width: 6),
                             Text(
-                              conn.clientName.isNotEmpty
-                                  ? conn.clientName
-                                  : mcpClientDisplayName(conn.clientKind),
+                              group.clientLabel,
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
@@ -339,12 +340,9 @@ class SessionMcpCallsCard extends ConsumerWidget {
                             const SizedBox(width: 6),
                             Text(
                               [
-                                if (conn.projectId.isNotEmpty) conn.projectId
-                                else '全局路由',
-                                '${conn.toolCount} 工具',
-                                if (conn.inFlightCalls > 0) '调用中'
-                                else if (conn.pendingSync) '待同步'
-                                else '已连接',
+                                group.routeLabel,
+                                '${group.toolCount} 工具',
+                                group.statusLabel,
                               ].join(' · '),
                               style: TextStyle(
                                 fontSize: 11.5,
@@ -352,6 +350,32 @@ class SessionMcpCallsCard extends ConsumerWidget {
                                 fontFeatures: kTabularFigures,
                               ),
                             ),
+                            if (group.count > 1) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: c.card,
+                                  borderRadius:
+                                      BorderRadius.circular(QingyaRadius.pill),
+                                  border: Border.all(
+                                    color: c.hairline.withValues(alpha: 0.7),
+                                  ),
+                                ),
+                                child: Text(
+                                  '×${group.count}',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: c.textSecondary,
+                                    fontFeatures: kTabularFigures,
+                                  ),
+                                ),
+                              ),
+                            ],
                             const SizedBox(width: 4),
                             Icon(
                               Icons.chevron_right_rounded,
@@ -438,6 +462,83 @@ class SessionMcpCallsCard extends ConsumerWidget {
       ),
     );
   }
+}
+
+/// 会话详情卡片中按客户端、路由与状态聚合后的 MCP 连接组。
+class SessionMcpConnectionGroup {
+  const SessionMcpConnectionGroup({
+    required this.clientLabel,
+    required this.routeLabel,
+    required this.statusLabel,
+    required this.toolCount,
+    required this.sessions,
+  });
+
+  final String clientLabel;
+  final String routeLabel;
+  final String statusLabel;
+  final int toolCount;
+  final List<MCPActiveSession> sessions;
+
+  int get count => sessions.length;
+
+  /// 代表会话：优先取正在调用中的连接，其次取最近活跃的连接。
+  MCPActiveSession get primary => sessions.first;
+}
+
+/// 将同一会话下的多条同客户端、同路由、同状态连接折叠为带计数角标的条目，避免重复胶囊铺屏。
+List<SessionMcpConnectionGroup> groupSessionMcpConnections(
+  List<MCPActiveSession> connections,
+) {
+  if (connections.isEmpty) return const [];
+  final buckets = <String, List<MCPActiveSession>>{};
+  final order = <String>[];
+  final meta = <String, (String, String, String, int)>{};
+
+  for (final conn in connections) {
+    final clientLabel = conn.clientName.isNotEmpty
+        ? conn.clientName
+        : mcpClientDisplayName(conn.clientKind);
+    final routeLabel = conn.projectId.isNotEmpty ? conn.projectId : '全局路由';
+    final statusLabel = conn.inFlightCalls > 0
+        ? '调用中'
+        : (conn.pendingSync ? '待同步' : '已连接');
+    final key = '$clientLabel\x00$routeLabel\x00$statusLabel\x00${conn.toolCount}';
+    if (!buckets.containsKey(key)) {
+      order.add(key);
+      buckets[key] = <MCPActiveSession>[];
+      meta[key] = (clientLabel, routeLabel, statusLabel, conn.toolCount);
+    }
+    buckets[key]!.add(conn);
+  }
+
+  int compareRecency(MCPActiveSession a, MCPActiveSession b) {
+    if (a.inFlightCalls != b.inFlightCalls) {
+      return b.inFlightCalls.compareTo(a.inFlightCalls);
+    }
+    final ta = a.lastActiveAt ?? a.connectedAt;
+    final tb = b.lastActiveAt ?? b.connectedAt;
+    if (ta != null && tb != null) return tb.compareTo(ta);
+    if (tb != null) return 1;
+    if (ta != null) return -1;
+    return 0;
+  }
+
+  final out = <SessionMcpConnectionGroup>[];
+  for (final key in order) {
+    final list = buckets[key]!..sort(compareRecency);
+    final (clientLabel, routeLabel, statusLabel, toolCount) = meta[key]!;
+    out.add(
+      SessionMcpConnectionGroup(
+        clientLabel: clientLabel,
+        routeLabel: routeLabel,
+        statusLabel: statusLabel,
+        toolCount: toolCount,
+        sessions: list,
+      ),
+    );
+  }
+  return out;
 }
 
 /// 用量分析页中的「网关工具调用分布」汇总联动卡片（跟随当前时间窗与设备筛选）。

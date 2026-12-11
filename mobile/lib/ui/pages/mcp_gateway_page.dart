@@ -53,8 +53,14 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
   int _lastTab = kMcpTabRouting;
   bool _reverseTab = false;
 
-  List<MCPMachineOverviewItem> _orderedMachines(McpGatewayState state) {
-    final all = collectKnownMcpMachines(state);
+  List<MCPMachineOverviewItem> _orderedMachines(
+    McpGatewayState state, {
+    Set<String>? allowedMachineIds,
+  }) {
+    final all = collectKnownMcpMachines(
+      state,
+      allowedMachineIds: allowedMachineIds,
+    );
     return [
       for (final m in all)
         if (m.online) m,
@@ -334,6 +340,11 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     final connected =
         ref.watch(statusRepositoryProvider.select((s) => s.connected));
+    ref.watch(
+      statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
+    );
+    final allowedMachineIds =
+        ref.read(statusRepositoryProvider).authoritativeMachineIds;
     final rawTab =
         ref.watch(mcpGatewayTabProvider).clamp(kMcpTabRouting, kMcpTabCalls);
     final tabIndex =
@@ -352,7 +363,11 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
       final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
       final cur = ref.read(mcpGatewayRepositoryProvider);
       final selected = _resolveSelectedMachine(
-        _orderedMachines(cur),
+        _orderedMachines(
+          cur,
+          allowedMachineIds:
+              ref.read(statusRepositoryProvider).authoritativeMachineIds,
+        ),
         ref.read(mcpSelectedMachineIdProvider),
         connection: ref.read(activeConnectionProvider),
       );
@@ -377,7 +392,10 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
       }
     });
 
-    final machines = _orderedMachines(mcpState);
+    final machines = _orderedMachines(
+      mcpState,
+      allowedMachineIds: allowedMachineIds,
+    );
     final currentSelectedId = ref.watch(mcpSelectedMachineIdProvider);
     final selectedMachine = _resolveSelectedMachine(
       machines,

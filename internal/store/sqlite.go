@@ -208,6 +208,7 @@ CREATE TABLE IF NOT EXISTS session_projects (
 		{"usage_events", "streaming_ms INTEGER NOT NULL DEFAULT 0"},
 		{"usage_events", "is_turn_start INTEGER NOT NULL DEFAULT 0"},
 		{"usage_events", "response_model TEXT NOT NULL DEFAULT ''"},
+		{"usage_events", "account_key TEXT NOT NULL DEFAULT ''"},
 		// 扩展模型价表列：1h 缓存写、长上下文阶梯价及模型目录元数据。
 		{"model_prices", "cache_write_1h_per_mtok REAL NOT NULL DEFAULT 0"},
 		{"model_prices", "long_ctx_threshold INTEGER NOT NULL DEFAULT 0"},
@@ -627,11 +628,11 @@ ON CONFLICT(machine_id) DO UPDATE SET
 		}
 		res, err := tx.Exec(`
 INSERT OR IGNORE INTO usage_events(
-  dedupe_key, machine_id, agent, model, response_model, session_id, parent_session_id, occurred_at,
+  dedupe_key, machine_id, agent, account_key, model, response_model, session_id, parent_session_id, occurred_at,
   input_tokens, output_tokens, reasoning_tokens, cache_write_tokens, cache_write_1h_tokens,
   cache_hit_tokens, reported_cost_usd, prompt_tier, duration_ms, ttft_ms, streaming_ms, is_turn_start, created_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-`, e.DedupeKey, e.MachineID, e.Agent, e.Model, e.ResponseModel, e.SessionID, e.ParentSessionID, formatSQLiteTime(e.OccurredAt),
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+`, e.DedupeKey, e.MachineID, e.Agent, e.AccountKey, e.Model, e.ResponseModel, e.SessionID, e.ParentSessionID, formatSQLiteTime(e.OccurredAt),
 			e.InputTokens, e.OutputTokens, e.ReasoningTokens, e.CacheWriteTokens, e.CacheWrite1hTokens,
 			e.CacheHitTokens, repCost, tier, e.DurationMs, e.TTFTMs, e.StreamingMs, isTurn, formatSQLiteTime(now))
 		if err != nil {
@@ -641,12 +642,12 @@ INSERT OR IGNORE INTO usage_events(
 		changedRow := n > 0
 		if !changedRow {
 			// 重复 dedupe_key：读取既有记录并用 mergeTimingTriple 保持回填三元组内部自洽（绝不写出 ttft_ms > duration_ms）。
-			var oldModel, oldRespModel, oldParent string
+			var oldModel, oldRespModel, oldParent, oldAccKey string
 			var oldRep float64
 			var oldDur, oldTTFT, oldStream int64
 			if qErr := tx.QueryRow(`
-SELECT model, COALESCE(response_model,''), COALESCE(parent_session_id,''), reported_cost_usd, duration_ms, ttft_ms, streaming_ms
-FROM usage_events WHERE dedupe_key = ?`, e.DedupeKey).Scan(&oldModel, &oldRespModel, &oldParent, &oldRep, &oldDur, &oldTTFT, &oldStream); qErr == nil {
+SELECT model, COALESCE(response_model,''), COALESCE(parent_session_id,''), COALESCE(account_key,''), reported_cost_usd, duration_ms, ttft_ms, streaming_ms
+FROM usage_events WHERE dedupe_key = ?`, e.DedupeKey).Scan(&oldModel, &oldRespModel, &oldParent, &oldAccKey, &oldRep, &oldDur, &oldTTFT, &oldStream); qErr == nil {
 				newModel := oldModel
 				if isUnknownUsageModel(oldModel) && !isUnknownUsageModel(e.Model) {
 					newModel = e.Model
@@ -659,6 +660,10 @@ FROM usage_events WHERE dedupe_key = ?`, e.DedupeKey).Scan(&oldModel, &oldRespMo
 				if oldParent == "" && e.ParentSessionID != "" {
 					newParent = e.ParentSessionID
 				}
+				newAccKey := oldAccKey
+				if oldAccKey == "" && e.AccountKey != "" {
+					newAccKey = e.AccountKey
+				}
 				newRep := oldRep
 				if oldRep == 0 && repCost > 0 {
 					newRep = repCost
@@ -667,12 +672,12 @@ FROM usage_events WHERE dedupe_key = ?`, e.DedupeKey).Scan(&oldModel, &oldRespMo
 					oldDur, oldTTFT, oldStream,
 					e.DurationMs, e.TTFTMs, e.StreamingMs,
 				)
-				if newModel != oldModel || newRespModel != oldRespModel || newParent != oldParent || newRep != oldRep || timingChanged {
+				if newModel != oldModel || newRespModel != oldRespModel || newParent != oldParent || newAccKey != oldAccKey || newRep != oldRep || timingChanged {
 					if uRes, uErr := tx.Exec(`
 UPDATE usage_events
-SET model = ?, response_model = ?, parent_session_id = ?, reported_cost_usd = ?, duration_ms = ?, ttft_ms = ?, streaming_ms = ?
+SET model = ?, response_model = ?, parent_session_id = ?, account_key = ?, reported_cost_usd = ?, duration_ms = ?, ttft_ms = ?, streaming_ms = ?
 WHERE dedupe_key = ?`,
-						newModel, newRespModel, newParent, newRep, newDur, newTTFT, newStream, e.DedupeKey); uErr == nil {
+						newModel, newRespModel, newParent, newAccKey, newRep, newDur, newTTFT, newStream, e.DedupeKey); uErr == nil {
 						if un, _ := uRes.RowsAffected(); un > 0 {
 							changedRow = true
 						}
@@ -1606,6 +1611,9 @@ func (s *SQLiteStore) DeleteMachine(machineID string) error {
 		}
 	}
 	if err := deleteMCPMachineDataTx(tx, machineID); err != nil {
+		return err
+	}
+	if err := deleteSkillMachineDataTx(tx, machineID); err != nil {
 		return err
 	}
 	if s.ftsEnabled {

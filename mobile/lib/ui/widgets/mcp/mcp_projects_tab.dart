@@ -7,6 +7,7 @@ import '../../../data/models/skill_models.dart';
 import '../../../data/prefs/active_connection.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../data/repo/skill_repository.dart';
+import '../../../data/repo/status_repository.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../domain/mcp_service_catalog.dart';
 import '../../../theme/qingya_motion.dart';
@@ -107,7 +108,11 @@ class _McpProjectsTabState extends ConsumerState<McpProjectsTab> {
 
   MCPMachineOverviewItem? _activeMachine() {
     if (widget.machine != null) return widget.machine;
-    final all = collectKnownMcpMachines(widget.state);
+    final all = collectKnownMcpMachines(
+      widget.state,
+      allowedMachineIds:
+          ref.read(statusRepositoryProvider).authoritativeMachineIds,
+    );
     return all.where((m) => m.online).firstOrNull ?? all.firstOrNull;
   }
 
@@ -730,7 +735,11 @@ class _ProjectDetailDrawerState extends ConsumerState<_ProjectDetailDrawer> {
   }
 
   MCPMachineOverviewItem? _resolveMachine(McpGatewayState state) {
-    final all = collectKnownMcpMachines(state);
+    final all = collectKnownMcpMachines(
+      state,
+      allowedMachineIds:
+          ref.read(statusRepositoryProvider).authoritativeMachineIds,
+    );
     if (widget.initialMachine != null) {
       return all
               .where((m) => m.machineId == widget.initialMachine!.machineId)
@@ -904,19 +913,21 @@ class _ProjectDetailDrawerState extends ConsumerState<_ProjectDetailDrawer> {
     }
 
     if (enabled && !skill.enabled) {
-      await skillRepo.toggleSkillEnabled(skill, true);
+      unawaited(skillRepo.toggleSkillEnabled(skill, true));
     }
-    await skillRepo.batchUpsertAssignments([
-      for (final cid in targetClients)
-        SkillAssignment(
-          skillId: skill.id,
-          machineId: '',
-          clientId: cid,
-          scope: kSkillScopeProject,
-          projectId: pid,
-          enabled: enabled,
-        ),
-    ]);
+    unawaited(
+      skillRepo.batchUpsertAssignments([
+        for (final cid in targetClients)
+          SkillAssignment(
+            skillId: skill.id,
+            machineId: '',
+            clientId: cid,
+            scope: kSkillScopeProject,
+            projectId: pid,
+            enabled: enabled,
+          ),
+      ]),
+    );
   }
 
   Future<void> _removeProjectSkill(

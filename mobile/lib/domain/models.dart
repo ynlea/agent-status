@@ -386,6 +386,7 @@ class AppSettings {
     this.notifyDoneLevel = NotificationLevel.alert,
     this.notifyMutedMachines = const [],
     this.notifyMutedAgents = const [],
+    this.quotaHiddenAgents = const [],
     this.notifyMuteInForeground = true,
     this.notifyDndEnabled = false,
     this.notifyDndStartMinute = 23 * 60,
@@ -421,6 +422,9 @@ class AppSettings {
 
   /// 屏蔽通知的代理渠道列表（小写 slug，空表示全部渠道开启）。
   final List<String> notifyMutedAgents;
+
+  /// 订阅额度中隐藏展示与预警的代理列表（小写 slug，空表示全部展示）。
+  final List<String> quotaHiddenAgents;
 
   /// 应用在前台时不弹出系统通知横幅（移动端与桌面原生通知共用）。
   final bool notifyMuteInForeground;
@@ -514,6 +518,12 @@ class AppSettings {
     return base;
   }
 
+  bool isQuotaAgentHidden(String agent) {
+    final ag = agent.trim().toLowerCase();
+    if (ag.isEmpty) return false;
+    return quotaHiddenAgents.any((e) => e.trim().toLowerCase() == ag);
+  }
+
   AppSettings copyWith({
     String? baseUrl,
     String? apiKey,
@@ -527,6 +537,7 @@ class AppSettings {
     bool? notifyDone,
     List<String>? notifyMutedMachines,
     List<String>? notifyMutedAgents,
+    List<String>? quotaHiddenAgents,
     bool? notifyMuteInForeground,
     bool? notifyDndEnabled,
     int? notifyDndStartMinute,
@@ -580,6 +591,7 @@ class AppSettings {
       ),
       notifyMutedMachines: notifyMutedMachines ?? this.notifyMutedMachines,
       notifyMutedAgents: notifyMutedAgents ?? this.notifyMutedAgents,
+      quotaHiddenAgents: quotaHiddenAgents ?? this.quotaHiddenAgents,
       notifyMuteInForeground:
           notifyMuteInForeground ?? this.notifyMuteInForeground,
       notifyDndEnabled: notifyDndEnabled ?? this.notifyDndEnabled,
@@ -2318,6 +2330,119 @@ class MergedAgentQuota {
       }
     }
     return out;
+  }
+
+  List<String> get machineIds {
+    final out = <String>[];
+    final seen = <String>{};
+    for (final s in sources) {
+      final id = s.machineId.trim();
+      if (id.isNotEmpty && seen.add(id)) {
+        out.add(id);
+      }
+    }
+    return out;
+  }
+
+  /// 优先展示主快照的脱敏账号名，缺失时从同账号其他设备快照补齐。
+  String get accountLabel {
+    if (primary.accountLabel.isNotEmpty) return primary.accountLabel;
+    for (final s in sources) {
+      if (s.accountLabel.isNotEmpty) return s.accountLabel;
+    }
+    return '';
+  }
+
+  /// 优先展示主快照的套餐等级，缺失时从同账号其他设备快照补齐。
+  String get planTier {
+    if (primary.planTier.isNotEmpty) return primary.planTier;
+    for (final s in sources) {
+      if (s.planTier.isNotEmpty) return s.planTier;
+    }
+    return '';
+  }
+
+  /// 返回可用于远程刷新的在线来源设备快照（优先主快照）。
+  AgentQuotaSnapshot? get onlineSource {
+    if (primary.machineOnline) return primary;
+    for (final s in sources) {
+      if (s.machineOnline) return s;
+    }
+    return null;
+  }
+}
+
+/// 单个订阅限额桶在当前周期内对应的本地监测用量与估算费用（来自 POST /api/v1/quotas/window-usage）。
+class QuotaWindowBucketUsage {
+  const QuotaWindowBucketUsage({
+    required this.bucketId,
+    this.windowStart,
+    this.windowEnd,
+    this.supported = false,
+    this.realUsage = 0,
+    this.inputTokens = 0,
+    this.outputTokens = 0,
+    this.reasoningTokens = 0,
+    this.cacheWriteTokens = 0,
+    this.cacheHitTokens = 0,
+    this.estimatedCostUsd,
+    this.priced = false,
+    this.eventCount = 0,
+    this.accountMatched = false,
+    this.fallbackMatched = false,
+  });
+
+  final String bucketId;
+  final DateTime? windowStart;
+  final DateTime? windowEnd;
+  final bool supported;
+  final int realUsage;
+  final int inputTokens;
+  final int outputTokens;
+  final int reasoningTokens;
+  final int cacheWriteTokens;
+  final int cacheHitTokens;
+  final double? estimatedCostUsd;
+  final bool priced;
+  final int eventCount;
+  final bool accountMatched;
+  final bool fallbackMatched;
+
+  factory QuotaWindowBucketUsage.fromJson(Map<String, dynamic> json) {
+    DateTime? parseTime(dynamic v) {
+      if (v is! String || v.trim().isEmpty) return null;
+      return DateTime.tryParse(v)?.toLocal();
+    }
+
+    int parseInt(dynamic v) {
+      if (v is num) return v.toInt();
+      if (v is String) return int.tryParse(v.trim()) ?? 0;
+      return 0;
+    }
+
+    double? parseOptDouble(dynamic v) {
+      if (v is num) return v.toDouble();
+      if (v is String) return double.tryParse(v.trim());
+      return null;
+    }
+
+    return QuotaWindowBucketUsage(
+      bucketId: '${json['bucket_id'] ?? ''}'.trim(),
+      windowStart: parseTime(json['window_start']),
+      windowEnd: parseTime(json['window_end']),
+      supported: json['supported'] == true,
+      realUsage: parseInt(json['real_usage']),
+      inputTokens: parseInt(json['input_tokens']),
+      outputTokens: parseInt(json['output_tokens']),
+      reasoningTokens: parseInt(json['reasoning_tokens']),
+      cacheWriteTokens: parseInt(json['cache_write_tokens']),
+      cacheHitTokens: parseInt(json['cache_hit_tokens']),
+      estimatedCostUsd: parseOptDouble(json['estimated_cost_usd']),
+      priced: json['priced'] == true,
+      eventCount: parseInt(json['event_count']),
+      accountMatched: json['account_matched'] == true,
+      fallbackMatched: json['fallback_matched'] == true,
+    );
   }
 }
 

@@ -79,7 +79,11 @@ func (m *Memory) ApplyQuotaReport(req apitypes.QuotaReportRequest) int {
 		source := strings.TrimSpace(snap.Source)
 
 		if len(buckets) == 0 && status != apitypes.QuotaStatusOK {
-			if old, ok := m.quotas[k]; ok {
+			old, ok := m.quotas[k]
+			if !ok && accKey != "default" {
+				old, ok = m.quotas[quotaStoreKey{MachineID: req.MachineID, Agent: agent, AccountKey: "default"}]
+			}
+			if ok {
 				if len(old.Buckets) > 0 {
 					buckets = append([]apitypes.QuotaBucket(nil), old.Buckets...)
 					if !old.CapturedAt.IsZero() {
@@ -115,6 +119,9 @@ func (m *Memory) ApplyQuotaReport(req apitypes.QuotaReportRequest) int {
 			Buckets:       buckets,
 			CapturedAt:    captured.UTC(),
 			UpdatedAt:     now.UTC(),
+		}
+		if accKey != "default" {
+			delete(m.quotas, quotaStoreKey{MachineID: req.MachineID, Agent: agent, AccountKey: "default"})
 		}
 		updated++
 	}

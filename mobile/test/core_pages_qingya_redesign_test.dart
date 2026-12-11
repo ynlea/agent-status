@@ -21,6 +21,7 @@ import 'package:qingya/ui/widgets/charts/device_activity_strip.dart';
 import 'package:qingya/ui/widgets/common/dashboard_card.dart';
 import 'package:qingya/ui/widgets/quota_section.dart';
 import 'package:qingya/ui/widgets/session_card.dart';
+import 'package:qingya/ui/widgets/session_live_flow_panel.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _FixedStatusRepo extends StatusRepository {
@@ -272,6 +273,13 @@ void main() {
       expect(find.text('个实时会话'), findsOneWidget);
       expect(find.text('累计用量'), findsOneWidget);
       expect(find.byType(QingyaDashedDivider), findsWidgets);
+      expect(find.byType(SessionLiveFlowPanel), findsOneWidget);
+      expect(find.text('轻芽会话中枢'), findsOneWidget);
+
+      // 切回经典列表视图后，仍保持紧致 SessionCard 高度契约
+      await tester.tap(find.text('列表'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tester.takeException(), isNull);
 
       final cards = find.byType(SessionCard);
       expect(cards, findsNWidgets(2));
@@ -469,6 +477,138 @@ void main() {
       expect(find.byType(AgentQuotaTile), findsOneWidget);
       expect(find.text('dev@example.com · Workstation-A'), findsOneWidget);
       expect(find.text('pro@example.com · Workstation-A'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'QuotasPage config modal hides selected agent and houses unlogged diagnostics cleanly',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues(const {'demo_mode': true});
+      final prefs = await SharedPreferences.getInstance();
+      final now = DateTime.now();
+
+      final quotaState = QuotaState(
+        initialized: true,
+        quotas: [
+          AgentQuotaSnapshot(
+            machineId: 'm1',
+            machineName: '笔记本#公司',
+            machineOnline: true,
+            agent: 'antigravity',
+            accountKey: 'dev@example.com',
+            accountLabel: 'dev@example.com',
+            status: 'ok',
+            capturedAt: now,
+            buckets: [
+              QuotaBucket(
+                id: '5h',
+                label: '5h',
+                window: '5h',
+                windowMinutes: 300,
+                remainingPct: 90.0,
+                usedPct: 10.0,
+                resetsAt: now.add(const Duration(hours: 3)),
+              ),
+            ],
+          ),
+          AgentQuotaSnapshot(
+            machineId: 'm1',
+            machineName: '笔记本#公司',
+            machineOnline: true,
+            agent: 'copilot',
+            accountKey: 'user:ynlea',
+            accountLabel: 'ynlea',
+            planTier: 'individual',
+            status: 'ok',
+            capturedAt: now,
+            buckets: [
+              QuotaBucket(
+                id: 'monthly',
+                label: '每月',
+                window: 'monthly',
+                remainingPct: 0.0,
+                usedPct: 100.0,
+                resetsAt: now.add(const Duration(days: 20)),
+              ),
+            ],
+          ),
+        ],
+        diagnostics: const {
+          'm1': [
+            QuotaDiagnostic(
+              agent: 'claude',
+              installed: true,
+              loggedIn: false,
+              status: 'not_logged_in',
+              message: '未检测到登录凭证',
+            ),
+            QuotaDiagnostic(
+              agent: 'codex',
+              installed: true,
+              loggedIn: false,
+              status: 'not_logged_in',
+              message: '未登录账号',
+            ),
+          ],
+        },
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            quotaRepositoryProvider.overrideWith(
+              (ref) => _FixedQuotaRepo(ref, quotaState),
+            ),
+          ],
+          child: MaterialApp(
+            theme: QingyaTheme.light(),
+            home: const QuotasPage(),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(tester.takeException(), isNull);
+
+      // 主页面仅展示已登录代理卡片，未登录诊断不再占据主页面底部。
+      expect(find.byType(AgentQuotaTile), findsNWidgets(2));
+      expect(find.textContaining('已安装但未登录'), findsNothing);
+
+      // 点击顶部「显示配置」按钮打开弹窗。
+      await tester.tap(find.byTooltip('显示配置'));
+      await tester.pumpAndSettle();
+      expect(find.text('订阅额度显示配置'), findsOneWidget);
+      expect(find.text('已安装但未登录 / 未启用的代理（2 项）'), findsOneWidget);
+
+      // 在弹窗中展开未登录代理诊断。
+      await tester.tap(find.text('已安装但未登录 / 未启用的代理（2 项）'));
+      await tester.pumpAndSettle();
+      expect(find.text('未检测到登录凭证'), findsOneWidget);
+
+      // 在弹窗中关闭 Copilot CLI 展示，验证主页面同步隐藏且脉搏栏提示已隐藏数量。
+      await tester.tap(find.text('Copilot CLI').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(AgentQuotaTile), findsOneWidget);
+      expect(find.text('已隐藏 1 项'), findsOneWidget);
+      expect(prefs.getStringList('quota_hidden_agents'), ['copilot']);
+
+      // 点击「已隐藏 1 项」再次打开配置并恢复全部显示。
+      await tester.tap(find.text('已隐藏 1 项'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('全部显示'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(AgentQuotaTile), findsNWidgets(2));
+      expect(find.text('已隐藏 1 项'), findsNothing);
     },
   );
 

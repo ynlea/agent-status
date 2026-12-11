@@ -349,3 +349,64 @@ func IsVisibleToAgent(rules apitypes.MCPAgentVisibilityRules, normalizedClient s
 	}
 	return false
 }
+
+// WithAgentVisibility 计算单个代理开启或关闭可见性后的新规则，与前端 MCPAgentVisibilityRules.withAgentEnabled 保持一致。
+func WithAgentVisibility(rules apitypes.MCPAgentVisibilityRules, clientID string, enabled bool) apitypes.MCPAgentVisibilityRules {
+	target := NormalizeVisibilityAgentID(clientID)
+	if target == "unknown" {
+		return apitypes.MCPAgentVisibilityRules{
+			Only: append([]string(nil), rules.Only...),
+			Deny: append([]string(nil), rules.Deny...),
+		}
+	}
+	nextOnly := append([]string(nil), rules.Only...)
+	nextDeny := append([]string(nil), rules.Deny...)
+
+	hasTarget := func(list []string) bool {
+		for _, entry := range list {
+			if NormalizeVisibilityAgentID(entry) == target {
+				return true
+			}
+		}
+		return false
+	}
+	removeTarget := func(list []string) []string {
+		if len(list) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(list))
+		for _, entry := range list {
+			if NormalizeVisibilityAgentID(entry) != target {
+				out = append(out, entry)
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+
+	if enabled {
+		nextDeny = removeTarget(nextDeny)
+		if len(nextOnly) > 0 && !hasTarget(nextOnly) {
+			nextOnly = append(nextOnly, target)
+		}
+	} else {
+		if len(nextOnly) > 0 {
+			remaining := removeTarget(nextOnly)
+			if len(remaining) > 0 {
+				nextOnly = remaining
+				nextDeny = removeTarget(nextDeny)
+			} else if !hasTarget(nextDeny) {
+				nextDeny = append(nextDeny, target)
+			}
+		} else if !hasTarget(nextDeny) {
+			nextDeny = append(nextDeny, target)
+		}
+	}
+
+	return apitypes.MCPAgentVisibilityRules{
+		Only: nextOnly,
+		Deny: nextDeny,
+	}
+}

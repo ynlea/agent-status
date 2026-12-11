@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../data/prefs/active_connection.dart';
 import '../../../data/repo/mcp_repository.dart';
+import '../../../data/repo/status_repository.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../domain/mcp_service_catalog.dart';
@@ -247,7 +248,14 @@ class _McpServiceDetailBodyState extends ConsumerState<_McpServiceDetailBody> {
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
 
-    final knownMachines = collectKnownMcpMachines(mcpState);
+    ref.watch(
+      statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
+    );
+    final knownMachines = collectKnownMcpMachines(
+      mcpState,
+      allowedMachineIds:
+          ref.read(statusRepositoryProvider).authoritativeMachineIds,
+    );
     final activeMachine = knownMachines
             .cast<MCPMachineOverviewItem?>()
             .firstWhere(

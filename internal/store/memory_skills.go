@@ -141,6 +141,23 @@ func (m *Memory) listSkillSourcesLocked(st *memorySkillState) []apitypes.SkillSo
 	return out
 }
 
+func (m *Memory) deleteSkillMachineDataLocked(machineID string) {
+	if m.skills == nil {
+		return
+	}
+	delete(m.skills.machineStatus, machineID)
+	for id, a := range m.skills.assignments {
+		if a.MachineID == machineID {
+			delete(m.skills.assignments, id)
+		}
+	}
+	for id, rec := range m.skills.records {
+		if rec.MachineID == machineID {
+			delete(m.skills.records, id)
+		}
+	}
+}
+
 func (m *Memory) listSkillMachinesLocked(st *memorySkillState) []apitypes.SkillMachineStatus {
 	byID := make(map[string]*apitypes.SkillMachineStatus)
 	for mid, mac := range m.machines {
@@ -155,15 +172,15 @@ func (m *Memory) listSkillMachinesLocked(st *memorySkillState) []apitypes.SkillM
 		}
 	}
 	for mid, ms := range st.machineStatus {
+		base, ok := byID[mid]
+		if !ok {
+			continue
+		}
 		cp := cloneSkillMachineStatus(ms)
 		cp.MachineID = mid
-		if base, ok := byID[mid]; ok {
-			cp.MachineName = firstNonEmptyStrStore(base.MachineName, cp.MachineName, mid)
-			cp.Platform = firstNonEmptyStrStore(base.Platform, cp.Platform)
-			cp.Online = base.Online
-		} else {
-			cp.MachineName = firstNonEmptyStrStore(cp.MachineName, mid)
-		}
+		cp.MachineName = firstNonEmptyStrStore(base.MachineName, cp.MachineName, mid)
+		cp.Platform = firstNonEmptyStrStore(base.Platform, cp.Platform)
+		cp.Online = base.Online
 		byID[mid] = &cp
 	}
 	out := make([]apitypes.SkillMachineStatus, 0, len(byID))
@@ -888,7 +905,7 @@ func (m *Memory) GetSkillMachineStatus(machineID string) (apitypes.SkillMachineS
 
 	mac, foundMachine := m.machines[mid]
 	ms, foundStatus := st.machineStatus[mid]
-	if !foundMachine && !foundStatus {
+	if !foundMachine {
 		return apitypes.SkillMachineStatus{}, skillNotFoundErr("machine %q not found", mid)
 	}
 	if !foundStatus {

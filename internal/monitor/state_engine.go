@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -236,10 +237,22 @@ type StateEngine struct {
 	watchedDirs      map[string]struct{}
 	cancel           context.CancelFunc
 	changes          chan struct{}
-	lastDigest       string
-	lastPrune        time.Time
-	lastCandidates   []SessionLinkCandidate
-	lastCandidatesAt time.Time
+	lastDigest          string
+	lastPrune           time.Time
+	lastCandidates      []SessionLinkCandidate
+	lastCandidatesAt    time.Time
+	lastCandidatesSig   string
+	onCandidatesChanged func()
+}
+
+// SetOnCandidatesChanged 注册会话候选变化回调（用于同进程内嵌 MCP 网关即时同步归属与清理死进程连接）。
+func (e *StateEngine) SetOnCandidatesChanged(fn func()) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.onCandidatesChanged = fn
+	e.mu.Unlock()
 }
 
 // SessionLinkCandidate 承载单条监控会话及其本机宿主 PID，供嵌入式 MCP 网关做关联匹配。
@@ -634,10 +647,28 @@ func (e *StateEngine) Snapshot() []apitypes.Session {
 	})
 
 	// 同步缓存带宿主 PID 的会话候选，供同进程嵌入式 MCP 网关低开销读取。
+	// 同时按 (agent, cwd) 记录唯一宿主 PID，补全被动扫盘会话（如 Antigravity）缺失的 OwnerPID。
 	ownerPIDByKey := make(map[string]int, len(markerByKey)+len(codexMarkers))
+	ownerPIDByAgentCwd := make(map[string]int, len(markerByKey))
+	recordAgentCwdPID := func(agent, cwd string, pid int) {
+		if pid <= 1 {
+			return
+		}
+		normCwd := normalizeCwdForPIDMatch(cwd)
+		if normCwd == "" {
+			return
+		}
+		ck := agent + "\x00" + normCwd
+		if prev, exists := ownerPIDByAgentCwd[ck]; !exists {
+			ownerPIDByAgentCwd[ck] = pid
+		} else if prev != pid {
+			ownerPIDByAgentCwd[ck] = -1 // 多进程共享同一目录时标记歧义，避免误借 PID
+		}
+	}
 	for key, m := range markerByKey {
 		if m.PID > 0 {
 			ownerPIDByKey[key] = m.PID
+			recordAgentCwdPID(m.Agent, m.Cwd, m.PID)
 		}
 	}
 	for _, m := range codexMarkers {
@@ -646,21 +677,70 @@ func (e *StateEngine) Snapshot() []apitypes.Session {
 			if ownerPIDByKey[key] == 0 {
 				ownerPIDByKey[key] = m.PID
 			}
+			recordAgentCwdPID("codex", m.Cwd, m.PID)
 		}
 	}
 	candidates := make([]SessionLinkCandidate, len(out))
 	for i, s := range out {
+		pid := ownerPIDByKey[s.Agent+"\x00"+s.SessionID]
+		if pid <= 1 && strings.TrimSpace(s.ParentSessionID) != "" {
+			pid = ownerPIDByKey[s.Agent+"\x00"+strings.TrimSpace(s.ParentSessionID)]
+		}
+		if pid <= 1 && strings.TrimSpace(s.Cwd) != "" {
+			if byCwd := ownerPIDByAgentCwd[s.Agent+"\x00"+normalizeCwdForPIDMatch(s.Cwd)]; byCwd > 1 {
+				pid = byCwd
+			}
+		}
 		candidates[i] = SessionLinkCandidate{
 			Session:  s,
-			OwnerPID: ownerPIDByKey[s.Agent+"\x00"+s.SessionID],
+			OwnerPID: pid,
 		}
 	}
+	sig := formatLinkCandidatesSignature(candidates)
 	e.mu.Lock()
+	changed := sig != e.lastCandidatesSig
 	e.lastCandidates = candidates
 	e.lastCandidatesAt = now
+	e.lastCandidatesSig = sig
+	cb := e.onCandidatesChanged
 	e.mu.Unlock()
+	if changed && cb != nil {
+		cb()
+	}
 
 	return out
+}
+
+func normalizeCwdForPIDMatch(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	s = strings.TrimRight(s, "/")
+	return strings.ToLower(s)
+}
+
+func formatLinkCandidatesSignature(candidates []SessionLinkCandidate) string {
+	if len(candidates) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, c := range candidates {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(c.Session.Agent)
+		b.WriteByte('|')
+		b.WriteString(c.Session.SessionID)
+		b.WriteByte('|')
+		b.WriteString(string(c.Session.State))
+		b.WriteByte('|')
+		b.WriteString(strconv.Itoa(c.OwnerPID))
+		b.WriteByte('|')
+		b.WriteString(c.Session.Cwd)
+	}
+	return b.String()
 }
 
 func (e *StateEngine) collectCodexRollouts() []CodexSessionMeta {

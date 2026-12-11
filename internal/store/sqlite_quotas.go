@@ -122,11 +122,20 @@ ON CONFLICT(machine_id) DO UPDATE SET last_seen_at=excluded.last_seen_at, online
 		source := strings.TrimSpace(snap.Source)
 		if len(buckets) == 0 && status != apitypes.QuotaStatusOK {
 			var prevBucketsJSON, prevLabel, prevPlan, prevSource, prevCaptured string
-			if qerr := tx.QueryRow(`
+			qerr := tx.QueryRow(`
 SELECT buckets_json, account_label, plan_tier, source, captured_at
 FROM agent_quotas
 WHERE machine_id=? AND agent=? AND account_key=?
-`, req.MachineID, agent, accKey).Scan(&prevBucketsJSON, &prevLabel, &prevPlan, &prevSource, &prevCaptured); qerr == nil {
+`, req.MachineID, agent, accKey).Scan(&prevBucketsJSON, &prevLabel, &prevPlan, &prevSource, &prevCaptured)
+			if qerr != nil && accKey != "default" {
+				// 监测端升级识别到真实账号键后，若首次就遇到限流/过期，尝试沿用旧 default 行的桶数据。
+				qerr = tx.QueryRow(`
+SELECT buckets_json, account_label, plan_tier, source, captured_at
+FROM agent_quotas
+WHERE machine_id=? AND agent=? AND account_key='default'
+`, req.MachineID, agent).Scan(&prevBucketsJSON, &prevLabel, &prevPlan, &prevSource, &prevCaptured)
+			}
+			if qerr == nil {
 				var prevBuckets []apitypes.QuotaBucket
 				if json.Unmarshal([]byte(prevBucketsJSON), &prevBuckets) == nil && len(prevBuckets) > 0 {
 					buckets = prevBuckets
@@ -172,6 +181,10 @@ ON CONFLICT(machine_id, agent, account_key) DO UPDATE SET
 			planTier, source, status, strings.TrimSpace(snap.ErrorReason),
 			string(bJSON), captured.UTC().Format(time.RFC3339Nano), nowStr)
 		if err == nil {
+			// 一旦该设备的此代理已解析出明确账号键，立即清理旧的 default 占位行，避免单代理刷新时短暂并存重复卡。
+			if accKey != "default" {
+				_, _ = tx.Exec(`DELETE FROM agent_quotas WHERE machine_id=? AND agent=? AND account_key='default'`, req.MachineID, agent)
+			}
 			updated++
 		}
 	}

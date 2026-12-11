@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../data/repo/mcp_repository.dart';
+import '../../../data/repo/status_repository.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../domain/mcp_service_catalog.dart';
 import '../../../theme/qingya_motion.dart';
@@ -90,7 +91,15 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
     final compactToolbar = screenW < 640;
     final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
 
-    final machines = collectKnownMcpMachines(widget.state);
+    ref.watch(
+      statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
+    );
+    final allowedMachineIds =
+        ref.read(statusRepositoryProvider).authoritativeMachineIds;
+    final machines = collectKnownMcpMachines(
+      widget.state,
+      allowedMachineIds: allowedMachineIds,
+    );
     final selectedMachine = widget.machine;
     final effectiveFilterId = selectedMachine?.machineId;
     final isSingleDevice = selectedMachine != null;
@@ -98,6 +107,7 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
     final unified = buildMcpAggregatedServices(
       widget.state,
       filterMachineId: effectiveFilterId,
+      allowedMachineIds: allowedMachineIds,
     );
 
     final sharedCount = unified.where((e) => !e.isLocalOnly).length;
@@ -180,48 +190,11 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
       }
     }
 
-    Future<void> toggleLocalOnMachine(
-      String machineId,
-      String upstreamId,
-      bool enabled,
-    ) async {
-      final ov = resolveMachineOverride(widget.state, machineId) ??
-          MCPDeviceOverride(machineId: machineId);
-      final nextList = [
-        for (final u in ov.localUpstreams)
-          u.id == upstreamId ? u.copyWith(enabled: enabled) : u,
-      ];
-      await repo.upsertDeviceOverride(ov.copyWith(localUpstreams: nextList));
-    }
-
-    Future<void> toggleFieldOverrideOnMachine(
-      String machineId,
-      String serviceId,
-      MCPUpstreamOverride existing,
-      bool enabled,
-    ) async {
-      final ov = resolveMachineOverride(widget.state, machineId) ??
-          MCPDeviceOverride(machineId: machineId);
-      final nextMap = Map<String, MCPUpstreamOverride>.from(
-        ov.upstreamOverrides,
-      );
-      nextMap[serviceId] = MCPUpstreamOverride(
-        enabled: enabled,
-        command: existing.command,
-        args: existing.args,
-        env: existing.env,
-        cwd: existing.cwd,
-        url: existing.url,
-        headers: existing.headers,
-      );
-      await repo.upsertDeviceOverride(ov.copyWith(upstreamOverrides: nextMap));
-    }
-
     void handleToggle(McpAggregatedServiceItem item, bool enabled) {
       if (item.isSingleDeviceView && selectedMachine != null) {
         if (item.singleDeviceLocalTemplate != null) {
           unawaited(
-            toggleLocalOnMachine(
+            repo.toggleLocalUpstreamOnMachine(
               selectedMachine.machineId,
               item.upstreamId,
               enabled,
@@ -231,7 +204,7 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
         }
         if (item.singleDeviceFieldOverride != null) {
           unawaited(
-            toggleFieldOverrideOnMachine(
+            repo.toggleFieldOverrideOnMachine(
               selectedMachine.machineId,
               item.serviceId,
               item.singleDeviceFieldOverride!,
@@ -251,7 +224,7 @@ class _McpServicesTabState extends ConsumerState<McpServicesTab> {
       } else if (item.devices.length == 1 &&
           item.devices.first.localTemplate != null) {
         unawaited(
-          toggleLocalOnMachine(
+          repo.toggleLocalUpstreamOnMachine(
             item.devices.first.machine.machineId,
             item.upstreamId,
             enabled,

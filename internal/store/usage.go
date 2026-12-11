@@ -62,6 +62,7 @@ func sanitizeUsageEvent(machineID string, e apitypes.UsageEvent) (apitypes.Usage
 	if !isValidUsageAgent(e.Agent) {
 		return e, false
 	}
+	e.AccountKey = sanitizeUsageAccountKey(e.AccountKey)
 	e.SessionID = strings.TrimSpace(e.SessionID)
 	e.ParentSessionID = strings.TrimSpace(e.ParentSessionID)
 	if e.ParentSessionID == e.SessionID {
@@ -113,6 +114,17 @@ func sanitizeResponseModel(raw string) string {
 	}
 	if runes := []rune(s); len(runes) > 160 {
 		s = string(runes[:160])
+	}
+	return s
+}
+
+func sanitizeUsageAccountKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.EqualFold(s, "default") {
+		return ""
+	}
+	if len(s) > 128 {
+		s = s[:128]
 	}
 	return s
 }

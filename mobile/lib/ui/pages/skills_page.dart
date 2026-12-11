@@ -213,7 +213,8 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
     ref.watch(
       statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
     );
-    final statusMachines = ref.read(statusRepositoryProvider).machines;
+    final statusSnap = ref.read(statusRepositoryProvider);
+    final statusMachines = statusSnap.machines;
     final repo = ref.read(skillRepositoryProvider.notifier);
     final tabIndex =
         ref.watch(skillTabProvider).clamp(kSkillTabLibrary, kSkillTabDiscover);
@@ -225,7 +226,11 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
 
     final conn = ref.watch(activeConnectionProvider);
     final isLocalMode = conn.isLocalMode;
-    final machines = collectKnownSkillMachines(skillState, statusMachines);
+    final machines = collectKnownSkillMachines(
+      skillState,
+      statusMachines,
+      restrictToStatusMachines: statusSnap.authoritativeMachineIds != null,
+    );
     final selectedMachine = _resolveSelectedMachine(machines, selectedId, conn);
     final busy = skillState.busyHint != null;
 

@@ -4,8 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../data/prefs/settings_store.dart';
 import '../../data/repo/quota_repository.dart';
-import '../../domain/agent_meta.dart';
+import '../../domain/formatters.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
@@ -31,8 +32,14 @@ class QuotaHeaderIconButton extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
-    final hasAlert =
-        ref.watch(quotaRepositoryProvider).lowOrExpired().isNotEmpty;
+    final hiddenQuotaAgents = ref.watch(
+      settingsProvider.select((s) => s.quotaHiddenAgents),
+    );
+    final hasAlert = ref.watch(
+      quotaRepositoryProvider.select(
+        (q) => q.lowOrExpired(hiddenAgents: hiddenQuotaAgents).isNotEmpty,
+      ),
+    );
     return QingyaHeaderIconButton(
       icon: Icons.donut_large_rounded,
       tooltip: '订阅额度',
@@ -50,7 +57,7 @@ Future<void> showQuotaDetailSheet({
   required MergedAgentQuota merged,
   required DateTime now,
 }) async {
-  final primary = merged.primary;
+  final refreshTarget = merged.onlineSource;
   await showQingyaAdaptiveSheet<void>(
     context: context,
     desktopMaxWidth: 500,
@@ -58,14 +65,14 @@ Future<void> showQuotaDetailSheet({
       return _QuotaDetailSheet(
         merged: merged,
         now: now,
-        onTriggerRefresh: primary.machineOnline
+        onTriggerRefresh: refreshTarget != null
             ? () async {
                 Navigator.of(ctx).pop();
                 await ref
                     .read(quotaRepositoryProvider.notifier)
                     .triggerRemoteRefresh(
-                      primary.machineId,
-                      agent: primary.agent,
+                      refreshTarget.machineId,
+                      agent: refreshTarget.agent,
                     );
               }
             : null,
@@ -163,12 +170,20 @@ class _SubscriptionQuotaSectionState
   @override
   Widget build(BuildContext context) {
     final quotaState = ref.watch(quotaRepositoryProvider);
+    final hiddenAgents = ref.watch(
+      settingsProvider.select((s) => s.quotaHiddenAgents),
+    );
+    final hiddenSet = {
+      for (final a in hiddenAgents)
+        if (a.trim().isNotEmpty) a.trim().toLowerCase(),
+    };
     final mid = (widget.machineId ?? '').trim();
     final ag = (widget.agent ?? '').trim().toLowerCase();
 
     final filtered = quotaState.quotas.where((q) {
       if (mid.isNotEmpty && q.machineId != mid) return false;
       if (ag.isNotEmpty && q.agent != ag) return false;
+      if (hiddenSet.contains(q.agent.trim().toLowerCase())) return false;
       return true;
     }).toList();
 
@@ -269,6 +284,8 @@ class _AgentQuotaTileState extends State<AgentQuotaTile> {
     final idleBuckets = snap.idleBuckets;
     final shownBuckets = _showIdle ? snap.buckets : activeBuckets;
     final machines = widget.merged.machineNames;
+    final accountLabel = widget.merged.accountLabel;
+    final planTier = widget.merged.planTier;
 
     double? minRem;
     for (final b in snap.buckets) {
@@ -373,7 +390,7 @@ class _AgentQuotaTileState extends State<AgentQuotaTile> {
                                           ),
                                         ),
                                       ),
-                                      if (snap.planTier.isNotEmpty) ...[
+                                      if (planTier.isNotEmpty) ...[
                                         const SizedBox(width: 6),
                                         Container(
                                           padding: const EdgeInsets.symmetric(
@@ -389,7 +406,7 @@ class _AgentQuotaTileState extends State<AgentQuotaTile> {
                                             ),
                                           ),
                                           child: Text(
-                                            snap.planTier,
+                                            planTier,
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: TextStyle(
@@ -402,13 +419,13 @@ class _AgentQuotaTileState extends State<AgentQuotaTile> {
                                       ],
                                     ],
                                   ),
-                                  if (snap.accountLabel.isNotEmpty ||
+                                  if (accountLabel.isNotEmpty ||
                                       machines.isNotEmpty) ...[
                                     const SizedBox(height: 2),
                                     Text(
                                       [
-                                        if (snap.accountLabel.isNotEmpty)
-                                          snap.accountLabel,
+                                        if (accountLabel.isNotEmpty)
+                                          accountLabel,
                                         if (machines.isNotEmpty)
                                           machines.length == 1
                                               ? machines.first
@@ -679,7 +696,7 @@ class _QuotaBucketBar extends StatelessWidget {
   }
 }
 
-class _QuotaDetailSheet extends StatelessWidget {
+class _QuotaDetailSheet extends ConsumerStatefulWidget {
   const _QuotaDetailSheet({
     required this.merged,
     required this.now,
@@ -691,11 +708,74 @@ class _QuotaDetailSheet extends StatelessWidget {
   final Future<void> Function()? onTriggerRefresh;
 
   @override
+  ConsumerState<_QuotaDetailSheet> createState() => _QuotaDetailSheetState();
+}
+
+class _QuotaDetailSheetState extends ConsumerState<_QuotaDetailSheet> {
+  Map<String, QuotaWindowBucketUsage> _windowUsage = const {};
+  bool _loadingUsage = true;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadWindowUsage());
+  }
+
+  Future<void> _loadWindowUsage() async {
+    final data = await ref
+        .read(quotaRepositoryProvider.notifier)
+        .fetchWindowUsage(widget.merged);
+    if (!mounted) return;
+    setState(() {
+      _windowUsage = data;
+      _loadingUsage = false;
+    });
+  }
+
+  String _formatBucketUsageLine(
+    QuotaBucket bucket,
+    QuotaWindowBucketUsage? usage,
+  ) {
+    final parts = <String>[];
+    if (bucket.limitValue != null && bucket.usedValue != null) {
+      final unit = bucket.unit.trim().isNotEmpty ? ' ${bucket.unit.trim()}' : '';
+      parts.add(
+        '额度 ${bucket.usedValue!.toStringAsFixed(1)} / ${bucket.limitValue!.toStringAsFixed(1)}$unit',
+      );
+    }
+    if (_loadingUsage) {
+      parts.add('统计本周期用量…');
+      return parts.join(' · ');
+    }
+    if (usage != null && usage.supported) {
+      if (bucket.idle) {
+        parts.add('当前周期尚未开始');
+      } else if (usage.eventCount > 0 || usage.realUsage > 0) {
+        final tok = formatTokens(usage.realUsage, empty: '0');
+        final costText = usage.estimatedCostUsd != null
+            ? '约 ${formatUsd(usage.estimatedCostUsd, priced: usage.priced)}'
+            : (usage.priced ? '\$0.00' : '未定价');
+        final prefix = parts.isEmpty ? '本周期已用 ' : '本地 ';
+        parts.add('$prefix$tok');
+        parts.add(costText);
+        if (usage.eventCount > 0) {
+          parts.add('${usage.eventCount} 次');
+        }
+      } else {
+        parts.add('本周期本地暂无用量记录');
+      }
+    }
+    return parts.join(' · ');
+  }
+
+  @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final merged = widget.merged;
     final snap = merged.primary;
     final machines = merged.machineNames;
-    final age = _formatQuotaCapturedAge(snap.capturedAt, now);
+    final age = _formatQuotaCapturedAge(snap.capturedAt, widget.now);
+    final hasAnySupportedWindow = _windowUsage.values.any((u) => u.supported);
 
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(20, 10, 20, 24),
@@ -722,9 +802,9 @@ class _QuotaDetailSheet extends StatelessWidget {
                 ),
               ),
               const Spacer(),
-              if (onTriggerRefresh != null)
+              if (widget.onTriggerRefresh != null)
                 TextButton.icon(
-                  onPressed: () => unawaited(onTriggerRefresh!()),
+                  onPressed: () => unawaited(widget.onTriggerRefresh!()),
                   icon: const Icon(Icons.refresh_rounded, size: 16),
                   label: const Text('立即刷新'),
                 ),
@@ -733,8 +813,8 @@ class _QuotaDetailSheet extends StatelessWidget {
           const SizedBox(height: 4),
           Text(
             [
-              if (snap.planTier.isNotEmpty) '套餐 ${snap.planTier}',
-              if (snap.accountLabel.isNotEmpty) snap.accountLabel,
+              if (merged.planTier.isNotEmpty) '套餐 ${merged.planTier}',
+              if (merged.accountLabel.isNotEmpty) merged.accountLabel,
               if (snap.source.isNotEmpty) '来源 ${snap.source}',
               if (age.isNotEmpty) age,
             ].join(' · '),
@@ -767,15 +847,33 @@ class _QuotaDetailSheet extends StatelessWidget {
           const SizedBox(height: 16),
           for (var i = 0; i < snap.buckets.length; i++) ...[
             if (i > 0) const SizedBox(height: 12),
-            _QuotaBucketBar(bucket: snap.buckets[i], now: now),
-            if (snap.buckets[i].limitValue != null &&
-                snap.buckets[i].usedValue != null) ...[
-              const SizedBox(height: 3),
-              Text(
-                '已用 ${snap.buckets[i].usedValue!.toStringAsFixed(1)} / ${snap.buckets[i].limitValue!.toStringAsFixed(1)} ${snap.buckets[i].unit}',
-                style: qingyaMonoStyle(size: 11, color: c.textTertiary),
-              ),
-            ],
+            _QuotaBucketBar(bucket: snap.buckets[i], now: widget.now),
+            () {
+              final usage = _windowUsage[snap.buckets[i].id];
+              final line = _formatBucketUsageLine(snap.buckets[i], usage);
+              if (line.isEmpty) return const SizedBox.shrink();
+              final hasSpend = !_loadingUsage &&
+                  usage != null &&
+                  usage.supported &&
+                  (usage.realUsage > 0 || usage.eventCount > 0);
+              return Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  line,
+                  style: qingyaMonoStyle(
+                    size: 11,
+                    color: hasSpend ? c.textSecondary : c.textTertiary,
+                  ),
+                ),
+              );
+            }(),
+          ],
+          if (!_loadingUsage && hasAnySupportedWindow) ...[
+            const SizedBox(height: 14),
+            Text(
+              '本周期用量按已监测设备的本地日志与模型池统计，仅供参考',
+              style: TextStyle(fontSize: 11, color: c.textTertiary),
+            ),
           ],
         ],
       ),
@@ -837,7 +935,17 @@ class _DeviceQuotaCardState extends ConsumerState<DeviceQuotaCard> {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final quotaState = ref.watch(quotaRepositoryProvider);
-    final quotas = quotaState.forMachine(widget.machineId);
+    final hiddenAgents = ref.watch(
+      settingsProvider.select((s) => s.quotaHiddenAgents),
+    );
+    final hiddenSet = {
+      for (final a in hiddenAgents)
+        if (a.trim().isNotEmpty) a.trim().toLowerCase(),
+    };
+    final quotas = quotaState
+        .forMachine(widget.machineId)
+        .where((q) => !hiddenSet.contains(q.agent.trim().toLowerCase()))
+        .toList();
     final diags = quotaState.diagnosticsForMachine(widget.machineId);
     final unloggedInstalled =
         diags.where((d) => !d.loggedIn && (d.installed || d.disabled)).toList();

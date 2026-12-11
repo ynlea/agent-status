@@ -22,6 +22,7 @@ class MoversComparisonCard extends StatelessWidget {
     required this.groupBy,
     this.groupControl,
     this.onTapKey,
+    this.availableWidth,
   });
 
   final UsageBreakdown? current;
@@ -29,6 +30,9 @@ class MoversComparisonCard extends StatelessWidget {
   final String groupBy;
   final Widget? groupControl;
   final void Function(String key)? onTapKey;
+
+  /// 外层已知内容宽度时可直接传入以跳过内部 LayoutBuilder，便于外层使用 IntrinsicHeight 对齐同行卡片高度。
+  final double? availableWidth;
 
   String _formatName(String raw) {
     final k = raw.trim();
@@ -165,6 +169,70 @@ class MoversComparisonCard extends StatelessWidget {
       );
     }
 
+    Widget buildComparisonBody(double maxWidth) {
+      final sideBySide = maxWidth >= 680;
+      if (!sideBySide) {
+        final compactRow = maxWidth < 440;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            buildColumn(
+              heading: '增长最多',
+              items: topRisers,
+              toneColor: c.trendUp,
+              emptyText: '本期无明显增长项',
+              compact: compactRow,
+              mirrored: false,
+            ),
+            const SizedBox(height: 16),
+            Divider(height: 1, color: c.divider),
+            const SizedBox(height: 14),
+            buildColumn(
+              heading: '回落最多',
+              items: topFallers,
+              toneColor: c.trendDown,
+              emptyText: '本期无明显回落项',
+              compact: compactRow,
+              mirrored: false,
+            ),
+          ],
+        );
+      }
+
+      final colCompact = ((maxWidth - 41) / 2) < 380;
+      return IntrinsicHeight(
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: buildColumn(
+                heading: '回落最多',
+                items: topFallers,
+                toneColor: c.trendDown,
+                emptyText: '本期无明显回落项',
+                compact: colCompact,
+                mirrored: true,
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: _DashedZeroAxis(color: c.divider),
+            ),
+            Expanded(
+              child: buildColumn(
+                heading: '增长最多',
+                items: topRisers,
+                toneColor: c.trendUp,
+                emptyText: '本期无明显增长项',
+                compact: colCompact,
+                mirrored: false,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     return DashboardCard(
       title: '周期异动',
       subtitle: previous == null
@@ -181,71 +249,12 @@ class MoversComparisonCard extends StatelessWidget {
                 ),
               ),
             )
-          : LayoutBuilder(
-              builder: (context, constraints) {
-                final sideBySide = constraints.maxWidth >= 680;
-                if (!sideBySide) {
-                  final compactRow = constraints.maxWidth < 440;
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      buildColumn(
-                        heading: '增长最多',
-                        items: topRisers,
-                        toneColor: c.trendUp,
-                        emptyText: '本期无明显增长项',
-                        compact: compactRow,
-                        mirrored: false,
-                      ),
-                      const SizedBox(height: 16),
-                      Divider(height: 1, color: c.divider),
-                      const SizedBox(height: 14),
-                      buildColumn(
-                        heading: '回落最多',
-                        items: topFallers,
-                        toneColor: c.trendDown,
-                        emptyText: '本期无明显回落项',
-                        compact: compactRow,
-                        mirrored: false,
-                      ),
-                    ],
-                  );
-                }
-
-                final colCompact = ((constraints.maxWidth - 41) / 2) < 380;
-                return IntrinsicHeight(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Expanded(
-                        child: buildColumn(
-                          heading: '回落最多',
-                          items: topFallers,
-                          toneColor: c.trendDown,
-                          emptyText: '本期无明显回落项',
-                          compact: colCompact,
-                          mirrored: true,
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: _DashedZeroAxis(color: c.divider),
-                      ),
-                      Expanded(
-                        child: buildColumn(
-                          heading: '增长最多',
-                          items: topRisers,
-                          toneColor: c.trendUp,
-                          emptyText: '本期无明显增长项',
-                          compact: colCompact,
-                          mirrored: false,
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
+          : availableWidth != null
+              ? buildComparisonBody(availableWidth!)
+              : LayoutBuilder(
+                  builder: (context, constraints) =>
+                      buildComparisonBody(constraints.maxWidth),
+                ),
     );
   }
 }

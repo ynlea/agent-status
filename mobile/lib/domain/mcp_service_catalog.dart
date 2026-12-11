@@ -253,10 +253,17 @@ MCPDeviceOverride? resolveMachineOverride(
 }
 
 /// 收集所有已知设备（概览列表 + 配置覆写/详情中出现但尚未在概览中的设备）。
-List<MCPMachineOverviewItem> collectKnownMcpMachines(McpGatewayState state) {
+/// 若传入 [allowedMachineIds]（来自监控中心设备页权威列表），自动剔除已删除设备的残留项。
+List<MCPMachineOverviewItem> collectKnownMcpMachines(
+  McpGatewayState state, {
+  Set<String>? allowedMachineIds,
+}) {
   final byId = <String, MCPMachineOverviewItem>{};
   final order = <String>[];
+  bool isAllowed(String mid) =>
+      allowedMachineIds == null || allowedMachineIds.contains(mid);
   void put(MCPMachineOverviewItem item) {
+    if (!isAllowed(item.machineId)) return;
     if (!byId.containsKey(item.machineId)) {
       order.add(item.machineId);
     }
@@ -269,7 +276,7 @@ List<MCPMachineOverviewItem> collectKnownMcpMachines(McpGatewayState state) {
   }
   for (final ov in state.config?.deviceOverrides ?? const <MCPDeviceOverride>[]) {
     final mid = ov.machineId.trim();
-    if (mid.isEmpty || byId.containsKey(mid)) continue;
+    if (mid.isEmpty || byId.containsKey(mid) || !isAllowed(mid)) continue;
     final detail = state.detailFor(mid);
     put(
       MCPMachineOverviewItem(
@@ -285,7 +292,7 @@ List<MCPMachineOverviewItem> collectKnownMcpMachines(McpGatewayState state) {
   }
   for (final entry in state.machineDetails.entries) {
     final mid = entry.key.trim();
-    if (mid.isEmpty || byId.containsKey(mid)) continue;
+    if (mid.isEmpty || byId.containsKey(mid) || !isAllowed(mid)) continue;
     final d = entry.value;
     put(
       MCPMachineOverviewItem(
@@ -325,10 +332,14 @@ MCPUpstreamRuntime? findDefaultScopeRuntime(
 List<McpAggregatedServiceItem> buildMcpAggregatedServices(
   McpGatewayState state, {
   String? filterMachineId,
+  Set<String>? allowedMachineIds,
 }) {
   final targetMid = (filterMachineId ?? '').trim();
   final isSingleDevice = targetMid.isNotEmpty;
-  final knownMachines = collectKnownMcpMachines(state);
+  final knownMachines = collectKnownMcpMachines(
+    state,
+    allowedMachineIds: allowedMachineIds,
+  );
 
   final globalUpstreams = [
     for (final g in state.config?.upstreams ?? const <MCPUpstreamTemplate>[])

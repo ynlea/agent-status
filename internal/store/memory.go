@@ -373,6 +373,7 @@ func (m *Memory) DeleteMachine(machineID string) error {
 	}
 	delete(m.quotaDiags, machineID)
 	m.deleteMCPMachineDataLocked(machineID)
+	m.deleteSkillMachineDataLocked(machineID)
 	return nil
 }
 
@@ -491,6 +492,10 @@ func (m *Memory) ApplyUsageReport(req apitypes.UsageReportRequest) (accepted, du
 			}
 			if old.ParentSessionID == "" && e.ParentSessionID != "" {
 				old.ParentSessionID = e.ParentSessionID
+				updated = true
+			}
+			if old.AccountKey == "" && e.AccountKey != "" {
+				old.AccountKey = e.AccountKey
 				updated = true
 			}
 			if old.ReportedCostUSD == nil && e.ReportedCostUSD != nil {

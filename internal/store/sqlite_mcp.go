@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ynlea/agent-status/internal/mcp"
 	"github.com/ynlea/agent-status/pkg/apitypes"
 )
 
@@ -864,6 +865,135 @@ ON CONFLICT(machine_id) DO UPDATE SET
 		return apitypes.MCPDeviceOverride{}, 0, err
 	}
 	return o, ver, nil
+}
+
+func (s *SQLiteStore) BatchUpdateMCPAgentVisibility(req apitypes.MCPAgentVisibilityBatchRequest) (apitypes.MCPAgentVisibilityBatchResponse, error) {
+	clientID, items, err := normalizeMCPAgentVisibilityBatchRequest(req)
+	if err != nil {
+		return apitypes.MCPAgentVisibilityBatchResponse{}, err
+	}
+	now := time.Now().UTC()
+	nowStr := formatSQLiteTime(now)
+
+	var (
+		ver              int64
+		updatedUpstreams []apitypes.MCPUpstreamTemplate
+		updatedOverrides []apitypes.MCPDeviceOverride
+	)
+	localByMachine := make(map[string][]normalizedMCPVisibilityItem)
+	localMachineOrder := make([]string, 0)
+	globalItems := make([]normalizedMCPVisibilityItem, 0, len(items))
+	for _, item := range items {
+		if item.Scope == "device_local" {
+			if _, seen := localByMachine[item.MachineID]; !seen {
+				localMachineOrder = append(localMachineOrder, item.MachineID)
+			}
+			localByMachine[item.MachineID] = append(localByMachine[item.MachineID], item)
+			continue
+		}
+		globalItems = append(globalItems, item)
+	}
+
+	err = s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		q := sqlConnQueryer{ctx: ctx, conn: conn}
+		for _, item := range globalItems {
+			var rawJSON string
+			qerr := conn.QueryRowContext(
+				ctx,
+				`SELECT def_json FROM mcp_upstreams WHERE scope = ? AND upstream_id = ?`,
+				apitypes.MCPScopeGlobal,
+				item.UpstreamID,
+			).Scan(&rawJSON)
+			if qerr == sql.ErrNoRows {
+				continue
+			}
+			if qerr != nil {
+				return qerr
+			}
+			var cur apitypes.MCPUpstreamTemplate
+			if uerr := json.Unmarshal([]byte(rawJSON), &cur); uerr != nil {
+				return uerr
+			}
+			cur.Agents = mcp.WithAgentVisibility(cur.Agents, clientID, item.Enabled)
+			norm, verr := ValidateAndNormalizeMCPUpstream(cur, apitypes.MCPScopeGlobal)
+			if verr != nil {
+				return verr
+			}
+			norm.UpdatedAt = now
+			encoded, merr := json.Marshal(norm)
+			if merr != nil {
+				return merr
+			}
+			if _, eerr := conn.ExecContext(ctx, `
+UPDATE mcp_upstreams SET def_json = ?, updated_at = ? WHERE scope = ? AND upstream_id = ?`,
+				string(encoded), nowStr, apitypes.MCPScopeGlobal, norm.ID); eerr != nil {
+				return eerr
+			}
+			updatedUpstreams = append(updatedUpstreams, norm)
+		}
+
+		for _, mid := range localMachineOrder {
+			curOv, exists, rerr := readMCPDeviceOverride(q, mid)
+			if rerr != nil {
+				return rerr
+			}
+			if !exists {
+				continue
+			}
+			targetEnabled := make(map[string]bool, len(localByMachine[mid]))
+			for _, item := range localByMachine[mid] {
+				targetEnabled[item.UpstreamID] = item.Enabled
+			}
+			touched := false
+			for i := range curOv.LocalUpstreams {
+				uid := strings.ToLower(strings.TrimSpace(curOv.LocalUpstreams[i].ID))
+				enabled, matched := targetEnabled[uid]
+				if !matched {
+					continue
+				}
+				curOv.LocalUpstreams[i].Agents = mcp.WithAgentVisibility(curOv.LocalUpstreams[i].Agents, clientID, enabled)
+				curOv.LocalUpstreams[i].UpdatedAt = now
+				touched = true
+			}
+			if !touched {
+				continue
+			}
+			normOv, verr := ValidateAndNormalizeMCPDeviceOverride(curOv)
+			if verr != nil {
+				return verr
+			}
+			normOv.UpdatedAt = now
+			encoded, merr := json.Marshal(normOv)
+			if merr != nil {
+				return merr
+			}
+			if _, eerr := conn.ExecContext(ctx, `
+INSERT INTO mcp_device_overrides(machine_id, override_json, updated_at)
+VALUES(?, ?, ?)
+ON CONFLICT(machine_id) DO UPDATE SET
+  override_json = excluded.override_json,
+  updated_at = excluded.updated_at`, normOv.MachineID, string(encoded), nowStr); eerr != nil {
+				return eerr
+			}
+			updatedOverrides = append(updatedOverrides, normOv)
+		}
+
+		if len(updatedUpstreams) > 0 || len(updatedOverrides) > 0 {
+			ver, err = bumpMCPConfigVersionConn(ctx, conn, now)
+			return err
+		}
+		ver, _, _, err = s.readMCPSettingsDB(q)
+		return err
+	})
+	if err != nil {
+		return apitypes.MCPAgentVisibilityBatchResponse{}, err
+	}
+	return apitypes.MCPAgentVisibilityBatchResponse{
+		OK:               true,
+		Version:          ver,
+		UpdatedUpstreams: updatedUpstreams,
+		UpdatedOverrides: updatedOverrides,
+	}, nil
 }
 
 func (s *SQLiteStore) ListMCPSecrets(scope string) ([]apitypes.MCPSecretMeta, error) {
@@ -1863,22 +1993,19 @@ func (s *SQLiteStore) ListMCPMachines() (apitypes.MCPMachinesOverviewResponse, e
 	}
 	_ = mRows.Close()
 
-	// 2. 加载单机覆写（含尚未上报状态的无头服务器预设覆写）。
+	// 2. 加载单机覆写（仅补充仍存在于设备表中的设备，忽略已删除设备的残留覆写）。
 	overrides, err := readAllMCPDeviceOverrides(rdb)
 	if err != nil {
 		return apitypes.MCPMachinesOverviewResponse{}, err
 	}
 	for _, ov := range overrides {
-		overridesByID[ov.MachineID] = ov
 		if _, ok := itemsByID[ov.MachineID]; !ok {
-			itemsByID[ov.MachineID] = &apitypes.MCPMachineOverviewItem{
-				MachineID:   ov.MachineID,
-				MachineName: ov.MachineID,
-			}
+			continue
 		}
+		overridesByID[ov.MachineID] = ov
 	}
 
-	// 3. 加载网关运行态摘要。
+	// 3. 加载网关运行态摘要（仅补充仍存在于设备表中的设备）。
 	sRows, err := rdb.Query(`SELECT machine_id, summary_json FROM mcp_machine_status`)
 	if err != nil {
 		return apitypes.MCPMachinesOverviewResponse{}, err
@@ -1888,14 +2015,13 @@ func (s *SQLiteStore) ListMCPMachines() (apitypes.MCPMachinesOverviewResponse, e
 		if err := sRows.Scan(&mid, &raw); err != nil {
 			continue
 		}
+		it, ok := itemsByID[mid]
+		if !ok {
+			continue
+		}
 		var sum apitypes.MCPMachineSummary
 		if json.Unmarshal([]byte(raw), &sum) != nil {
 			continue
-		}
-		it, ok := itemsByID[mid]
-		if !ok {
-			it = &apitypes.MCPMachineOverviewItem{MachineID: mid, MachineName: mid}
-			itemsByID[mid] = it
 		}
 		it.Summary = sum
 		hasStatus[mid] = true

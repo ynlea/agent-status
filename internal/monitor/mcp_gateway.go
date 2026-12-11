@@ -69,6 +69,8 @@ type MCPController struct {
 	syncCh            chan struct{}
 	reportCh          chan struct{}
 	immediateReportCh chan struct{}
+	clientRefreshCh   chan struct{}
+	linkSyncCh        chan struct{}
 
 	liveWatchActive atomic.Bool
 	liveSinkMu      sync.RWMutex
@@ -101,6 +103,8 @@ func NewMCPController(cfg *Config, rep *Reporter, logger *slog.Logger) *MCPContr
 		syncCh:               make(chan struct{}, 1),
 		reportCh:             make(chan struct{}, 1),
 		immediateReportCh:    make(chan struct{}, 1),
+		clientRefreshCh:      make(chan struct{}, 1),
+		linkSyncCh:           make(chan struct{}, 1),
 	}
 
 	// 启动前优先加载离线缓存，确保服务端不可达时本机工具与默认令牌立即可用。
@@ -146,6 +150,7 @@ func NewMCPController(cfg *Config, rep *Reporter, logger *slog.Logger) *MCPContr
 			})
 		},
 		AgentSessionProvider: c.agentSessionCandidates,
+		PeerPIDAlive:         IsPIDAlive,
 		Logger: func(format string, args ...any) {
 			c.log().Info(fmt.Sprintf(format, args...))
 		},
@@ -161,6 +166,19 @@ func (c *MCPController) SetStateEngine(engine *StateEngine) {
 	c.stateMu.Lock()
 	c.stateEngine = engine
 	c.stateMu.Unlock()
+	if engine != nil {
+		engine.SetOnCandidatesChanged(c.signalLinkSync)
+	}
+}
+
+func (c *MCPController) signalLinkSync() {
+	if c == nil || c.linkSyncCh == nil {
+		return
+	}
+	select {
+	case c.linkSyncCh <- struct{}{}:
+	default:
+	}
 }
 
 func (c *MCPController) agentSessionCandidates() []mcp.AgentSessionCandidate {
@@ -396,9 +414,10 @@ func (c *MCPController) Start(ctx context.Context) error {
 		)
 	}
 
-	c.wg.Add(2)
+	c.wg.Add(3)
 	go c.runSyncLoop(loopCtx)
 	go c.runReportLoop(loopCtx)
+	go c.runClientRefreshLoop(loopCtx)
 
 	// 启动后立即异步拉取最新服务端配置并上报运行态。
 	c.TriggerSync()
@@ -523,6 +542,10 @@ func (c *MCPController) runReportLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.linkSyncCh:
+			if c.gw != nil {
+				c.gw.SyncAgentSessionLinks()
+			}
 		case <-c.immediateReportCh:
 			stopDebounce()
 			doReport()
@@ -769,6 +792,65 @@ func (c *MCPController) enabledUpstreamKeys() []string {
 // RefreshClientStatuses 强制重新探测本机 16 个预设客户端接入状态并更新内存缓存。
 func (c *MCPController) RefreshClientStatuses() []apitypes.MCPClientSetupStatus {
 	return c.getOrRefreshClientStatuses(true)
+}
+
+// patchCachedClientStatus 在单客户端写入/移除网关配置后立即修正内存缓存，避免等待全量 16 端扫描。
+func (c *MCPController) patchCachedClientStatus(clientID string, configured bool, serverKey, targetPath string) {
+	if c == nil {
+		return
+	}
+	norm := strings.ToLower(strings.TrimSpace(clientID))
+	if norm == "" {
+		return
+	}
+	c.clientsMu.Lock()
+	defer c.clientsMu.Unlock()
+	for i := range c.cachedClients {
+		if strings.ToLower(strings.TrimSpace(c.cachedClients[i].Client)) != norm {
+			continue
+		}
+		c.cachedClients[i].Configured = configured
+		if configured {
+			c.cachedClients[i].FileExists = true
+			if strings.TrimSpace(serverKey) != "" {
+				c.cachedClients[i].ServerKey = strings.TrimSpace(serverKey)
+			}
+		} else {
+			c.cachedClients[i].ServerKey = ""
+		}
+		if strings.TrimSpace(targetPath) != "" && strings.TrimSpace(c.cachedClients[i].DefaultPath) == "" {
+			c.cachedClients[i].DefaultPath = strings.TrimSpace(targetPath)
+		}
+		c.clientsUpdatedAt = time.Now().UTC()
+		break
+	}
+}
+
+// triggerClientStatusesRefreshAsync 非阻塞触发后台 16 客户端全量重扫并在完成后上报最新状态。
+func (c *MCPController) triggerClientStatusesRefreshAsync() {
+	if c == nil || c.isDraining() || c.clientRefreshCh == nil {
+		return
+	}
+	select {
+	case c.clientRefreshCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *MCPController) runClientRefreshLoop(ctx context.Context) {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.clientRefreshCh:
+			if c.isDraining() {
+				return
+			}
+			c.RefreshClientStatuses()
+			c.signalReport()
+		}
+	}
 }
 
 func (c *MCPController) setCachedClientStatuses(statuses []apitypes.MCPClientSetupStatus) {

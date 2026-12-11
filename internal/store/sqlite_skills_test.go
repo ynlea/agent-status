@@ -439,6 +439,27 @@ func runSkillStoreSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if err != nil || ov.ConfigVersion != res3.ConfigVersion || len(ov.Machines) != 1 {
 			t.Fatalf("unexpected machines overview: %+v err=%v", ov, err)
 		}
+
+		// 删除设备后，技能状态与设备级分配应一并清理且不再出现在设备列表中（全局技能本身保留）。
+		if err := st.DeleteMachine("m1"); err != nil {
+			t.Fatalf("DeleteMachine m1 failed: %v", err)
+		}
+		ovAfterDel, err := st.ListSkillMachines()
+		if err != nil || len(ovAfterDel.Machines) != 0 {
+			t.Fatalf("expected deleted machine excluded from ListSkillMachines, got %+v err=%v", ovAfterDel, err)
+		}
+		if _, err := st.GetSkillMachineStatus("m1"); !errors.Is(err, ErrSkillNotFound) {
+			t.Fatalf("expected ErrSkillNotFound after DeleteMachine, got %v", err)
+		}
+		snapAfterDel, err := st.GetSkillConfigSnapshot()
+		if err != nil || len(snapAfterDel.Machines) != 0 {
+			t.Fatalf("expected deleted machine excluded from GetSkillConfigSnapshot, got %+v err=%v", snapAfterDel.Machines, err)
+		}
+		for _, a := range snapAfterDel.Assignments {
+			if a.MachineID == "m1" {
+				t.Fatalf("expected assignments for deleted machine m1 removed, found %+v", a)
+			}
+		}
 	})
 }
 

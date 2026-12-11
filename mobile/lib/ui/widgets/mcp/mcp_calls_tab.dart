@@ -362,7 +362,11 @@ Future<void> confirmClearMcpCalls(
   MCPMachineOverviewItem? machine,
 }) async {
   final filter = state.callsFilter;
-  final machines = collectKnownMcpMachines(state);
+  final machines = collectKnownMcpMachines(
+    state,
+    allowedMachineIds:
+        ref.read(statusRepositoryProvider).authoritativeMachineIds,
+  );
   final targetMachine = machine ??
       (filter.machineId.isEmpty
           ? null

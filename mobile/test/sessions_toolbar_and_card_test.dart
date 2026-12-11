@@ -7,6 +7,7 @@ import 'package:qingya/theme/qingya_theme.dart';
 import 'package:qingya/ui/pages/sessions_page.dart';
 import 'package:qingya/ui/widgets/common/glass_surface.dart';
 import 'package:qingya/ui/widgets/session_card.dart';
+import 'package:qingya/ui/widgets/session_live_flow_panel.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -87,7 +88,10 @@ void main() {
       findsOneWidget,
     );
 
-    // 校验卡片紧凑高度（不再被硬撑到 184px）
+    // 桌面宽屏默认呈现三栏流向中枢，切到列表模式校验紧凑卡片高度（不再被硬撑到 184px）
+    expect(find.byType(SessionLiveFlowPanel), findsOneWidget);
+    await tester.tap(find.text('列表'));
+    await tester.pumpAndSettle();
     final firstCard = find.byType(SessionCard).first;
     expect(firstCard, findsOneWidget);
     final cardSize = tester.getSize(firstCard);

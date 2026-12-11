@@ -6,7 +6,9 @@ import 'package:go_router/go_router.dart';
 
 import '../../../data/prefs/active_connection.dart';
 import '../../../data/repo/mcp_repository.dart';
+import '../../../data/repo/status_repository.dart';
 import '../../../domain/mcp_models.dart';
+import '../../../domain/mcp_service_catalog.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 import '../common/dashboard_card.dart';
@@ -206,8 +208,16 @@ class _McpGatewaySettingsSectionState
     final isLocalMode = conn.isLocalMode;
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
+    ref.watch(
+      statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
+    );
+    final allowedMachineIds =
+        ref.read(statusRepositoryProvider).authoritativeMachineIds;
     final selectedId = ref.watch(mcpSelectedMachineIdProvider);
-    final machines = mcpState.machines;
+    final machines = collectKnownMcpMachines(
+      mcpState,
+      allowedMachineIds: allowedMachineIds,
+    );
 
     final localId = conn.localMachineId.trim();
     final MCPMachineOverviewItem? activeMachine = machines.isEmpty

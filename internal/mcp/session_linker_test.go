@@ -182,6 +182,18 @@ func TestMatchAgentSessionStratifiedAndConservative(t *testing.T) {
 	if res.SessionID != "" {
 		t.Fatalf("expected empty when both sessions are done, got: %+v", res)
 	}
+
+	// 7. 连接已拿到 PeerPID 且全部候选带明确 OwnerPID 但完全不匹配：绝不落入 working / unique_active 误绑
+	res = MatchAgentSession(SessionLinkRequest{
+		ClientName:    "antigravity-client",
+		PeerPID:       8888,
+		PeerAncestors: []int{8888, 7777},
+	}, []AgentSessionCandidate{
+		{SessionID: "agy-live", Agent: "antigravity", DisplayName: "当前会话", State: apitypes.StateWorking, Cwd: "/work/app", OwnerPID: 2001},
+	})
+	if res.SessionID != "" {
+		t.Fatalf("expected empty when PeerPID mismatches all known OwnerPIDs, got: %+v", res)
+	}
 }
 
 func TestGatewayDynamicSessionAttributionAndRefresh(t *testing.T) {
@@ -411,5 +423,65 @@ func TestGatewayDynamicSessionAttributionAndRefresh(t *testing.T) {
 		if rep3.Calls[i].AgentSessionID != want {
 			t.Errorf("call[%d] AgentSessionID = %q, want %q", i, rep3.Calls[i].AgentSessionID, want)
 		}
+	}
+}
+
+func TestSessionStoreReapsDeadPIDAndSupersededReconnects(t *testing.T) {
+	store := NewSessionStore(
+		time.Millisecond,
+		func() *EffectiveConfig { return &EffectiveConfig{Version: 1} },
+		func() map[string]*UpstreamCatalog { return nil },
+		func() map[string]int { return nil },
+		nil,
+		nil,
+	)
+
+	// 1. 对端进程退出后，即便未建立 SSE 流且未满 30 分钟空闲阈值，ReapExpired 也应立刻清理
+	sDead := store.RegisterInitializedSession(sessionInitParams{
+		ClientName: "antigravity-client",
+		AutoMode:   true,
+		PeerPID:    41001,
+	})
+	sAlive := store.RegisterInitializedSession(sessionInitParams{
+		ClientName: "antigravity-client",
+		AutoMode:   true,
+		PeerPID:    41002,
+	})
+	reaped := store.ReapExpired(&EffectiveConfig{Version: 1}, func(pid int) bool {
+		return pid == 41002
+	})
+	if len(reaped) != 1 || reaped[0] != sDead.ID {
+		t.Fatalf("expected dead PID session %q reaped, got %v", sDead.ID, reaped)
+	}
+	if _, ok := store.Get(sAlive.ID); !ok {
+		t.Fatalf("expected alive PID session %q preserved", sAlive.ID)
+	}
+
+	// 2. 同一进程并发初始化（10s 宽限期内）保留双连接；超过宽限期的空闲旧连接在重新握手时自动顶替清理
+	sTwin := store.RegisterInitializedSession(sessionInitParams{
+		ClientName: "antigravity-client",
+		AutoMode:   true,
+		PeerPID:    41002,
+	})
+	if store.ActiveCount() != 2 {
+		t.Fatalf("expected twin startup connections preserved within grace, got %d", store.ActiveCount())
+	}
+	sAlive.mu.Lock()
+	sAlive.LastActiveAt = time.Now().UTC().Add(-samePIDReconnectGrace - time.Second)
+	sAlive.mu.Unlock()
+
+	sNew := store.RegisterInitializedSession(sessionInitParams{
+		ClientName: "antigravity-client",
+		AutoMode:   true,
+		PeerPID:    41002,
+	})
+	if _, ok := store.Get(sAlive.ID); ok {
+		t.Fatalf("expected stale superseded session %q closed on reconnect", sAlive.ID)
+	}
+	if _, ok := store.Get(sTwin.ID); !ok {
+		t.Fatalf("expected fresh sibling session %q preserved", sTwin.ID)
+	}
+	if _, ok := store.Get(sNew.ID); !ok {
+		t.Fatalf("expected newly initialized session %q active", sNew.ID)
 	}
 }

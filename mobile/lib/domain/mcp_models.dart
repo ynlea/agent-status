@@ -3468,3 +3468,55 @@ List<T> _listMap<T>(dynamic v, T Function(Map<String, dynamic>) parser) {
       if (item is Map) parser(item.cast<String, dynamic>()),
   ];
 }
+
+/// 单条 MCP 上游服务的代理可见性批量更新项。
+class MCPAgentVisibilityBatchItem {
+  const MCPAgentVisibilityBatchItem({
+    this.scope = kMCPScopeGlobal,
+    this.machineId = '',
+    required this.upstreamId,
+    required this.enabled,
+  });
+
+  final String scope; // global | device_local
+  final String machineId;
+  final String upstreamId;
+  final bool enabled;
+
+  String get targetKey => scope == 'device_local'
+      ? 'device_local:${machineId.trim()}:${upstreamId.trim().toLowerCase()}'
+      : 'global:${upstreamId.trim().toLowerCase()}';
+
+  Map<String, dynamic> toJson() => {
+        'scope': scope,
+        if (machineId.trim().isNotEmpty) 'machine_id': machineId.trim(),
+        'upstream_id': upstreamId,
+        'enabled': enabled,
+      };
+}
+
+/// 批量更新 MCP 代理可见性的响应体。
+class MCPAgentVisibilityBatchResponse {
+  const MCPAgentVisibilityBatchResponse({
+    this.ok = false,
+    this.version = 0,
+    this.updatedUpstreams = const [],
+    this.updatedOverrides = const [],
+  });
+
+  final bool ok;
+  final int version;
+  final List<MCPUpstreamTemplate> updatedUpstreams;
+  final List<MCPDeviceOverride> updatedOverrides;
+
+  factory MCPAgentVisibilityBatchResponse.fromJson(Map<String, dynamic> json) {
+    return MCPAgentVisibilityBatchResponse(
+      ok: json['ok'] == true,
+      version: _int(json['version']),
+      updatedUpstreams:
+          _listMap(json['updated_upstreams'], MCPUpstreamTemplate.fromJson),
+      updatedOverrides:
+          _listMap(json['updated_overrides'], MCPDeviceOverride.fromJson),
+    );
+  }
+}

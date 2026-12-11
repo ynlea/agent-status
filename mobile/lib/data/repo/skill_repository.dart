@@ -1,13 +1,16 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../ui/widgets/common/global_notice.dart';
 import '../api/rest_client.dart';
 import '../api/skill_api.dart';
 import '../api/skill_file_reader.dart';
 import '../models/skill_models.dart';
 import '../prefs/active_connection.dart';
+import 'optimistic_queue.dart';
 
 /// 技能管理子页索引常量（桌面侧栏「技能管理」分组与手机端分段切换共用）。
 const int kSkillTabLibrary = 0;
@@ -309,13 +312,19 @@ class SkillRepository extends StateNotifier<SkillState> {
 
   final Ref _ref;
   Timer? _wsConfigDebounce;
+  Timer? _postSettingsRefreshTimer;
   int _connectionEpoch = 0;
+  OptimisticIntentCoalescer<Object?> _optimisticQueue =
+      OptimisticIntentCoalescer<Object?>();
 
   ActiveConnection get _conn => _ref.read(activeConnectionProvider);
 
   void _resetForConnectionChange() {
     _connectionEpoch++;
     _wsConfigDebounce?.cancel();
+    _postSettingsRefreshTimer?.cancel();
+    _optimisticQueue.dispose();
+    _optimisticQueue = OptimisticIntentCoalescer<Object?>();
     // 切换本地/在线模式或服务端地址时清空旧技能缓存，防止跨环境串数据。
     try {
       _ref.read(skillSelectedMachineIdProvider.notifier).state = null;
@@ -337,7 +346,25 @@ class SkillRepository extends StateNotifier<SkillState> {
   @override
   void dispose() {
     _wsConfigDebounce?.cancel();
+    _postSettingsRefreshTimer?.cancel();
+    _optimisticQueue.dispose();
     super.dispose();
+  }
+
+  void _schedulePostSettingsRefresh() {
+    if (_conn.demoMode) return;
+    _postSettingsRefreshTimer?.cancel();
+    _postSettingsRefreshTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (mounted) unawaited(refreshAll(silent: true));
+    });
+  }
+
+  void _reportOptimisticError(String actionLabel, Object error) {
+    final msg = _friendlyError(error);
+    if (mounted) {
+      state = state.copyWith(error: msg);
+    }
+    showGlobalNotice('$actionLabel失败：$msg', isError: true);
   }
 
   // ---- WebSocket 增量联动 ----
@@ -366,6 +393,7 @@ class SkillRepository extends StateNotifier<SkillState> {
           ]
         : [...state.machines, status];
     state = state.copyWith(machines: nextMachines);
+    _optimisticQueue.reapplyAll();
   }
 
   void onMachineDeleted(String machineId) {
@@ -377,7 +405,20 @@ class SkillRepository extends StateNotifier<SkillState> {
       ..remove(mid);
     final nextSnaps =
         Map<String, List<SkillSnapshotMeta>>.from(state.snapshots)..remove(mid);
+    final nextConfig = state.config?.copyWith(
+      machines:
+          state.config!.machines.where((m) => m.machineId != mid).toList(),
+      assignments:
+          state.config!.assignments.where((a) => a.machineId != mid).toList(),
+      skills: state.config!.skills
+          .where((s) => s.machineId.isEmpty || s.machineId != mid)
+          .toList(),
+    );
+    if (_ref.read(skillSelectedMachineIdProvider) == mid) {
+      _ref.read(skillSelectedMachineIdProvider.notifier).state = null;
+    }
     state = state.copyWith(
+      config: nextConfig,
       machines: state.machines.where((m) => m.machineId != mid).toList(),
       scanResults: nextScans,
       probedAgents: nextProbes,
@@ -426,6 +467,7 @@ class SkillRepository extends StateNotifier<SkillState> {
         initialized: true,
         clearError: true,
       );
+      _optimisticQueue.reapplyAll();
     } catch (e) {
       if (!mounted || epoch != _connectionEpoch) return;
       state = state.copyWith(
@@ -438,7 +480,118 @@ class SkillRepository extends StateNotifier<SkillState> {
 
   // ---- 设置、技能记录、分配矩阵、私有源 ----
 
-  Future<bool> updateSettings(SkillSettings nextSettings) async {
+  /// 按最新 SkillSettings 局部对齐各设备本地快照中的受管代理与通用全局目录状态，确保乐观切档、回滚与后台刷新叠加一致。
+  void _syncMachineSnapshotsWithSettings(SkillSettings settings) {
+    if (!mounted || state.machines.isEmpty) return;
+    var changed = false;
+    final nextMachines = <SkillMachineStatus>[];
+    for (final m in state.machines) {
+      final mid = m.machineId;
+      final managedSet = settings
+          .managedClientsFor(mid)
+          .map((e) => e.trim().toLowerCase())
+          .where((e) => e.isNotEmpty)
+          .toSet();
+      final probe = state.probedAgents[mid] ??
+          (_conn.demoMode ? _buildDemoProbe(mid, settings) : null);
+
+      final kept = <SkillClientStatus>[
+        for (final cl in m.clients)
+          if (cl.environment == kSkillClientEnvProject ||
+              managedSet.contains(cl.clientId.trim().toLowerCase()))
+            cl,
+      ];
+      final keptIds = {
+        for (final cl in kept)
+          if (cl.environment != kSkillClientEnvProject)
+            cl.clientId.trim().toLowerCase(),
+      };
+      final appended = <SkillClientStatus>[
+        if (probe != null)
+          for (final cl in probe.clients)
+            if (managedSet.contains(cl.clientId.trim().toLowerCase()) &&
+                !keptIds.contains(cl.clientId.trim().toLowerCase()))
+              SkillClientStatus(
+                clientId: cl.clientId,
+                displayName: cl.displayName,
+                targetKey: cl.targetKey,
+                environment: cl.environment,
+                accountLabel: cl.accountLabel,
+                installed: cl.installed,
+                managed: true,
+                universal: cl.universal,
+                crossBoundary: cl.crossBoundary,
+                skillsDir: cl.skillsDir,
+                canonicalDir: cl.canonicalDir,
+                sharedWithClients: cl.sharedWithClients,
+                defaultDeployMode: cl.defaultDeployMode,
+                effectiveDeployMode: cl.effectiveDeployMode,
+                managedCount: cl.managedCount,
+                unmanagedCount: cl.unmanagedCount,
+                conflictCount: cl.conflictCount,
+                reloadHint: cl.reloadHint,
+                notes: cl.notes,
+                projectId: cl.projectId,
+                deployedSkills: cl.deployedSkills,
+              ),
+      ];
+      final nextClients = [...kept, ...appended];
+      final clientsChanged = nextClients.length != m.clients.length ||
+          appended.isNotEmpty;
+
+      var nextUniversal = m.universalDir;
+      var universalChanged = false;
+      if (nextUniversal != null &&
+          nextUniversal.managed != settings.syncUniversalGlobalDir) {
+        universalChanged = true;
+        nextUniversal = SkillClientStatus(
+          clientId: nextUniversal.clientId,
+          displayName: nextUniversal.displayName,
+          targetKey: nextUniversal.targetKey,
+          environment: nextUniversal.environment,
+          accountLabel: nextUniversal.accountLabel,
+          installed: nextUniversal.installed,
+          managed: settings.syncUniversalGlobalDir,
+          universal: true,
+          crossBoundary: nextUniversal.crossBoundary,
+          skillsDir: nextUniversal.skillsDir,
+          canonicalDir: nextUniversal.canonicalDir,
+          sharedWithClients: nextUniversal.sharedWithClients,
+          defaultDeployMode: nextUniversal.defaultDeployMode,
+          effectiveDeployMode: nextUniversal.effectiveDeployMode,
+          managedCount: nextUniversal.managedCount,
+          unmanagedCount: nextUniversal.unmanagedCount,
+          conflictCount: nextUniversal.conflictCount,
+          reloadHint: nextUniversal.reloadHint,
+          notes: nextUniversal.notes,
+          projectId: nextUniversal.projectId,
+          deployedSkills: nextUniversal.deployedSkills,
+        );
+      }
+
+      if (clientsChanged || universalChanged) {
+        changed = true;
+        nextMachines.add(
+          m.copyWith(
+            clients: nextClients,
+            universalDir: nextUniversal,
+          ),
+        );
+      } else {
+        nextMachines.add(m);
+      }
+    }
+    if (changed) {
+      state = state.copyWith(machines: nextMachines);
+    }
+  }
+
+  Future<bool> updateSettings(
+    SkillSettings nextSettings, {
+    bool optimistic = false,
+    String actionLabel = '保存技能管理设置',
+    bool syncMachineSnapshots = false,
+  }) async {
     if (_conn.demoMode) {
       final cfg = state.config ?? const SkillConfigSnapshot();
       final nextVer = cfg.version + 1;
@@ -449,10 +602,54 @@ class SkillRepository extends StateNotifier<SkillState> {
         ),
         clearError: true,
       );
+      if (syncMachineSnapshots) {
+        _syncMachineSnapshotsWithSettings(nextSettings);
+      }
       return true;
     }
     final client = _client();
     if (client == null) return false;
+    if (optimistic) {
+      final confirmed = state.settings;
+      return _optimisticQueue.submit(
+        key: 'skill_settings',
+        currentConfirmed: confirmed,
+        desired: nextSettings,
+        equals: (a, b) =>
+            jsonEncode((a as SkillSettings).toJson()) ==
+            jsonEncode((b as SkillSettings).toJson()),
+        applyLocal: (raw) {
+          if (!mounted) return;
+          final val = raw as SkillSettings;
+          final cfg = state.config ?? const SkillConfigSnapshot();
+          state = state.copyWith(
+            config: cfg.copyWith(settings: val),
+            clearError: true,
+          );
+          if (syncMachineSnapshots) {
+            _syncMachineSnapshotsWithSettings(val);
+          }
+        },
+        execute: (raw) async {
+          final target = raw as SkillSettings;
+          final res = await client.updateSkillSettings(target);
+          if (!mounted) return;
+          final cfg = state.config ?? const SkillConfigSnapshot();
+          final saved = res.settings ?? target;
+          state = state.copyWith(
+            config: cfg.copyWith(
+              version: res.version > 0 ? res.version : cfg.version + 1,
+              settings: saved,
+            ),
+            clearError: true,
+          );
+          if (syncMachineSnapshots) {
+            _syncMachineSnapshotsWithSettings(saved);
+          }
+        },
+        onError: (e, _) => _reportOptimisticError(actionLabel, e),
+      );
+    }
     state = state.copyWith(busyHint: '正在保存技能管理设置...', clearError: true);
     try {
       final res = await client.updateSkillSettings(nextSettings);
@@ -482,6 +679,8 @@ class SkillRepository extends StateNotifier<SkillState> {
     }
     final ok = await updateSettings(
       state.settings.copyWith(agentDeployModes: nextMap),
+      optimistic: true,
+      actionLabel: '更新技能部署模式',
     );
     if (ok && _conn.demoMode) {
       final nextMachines = [
@@ -649,16 +848,14 @@ class SkillRepository extends StateNotifier<SkillState> {
         managedClients: nextManaged,
         workspaceAgents: nextWorkspace,
       ),
+      optimistic: true,
+      actionLabel: '更新工作区代理列表',
+      syncMachineSnapshots: skillEnableSet.isNotEmpty,
     );
     if (!ok) return false;
 
     if (skillEnableSet.isNotEmpty) {
-      _optimisticallyAddManagedClientsToState(mid, mergedManaged);
-      if (!_conn.demoMode) {
-        Future<void>.delayed(const Duration(milliseconds: 1500), () {
-          if (mounted) unawaited(refreshAll(silent: true));
-        });
-      }
+      _schedulePostSettingsRefresh();
     }
     return true;
   }
@@ -717,84 +914,14 @@ class SkillRepository extends StateNotifier<SkillState> {
         workspaceAgents: nextWorkspace,
         customClients: nextCustom,
       ),
+      optimistic: true,
+      actionLabel: '移除工作区代理',
+      syncMachineSnapshots: true,
     );
     if (!ok) return false;
 
-    state = state.copyWith(
-      machines: [
-        for (final m in state.machines)
-          if (m.machineId == mid)
-            m.copyWith(
-              clients: m.clients
-                  .where((cl) => cl.clientId.trim().toLowerCase() != norm)
-                  .toList(),
-            )
-          else
-            m,
-      ],
-    );
-
-    if (!_conn.demoMode) {
-      Future<void>.delayed(const Duration(milliseconds: 1500), () {
-        if (mounted) unawaited(refreshAll(silent: true));
-      });
-    }
+    _schedulePostSettingsRefresh();
     return true;
-  }
-
-  void _optimisticallyAddManagedClientsToState(
-    String mid,
-    Set<String> merged,
-  ) {
-    final probe = state.probedAgents[mid] ??
-        (_conn.demoMode ? _buildDemoProbe(mid, state.settings) : null);
-    state = state.copyWith(
-      machines: [
-        for (final m in state.machines)
-          if (m.machineId == mid)
-            () {
-              final existing = <SkillClientStatus>[
-                for (final cl in m.clients)
-                  if (merged.contains(cl.clientId.trim().toLowerCase())) cl,
-              ];
-              final existingIds = {
-                for (final cl in existing) cl.clientId.trim().toLowerCase(),
-              };
-              final appended = <SkillClientStatus>[
-                if (probe != null)
-                  for (final cl in probe.clients)
-                    if (merged.contains(cl.clientId.trim().toLowerCase()) &&
-                        !existingIds.contains(cl.clientId.trim().toLowerCase()))
-                      SkillClientStatus(
-                        clientId: cl.clientId,
-                        displayName: cl.displayName,
-                        targetKey: cl.targetKey,
-                        environment: cl.environment,
-                        accountLabel: cl.accountLabel,
-                        installed: cl.installed,
-                        managed: true,
-                        universal: cl.universal,
-                        crossBoundary: cl.crossBoundary,
-                        skillsDir: cl.skillsDir,
-                        canonicalDir: cl.canonicalDir,
-                        sharedWithClients: cl.sharedWithClients,
-                        defaultDeployMode: cl.defaultDeployMode,
-                        effectiveDeployMode: cl.effectiveDeployMode,
-                        managedCount: cl.managedCount,
-                        unmanagedCount: cl.unmanagedCount,
-                        conflictCount: cl.conflictCount,
-                        reloadHint: cl.reloadHint,
-                        notes: cl.notes,
-                        projectId: cl.projectId,
-                        deployedSkills: cl.deployedSkills,
-                      ),
-              ];
-              return m.copyWith(clients: [...existing, ...appended]);
-            }()
-          else
-            m,
-      ],
-    );
   }
 
   /// 为指定设备添加并接管一组已安装的编码代理（写入 managed_clients 与 workspace_agents 并触发同步）。
@@ -829,16 +956,13 @@ class SkillRepository extends StateNotifier<SkillState> {
         managedClients: nextManaged,
         workspaceAgents: nextWorkspace,
       ),
+      optimistic: true,
+      actionLabel: '开启代理技能同步',
+      syncMachineSnapshots: true,
     );
     if (!ok) return false;
 
-    _optimisticallyAddManagedClientsToState(mid, merged);
-
-    if (!_conn.demoMode) {
-      Future<void>.delayed(const Duration(milliseconds: 1500), () {
-        if (mounted) unawaited(refreshAll(silent: true));
-      });
-    }
+    _schedulePostSettingsRefresh();
     return true;
   }
 
@@ -877,29 +1001,13 @@ class SkillRepository extends StateNotifier<SkillState> {
         managedClients: nextManaged,
         workspaceAgents: nextWorkspace,
       ),
+      optimistic: true,
+      actionLabel: '关闭代理技能同步',
+      syncMachineSnapshots: true,
     );
     if (!ok) return false;
 
-    // 立即在本地设备快照中剔除已取消接管的代理，不等下一轮监测端上报即可生效。
-    state = state.copyWith(
-      machines: [
-        for (final m in state.machines)
-          if (m.machineId == mid)
-            m.copyWith(
-              clients: m.clients
-                  .where((cl) => cl.clientId.trim().toLowerCase() != norm)
-                  .toList(),
-            )
-          else
-            m,
-      ],
-    );
-
-    if (!_conn.demoMode) {
-      Future<void>.delayed(const Duration(milliseconds: 1500), () {
-        if (mounted) unawaited(refreshAll(silent: true));
-      });
-    }
+    _schedulePostSettingsRefresh();
     return true;
   }
 
@@ -909,42 +1017,20 @@ class SkillRepository extends StateNotifier<SkillState> {
   }) async {
     final ok = await updateSettings(
       state.settings.copyWith(syncUniversalGlobalDir: enabled),
+      optimistic: true,
+      actionLabel: '切换通用全局目录同步',
+      syncMachineSnapshots: true,
     );
-    if (ok && _conn.demoMode) {
-      state = state.copyWith(
-        machines: [
-          for (final m in state.machines)
-            if (m.universalDir != null)
-              m.copyWith(
-                universalDir: SkillClientStatus(
-                  clientId: m.universalDir!.clientId,
-                  displayName: m.universalDir!.displayName,
-                  targetKey: m.universalDir!.targetKey,
-                  environment: m.universalDir!.environment,
-                  installed: m.universalDir!.installed,
-                  managed: enabled,
-                  universal: true,
-                  skillsDir: m.universalDir!.skillsDir,
-                  canonicalDir: m.universalDir!.canonicalDir,
-                  sharedWithClients: m.universalDir!.sharedWithClients,
-                  defaultDeployMode: m.universalDir!.defaultDeployMode,
-                  effectiveDeployMode: m.universalDir!.effectiveDeployMode,
-                  managedCount: m.universalDir!.managedCount,
-                  unmanagedCount: m.universalDir!.unmanagedCount,
-                  notes: m.universalDir!.notes,
-                ),
-              )
-            else
-              m,
-        ],
-      );
-    } else if (ok && machineId.trim().isNotEmpty && !_conn.demoMode) {
+    if (ok && machineId.trim().isNotEmpty && !_conn.demoMode) {
       unawaited(triggerSync(machineId: machineId));
     }
     return ok;
   }
 
-  Future<bool> updateSkillRecord(SkillRecord record) async {
+  Future<bool> updateSkillRecord(
+    SkillRecord record, {
+    bool optimistic = false,
+  }) async {
     if (_conn.demoMode) {
       final cfg = state.config ?? const SkillConfigSnapshot();
       state = state.copyWith(
@@ -961,6 +1047,60 @@ class SkillRepository extends StateNotifier<SkillState> {
     }
     final client = _client();
     if (client == null) return false;
+    if (optimistic) {
+      final existing = state.skills.firstWhere(
+        (s) => s.id == record.id,
+        orElse: () => record,
+      );
+      return _optimisticQueue.submit(
+        key: 'skill_record:${record.id}',
+        currentConfirmed: existing,
+        desired: record,
+        equals: (a, b) {
+          final sa = a as SkillRecord;
+          final sb = b as SkillRecord;
+          return sa.enabled == sb.enabled &&
+              sa.scope == sb.scope &&
+              sa.projectId == sb.projectId &&
+              sa.deployMode == sb.deployMode &&
+              sa.name == sb.name &&
+              sa.description == sb.description;
+        },
+        applyLocal: (raw) {
+          if (!mounted) return;
+          final val = raw as SkillRecord;
+          final cfg = state.config ?? const SkillConfigSnapshot();
+          state = state.copyWith(
+            config: cfg.copyWith(
+              skills: [
+                for (final s in cfg.skills)
+                  if (s.id == val.id) val else s,
+              ],
+            ),
+            clearError: true,
+          );
+        },
+        execute: (raw) async {
+          final target = raw as SkillRecord;
+          final res = await client.updateSkillRecord(target);
+          if (!mounted) return;
+          final cfg = state.config ?? const SkillConfigSnapshot();
+          final updated = res.skill ?? target;
+          state = state.copyWith(
+            config: cfg.copyWith(
+              version: res.version > 0 ? res.version : cfg.version + 1,
+              skills: [
+                for (final s in cfg.skills)
+                  if (s.id == updated.id) updated else s,
+              ],
+            ),
+            clearError: true,
+          );
+        },
+        onError: (e, _) =>
+            _reportOptimisticError('切换技能 ${record.displayName}', e),
+      );
+    }
     state = state.copyWith(busyHint: '正在更新技能配置...', clearError: true);
     try {
       final res = await client.updateSkillRecord(record);
@@ -986,7 +1126,14 @@ class SkillRepository extends StateNotifier<SkillState> {
   }
 
   Future<bool> toggleSkillEnabled(SkillRecord skill, bool enabled) {
-    return updateSkillRecord(skill.copyWith(enabled: enabled));
+    final latest = state.skills.firstWhere(
+      (s) => s.id == skill.id,
+      orElse: () => skill,
+    );
+    return updateSkillRecord(
+      latest.copyWith(enabled: enabled),
+      optimistic: true,
+    );
   }
 
   Future<bool> deleteSkill(String skillId) async {
@@ -1027,6 +1174,32 @@ class SkillRepository extends StateNotifier<SkillState> {
     }
   }
 
+  bool _matchesSkillAssignment(
+    SkillAssignment existing,
+    SkillAssignment target,
+  ) {
+    final targetScope = normalizeSkillAssignmentScope(target.scope);
+    final sameMachine =
+        (target.machineId.isEmpty && existing.isWildcardMachine) ||
+            existing.machineId == target.machineId;
+    final sameScope =
+        normalizeSkillAssignmentScope(existing.scope) == targetScope &&
+            existing.projectId.trim() == target.projectId.trim();
+    return (target.id.isNotEmpty && existing.id == target.id) ||
+        (existing.skillId == target.skillId &&
+            existing.clientId.trim().toLowerCase() ==
+                target.clientId.trim().toLowerCase() &&
+            sameMachine &&
+            existing.targetKey == target.targetKey &&
+            sameScope);
+  }
+
+  String _skillAssignmentKey(SkillAssignment a) {
+    final sc = normalizeSkillAssignmentScope(a.scope);
+    final mid = a.isWildcardMachine ? '' : a.machineId.trim();
+    return '${a.skillId}|$mid|${a.clientId.trim().toLowerCase()}|${a.targetKey.trim()}|$sc|${a.projectId.trim()}';
+  }
+
   Future<bool> toggleAssignment({
     required String skillId,
     required String clientId,
@@ -1042,88 +1215,105 @@ class SkillRepository extends StateNotifier<SkillState> {
     final assignment = SkillAssignment(
       skillId: skillId,
       machineId: machineId.trim(),
-      clientId: clientId,
-      targetKey: targetKey,
+      clientId: clientId.trim().toLowerCase(),
+      targetKey: targetKey.trim(),
       scope: normalizedScope,
       projectId: effectiveProjectId,
       enabled: enabled,
     );
-    if (_conn.demoMode) {
+
+    void applySingle(_SkillAssignmentIntent intent) {
+      if (!mounted) return;
       final cfg = state.config ?? const SkillConfigSnapshot();
       final nextAssign = <SkillAssignment>[];
       var replaced = false;
       for (final a in cfg.assignments) {
-        final sameMachine = (machineId.isEmpty && a.isWildcardMachine) ||
-            a.machineId == machineId;
-        final sameScope =
-            normalizeSkillAssignmentScope(a.scope) == normalizedScope &&
-                a.projectId.trim() == effectiveProjectId;
-        if (a.skillId == skillId &&
-            a.clientId == clientId &&
-            sameMachine &&
-            a.targetKey == targetKey &&
-            sameScope) {
-          nextAssign.add(a.copyWith(enabled: enabled));
+        if (_matchesSkillAssignment(a, intent.assignment)) {
+          if (intent.exists) {
+            nextAssign.add(intent.assignment);
+          }
           replaced = true;
         } else {
           nextAssign.add(a);
         }
       }
-      if (!replaced) {
-        nextAssign.add(assignment);
+      if (!replaced && intent.exists) {
+        nextAssign.add(intent.assignment);
       }
       state = state.copyWith(
-        config: cfg.copyWith(
-          version: cfg.version + 1,
-          assignments: nextAssign,
-        ),
+        config: cfg.copyWith(assignments: nextAssign),
         clearError: true,
+      );
+    }
+
+    if (_conn.demoMode) {
+      final cfg = state.config ?? const SkillConfigSnapshot();
+      applySingle(_SkillAssignmentIntent(exists: true, assignment: assignment));
+      state = state.copyWith(
+        config: state.config!.copyWith(version: cfg.version + 1),
       );
       return true;
     }
     final client = _client();
     if (client == null) return false;
-    try {
-      final res = await client.upsertSkillAssignment(assignment);
-      if (!mounted) return false;
-      final cfg = state.config ?? const SkillConfigSnapshot();
-      final saved = res.assignment ?? assignment;
-      final nextAssign = <SkillAssignment>[];
-      var replaced = false;
-      for (final a in cfg.assignments) {
-        final sameScope =
-            normalizeSkillAssignmentScope(a.scope) ==
-                    normalizeSkillAssignmentScope(saved.scope) &&
-                a.projectId.trim() == saved.projectId.trim();
-        if ((saved.id.isNotEmpty && a.id == saved.id) ||
-            (a.skillId == saved.skillId &&
-                a.clientId == saved.clientId &&
-                a.machineId == saved.machineId &&
-                a.targetKey == saved.targetKey &&
-                sameScope)) {
-          nextAssign.add(saved);
-          replaced = true;
-        } else {
-          nextAssign.add(a);
-        }
+
+    SkillAssignment? prev;
+    for (final a in state.assignments) {
+      if (_matchesSkillAssignment(a, assignment)) {
+        prev = a;
+        break;
       }
-      if (!replaced) nextAssign.add(saved);
-      state = state.copyWith(
-        config: cfg.copyWith(
-          version: res.version > 0 ? res.version : cfg.version + 1,
-          assignments: nextAssign,
-        ),
-        clearError: true,
-      );
-      return true;
-    } catch (e) {
-      if (!mounted) return false;
-      state = state.copyWith(error: _friendlyError(e));
-      return false;
     }
+    final confirmedIntent = _SkillAssignmentIntent(
+      exists: prev != null,
+      assignment: prev ?? assignment.copyWith(enabled: !enabled),
+    );
+    final desiredIntent = _SkillAssignmentIntent(
+      exists: true,
+      assignment: prev != null ? prev.copyWith(enabled: enabled) : assignment,
+    );
+
+    return _optimisticQueue.submit(
+      key: 'skill_assignment:${_skillAssignmentKey(assignment)}',
+      currentConfirmed: confirmedIntent,
+      desired: desiredIntent,
+      equals: (a, b) {
+        final ia = a as _SkillAssignmentIntent;
+        final ib = b as _SkillAssignmentIntent;
+        return ia.exists == ib.exists &&
+            ia.assignment.enabled == ib.assignment.enabled;
+      },
+      applyLocal: (raw) => applySingle(raw as _SkillAssignmentIntent),
+      execute: (raw) async {
+        final target = raw as _SkillAssignmentIntent;
+        final res = await client.upsertSkillAssignment(target.assignment);
+        if (!mounted) return;
+        final cfg = state.config ?? const SkillConfigSnapshot();
+        final saved = res.assignment ?? target.assignment;
+        final nextAssign = <SkillAssignment>[];
+        var replaced = false;
+        for (final a in cfg.assignments) {
+          if (_matchesSkillAssignment(a, saved)) {
+            nextAssign.add(saved);
+            replaced = true;
+          } else {
+            nextAssign.add(a);
+          }
+        }
+        if (!replaced) nextAssign.add(saved);
+        state = state.copyWith(
+          config: cfg.copyWith(
+            version: res.version > 0 ? res.version : cfg.version + 1,
+            assignments: nextAssign,
+          ),
+          clearError: true,
+        );
+      },
+      onError: (e, _) => _reportOptimisticError('切换技能分配', e),
+    );
   }
 
-  /// 批量写入或更新多条技能分配规则（用于项目页批量挂载/启停项目级技能）。
+  /// 批量写入或更新多条技能分配规则（单帧乐观生效 + 终态合并，失败精确回滚本次批次）。
   Future<bool> batchUpsertAssignments(List<SkillAssignment> items) async {
     if (items.isEmpty) return true;
     final normalized = [
@@ -1144,30 +1334,34 @@ class SkillRepository extends StateNotifier<SkillState> {
         }(),
     ];
 
-    List<SkillAssignment> mergeInto(List<SkillAssignment> existing) {
+    List<SkillAssignment> mergeInto(
+      List<SkillAssignment> existing,
+      List<SkillAssignment> batch, {
+      Map<String, SkillAssignment?>? rollbackBaseline,
+    }) {
       final out = List<SkillAssignment>.from(existing);
-      for (final next in normalized) {
-        final nextScope = normalizeSkillAssignmentScope(next.scope);
-        var replaced = false;
-        for (var i = 0; i < out.length; i++) {
-          final a = out[i];
-          final sameMachine =
-              (next.machineId.isEmpty && a.isWildcardMachine) ||
-                  a.machineId == next.machineId;
-          final sameScope =
-              normalizeSkillAssignmentScope(a.scope) == nextScope &&
-                  a.projectId.trim() == next.projectId.trim();
-          if (a.skillId == next.skillId &&
-              a.clientId.trim().toLowerCase() == next.clientId &&
-              sameMachine &&
-              a.targetKey == next.targetKey &&
-              sameScope) {
-            out[i] = a.copyWith(enabled: next.enabled);
-            replaced = true;
-            break;
+      if (rollbackBaseline != null) {
+        for (final item in batch) {
+          final key = _skillAssignmentKey(item);
+          final prev = rollbackBaseline[key];
+          final idx = out.indexWhere((a) => _matchesSkillAssignment(a, item));
+          if (prev == null) {
+            if (idx >= 0) out.removeAt(idx);
+          } else if (idx >= 0) {
+            out[idx] = prev;
+          } else {
+            out.add(prev);
           }
         }
-        if (!replaced) out.add(next);
+        return out;
+      }
+      for (final next in batch) {
+        final idx = out.indexWhere((a) => _matchesSkillAssignment(a, next));
+        if (idx >= 0) {
+          out[idx] = out[idx].copyWith(enabled: next.enabled);
+        } else {
+          out.add(next);
+        }
       }
       return out;
     }
@@ -1177,7 +1371,7 @@ class SkillRepository extends StateNotifier<SkillState> {
       state = state.copyWith(
         config: cfg.copyWith(
           version: cfg.version + 1,
-          assignments: mergeInto(cfg.assignments),
+          assignments: mergeInto(cfg.assignments, normalized),
         ),
         clearError: true,
       );
@@ -1185,25 +1379,84 @@ class SkillRepository extends StateNotifier<SkillState> {
     }
     final client = _client();
     if (client == null) return false;
-    state = state.copyWith(busyHint: '正在批量更新技能分配...', clearError: true);
-    try {
-      final res = await client.batchUpsertSkillAssignments(normalized);
-      if (!mounted) return false;
-      final cfg = state.config ?? const SkillConfigSnapshot();
-      state = state.copyWith(
-        config: cfg.copyWith(
-          version: res.version > 0 ? res.version : cfg.version + 1,
-          assignments: mergeInto(cfg.assignments),
-        ),
-        clearBusyHint: true,
-        clearError: true,
-      );
-      return true;
-    } catch (e) {
-      if (!mounted) return false;
-      state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
-      return false;
+
+    final baseline = <String, SkillAssignment?>{};
+    final currentMap = <String, bool>{};
+    final desiredMap = <String, bool>{};
+    for (final next in normalized) {
+      final key = _skillAssignmentKey(next);
+      SkillAssignment? existing;
+      for (final a in state.assignments) {
+        if (_matchesSkillAssignment(a, next)) {
+          existing = a;
+          break;
+        }
+      }
+      baseline[key] = existing;
+      currentMap[key] = existing?.enabled ?? false;
+      desiredMap[key] = next.enabled;
     }
+
+    final first = normalized.first;
+    final batchScopeKey = first.scope == kSkillScopeProject
+        ? 'project:${first.projectId}:${first.skillId}'
+        : 'client:${first.clientId}:${first.machineId}';
+
+    final confirmedIntent = _BatchSkillAssignmentsIntent(
+      items: [
+        for (final next in normalized)
+          next.copyWith(enabled: currentMap[_skillAssignmentKey(next)] ?? false),
+      ],
+      targets: currentMap,
+      isRollbackBaseline: true,
+      baseline: baseline,
+    );
+    final desiredIntent = _BatchSkillAssignmentsIntent(
+      items: normalized,
+      targets: desiredMap,
+      isRollbackBaseline: false,
+      baseline: baseline,
+    );
+
+    return _optimisticQueue.submit(
+      key: 'skill_assignments_batch:$batchScopeKey',
+      currentConfirmed: confirmedIntent,
+      desired: desiredIntent,
+      equals: (a, b) => mapEquals(
+        (a as _BatchSkillAssignmentsIntent).targets,
+        (b as _BatchSkillAssignmentsIntent).targets,
+      ),
+      applyLocal: (raw) {
+        if (!mounted) return;
+        final intent = raw as _BatchSkillAssignmentsIntent;
+        final cfg = state.config ?? const SkillConfigSnapshot();
+        state = state.copyWith(
+          config: cfg.copyWith(
+            assignments: mergeInto(
+              cfg.assignments,
+              intent.items,
+              rollbackBaseline:
+                  intent.isRollbackBaseline ? intent.baseline : null,
+            ),
+          ),
+          clearError: true,
+        );
+      },
+      execute: (raw) async {
+        final intent = raw as _BatchSkillAssignmentsIntent;
+        final res = await client.batchUpsertSkillAssignments(intent.items);
+        if (!mounted) return;
+        final cfg = state.config ?? const SkillConfigSnapshot();
+        state = state.copyWith(
+          config: cfg.copyWith(
+            version: res.version > 0 ? res.version : cfg.version + 1,
+            assignments: mergeInto(cfg.assignments, intent.items),
+          ),
+          clearError: true,
+        );
+      },
+      onError: (e, _) => _reportOptimisticError('批量更新技能分配', e),
+    );
   }
 
   Future<bool> upsertSource(
@@ -2719,4 +2972,28 @@ List<SkillSnapshotMeta> _buildDemoSnapshots() {
       createdAt: now.subtract(const Duration(days: 1)),
     ),
   ];
+}
+
+class _SkillAssignmentIntent {
+  const _SkillAssignmentIntent({
+    required this.exists,
+    required this.assignment,
+  });
+
+  final bool exists;
+  final SkillAssignment assignment;
+}
+
+class _BatchSkillAssignmentsIntent {
+  const _BatchSkillAssignmentsIntent({
+    required this.items,
+    required this.targets,
+    required this.isRollbackBaseline,
+    required this.baseline,
+  });
+
+  final List<SkillAssignment> items;
+  final Map<String, bool> targets;
+  final bool isRollbackBaseline;
+  final Map<String, SkillAssignment?> baseline;
 }

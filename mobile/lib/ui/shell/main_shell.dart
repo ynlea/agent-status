@@ -589,8 +589,13 @@ class _MainShellState extends ConsumerState<MainShell>
         ),
       ),
     );
+    final hiddenQuotaAgents = ref.watch(
+      settingsProvider.select((s) => s.quotaHiddenAgents),
+    );
     final quotaAlertCount = ref.watch(
-      quotaRepositoryProvider.select((q) => q.lowOrExpired().length),
+      quotaRepositoryProvider.select(
+        (q) => q.lowOrExpired(hiddenAgents: hiddenQuotaAgents).length,
+      ),
     );
     final appUpdate = ref.watch(appUpdateControllerProvider);
     final sproutEnabled = ref.watch(

@@ -2061,6 +2061,21 @@ ON CONFLICT(machine_id) DO UPDATE SET
 	return ver, nil
 }
 
+// deleteSkillMachineDataTx 在删除设备事务中级联清理该设备的技能状态、分配与设备专属技能记录。
+func deleteSkillMachineDataTx(tx *sql.Tx, machineID string) error {
+	stmts := []string{
+		`DELETE FROM skill_machine_status WHERE machine_id=?`,
+		`DELETE FROM skill_assignments WHERE machine_id=?`,
+		`DELETE FROM skill_records WHERE machine_id=?`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt, machineID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *SQLiteStore) ListSkillMachines() (apitypes.SkillMachinesOverviewResponse, error) {
 	rdb := s.rdb()
 	ver, _, _, err := s.readSkillSettingsDB(rdb)
@@ -2100,6 +2115,11 @@ func (s *SQLiteStore) ListSkillMachines() (apitypes.SkillMachinesOverviewRespons
 		if err := sRows.Scan(&mid, &raw, &updStr); err != nil {
 			continue
 		}
+		base, ok := byID[mid]
+		if !ok {
+			// 已从设备表删除的设备不再从残留技能状态中复活
+			continue
+		}
 		var st apitypes.SkillMachineStatus
 		if json.Unmarshal([]byte(raw), &st) != nil {
 			continue
@@ -2109,13 +2129,9 @@ func (s *SQLiteStore) ListSkillMachines() (apitypes.SkillMachinesOverviewRespons
 		if st.UpdatedAt.IsZero() {
 			st.UpdatedAt, _ = parseSQLiteTime(updStr)
 		}
-		if base, ok := byID[mid]; ok {
-			st.MachineName = firstNonEmptyStrStore(base.MachineName, st.MachineName, mid)
-			st.Platform = firstNonEmptyStrStore(base.Platform, st.Platform)
-			st.Online = base.Online
-		} else {
-			st.MachineName = firstNonEmptyStrStore(st.MachineName, mid)
-		}
+		st.MachineName = firstNonEmptyStrStore(base.MachineName, st.MachineName, mid)
+		st.Platform = firstNonEmptyStrStore(base.Platform, st.Platform)
+		st.Online = base.Online
 		byID[mid] = &st
 	}
 	_ = sRows.Close()
@@ -2156,7 +2172,7 @@ func (s *SQLiteStore) GetSkillMachineStatus(machineID string) (apitypes.SkillMac
 		return apitypes.SkillMachineStatus{}, qerr
 	}
 
-	if !foundMachine && !foundStatus {
+	if !foundMachine {
 		return apitypes.SkillMachineStatus{}, skillNotFoundErr("machine %q not found", mid)
 	}
 	if !foundStatus {

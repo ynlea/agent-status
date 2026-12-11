@@ -58,6 +58,8 @@ type Store interface {
 	ApplyQuotaReport(req apitypes.QuotaReportRequest) (updated int)
 	// ListQuotas returns latest subscription quota snapshots & diagnostics filtered by machine/agent.
 	ListQuotas(q apitypes.QuotaQuery) apitypes.QuotaListResponse
+	// QuotaWindowUsage aggregates monitored token usage and estimated cost for each quota bucket's active window.
+	QuotaWindowUsage(req apitypes.QuotaWindowUsageRequest) apitypes.QuotaWindowUsageResponse
 
 	// LookupModelPrice resolves unit prices for cost estimation.
 	LookupModelPrice(model string) (ModelPrice, bool)
@@ -112,6 +114,7 @@ type Store interface {
 	DeleteMCPProject(projectID string) (int64, error)
 	GetMCPDeviceOverride(machineID string) (apitypes.MCPDeviceOverride, error)
 	UpsertMCPDeviceOverride(o apitypes.MCPDeviceOverride) (apitypes.MCPDeviceOverride, int64, error)
+	BatchUpdateMCPAgentVisibility(req apitypes.MCPAgentVisibilityBatchRequest) (apitypes.MCPAgentVisibilityBatchResponse, error)
 	ListMCPSecrets(scope string) ([]apitypes.MCPSecretMeta, error)
 	UpsertMCPSecret(scope, name, description, plaintext string) (apitypes.MCPSecretMeta, int64, error)
 	DeleteMCPSecret(scope, name string) (int64, error)

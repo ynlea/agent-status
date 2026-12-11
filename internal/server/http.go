@@ -57,6 +57,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/usage/session", s.requireAuth(s.handleUsageSession))
 	mux.HandleFunc("/api/v1/usage/events", s.requireAuth(s.handleUsageEvents))
 	mux.HandleFunc("/api/v1/quotas/report", s.requireAuth(s.handleQuotaReport))
+	mux.HandleFunc("/api/v1/quotas/window-usage", s.requireAuth(s.handleQuotaWindowUsage))
 	mux.HandleFunc("/api/v1/quotas", s.requireAuth(s.handleQuotas))
 	mux.HandleFunc("/api/v1/sessions/history", s.requireAuth(s.handleSessionHistory))
 	mux.HandleFunc("/api/v1/commands", s.requireAuth(s.handleCommandsList))
@@ -1227,6 +1228,23 @@ func (s *Server) handleQuotas(w http.ResponseWriter, r *http.Request) {
 		Agent:     strings.TrimSpace(r.URL.Query().Get("agent")),
 	}
 	writeJSON(w, http.StatusOK, s.Store.ListQuotas(q))
+}
+
+func (s *Server) handleQuotaWindowUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+		return
+	}
+	var req apitypes.QuotaWindowUsageRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(req.Agent) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "agent required")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.Store.QuotaWindowUsage(req))
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {

@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -312,4 +313,277 @@ func TestQuotaSyncerReportsOnlyLoggedInAndRespectsBackoff(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("expected backoff to skip provider fetch, got calls=%d", calls)
 	}
+}
+
+func makeTestJWT(claims map[string]interface{}) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	raw, _ := json.Marshal(claims)
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	return hdr + "." + payload + ".sig"
+}
+
+func TestQuotaAccountIdentityResolution(t *testing.T) {
+	k1, l1 := resolveQuotaAccount("antigravity", "ha1@gmail.com", "", "", "")
+	k2, l2 := resolveQuotaAccount("antigravity", "ha2@gmail.com", "", "", "")
+	k3, l3 := resolveQuotaAccount("antigravity", "HA1@Gmail.COM", "", "", "")
+	if l1 != "ha***@gmail.com" || l2 != "ha***@gmail.com" || l3 != "ha***@gmail.com" {
+		t.Fatalf("unexpected redacted labels: %q %q %q", l1, l2, l3)
+	}
+	if k1 == k2 {
+		t.Fatalf("expected distinct emails with same redacted prefix to produce different AccountKey, both got %q", k1)
+	}
+	if k1 != k3 {
+		t.Fatalf("expected case-insensitive email match, got %q vs %q", k1, k3)
+	}
+
+	// 同密钥指纹稳定且不暴露密钥原文。
+	sk1, sl1 := resolveQuotaAccount("opencode", "", "", "", "secret-key-A")
+	sk2, _ := resolveQuotaAccount("opencode", "", "", "", "secret-key-A")
+	sk3, _ := resolveQuotaAccount("opencode", "", "", "", "secret-key-B")
+	if !strings.HasPrefix(sk1, "key:") || sk1 != sk2 || sk1 == sk3 || sl1 != "" || strings.Contains(sk1, "secret-key") {
+		t.Fatalf("unexpected secret key fingerprint: %q %q %q label=%q", sk1, sk2, sk3, sl1)
+	}
+
+	// 非唯一昵称不能作为合并键，仍需使用 userID 作为主键、昵称仅作展示。
+	nk, nl := resolveQuotaAccountWithLabel("kimi", "", "", "u-100", "DevNick", "tok")
+	if !strings.HasPrefix(nk, "id:") || nl != "DevNick" {
+		t.Fatalf("expected id key with display label, got key=%q label=%q", nk, nl)
+	}
+}
+
+func TestQuotaProvidersAccountExtraction(t *testing.T) {
+	now := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)
+
+	t.Run("antigravity_log_matches_statusline_key", func(t *testing.T) {
+		logText := "I1211 13:00:37.106857 1 server_oauth.go:251] applyAuthResult: email=Alice@Example.com, authMethod=consumer, quotaProject=\n"
+		email := parseAgyLogEmail([]byte(logText))
+		if email != "Alice@Example.com" {
+			t.Fatalf("expected Alice@Example.com, got %q", email)
+		}
+		logKey, logLabel := resolveQuotaAccount("antigravity", email, "", "", "")
+
+		pushDir := t.TempDir()
+		if !ProcessStatuslineQuota("antigravity", pushDir, strings.NewReader(`{"product":"antigravity","email":"alice@example.com","quota":{"gemini-5h":{"remaining_fraction":0.8}}}`), now) {
+			t.Fatalf("expected antigravity statusline push to succeed")
+		}
+		snap, ok := readStatuslinePush(pushDir, "antigravity")
+		if !ok || snap.AccountKey != logKey || snap.AccountLabel != logLabel {
+			t.Fatalf("expected statusline key/label (%q,%q) to match log (%q,%q)", snap.AccountKey, snap.AccountLabel, logKey, logLabel)
+		}
+	})
+
+	t.Run("copilot_login_from_api_and_gh_hosts", func(t *testing.T) {
+		raw := `{"id":12345,"login":"ynlea","copilot_plan":"individual","quota_reset_date":"2027-01-01","quota_snapshots":{"premium_interactions":{"percent_remaining":50}}}`
+		snap, ok, _ := parseCopilotUsageJSON([]byte(raw), "", now)
+		if !ok || snap.AccountKey != "user:ynlea" || snap.AccountLabel != "ynlea" {
+			t.Fatalf("expected copilot login extracted from API response, got %+v", snap)
+		}
+		yml := "github.com:\n    git_protocol: https\n    users:\n        ynlea:\n    user: ynlea\n"
+		if u := parseGHHostsUser(yml); u != "ynlea" {
+			t.Fatalf("expected ynlea from hosts.yml, got %q", u)
+		}
+	})
+
+	t.Run("codex_rollout_uses_auth_json_email", func(t *testing.T) {
+		home := t.TempDir()
+		codexDir := filepath.Join(home, ".codex")
+		sessDir := filepath.Join(codexDir, "sessions", "2026", "12", "11")
+		_ = os.MkdirAll(sessDir, 0o700)
+		idTok := makeTestJWT(map[string]interface{}{"email": "coder@example.com", "sub": "user-1"})
+		authJSON, _ := json.Marshal(map[string]interface{}{
+			"tokens": map[string]interface{}{
+				"access_token": "acc-tok",
+				"account_id":   "acct-1",
+				"id_token":     idTok,
+			},
+		})
+		_ = os.WriteFile(filepath.Join(codexDir, "auth.json"), authJSON, 0o600)
+		rollout := `{"timestamp":"2026-12-11T12:58:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","plan_type":"plus","primary":{"used_percent":20,"window_minutes":300,"resets_at":1797000000}}}}` + "\n"
+		_ = os.WriteFile(filepath.Join(sessDir, "rollout-2026-12-11-1.jsonl"), []byte(rollout), 0o600)
+
+		p := &CodexQuotaProvider{}
+		res := p.Fetch(context.Background(), QuotaFetchEnv{
+			HomeDir:  home,
+			Now:      now,
+			Getenv:   func(string) string { return "" },
+			LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+		})
+		wantKey, wantLabel := resolveQuotaAccount("codex", "coder@example.com", "", "acct-1", "acc-tok")
+		if !res.Reportable || res.Snapshot.AccountKey != wantKey || res.Snapshot.AccountLabel != wantLabel {
+			t.Fatalf("expected codex rollout to populate (%q,%q), got (%q,%q)", wantKey, wantLabel, res.Snapshot.AccountKey, res.Snapshot.AccountLabel)
+		}
+	})
+
+	t.Run("claude_local_json_and_oauth_profile", func(t *testing.T) {
+		// 1) 本地 ~/.claude.json 补齐 statusline 快照的账号。
+		home := t.TempDir()
+		pushDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"oauthAccount":{"emailAddress":"claude@example.com","accountUuid":"uuid-1"}}`), 0o600)
+		if !ProcessStatuslineQuota("claude", pushDir, strings.NewReader(`{"rate_limits":{"five_hour":{"used_percentage":30,"resets_at":1797000000}}}`), now) {
+			t.Fatalf("statusline push failed")
+		}
+		p := &ClaudeQuotaProvider{}
+		res := p.Fetch(context.Background(), QuotaFetchEnv{
+			HomeDir:  home,
+			PushDir:  pushDir,
+			Now:      now.Add(time.Minute),
+			Getenv:   func(string) string { return "" },
+			LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+		})
+		wantKey, wantLabel := resolveQuotaAccount("claude", "claude@example.com", "", "uuid-1", "")
+		if !res.Reportable || res.Snapshot.AccountKey != wantKey || res.Snapshot.AccountLabel != wantLabel {
+			t.Fatalf("expected claude statusline to resolve local email (%q,%q), got (%q,%q)", wantKey, wantLabel, res.Snapshot.AccountKey, res.Snapshot.AccountLabel)
+		}
+
+		// 2) 无本地 .claude.json 时走 /api/oauth/profile。
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/usage":
+				_, _ = w.Write([]byte(`{"five_hour":{"utilization":25,"resets_at":"2026-12-11T16:00:00Z"}}`))
+			case "/profile":
+				_, _ = w.Write([]byte(`{"account":{"email":"claude@example.com","uuid":"uuid-1"}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		home2 := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(home2, ".claude"), 0o700)
+		_ = os.WriteFile(filepath.Join(home2, ".claude", ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"tok-c","subscriptionType":"pro"}}`), 0o600)
+		p2 := &ClaudeQuotaProvider{oauthEndpoint: srv.URL + "/usage", profileEndpoint: srv.URL + "/profile"}
+		res2 := p2.Fetch(context.Background(), QuotaFetchEnv{
+			HomeDir:    home2,
+			PushDir:    t.TempDir(),
+			HTTPClient: srv.Client(),
+			Now:        now,
+			Force:      true,
+			Getenv:     func(string) string { return "" },
+			LookPath:   func(string) (string, error) { return "", os.ErrNotExist },
+		})
+		if !res2.Reportable || res2.Snapshot.AccountKey != wantKey || res2.Snapshot.AccountLabel != wantLabel {
+			t.Fatalf("expected claude oauth profile to match local key (%q,%q), got (%q,%q)", wantKey, wantLabel, res2.Snapshot.AccountKey, res2.Snapshot.AccountLabel)
+		}
+	})
+
+	t.Run("kiro_userinfo_and_whoami", func(t *testing.T) {
+		apiJSON := `{"nextDateReset":1798761600,"userInfo":{"email":"kiro@example.com","userId":"k-1"},"subscriptionInfo":{"subscriptionTitle":"KIRO PRO+"},"usageBreakdownList":[{"usageLimitWithPrecision":500,"currentUsageWithPrecision":100}]}`
+		snap, ok := parseKiroUsageLimitsJSON([]byte(apiJSON), now)
+		wantKey, wantLabel := resolveQuotaAccount("kiro", "kiro@example.com", "", "k-1", "")
+		if !ok || snap.AccountKey != wantKey || snap.AccountLabel != wantLabel {
+			t.Fatalf("expected kiro userInfo email (%q,%q), got (%q,%q)", wantKey, wantLabel, snap.AccountKey, snap.AccountLabel)
+		}
+		if e, _ := parseKiroWhoamiText("Logged in as kiro@example.com (AWS Builder ID)\n"); e != "kiro@example.com" {
+			t.Fatalf("expected whoami email kiro@example.com, got %q", e)
+		}
+	})
+
+	t.Run("cline_kilo_kimi_droid_opencode_zcode", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/cline/limits":
+				_, _ = w.Write([]byte(`{"success":true,"data":{"limits":[{"type":"five_hour","percentUsed":20}]}}`))
+			case "/cline/me":
+				_, _ = w.Write([]byte(`{"id":"u-cline","email":"cline@example.com"}`))
+			case "/kilo/trpc/user.getCreditBlocks,kiloPass.getState":
+				_, _ = w.Write([]byte(`[{"result":{"data":{"json":{"creditBlocks":[{"amount_mUsd":10000000,"balance_mUsd":5000000}]}}}}]`))
+			case "/kilo/profile":
+				_, _ = w.Write([]byte(`{"user":{"id":"u-kilo","email":"kilo@example.com","name":"KiloUser"}}`))
+			case "/kimi/usages":
+				_, _ = w.Write([]byte(`{"user":{"userId":"u-kimi","membership":{"level":"LEVEL_ADVANCED"}},"usage":{"limit":"100","used":"20","remaining":"80"}}`))
+			case "/kimi/me":
+				_, _ = w.Write([]byte(`{"user_id":"u-kimi","email":"kimi@example.com","nickname":"KimiNick","user_level_name":"Allegretto"}`))
+			case "/droid/limits":
+				_, _ = w.Write([]byte(`{"planName":"Pro","fiveHour":{"usedPercent":10}}`))
+			case "/droid/me":
+				w.WriteHeader(http.StatusNotFound)
+			case "/opencode/usage":
+				_, _ = w.Write([]byte(`{"usage":{"rolling":{"usagePercent":15,"resetInSec":3600}}}`))
+			case "/zcode/limit":
+				_, _ = w.Write([]byte(`{"data":{"level":"pro","limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":30}]}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		baseEnv := func(envs map[string]string) QuotaFetchEnv {
+			return QuotaFetchEnv{
+				HomeDir:    t.TempDir(),
+				HTTPClient: srv.Client(),
+				Now:        now,
+				Getenv:     func(k string) string { return envs[k] },
+				LookPath:   func(string) (string, error) { return "", os.ErrNotExist },
+			}
+		}
+
+		// Cline
+		clineRes := (&ClineQuotaProvider{apiEndpoint: srv.URL + "/cline/limits", profileEndpoint: srv.URL + "/cline/me"}).
+			Fetch(context.Background(), baseEnv(map[string]string{"CLINE_API_KEY": "ck-1"}))
+		if !clineRes.Reportable || clineRes.Snapshot.AccountLabel != "cl***@example.com" || !strings.HasPrefix(clineRes.Snapshot.AccountKey, "email:") {
+			t.Fatalf("unexpected cline account: %+v", clineRes.Snapshot)
+		}
+
+		// Kilo
+		kiloRes := (&KiloQuotaProvider{apiBaseURL: srv.URL + "/kilo/trpc", profileEndpoint: srv.URL + "/kilo/profile"}).
+			Fetch(context.Background(), baseEnv(map[string]string{"KILO_API_KEY": "kk-1"}))
+		if !kiloRes.Reportable || kiloRes.Snapshot.AccountLabel != "ki***@example.com" || !strings.HasPrefix(kiloRes.Snapshot.AccountKey, "email:") {
+			t.Fatalf("unexpected kilo account: %+v", kiloRes.Snapshot)
+		}
+
+		// Kimi
+		kimiRes := (&KimiQuotaProvider{apiEndpoint: srv.URL + "/kimi/usages", profileEndpoint: srv.URL + "/kimi/me"}).
+			Fetch(context.Background(), baseEnv(map[string]string{"KIMI_CODE_API_KEY": "mk-1"}))
+		if !kimiRes.Reportable || kimiRes.Snapshot.AccountLabel != "ki***@example.com" || !strings.HasPrefix(kimiRes.Snapshot.AccountKey, "email:") {
+			t.Fatalf("unexpected kimi account: %+v", kimiRes.Snapshot)
+		}
+
+		// Droid (profile 404 -> fallback to deterministic key hash)
+		droidP := &DroidQuotaProvider{apiEndpoint: srv.URL + "/droid/limits", profileEndpoint: srv.URL + "/droid/me"}
+		droid1 := droidP.Fetch(context.Background(), baseEnv(map[string]string{"FACTORY_API_KEY": "fk-same"}))
+		droid2 := droidP.Fetch(context.Background(), baseEnv(map[string]string{"FACTORY_API_KEY": "fk-same"}))
+		if !droid1.Reportable || !strings.HasPrefix(droid1.Snapshot.AccountKey, "key:") || droid1.Snapshot.AccountKey != droid2.Snapshot.AccountKey {
+			t.Fatalf("expected deterministic droid key hash, got %q vs %q", droid1.Snapshot.AccountKey, droid2.Snapshot.AccountKey)
+		}
+
+		// OpenCode Go (same key merges across machines)
+		ocP := &OpenCodeQuotaProvider{apiEndpoint: srv.URL + "/opencode/usage"}
+		oc1 := ocP.Fetch(context.Background(), baseEnv(map[string]string{"OPENCODE_API_KEY": "oc-shared"}))
+		oc2 := ocP.Fetch(context.Background(), baseEnv(map[string]string{"OPENCODE_API_KEY": "oc-shared"}))
+		if !oc1.Reportable || !strings.HasPrefix(oc1.Snapshot.AccountKey, "key:") || oc1.Snapshot.AccountKey != oc2.Snapshot.AccountKey {
+			t.Fatalf("expected deterministic opencode key hash, got %q vs %q", oc1.Snapshot.AccountKey, oc2.Snapshot.AccountKey)
+		}
+
+		// ZCode (same key merges across machines)
+		zcP := &ZCodeQuotaProvider{apiEndpoint: srv.URL + "/zcode/limit"}
+		zc1 := zcP.Fetch(context.Background(), baseEnv(map[string]string{"Z_AI_API_KEY": "id123.secret456"}))
+		zc2 := zcP.Fetch(context.Background(), baseEnv(map[string]string{"Z_AI_API_KEY": "id123.secret456"}))
+		if !zc1.Reportable || !strings.HasPrefix(zc1.Snapshot.AccountKey, "key:") || zc1.Snapshot.AccountKey != zc2.Snapshot.AccountKey {
+			t.Fatalf("expected deterministic zcode key hash, got %q vs %q", zc1.Snapshot.AccountKey, zc2.Snapshot.AccountKey)
+		}
+	})
+
+	t.Run("isolated_account_dir_and_current_account_key", func(t *testing.T) {
+		root := t.TempDir()
+		slotHome := filepath.Join(root, "orca", "codex-accounts", "work-slot", "home")
+		sessFile := filepath.Join(slotHome, "sessions", "2026", "12", "11", "rollout-1.jsonl")
+		_ = os.MkdirAll(filepath.Dir(sessFile), 0o700)
+		idTok := makeTestJWT(map[string]interface{}{"email": "slot@example.com"})
+		authJSON, _ := json.Marshal(map[string]interface{}{
+			"tokens": map[string]interface{}{"access_token": "t", "id_token": idTok},
+		})
+		_ = os.WriteFile(filepath.Join(slotHome, "auth.json"), authJSON, 0o600)
+
+		gotKey := resolveIsolatedAccountKeyFromPath("codex", sessFile)
+		wantKey, _ := resolveQuotaAccount("codex", "slot@example.com", "", "", "t")
+		if gotKey != wantKey {
+			t.Fatalf("expected isolated slot key %q, got %q", wantKey, gotKey)
+		}
+
+		qs := NewQuotaSyncer(&Config{QuotaStateFile: filepath.Join(root, "qcache.json")}, nil, nil)
+		qs.cache.Snapshots["codex"] = apitypes.AgentQuotaSnapshot{Agent: "codex", AccountKey: wantKey}
+		if qs.CurrentAccountKey("codex") != wantKey {
+			t.Fatalf("expected CurrentAccountKey=%q, got %q", wantKey, qs.CurrentAccountKey("codex"))
+		}
+	})
 }

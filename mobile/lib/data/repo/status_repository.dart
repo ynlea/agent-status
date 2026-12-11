@@ -87,14 +87,21 @@ class StatusSnapshot {
     return items.join('\n');
   }
 
-  /// 工作区页面（代理、项目、技能）专用设备签名：仅关注设备增删、改名、平台与在线态，避免会话推送触发无关重建。
+  /// 监控中心已同步到权威设备列表（存在设备、已连接或已发生过删机操作）时返回当前存活设备 ID 集合；未初始化时返回 null。
+  Set<String>? get authoritativeMachineIds =>
+      (machines.isNotEmpty || connected || machineDeletedSeq > 0)
+          ? {for (final m in machines) m.machineId}
+          : null;
+
+  /// 工作区页面（代理、项目、技能、网关）专用设备签名：仅关注设备增删、改名、平台、在线态与连接初始化态，避免会话推送触发无关重建。
   String get machinesWorkspaceSignature {
-    if (machines.isEmpty) return '';
+    final prefix = '${connected ? 1 : 0}|$machineDeletedSeq|';
+    if (machines.isEmpty) return prefix;
     final items = [
       for (final m in machines)
         '${m.machineId}|${m.machineName}|${m.platform}|${m.online ? 1 : 0}',
     ]..sort();
-    return items.join('\n');
+    return '$prefix${items.join('\n')}';
   }
 
   /// 单台设备详情页专用签名：隔离其他设备的会话与状态心跳，仅在目标设备或其会话变更时重建。

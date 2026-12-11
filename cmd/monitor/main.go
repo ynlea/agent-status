@@ -271,16 +271,20 @@ func main() {
 
 	if *once {
 		doReport("once")
-		if cfg.UsageScanEnabled() {
-			us := monitor.NewUsageSyncer(cfg, rep, logger)
-			if err := us.SyncOnce(); err != nil {
-				logger.Warn("用量单次同步失败", "错误", err)
-			}
-		}
+		var qs *monitor.QuotaSyncer
 		if cfg.QuotaSyncEnabled() {
-			qs := monitor.NewQuotaSyncer(cfg, rep, logger)
+			qs = monitor.NewQuotaSyncer(cfg, rep, logger)
 			if _, err := qs.SyncOnce(ctx, "", true); err != nil {
 				logger.Warn("订阅额度单次同步失败", "错误", err)
+			}
+		}
+		if cfg.UsageScanEnabled() {
+			us := monitor.NewUsageSyncer(cfg, rep, logger)
+			if qs != nil {
+				us.AccountResolver = qs.CurrentAccountKey
+			}
+			if err := us.SyncOnce(); err != nil {
+				logger.Warn("用量单次同步失败", "错误", err)
 			}
 		}
 		return
@@ -301,16 +305,19 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(stop)
 
-	var us *monitor.UsageSyncer
-	if cfg.UsageScanEnabled() {
-		us = monitor.NewUsageSyncer(cfg, rep, logger)
-		go us.RunLoop(ctx.Done())
-	}
-
 	var qs *monitor.QuotaSyncer
 	if cfg.QuotaSyncEnabled() {
 		qs = monitor.NewQuotaSyncer(cfg, rep, logger)
 		go qs.RunLoop(ctx.Done())
+	}
+
+	var us *monitor.UsageSyncer
+	if cfg.UsageScanEnabled() {
+		us = monitor.NewUsageSyncer(cfg, rep, logger)
+		if qs != nil {
+			us.AccountResolver = qs.CurrentAccountKey
+		}
+		go us.RunLoop(ctx.Done())
 	}
 
 	// 内嵌原生 MCP 网关（仅在常驻监测模式下启动，-print-sessions/-once/-self-check/-version 绝不启动）。

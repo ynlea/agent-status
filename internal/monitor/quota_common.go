@@ -3,7 +3,9 @@ package monitor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -264,21 +266,117 @@ func redactEmail(raw string) string {
 	return local[:2] + "***@" + domain
 }
 
-// extractJWTEmail 仅解码 JWT payload 中的 email/preferred_username 声明，不校验签名、不打印原文。
-func extractJWTEmail(jwt string) string {
+// hashQuotaIdentity 生成不可逆、跨设备稳定的账号摘要键（仅取前 16 位十六进制，不泄露原始邮箱/密钥）。
+func hashQuotaIdentity(scope, raw string) string {
+	sum := sha256.Sum256([]byte("agent-status:quota-id:" + scope + ":" + raw))
+	return hex.EncodeToString(sum[:8])
+}
+
+// resolveQuotaAccount 按「邮箱 > 唯一用户名 > 账号 ID > 密钥指纹」优先级生成稳定的跨机合并键与展示标签。
+// - AccountKey 保证同账号跨设备一致且不暴露明文敏感信息；
+// - AccountLabel 仅在存在可读邮箱/用户名时填充（邮箱自动脱敏），避免把哈希或随机 ID 直接暴露到卡片副标题。
+func resolveQuotaAccount(agent, email, username, userID, secret string) (accountKey, accountLabel string) {
+	return resolveQuotaAccountWithLabel(agent, email, username, userID, "", secret)
+}
+
+// resolveQuotaAccountWithLabel 支持在以 userID/密钥指纹作为合并键时，保留可选的展示昵称而不参与合并键计算。
+func resolveQuotaAccountWithLabel(agent, email, username, userID, displayLabel, secret string) (accountKey, accountLabel string) {
+	if e := strings.TrimSpace(email); e != "" {
+		return "email:" + hashQuotaIdentity("email", strings.ToLower(e)), redactEmail(e)
+	}
+	if u := strings.TrimSpace(username); u != "" {
+		if strings.Contains(u, "@") {
+			return "email:" + hashQuotaIdentity("email", strings.ToLower(u)), redactEmail(u)
+		}
+		return "user:" + strings.ToLower(u), u
+	}
+	label := strings.TrimSpace(displayLabel)
+	if strings.Contains(label, "@") {
+		label = redactEmail(label)
+	}
+	if id := strings.TrimSpace(userID); id != "" {
+		return "id:" + hashQuotaIdentity("id:"+strings.ToLower(strings.TrimSpace(agent)), strings.ToLower(id)), label
+	}
+	if sec := strings.TrimSpace(secret); sec != "" {
+		return "key:" + hashQuotaIdentity("key:"+strings.ToLower(strings.TrimSpace(agent)), sec), label
+	}
+	return "default", ""
+}
+
+// idStringField 兼容 JSON 中字符串或数字类型的用户 ID 字段读取。
+func idStringField(m map[string]interface{}, keys ...string) string {
+	if m == nil {
+		return ""
+	}
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case string:
+			if s := strings.TrimSpace(x); s != "" {
+				return s
+			}
+		case float64:
+			if !math.IsNaN(x) && !math.IsInf(x, 0) && x != 0 {
+				return strconv.FormatInt(int64(x), 10)
+			}
+		case int64:
+			if x != 0 {
+				return strconv.FormatInt(x, 10)
+			}
+		case int:
+			if x != 0 {
+				return strconv.Itoa(x)
+			}
+		case json.Number:
+			if s := strings.TrimSpace(x.String()); s != "" && s != "0" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// extractJWTClaims 仅解码 JWT payload 中的声明，不校验签名、不打印原文。
+func extractJWTClaims(jwt string) map[string]interface{} {
 	parts := strings.Split(strings.TrimSpace(jwt), ".")
 	if len(parts) < 2 {
-		return ""
+		return nil
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return ""
+		return nil
 	}
 	var claims map[string]interface{}
 	if json.Unmarshal(payload, &claims) != nil {
+		return nil
+	}
+	return claims
+}
+
+// extractJWTEmail 仅解码 JWT payload 中的 email/preferred_username 声明，不校验签名、不打印原文。
+func extractJWTEmail(jwt string) string {
+	claims := extractJWTClaims(jwt)
+	if claims == nil {
 		return ""
 	}
 	for _, k := range []string{"email", "preferred_username", "upn"} {
+		if v := strings.TrimSpace(strField(claims, k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// extractJWTSubject 解码 JWT payload 中的 sub / user_id / org_id 作为无邮箱时的回退标识。
+func extractJWTSubject(jwt string) string {
+	claims := extractJWTClaims(jwt)
+	if claims == nil {
+		return ""
+	}
+	for _, k := range []string{"sub", "user_id", "userId", "uid", "org_id"} {
 		if v := strings.TrimSpace(strField(claims, k)); v != "" {
 			return v
 		}
@@ -534,11 +632,19 @@ func ProcessStatuslineQuota(agent, pushDir string, stdin io.Reader, now time.Tim
 		if len(buckets) == 0 {
 			return false
 		}
+		email := firstNonEmpty(
+			strField(raw, "email"),
+			strField(mapField(raw, "account"), "email"),
+			strField(mapField(raw, "account"), "emailAddress"),
+			strField(mapField(raw, "user"), "email"),
+		)
+		accKey, accLabel := resolveQuotaAccount("claude", email, "", "", "")
 		return writeStatuslinePush(pushDir, statuslinePushPayload{
-			Agent:      "claude",
-			AccountKey: "default",
-			Buckets:    buckets,
-			CapturedAt: now.UTC(),
+			Agent:        "claude",
+			AccountKey:   accKey,
+			AccountLabel: accLabel,
+			Buckets:      buckets,
+			CapturedAt:   now.UTC(),
 		}) == nil
 
 	case "antigravity":
@@ -576,12 +682,7 @@ func ProcessStatuslineQuota(agent, pushDir string, stdin io.Reader, now time.Tim
 		if len(buckets) == 0 && email == "" && planTier == "" {
 			return false
 		}
-		accKey := "default"
-		accLabel := ""
-		if email != "" {
-			accLabel = redactEmail(email)
-			accKey = accLabel
-		}
+		accKey, accLabel := resolveQuotaAccount("antigravity", email, "", "", "")
 		return writeStatuslinePush(pushDir, statuslinePushPayload{
 			Agent:        "antigravity",
 			AccountKey:   accKey,
@@ -710,4 +811,268 @@ func inferAntigravityGroup(id string) string {
 		return "Claude and GPT models"
 	}
 	return ""
+}
+
+// resolveIsolatedAccountKeyFromPath 从多账号隔离目录（如 Orca claude-accounts / codex-accounts / managed-data-accounts）
+// 直接读取对应槽位自身的认证文件，确保历史与并发多账号事件都准确归属到所属账号。
+func resolveIsolatedAccountKeyFromPath(agent, filePath string) string {
+	norm := filepath.ToSlash(strings.TrimSpace(filePath))
+	if norm == "" {
+		return ""
+	}
+	low := strings.ToLower(norm)
+	ag := strings.ToLower(strings.TrimSpace(agent))
+
+	switch ag {
+	case "codex":
+		if idx := strings.Index(low, "/codex-accounts/"); idx >= 0 {
+			rest := norm[idx+len("/codex-accounts/"):]
+			if slash := strings.IndexByte(rest, '/'); slash > 0 {
+				slotRoot := filepath.FromSlash(norm[:idx+len("/codex-accounts/")+slash])
+				for _, cand := range []string{
+					filepath.Join(slotRoot, "home", "auth.json"),
+					filepath.Join(slotRoot, "auth.json"),
+				} {
+					if tok, accID, email, ok := readCodexAuthToken(cand); ok {
+						k, _ := resolveQuotaAccount("codex", email, "", accID, tok)
+						if k != "" && k != "default" {
+							return k
+						}
+					}
+				}
+			}
+		}
+	case "claude":
+		if idx := strings.Index(low, "/claude-accounts/"); idx >= 0 {
+			rest := norm[idx+len("/claude-accounts/"):]
+			if slash := strings.IndexByte(rest, '/'); slash > 0 {
+				slotRoot := filepath.FromSlash(norm[:idx+len("/claude-accounts/")+slash])
+				p := &ClaudeQuotaProvider{}
+				var email, uuid, tok string
+				for _, dir := range []string{slotRoot, filepath.Join(slotRoot, "auth")} {
+					subEnv := QuotaFetchEnv{
+						HomeDir: dir,
+						Getenv: func(k string) string {
+							if k == "CLAUDE_CONFIG_DIR" {
+								return dir
+							}
+							return ""
+						},
+					}
+					e, u := p.readClaudeLocalAccount(subEnv)
+					email = firstNonEmpty(email, e)
+					uuid = firstNonEmpty(uuid, u)
+					if t, _, ce, cu, ok := readClaudeOAuthCreds(filepath.Join(dir, ".credentials.json")); ok {
+						tok = firstNonEmpty(tok, t)
+						email = firstNonEmpty(email, ce)
+						uuid = firstNonEmpty(uuid, cu)
+					}
+				}
+				k, _ := resolveQuotaAccount("claude", email, "", uuid, tok)
+				if k != "" && k != "default" {
+					return k
+				}
+			}
+		}
+	case "opencode":
+		if idx := strings.Index(low, "/managed-data-accounts/opencode/"); idx >= 0 {
+			rest := norm[idx+len("/managed-data-accounts/opencode/"):]
+			if slash := strings.IndexByte(rest, '/'); slash > 0 {
+				slotRoot := filepath.FromSlash(norm[:idx+len("/managed-data-accounts/opencode/")+slash])
+				dataDir := filepath.Join(slotRoot, "data")
+				subEnv := QuotaFetchEnv{
+					HomeDir: slotRoot,
+					Getenv: func(k string) string {
+						if k == "XDG_DATA_HOME" {
+							return dataDir
+						}
+						return ""
+					},
+				}
+				if tok, _, email, accID := (&OpenCodeQuotaProvider{}).resolveToken(subEnv); tok != "" {
+					k, _ := resolveQuotaAccount("opencode", email, "", accID, tok)
+					if k != "" && k != "default" {
+						return k
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// ResolveLocalAgentAccountKey 仅通过本地文件零网络读取某代理当前活跃的账号键（绝不发起远程 HTTP 或子进程）。
+func ResolveLocalAgentAccountKey(env QuotaFetchEnv, agent, filePath string) string {
+	ag := strings.ToLower(strings.TrimSpace(agent))
+	if ag == "" {
+		return ""
+	}
+	if filePath != "" {
+		if iso := resolveIsolatedAccountKeyFromPath(ag, filePath); iso != "" {
+			return iso
+		}
+	}
+	now := env.now()
+	switch ag {
+	case "antigravity":
+		if pushSnap, ok := readStatuslinePush(env.pushDir(), "antigravity"); ok && pushSnap.AccountKey != "" && pushSnap.AccountKey != "default" {
+			return pushSnap.AccountKey
+		}
+		if email := readRecentAgyCLILogEmail(env, now); email != "" {
+			k, _ := resolveQuotaAccount("antigravity", email, "", "", "")
+			return k
+		}
+	case "codex":
+		p := &CodexQuotaProvider{}
+		if tok, accID, email, ok := readCodexAuthToken(p.resolveAuthPath(env)); ok {
+			k, _ := resolveQuotaAccount("codex", email, "", accID, tok)
+			if k != "default" {
+				return k
+			}
+		}
+	case "claude":
+		p := &ClaudeQuotaProvider{}
+		email, uuid := p.readClaudeLocalAccount(env)
+		tok, _, cEmail, cUUID, _ := readClaudeOAuthCreds(p.resolveCredsPath(env))
+		k, _ := resolveQuotaAccount("claude", firstNonEmpty(email, cEmail), "", firstNonEmpty(uuid, cUUID), tok)
+		if k != "" && k != "default" {
+			return k
+		}
+		if pushSnap, ok := readStatuslinePush(env.pushDir(), "claude"); ok && pushSnap.AccountKey != "" && pushSnap.AccountKey != "default" {
+			return pushSnap.AccountKey
+		}
+	case "copilot":
+		// 仅读本地 apps.json / hosts.json 与 gh hosts.yml（不拉起 gh 子进程）。
+		if u := readCopilotLocalUsername(env); u != "" {
+			k, _ := resolveQuotaAccount("copilot", "", u, "", "")
+			return k
+		}
+		for _, kEnv := range []string{"COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"} {
+			if tok := strings.TrimSpace(env.getenv(kEnv)); tok != "" {
+				k, _ := resolveQuotaAccount("copilot", "", "", "", tok)
+				return k
+			}
+		}
+	case "gemini":
+		credsPath := filepath.Join(env.home(), ".gemini", "oauth_creds.json")
+		if tok, email, _, found := readGeminiOAuthCreds(credsPath, now); found {
+			k, _ := resolveQuotaAccount("gemini", email, "", "", tok)
+			if k != "default" {
+				return k
+			}
+		}
+	case "grok":
+		p := &GrokQuotaProvider{}
+		tok, email, uid, _, _, found := readGrokAuthFile(p.authFilePath(env), now)
+		if envTok := strings.TrimSpace(env.getenv("GROK_OAUTH_TOKEN")); envTok != "" && !strings.HasPrefix(envTok, "xai-") {
+			tok = envTok
+			email = firstNonEmpty(email, extractJWTEmail(envTok))
+			uid = firstNonEmpty(uid, extractJWTSubject(envTok))
+			found = true
+		}
+		if found {
+			k, _ := resolveQuotaAccount("grok", email, "", uid, tok)
+			if k != "default" {
+				return k
+			}
+		}
+	case "cline":
+		if tok, _, accID, email := (&ClineQuotaProvider{}).resolveToken(env); tok != "" {
+			k, _ := resolveQuotaAccount("cline", email, "", accID, tok)
+			if k != "default" {
+				return k
+			}
+		}
+	case "kilo":
+		if tok, _, email, accID := (&KiloQuotaProvider{}).resolveToken(env); tok != "" {
+			k, _ := resolveQuotaAccount("kilo", email, "", accID, tok)
+			if k != "default" {
+				return k
+			}
+		}
+	case "opencode":
+		if tok, _, email, accID := (&OpenCodeQuotaProvider{}).resolveToken(env); tok != "" {
+			k, _ := resolveQuotaAccount("opencode", email, "", accID, tok)
+			if k != "default" {
+				return k
+			}
+		}
+	case "kimi":
+		if tok, _, email, uid, _ := (&KimiQuotaProvider{}).resolveToken(env, now); tok != "" {
+			k, _ := resolveQuotaAccount("kimi", email, "", uid, tok)
+			if k != "default" {
+				return k
+			}
+		}
+	case "droid":
+		if tok, email, uid := (&DroidQuotaProvider{}).resolveCredentials(env); tok != "" {
+			k, _ := resolveQuotaAccount("droid", email, "", uid, tok)
+			if k != "default" {
+				return k
+			}
+		}
+	case "hermes":
+		if tok, _, email, uid, _ := (&HermesQuotaProvider{}).resolveToken(env, now); tok != "" {
+			k, _ := resolveQuotaAccount("hermes", email, "", uid, tok)
+			if k != "default" {
+				return k
+			}
+		}
+	case "zcode":
+		if apiKey, _ := (&ZCodeQuotaProvider{}).resolveAPIKey(env); apiKey != "" {
+			k, _ := resolveQuotaAccount("zcode", "", "", "", apiKey)
+			if k != "default" {
+				return k
+			}
+		}
+	case "kiro":
+		if tok, profARN, found := readKiroLocalCreds((&KiroQuotaProvider{}).kiroDBPaths(env)); found && (profARN != "" || tok != "") {
+			k, _ := resolveQuotaAccount("kiro", "", "", profARN, tok)
+			if k != "default" {
+				return k
+			}
+		}
+	case "amp":
+		if apiKey := strings.TrimSpace(env.getenv("AMP_API_KEY")); apiKey != "" {
+			k, _ := resolveQuotaAccount("amp", "", "", "", apiKey)
+			if k != "default" {
+				return k
+			}
+		}
+	}
+	return ""
+}
+
+func readCopilotLocalUsername(env QuotaFetchEnv) string {
+	home := env.home()
+	var dirs []string
+	if xdg := strings.TrimSpace(env.getenv("XDG_CONFIG_HOME")); xdg != "" {
+		dirs = append(dirs, filepath.Join(xdg, "github-copilot"))
+	}
+	dirs = append(dirs, filepath.Join(home, ".config", "github-copilot"))
+	if runtime.GOOS == "windows" {
+		if la := strings.TrimSpace(env.getenv("LOCALAPPDATA")); la != "" {
+			dirs = append(dirs, filepath.Join(la, "github-copilot"))
+		}
+	}
+	for _, dir := range dirs {
+		for _, fname := range []string{"apps.json", "hosts.json"} {
+			raw, err := os.ReadFile(filepath.Join(dir, fname))
+			if err != nil {
+				continue
+			}
+			var doc map[string]interface{}
+			if json.Unmarshal(raw, &doc) != nil {
+				continue
+			}
+			for _, v := range doc {
+				if m, ok := v.(map[string]interface{}); ok {
+					if u := strings.TrimSpace(strField(m, "user")); u != "" {
+						return u
+					}
+				}
+			}
+		}
+	}
+	return readGHActiveUser(env)
 }

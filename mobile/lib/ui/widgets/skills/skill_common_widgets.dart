@@ -72,12 +72,18 @@ void navigateToSkillSettings(BuildContext context) {
 }
 
 /// 合并技能服务端设备列表与监控中心已知设备，确保尚未首次上报技能的设备也能出现在切换器中。
+/// 当监控中心已提供权威设备列表（[statusMachines] 非空或 [restrictToStatusMachines] 为真）时，自动过滤已删除设备的残留状态。
 List<SkillMachineStatus> collectKnownSkillMachines(
   SkillState skillState,
-  List<Machine> statusMachines,
-) {
+  List<Machine> statusMachines, {
+  bool restrictToStatusMachines = false,
+}) {
+  final allowedIds = (restrictToStatusMachines || statusMachines.isNotEmpty)
+      ? {for (final sm in statusMachines) sm.machineId}
+      : null;
   final map = <String, SkillMachineStatus>{};
   for (final m in skillState.machines) {
+    if (allowedIds != null && !allowedIds.contains(m.machineId)) continue;
     map[m.machineId] = m;
   }
   for (final sm in statusMachines) {
@@ -590,6 +596,8 @@ class _SkillSettingsSectionState extends ConsumerState<SkillSettingsSection> {
               onChanged: (v) => unawaited(
                 repo.updateSettings(
                   settings.copyWith(syncUniversalGlobalDir: v),
+                  optimistic: true,
+                  syncMachineSnapshots: true,
                 ),
               ),
             ),
@@ -606,6 +614,7 @@ class _SkillSettingsSectionState extends ConsumerState<SkillSettingsSection> {
               onChanged: (v) => unawaited(
                 repo.updateSettings(
                   settings.copyWith(enablePublicMarkets: v),
+                  optimistic: true,
                 ),
               ),
             ),
@@ -615,7 +624,10 @@ class _SkillSettingsSectionState extends ConsumerState<SkillSettingsSection> {
                 value: settings.enableSkillsSh,
                 title: 'skills.sh 市场索引',
                 onChanged: (v) => unawaited(
-                  repo.updateSettings(settings.copyWith(enableSkillsSh: v)),
+                  repo.updateSettings(
+                    settings.copyWith(enableSkillsSh: v),
+                    optimistic: true,
+                  ),
                 ),
               ),
               Divider(height: 1, indent: 16, endIndent: 16, color: c.divider),
@@ -623,7 +635,10 @@ class _SkillSettingsSectionState extends ConsumerState<SkillSettingsSection> {
                 value: settings.enableClawHub,
                 title: 'ClawHub 市场索引',
                 onChanged: (v) => unawaited(
-                  repo.updateSettings(settings.copyWith(enableClawHub: v)),
+                  repo.updateSettings(
+                    settings.copyWith(enableClawHub: v),
+                    optimistic: true,
+                  ),
                 ),
               ),
             ],
@@ -633,7 +648,10 @@ class _SkillSettingsSectionState extends ConsumerState<SkillSettingsSection> {
               title: '定期自动检测上游技能更新',
               subtitle: '默认关闭，仅在手动点击「检查更新」时发起远端校验，避免意外外网请求。',
               onChanged: (v) => unawaited(
-                repo.updateSettings(settings.copyWith(autoCheckUpdates: v)),
+                repo.updateSettings(
+                  settings.copyWith(autoCheckUpdates: v),
+                  optimistic: true,
+                ),
               ),
             ),
           ],
@@ -649,6 +667,7 @@ class _SkillSettingsSectionState extends ConsumerState<SkillSettingsSection> {
               onChanged: (v) => unawaited(
                 repo.updateSettings(
                   settings.copyWith(blockHighRiskByDefault: v),
+                  optimistic: true,
                 ),
               ),
             ),

@@ -114,7 +114,8 @@ class _ProjectsPageState extends ConsumerState<ProjectsPage> {
     ref.watch(
       statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
     );
-    final statusMachines = ref.read(statusRepositoryProvider).machines;
+    final statusSnap = ref.read(statusRepositoryProvider);
+    final statusMachines = statusSnap.machines;
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     final skillState = ref.watch(skillRepositoryProvider);
     final selectedMcpId = ref.watch(mcpSelectedMachineIdProvider);
@@ -124,6 +125,7 @@ class _ProjectsPageState extends ConsumerState<ProjectsPage> {
       statusMachines: statusMachines,
       mcpState: mcpState,
       skillState: skillState,
+      restrictToStatusMachines: statusSnap.authoritativeMachineIds != null,
     );
     final selected = resolveWorkspaceMachine(
       machines,

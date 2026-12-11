@@ -935,27 +935,21 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                         child: Row(
                           children: [
                             SizedBox(
-                              width: ultraWide ? 96 : 88,
+                              width: ultraWide ? 100 : 88,
                               child: const _TableHeadCell(label: '时间'),
                             ),
                             const SizedBox(width: 10),
                             SizedBox(
-                              width: ultraWide ? 164 : 134,
+                              width: ultraWide ? 180 : 134,
                               child: const _TableHeadCell(label: '渠道 / 设备'),
                             ),
                             const SizedBox(width: 10),
                             const Expanded(
-                              flex: 3,
                               child: _TableHeadCell(label: '模型'),
                             ),
                             const SizedBox(width: 10),
-                            const Expanded(
-                              flex: 3,
-                              child: _TableHeadCell(label: '会话'),
-                            ),
-                            const SizedBox(width: 10),
                             SizedBox(
-                              width: ultraWide ? 146 : 118,
+                              width: ultraWide ? 164 : 118,
                               child: const _TableHeadCell(
                                 label: '输入 / 上下文',
                                 alignEnd: true,
@@ -964,7 +958,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                             if (ultraWide) ...[
                               const SizedBox(width: 10),
                               const SizedBox(
-                                width: 96,
+                                width: 112,
                                 child: _TableHeadCell(
                                   label: '总消耗',
                                   alignEnd: true,
@@ -973,7 +967,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                             ],
                             const SizedBox(width: 10),
                             SizedBox(
-                              width: ultraWide ? 112 : 86,
+                              width: ultraWide ? 124 : 86,
                               child: const _TableHeadCell(
                                 label: '缓存',
                                 alignEnd: true,
@@ -982,7 +976,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                             if (showTtftCol) ...[
                               const SizedBox(width: 10),
                               SizedBox(
-                                width: ultraWide ? 74 : 62,
+                                width: ultraWide ? 84 : 62,
                                 child: const _TableHeadCell(
                                   label: '首字',
                                   alignEnd: true,
@@ -992,7 +986,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                             if (showTpsCol) ...[
                               const SizedBox(width: 10),
                               SizedBox(
-                                width: ultraWide ? 96 : 82,
+                                width: ultraWide ? 108 : 82,
                                 child: const _TableHeadCell(
                                   label: '速度',
                                   alignEnd: true,
@@ -1001,7 +995,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                             ],
                             const SizedBox(width: 10),
                             SizedBox(
-                              width: ultraWide ? 76 : 62,
+                              width: ultraWide ? 86 : 62,
                               child: const _TableHeadCell(
                                 label: '耗时',
                                 alignEnd: true,
@@ -1009,7 +1003,7 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                             ),
                             const SizedBox(width: 10),
                             SizedBox(
-                              width: ultraWide ? 88 : 74,
+                              width: ultraWide ? 96 : 74,
                               child: const _TableHeadCell(
                                 label: '费用',
                                 alignEnd: true,
@@ -1290,10 +1284,6 @@ class _RecordTableRow extends StatelessWidget {
     final dateSub = at == null
         ? '—'
         : '${at.month.toString().padLeft(2, '0')}-${at.day.toString().padLeft(2, '0')}';
-    final sessionLabel = item.sessionTitle.trim().isNotEmpty
-        ? item.sessionTitle.trim()
-        : (item.shortProject.isNotEmpty ? item.shortProject : '—');
-    final projectLabel = item.shortProject;
 
     return Material(
       color: Colors.transparent,
@@ -1305,7 +1295,7 @@ class _RecordTableRow extends StatelessWidget {
           child: Row(
             children: [
               SizedBox(
-                width: ultraWide ? 96 : 88,
+                width: ultraWide ? 100 : 88,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -1331,7 +1321,7 @@ class _RecordTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: ultraWide ? 164 : 134,
+                width: ultraWide ? 180 : 134,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -1351,7 +1341,6 @@ class _RecordTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               Expanded(
-                flex: 3,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
@@ -1389,40 +1378,8 @@ class _RecordTableRow extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 10),
-              Expanded(
-                flex: 3,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      sessionLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                        color: c.textPrimary,
-                      ),
-                    ),
-                    if (projectLabel.isNotEmpty &&
-                        projectLabel != sessionLabel) ...[
-                      const SizedBox(height: 2),
-                      Text(
-                        projectLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: c.textTertiary,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              const SizedBox(width: 10),
               SizedBox(
-                width: ultraWide ? 146 : 118,
+                width: ultraWide ? 164 : 118,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
@@ -1466,7 +1423,7 @@ class _RecordTableRow extends StatelessWidget {
               if (ultraWide) ...[
                 const SizedBox(width: 10),
                 SizedBox(
-                  width: 96,
+                  width: 112,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
@@ -1500,7 +1457,7 @@ class _RecordTableRow extends StatelessWidget {
               ],
               const SizedBox(width: 10),
               SizedBox(
-                width: ultraWide ? 112 : 86,
+                width: ultraWide ? 124 : 86,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
@@ -1545,7 +1502,7 @@ class _RecordTableRow extends StatelessWidget {
               if (showTtftCol) ...[
                 const SizedBox(width: 10),
                 SizedBox(
-                  width: ultraWide ? 74 : 62,
+                  width: ultraWide ? 84 : 62,
                   child: Text(
                     formatTtftMs(item.ttftMs),
                     textAlign: TextAlign.end,
@@ -1563,7 +1520,7 @@ class _RecordTableRow extends StatelessWidget {
               if (showTpsCol) ...[
                 const SizedBox(width: 10),
                 SizedBox(
-                  width: ultraWide ? 96 : 82,
+                  width: ultraWide ? 108 : 82,
                   child: Text(
                     formatTps(item.tps),
                     textAlign: TextAlign.end,
@@ -1582,7 +1539,7 @@ class _RecordTableRow extends StatelessWidget {
               ],
               const SizedBox(width: 10),
               SizedBox(
-                width: ultraWide ? 76 : 62,
+                width: ultraWide ? 86 : 62,
                 child: Text(
                   formatDurationMs(item.durationMs, empty: '--'),
                   textAlign: TextAlign.end,
@@ -1597,7 +1554,7 @@ class _RecordTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: ultraWide ? 88 : 74,
+                width: ultraWide ? 96 : 74,
                 child: Text(
                   formatUsd(item.estimatedCostUsd, priced: item.priced),
                   textAlign: TextAlign.end,
@@ -1641,13 +1598,7 @@ class _CompactRecordCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final subTitle = [
-      item.displayMachine,
-      if (item.sessionTitle.trim().isNotEmpty)
-        item.sessionTitle.trim()
-      else if (item.shortProject.isNotEmpty)
-        item.shortProject,
-    ].join(' · ');
+    final subTitle = item.displayMachine;
 
     // 按当前页存在列组织固定宽度槽位，宽卡片下纵向严丝合缝，窄屏自动回退 Wrap
     final slots = <({double width, Widget? child})>[
@@ -2086,7 +2037,11 @@ class _RequestRecordDetailView extends StatelessWidget {
                     ],
                     const SizedBox(height: 4),
                     Text(
-                      '${formatDateTimeCompact(item.occurredAt, includeYear: true)} · ${item.displayMachine}',
+                      [
+                        formatDateTimeCompact(item.occurredAt, includeYear: true),
+                        item.displayMachine,
+                        if (item.shortProject.isNotEmpty) item.shortProject,
+                      ].join(' · '),
                       style: TextStyle(
                         fontSize: 12,
                         color: c.textSecondary,

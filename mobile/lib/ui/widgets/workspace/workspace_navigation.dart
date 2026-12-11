@@ -117,13 +117,25 @@ class WorkspaceMachineItem {
 }
 
 /// 聚合所有已知设备，供共用「代理」页和「项目」页顶栏设备切换器使用。
+/// 当监控中心已提供权威设备列表（[statusMachines] 非空或 [restrictToStatusMachines] 为真）时，自动剔除已从设备页删除的设备。
 List<WorkspaceMachineItem> collectWorkspaceMachines({
   required List<Machine> statusMachines,
   required McpGatewayState mcpState,
   required SkillState skillState,
+  bool restrictToStatusMachines = false,
 }) {
-  final mcpList = collectKnownMcpMachines(mcpState);
-  final skillList = collectKnownSkillMachines(skillState, statusMachines);
+  final allowedIds = (restrictToStatusMachines || statusMachines.isNotEmpty)
+      ? {for (final m in statusMachines) m.machineId}
+      : null;
+  final mcpList = collectKnownMcpMachines(
+    mcpState,
+    allowedMachineIds: allowedIds,
+  );
+  final skillList = collectKnownSkillMachines(
+    skillState,
+    statusMachines,
+    restrictToStatusMachines: allowedIds != null,
+  );
 
   final mcpById = <String, MCPMachineOverviewItem>{
     for (final m in mcpList) m.machineId: m,

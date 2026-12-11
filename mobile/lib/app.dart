@@ -35,6 +35,7 @@ import 'ui/pages/usage_page.dart';
 import 'ui/pages/welcome_page.dart';
 import 'ui/shell/main_shell.dart';
 import 'ui/shell/responsive_layout.dart';
+import 'ui/widgets/common/global_notice.dart';
 import 'ui/widgets/common/smooth_scroll.dart';
 
 final rootNavigatorKey = GlobalKey<NavigatorState>();
@@ -370,6 +371,7 @@ class QingyaApp extends ConsumerWidget {
     );
     return MaterialApp.router(
       title: '轻芽',
+      scaffoldMessengerKey: rootScaffoldMessengerKey,
       debugShowCheckedModeBanner: false,
       scrollBehavior: const QingyaScrollBehavior(),
       theme: theme ?? QingyaTheme.light(preset: colorPreset),

@@ -837,3 +837,56 @@ func TestMCPLiveRoutingWSWildcardMultiMachine(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPAgentsVisibilityBatchEndpoint(t *testing.T) {
+	srv, ts := newMCPTestServer(t, "batch-secret-key")
+	st := srv.Store
+
+	if _, _, err := st.UpsertMCPUpstream(apitypes.MCPUpstreamTemplate{
+		ID:        "context7",
+		Scope:     apitypes.MCPScopeGlobal,
+		Transport: apitypes.MCPTransportStreamableHTTP,
+		URL:       "https://mcp.context7.com/mcp",
+		Enabled:   true,
+	}); err != nil {
+		t.Fatalf("seed global upstream failed: %v", err)
+	}
+	if _, _, err := st.UpsertMCPDeviceOverride(apitypes.MCPDeviceOverride{
+		MachineID: "m1",
+		LocalUpstreams: []apitypes.MCPUpstreamTemplate{
+			{
+				ID:        "local-fs",
+				Transport: apitypes.MCPTransportStdio,
+				Command:   "npx",
+				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem"},
+				Enabled:   true,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("seed device override failed: %v", err)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws"
+	appWS := dialWSRecorder(t, wsURL, http.Header{"Authorization": []string{"Bearer test-api-key"}})
+	defer appWS.conn.Close()
+
+	resp := doMCPReq(t, ts, http.MethodPost, "/api/v1/mcp/agents/visibility/batch", "test-api-key", apitypes.MCPAgentVisibilityBatchRequest{
+		ClientID: "claude-code",
+		Items: []apitypes.MCPAgentVisibilityBatchItem{
+			{Scope: apitypes.MCPScopeGlobal, UpstreamID: "context7", Enabled: false},
+			{Scope: "device_local", MachineID: "m1", UpstreamID: "local-fs", Enabled: false},
+		},
+	})
+	defer resp.Body.Close()
+	var body apitypes.MCPAgentVisibilityBatchResponse
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode batch resp failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || !body.OK || len(body.UpdatedUpstreams) != 1 || len(body.UpdatedOverrides) != 1 {
+		t.Fatalf("unexpected batch response: status=%d body=%+v", resp.StatusCode, body)
+	}
+	ev, ok := appWS.next(time.Second)
+	if !ok || ev.Type != apitypes.WSMCPConfigUpdated {
+		t.Fatalf("expected WSMCPConfigUpdated broadcast, got ok=%v ev=%+v", ok, ev)
+	}
+}

@@ -251,6 +251,11 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			s.handleMCPUpstreamItem(w, r, parts[1])
 			return
 		}
+	case "agents":
+		if len(parts) == 3 && parts[1] == "visibility" && parts[2] == "batch" {
+			s.handleMCPAgentsVisibilityBatch(w, r)
+			return
+		}
 	case "projects":
 		if len(parts) == 1 {
 			s.handleMCPProjects(w, r)
@@ -465,6 +470,32 @@ func (s *Server) handleMCPUpstreamItem(w http.ResponseWriter, r *http.Request, i
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "PUT or DELETE required")
 	}
+}
+
+// handleMCPAgentsVisibilityBatch 原子批量更新多个全局或本机上游服务对单个代理的可见性规则。
+func (s *Server) handleMCPAgentsVisibilityBatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+		return
+	}
+	var req apitypes.MCPAgentVisibilityBatchRequest
+	if err := decodeLimitedJSON(w, r, mcpMaxConfigBodyBytes, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
+		return
+	}
+	resp, err := s.Store.BatchUpdateMCPAgentVisibility(req)
+	if err != nil {
+		s.writeMCPError(w, err, "批量更新 MCP 代理可见性失败")
+		return
+	}
+	if len(resp.UpdatedUpstreams) > 0 || len(resp.UpdatedOverrides) > 0 {
+		targetMachine := ""
+		if len(resp.UpdatedUpstreams) == 0 && len(resp.UpdatedOverrides) == 1 {
+			targetMachine = resp.UpdatedOverrides[0].MachineID
+		}
+		s.notifyMCPConfigUpdated(resp.Version, targetMachine, "agent_visibility_batch_updated")
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleMCPProjects(w http.ResponseWriter, r *http.Request) {

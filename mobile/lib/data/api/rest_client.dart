@@ -671,6 +671,52 @@ class RestClient {
     );
   }
 
+  /// 查询某个订阅账号各限额桶当前周期内对应的本地监测 token 用量与估算费用。
+  Future<Map<String, QuotaWindowBucketUsage>> fetchQuotaWindowUsage({
+    required String agent,
+    required String accountKey,
+    required List<String> machineIds,
+    required List<QuotaBucket> buckets,
+  }) async {
+    if (buckets.isEmpty) return const {};
+    final uri = _u('/api/v1/quotas/window-usage');
+    final body = jsonEncode({
+      'agent': agent,
+      'account_key': accountKey,
+      'machine_ids': machineIds,
+      'buckets': [
+        for (final b in buckets)
+          {
+            'id': b.id,
+            if (b.group.isNotEmpty) 'group': b.group,
+            if (b.label.isNotEmpty) 'label': b.label,
+            'window': b.window,
+            if (b.windowMinutes > 0) 'window_minutes': b.windowMinutes,
+            if (b.resetsAt != null)
+              'resets_at': b.resetsAt!.toUtc().toIso8601String(),
+            if (b.idle) 'idle': true,
+          },
+      ],
+    });
+    final res = await _client
+        .post(uri, headers: _headers, body: body)
+        .timeout(const Duration(seconds: 15));
+    _ensureOk(res);
+    final doc = await _decodeJsonObject(res.body);
+    final rawList = doc['buckets'];
+    if (rawList is! List) return const {};
+    final out = <String, QuotaWindowBucketUsage>{};
+    for (final item in rawList) {
+      if (item is Map<String, dynamic>) {
+        final parsed = QuotaWindowBucketUsage.fromJson(item);
+        if (parsed.bucketId.isNotEmpty) {
+          out[parsed.bucketId] = parsed;
+        }
+      }
+    }
+    return out;
+  }
+
   /// 远程触发指定设备立即刷新订阅额度。
   Future<MachineCommand> refreshMachineQuota(
     String machineId, {

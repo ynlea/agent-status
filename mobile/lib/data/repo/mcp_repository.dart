@@ -5,10 +5,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/mcp_models.dart';
+import '../../ui/widgets/common/global_notice.dart';
 import '../api/mcp_api.dart';
 import '../api/rest_client.dart';
 import '../desktop/desktop_monitor.dart';
 import '../prefs/active_connection.dart';
+import 'optimistic_queue.dart';
 
 /// 网关子页索引常量（桌面端分组放在侧边栏「MCP 网关」下，手机端在网关页顶栏切换）。
 const int kMcpTabRouting = 0;
@@ -296,6 +298,8 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   final Set<String> _inFlightDetailLoads = <String>{};
   int _refreshSeq = 0;
   int _connectionEpoch = 0;
+  OptimisticIntentCoalescer<Object?> _optimisticQueue =
+      OptimisticIntentCoalescer<Object?>();
 
   ActiveConnection get _conn => _ref.read(activeConnectionProvider);
 
@@ -307,6 +311,8 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     _wsDetailDebounce?.cancel();
     _wsPendingDetailMachineId = '';
     _inFlightDetailLoads.clear();
+    _optimisticQueue.dispose();
+    _optimisticQueue = OptimisticIntentCoalescer<Object?>();
     // 切换本地/在线模式或服务端地址时清空全部旧网关缓存，防止跨环境串数据。
     try {
       _ref.read(mcpSelectedMachineIdProvider.notifier).state = null;
@@ -387,6 +393,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     _wsConfigDebounce?.cancel();
     _wsCallsDebounce?.cancel();
     _wsDetailDebounce?.cancel();
+    _optimisticQueue.dispose();
     super.dispose();
   }
 
@@ -493,10 +500,22 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
                 .where((m) => m.machineId != mid)
                 .toList(),
           );
+    final nextConfig = state.config?.copyWith(
+      deviceOverrides: state.config!.deviceOverrides
+          .where((o) => o.machineId != mid)
+          .toList(),
+      entryTokens: state.config!.entryTokens
+          .where((t) => t.machineId != mid)
+          .toList(),
+    );
+    if (_ref.read(mcpSelectedMachineIdProvider) == mid) {
+      _ref.read(mcpSelectedMachineIdProvider.notifier).state = null;
+    }
     if (_ref.read(mcpServicesDeviceFilterProvider) == mid) {
       _ref.read(mcpServicesDeviceFilterProvider.notifier).state = null;
     }
     state = state.copyWith(
+      config: nextConfig,
       overview: nextOverview,
       machineDetails: nextDetails,
       scanResults: nextScans,
@@ -554,6 +573,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         initialized: true,
         clearError: true,
       );
+      _optimisticQueue.reapplyAll();
       final selectedId = _ref.read(mcpSelectedMachineIdProvider);
       final targetId = (selectedId != null &&
               overview.machines.any((m) => m.machineId == selectedId))
@@ -620,6 +640,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         machineDetails: nextDetails,
         initialized: true,
       );
+      _optimisticQueue.reapplyAll();
       final mid = machineId.trim();
       if (mid.isNotEmpty && state.machineDetails.containsKey(mid)) {
         unawaited(loadMachineDetail(mid, silent: true));
@@ -687,6 +708,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
           Map<String, MCPMachineDetailResponse>.from(state.machineDetails)
             ..[mid] = detail;
       state = state.copyWith(machineDetails: nextDetails);
+      _optimisticQueue.reapplyAll();
       return detail;
     } catch (e) {
       if (!silent && mounted && epoch == _connectionEpoch) {
@@ -744,6 +766,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
       }
       if (changed) {
         state = state.copyWith(machineDetails: nextDetails);
+        _optimisticQueue.reapplyAll();
       }
     } finally {
       if (epoch == _connectionEpoch) {
@@ -999,6 +1022,52 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         updatedAt: tok.updatedAt,
       );
 
+  void _reportOptimisticError(String actionLabel, Object error) {
+    final msg = _friendlyError(error);
+    if (mounted) {
+      state = state.copyWith(error: msg);
+    }
+    showGlobalNotice('$actionLabel失败：$msg', isError: true);
+  }
+
+  bool _sameUpstreamToggleState(
+    MCPUpstreamTemplate a,
+    MCPUpstreamTemplate b,
+  ) {
+    return a.enabled == b.enabled &&
+        listEquals(a.agents.only, b.agents.only) &&
+        listEquals(a.agents.deny, b.agents.deny);
+  }
+
+  MCPUpstreamTemplate _resolveLatestGlobalUpstream(
+    MCPUpstreamTemplate fallback,
+  ) {
+    final list = state.config?.upstreams;
+    if (list != null) {
+      for (final u in list) {
+        if (u.id == fallback.id) return u;
+      }
+    }
+    return fallback;
+  }
+
+  MCPUpstreamTemplate _resolveLatestProjectUpstream(
+    String projectId,
+    MCPUpstreamTemplate fallback,
+  ) {
+    final projects = state.config?.projects;
+    if (projects != null) {
+      for (final p in projects) {
+        if (p.id == projectId) {
+          for (final u in p.upstreams) {
+            if (u.id == fallback.id) return u;
+          }
+        }
+      }
+    }
+    return fallback;
+  }
+
   Future<void> updateSettings(
     MCPGatewaySettings settings, {
     bool optimistic = false,
@@ -1016,24 +1085,34 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     final client = _client();
     if (client == null) return;
     if (optimistic && state.config != null) {
-      final rollback = state;
-      state = state.copyWith(
-        config: state.config!.copyWith(settings: settings),
-        clearError: true,
+      final confirmed = state.config!.settings;
+      await _optimisticQueue.submit(
+        key: 'settings',
+        currentConfirmed: confirmed,
+        desired: settings,
+        equals: (a, b) =>
+            jsonEncode((a as MCPGatewaySettings).toJson()) ==
+            jsonEncode((b as MCPGatewaySettings).toJson()),
+        applyLocal: (raw) {
+          if (!mounted || state.config == null) return;
+          final val = raw as MCPGatewaySettings;
+          state = state.copyWith(
+            config: state.config!.copyWith(settings: val),
+            clearError: true,
+          );
+        },
+        execute: (raw) async {
+          final target = raw as MCPGatewaySettings;
+          final resp = await client.updateMcpSettings(target);
+          if (!mounted) return;
+          final saved = resp.settings ?? target;
+          _applyConfigPatch(
+            (cur) => cur.copyWith(settings: saved),
+            version: resp.version,
+          );
+        },
+        onError: (e, _) => _reportOptimisticError('保存网关策略', e),
       );
-      try {
-        final resp = await client.updateMcpSettings(settings);
-        if (!mounted) return;
-        final saved = resp.settings ?? settings;
-        _applyConfigPatch(
-          (cur) => cur.copyWith(settings: saved),
-          version: resp.version,
-        );
-      } catch (e) {
-        if (mounted) {
-          state = rollback.copyWith(error: _friendlyError(e));
-        }
-      }
       return;
     }
     await _runBusy('正在保存全局网关策略…', () async {
@@ -1089,7 +1168,8 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     MCPUpstreamTemplate upstream,
     bool enabled,
   ) async {
-    final toggled = upstream.copyWith(
+    final base = _resolveLatestGlobalUpstream(upstream);
+    final toggled = base.copyWith(
       scope: kMCPScopeGlobal,
       enabled: enabled,
       updatedAt: DateTime.now(),
@@ -1100,48 +1180,58 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     }
     final client = _client();
     if (client == null) return;
-    final rollback = state;
-    if (state.config != null) {
-      state = state.copyWith(
-        config: state.config!.copyWith(
-          upstreams: _upsertList(
-            state.config!.upstreams,
-            toggled,
-            (u) => u.id == toggled.id,
+    await _optimisticQueue.submit(
+      key: 'global_upstream:${base.id}',
+      currentConfirmed: base,
+      desired: toggled,
+      equals: (a, b) => _sameUpstreamToggleState(
+        a as MCPUpstreamTemplate,
+        b as MCPUpstreamTemplate,
+      ),
+      applyLocal: (raw) {
+        if (!mounted || state.config == null) return;
+        final val = raw as MCPUpstreamTemplate;
+        state = state.copyWith(
+          config: state.config!.copyWith(
+            upstreams: _upsertList(
+              state.config!.upstreams,
+              val,
+              (u) => u.id == val.id,
+            ),
           ),
-        ),
-        clearError: true,
-      );
-    }
-    try {
-      final resp = await client.upsertMcpUpstream(toggled);
-      if (!mounted) return;
-      final saved = resp.upstream ?? toggled;
-      _applyConfigPatch(
-        (cur) => cur.copyWith(
-          upstreams: _upsertList(
-            cur.upstreams,
-            saved,
-            (u) => u.id == saved.id,
+          clearError: true,
+        );
+      },
+      execute: (raw) async {
+        final target = raw as MCPUpstreamTemplate;
+        final resp = await client.upsertMcpUpstream(target);
+        if (!mounted) return;
+        final saved = resp.upstream ?? target;
+        _applyConfigPatch(
+          (cur) => cur.copyWith(
+            upstreams: _upsertList(
+              cur.upstreams,
+              saved,
+              (u) => u.id == saved.id,
+            ),
           ),
-        ),
-        version: resp.version,
-      );
-    } catch (e) {
-      if (mounted) {
-        state = rollback.copyWith(error: _friendlyError(e));
-      }
-    }
+          version: resp.version,
+        );
+      },
+      onError: (e, _) =>
+          _reportOptimisticError('切换 ${base.displayTitle} 状态', e),
+    );
   }
 
-  /// 快捷更新某个全局 MCP 服务对指定代理的可见性（乐观更新，失败自动回滚）。
+  /// 快捷更新某个全局 MCP 服务对指定代理的可见性（乐观更新 + 连点终态合并，失败单条回滚）。
   Future<void> setGlobalUpstreamAgentVisibility(
     MCPUpstreamTemplate upstream,
     String clientId,
     bool enabled,
   ) async {
-    final nextAgents = upstream.agents.withAgentEnabled(clientId, enabled);
-    final updated = upstream.copyWith(
+    final base = _resolveLatestGlobalUpstream(upstream);
+    final nextAgents = base.agents.withAgentEnabled(clientId, enabled);
+    final updated = base.copyWith(
       scope: kMCPScopeGlobal,
       agents: nextAgents,
       updatedAt: DateTime.now(),
@@ -1152,41 +1242,50 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     }
     final client = _client();
     if (client == null) return;
-    final rollback = state;
-    if (state.config != null) {
-      state = state.copyWith(
-        config: state.config!.copyWith(
-          upstreams: _upsertList(
-            state.config!.upstreams,
-            updated,
-            (u) => u.id == updated.id,
+    await _optimisticQueue.submit(
+      key: 'global_upstream:${base.id}',
+      currentConfirmed: base,
+      desired: updated,
+      equals: (a, b) => _sameUpstreamToggleState(
+        a as MCPUpstreamTemplate,
+        b as MCPUpstreamTemplate,
+      ),
+      applyLocal: (raw) {
+        if (!mounted || state.config == null) return;
+        final val = raw as MCPUpstreamTemplate;
+        state = state.copyWith(
+          config: state.config!.copyWith(
+            upstreams: _upsertList(
+              state.config!.upstreams,
+              val,
+              (u) => u.id == val.id,
+            ),
           ),
-        ),
-        clearError: true,
-      );
-    }
-    try {
-      final resp = await client.upsertMcpUpstream(updated);
-      if (!mounted) return;
-      final saved = resp.upstream ?? updated;
-      _applyConfigPatch(
-        (cur) => cur.copyWith(
-          upstreams: _upsertList(
-            cur.upstreams,
-            saved,
-            (u) => u.id == saved.id,
+          clearError: true,
+        );
+      },
+      execute: (raw) async {
+        final target = raw as MCPUpstreamTemplate;
+        final resp = await client.upsertMcpUpstream(target);
+        if (!mounted) return;
+        final saved = resp.upstream ?? target;
+        _applyConfigPatch(
+          (cur) => cur.copyWith(
+            upstreams: _upsertList(
+              cur.upstreams,
+              saved,
+              (u) => u.id == saved.id,
+            ),
           ),
-        ),
-        version: resp.version,
-      );
-    } catch (e) {
-      if (mounted) {
-        state = rollback.copyWith(error: _friendlyError(e));
-      }
-    }
+          version: resp.version,
+        );
+      },
+      onError: (e, _) =>
+          _reportOptimisticError('更新 ${base.displayTitle} 可见性', e),
+    );
   }
 
-  /// 快捷更新某台设备的本机 MCP 服务对指定代理的可见性（乐观更新，失败自动回滚）。
+  /// 快捷更新某台设备的本机 MCP 服务对指定代理的可见性（乐观更新 + 单机串行合并，失败自动回滚）。
   Future<void> setDeviceLocalUpstreamAgentVisibility(
     String machineId,
     MCPUpstreamTemplate localUpstream,
@@ -1196,8 +1295,12 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     final existing = state.detailFor(machineId)?.override ??
         state.config?.overrideFor(machineId) ??
         MCPDeviceOverride(machineId: machineId);
-    final nextAgents = localUpstream.agents.withAgentEnabled(clientId, enabled);
-    final updated = localUpstream.copyWith(
+    final currentLocal = existing.localUpstreams.firstWhere(
+      (u) => u.id == localUpstream.id && u.scope == localUpstream.scope,
+      orElse: () => localUpstream,
+    );
+    final nextAgents = currentLocal.agents.withAgentEnabled(clientId, enabled);
+    final updated = currentLocal.copyWith(
       agents: nextAgents,
       updatedAt: DateTime.now(),
     );
@@ -1209,6 +1312,267 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     await upsertDeviceOverride(
       existing.copyWith(localUpstreams: nextLocals),
       optimistic: true,
+      actionLabel: '更新 ${currentLocal.displayTitle} 可见性',
+    );
+  }
+
+  /// 快捷开关某台设备的本机 MCP 服务（从最新状态派生，避免快速连点相互覆盖）。
+  Future<void> toggleLocalUpstreamOnMachine(
+    String machineId,
+    String upstreamId,
+    bool enabled,
+  ) async {
+    final existing = state.detailFor(machineId)?.override ??
+        state.config?.overrideFor(machineId) ??
+        MCPDeviceOverride(machineId: machineId);
+    final nextList = [
+      for (final u in existing.localUpstreams)
+        u.id == upstreamId
+            ? u.copyWith(enabled: enabled, updatedAt: DateTime.now())
+            : u,
+    ];
+    await upsertDeviceOverride(
+      existing.copyWith(localUpstreams: nextList),
+      optimistic: true,
+      actionLabel: '切换本机服务 $upstreamId',
+    );
+  }
+
+  /// 快捷开关某台设备对单个服务的字段级覆写（乐观更新 + 单机串行合并）。
+  Future<void> toggleFieldOverrideOnMachine(
+    String machineId,
+    String serviceId,
+    MCPUpstreamOverride existingOverride,
+    bool enabled,
+  ) async {
+    final ov = state.detailFor(machineId)?.override ??
+        state.config?.overrideFor(machineId) ??
+        MCPDeviceOverride(machineId: machineId);
+    final current = ov.upstreamOverrides[serviceId] ?? existingOverride;
+    final nextMap = Map<String, MCPUpstreamOverride>.from(ov.upstreamOverrides);
+    nextMap[serviceId] = MCPUpstreamOverride(
+      enabled: enabled,
+      command: current.command,
+      args: current.args,
+      env: current.env,
+      cwd: current.cwd,
+      url: current.url,
+      headers: current.headers,
+    );
+    await upsertDeviceOverride(
+      ov.copyWith(upstreamOverrides: nextMap),
+      optimistic: true,
+      actionLabel: '切换设备覆写状态',
+    );
+  }
+
+  /// 批量设置多个全局或本机 MCP 服务对单个代理的可见性（单次乐观切换 + 单次批量接口提交）。
+  Future<void> batchSetAgentVisibility({
+    required String clientId,
+    required List<MCPAgentVisibilityBatchItem> items,
+  }) async {
+    if (items.isEmpty) return;
+    final normClient = normalizeMcpVisibilityAgentId(clientId);
+    final cfg = state.config;
+
+    void applyTargets(Map<String, bool> targets, {
+      Map<String, MCPAgentVisibilityRules>? restoreGlobalRules,
+      Map<String, MCPAgentVisibilityRules>? restoreLocalRules,
+    }) {
+      if (!mounted || state.config == null) return;
+      final cur = state.config!;
+      final nextGlobals = [
+        for (final u in cur.upstreams)
+          () {
+            final gk = 'global:${u.id.trim().toLowerCase()}';
+            if (restoreGlobalRules != null &&
+                restoreGlobalRules.containsKey(gk)) {
+              return u.copyWith(agents: restoreGlobalRules[gk]!);
+            }
+            if (targets.containsKey(gk)) {
+              return u.copyWith(
+                agents: u.agents.withAgentEnabled(clientId, targets[gk]!),
+                updatedAt: DateTime.now(),
+              );
+            }
+            return u;
+          }(),
+      ];
+
+      var nextDetails = state.machineDetails;
+      final nextOverrides = List<MCPDeviceOverride>.from(cur.deviceOverrides);
+      final touchedMachines = <String>{
+        for (final k in (restoreLocalRules?.keys ?? targets.keys))
+          if (k.startsWith('device_local:')) k.split(':')[1],
+      };
+
+      for (final mid in touchedMachines) {
+        final baseOv = state.detailFor(mid)?.override ??
+            cur.overrideFor(mid) ??
+            MCPDeviceOverride(machineId: mid);
+        var changed = false;
+        final nextLocals = [
+          for (final u in baseOv.localUpstreams)
+            () {
+              final lk = 'device_local:$mid:${u.id.trim().toLowerCase()}';
+              if (restoreLocalRules != null &&
+                  restoreLocalRules.containsKey(lk)) {
+                changed = true;
+                return u.copyWith(agents: restoreLocalRules[lk]!);
+              }
+              if (targets.containsKey(lk)) {
+                changed = true;
+                return u.copyWith(
+                  agents: u.agents.withAgentEnabled(clientId, targets[lk]!),
+                  updatedAt: DateTime.now(),
+                );
+              }
+              return u;
+            }(),
+        ];
+        if (!changed) continue;
+        final updatedOv = baseOv.copyWith(
+          localUpstreams: nextLocals,
+          updatedAt: DateTime.now(),
+        );
+        final idx = nextOverrides.indexWhere((o) => o.machineId == mid);
+        if (idx >= 0) {
+          nextOverrides[idx] = updatedOv;
+        } else {
+          nextOverrides.add(updatedOv);
+        }
+        nextDetails = _mergeDeviceOverrideIntoDetails(updatedOv);
+      }
+
+      state = state.copyWith(
+        config: cur.copyWith(
+          upstreams: nextGlobals,
+          deviceOverrides: nextOverrides,
+        ),
+        machineDetails: nextDetails,
+        clearError: true,
+      );
+    }
+
+    final targetMap = <String, bool>{
+      for (final item in items) item.targetKey: item.enabled,
+    };
+
+    if (_conn.demoMode) {
+      applyTargets(targetMap);
+      return;
+    }
+    final client = _client();
+    if (client == null || cfg == null) return;
+
+    // 捕获本次批量涉及条目的原始可见性规则，用于失败时精确单批回滚而不干扰其他开关。
+    final baselineGlobalRules = <String, MCPAgentVisibilityRules>{};
+    final baselineLocalRules = <String, MCPAgentVisibilityRules>{};
+    final currentMap = <String, bool>{};
+    for (final item in items) {
+      final k = item.targetKey;
+      if (item.scope == 'device_local') {
+        final ov = state.detailFor(item.machineId)?.override ??
+            cfg.overrideFor(item.machineId);
+        for (final u in ov?.localUpstreams ?? const <MCPUpstreamTemplate>[]) {
+          if (u.id.trim().toLowerCase() ==
+              item.upstreamId.trim().toLowerCase()) {
+            baselineLocalRules[k] = u.agents;
+            currentMap[k] = u.agents.isVisibleTo(clientId);
+            break;
+          }
+        }
+      } else {
+        for (final u in cfg.upstreams) {
+          if (u.id.trim().toLowerCase() ==
+              item.upstreamId.trim().toLowerCase()) {
+            baselineGlobalRules[k] = u.agents;
+            currentMap[k] = u.agents.isVisibleTo(clientId);
+            break;
+          }
+        }
+      }
+    }
+
+    final confirmedIntent = _BatchAgentVisibilityIntent(
+      items: [
+        for (final item in items)
+          MCPAgentVisibilityBatchItem(
+            scope: item.scope,
+            machineId: item.machineId,
+            upstreamId: item.upstreamId,
+            enabled: currentMap[item.targetKey] ?? !item.enabled,
+          ),
+      ],
+      targets: currentMap,
+      isRollbackBaseline: true,
+      baselineGlobalRules: baselineGlobalRules,
+      baselineLocalRules: baselineLocalRules,
+    );
+    final desiredIntent = _BatchAgentVisibilityIntent(
+      items: items,
+      targets: targetMap,
+      isRollbackBaseline: false,
+      baselineGlobalRules: baselineGlobalRules,
+      baselineLocalRules: baselineLocalRules,
+    );
+
+    await _optimisticQueue.submit(
+      key: 'batch_agent_vis:$normClient',
+      currentConfirmed: confirmedIntent,
+      desired: desiredIntent,
+      equals: (a, b) => mapEquals(
+        (a as _BatchAgentVisibilityIntent).targets,
+        (b as _BatchAgentVisibilityIntent).targets,
+      ),
+      applyLocal: (raw) {
+        final intent = raw as _BatchAgentVisibilityIntent;
+        if (intent.isRollbackBaseline) {
+          applyTargets(
+            intent.targets,
+            restoreGlobalRules: intent.baselineGlobalRules,
+            restoreLocalRules: intent.baselineLocalRules,
+          );
+        } else {
+          applyTargets(intent.targets);
+        }
+      },
+      execute: (raw) async {
+        final intent = raw as _BatchAgentVisibilityIntent;
+        final resp = await client.batchUpdateMcpAgentVisibility(
+          clientId: clientId,
+          items: intent.items,
+        );
+        if (!mounted) return;
+        var nextDetails = state.machineDetails;
+        for (final ov in resp.updatedOverrides) {
+          nextDetails =
+              _mergeDeviceOverrideIntoDetails(ov, version: resp.version);
+        }
+        _applyConfigPatch(
+          (cur) {
+            var nextGlobals = cur.upstreams;
+            for (final u in resp.updatedUpstreams) {
+              nextGlobals = _upsertList(nextGlobals, u, (x) => x.id == u.id);
+            }
+            var nextOverrides = cur.deviceOverrides;
+            for (final ov in resp.updatedOverrides) {
+              nextOverrides = _upsertList(
+                nextOverrides,
+                ov,
+                (x) => x.machineId == ov.machineId,
+              );
+            }
+            return cur.copyWith(
+              upstreams: nextGlobals,
+              deviceOverrides: nextOverrides,
+            );
+          },
+          version: resp.version,
+          machineDetails: nextDetails,
+        );
+      },
+      onError: (e, _) => _reportOptimisticError('批量更新服务可见性', e),
     );
   }
 
@@ -1360,7 +1724,8 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     MCPUpstreamTemplate upstream,
     bool enabled,
   ) async {
-    final toggled = upstream.copyWith(
+    final base = _resolveLatestProjectUpstream(projectId, upstream);
+    final toggled = base.copyWith(
       scope: projectId,
       enabled: enabled,
       updatedAt: DateTime.now(),
@@ -1371,54 +1736,63 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     }
     final client = _client();
     if (client == null) return;
-    final rollback = state;
-    if (state.config != null) {
-      state = state.copyWith(
-        config: state.config!.copyWith(
-          projects: [
-            for (final p in state.config!.projects)
-              if (p.id == projectId)
-                p.copyWith(
-                  upstreams: _upsertList(
-                    p.upstreams,
-                    toggled,
-                    (u) => u.id == toggled.id,
-                  ),
-                )
-              else
-                p,
-          ],
-        ),
-        clearError: true,
-      );
-    }
-    try {
-      final resp = await client.upsertMcpProjectUpstream(projectId, toggled);
-      if (!mounted) return;
-      final saved = resp.upstream ?? toggled;
-      _applyConfigPatch(
-        (cur) => cur.copyWith(
-          projects: [
-            for (final p in cur.projects)
-              if (p.id == projectId)
-                p.copyWith(
-                  upstreams: _upsertList(
-                    p.upstreams,
-                    saved,
-                    (u) => u.id == saved.id,
-                  ),
-                )
-              else
-                p,
-          ],
-        ),
-        version: resp.version,
-      );
-    } catch (e) {
-      if (mounted) {
-        state = rollback.copyWith(error: _friendlyError(e));
-      }
-    }
+    await _optimisticQueue.submit(
+      key: 'project_upstream:$projectId/${base.id}',
+      currentConfirmed: base,
+      desired: toggled,
+      equals: (a, b) => _sameUpstreamToggleState(
+        a as MCPUpstreamTemplate,
+        b as MCPUpstreamTemplate,
+      ),
+      applyLocal: (raw) {
+        if (!mounted || state.config == null) return;
+        final val = raw as MCPUpstreamTemplate;
+        state = state.copyWith(
+          config: state.config!.copyWith(
+            projects: [
+              for (final p in state.config!.projects)
+                if (p.id == projectId)
+                  p.copyWith(
+                    upstreams: _upsertList(
+                      p.upstreams,
+                      val,
+                      (u) => u.id == val.id,
+                    ),
+                  )
+                else
+                  p,
+            ],
+          ),
+          clearError: true,
+        );
+      },
+      execute: (raw) async {
+        final target = raw as MCPUpstreamTemplate;
+        final resp = await client.upsertMcpProjectUpstream(projectId, target);
+        if (!mounted) return;
+        final saved = resp.upstream ?? target;
+        _applyConfigPatch(
+          (cur) => cur.copyWith(
+            projects: [
+              for (final p in cur.projects)
+                if (p.id == projectId)
+                  p.copyWith(
+                    upstreams: _upsertList(
+                      p.upstreams,
+                      saved,
+                      (u) => u.id == saved.id,
+                    ),
+                  )
+                else
+                  p,
+            ],
+          ),
+          version: resp.version,
+        );
+      },
+      onError: (e, _) =>
+          _reportOptimisticError('切换项目服务 ${base.displayTitle}', e),
+    );
   }
 
   /// 一次提交向项目批量添加多个专属服务（单次 PUT 原子入库，避免逐条串行保存与反复刷新）。
@@ -1535,6 +1909,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   Future<void> upsertDeviceOverride(
     MCPDeviceOverride override, {
     bool optimistic = false,
+    String actionLabel = '保存设备配置',
   }) async {
     final nextOv = override.copyWith(updatedAt: DateTime.now());
     if (_conn.demoMode) {
@@ -1575,43 +1950,60 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     final client = _client();
     if (client == null) return;
     if (optimistic) {
-      final rollback = state;
-      if (state.config != null) {
-        state = state.copyWith(
-          config: state.config!.copyWith(
-            deviceOverrides: _upsertList(
-              state.config!.deviceOverrides,
-              nextOv,
-              (o) => o.machineId == nextOv.machineId,
+      final confirmedOv = state.detailFor(nextOv.machineId)?.override ??
+          state.config?.overrideFor(nextOv.machineId) ??
+          MCPDeviceOverride(machineId: nextOv.machineId);
+      await _optimisticQueue.submit(
+        key: 'device_override:${nextOv.machineId}',
+        currentConfirmed: confirmedOv,
+        desired: nextOv,
+        equals: (a, b) =>
+            jsonEncode((a as MCPDeviceOverride).toJson()) ==
+            jsonEncode((b as MCPDeviceOverride).toJson()),
+        applyLocal: (raw) {
+          if (!mounted) return;
+          final val = raw as MCPDeviceOverride;
+          if (state.config != null) {
+            state = state.copyWith(
+              config: state.config!.copyWith(
+                deviceOverrides: _upsertList(
+                  state.config!.deviceOverrides,
+                  val,
+                  (o) => o.machineId == val.machineId,
+                ),
+              ),
+              machineDetails: _mergeDeviceOverrideIntoDetails(val),
+              clearError: true,
+            );
+          } else {
+            state = state.copyWith(
+              machineDetails: _mergeDeviceOverrideIntoDetails(val),
+              clearError: true,
+            );
+          }
+        },
+        execute: (raw) async {
+          final target = raw as MCPDeviceOverride;
+          final resp = await client.upsertMcpDeviceOverride(target);
+          if (!mounted) return;
+          final saved = resp.override ?? target;
+          _applyConfigPatch(
+            (cur) => cur.copyWith(
+              deviceOverrides: _upsertList(
+                cur.deviceOverrides,
+                saved,
+                (o) => o.machineId == saved.machineId,
+              ),
             ),
-          ),
-          machineDetails: _mergeDeviceOverrideIntoDetails(nextOv),
-          clearError: true,
-        );
-      }
-      try {
-        final resp = await client.upsertMcpDeviceOverride(override);
-        if (!mounted) return;
-        final saved = resp.override ?? nextOv;
-        _applyConfigPatch(
-          (cur) => cur.copyWith(
-            deviceOverrides: _upsertList(
-              cur.deviceOverrides,
-              saved,
-              (o) => o.machineId == saved.machineId,
-            ),
-          ),
-          version: resp.version,
-          machineDetails: _mergeDeviceOverrideIntoDetails(
-            saved,
             version: resp.version,
-          ),
-        );
-      } catch (e) {
-        if (mounted) {
-          state = rollback.copyWith(error: _friendlyError(e));
-        }
-      }
+            machineDetails: _mergeDeviceOverrideIntoDetails(
+              saved,
+              version: resp.version,
+            ),
+          );
+        },
+        onError: (e, _) => _reportOptimisticError(actionLabel, e),
+      );
       return;
     }
     await _runBusy('正在保存设备覆写配置…', () async {
@@ -2588,6 +2980,141 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     }
   }
 
+  /// 将 apply/unapply 命令返回的备份快照直接插入本地缓存，免去二次下发 mcp_list_snapshots 远程命令。
+  void _prependSnapshotInCache(
+    String machineId,
+    MCPClientSnapshot? snapshot,
+  ) {
+    if (!mounted || snapshot == null) return;
+    final mid = machineId.trim();
+    if (mid.isEmpty) return;
+    final current = state.snapshots[mid] ?? const <MCPClientSnapshot>[];
+    final nextList = <MCPClientSnapshot>[
+      snapshot,
+      for (final item in current)
+        if (item.id != snapshot.id) item,
+    ];
+    final nextSnaps =
+        Map<String, List<MCPClientSnapshot>>.from(state.snapshots)
+          ..[mid] = nextList;
+    state = state.copyWith(snapshots: nextSnaps);
+  }
+
+  _ClientGatewayIntent _resolveCurrentClientGatewayIntent(
+    String machineId,
+    String clientId, {
+    required String fallbackTargetPath,
+    required String fallbackServerKey,
+  }) {
+    final norm = clientId.trim().toLowerCase();
+    MCPClientSetupStatus? current;
+    final detail = state.machineDetails[machineId];
+    if (detail != null) {
+      for (final st in detail.clientStatuses) {
+        if (st.client.trim().toLowerCase() == norm) {
+          current = st;
+          break;
+        }
+      }
+    }
+    if (current == null) {
+      final scan = state.scanResults[machineId];
+      if (scan != null) {
+        for (final st in scan.clients) {
+          if (st.client.trim().toLowerCase() == norm) {
+            current = st;
+            break;
+          }
+        }
+      }
+    }
+    return _ClientGatewayIntent(
+      configured: current?.configured ?? false,
+      targetPath: (current?.defaultPath ?? '').isNotEmpty
+          ? current!.defaultPath
+          : fallbackTargetPath,
+      serverKey: (current?.serverKey ?? '').isNotEmpty
+          ? current!.serverKey
+          : fallbackServerKey,
+    );
+  }
+
+  Future<MCPClientApplyResult?> _submitOptimisticClientGateway({
+    required String machineId,
+    required String clientId,
+    required _ClientGatewayIntent desired,
+  }) async {
+    final client = _client();
+    if (client == null) return null;
+    final mid = machineId.trim();
+    final norm = clientId.trim().toLowerCase();
+    final confirmed = _resolveCurrentClientGatewayIntent(
+      mid,
+      norm,
+      fallbackTargetPath: desired.targetPath,
+      fallbackServerKey: desired.serverKey,
+    );
+    MCPClientApplyResult? lastResult;
+    final ok = await _optimisticQueue.submit(
+      key: 'client_gateway:$mid/$norm',
+      currentConfirmed: confirmed,
+      desired: desired,
+      equals: (a, b) =>
+          (a as _ClientGatewayIntent).configured ==
+          (b as _ClientGatewayIntent).configured,
+      applyLocal: (raw) {
+        if (!mounted) return;
+        final intent = raw as _ClientGatewayIntent;
+        _syncClientConfiguredInCache(
+          mid,
+          norm,
+          configured: intent.configured,
+          serverKey: intent.configured ? intent.serverKey : '',
+        );
+      },
+      execute: (raw) async {
+        final intent = raw as _ClientGatewayIntent;
+        final res = intent.configured
+            ? await client.mcpApplyClient(
+                mid,
+                client: norm,
+                targetPath: intent.targetPath,
+                serverKey: intent.serverKey,
+                tokenId: intent.tokenId,
+                archiveOldMcps: intent.archiveOldMcps,
+              )
+            : await client.mcpUnapplyClient(
+                mid,
+                client: norm,
+                targetPath: intent.targetPath,
+                serverKey: intent.serverKey,
+              );
+        lastResult = res;
+        if (!mounted) return;
+        _prependSnapshotInCache(mid, res.snapshot);
+        _syncClientConfiguredInCache(
+          mid,
+          norm,
+          configured: res.configured,
+          serverKey: res.configured ? res.serverKey : '',
+        );
+      },
+      onError: (e, _) => _reportOptimisticError(
+        '${mcpClientDisplayName(norm)} 网关接入同步',
+        e,
+      ),
+    );
+    if (!ok) return null;
+    return lastResult ??
+        MCPClientApplyResult(
+          ok: true,
+          client: norm,
+          targetPath: desired.targetPath,
+          serverKey: desired.configured ? desired.serverKey : '',
+          configured: desired.configured,
+        );
+  }
+
   Future<MCPClientApplyResult?> applyClient({
     required String machineId,
     required String clientId,
@@ -2595,9 +3122,10 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     String serverKey = '',
     String tokenId = '',
     bool archiveOldMcps = false,
+    bool optimistic = false,
   }) async {
+    final key = serverKey.trim().isEmpty ? kMCPDefaultServerKey : serverKey.trim();
     if (_conn.demoMode) {
-      final key = serverKey.trim().isEmpty ? kMCPDefaultServerKey : serverKey.trim();
       final snap = MCPClientSnapshot(
         id: 'snap-${DateTime.now().millisecondsSinceEpoch}',
         client: clientId,
@@ -2628,6 +3156,19 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         snapshot: snap,
       );
     }
+    if (optimistic) {
+      return _submitOptimisticClientGateway(
+        machineId: machineId,
+        clientId: clientId,
+        desired: _ClientGatewayIntent(
+          configured: true,
+          targetPath: targetPath,
+          serverKey: key,
+          tokenId: tokenId,
+          archiveOldMcps: archiveOldMcps,
+        ),
+      );
+    }
     final client = _client();
     if (client == null) return null;
     MCPClientApplyResult? result;
@@ -2642,16 +3183,13 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
           tokenId: tokenId,
           archiveOldMcps: archiveOldMcps,
         );
+        _prependSnapshotInCache(machineId, result?.snapshot);
         _syncClientConfiguredInCache(
           machineId,
           clientId,
-          configured: true,
+          configured: result?.configured ?? true,
           serverKey: result?.serverKey,
         );
-        await Future.wait([
-          loadMachineDetail(machineId, silent: true),
-          listSnapshots(machineId),
-        ]);
       },
       rethrowError: true,
     );
@@ -2663,6 +3201,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     required String clientId,
     String targetPath = '',
     String serverKey = '',
+    bool optimistic = false,
   }) async {
     if (_conn.demoMode) {
       final snap = MCPClientSnapshot(
@@ -2700,6 +3239,17 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         snapshot: snap,
       );
     }
+    if (optimistic) {
+      return _submitOptimisticClientGateway(
+        machineId: machineId,
+        clientId: clientId,
+        desired: _ClientGatewayIntent(
+          configured: false,
+          targetPath: targetPath,
+          serverKey: serverKey,
+        ),
+      );
+    }
     final client = _client();
     if (client == null) return null;
     MCPClientApplyResult? result;
@@ -2712,16 +3262,13 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
           targetPath: targetPath,
           serverKey: serverKey,
         );
+        _prependSnapshotInCache(machineId, result?.snapshot);
         _syncClientConfiguredInCache(
           machineId,
           clientId,
-          configured: false,
+          configured: result?.configured ?? false,
           serverKey: '',
         );
-        await Future.wait([
-          loadMachineDetail(machineId, silent: true),
-          listSnapshots(machineId),
-        ]);
       },
       rethrowError: true,
     );
@@ -4373,4 +4920,36 @@ SessionMcpLinkageData? _demoSessionLinkage(
     activeSessions: linkedSessions,
     gatewaySummary: detail?.summary,
   );
+}
+
+class _ClientGatewayIntent {
+  const _ClientGatewayIntent({
+    required this.configured,
+    this.targetPath = '',
+    this.serverKey = '',
+    this.tokenId = '',
+    this.archiveOldMcps = false,
+  });
+
+  final bool configured;
+  final String targetPath;
+  final String serverKey;
+  final String tokenId;
+  final bool archiveOldMcps;
+}
+
+class _BatchAgentVisibilityIntent {
+  const _BatchAgentVisibilityIntent({
+    required this.items,
+    required this.targets,
+    required this.isRollbackBaseline,
+    required this.baselineGlobalRules,
+    required this.baselineLocalRules,
+  });
+
+  final List<MCPAgentVisibilityBatchItem> items;
+  final Map<String, bool> targets;
+  final bool isRollbackBaseline;
+  final Map<String, MCPAgentVisibilityRules> baselineGlobalRules;
+  final Map<String, MCPAgentVisibilityRules> baselineLocalRules;
 }

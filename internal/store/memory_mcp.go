@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ynlea/agent-status/internal/mcp"
 	"github.com/ynlea/agent-status/pkg/apitypes"
 )
 
@@ -503,6 +504,89 @@ func (m *Memory) UpsertMCPDeviceOverride(in apitypes.MCPDeviceOverride) (apitype
 	m.mcp.deviceOverrides[o.MachineID] = cloneMCPDeviceOverride(o)
 	ver := m.bumpMCPVersionLocked(now)
 	return cloneMCPDeviceOverride(o), ver, nil
+}
+
+func (m *Memory) BatchUpdateMCPAgentVisibility(req apitypes.MCPAgentVisibilityBatchRequest) (apitypes.MCPAgentVisibilityBatchResponse, error) {
+	clientID, items, err := normalizeMCPAgentVisibilityBatchRequest(req)
+	if err != nil {
+		return apitypes.MCPAgentVisibilityBatchResponse{}, err
+	}
+	now := time.Now().UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	updatedUpstreams := make([]apitypes.MCPUpstreamTemplate, 0)
+	localByMachine := make(map[string][]normalizedMCPVisibilityItem)
+	localMachineOrder := make([]string, 0)
+
+	for _, item := range items {
+		if item.Scope == "device_local" {
+			if _, seen := localByMachine[item.MachineID]; !seen {
+				localMachineOrder = append(localMachineOrder, item.MachineID)
+			}
+			localByMachine[item.MachineID] = append(localByMachine[item.MachineID], item)
+			continue
+		}
+		k := mcpUpstreamMapKey(apitypes.MCPScopeGlobal, item.UpstreamID)
+		cur, ok := m.mcp.upstreams[k]
+		if !ok {
+			continue
+		}
+		next := cloneMCPUpstreamTemplate(cur)
+		next.Agents = mcp.WithAgentVisibility(next.Agents, clientID, item.Enabled)
+		norm, verr := ValidateAndNormalizeMCPUpstream(next, apitypes.MCPScopeGlobal)
+		if verr != nil {
+			return apitypes.MCPAgentVisibilityBatchResponse{}, verr
+		}
+		norm.UpdatedAt = now
+		m.mcp.upstreams[k] = cloneMCPUpstreamTemplate(norm)
+		updatedUpstreams = append(updatedUpstreams, cloneMCPUpstreamTemplate(norm))
+	}
+
+	updatedOverrides := make([]apitypes.MCPDeviceOverride, 0, len(localMachineOrder))
+	for _, mid := range localMachineOrder {
+		cur, ok := m.mcp.deviceOverrides[mid]
+		if !ok {
+			continue
+		}
+		nextOv := cloneMCPDeviceOverride(cur)
+		targetEnabled := make(map[string]bool, len(localByMachine[mid]))
+		for _, item := range localByMachine[mid] {
+			targetEnabled[item.UpstreamID] = item.Enabled
+		}
+		touched := false
+		for i := range nextOv.LocalUpstreams {
+			uid := strings.ToLower(strings.TrimSpace(nextOv.LocalUpstreams[i].ID))
+			enabled, matched := targetEnabled[uid]
+			if !matched {
+				continue
+			}
+			nextOv.LocalUpstreams[i].Agents = mcp.WithAgentVisibility(nextOv.LocalUpstreams[i].Agents, clientID, enabled)
+			nextOv.LocalUpstreams[i].UpdatedAt = now
+			touched = true
+		}
+		if !touched {
+			continue
+		}
+		normOv, verr := ValidateAndNormalizeMCPDeviceOverride(nextOv)
+		if verr != nil {
+			return apitypes.MCPAgentVisibilityBatchResponse{}, verr
+		}
+		normOv.UpdatedAt = now
+		m.mcp.deviceOverrides[mid] = cloneMCPDeviceOverride(normOv)
+		updatedOverrides = append(updatedOverrides, cloneMCPDeviceOverride(normOv))
+	}
+
+	ver := m.mcp.configVersion
+	if len(updatedUpstreams) > 0 || len(updatedOverrides) > 0 {
+		ver = m.bumpMCPVersionLocked(now)
+	}
+	return apitypes.MCPAgentVisibilityBatchResponse{
+		OK:               true,
+		Version:          ver,
+		UpdatedUpstreams: updatedUpstreams,
+		UpdatedOverrides: updatedOverrides,
+	}, nil
 }
 
 func (m *Memory) ListMCPSecrets(scope string) ([]apitypes.MCPSecretMeta, error) {
@@ -1166,22 +1250,6 @@ func (m *Memory) ListMCPMachines() (apitypes.MCPMachinesOverviewResponse, error)
 			MachineName: firstNonEmptyStrStore(mac.MachineName, mid),
 			Platform:    mac.Platform,
 			Online:      mac.Online,
-		}
-	}
-	for mid := range m.mcp.deviceOverrides {
-		if _, ok := itemsByID[mid]; !ok {
-			itemsByID[mid] = &apitypes.MCPMachineOverviewItem{
-				MachineID:   mid,
-				MachineName: mid,
-			}
-		}
-	}
-	for mid := range m.mcp.machineStatus {
-		if _, ok := itemsByID[mid]; !ok {
-			itemsByID[mid] = &apitypes.MCPMachineOverviewItem{
-				MachineID:   mid,
-				MachineName: mid,
-			}
 		}
 	}
 

@@ -346,11 +346,16 @@ class _SkillDetailDrawerState extends ConsumerState<SkillDetailDrawer> {
     ref.watch(
       statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
     );
-    final statusMachines = ref.read(statusRepositoryProvider).machines;
+    final statusSnap = ref.read(statusRepositoryProvider);
+    final statusMachines = statusSnap.machines;
     final skill = _resolveSkill(state);
     final desktopEdit = isSkillDesktopEditMode(context);
     final inDrawer = QingyaDrawerStack.maybeOf(context) != null;
-    final machines = collectKnownSkillMachines(state, statusMachines);
+    final machines = collectKnownSkillMachines(
+      state,
+      statusMachines,
+      restrictToStatusMachines: statusSnap.authoritativeMachineIds != null,
+    );
     final activeMachine = state.statusFor(widget.machineId) ??
         machines.where((m) => m.machineId == widget.machineId).firstOrNull ??
         machines.firstOrNull;
@@ -928,6 +933,7 @@ class _SkillDetailDrawerState extends ConsumerState<SkillDetailDrawer> {
                             deployMode:
                                 mode == kSkillDeployModeAuto ? '' : mode,
                           ),
+                          optimistic: true,
                         ),
                       ),
                     ),

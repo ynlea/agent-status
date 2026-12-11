@@ -110,4 +110,50 @@ func TestQuotaReportAndListHTTP(t *testing.T) {
 	if len(listResp.Diagnostics["dev-1"]) != 2 {
 		t.Fatalf("expected 2 diagnostics, got %+v", listResp.Diagnostics)
 	}
+
+	// 上报一条对应窗口内的用量事件并查询 POST /api/v1/quotas/window-usage。
+	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
+	winReset := now.Add(3 * time.Hour)
+	st.ApplyUsageReport(apitypes.UsageReportRequest{
+		MachineID:  "dev-1",
+		ReportedAt: now,
+		Events: []apitypes.UsageEvent{
+			{
+				DedupeKey:    "q-win-1",
+				Agent:        "antigravity",
+				AccountKey:   "u***@gmail.com",
+				Model:        "gemini-2.5-pro",
+				OccurredAt:   now.Add(-30 * time.Minute),
+				InputTokens:  2_000_000,
+				OutputTokens: 500_000,
+			},
+		},
+	})
+	winReqBody, _ := json.Marshal(apitypes.QuotaWindowUsageRequest{
+		Agent:      "antigravity",
+		AccountKey: "u***@gmail.com",
+		MachineIDs: []string{"dev-1"},
+		Now:        &now,
+		Buckets: []apitypes.QuotaWindowUsageBucketSpec{
+			{ID: "gemini-5h", Group: "Gemini Models", Window: apitypes.QuotaWindow5h, WindowMinutes: 300, ResetsAt: &winReset},
+		},
+	})
+	winReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/quotas/window-usage", bytes.NewReader(winReqBody))
+	winReq.Header.Set("Authorization", "Bearer test-key")
+	winReq.Header.Set("Content-Type", "application/json")
+	winRes, err := http.DefaultClient.Do(winReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer winRes.Body.Close()
+	if winRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for window-usage, got %d", winRes.StatusCode)
+	}
+	var winResp apitypes.QuotaWindowUsageResponse
+	if err := json.NewDecoder(winRes.Body).Decode(&winResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(winResp.Buckets) != 1 || winResp.Buckets[0].RealUsage != 2_500_000 || winResp.Buckets[0].EventCount != 1 {
+		t.Fatalf("unexpected window-usage response: %+v", winResp)
+	}
 }

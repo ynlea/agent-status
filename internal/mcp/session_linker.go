@@ -100,14 +100,19 @@ func MatchAgentSession(req SessionLinkRequest, candidates []AgentSessionCandidat
 		}
 	}
 
-	// Tier 1: 本地回环端口反查 PID / 父进程链匹配宿主 OwnerPID
+	// Tier 1: 本地回环端口反查 PID / 父进程链匹配宿主 OwnerPID。
+	// 若已拿到连接进程链，则排除已知 OwnerPID 明确不匹配的候选，防止旧进程或其他窗口的连接落入兜底误绑。
+	pidMismatchedAll := false
 	if pidSet := buildPIDSet(req.PeerPID, req.PeerAncestors); len(pidSet) > 0 {
 		pidHits := make([]AgentSessionCandidate, 0, len(pool))
+		unknownPID := make([]AgentSessionCandidate, 0, len(pool))
 		for _, c := range pool {
 			if c.OwnerPID > 1 {
 				if _, ok := pidSet[c.OwnerPID]; ok {
 					pidHits = append(pidHits, c)
 				}
+			} else {
+				unknownPID = append(unknownPID, c)
 			}
 		}
 		if len(pidHits) == 1 {
@@ -115,6 +120,10 @@ func MatchAgentSession(req SessionLinkRequest, candidates []AgentSessionCandidat
 		}
 		if len(pidHits) > 1 {
 			pool = pidHits
+		} else if len(unknownPID) > 0 {
+			pool = unknownPID
+		} else {
+			pidMismatchedAll = true
 		}
 	}
 
@@ -124,7 +133,13 @@ func MatchAgentSession(req SessionLinkRequest, candidates []AgentSessionCandidat
 			return resultFromCandidate(hits[0], apitypes.MCPLinkConfidenceExact, "path")
 		} else if len(hits) > 1 {
 			pool = hits
+			pidMismatchedAll = false
 		}
+	}
+
+	// 若连接与全部候选均带有明确 PID 且完全无交集，不再落入项目根/唯一活跃等宽泛兜底。
+	if pidMismatchedAll {
+		return SessionLinkResult{}
 	}
 
 	// Tier 2b: 已绑定项目的本机工作区根目录

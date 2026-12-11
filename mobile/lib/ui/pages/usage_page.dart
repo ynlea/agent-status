@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -882,19 +883,21 @@ class _UsagePageState extends ConsumerState<UsagePage> {
         onChanged: (v) => _apply(q.copyWith(groupBy: v)),
       );
 
-      final moversCard = MoversComparisonCard(
-        current: snap.breakdown,
-        previous: snap.previousBreakdown,
-        groupBy: moverGroup,
-        groupControl: moverToggle,
-        onTapKey: (key) => _openEntityInsight(
-          'mover',
-          key,
-          q,
-          machines,
-          moverDim: moverGroup,
-        ),
-      );
+      MoversComparisonCard buildMoversCard({double? availableWidth}) =>
+          MoversComparisonCard(
+            current: snap.breakdown,
+            previous: snap.previousBreakdown,
+            groupBy: moverGroup,
+            groupControl: moverToggle,
+            availableWidth: availableWidth,
+            onTapKey: (key) => _openEntityInsight(
+              'mover',
+              key,
+              q,
+              machines,
+              moverDim: moverGroup,
+            ),
+          );
 
       final sectionGap = wide ? 18.0 : 14.0;
       final filterSig =
@@ -980,11 +983,12 @@ class _UsagePageState extends ConsumerState<UsagePage> {
           RepaintBoundary(
             child: _UsageBottomAnalyticsRow(
               query: q,
-              moversCard: moversCard,
+              moversCardBuilder: (availableWidth) =>
+                  buildMoversCard(availableWidth: availableWidth),
             ),
           )
         else ...[
-          RepaintBoundary(child: moversCard),
+          RepaintBoundary(child: buildMoversCard()),
           SizedBox(height: sectionGap),
           RepaintBoundary(child: UsageMcpSummaryCard(query: q)),
         ],
@@ -1139,16 +1143,16 @@ class _UsagePageState extends ConsumerState<UsagePage> {
   }
 }
 
-/// 超宽屏底部分析区：有 MCP 工具调用数据时将「周期异动」与「网关工具调用分布」左右并排展示，
+/// 超宽屏底部分析区：有 MCP 工具调用数据时将「周期异动」与「网关工具调用分布」左右并排等高展示，
 /// 无 MCP 数据时自动铺满「周期异动」不留空栏。
 class _UsageBottomAnalyticsRow extends ConsumerWidget {
   const _UsageBottomAnalyticsRow({
     required this.query,
-    required this.moversCard,
+    required this.moversCardBuilder,
   });
 
   final UsageQueryState query;
-  final Widget moversCard;
+  final Widget Function(double? availableWidth) moversCardBuilder;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -1169,15 +1173,28 @@ class _UsageBottomAnalyticsRow extends ConsumerWidget {
         )
         .valueOrNull;
     final hasMcpData = data != null && data.counts.all > 0;
-    if (!hasMcpData) return moversCard;
+    if (!hasMcpData) return moversCardBuilder(null);
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(flex: 7, child: moversCard),
-        const SizedBox(width: 20),
-        Expanded(flex: 5, child: UsageMcpSummaryCard(query: query)),
-      ],
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const gap = 20.0;
+        final leftCardWidth = (constraints.maxWidth - gap) * (7 / 12);
+        // 扣除 DashboardCard 水平内边距（宽屏 18×2）与左右边框（1×2），保证与内部 LayoutBuilder 断点一致。
+        final innerWidth = math.max(
+          0.0,
+          leftCardWidth - (isWideLayout(context) ? 38.0 : 34.0),
+        );
+        return IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(flex: 7, child: moversCardBuilder(innerWidth)),
+              const SizedBox(width: gap),
+              Expanded(flex: 5, child: UsageMcpSummaryCard(query: query)),
+            ],
+          ),
+        );
+      },
     );
   }
 }

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ynlea/agent-status/internal/mcp"
 	"github.com/ynlea/agent-status/pkg/apitypes"
 )
 
@@ -936,4 +937,67 @@ func cloneMCPMachineSummaryPtr(in *apitypes.MCPMachineSummary) *apitypes.MCPMach
 	}
 	cp := *in
 	return &cp
+}
+
+type normalizedMCPVisibilityItem struct {
+	Scope      string
+	MachineID  string
+	UpstreamID string
+	Enabled    bool
+}
+
+// normalizeMCPAgentVisibilityBatchRequest 校验并按目标去重（保留最后一条）批量代理可见性变更请求。
+func normalizeMCPAgentVisibilityBatchRequest(req apitypes.MCPAgentVisibilityBatchRequest) (string, []normalizedMCPVisibilityItem, error) {
+	clientID := mcp.NormalizeVisibilityAgentID(req.ClientID)
+	if clientID == "" || clientID == "unknown" {
+		return "", nil, mcpInvalidErr("client_id is required")
+	}
+	if len(req.Items) == 0 {
+		return "", nil, mcpInvalidErr("items must not be empty")
+	}
+	if len(req.Items) > 500 {
+		return "", nil, mcpInvalidErr("too many items in batch (max 500)")
+	}
+	type itemKey struct {
+		scope      string
+		machineID  string
+		upstreamID string
+	}
+	order := make([]itemKey, 0, len(req.Items))
+	byKey := make(map[itemKey]normalizedMCPVisibilityItem, len(req.Items))
+	for _, raw := range req.Items {
+		sc := strings.ToLower(strings.TrimSpace(raw.Scope))
+		if sc == "" {
+			sc = apitypes.MCPScopeGlobal
+		}
+		if sc != apitypes.MCPScopeGlobal && sc != "device_local" {
+			return "", nil, mcpInvalidErr("unsupported visibility scope %q", raw.Scope)
+		}
+		uid := strings.ToLower(strings.TrimSpace(raw.UpstreamID))
+		if uid == "" {
+			return "", nil, mcpInvalidErr("upstream_id is required")
+		}
+		mid := strings.TrimSpace(raw.MachineID)
+		if sc == "device_local" && mid == "" {
+			return "", nil, mcpInvalidErr("machine_id is required for device_local upstream %q", uid)
+		}
+		if sc == apitypes.MCPScopeGlobal {
+			mid = ""
+		}
+		k := itemKey{scope: sc, machineID: mid, upstreamID: uid}
+		if _, seen := byKey[k]; !seen {
+			order = append(order, k)
+		}
+		byKey[k] = normalizedMCPVisibilityItem{
+			Scope:      sc,
+			MachineID:  mid,
+			UpstreamID: uid,
+			Enabled:    raw.Enabled,
+		}
+	}
+	out := make([]normalizedMCPVisibilityItem, 0, len(order))
+	for _, k := range order {
+		out = append(out, byKey[k])
+	}
+	return clientID, out, nil
 }

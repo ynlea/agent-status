@@ -20,6 +20,7 @@ import (
 const (
 	defaultReconcileDebounce = 3 * time.Second
 	streamDisconnectGrace    = 15 * time.Second
+	samePIDReconnectGrace    = 10 * time.Second
 	sessionNotifyQueueSize   = 64
 )
 
@@ -427,9 +428,36 @@ func (m *SessionStore) RegisterInitializedSession(p sessionInitParams) *GatewayS
 		sendCh:               make(chan []byte, sessionNotifyQueueSize),
 	}
 
+	var superseded []string
 	m.mu.Lock()
+	if p.PeerPID > 1 {
+		// 同进程、同客户端配置重新握手时，自动回收该进程下已空闲超过宽限期的无长流旧连接，
+		// 既清理重连遗留的僵尸连接，也保留同一进程并发初始化多入口（如双配置键）时的正常连接。
+		for oldID, old := range m.sessions {
+			if old.InFlightCalls.Load() > 0 {
+				continue
+			}
+			old.mu.Lock()
+			isStaleDup := !old.closed &&
+				old.PeerPID == p.PeerPID &&
+				old.ActiveStreams == 0 &&
+				old.ClientName == p.ClientName &&
+				old.ClientKind == p.ClientKind &&
+				old.TokenName == p.TokenName &&
+				old.ProjectID == p.ProjectID &&
+				old.AutoMode == p.AutoMode &&
+				now.Sub(old.LastActiveAt) >= samePIDReconnectGrace
+			old.mu.Unlock()
+			if isStaleDup {
+				superseded = append(superseded, oldID)
+			}
+		}
+	}
 	m.sessions[sess.ID] = sess
 	m.mu.Unlock()
+	for _, oldID := range superseded {
+		m.CloseSession(oldID)
+	}
 	m.notifyState()
 	return sess
 }
@@ -743,8 +771,12 @@ func (m *SessionStore) SendProgress(sessionID string, progressToken any, progres
 	sess.enqueue(b)
 }
 
-// ReapExpired 按流断连 15s 宽限期与普通会话空闲上限清理过期会话。
-func (m *SessionStore) ReapExpired(cfg *EffectiveConfig) []string {
+// ReapExpired 按对端进程退出、流断连 15s 宽限期与普通会话空闲上限清理过期会话。
+func (m *SessionStore) ReapExpired(cfg *EffectiveConfig, isPIDAlive ...func(int) bool) []string {
+	var checkAlive func(int) bool
+	if len(isPIDAlive) > 0 {
+		checkAlive = isPIDAlive[0]
+	}
 	idleMinutes := apitypes.MCPDefaultSessionIdleMinutes
 	if cfg != nil && cfg.Settings.SessionIdleMinutes > 0 {
 		idleMinutes = cfg.Settings.SessionIdleMinutes
@@ -760,8 +792,11 @@ func (m *SessionStore) ReapExpired(cfg *EffectiveConfig) []string {
 		}
 		sess.mu.Lock()
 		idleElapsed := now.Sub(sess.LastActiveAt)
+		peerPID := sess.PeerPID
 		isExp := false
-		if sess.HasOpenedStream {
+		if checkAlive != nil && peerPID > 1 && !checkAlive(peerPID) {
+			isExp = true
+		} else if sess.HasOpenedStream {
 			if sess.ActiveStreams == 0 && !sess.StreamDisconnectedAt.IsZero() &&
 				now.Sub(sess.StreamDisconnectedAt) >= streamDisconnectGrace &&
 				idleElapsed >= streamDisconnectGrace {
@@ -848,7 +883,7 @@ func (m *SessionStore) ActiveCount() int {
 }
 
 // RefreshSessionLinks 用最新监控会话快照刷新所有活跃 MCP 连接的关联标题、状态与自动补齐。
-func (m *SessionStore) RefreshSessionLinks(cfg *EffectiveConfig, candidates []AgentSessionCandidate) {
+func (m *SessionStore) RefreshSessionLinks(cfg *EffectiveConfig, candidates []AgentSessionCandidate) bool {
 	byID := make(map[string]AgentSessionCandidate, len(candidates))
 	for _, c := range candidates {
 		if id := strings.TrimSpace(c.SessionID); id != "" {
@@ -863,6 +898,7 @@ func (m *SessionStore) RefreshSessionLinks(cfg *EffectiveConfig, candidates []Ag
 	}
 	m.mu.RUnlock()
 
+	anyChanged := false
 	for _, sess := range list {
 		sess.mu.Lock()
 		if sess.closed {
@@ -885,7 +921,9 @@ func (m *SessionStore) RefreshSessionLinks(cfg *EffectiveConfig, candidates []Ag
 				if refreshed.Confidence == "" {
 					refreshed.Confidence = apitypes.MCPLinkConfidenceInferred
 				}
-				sess.setAgentSessionLink(refreshed)
+				if sess.setAgentSessionLink(refreshed) {
+					anyChanged = true
+				}
 				continue
 			}
 		}
@@ -903,11 +941,16 @@ func (m *SessionStore) RefreshSessionLinks(cfg *EffectiveConfig, candidates []Ag
 			PeerAncestors: peerAnc,
 		}, candidates)
 		if matched.SessionID != "" {
-			sess.setAgentSessionLink(matched)
+			if sess.setAgentSessionLink(matched) {
+				anyChanged = true
+			}
 		} else if curID != "" {
-			sess.clearAgentSessionLink()
+			if sess.clearAgentSessionLink() {
+				anyChanged = true
+			}
 		}
 	}
+	return anyChanged
 }
 
 func (m *SessionStore) notifyState() {

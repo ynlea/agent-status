@@ -104,8 +104,6 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
   final _scrollCtrl = QingyaScrollController();
   String _hydratedMachineId = '';
   _AgentQuickFilter _filter = _AgentQuickFilter.all;
-  final Set<String> _togglingMcpIds = <String>{};
-  final Set<String> _togglingSkillIds = <String>{};
 
   @override
   void initState() {
@@ -155,111 +153,81 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
     }
   }
 
-  Future<void> _toggleMcpCapability({
+  void _toggleMcpCapability({
     required WorkspaceMachineItem machine,
     required _UnifiedAgentEntry entry,
     required bool enable,
     required String defaultServerKey,
     required List<String> currentVisibleIds,
-  }) async {
+  }) {
     final mcp = entry.mcpClient;
-    if (mcp == null || _togglingMcpIds.contains(entry.clientId)) return;
-
-    setState(() => _togglingMcpIds.add(entry.clientId));
-    try {
-      // 确保当前可见代理列表已写入 workspace_agents，关闭网关开关后卡片依然常驻。
-      final skillSettings = ref.read(skillRepositoryProvider).settings;
-      if (!skillSettings.hasWorkspaceAgentsRecord(machine.machineId)) {
-        await ref
-            .read(skillRepositoryProvider.notifier)
-            .addWorkspaceAgents(
+    if (mcp == null) return;
+    // 确保当前可见代理列表已写入 workspace_agents，关闭网关开关后卡片依然常驻（后台异步写入，不阻塞秒切）。
+    final skillSettings = ref.read(skillRepositoryProvider).settings;
+    if (!skillSettings.hasWorkspaceAgentsRecord(machine.machineId)) {
+      unawaited(
+        ref.read(skillRepositoryProvider.notifier).addWorkspaceAgents(
               machine.machineId,
               [entry.clientId],
               seedVisibleIds: currentVisibleIds,
-            );
-      }
+            ),
+      );
+    }
 
-      final mcpRepo = ref.read(mcpGatewayRepositoryProvider.notifier);
-      if (enable) {
-        final serverKey = mcp.serverKey.isNotEmpty
-            ? mcp.serverKey
-            : (defaultServerKey.isNotEmpty
-                ? defaultServerKey
-                : kMCPDefaultServerKey);
-        final res = await mcpRepo.applyClient(
+    final mcpRepo = ref.read(mcpGatewayRepositoryProvider.notifier);
+    if (enable) {
+      final serverKey = mcp.serverKey.isNotEmpty
+          ? mcp.serverKey
+          : (defaultServerKey.isNotEmpty
+              ? defaultServerKey
+              : kMCPDefaultServerKey);
+      unawaited(
+        mcpRepo.applyClient(
           machineId: machine.machineId,
           clientId: mcp.client,
           targetPath: mcp.defaultPath,
           serverKey: serverKey,
-        );
-        if (!mounted) return;
-        if (res != null && res.ok) {
-          _showNotice('已开启 ${entry.displayName} 网关接入（原配置已备份）');
-        }
-      } else {
-        final res = await mcpRepo.unapplyClient(
+          optimistic: true,
+        ),
+      );
+    } else {
+      unawaited(
+        mcpRepo.unapplyClient(
           machineId: machine.machineId,
           clientId: mcp.client,
           targetPath: mcp.defaultPath,
           serverKey: mcp.serverKey,
-        );
-        if (!mounted) return;
-        if (res != null && res.ok) {
-          _showNotice('已关闭 ${entry.displayName} 网关接入（原配置已备份）');
-        }
-      }
-    } catch (e) {
-      if (mounted) _showNotice('网关状态更新失败：$e');
-    } finally {
-      if (mounted) {
-        setState(() => _togglingMcpIds.remove(entry.clientId));
-      }
+          optimistic: true,
+        ),
+      );
     }
   }
 
-  Future<void> _toggleSkillCapability({
+  void _toggleSkillCapability({
     required WorkspaceMachineItem machine,
     required _UnifiedAgentEntry entry,
     required bool enable,
     required List<String> currentVisibleIds,
-  }) async {
-    if (!entry.supportsSkill || _togglingSkillIds.contains(entry.clientId)) {
-      return;
-    }
-    setState(() => _togglingSkillIds.add(entry.clientId));
-    try {
-      final skillRepo = ref.read(skillRepositoryProvider.notifier);
-      final bool ok;
-      if (enable) {
-        ok = await skillRepo.addManagedClients(
+  }) {
+    if (!entry.supportsSkill) return;
+    final skillRepo = ref.read(skillRepositoryProvider.notifier);
+    if (enable) {
+      unawaited(
+        skillRepo.addManagedClients(
           machine.machineId,
           [entry.clientId],
           seedVisibleIds: currentVisibleIds,
-        );
-        if (mounted && ok) {
-          _showNotice('已开启 ${entry.displayName} 技能目录同步');
-        }
-      } else {
-        ok = await skillRepo.removeManagedClient(
+        ),
+      );
+    } else {
+      unawaited(
+        skillRepo.removeManagedClient(
           machine.machineId,
           entry.clientId,
           seedVisibleIds: currentVisibleIds,
-        );
-        if (mounted && ok) {
-          _showNotice('已关闭 ${entry.displayName} 技能同步（受管文件已备份清理）');
-        }
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _togglingSkillIds.remove(entry.clientId));
-      }
+        ),
+      );
     }
-  }
-
-  void _showNotice(String text) {
-    ScaffoldMessenger.maybeOf(context)
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text)));
   }
 
   Future<void> _openAgentDetailDrawer({
@@ -306,7 +274,8 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
     ref.watch(
       statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
     );
-    final statusMachines = ref.read(statusRepositoryProvider).machines;
+    final statusSnap = ref.read(statusRepositoryProvider);
+    final statusMachines = statusSnap.machines;
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     final skillState = ref.watch(skillRepositoryProvider);
     final selectedMcpId = ref.watch(mcpSelectedMachineIdProvider);
@@ -316,6 +285,7 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
       statusMachines: statusMachines,
       mcpState: mcpState,
       skillState: skillState,
+      restrictToStatusMachines: statusSnap.authoritativeMachineIds != null,
     );
     final selected = resolveWorkspaceMachine(
       machines,
@@ -450,8 +420,8 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
                 desktopEdit: desktopEdit,
                 machineOnline: selected.online,
                 sideBySideSlots: sideBySideSlots,
-                togglingMcp: _togglingMcpIds.contains(entry.clientId),
-                togglingSkill: _togglingSkillIds.contains(entry.clientId),
+                togglingMcp: false,
+                togglingSkill: false,
                 onOpenDetail: () => unawaited(
                   _openAgentDetailDrawer(
                     machine: selected,
@@ -461,22 +431,18 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
                     currentVisibleIds: currentVisibleIds,
                   ),
                 ),
-                onToggleMcp: (v) => unawaited(
-                  _toggleMcpCapability(
-                    machine: selected,
-                    entry: entry,
-                    enable: v,
-                    defaultServerKey: defaultServerKey,
-                    currentVisibleIds: currentVisibleIds,
-                  ),
+                onToggleMcp: (v) => _toggleMcpCapability(
+                  machine: selected,
+                  entry: entry,
+                  enable: v,
+                  defaultServerKey: defaultServerKey,
+                  currentVisibleIds: currentVisibleIds,
                 ),
-                onToggleSkill: (v) => unawaited(
-                  _toggleSkillCapability(
-                    machine: selected,
-                    entry: entry,
-                    enable: v,
-                    currentVisibleIds: currentVisibleIds,
-                  ),
+                onToggleSkill: (v) => _toggleSkillCapability(
+                  machine: selected,
+                  entry: entry,
+                  enable: v,
+                  currentVisibleIds: currentVisibleIds,
                 ),
               ),
             );
@@ -1841,16 +1807,10 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
 
   int _tab = 0;
   bool _reverseTab = false;
-  bool _togglingMcp = false;
-  bool _togglingSkill = false;
   bool _removing = false;
   bool _mcpAdvancedExpanded = false;
-  bool _batchUpdatingMcp = false;
-  bool _batchUpdatingSkills = false;
   final TextEditingController _mcpSearchCtrl = TextEditingController();
   final TextEditingController _skillSearchCtrl = TextEditingController();
-  final Set<String> _togglingMcpServiceIds = <String>{};
-  final Set<String> _togglingSkillIds = <String>{};
 
   @override
   void dispose() {
@@ -1877,155 +1837,147 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
     }
   }
 
-  Future<void> _toggleMcp(_UnifiedAgentEntry entry, bool enable) async {
+  void _toggleMcp(_UnifiedAgentEntry entry, bool enable) {
     final mcp = entry.mcpClient;
-    if (mcp == null || _togglingMcp) return;
-    setState(() => _togglingMcp = true);
-    try {
-      final skillSettings = ref.read(skillRepositoryProvider).settings;
-      if (!skillSettings.hasWorkspaceAgentsRecord(widget.machineId)) {
-        await ref
-            .read(skillRepositoryProvider.notifier)
-            .addWorkspaceAgents(
+    if (mcp == null) return;
+    final skillSettings = ref.read(skillRepositoryProvider).settings;
+    if (!skillSettings.hasWorkspaceAgentsRecord(widget.machineId)) {
+      unawaited(
+        ref.read(skillRepositoryProvider.notifier).addWorkspaceAgents(
               widget.machineId,
               [entry.clientId],
               seedVisibleIds: widget.seedVisibleIds,
-            );
-      }
-      final mcpRepo = ref.read(mcpGatewayRepositoryProvider.notifier);
-      if (enable) {
-        final key = mcp.serverKey.isNotEmpty
-            ? mcp.serverKey
-            : (widget.defaultServerKey.isNotEmpty
-                ? widget.defaultServerKey
-                : kMCPDefaultServerKey);
-        await mcpRepo.applyClient(
+            ),
+      );
+    }
+    final mcpRepo = ref.read(mcpGatewayRepositoryProvider.notifier);
+    if (enable) {
+      final key = mcp.serverKey.isNotEmpty
+          ? mcp.serverKey
+          : (widget.defaultServerKey.isNotEmpty
+              ? widget.defaultServerKey
+              : kMCPDefaultServerKey);
+      unawaited(
+        mcpRepo.applyClient(
           machineId: widget.machineId,
           clientId: mcp.client,
           targetPath: mcp.defaultPath,
           serverKey: key,
-        );
-      } else {
-        await mcpRepo.unapplyClient(
+          optimistic: true,
+        ),
+      );
+    } else {
+      unawaited(
+        mcpRepo.unapplyClient(
           machineId: widget.machineId,
           clientId: mcp.client,
           targetPath: mcp.defaultPath,
           serverKey: mcp.serverKey,
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _togglingMcp = false);
+          optimistic: true,
+        ),
+      );
     }
   }
 
-  Future<void> _toggleSkill(_UnifiedAgentEntry entry, bool enable) async {
-    if (!entry.supportsSkill || _togglingSkill) return;
-    setState(() => _togglingSkill = true);
-    try {
-      final skillRepo = ref.read(skillRepositoryProvider.notifier);
-      if (enable) {
-        await skillRepo.addManagedClients(
+  void _toggleSkill(_UnifiedAgentEntry entry, bool enable) {
+    if (!entry.supportsSkill) return;
+    final skillRepo = ref.read(skillRepositoryProvider.notifier);
+    if (enable) {
+      unawaited(
+        skillRepo.addManagedClients(
           widget.machineId,
           [entry.clientId],
           seedVisibleIds: widget.seedVisibleIds,
-        );
-      } else {
-        await skillRepo.removeManagedClient(
+        ),
+      );
+    } else {
+      unawaited(
+        skillRepo.removeManagedClient(
           widget.machineId,
           entry.clientId,
           seedVisibleIds: widget.seedVisibleIds,
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _togglingSkill = false);
+        ),
+      );
     }
   }
 
-  Future<void> _toggleAgentMcpService(
+  void _toggleAgentMcpService(
     McpAggregatedServiceItem item,
     String clientId,
     bool enabled,
-  ) async {
-    if (_togglingMcpServiceIds.contains(item.serviceId)) return;
+  ) {
     final localTpl = item.singleDeviceLocalTemplate;
     final globalTpl = item.globalTemplate;
     if (localTpl == null && globalTpl == null) return;
-    setState(() => _togglingMcpServiceIds.add(item.serviceId));
-    try {
-      final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
-      if (localTpl != null) {
-        await repo.setDeviceLocalUpstreamAgentVisibility(
+    final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
+    if (localTpl != null) {
+      unawaited(
+        repo.setDeviceLocalUpstreamAgentVisibility(
           widget.machineId,
           localTpl,
           clientId,
           enabled,
-        );
-      } else if (globalTpl != null) {
-        await repo.setGlobalUpstreamAgentVisibility(
+        ),
+      );
+    } else if (globalTpl != null) {
+      unawaited(
+        repo.setGlobalUpstreamAgentVisibility(
           globalTpl,
           clientId,
           enabled,
-        );
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _togglingMcpServiceIds.remove(item.serviceId));
-      }
+        ),
+      );
     }
   }
 
-  Future<void> _batchSetAgentMcpServices(
+  void _batchSetAgentMcpServices(
     List<McpAggregatedServiceItem> items,
     String clientId,
     bool enabled,
-  ) async {
-    if (_batchUpdatingMcp) return;
-    final targets = [
-      for (final item in items)
-        if ((item.singleDeviceLocalTemplate ?? item.globalTemplate) != null &&
-            ((item.singleDeviceLocalTemplate ?? item.globalTemplate)!
-                    .agents
-                    .isVisibleTo(clientId) !=
-                enabled))
-          item,
-    ];
-    if (targets.isEmpty) return;
-    setState(() => _batchUpdatingMcp = true);
-    try {
-      final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
-      for (final item in targets) {
-        if (!mounted) break;
-        final localTpl = item.singleDeviceLocalTemplate;
-        final globalTpl = item.globalTemplate;
-        if (localTpl != null) {
-          await repo.setDeviceLocalUpstreamAgentVisibility(
-            widget.machineId,
-            localTpl,
-            clientId,
-            enabled,
-          );
-        } else if (globalTpl != null) {
-          await repo.setGlobalUpstreamAgentVisibility(
-            globalTpl,
-            clientId,
-            enabled,
-          );
-        }
+  ) {
+    final batchItems = <MCPAgentVisibilityBatchItem>[];
+    for (final item in items) {
+      final localTpl = item.singleDeviceLocalTemplate;
+      final globalTpl = item.globalTemplate;
+      final tpl = localTpl ?? globalTpl;
+      if (tpl == null || tpl.agents.isVisibleTo(clientId) == enabled) {
+        continue;
       }
-    } finally {
-      if (mounted) setState(() => _batchUpdatingMcp = false);
+      if (localTpl != null) {
+        batchItems.add(
+          MCPAgentVisibilityBatchItem(
+            scope: 'device_local',
+            machineId: widget.machineId,
+            upstreamId: localTpl.id,
+            enabled: enabled,
+          ),
+        );
+      } else if (globalTpl != null) {
+        batchItems.add(
+          MCPAgentVisibilityBatchItem(
+            scope: kMCPScopeGlobal,
+            upstreamId: globalTpl.id,
+            enabled: enabled,
+          ),
+        );
+      }
     }
+    if (batchItems.isEmpty) return;
+    unawaited(
+      ref.read(mcpGatewayRepositoryProvider.notifier).batchSetAgentVisibility(
+            clientId: clientId,
+            items: batchItems,
+          ),
+    );
   }
 
-  Future<void> _toggleAgentSkill(
+  void _toggleAgentSkill(
     SkillRecord skill,
     String clientId,
     bool enabled,
-  ) async {
-    if (_togglingSkillIds.contains(skill.id)) return;
-    setState(() => _togglingSkillIds.add(skill.id));
-    try {
-      await ref.read(skillRepositoryProvider.notifier).toggleAssignment(
+  ) {
+    unawaited(
+      ref.read(skillRepositoryProvider.notifier).toggleAssignment(
             skillId: skill.id,
             clientId: clientId,
             enabled: enabled,
@@ -2036,19 +1988,16 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
                 : '',
             scope: normalizeSkillAssignmentScope(skill.scope),
             projectId: '',
-          );
-    } finally {
-      if (mounted) setState(() => _togglingSkillIds.remove(skill.id));
-    }
+          ),
+    );
   }
 
-  Future<void> _batchSetAgentSkills(
+  void _batchSetAgentSkills(
     SkillState skillState,
     List<SkillRecord> skills,
     String clientId,
     bool enabled,
-  ) async {
-    if (_batchUpdatingSkills) return;
+  ) {
     final pending = <SkillAssignment>[];
     for (final skill in skills) {
       final current = skillState.isAssignedEnabled(
@@ -2073,14 +2022,9 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
       );
     }
     if (pending.isEmpty) return;
-    setState(() => _batchUpdatingSkills = true);
-    try {
-      await ref
-          .read(skillRepositoryProvider.notifier)
-          .batchUpsertAssignments(pending);
-    } finally {
-      if (mounted) setState(() => _batchUpdatingSkills = false);
-    }
+    unawaited(
+      ref.read(skillRepositoryProvider.notifier).batchUpsertAssignments(pending),
+    );
   }
 
   Future<void> _confirmRemoveAgent(_UnifiedAgentEntry entry) async {
@@ -2250,8 +2194,8 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
                 ? '已写入网关配置（服务键名 ${mcp.serverKey.isNotEmpty ? mcp.serverKey : widget.defaultServerKey}）'
                 : '开启后自动向该代理写入网关地址并备份原配置',
             value: mcp.configured,
-            onChanged: (desktopEdit && widget.machineOnline && !_togglingMcp)
-                ? (v) => unawaited(_toggleMcp(entry, v))
+            onChanged: (desktopEdit && widget.machineOnline)
+                ? (v) => _toggleMcp(entry, v)
                 : null,
           ),
           const SizedBox(height: 8),
@@ -2263,8 +2207,8 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
                 ? '已同步 ${entry.totalSkillManaged} 项技能${entry.totalSkillUnmanaged > 0 ? ' · 本地未纳管 ${entry.totalSkillUnmanaged}' : ''}${entry.totalSkillConflicts > 0 ? ' · ${entry.totalSkillConflicts} 项冲突待处理' : ''}'
                 : '开启后自动按 SKILL 分配关系向该代理投放技能',
             value: entry.skillManaged,
-            onChanged: (desktopEdit && widget.machineOnline && !_togglingSkill)
-                ? (v) => unawaited(_toggleSkill(entry, v))
+            onChanged: (desktopEdit && widget.machineOnline)
+                ? (v) => _toggleSkill(entry, v)
                 : null,
           ),
 
@@ -2493,9 +2437,9 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
             c,
             message: '当前代理尚未开启 MCP 网关接入，可先配置服务可见性，开启接入后立即生效。',
             actionLabel: (desktopEdit && widget.machineOnline) ? '立即开启' : null,
-            actionBusy: _togglingMcp,
+            actionBusy: false,
             onAction: (desktopEdit && widget.machineOnline)
-                ? () => unawaited(_toggleMcp(entry, true))
+                ? () => _toggleMcp(entry, true)
                 : null,
           ),
           const SizedBox(height: 12),
@@ -2529,30 +2473,22 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
               if (desktopEdit && visibleServices.isNotEmpty) ...[
                 if (canBatchEnable)
                   QingyaInlineGhostPill(
-                    label: _batchUpdatingMcp ? '处理中…' : '全部启用',
-                    onTap: _batchUpdatingMcp
-                        ? () {}
-                        : () => unawaited(
-                              _batchSetAgentMcpServices(
-                                visibleServices,
-                                entry.clientId,
-                                true,
-                              ),
-                            ),
+                    label: '全部启用',
+                    onTap: () => _batchSetAgentMcpServices(
+                      visibleServices,
+                      entry.clientId,
+                      true,
+                    ),
                   ),
                 if (canBatchEnable && canBatchDisable) const SizedBox(width: 6),
                 if (canBatchDisable)
                   QingyaInlineGhostPill(
                     label: '全部关闭',
-                    onTap: _batchUpdatingMcp
-                        ? () {}
-                        : () => unawaited(
-                              _batchSetAgentMcpServices(
-                                visibleServices,
-                                entry.clientId,
-                                false,
-                              ),
-                            ),
+                    onTap: () => _batchSetAgentMcpServices(
+                      visibleServices,
+                      entry.clientId,
+                      false,
+                    ),
                   ),
               ],
             ],
@@ -2592,9 +2528,6 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
                         final serviceEnabled = item.effectiveEnabled;
                         final desc = (tpl?.description ?? '').trim();
                         final (shortDesc, truncated) = _truncateDesc(desc);
-                        final busyItem =
-                            _togglingMcpServiceIds.contains(item.serviceId) ||
-                                _batchUpdatingMcp;
                         final effectiveActive =
                             visibleForAgent && serviceEnabled;
 
@@ -2718,15 +2651,11 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
                                 scale: 0.78,
                                 child: Switch(
                                   value: visibleForAgent,
-                                  onChanged: (desktopEdit &&
-                                          tpl != null &&
-                                          !busyItem)
-                                      ? (next) => unawaited(
-                                            _toggleAgentMcpService(
-                                              item,
-                                              entry.clientId,
-                                              next,
-                                            ),
+                                  onChanged: (desktopEdit && tpl != null)
+                                      ? (next) => _toggleAgentMcpService(
+                                            item,
+                                            entry.clientId,
+                                            next,
                                           )
                                       : null,
                                 ),
@@ -2801,9 +2730,9 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
             c,
             message: '当前代理尚未开启技能目录同步，可先勾选所需 SKILL，开启同步后将自动投放。',
             actionLabel: (desktopEdit && widget.machineOnline) ? '立即开启' : null,
-            actionBusy: _togglingSkill,
+            actionBusy: false,
             onAction: (desktopEdit && widget.machineOnline)
-                ? () => unawaited(_toggleSkill(entry, true))
+                ? () => _toggleSkill(entry, true)
                 : null,
           ),
           const SizedBox(height: 12),
@@ -2837,32 +2766,24 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
               if (desktopEdit && visibleSkills.isNotEmpty) ...[
                 if (canBatchEnable)
                   QingyaInlineGhostPill(
-                    label: _batchUpdatingSkills ? '处理中…' : '全部启用',
-                    onTap: _batchUpdatingSkills
-                        ? () {}
-                        : () => unawaited(
-                              _batchSetAgentSkills(
-                                skillState,
-                                visibleSkills,
-                                entry.clientId,
-                                true,
-                              ),
-                            ),
+                    label: '全部启用',
+                    onTap: () => _batchSetAgentSkills(
+                      skillState,
+                      visibleSkills,
+                      entry.clientId,
+                      true,
+                    ),
                   ),
                 if (canBatchEnable && canBatchDisable) const SizedBox(width: 6),
                 if (canBatchDisable)
                   QingyaInlineGhostPill(
                     label: '全部关闭',
-                    onTap: _batchUpdatingSkills
-                        ? () {}
-                        : () => unawaited(
-                              _batchSetAgentSkills(
-                                skillState,
-                                visibleSkills,
-                                entry.clientId,
-                                false,
-                              ),
-                            ),
+                    onTap: () => _batchSetAgentSkills(
+                      skillState,
+                      visibleSkills,
+                      entry.clientId,
+                      false,
+                    ),
                   ),
               ],
             ],
@@ -2907,8 +2828,6 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
                         );
                         final desc = skill.description.trim();
                         final (shortDesc, truncated) = _truncateDesc(desc);
-                        final busyItem = _togglingSkillIds.contains(skill.id) ||
-                            _batchUpdatingSkills;
                         final effectiveActive = assigned && skill.enabled;
 
                         return Padding(
@@ -3029,13 +2948,11 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
                                 scale: 0.78,
                                 child: Switch(
                                   value: assigned,
-                                  onChanged: (desktopEdit && !busyItem)
-                                      ? (next) => unawaited(
-                                            _toggleAgentSkill(
-                                              skill,
-                                              entry.clientId,
-                                              next,
-                                            ),
+                                  onChanged: desktopEdit
+                                      ? (next) => _toggleAgentSkill(
+                                            skill,
+                                            entry.clientId,
+                                            next,
                                           )
                                       : null,
                                 ),

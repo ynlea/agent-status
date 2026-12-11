@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../data/prefs/settings_store.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../domain/agent_meta.dart';
@@ -23,7 +24,7 @@ enum _QuotaQuickFilter { all, attention }
 
 /// 独立的订阅额度中心页：
 /// - 桌面端在侧栏「订阅额度」直达；手机端从顶栏快捷按钮或预警条进入（不占用底栏 4 项）
-/// - 去掉厚重外框套内框，以无框轻芽脉搏栏 + 独立悬浮卡片网格呈现，底部按需折叠展示未登录诊断
+/// - 去掉厚重外框套内框，以无框轻芽脉搏栏 + 独立悬浮卡片网格呈现，展示开关与未登录诊断收起至顶部配置弹窗
 class QuotasPage extends ConsumerStatefulWidget {
   const QuotasPage({super.key});
 
@@ -37,7 +38,6 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
   DateTime _now = DateTime.now();
   String _selectedMachineId = '';
   _QuotaQuickFilter _filter = _QuotaQuickFilter.all;
-  bool _showDiagnostics = false;
 
   @override
   void initState() {
@@ -67,6 +67,22 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
     await ref.read(quotaRepositoryProvider.notifier).refresh();
   }
 
+  Future<void> _openConfigSheet({
+    required String activeMachine,
+    required Map<String, String> machineNameMap,
+    bool expandDiagnostics = false,
+  }) async {
+    await showQingyaAdaptiveSheet<void>(
+      context: context,
+      desktopMaxWidth: 500,
+      builder: (_) => _QuotaConfigSheet(
+        activeMachine: activeMachine,
+        machineNameMap: machineNameMap,
+        initialExpandDiagnostics: expandDiagnostics,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ShellFreezeConsumer(builder: _buildContent);
@@ -76,6 +92,13 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
     final c = context.qingya;
     final wide = isWideLayout(context);
     final quotaState = ref.watch(quotaRepositoryProvider);
+    final hiddenAgents = ref.watch(
+      settingsProvider.select((s) => s.quotaHiddenAgents),
+    );
+    final hiddenSet = {
+      for (final a in hiddenAgents)
+        if (a.trim().isNotEmpty) a.trim().toLowerCase(),
+    };
     ref.watch(statusRepositoryProvider.select((s) => s.machineNamesSignature));
     final machines = ref.read(statusRepositoryProvider).machines;
 
@@ -101,12 +124,20 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
     final activeMachine =
         machineIds.contains(_selectedMachineId) ? _selectedMachineId : '';
 
-    final filteredQuotas = activeMachine.isEmpty
+    final machineQuotas = activeMachine.isEmpty
         ? quotaState.quotas
         : quotaState.quotas
             .where((q) => q.machineId == activeMachine)
             .toList();
+    final filteredQuotas = hiddenSet.isEmpty
+        ? machineQuotas
+        : machineQuotas
+            .where((q) => !hiddenSet.contains(q.agent.trim().toLowerCase()))
+            .toList();
+    final allMachineMergedCount = mergeQuotasForDisplay(machineQuotas).length;
     final mergedList = mergeQuotasForDisplay(filteredQuotas);
+    final hiddenAccountCount =
+        (allMachineMergedCount - mergedList.length).clamp(0, allMachineMergedCount);
 
     bool needsAttention(MergedAgentQuota m) {
       final s = m.primary;
@@ -136,20 +167,13 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
         ? mergedList.where(needsAttention).toList()
         : mergedList;
 
-    // 汇总未登录但已安装（或已禁用）的诊断项，便于按需排查。
-    final diagGroups = <({String machineId, String machineName, List<QuotaDiagnostic> items})>[];
+    // 统计未登录但已安装（或已禁用）的诊断条数，详情收起到配置弹窗中查看。
+    var diagCount = 0;
     for (final mid in machineIds) {
       if (activeMachine.isNotEmpty && mid != activeMachine) continue;
       final raw = quotaState.diagnostics[mid] ?? const <QuotaDiagnostic>[];
-      final interesting =
-          raw.where((d) => !d.loggedIn && (d.installed || d.disabled)).toList();
-      if (interesting.isNotEmpty) {
-        diagGroups.add((
-          machineId: mid,
-          machineName: machineNameMap[mid] ?? mid,
-          items: interesting,
-        ));
-      }
+      diagCount +=
+          raw.where((d) => !d.loggedIn && (d.installed || d.disabled)).length;
     }
 
     final hPad = qingyaHorizontalPadding(context);
@@ -245,10 +269,19 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                         healthyCount: healthyCount,
                         attentionCount: attentionCount,
                         criticalCount: criticalCount,
+                        hiddenCount: hiddenAccountCount,
                         filter: effectiveFilter,
                         showFilter: attentionCount > 0 && mergedList.length >= 2,
                         onFilterChanged: (next) =>
                             setState(() => _filter = next),
+                        onTapHidden: hiddenAccountCount > 0
+                            ? () => unawaited(
+                                  _openConfigSheet(
+                                    activeMachine: activeMachine,
+                                    machineNameMap: machineNameMap,
+                                  ),
+                                )
+                            : null,
                       ),
                       const SizedBox(height: 12),
                     ],
@@ -269,27 +302,51 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
             else if (mergedList.isEmpty)
               SliverPadding(
                 padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 36),
-                sliver: const SliverToBoxAdapter(
+                sliver: SliverToBoxAdapter(
                   child: KeyedSubtree(
-                    key: ValueKey('quotas-empty'),
+                    key: const ValueKey('quotas-empty'),
                     child: DashboardCard(
-                      child: EmptyState(
-                        icon: Icons.donut_large_rounded,
-                        title: '暂未检测到已登录的订阅代理',
-                        subtitle: '在线设备登录受支持的代理后，会自动采集并显示 5 小时与周限额',
-                      ),
+                      child: hiddenAccountCount > 0
+                          ? EmptyState(
+                              icon: Icons.visibility_off_outlined,
+                              title: '当前展示的订阅代理已全部隐藏',
+                              subtitle:
+                                  '已隐藏 $hiddenAccountCount 个已登录订阅账号，可在显示配置中重新开启',
+                              action: FilledButton.tonal(
+                                onPressed: () => unawaited(
+                                  _openConfigSheet(
+                                    activeMachine: activeMachine,
+                                    machineNameMap: machineNameMap,
+                                  ),
+                                ),
+                                child: const Text('打开显示配置'),
+                              ),
+                            )
+                          : EmptyState(
+                              icon: Icons.donut_large_rounded,
+                              title: '暂未检测到已登录的订阅代理',
+                              subtitle:
+                                  '在线设备登录受支持的代理后，会自动采集并显示 5 小时与周限额',
+                              action: diagCount > 0
+                                  ? OutlinedButton(
+                                      onPressed: () => unawaited(
+                                        _openConfigSheet(
+                                          activeMachine: activeMachine,
+                                          machineNameMap: machineNameMap,
+                                          expandDiagnostics: true,
+                                        ),
+                                      ),
+                                      child: Text('查看未登录代理（$diagCount 项）'),
+                                    )
+                                  : null,
+                            ),
                     ),
                   ),
                 ),
               )
             else
               SliverPadding(
-                padding: EdgeInsets.fromLTRB(
-                  hPad,
-                  0,
-                  hPad,
-                  diagGroups.isNotEmpty ? 0 : 36,
-                ),
+                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 36),
                 sliver: SliverList.builder(
                   itemCount: rowCount,
                   itemBuilder: (context, r) {
@@ -299,7 +356,7 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                         padding: EdgeInsets.only(top: r == 0 ? 0 : gap),
                         child: QingyaEntrance(
                           key: ValueKey(
-                            'quota-$activeMachine-${item.primary.machineId}-${item.primary.agent}',
+                            'quota-$activeMachine-${item.primary.machineId}-${item.primary.agent}-${item.primary.accountKey}',
                           ),
                           index: r,
                           child: AgentQuotaTile(
@@ -333,7 +390,7 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                                         final item = visibleList[idx];
                                         return QingyaEntrance(
                                           key: ValueKey(
-                                            'quota-$activeMachine-${item.primary.machineId}-${item.primary.agent}',
+                                            'quota-$activeMachine-${item.primary.machineId}-${item.primary.agent}-${item.primary.accountKey}',
                                           ),
                                           index: idx,
                                           child: AgentQuotaTile(
@@ -359,124 +416,6 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                       ),
                     );
                   },
-                ),
-              ),
-            if (diagGroups.isNotEmpty)
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(hPad, 14, hPad, 36),
-                sliver: SliverToBoxAdapter(
-                  child: DashboardCard(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        InkWell(
-                          borderRadius: BorderRadius.circular(QingyaRadius.xs),
-                          onTap: () => setState(
-                            () => _showDiagnostics = !_showDiagnostics,
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 2),
-                            child: Row(
-                              children: [
-                                Icon(
-                                  _showDiagnostics
-                                      ? Icons.expand_less_rounded
-                                      : Icons.expand_more_rounded,
-                                  size: 18,
-                                  color: c.textTertiary,
-                                ),
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: Text(
-                                    '已安装但未登录 / 未启用的代理（${diagGroups.fold<int>(0, (sum, g) => sum + g.items.length)} 项）',
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: c.textSecondary,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        AnimatedSize(
-                          duration:
-                              QingyaMotion.duration(context, QingyaMotion.fast),
-                          curve: QingyaMotion.enterCurve,
-                          alignment: Alignment.topCenter,
-                          child: _showDiagnostics
-                              ? Column(
-                                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                                  children: [
-                                    const SizedBox(height: 10),
-                                    const QingyaDashedDivider(),
-                                    const SizedBox(height: 10),
-                                    for (var gi = 0;
-                                        gi < diagGroups.length;
-                                        gi++) ...[
-                                      if (gi > 0) ...[
-                                        const SizedBox(height: 8),
-                                        const QingyaDashedDivider(),
-                                        const SizedBox(height: 8),
-                                      ],
-                                      if (diagGroups.length > 1) ...[
-                                        Text(
-                                          diagGroups[gi].machineName,
-                                          style: TextStyle(
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.w600,
-                                            color: c.textTertiary,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 6),
-                                      ],
-                                      for (final d in diagGroups[gi].items)
-                                        Padding(
-                                          padding:
-                                              const EdgeInsets.only(bottom: 5),
-                                          child: Row(
-                                            children: [
-                                              AgentIcon(
-                                                agent: d.agent,
-                                                size: 14,
-                                              ),
-                                              const SizedBox(width: 7),
-                                              Text(
-                                                agentDisplayName(d.agent),
-                                                style: TextStyle(
-                                                  fontSize: 12.5,
-                                                  fontWeight: FontWeight.w500,
-                                                  color: c.textPrimary,
-                                                ),
-                                              ),
-                                              const SizedBox(width: 10),
-                                              Expanded(
-                                                child: Text(
-                                                  d.message.isNotEmpty
-                                                      ? d.message
-                                                      : d.status,
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  textAlign: TextAlign.end,
-                                                  style: TextStyle(
-                                                    fontSize: 12,
-                                                    color: c.textTertiary,
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                    ],
-                                  ],
-                                )
-                              : const SizedBox.shrink(),
-                        ),
-                      ],
-                    ),
-                  ),
                 ),
               ),
           ],
@@ -517,6 +456,18 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
                   )
                 : null,
             actions: [
+              QingyaHeaderIconButton(
+                icon: Icons.tune_rounded,
+                tooltip: '显示配置',
+                badgeDot: hiddenSet.isNotEmpty,
+                badgeColor: c.primary,
+                onTap: () => unawaited(
+                  _openConfigSheet(
+                    activeMachine: activeMachine,
+                    machineNameMap: machineNameMap,
+                  ),
+                ),
+              ),
               if (wide)
                 QingyaHeaderIconButton(
                   icon: Icons.refresh_rounded,
@@ -539,18 +490,22 @@ class _QuotaPulseBar extends StatelessWidget {
     required this.healthyCount,
     required this.attentionCount,
     required this.criticalCount,
+    this.hiddenCount = 0,
     required this.filter,
     required this.showFilter,
     required this.onFilterChanged,
+    this.onTapHidden,
   });
 
   final int totalCount;
   final int healthyCount;
   final int attentionCount;
   final int criticalCount;
+  final int hiddenCount;
   final _QuotaQuickFilter filter;
   final bool showFilter;
   final ValueChanged<_QuotaQuickFilter> onFilterChanged;
+  final VoidCallback? onTapHidden;
 
   @override
   Widget build(BuildContext context) {
@@ -616,6 +571,28 @@ class _QuotaPulseBar extends StatelessWidget {
                 if (healthyCount > 0 && attentionCount > 0) ...[
                   dotSep(),
                   statSpan('$healthyCount', '充裕', valueColor: c.done),
+                ],
+                if (hiddenCount > 0) ...[
+                  dotSep(),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(QingyaRadius.xs),
+                    onTap: onTapHidden,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 3,
+                        vertical: 1,
+                      ),
+                      child: Text(
+                        '已隐藏 $hiddenCount 项',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: c.textSecondary,
+                          decoration: TextDecoration.underline,
+                          decorationColor: c.border,
+                        ),
+                      ),
+                    ),
+                  ),
                 ],
                 dotSep(),
                 Text(
@@ -691,6 +668,395 @@ class _MachineFilterChip extends StatelessWidget {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// 订阅额度展示配置弹窗：
+/// - 勾选/关闭需要展示与预警的代理（实时生效并本地持久化）
+/// - 收纳「已安装但未登录 / 未启用的代理」诊断明细，保持主界面简洁
+class _QuotaConfigSheet extends ConsumerStatefulWidget {
+  const _QuotaConfigSheet({
+    required this.activeMachine,
+    required this.machineNameMap,
+    this.initialExpandDiagnostics = false,
+  });
+
+  final String activeMachine;
+  final Map<String, String> machineNameMap;
+  final bool initialExpandDiagnostics;
+
+  @override
+  ConsumerState<_QuotaConfigSheet> createState() => _QuotaConfigSheetState();
+}
+
+class _QuotaConfigSheetState extends ConsumerState<_QuotaConfigSheet> {
+  bool? _diagExpandedOverride;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final quotaState = ref.watch(quotaRepositoryProvider);
+    final hiddenAgents = ref.watch(
+      settingsProvider.select((s) => s.quotaHiddenAgents),
+    );
+    final hiddenSet = {
+      for (final a in hiddenAgents)
+        if (a.trim().isNotEmpty) a.trim().toLowerCase(),
+    };
+
+    // 按代理维度汇总当前已上报的账号数，并保留曾隐藏但当前暂未上报的代理以便恢复。
+    final quotasByAgent = <String, List<AgentQuotaSnapshot>>{};
+    for (final q in quotaState.quotas) {
+      final ag = q.agent.trim().toLowerCase();
+      if (ag.isEmpty) continue;
+      quotasByAgent.putIfAbsent(ag, () => <AgentQuotaSnapshot>[]).add(q);
+    }
+    final allAgents = <String>{
+      ...quotasByAgent.keys,
+      ...hiddenSet,
+    }.toList()
+      ..sort((a, b) {
+        final aHas = quotasByAgent.containsKey(a);
+        final bHas = quotasByAgent.containsKey(b);
+        if (aHas != bHas) return aHas ? -1 : 1;
+        return agentDisplayName(a).compareTo(agentDisplayName(b));
+      });
+
+    final diagMachineIds = <String>{
+      for (final q in quotaState.quotas) q.machineId,
+      ...quotaState.diagnostics.keys,
+    }.toList()
+      ..sort(
+        (a, b) => (widget.machineNameMap[a] ?? a)
+            .compareTo(widget.machineNameMap[b] ?? b),
+      );
+
+    final diagGroups =
+        <({String machineId, String machineName, List<QuotaDiagnostic> items})>[];
+    for (final mid in diagMachineIds) {
+      if (widget.activeMachine.isNotEmpty && mid != widget.activeMachine) {
+        continue;
+      }
+      final raw = quotaState.diagnostics[mid] ?? const <QuotaDiagnostic>[];
+      final interesting =
+          raw.where((d) => !d.loggedIn && (d.installed || d.disabled)).toList();
+      if (interesting.isNotEmpty) {
+        diagGroups.add((
+          machineId: mid,
+          machineName: widget.machineNameMap[mid] ?? mid,
+          items: interesting,
+        ));
+      }
+    }
+    final diagTotal =
+        diagGroups.fold<int>(0, (sum, g) => sum + g.items.length);
+    final showDiagBody = _diagExpandedOverride ??
+        (widget.initialExpandDiagnostics || allAgents.isEmpty);
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '订阅额度显示配置',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    color: c.textPrimary,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: '关闭',
+                visualDensity: VisualDensity.compact,
+                icon: Icon(
+                  Icons.close_rounded,
+                  size: 18,
+                  color: c.textTertiary,
+                ),
+                onPressed: () => Navigator.of(context).pop(),
+              ),
+            ],
+          ),
+          const SizedBox(height: 2),
+          Text(
+            '关闭不关注的代理后，订阅额度页与低额度角标提醒均会同步隐藏',
+            style: TextStyle(
+              fontSize: 12,
+              color: c.textTertiary,
+              height: 1.4,
+            ),
+          ),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Text(
+                '展示的代理',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: c.textSecondary,
+                ),
+              ),
+              const Spacer(),
+              if (hiddenSet.isNotEmpty)
+                TextButton(
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => unawaited(
+                    ref
+                        .read(settingsProvider.notifier)
+                        .clearQuotaHiddenAgents(),
+                  ),
+                  child: const Text(
+                    '全部显示',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (allAgents.isEmpty)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle,
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                border: Border.all(color: c.hairline),
+              ),
+              child: Text(
+                '暂未检测到已登录的订阅代理',
+                style: TextStyle(fontSize: 12.5, color: c.textTertiary),
+              ),
+            )
+          else
+            Container(
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle,
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                border: Border.all(color: c.hairline),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (var i = 0; i < allAgents.length; i++) ...[
+                    if (i > 0)
+                      Divider(height: 1, thickness: 1, color: c.hairline),
+                    () {
+                      final ag = allAgents[i];
+                      final snaps = quotasByAgent[ag] ?? const [];
+                      final accountCount = mergeQuotasForDisplay(snaps).length;
+                      final shown = !hiddenSet.contains(ag);
+                      final subtitle = accountCount > 0
+                          ? (shown
+                              ? '$accountCount 个账号 · 展示中'
+                              : '$accountCount 个账号 · 已隐藏')
+                          : '当前未上报 · 已隐藏';
+
+                      void toggle(bool nextShown) {
+                        qingyaHapticSelection();
+                        unawaited(
+                          ref
+                              .read(settingsProvider.notifier)
+                              .setQuotaAgentHidden(ag, !nextShown),
+                        );
+                      }
+
+                      return Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          onTap: () => toggle(!shown),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            child: Row(
+                              children: [
+                                Opacity(
+                                  opacity: shown ? 1.0 : 0.45,
+                                  child: AgentIcon(agent: ag, size: 22),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        agentDisplayName(ag),
+                                        style: TextStyle(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: shown
+                                              ? c.textPrimary
+                                              : c.textSecondary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 1),
+                                      Text(
+                                        subtitle,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: c.textTertiary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Switch(
+                                  value: shown,
+                                  onChanged: toggle,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    }(),
+                  ],
+                ],
+              ),
+            ),
+          if (diagGroups.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Container(
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle,
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                border: Border.all(color: c.hairline),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      onTap: () =>
+                          setState(() => _diagExpandedOverride = !showDiagBody),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 11,
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              showDiagBody
+                                  ? Icons.expand_less_rounded
+                                  : Icons.expand_more_rounded,
+                              size: 18,
+                              color: c.textTertiary,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                '已安装但未登录 / 未启用的代理（$diagTotal 项）',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: c.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  AnimatedSize(
+                    duration: QingyaMotion.duration(context, QingyaMotion.fast),
+                    curve: QingyaMotion.enterCurve,
+                    alignment: Alignment.topCenter,
+                    child: showDiagBody
+                        ? Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                const QingyaDashedDivider(),
+                                const SizedBox(height: 10),
+                                for (var gi = 0;
+                                    gi < diagGroups.length;
+                                    gi++) ...[
+                                  if (gi > 0) ...[
+                                    const SizedBox(height: 8),
+                                    const QingyaDashedDivider(),
+                                    const SizedBox(height: 8),
+                                  ],
+                                  if (diagGroups.length > 1) ...[
+                                    Text(
+                                      diagGroups[gi].machineName,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: c.textTertiary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                  ],
+                                  for (final d in diagGroups[gi].items)
+                                    Padding(
+                                      padding: const EdgeInsets.only(bottom: 5),
+                                      child: Row(
+                                        children: [
+                                          AgentIcon(
+                                            agent: d.agent,
+                                            size: 14,
+                                          ),
+                                          const SizedBox(width: 7),
+                                          Text(
+                                            agentDisplayName(d.agent),
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w500,
+                                              color: c.textPrimary,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 10),
+                                          Expanded(
+                                            child: Text(
+                                              d.message.isNotEmpty
+                                                  ? d.message
+                                                  : d.status,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              textAlign: TextAlign.end,
+                                              style: TextStyle(
+                                                fontSize: 12,
+                                                color: c.textTertiary,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                ],
+                              ],
+                            ),
+                          )
+                        : const SizedBox.shrink(),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

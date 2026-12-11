@@ -46,6 +46,7 @@ type GatewayOptions struct {
 	OnLiveCallEvent      func(ev apitypes.MCPLiveCallEvent)
 	AgentSessionProvider func() []AgentSessionCandidate
 	PeerPIDResolver      func(remoteAddr, localAddr string) (int, []int)
+	PeerPIDAlive         func(pid int) bool
 	PeerCwdResolver      func(pid int) string
 	Logger               func(format string, args ...any)
 }
@@ -584,7 +585,7 @@ func (g *Gateway) maintenanceLoop() {
 			return
 		case <-ticker.C:
 			cfg := g.EffectiveConfig()
-			g.sessions.ReapExpired(cfg)
+			g.sessions.ReapExpired(cfg, g.opts.PeerPIDAlive)
 			activeSessions, _, byProject := g.sessions.SnapshotActiveSessions()
 			g.pool.ReapIdle(cfg, len(activeSessions), byProject)
 			g.managed.ReapIdle(cfg)
@@ -720,11 +721,26 @@ func (g *Gateway) resolveAgentSessionLink(req SessionLinkRequest) SessionLinkRes
 	return MatchAgentSession(req, g.agentSessionCandidates())
 }
 
-func (g *Gateway) refreshAllSessionLinks(cfg *EffectiveConfig) {
+func (g *Gateway) refreshAllSessionLinks(cfg *EffectiveConfig) bool {
 	if g == nil || g.sessions == nil || g.opts.AgentSessionProvider == nil {
-		return
+		return false
 	}
-	g.sessions.RefreshSessionLinks(cfg, g.agentSessionCandidates())
+	return g.sessions.RefreshSessionLinks(cfg, g.agentSessionCandidates())
+}
+
+// SyncAgentSessionLinks 主动清理已退出进程的残留连接并刷新会话归属；若有变化则触发状态上报。
+func (g *Gateway) SyncAgentSessionLinks() bool {
+	if g == nil || g.sessions == nil {
+		return false
+	}
+	cfg := g.EffectiveConfig()
+	reaped := g.sessions.ReapExpired(cfg, g.opts.PeerPIDAlive)
+	linkedChanged := g.refreshAllSessionLinks(cfg)
+	if len(reaped) > 0 || linkedChanged {
+		g.emitStateChange()
+		return true
+	}
+	return false
 }
 
 // AckReportedCalls 确认前 count 条调用摘要已被中心服务端接收，将其移出待发送队列。

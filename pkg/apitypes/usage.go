@@ -8,6 +8,7 @@ type UsageEvent struct {
 	DedupeKey          string    `json:"dedupe_key"`
 	MachineID          string    `json:"machine_id,omitempty"`
 	Agent              string    `json:"agent"` // canonical agent slug, e.g. claude | codex | pi | opencode | ...
+	AccountKey         string    `json:"account_key,omitempty"`
 	Model              string    `json:"model,omitempty"`
 	ResponseModel      string    `json:"response_model,omitempty"`
 	SessionID          string    `json:"session_id,omitempty"`

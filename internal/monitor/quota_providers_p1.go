@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -81,10 +82,30 @@ func (p *AntigravityQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv)
 
 	var stdout, stderr []byte
 	var err error
+	var logEmail string
 	if p.runCmd != nil {
 		stdout, stderr, err = p.runCmd(ctx, bin, []string{"usage", "--json"})
 	} else {
-		stdout, stderr, err = runSafeCommand(ctx, 20*time.Second, bin, []string{"usage", "--json"}, nil, nil)
+		// 通过 --log-file 将本次 agy 调用日志写入临时文件，从中提取认证邮箱以实现跨机同账号合并。
+		var logPath string
+		if tf, cerr := os.CreateTemp("", "agent-status-agy-*.log"); cerr == nil {
+			logPath = tf.Name()
+			_ = tf.Close()
+			defer os.Remove(logPath)
+		}
+		if logPath != "" {
+			stdout, stderr, err = runSafeCommand(ctx, 20*time.Second, bin, []string{"--log-file", logPath, "usage", "--json"}, nil, nil)
+			if err != nil && strings.Contains(strings.ToLower(string(stderr)), "log-file") {
+				stdout, stderr, err = runSafeCommand(ctx, 20*time.Second, bin, []string{"usage", "--json"}, nil, nil)
+			} else if logBytes, rerr := os.ReadFile(logPath); rerr == nil {
+				logEmail = parseAgyLogEmail(logBytes)
+			}
+		} else {
+			stdout, stderr, err = runSafeCommand(ctx, 20*time.Second, bin, []string{"usage", "--json"}, nil, nil)
+		}
+		if logEmail == "" {
+			logEmail = readRecentAgyCLILogEmail(env, now)
+		}
 	}
 	if err != nil {
 		combined := strings.ToLower(string(stdout) + "\n" + string(stderr) + "\n" + err.Error())
@@ -136,11 +157,16 @@ func (p *AntigravityQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv)
 	accKey := "default"
 	accLabel := ""
 	planTier := ""
+	if logEmail != "" {
+		accKey, accLabel = resolveQuotaAccount("antigravity", logEmail, "", "", "")
+	}
 	if hasPush {
-		if pushSnap.AccountKey != "" {
+		if accKey == "default" && pushSnap.AccountKey != "" {
 			accKey = pushSnap.AccountKey
 		}
-		accLabel = pushSnap.AccountLabel
+		if accLabel == "" {
+			accLabel = pushSnap.AccountLabel
+		}
 		planTier = pushSnap.PlanTier
 	}
 
@@ -225,6 +251,62 @@ func parseAgyUsageJSON(raw []byte) ([]apitypes.QuotaBucket, error) {
 	return out, nil
 }
 
+var (
+	agyLogApplyAuthRe = regexp.MustCompile(`applyAuthResult:\s*email=([^\s,]+)`)
+	agyLogAuthOKRe    = regexp.MustCompile(`authenticated successfully as\s+([^\s,]+)`)
+)
+
+// parseAgyLogEmail 从 agy CLI 日志中提取最后一次 OAuth 认证记录的邮箱。
+func parseAgyLogEmail(raw []byte) string {
+	text := string(raw)
+	email := ""
+	for _, re := range []*regexp.Regexp{agyLogApplyAuthRe, agyLogAuthOKRe} {
+		matches := re.FindAllStringSubmatch(text, -1)
+		for _, m := range matches {
+			if len(m) >= 2 && strings.Contains(m[1], "@") {
+				email = strings.TrimSpace(m[1])
+			}
+		}
+	}
+	return email
+}
+
+// readRecentAgyCLILogEmail 作为 --log-file 不可用时的只读兜底，从最近 5 分钟内的 cli-*.log 提取认证邮箱。
+func readRecentAgyCLILogEmail(env QuotaFetchEnv, now time.Time) string {
+	base := strings.TrimSpace(env.getenv("GEMINI_CLI_HOME"))
+	if base == "" {
+		base = filepath.Join(env.home(), ".gemini")
+	}
+	logDir := filepath.Join(base, "antigravity-cli", "log")
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return ""
+	}
+	var newestPath string
+	var newestMod time.Time
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasPrefix(ent.Name(), "cli-") || !strings.HasSuffix(ent.Name(), ".log") {
+			continue
+		}
+		info, ierr := ent.Info()
+		if ierr != nil {
+			continue
+		}
+		if info.ModTime().After(newestMod) {
+			newestMod = info.ModTime()
+			newestPath = filepath.Join(logDir, ent.Name())
+		}
+	}
+	if newestPath == "" || now.Sub(newestMod) > 5*time.Minute {
+		return ""
+	}
+	raw, err := os.ReadFile(newestPath)
+	if err != nil {
+		return ""
+	}
+	return parseAgyLogEmail(raw)
+}
+
 // ==================== 2. OpenAI Codex CLI ====================
 
 type CodexQuotaProvider struct {
@@ -245,10 +327,16 @@ func (p *CodexQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) Quota
 	codexBin, binErr := env.lookPath("codex")
 	authPath := p.resolveAuthPath(env)
 	_, authStatErr := os.Stat(authPath)
-	installed := binErr == nil || authStatErr == nil
+	authToken, authAccountID, authEmail, hasAuthToken := readCodexAuthToken(authPath)
+	installed := binErr == nil || authStatErr == nil || hasAuthToken
+	localAccKey, localAccLabel := resolveQuotaAccount("codex", authEmail, "", authAccountID, authToken)
 
-	// 1) 优先从最近会话 rollout 日志读取被动限额快照（零网络开销）。
+	// 1) 优先从最近会话 rollout 日志读取被动限额快照（零网络开销），并从本地 auth.json 补齐账号标识。
 	logSnap, logTime, hasLog := p.readLatestRolloutRateLimits(env)
+	if hasLog && (logSnap.AccountKey == "" || logSnap.AccountKey == "default") {
+		logSnap.AccountKey = localAccKey
+		logSnap.AccountLabel = localAccLabel
+	}
 	if hasLog && !env.Force && now.Sub(logTime) <= 10*time.Minute {
 		installed = true
 		return QuotaFetchResult{
@@ -268,12 +356,7 @@ func (p *CodexQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) Quota
 			res, err = queryCodexAppServer(ctx, codexBin)
 		}
 		if err == nil && res != nil && len(res.Buckets) > 0 {
-			accKey := "default"
-			accLabel := ""
-			if res.AccountEmail != "" {
-				accLabel = redactEmail(res.AccountEmail)
-				accKey = accLabel
-			}
+			accKey, accLabel := resolveQuotaAccount("codex", firstNonEmpty(res.AccountEmail, authEmail), "", authAccountID, authToken)
 			return QuotaFetchResult{
 				Snapshot: apitypes.AgentQuotaSnapshot{
 					Agent:        "codex",
@@ -307,9 +390,9 @@ func (p *CodexQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) Quota
 	}
 
 	// 3) 备用路径：读取本地 ~/.codex/auth.json 的 ChatGPT OAuth 令牌请求 /wham/usage。
-	if token, accountID, email, ok := readCodexAuthToken(authPath); ok {
+	if hasAuthToken {
 		installed = true
-		snap, status, retryAfter, errMsg := fetchCodexWhamUsage(ctx, env, token, accountID, email)
+		snap, status, retryAfter, errMsg := fetchCodexWhamUsage(ctx, env, authToken, authAccountID, authEmail)
 		if status == apitypes.QuotaStatusOK {
 			return QuotaFetchResult{
 				Snapshot:   snap,
@@ -331,8 +414,8 @@ func (p *CodexQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) Quota
 			return QuotaFetchResult{
 				Snapshot: apitypes.AgentQuotaSnapshot{
 					Agent:        "codex",
-					AccountKey:   firstNonEmpty(redactEmail(email), "default"),
-					AccountLabel: redactEmail(email),
+					AccountKey:   localAccKey,
+					AccountLabel: localAccLabel,
 					Source:       "oauth",
 					Status:       status,
 					ErrorReason:  errMsg,
@@ -631,6 +714,12 @@ func readCodexAuthToken(path string) (accessToken, accountID, email string, ok b
 	accountID = strings.TrimSpace(strField(tokens, "account_id"))
 	if idTok := strings.TrimSpace(strField(tokens, "id_token")); idTok != "" {
 		email = extractJWTEmail(idTok)
+		if accountID == "" {
+			accountID = extractJWTSubject(idTok)
+		}
+	}
+	if email == "" {
+		email = extractJWTEmail(accessToken)
 	}
 	return accessToken, accountID, email, true
 }
@@ -665,10 +754,10 @@ func fetchCodexWhamUsage(ctx context.Context, env QuotaFetchEnv, token, accountI
 	if len(buckets) == 0 {
 		return apitypes.AgentQuotaSnapshot{}, apitypes.QuotaStatusUnavailable, 0, "未返回订阅限额窗口"
 	}
-	accLabel := redactEmail(email)
+	accKey, accLabel := resolveQuotaAccount("codex", email, "", accountID, token)
 	return apitypes.AgentQuotaSnapshot{
 		Agent:        "codex",
-		AccountKey:   firstNonEmpty(accLabel, "default"),
+		AccountKey:   accKey,
 		AccountLabel: accLabel,
 		PlanTier:     planTier,
 		Source:       "oauth",
@@ -734,7 +823,8 @@ func parseCodexWhamJSON(raw []byte) ([]apitypes.QuotaBucket, string) {
 // ==================== 3. Claude Code ====================
 
 type ClaudeQuotaProvider struct {
-	oauthEndpoint string // 测试可覆盖
+	oauthEndpoint   string // 测试可覆盖
+	profileEndpoint string // 测试可覆盖
 }
 
 func (p *ClaudeQuotaProvider) Agent() string { return "claude" }
@@ -746,17 +836,103 @@ func (p *ClaudeQuotaProvider) resolveCredsPath(env QuotaFetchEnv) string {
 	return filepath.Join(env.home(), ".claude", ".credentials.json")
 }
 
+// readClaudeLocalAccount 从本地 ~/.claude.json 或凭据文件中读取 OAuth 邮箱与账号 UUID（零网络开销）。
+func (p *ClaudeQuotaProvider) readClaudeLocalAccount(env QuotaFetchEnv) (email, accountUUID string) {
+	var paths []string
+	if dir := strings.TrimSpace(env.getenv("CLAUDE_CONFIG_DIR")); dir != "" {
+		paths = append(paths, filepath.Join(dir, ".claude.json"))
+	}
+	paths = append(paths, filepath.Join(env.home(), ".claude.json"))
+	for _, cp := range paths {
+		raw, err := os.ReadFile(cp)
+		if err != nil {
+			continue
+		}
+		var doc map[string]interface{}
+		if json.Unmarshal(raw, &doc) != nil {
+			continue
+		}
+		oa := mapField(doc, "oauthAccount")
+		if oa == nil {
+			continue
+		}
+		if email == "" {
+			email = firstNonEmpty(strField(oa, "emailAddress"), strField(oa, "email"))
+		}
+		if accountUUID == "" {
+			accountUUID = firstNonEmpty(strField(oa, "accountUuid"), strField(oa, "account_uuid"), strField(oa, "organizationUuid"))
+		}
+		if email != "" {
+			return email, accountUUID
+		}
+	}
+	return email, accountUUID
+}
+
+func (p *ClaudeQuotaProvider) fetchOAuthProfile(ctx context.Context, env QuotaFetchEnv, token string) (email, accountUUID string) {
+	endpoint := p.profileEndpoint
+	if endpoint == "" {
+		if p.oauthEndpoint != "" {
+			// 测试注入了自定义 usage 地址且未配置 profile 地址时，避免请求真实外网。
+			return "", ""
+		}
+		endpoint = "https://api.anthropic.com/api/oauth/profile"
+	}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	code, body, _, err := httpDoJSON(pctx, env.httpClient(), http.MethodGet, endpoint, map[string]string{
+		"Authorization":  "Bearer " + token,
+		"anthropic-beta": "oauth-2025-04-20",
+		"Accept":         "application/json",
+	}, nil)
+	if err != nil || code != 200 {
+		return "", ""
+	}
+	var doc map[string]interface{}
+	if json.Unmarshal(body, &doc) != nil {
+		return "", ""
+	}
+	acc := mapField(doc, "account")
+	usr := mapField(doc, "user")
+	email = firstNonEmpty(
+		strField(acc, "email"),
+		strField(acc, "email_address"),
+		strField(usr, "email"),
+		strField(doc, "email"),
+		strField(doc, "email_address"),
+	)
+	accountUUID = firstNonEmpty(
+		idStringField(acc, "uuid", "id"),
+		idStringField(usr, "uuid", "id"),
+		idStringField(doc, "account_uuid", "uuid", "id"),
+	)
+	return email, accountUUID
+}
+
 func (p *ClaudeQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) QuotaFetchResult {
 	now := env.now()
+	credsPath := p.resolveCredsPath(env)
+	token, planTier, credEmail, credUUID, hasCreds := readClaudeOAuthCreds(credsPath)
+	localEmail, localUUID := p.readClaudeLocalAccount(env)
+	email := firstNonEmpty(localEmail, credEmail)
+	accountUUID := firstNonEmpty(localUUID, credUUID)
+	baseAccKey, baseAccLabel := resolveQuotaAccount("claude", email, "", accountUUID, token)
+
 	// 1) 优先使用官方 statusLine 推送缓存（零网络请求、不触发 Cloudflare 429）。
 	pushSnap, hasPush := readStatuslinePush(env.pushDir(), "claude")
 	if hasPush && !env.Force && now.Sub(pushSnap.CapturedAt) <= 10*time.Minute && len(pushSnap.Buckets) > 0 {
+		accKey := pushSnap.AccountKey
+		accLabel := pushSnap.AccountLabel
+		if accKey == "" || accKey == "default" {
+			accKey = baseAccKey
+			accLabel = baseAccLabel
+		}
 		return QuotaFetchResult{
 			Snapshot: apitypes.AgentQuotaSnapshot{
 				Agent:        "claude",
-				AccountKey:   firstNonEmpty(pushSnap.AccountKey, "default"),
-				AccountLabel: pushSnap.AccountLabel,
-				PlanTier:     pushSnap.PlanTier,
+				AccountKey:   firstNonEmpty(accKey, "default"),
+				AccountLabel: accLabel,
+				PlanTier:     firstNonEmpty(pushSnap.PlanTier, planTier),
 				Source:       "statusline",
 				Status:       apitypes.QuotaStatusOK,
 				Buckets:      pushSnap.Buckets,
@@ -768,20 +944,25 @@ func (p *ClaudeQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) Quot
 	}
 
 	_, binErr := env.lookPath("claude")
-	credsPath := p.resolveCredsPath(env)
-	token, planTier, hasCreds := readClaudeOAuthCreds(credsPath)
 	installed := binErr == nil || hasCreds || hasPush
 
 	if !hasCreds {
 		if hasPush && len(pushSnap.Buckets) > 0 {
+			accKey := pushSnap.AccountKey
+			accLabel := pushSnap.AccountLabel
+			if accKey == "" || accKey == "default" {
+				accKey = baseAccKey
+				accLabel = baseAccLabel
+			}
 			return QuotaFetchResult{
 				Snapshot: apitypes.AgentQuotaSnapshot{
-					Agent:      "claude",
-					AccountKey: firstNonEmpty(pushSnap.AccountKey, "default"),
-					Source:     "statusline",
-					Status:     apitypes.QuotaStatusStale,
-					Buckets:    pushSnap.Buckets,
-					CapturedAt: pushSnap.CapturedAt,
+					Agent:        "claude",
+					AccountKey:   firstNonEmpty(accKey, "default"),
+					AccountLabel: accLabel,
+					Source:       "statusline",
+					Status:       apitypes.QuotaStatusStale,
+					Buckets:      pushSnap.Buckets,
+					CapturedAt:   pushSnap.CapturedAt,
 				},
 				Diagnostic: apitypes.QuotaDiagnostic{Agent: "claude", Installed: true, LoggedIn: true, Source: "statusline", Status: "ok"},
 				Reportable: true,
@@ -809,9 +990,15 @@ func (p *ClaudeQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) Quot
 	code, body, hdr, err := httpDoJSON(ctx, env.httpClient(), http.MethodGet, endpoint, headers, nil)
 	if err != nil {
 		if hasPush && len(pushSnap.Buckets) > 0 {
+			accKey := pushSnap.AccountKey
+			accLabel := pushSnap.AccountLabel
+			if accKey == "" || accKey == "default" {
+				accKey = baseAccKey
+				accLabel = baseAccLabel
+			}
 			return QuotaFetchResult{
 				Snapshot: apitypes.AgentQuotaSnapshot{
-					Agent: "claude", AccountKey: "default", PlanTier: planTier, Source: "statusline",
+					Agent: "claude", AccountKey: firstNonEmpty(accKey, "default"), AccountLabel: accLabel, PlanTier: planTier, Source: "statusline",
 					Status: apitypes.QuotaStatusStale, ErrorReason: "额度接口网络异常，显示最近缓存",
 					Buckets: pushSnap.Buckets, CapturedAt: pushSnap.CapturedAt,
 				},
@@ -826,7 +1013,7 @@ func (p *ClaudeQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) Quot
 	if code == 401 || code == 403 {
 		return QuotaFetchResult{
 			Snapshot: apitypes.AgentQuotaSnapshot{
-				Agent: "claude", AccountKey: "default", PlanTier: planTier, Source: "oauth",
+				Agent: "claude", AccountKey: baseAccKey, AccountLabel: baseAccLabel, PlanTier: planTier, Source: "oauth",
 				Status: apitypes.QuotaStatusAuthExpired, ErrorReason: "Claude 登录令牌已过期，请重新登录",
 				CapturedAt: now,
 			},
@@ -847,7 +1034,7 @@ func (p *ClaudeQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) Quot
 		}
 		return QuotaFetchResult{
 			Snapshot: apitypes.AgentQuotaSnapshot{
-				Agent: "claude", AccountKey: "default", PlanTier: planTier, Source: "oauth",
+				Agent: "claude", AccountKey: baseAccKey, AccountLabel: baseAccLabel, PlanTier: planTier, Source: "oauth",
 				Status: apitypes.QuotaStatusRateLimited, ErrorReason: "触发 Anthropic 额度接口限流，已自动退避",
 				Buckets: buckets, CapturedAt: captured,
 			},
@@ -868,40 +1055,50 @@ func (p *ClaudeQuotaProvider) Fetch(ctx context.Context, env QuotaFetchEnv) Quot
 			Diagnostic: apitypes.QuotaDiagnostic{Agent: "claude", Installed: true, LoggedIn: true, Source: "oauth", Status: "unavailable", Message: "当前账号未返回订阅限额"},
 		}
 	}
+	// 仅在本地未读到邮箱时再查询一次 /api/oauth/profile，减少触发限流的风险。
+	if email == "" {
+		profEmail, profUUID := p.fetchOAuthProfile(ctx, env, token)
+		email = firstNonEmpty(email, profEmail)
+		accountUUID = firstNonEmpty(accountUUID, profUUID)
+	}
+	accKey, accLabel := resolveQuotaAccount("claude", email, "", accountUUID, token)
 	return QuotaFetchResult{
 		Snapshot: apitypes.AgentQuotaSnapshot{
-			Agent:      "claude",
-			AccountKey: "default",
-			PlanTier:   planTier,
-			Source:     "oauth",
-			Status:     apitypes.QuotaStatusOK,
-			Buckets:    buckets,
-			CapturedAt: now,
+			Agent:        "claude",
+			AccountKey:   accKey,
+			AccountLabel: accLabel,
+			PlanTier:     planTier,
+			Source:       "oauth",
+			Status:       apitypes.QuotaStatusOK,
+			Buckets:      buckets,
+			CapturedAt:   now,
 		},
 		Diagnostic: apitypes.QuotaDiagnostic{Agent: "claude", Installed: true, LoggedIn: true, Source: "oauth", Status: "ok"},
 		Reportable: true,
 	}
 }
 
-func readClaudeOAuthCreds(path string) (token, planTier string, ok bool) {
+func readClaudeOAuthCreds(path string) (token, planTier, email, accountUUID string, ok bool) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return "", "", false
+		return "", "", "", "", false
 	}
 	var doc map[string]interface{}
 	if json.Unmarshal(raw, &doc) != nil {
-		return "", "", false
+		return "", "", "", "", false
 	}
 	oauth := mapField(doc, "claudeAiOauth")
 	if oauth == nil {
-		return "", "", false
+		return "", "", "", "", false
 	}
 	token = strings.TrimSpace(strField(oauth, "accessToken"))
 	if token == "" {
-		return "", "", false
+		return "", "", "", "", false
 	}
 	planTier = firstNonEmpty(strField(oauth, "subscriptionType"), strField(oauth, "rateLimitTier"))
-	return token, planTier, true
+	email = firstNonEmpty(strField(oauth, "email"), strField(oauth, "emailAddress"), extractJWTEmail(token))
+	accountUUID = firstNonEmpty(strField(oauth, "accountUuid"), strField(oauth, "account_uuid"), extractJWTSubject(token))
+	return token, planTier, email, accountUUID, true
 }
 
 func parseClaudeOAuthUsageJSON(raw []byte) []apitypes.QuotaBucket {

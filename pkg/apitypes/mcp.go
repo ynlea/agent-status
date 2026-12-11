@@ -1150,6 +1150,28 @@ type MCPMutationResponse struct {
 	ToolOverride *MCPToolOverride     `json:"tool_override,omitempty"`
 }
 
+// MCPAgentVisibilityBatchItem 描述单条上游服务的代理可见性目标状态。
+type MCPAgentVisibilityBatchItem struct {
+	Scope      string `json:"scope,omitempty"`      // global | device_local（默认 global）
+	MachineID  string `json:"machine_id,omitempty"` // scope 为 device_local 时必填
+	UpstreamID string `json:"upstream_id"`
+	Enabled    bool   `json:"enabled"`
+}
+
+// MCPAgentVisibilityBatchRequest 是 POST /api/v1/mcp/agents/visibility/batch 的请求体。
+type MCPAgentVisibilityBatchRequest struct {
+	ClientID string                        `json:"client_id"`
+	Items    []MCPAgentVisibilityBatchItem `json:"items"`
+}
+
+// MCPAgentVisibilityBatchResponse 是批量更新 MCP 代理可见性的响应体。
+type MCPAgentVisibilityBatchResponse struct {
+	OK               bool                  `json:"ok"`
+	Version          int64                 `json:"version"`
+	UpdatedUpstreams []MCPUpstreamTemplate `json:"updated_upstreams,omitempty"`
+	UpdatedOverrides []MCPDeviceOverride   `json:"updated_overrides,omitempty"`
+}
+
 // MCPUpstreamsListResponse 是 GET /api/v1/mcp/upstreams 的响应体。
 type MCPUpstreamsListResponse struct {
 	Version int64                 `json:"version"`

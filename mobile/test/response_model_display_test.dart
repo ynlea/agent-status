@@ -169,6 +169,18 @@ void main() {
       expect(find.text('neon-s'), findsOneWidget);
       expect(find.text('上游'), findsOneWidget);
       expect(find.text('gpt-5.4'), findsOneWidget);
+
+      // 调用记录列表默认不展示会话列与会话标题，仅在打开的详情中展示
+      expect(find.text('会话'), findsNothing);
+      expect(find.text('灰测验证'), findsNothing);
+      expect(find.text('无返回模型'), findsNothing);
+
+      await tester.tap(find.text('gemini-4-neon-high'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('调用详情'), findsOneWidget);
+      expect(find.text('灰测验证'), findsOneWidget);
+      expect(find.text('查看所属会话'), findsOneWidget);
     },
   );
 }

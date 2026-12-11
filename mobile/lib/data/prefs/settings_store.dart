@@ -42,6 +42,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
   static const _kDoneLevel = 'notify_done_level';
   static const _kMutedMachines = 'notify_muted_machines';
   static const _kMutedAgents = 'notify_muted_agents';
+  static const _kQuotaHiddenAgents = 'quota_hidden_agents';
   static const _kMuteInForeground = 'notify_mute_in_foreground';
   static const _kDndEnabled = 'notify_dnd_enabled';
   static const _kDndStart = 'notify_dnd_start_minute';
@@ -111,6 +112,12 @@ class SettingsStore extends StateNotifier<AppSettings> {
         .where((e) => e.isNotEmpty)
         .toSet()
         .toList();
+    final quotaHiddenAgents =
+        (_prefs.getStringList(_kQuotaHiddenAgents) ?? const [])
+            .map((e) => e.trim().toLowerCase())
+            .where((e) => e.isNotEmpty)
+            .toSet()
+            .toList();
 
     final islandEnabled = _prefs.getBool(_kIsland) ?? true;
     final storedChannel = _prefs.getString(_kDesktopNotifyChannel);
@@ -139,6 +146,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
       notifyDoneLevel: doneLevel,
       notifyMutedMachines: mutedMachines,
       notifyMutedAgents: mutedAgents,
+      quotaHiddenAgents: quotaHiddenAgents,
       notifyMuteInForeground: _prefs.getBool(_kMuteInForeground) ?? true,
       notifyDndEnabled: _prefs.getBool(_kDndEnabled) ?? false,
       notifyDndStartMinute:
@@ -170,6 +178,11 @@ class SettingsStore extends StateNotifier<AppSettings> {
         .where((e) => e.isNotEmpty)
         .toSet()
         .toList();
+    final cleanedQuotaHiddenAgents = next.quotaHiddenAgents
+        .map((e) => e.trim().toLowerCase())
+        .where((e) => e.isNotEmpty)
+        .toSet()
+        .toList();
 
     final sanitized = next.copyWith(
       baseUrl: next.baseUrl.trim(),
@@ -177,6 +190,7 @@ class SettingsStore extends StateNotifier<AppSettings> {
       connectionMode: _coerceConnectionMode(next.connectionMode),
       notifyMutedMachines: cleanedMachines,
       notifyMutedAgents: cleanedAgents,
+      quotaHiddenAgents: cleanedQuotaHiddenAgents,
       notifyDndStartMinute: next.notifyDndStartMinute.clamp(0, 1439),
       notifyDndEndMinute: next.notifyDndEndMinute.clamp(0, 1439),
     );
@@ -231,6 +245,11 @@ class SettingsStore extends StateNotifier<AppSettings> {
     }
     if (!_listEquals(prev.notifyMutedAgents, sanitized.notifyMutedAgents)) {
       writes.add(_prefs.setStringList(_kMutedAgents, sanitized.notifyMutedAgents));
+    }
+    if (!_listEquals(prev.quotaHiddenAgents, sanitized.quotaHiddenAgents)) {
+      writes.add(
+        _prefs.setStringList(_kQuotaHiddenAgents, sanitized.quotaHiddenAgents),
+      );
     }
     if (prev.notifyMuteInForeground != sanitized.notifyMuteInForeground) {
       writes.add(
@@ -365,6 +384,28 @@ class SettingsStore extends StateNotifier<AppSettings> {
       notifyWorking: notifyWorking,
       notifyDone: notifyDone,
     ));
+  }
+
+  /// 设置某个代理在订阅额度视图中的隐藏状态。
+  Future<void> setQuotaAgentHidden(String agent, bool hidden) async {
+    final norm = agent.trim().toLowerCase();
+    if (norm.isEmpty) return;
+    final next = state.quotaHiddenAgents
+        .map((e) => e.trim().toLowerCase())
+        .where((e) => e.isNotEmpty)
+        .toSet();
+    if (hidden) {
+      next.add(norm);
+    } else {
+      next.remove(norm);
+    }
+    await save(state.copyWith(quotaHiddenAgents: next.toList()..sort()));
+  }
+
+  /// 清空隐藏列表，恢复展示全部订阅代理。
+  Future<void> clearQuotaHiddenAgents() async {
+    if (state.quotaHiddenAgents.isEmpty) return;
+    await save(state.copyWith(quotaHiddenAgents: const []));
   }
 }
 

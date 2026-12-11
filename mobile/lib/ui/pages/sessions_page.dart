@@ -5,6 +5,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/prefs/active_connection.dart';
+import '../../data/prefs/settings_store.dart';
+import '../../data/repo/quota_repository.dart';
 import '../../data/repo/session_history_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_repository.dart';
@@ -21,11 +23,14 @@ import '../widgets/common/skeleton.dart';
 import '../widgets/common/smooth_scroll.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/session_card.dart';
+import '../widgets/session_live_flow_panel.dart';
 import 'session_detail_page.dart';
 
 enum _SessionStatusFilter { all, confirm, working, done }
 
 enum _SessionSort { updated, usage, duration }
+
+enum _SessionViewMode { flow, grid }
 
 String _shortDirName(String raw) {
   final norm = raw.trim().replaceAll('\\', '/');
@@ -60,6 +65,8 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
   String _machineFilter = '';
   bool _includeIdle = false;
   _SessionSort _sort = _SessionSort.updated;
+  _SessionViewMode _viewMode = _SessionViewMode.flow;
+  SessionFlowTargetMode _flowTargetMode = SessionFlowTargetMode.model;
 
   @override
   void initState() {
@@ -327,6 +334,12 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
 
     final status = ref.watch(statusRepositoryProvider);
     final hist = ref.watch(sessionHistoryRepositoryProvider);
+    final todayMetrics =
+        ref.watch(todayOverviewUsageProvider).valueOrNull?.summary.metrics;
+    final quotaState = ref.watch(quotaRepositoryProvider);
+    final sproutEnabled = ref.watch(
+      settingsProvider.select((s) => s.islandSproutEnabled),
+    );
     final machines = status.machines;
     final machineMap = {for (final m in machines) m.machineId: m.machineName};
 
@@ -459,6 +472,8 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
       builder: (context, constraints) {
         final contentWidth = (constraints.maxWidth - listPadding.horizontal)
             .clamp(0.0, kQingyaFluidMaxWidth);
+        final canRenderFlow = wide && contentWidth >= 740;
+        final useFlowView = canRenderFlow && _viewMode == _SessionViewMode.flow;
         final cols = qingyaGridColumns(
           contentWidth,
           minCardWidth: 330,
@@ -468,6 +483,18 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
         final rowCount = cols == 1
             ? filtered.length
             : (filtered.length + cols - 1) ~/ cols;
+        final flowVm = useFlowView
+            ? buildSessionFlowViewModel(
+                sessions: filtered,
+                machines: machines,
+                childCountByParent: childCountByParent,
+                historyItems: hist.items,
+                targetMode: _flowTargetMode,
+                todayMetrics: todayMetrics,
+                quotas: quotaState.quotas,
+                connected: status.connected,
+              )
+            : null;
 
         return CustomScrollView(
           controller: _scrollCtrl,
@@ -493,7 +520,7 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                         ref.read(statusRepositoryProvider.notifier).refresh(),
                       ),
                     ),
-                    // 宽屏无框轻芽实时脉搏栏（对齐代理页风格，紧凑呈现实时分布、消耗与快捷重置）
+                    // 宽屏无框轻芽实时脉搏栏（对齐代理页风格，紧凑呈现实时分布、去向维度与流向/列表切换）
                     if (wide && showControls) ...[
                       _SessionsPulseBar(
                         activeTotal: activeTotal,
@@ -504,6 +531,13 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                         activeUsageTotal: activeUsageTotal,
                         activeMachineCount: activeMachineCount,
                         hasAnyFilter: hasAnyFilter,
+                        canRenderFlow: canRenderFlow,
+                        viewMode: _viewMode,
+                        targetMode: _flowTargetMode,
+                        onViewModeChanged: (next) =>
+                            setState(() => _viewMode = next),
+                        onTargetModeChanged: (next) =>
+                            setState(() => _flowTargetMode = next),
                         onResetFilters: () {
                           _searchCtrl.clear();
                           _searchFocus.unfocus();
@@ -601,42 +635,63 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      DashboardCard(
-                        child: EmptyState(
-                          icon: hasAnyFilter
-                              ? Icons.search_off_rounded
-                              : Icons.bolt_outlined,
-                          title: hasAnyFilter ? '没有匹配的实时会话' : '当前没有活跃会话',
-                          subtitle: hasAnyFilter
-                              ? '调整筛选条件后重新查看'
-                              : '新的运行中任务会第一时间出现在这里',
-                          action: hasAnyFilter
-                              ? TextButton(
-                                  onPressed: () {
-                                    _searchCtrl.clear();
-                                    _searchFocus.unfocus();
-                                    setState(() {
-                                      _query = '';
-                                      _searchExpanded = false;
-                                      _statusFilter = _SessionStatusFilter.all;
-                                      _agentFilter = '';
-                                      _machineFilter = '';
-                                      _includeIdle = false;
-                                      _sort = _SessionSort.updated;
-                                    });
-                                  },
-                                  child: const Text('清除筛选'),
-                                )
-                              : OutlinedButton.icon(
-                                  onPressed: _openHistoryPage,
-                                  icon: const Icon(
-                                    Icons.history_rounded,
-                                    size: 16,
-                                  ),
-                                  label: const Text('查看历史会话'),
-                                ),
+                      if (!hasAnyFilter && useFlowView && flowVm != null) ...[
+                        SessionLiveFlowPanel(
+                          viewModel: flowVm,
+                          targetMode: _flowTargetMode,
+                          sproutEnabled: sproutEnabled,
+                          onSelectSession: _openSession,
                         ),
-                      ),
+                        const SizedBox(height: 6),
+                        Center(
+                          child: OutlinedButton.icon(
+                            onPressed: _openHistoryPage,
+                            icon: const Icon(
+                              Icons.history_rounded,
+                              size: 16,
+                            ),
+                            label: const Text('查看历史会话'),
+                          ),
+                        ),
+                      ] else
+                        DashboardCard(
+                          child: EmptyState(
+                            icon: hasAnyFilter
+                                ? Icons.search_off_rounded
+                                : Icons.bolt_outlined,
+                            title:
+                                hasAnyFilter ? '没有匹配的实时会话' : '当前没有活跃会话',
+                            subtitle: hasAnyFilter
+                                ? '调整筛选条件后重新查看'
+                                : '新的运行中任务会第一时间出现在这里',
+                            action: hasAnyFilter
+                                ? TextButton(
+                                    onPressed: () {
+                                      _searchCtrl.clear();
+                                      _searchFocus.unfocus();
+                                      setState(() {
+                                        _query = '';
+                                        _searchExpanded = false;
+                                        _statusFilter =
+                                            _SessionStatusFilter.all;
+                                        _agentFilter = '';
+                                        _machineFilter = '';
+                                        _includeIdle = false;
+                                        _sort = _SessionSort.updated;
+                                      });
+                                    },
+                                    child: const Text('清除筛选'),
+                                  )
+                                : OutlinedButton.icon(
+                                    onPressed: _openHistoryPage,
+                                    icon: const Icon(
+                                      Icons.history_rounded,
+                                      size: 16,
+                                    ),
+                                    label: const Text('查看历史会话'),
+                                  ),
+                          ),
+                        ),
                       // 无活跃会话时顺带列出最近 3 条历史方便一键回看
                       if (!hasAnyFilter && recentHistory.isNotEmpty) ...[
                         const SizedBox(height: 22),
@@ -707,6 +762,23 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                           ],
                       ],
                     ],
+                  ),
+                ),
+              )
+            else if (useFlowView && flowVm != null)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(
+                  listPadding.left,
+                  0,
+                  listPadding.right,
+                  listPadding.bottom,
+                ),
+                sliver: SliverToBoxAdapter(
+                  child: SessionLiveFlowPanel(
+                    viewModel: flowVm,
+                    targetMode: _flowTargetMode,
+                    sproutEnabled: sproutEnabled,
+                    onSelectSession: _openSession,
                   ),
                 ),
               )
@@ -2749,7 +2821,7 @@ class _SessionSortMenu extends StatelessWidget {
   }
 }
 
-/// 宽屏实时会话无框轻芽脉搏栏：与代理页保持同一视觉韵律，紧凑汇报活跃分布与累计消耗。
+/// 宽屏实时会话无框轻芽脉搏栏：与代理页保持同一视觉韵律，紧凑汇报活跃分布、去向维度与流向/列表切换。
 class _SessionsPulseBar extends StatelessWidget {
   const _SessionsPulseBar({
     required this.activeTotal,
@@ -2760,6 +2832,11 @@ class _SessionsPulseBar extends StatelessWidget {
     required this.activeUsageTotal,
     required this.activeMachineCount,
     required this.hasAnyFilter,
+    required this.canRenderFlow,
+    required this.viewMode,
+    required this.targetMode,
+    required this.onViewModeChanged,
+    required this.onTargetModeChanged,
     required this.onResetFilters,
   });
 
@@ -2771,6 +2848,11 @@ class _SessionsPulseBar extends StatelessWidget {
   final int activeUsageTotal;
   final int activeMachineCount;
   final bool hasAnyFilter;
+  final bool canRenderFlow;
+  final _SessionViewMode viewMode;
+  final SessionFlowTargetMode targetMode;
+  final ValueChanged<_SessionViewMode> onViewModeChanged;
+  final ValueChanged<SessionFlowTargetMode> onTargetModeChanged;
   final VoidCallback onResetFilters;
 
   @override
@@ -2815,93 +2897,200 @@ class _SessionsPulseBar extends StatelessWidget {
           child: Text('·', style: TextStyle(color: c.textTertiary)),
         );
 
+    final showFlowControls = canRenderFlow;
+    final showDimControls =
+        showFlowControls && viewMode == _SessionViewMode.flow;
+
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 12,
+        runSpacing: 8,
         children: [
-          Expanded(
-            child: Wrap(
-              crossAxisAlignment: WrapCrossAlignment.center,
-              runSpacing: 6,
-              children: [
-                QingyaBreathingDot(
-                  color: dotColor,
-                  size: 7,
-                  breathing: breathing,
-                ),
-                const SizedBox(width: 8),
-                statSpan('$activeTotal', '个实时会话'),
-                if (confirmTotal > 0) ...[
-                  dotSep(),
-                  statSpan('$confirmTotal', '待确认', valueColor: c.confirm),
-                ],
-                if (workingTotal > 0) ...[
-                  dotSep(),
-                  statSpan('$workingTotal', '工作中', valueColor: c.working),
-                ],
-                if (doneTotal > 0) ...[
-                  dotSep(),
-                  statSpan('$doneTotal', '已完成', valueColor: c.done),
-                ],
-                if (activeUsageTotal > 0) ...[
-                  dotSep(),
-                  statSpan(
-                    formatTokens(activeUsageTotal, empty: '0'),
-                    '累计用量',
-                  ),
-                ],
-                if (activeMachineCount > 1) ...[
-                  dotSep(),
-                  statSpan('$activeMachineCount', '台设备'),
-                ],
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            runSpacing: 6,
+            children: [
+              QingyaBreathingDot(
+                color: dotColor,
+                size: 7,
+                breathing: breathing,
+              ),
+              const SizedBox(width: 8),
+              statSpan('$activeTotal', '个实时会话'),
+              if (confirmTotal > 0) ...[
+                dotSep(),
+                statSpan('$confirmTotal', '待确认', valueColor: c.confirm),
               ],
-            ),
+              if (workingTotal > 0) ...[
+                dotSep(),
+                statSpan('$workingTotal', '工作中', valueColor: c.working),
+              ],
+              if (doneTotal > 0) ...[
+                dotSep(),
+                statSpan('$doneTotal', '已完成', valueColor: c.done),
+              ],
+              if (activeUsageTotal > 0) ...[
+                dotSep(),
+                statSpan(
+                  formatTokens(activeUsageTotal, empty: '0'),
+                  '累计用量',
+                ),
+              ],
+              if (activeMachineCount > 1) ...[
+                dotSep(),
+                statSpan('$activeMachineCount', '台设备'),
+              ],
+            ],
           ),
-          if (hasAnyFilter) ...[
-            const SizedBox(width: 12),
-            Text(
-              '匹配 $visibleCount 条',
-              style: TextStyle(
-                fontSize: 11.5,
-                color: c.textTertiary,
-                fontFeatures: kTabularFigures,
-              ),
-            ),
-            const SizedBox(width: 8),
-            InkWell(
-              borderRadius: BorderRadius.circular(QingyaRadius.pill),
-              onTap: onResetFilters,
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
-                decoration: BoxDecoration(
-                  color: c.surfaceSubtle,
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              if (hasAnyFilter) ...[
+                Text(
+                  '匹配 $visibleCount 条',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: c.textTertiary,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+                InkWell(
                   borderRadius: BorderRadius.circular(QingyaRadius.pill),
-                  border: Border.all(color: c.hairline, width: 0.7),
+                  onTap: onResetFilters,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 3.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: c.surfaceSubtle,
+                      borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                      border: Border.all(color: c.hairline, width: 0.7),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.close_rounded,
+                          size: 12,
+                          color: c.textSecondary,
+                        ),
+                        const SizedBox(width: 3),
+                        Text(
+                          '重置筛选',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w500,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.close_rounded,
-                      size: 12,
-                      color: c.textSecondary,
-                    ),
-                    const SizedBox(width: 3),
-                    Text(
-                      '重置筛选',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w500,
-                        color: c.textSecondary,
-                      ),
-                    ),
+              ],
+              if (showDimControls)
+                _CompactFlowSegment<SessionFlowTargetMode>(
+                  value: targetMode,
+                  items: const [
+                    (SessionFlowTargetMode.model, '按模型'),
+                    (SessionFlowTargetMode.project, '按项目'),
+                    (SessionFlowTargetMode.machine, '按设备'),
                   ],
+                  onChanged: onTargetModeChanged,
+                ),
+              if (showFlowControls)
+                _CompactFlowSegment<_SessionViewMode>(
+                  value: viewMode,
+                  items: const [
+                    (_SessionViewMode.flow, '流向'),
+                    (_SessionViewMode.grid, '列表'),
+                  ],
+                  onChanged: onViewModeChanged,
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CompactFlowSegment<T> extends StatelessWidget {
+  const _CompactFlowSegment({
+    required this.value,
+    required this.items,
+    required this.onChanged,
+  });
+
+  final T value;
+  final List<(T, String)> items;
+  final ValueChanged<T> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final trackBg = c.isDark
+        ? Color.lerp(c.surfaceSubtle, Colors.black, 0.22)!
+        : c.surfaceSubtle;
+    final activeBg = c.isDark
+        ? Color.lerp(c.cardElevated, Colors.white, 0.08)!
+        : c.cardElevated;
+
+    return Container(
+      height: 28,
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: trackBg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: c.hairline, width: 0.75),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final (key, label) in items)
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                if (value != key) {
+                  qingyaHapticSelection();
+                  onChanged(key);
+                }
+              },
+              child: AnimatedContainer(
+                duration: QingyaMotion.duration(context, QingyaMotion.fast),
+                curve: QingyaMotion.enterCurve,
+                padding: const EdgeInsets.symmetric(horizontal: 8.5),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: value == key ? activeBg : Colors.transparent,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: value == key
+                        ? (c.isDark
+                            ? Colors.white.withValues(alpha: 0.12)
+                            : c.hairline)
+                        : Colors.transparent,
+                    width: 0.7,
+                  ),
+                ),
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight:
+                        value == key ? FontWeight.w600 : FontWeight.w500,
+                    color: value == key ? c.textPrimary : c.textSecondary,
+                    height: 1.0,
+                  ),
                 ),
               ),
             ),
-          ],
         ],
       ),
     );
