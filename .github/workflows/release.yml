@@ -155,6 +155,18 @@ jobs:
           name: go-binaries
           path: dist/go-binaries
 
+      - name: Ensure unzip is available for Flutter setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\Program Files\Git\usr\bin\unzip.exe") {
+              "C:\Program Files\Git\usr\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              choco install unzip -y --no-progress
+            }
+          }
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
