@@ -6,6 +6,7 @@ import 'package:qingya/data/repo/mcp_repository.dart';
 import 'package:qingya/domain/mcp_models.dart';
 import 'package:qingya/theme/qingya_theme.dart';
 import 'package:qingya/ui/widgets/mcp/mcp_projects_tab.dart';
+import 'package:qingya/ui/widgets/workspace/workspace_master_detail.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 MCPUpstreamTemplate _stdio(String id) => MCPUpstreamTemplate(
@@ -69,8 +70,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
 
-    // 点击项目摘要卡片打开右侧项目详情抽屉，再点击「添加专属服务」
-    await tester.tap(find.text('轻芽'));
+    // 桌面主从双栏默认选中首个项目，切到「MCP管理」页签后点击「添加专属服务」
+    expect(find.byType(WorkspaceMasterDetailShell), findsOneWidget);
+    await tester.tap(find.textContaining('MCP管理'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('添加专属服务'));
     await tester.pumpAndSettle();
@@ -137,7 +139,8 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('轻芽'));
+    expect(find.byType(WorkspaceMasterDetailShell), findsOneWidget);
+    await tester.tap(find.textContaining('MCP管理'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('添加专属服务'));
     await tester.pumpAndSettle();

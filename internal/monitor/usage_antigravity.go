@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ynlea/agent-status/pkg/apitypes"
@@ -177,10 +178,216 @@ func loadAntigravityWorkspaces(roots []string) map[string]string {
 	return out
 }
 
+type cachedAntigravityDB struct {
+	fp      sqliteFileFingerprint
+	rows    map[string]antigravitySessionMeta
+	parents map[string]string
+}
+
+type cachedTranscriptPrompt struct {
+	size   int64
+	modNs  int64
+	prompt string
+}
+
+const maxAntigravityCacheEntries = 512
+
+var (
+	agMetaCacheMu     sync.Mutex
+	agDBCache         = map[string]*cachedAntigravityDB{}
+	agPromptCache     = map[string]*cachedTranscriptPrompt{}
+)
+
+// loadAntigravityDBSnapshot 按数据库指纹增量缓存单个 conversation_summaries.db 的查询结果，
+// 未发生改动的槽位数据库不会重复打开 SQLite 连接。
+func loadAntigravityDBSnapshot(dbPath string) (*cachedAntigravityDB, bool) {
+	key := filepath.Clean(dbPath)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+
+	agMetaCacheMu.Lock()
+	prev := agDBCache[key]
+	var prevFP *sqliteFileFingerprint
+	if prev != nil {
+		cp := prev.fp
+		prevFP = &cp
+	}
+	agMetaCacheMu.Unlock()
+
+	fp, changed, exists := probeSQLiteFingerprint(dbPath, prevFP)
+	if !exists {
+		if prev != nil {
+			agMetaCacheMu.Lock()
+			delete(agDBCache, key)
+			agMetaCacheMu.Unlock()
+		}
+		return nil, false
+	}
+	if !changed && prev != nil {
+		return prev, true
+	}
+
+	db, err := openReadOnlySQLite(dbPath)
+	if err != nil {
+		return prev, prev != nil
+	}
+	defer db.Close()
+
+	rowsOut := map[string]antigravitySessionMeta{}
+	parentsOut := map[string]string{}
+
+	if sqliteTableExists(db, "conversation_summaries") {
+		titleExpr := "''"
+		if sqliteColumnExists(db, "conversation_summaries", "title") {
+			titleExpr = "COALESCE(title, '')"
+		}
+		agentNameExpr := "''"
+		if sqliteColumnExists(db, "conversation_summaries", "agent_name") {
+			agentNameExpr = "COALESCE(agent_name, '')"
+		}
+		parentExpr := "''"
+		if sqliteColumnExists(db, "conversation_summaries", "parent_conversation_id") {
+			parentExpr = "COALESCE(parent_conversation_id, '')"
+		}
+		statusExpr := "''"
+		if sqliteColumnExists(db, "conversation_summaries", "status") {
+			statusExpr = "COALESCE(status, '')"
+		}
+		hasNotFullyIdleCol := sqliteColumnExists(db, "conversation_summaries", "not_fully_idle")
+		notFullyIdleExpr := "'0'"
+		if hasNotFullyIdleCol {
+			notFullyIdleExpr = "COALESCE(CAST(not_fully_idle AS TEXT), '0')"
+		}
+		killedExpr := "'0'"
+		if sqliteColumnExists(db, "conversation_summaries", "killed") {
+			killedExpr = "COALESCE(CAST(killed AS TEXT), '0')"
+		}
+		lastModExpr := "''"
+		if sqliteColumnExists(db, "conversation_summaries", "last_modified_time") {
+			lastModExpr = "COALESCE(CAST(last_modified_time AS TEXT), '')"
+		}
+		q := `SELECT conversation_id, COALESCE(workspace_uris, ''), ` + titleExpr + `, ` + agentNameExpr + `, ` + parentExpr + `, ` + statusExpr + `, ` + notFullyIdleExpr + `, ` + killedExpr + `, ` + lastModExpr + ` FROM conversation_summaries`
+		rows, err := db.Query(q)
+		if err == nil {
+			for rows.Next() {
+				var convID, rawURIs, title, agentName, parentID, status, rawNotIdle, rawKilled, rawLastMod string
+				if rows.Scan(&convID, &rawURIs, &title, &agentName, &parentID, &status, &rawNotIdle, &rawKilled, &rawLastMod) == nil && convID != "" {
+					m := rowsOut[convID]
+					rowMod := parseFlexibleTimestamp(rawLastMod, time.Time{})
+					isNewer := m.LastModifiedAt.IsZero() || (!rowMod.IsZero() && !rowMod.Before(m.LastModifiedAt))
+					if cwd := firstWorkspacePathFromURIs(rawURIs); cwd != "" && (m.Cwd == "" || isNewer) {
+						m.Cwd = cwd
+					}
+					if t := strings.TrimSpace(title); t != "" && (m.Title == "" || isNewer) {
+						m.Title = t
+					}
+					if an := strings.TrimSpace(agentName); an != "" && (m.AgentName == "" || isNewer) {
+						m.AgentName = an
+					}
+					if p := strings.TrimSpace(parentID); p != "" && p != convID && (m.ParentSessionID == "" || isNewer) {
+						m.ParentSessionID = p
+						parentsOut[convID] = p
+					}
+					if isNewer {
+						if s := strings.TrimSpace(status); s != "" {
+							m.Status = s
+						}
+						if hasNotFullyIdleCol {
+							m.HasNotFullyIdleCol = true
+							m.NotFullyIdle = parseSQLiteBool(rawNotIdle)
+						}
+						m.Killed = parseSQLiteBool(rawKilled)
+						if !rowMod.IsZero() {
+							m.LastModifiedAt = rowMod
+						}
+					}
+					rowsOut[convID] = m
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+	if sqliteTableExists(db, "conversation_parents") {
+		rows, err := db.Query(`SELECT conversation_id, parent_id FROM conversation_parents WHERE parent_id != ''`)
+		if err == nil {
+			for rows.Next() {
+				var convID, parentID string
+				if rows.Scan(&convID, &parentID) == nil && convID != "" && parentID != "" && parentID != convID {
+					m := rowsOut[convID]
+					if m.ParentSessionID == "" {
+						m.ParentSessionID = parentID
+					}
+					if parentsOut[convID] == "" {
+						parentsOut[convID] = parentID
+					}
+					rowsOut[convID] = m
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
+	entry := &cachedAntigravityDB{
+		fp:      fp,
+		rows:    rowsOut,
+		parents: parentsOut,
+	}
+	agMetaCacheMu.Lock()
+	if len(agDBCache) >= maxAntigravityCacheEntries {
+		agDBCache = map[string]*cachedAntigravityDB{}
+	}
+	agDBCache[key] = entry
+	agMetaCacheMu.Unlock()
+	return entry, true
+}
+
+// cachedFirstAntigravityUserPrompt 按文件大小与修改时间缓存 transcript 首条用户提问，
+// 一旦提取到有效首句且文件未截断，后续会话继续追加写入也无需重新打开文件。
+func cachedFirstAntigravityUserPrompt(transcriptPath string) (string, bool) {
+	fi, err := os.Stat(transcriptPath)
+	if err != nil || fi.IsDir() {
+		return "", false
+	}
+	key := filepath.Clean(transcriptPath)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	size := fi.Size()
+	modNs := fi.ModTime().UnixNano()
+
+	agMetaCacheMu.Lock()
+	prev := agPromptCache[key]
+	agMetaCacheMu.Unlock()
+	if prev != nil {
+		if prev.prompt != "" && size >= prev.size {
+			return prev.prompt, true
+		}
+		if prev.size == size && prev.modNs == modNs {
+			return prev.prompt, true
+		}
+	}
+
+	prompt := firstAntigravityUserPrompt(transcriptPath)
+	agMetaCacheMu.Lock()
+	if len(agPromptCache) >= maxAntigravityCacheEntries*2 {
+		agPromptCache = map[string]*cachedTranscriptPrompt{}
+	}
+	agPromptCache[key] = &cachedTranscriptPrompt{
+		size:   size,
+		modNs:  modNs,
+		prompt: prompt,
+	}
+	agMetaCacheMu.Unlock()
+	return prompt, true
+}
+
 // loadAntigravityMeta 从同级 conversation_summaries.db 批量只读提取工作目录、标题与父会话映射。
 func loadAntigravityMeta(roots []string) map[string]antigravitySessionMeta {
 	out := map[string]antigravitySessionMeta{}
 	parentMap := map[string]string{}
+	ownerRootByConv := map[string]string{}
+
 	for _, root := range roots {
 		if strings.TrimSpace(root) == "" {
 			continue
@@ -189,105 +396,50 @@ func loadAntigravityMeta(roots []string) map[string]antigravitySessionMeta {
 		if strings.EqualFold(filepath.Base(root), "brain") {
 			dbPath = filepath.Join(filepath.Dir(root), "conversation_summaries.db")
 		}
-		if st, err := os.Stat(dbPath); err != nil || st.IsDir() {
+		snap, ok := loadAntigravityDBSnapshot(dbPath)
+		if !ok || snap == nil {
 			continue
 		}
-		db, err := openReadOnlySQLite(dbPath)
-		if err != nil {
-			continue
-		}
-		if sqliteTableExists(db, "conversation_summaries") {
-			titleExpr := "''"
-			if sqliteColumnExists(db, "conversation_summaries", "title") {
-				titleExpr = "COALESCE(title, '')"
+		for convID, src := range snap.rows {
+			m := out[convID]
+			isNewer := m.LastModifiedAt.IsZero() || (!src.LastModifiedAt.IsZero() && !src.LastModifiedAt.Before(m.LastModifiedAt))
+			if src.Cwd != "" && (m.Cwd == "" || isNewer) {
+				m.Cwd = src.Cwd
 			}
-			agentNameExpr := "''"
-			if sqliteColumnExists(db, "conversation_summaries", "agent_name") {
-				agentNameExpr = "COALESCE(agent_name, '')"
+			if src.Title != "" && (m.Title == "" || isNewer) {
+				m.Title = src.Title
 			}
-			parentExpr := "''"
-			if sqliteColumnExists(db, "conversation_summaries", "parent_conversation_id") {
-				parentExpr = "COALESCE(parent_conversation_id, '')"
+			if src.AgentName != "" && (m.AgentName == "" || isNewer) {
+				m.AgentName = src.AgentName
 			}
-			statusExpr := "''"
-			if sqliteColumnExists(db, "conversation_summaries", "status") {
-				statusExpr = "COALESCE(status, '')"
+			if src.ParentSessionID != "" && src.ParentSessionID != convID && (m.ParentSessionID == "" || isNewer) {
+				m.ParentSessionID = src.ParentSessionID
 			}
-			hasNotFullyIdleCol := sqliteColumnExists(db, "conversation_summaries", "not_fully_idle")
-			notFullyIdleExpr := "'0'"
-			if hasNotFullyIdleCol {
-				notFullyIdleExpr = "COALESCE(CAST(not_fully_idle AS TEXT), '0')"
-			}
-			killedExpr := "'0'"
-			if sqliteColumnExists(db, "conversation_summaries", "killed") {
-				killedExpr = "COALESCE(CAST(killed AS TEXT), '0')"
-			}
-			lastModExpr := "''"
-			if sqliteColumnExists(db, "conversation_summaries", "last_modified_time") {
-				lastModExpr = "COALESCE(CAST(last_modified_time AS TEXT), '')"
-			}
-			q := `SELECT conversation_id, COALESCE(workspace_uris, ''), ` + titleExpr + `, ` + agentNameExpr + `, ` + parentExpr + `, ` + statusExpr + `, ` + notFullyIdleExpr + `, ` + killedExpr + `, ` + lastModExpr + ` FROM conversation_summaries`
-			rows, err := db.Query(q)
-			if err == nil {
-				for rows.Next() {
-					var convID, rawURIs, title, agentName, parentID, status, rawNotIdle, rawKilled, rawLastMod string
-					if rows.Scan(&convID, &rawURIs, &title, &agentName, &parentID, &status, &rawNotIdle, &rawKilled, &rawLastMod) == nil && convID != "" {
-						m := out[convID]
-						rowMod := parseFlexibleTimestamp(rawLastMod, time.Time{})
-						isNewer := m.LastModifiedAt.IsZero() || (!rowMod.IsZero() && !rowMod.Before(m.LastModifiedAt))
-						if cwd := firstWorkspacePathFromURIs(rawURIs); cwd != "" && (m.Cwd == "" || isNewer) {
-							m.Cwd = cwd
-						}
-						if t := strings.TrimSpace(title); t != "" && (m.Title == "" || isNewer) {
-							m.Title = t
-						}
-						if an := strings.TrimSpace(agentName); an != "" && (m.AgentName == "" || isNewer) {
-							m.AgentName = an
-						}
-						if p := strings.TrimSpace(parentID); p != "" && p != convID && (m.ParentSessionID == "" || isNewer) {
-							m.ParentSessionID = p
-							parentMap[convID] = p
-						}
-						if isNewer {
-							if s := strings.TrimSpace(status); s != "" {
-								m.Status = s
-							}
-							if hasNotFullyIdleCol {
-								m.HasNotFullyIdleCol = true
-								m.NotFullyIdle = parseSQLiteBool(rawNotIdle)
-							}
-							m.Killed = parseSQLiteBool(rawKilled)
-							if !rowMod.IsZero() {
-								m.LastModifiedAt = rowMod
-							}
-						}
-						out[convID] = m
-					}
+			if isNewer {
+				if src.Status != "" {
+					m.Status = src.Status
 				}
-				_ = rows.Close()
-			}
-		}
-		if sqliteTableExists(db, "conversation_parents") {
-			rows, err := db.Query(`SELECT conversation_id, parent_id FROM conversation_parents WHERE parent_id != ''`)
-			if err == nil {
-				for rows.Next() {
-					var convID, parentID string
-					if rows.Scan(&convID, &parentID) == nil && convID != "" && parentID != "" && parentID != convID {
-						m := out[convID]
-						if m.ParentSessionID == "" {
-							m.ParentSessionID = parentID
-						}
-						if parentMap[convID] == "" {
-							parentMap[convID] = parentID
-						}
-						out[convID] = m
-					}
+				if src.HasNotFullyIdleCol {
+					m.HasNotFullyIdleCol = true
+					m.NotFullyIdle = src.NotFullyIdle
 				}
-				_ = rows.Close()
+				m.Killed = src.Killed
+				if !src.LastModifiedAt.IsZero() {
+					m.LastModifiedAt = src.LastModifiedAt
+				}
+				ownerRootByConv[convID] = root
+			} else if ownerRootByConv[convID] == "" {
+				ownerRootByConv[convID] = root
+			}
+			out[convID] = m
+		}
+		for convID, parentID := range snap.parents {
+			if parentMap[convID] == "" {
+				parentMap[convID] = parentID
 			}
 		}
-		_ = db.Close()
 	}
+
 	// 解析多层父会话链至根会话，确保嵌套子代理统一归并。
 	for convID, m := range out {
 		cur := m.ParentSessionID
@@ -316,7 +468,9 @@ func loadAntigravityMeta(roots []string) map[string]antigravitySessionMeta {
 			out[convID] = m
 		}
 	}
-	// 对主会话：若自动生成标题为空或纯英文，则检查 transcript 首条用户提问，含中文时优先取中文首句。
+
+	// 对主会话：若自动生成标题为空或纯英文，优先在所属槽位根查 transcript 首条用户提问（带缓存），
+	// 仅在所属槽位不存在时再回退检索其余根目录，避免 N×M 重复探测。
 	for convID, m := range out {
 		if m.ParentSessionID != "" {
 			continue
@@ -324,14 +478,26 @@ func loadAntigravityMeta(roots []string) map[string]antigravitySessionMeta {
 		if m.Title != "" && hasCJK(m.Title) {
 			continue
 		}
+		if ownRoot := ownerRootByConv[convID]; ownRoot != "" {
+			tp := antigravityTranscriptPathForRoot(ownRoot, convID)
+			if prompt, exists := cachedFirstAntigravityUserPrompt(tp); exists {
+				if prompt != "" {
+					m.Title = choosePreferredSessionTitle(m.Title, prompt, defaultSummaryRunes)
+					out[convID] = m
+				}
+				continue
+			}
+		}
 		for _, root := range roots {
-			if strings.TrimSpace(root) == "" {
+			if strings.TrimSpace(root) == "" || root == ownerRootByConv[convID] {
 				continue
 			}
 			tp := antigravityTranscriptPathForRoot(root, convID)
-			if prompt := firstAntigravityUserPrompt(tp); prompt != "" {
-				m.Title = choosePreferredSessionTitle(m.Title, prompt, defaultSummaryRunes)
-				out[convID] = m
+			if prompt, exists := cachedFirstAntigravityUserPrompt(tp); exists {
+				if prompt != "" {
+					m.Title = choosePreferredSessionTitle(m.Title, prompt, defaultSummaryRunes)
+					out[convID] = m
+				}
 				break
 			}
 		}

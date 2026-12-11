@@ -48,7 +48,7 @@ type Memory struct {
 	contextSnapshots map[sessionKey]apitypes.SessionContextBreakdown
 	sproutProfile    apitypes.SproutProfile
 	sproutNotes      map[string]apitypes.SproutDayNote
-	sproutDraws      map[string]apitypes.SproutDayDraw
+	sproutDraws      map[string][]apitypes.SproutDayDraw
 	mcp              *memoryMCPState
 }
 
@@ -72,7 +72,7 @@ func NewMemory(maxHistory int) *Memory {
 		contextSnapshots: make(map[sessionKey]apitypes.SessionContextBreakdown),
 		sproutProfile:    apitypes.SproutProfile{EquippedPot: "terracotta"},
 		sproutNotes:      make(map[string]apitypes.SproutDayNote),
-		sproutDraws:      make(map[string]apitypes.SproutDayDraw),
+		sproutDraws:      make(map[string][]apitypes.SproutDayDraw),
 		mcp:              newMemoryMCPState(),
 	}
 	for _, p := range bundledPublicPrices {

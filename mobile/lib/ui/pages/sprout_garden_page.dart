@@ -14,6 +14,7 @@ import '../../data/repo/sprout_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
+import '../../domain/models.dart';
 import '../../domain/sprout_garden.dart';
 import '../../domain/sprout_growth.dart';
 import '../../theme/qingya_motion.dart';
@@ -24,6 +25,7 @@ import '../widgets/common/glass_surface.dart';
 import '../widgets/common/skeleton.dart';
 import '../widgets/common/smooth_scroll.dart';
 import '../widgets/common/sprout_art.dart';
+import '../widgets/common/sprout_draw_ceremony.dart';
 import '../widgets/common/sprout_living_stage.dart';
 
 /// 轻芽温室：克制通透的今日主舞台、连续陈列花架、无框轻盈日历与三大典藏馆。
@@ -187,10 +189,16 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
       await showDialog<void>(
         context: context,
         useRootNavigator: true,
-        barrierColor: Colors.black.withValues(alpha: 0.50),
-        builder: (ctx) => _SproutDrawRevealDialog(
-          result: res,
+        barrierColor: Colors.black.withValues(alpha: 0.56),
+        builder: (ctx) => SproutDrawCeremonyDialog(
+          initialResult: res,
           pot: res.garden.profile.equippedPot,
+          onDrawNext: () async {
+            final nextRes =
+                await ref.read(sproutGardenProvider.notifier).drawToday();
+            if (mounted) _triggerPlantBounce();
+            return nextRes;
+          },
         ),
       );
     } catch (e) {
@@ -323,6 +331,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                       doneCount: liveDone,
                       todayTokens: todayMetrics?.realUsage,
                       todayEvents: todayMetrics?.eventCount ?? 0,
+                      todayMetrics: todayMetrics,
                     );
                     _openShareCard(g, live);
                   },
@@ -390,6 +399,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                   doneCount: liveDone,
                   todayTokens: todayMetrics?.realUsage,
                   todayEvents: todayMetrics?.eventCount ?? 0,
+                  todayMetrics: todayMetrics,
                 );
                 final months = _monthsFrom(garden.days);
                 final activeMonth = _selectedMonth != null &&
@@ -565,6 +575,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
     required int doneCount,
     int? todayTokens,
     int todayEvents = 0,
+    UsageMetrics? todayMetrics,
   }) {
     final todaySpec = garden.todaySpecimen;
     final drawnVariety =
@@ -580,6 +591,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
       todayEvents: todayEvents > (todaySpec?.eventCount ?? 0)
           ? todayEvents
           : (todaySpec?.eventCount ?? 0),
+      todayMetrics: todayMetrics,
       variety: drawnToday ? drawnVariety : null,
       equippedPot: garden.profile.equippedPot,
     );
@@ -599,7 +611,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
         clearVariety: !drawnToday,
       );
     }
-    // 今日已满 260 分但尚未抽花前，保持满叶待抽形态，不提前渲染默认品种花朵
+    // 今日尚未抽第 1 朵花前，保持满叶待绽形态，不提前渲染默认品种花朵
     if (!drawnToday && live.stage == SproutStage.bloom) {
       live = live.copyWith(
         stage: SproutStage.flourish,
@@ -616,7 +628,19 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
     return live;
   }
 
-  /// 今日主舞台：每日抽花 + 10 抽典藏保底，扁平通透无冗余信息。
+  /// 将当日成长分按 3 个均分视觉区间映射到 0..1，使 150 / 500 / 1200 档位节点等距落位。
+  double _tierBarProgress(int score, List<int> thresholds) {
+    final t1 = thresholds.isNotEmpty ? thresholds[0] : 150;
+    final t2 = thresholds.length > 1 ? thresholds[1] : 500;
+    final t3 = thresholds.length > 2 ? thresholds[2] : 1200;
+    if (score <= 0) return 0.0;
+    if (score <= t1) return (score / t1) / 3.0;
+    if (score <= t2) return (1.0 / 3.0) + ((score - t1) / (t2 - t1)) / 3.0;
+    if (score <= t3) return (2.0 / 3.0) + ((score - t2) / (t3 - t2)) / 3.0;
+    return 1.0;
+  }
+
+  /// 今日主舞台：每日最多 3 抽（150 / 500 / 1200 分）+ 15 抽典藏保底，扁平通透无冗余信息。
   Widget _buildHeroStageCard(
     BuildContext context,
     SproutGardenSnapshot garden,
@@ -632,8 +656,18 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
     final drawnVariety = lottery.todayVariety ?? todaySpec?.variety;
     final drawnToday =
         lottery.drawnToday || (todaySpec?.isBloom == true && drawnVariety != null);
-    final canDrawNow =
-        !drawnToday && (lottery.canDrawToday || effectiveScore >= 260);
+    final maxDraws =
+        lottery.maxDrawsPerDay > 0 ? lottery.maxDrawsPerDay : kSproutMaxDailyDraws;
+    final drawsUsed = lottery.todayDrawsUsed > 0
+        ? lottery.todayDrawsUsed
+        : (drawnToday ? 1 : 0);
+    final drawsUnlocked = math
+        .max(lottery.todayDrawsUnlocked, sproutUnlockedDrawsFromScore(effectiveScore))
+        .clamp(drawsUsed, maxDraws);
+    final drawsRemaining = math.max(0, drawsUnlocked - drawsUsed);
+    final canDrawNow = drawsRemaining > 0;
+    final nextSlot = (drawsUsed + 1).clamp(1, maxDraws);
+    final nextBonus = sproutDrawBonusMultiplier(nextSlot);
     final isPityToday = lottery.todayIsPity || (todaySpec?.isPity == true);
 
     final unlockedLegendaries = {
@@ -650,8 +684,12 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
 
     final whisper = canDrawNow
         ? (lottery.remainingToPity <= 1
-            ? '今日养分已满，本次触发典藏保底，必出传说$nextPityLabel。'
-            : '今日养分已满，抽取一株随机水彩花朵收入温室。')
+            ? '今日养分已达标，本次触发典藏保底，必出传说$nextPityLabel。'
+            : (drawsUsed > 0
+                ? '今日已解锁第 $nextSlot 抽（稀有与传说 ${nextBonus.toStringAsFixed(1)}×），再迎一株新花入棚。'
+                : (drawsRemaining > 1
+                    ? '今日养分充沛，已解锁 $drawsRemaining 次抽花机会，点击揭晓第 1 朵花。'
+                    : '今日养分已满，抽取一株随机水彩花朵收入温室。')))
         : (_mistWhisper ??
             sproutWhisperText(
               live,
@@ -673,19 +711,17 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
         pot: garden.profile.equippedPot,
         mood: live.mood,
         featuredBadge: garden.profile.featuredBadge,
-        canDrawNow: canDrawNow,
+        canDrawNow: canDrawNow && !drawnToday,
         width: stageW,
         height: stageH,
         onTapPlant: canDrawNow ? _handleDrawToday : _triggerPlantBounce,
-        onMistPlant: canDrawNow ? null : _handleMistPlant,
+        onMistPlant: (canDrawNow && !drawnToday) ? null : _handleMistPlant,
       );
     }
 
-    final heroTitle = canDrawNow
-        ? '今日花朵待抽取'
-        : (drawnToday && drawnVariety != null
-            ? drawnVariety.labelZh
-            : live.displayTitle);
+    final heroTitle = (drawnToday && drawnVariety != null)
+        ? drawnVariety.labelZh
+        : (canDrawNow ? '今日花朵待抽取' : live.displayTitle);
 
     Widget buildHeaderAndPoem({required bool compact}) {
       return Column(
@@ -712,9 +748,15 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
               ),
               if (canDrawNow)
                 _SmallTagPill(
-                  text: '可抽花',
+                  text: drawsRemaining > 1 ? '可抽 $drawsRemaining 次' : '可抽花',
                   color: c.working,
                   softColor: c.workingSoft,
+                ),
+              if (drawsUsed > 0)
+                _SmallTagPill(
+                  text: '今日 $drawsUsed/$maxDraws 抽',
+                  color: c.done,
+                  softColor: c.doneSoft,
                 ),
               if (drawnToday && drawnVariety != null)
                 _SmallTagPill(
@@ -781,7 +823,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                 GreenhouseSkyPhase.fromHour(DateTime.now().hour).labelZh,
                 style: TextStyle(fontSize: 12, color: c.textTertiary),
               ),
-              if (canDrawNow || drawnToday)
+              if (effectiveScore > 0)
                 Text(
                   '今日 $effectiveScore 分',
                   style: TextStyle(
@@ -833,6 +875,13 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
     }
 
     Widget buildActionRow() {
+      final drawBtnLabel = _drawingToday
+          ? '抽取中…'
+          : (drawsUsed == 0
+              ? '抽取今日花朵'
+              : (nextBonus > 1.0
+                  ? '再抽第 $nextSlot 朵 · ${nextBonus.toStringAsFixed(1)}×'
+                  : '再抽第 $nextSlot 朵'));
       return Wrap(
         spacing: 8,
         runSpacing: 8,
@@ -841,7 +890,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
             FilledButton.icon(
               onPressed: _drawingToday ? null : _handleDrawToday,
               icon: const Icon(Icons.auto_awesome_rounded, size: 15),
-              label: Text(_drawingToday ? '抽取中…' : '抽取今日花朵'),
+              label: Text(drawBtnLabel),
               style: FilledButton.styleFrom(
                 minimumSize: const Size(0, 34),
                 padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -915,6 +964,28 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
     }
 
     Widget buildFlatProgressSection() {
+      final thresholds = lottery.drawThresholds.length == kSproutMaxDailyDraws
+          ? lottery.drawThresholds
+          : kSproutDrawThresholds;
+      final drawsBySlot = {
+        for (final d in lottery.todayDraws) d.slot: d,
+      };
+      final nextUnlockScore = sproutNextDrawThreshold(effectiveScore);
+      final tierProgress = _tierBarProgress(effectiveScore, thresholds);
+      final String tierRightText;
+      if (drawsUnlocked >= maxDraws) {
+        tierRightText = drawsRemaining > 0
+            ? '3 抽已全部解锁 · 剩 $drawsRemaining 次'
+            : '今日 3 抽已全部完成';
+      } else {
+        final nextTierIdx = drawsUnlocked + 1;
+        final remain = (nextUnlockScore - effectiveScore).clamp(1, nextUnlockScore);
+        final nextTierBonus = sproutDrawBonusMultiplier(nextTierIdx);
+        tierRightText = nextTierBonus > 1.0
+            ? '再添 $remain 分解锁第 $nextTierIdx 抽（${nextTierBonus.toStringAsFixed(1)}×）'
+            : '还差 $remain 分解锁第 1 抽';
+      }
+
       final pityTarget =
           lottery.pityTarget > 0 ? lottery.pityTarget : kSproutLotteryPityTarget;
       final pityCount = lottery.pityCount.clamp(0, pityTarget);
@@ -929,68 +1000,84 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (!canDrawNow && !drawnToday) ...[
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 8,
-              runSpacing: 4,
-              children: [
-                Text(
-                  '今日成长 $effectiveScore / 260 分',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: c.textPrimary,
-                    fontFeatures: kTabularFigures,
-                  ),
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              Text(
+                '今日成长 $effectiveScore 分 · 已解锁 $drawsUnlocked/$maxDraws 抽',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: c.textPrimary,
+                  fontFeatures: kTabularFigures,
                 ),
-                Text(
-                  '还差 ${(260 - effectiveScore).clamp(1, 260)} 分可抽花',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: c.textTertiary,
-                    fontFeatures: kTabularFigures,
+              ),
+              Text(
+                tierRightText,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: canDrawNow ? c.working : c.textTertiary,
+                  fontWeight: canDrawNow ? FontWeight.w600 : FontWeight.w400,
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 7),
+          Container(
+            height: 5.5,
+            decoration: BoxDecoration(
+              color: c.surfaceSubtle,
+              borderRadius: BorderRadius.circular(QingyaRadius.pill),
+            ),
+            alignment: Alignment.centerLeft,
+            child: TweenAnimationBuilder<double>(
+              tween: Tween<double>(end: tierProgress),
+              duration: const Duration(milliseconds: 320),
+              curve: Curves.easeOutCubic,
+              builder: (context, val, _) => val <= 0.005
+                  ? const SizedBox.shrink()
+                  : FractionallySizedBox(
+                      widthFactor: val.clamp(0.03, 1.0),
+                      child: Container(
+                        height: 5.5,
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            colors: [
+                              c.done.withValues(alpha: 0.78),
+                              canDrawNow ? c.working : c.done,
+                            ],
+                          ),
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.pill),
+                        ),
+                      ),
+                    ),
+            ),
+          ),
+          const SizedBox(height: 7),
+          // 每日 3 档花槽胶囊（150 / 500·1.2× / 1200·1.5×）
+          Row(
+            children: [
+              for (var slot = 1; slot <= maxDraws; slot++) ...[
+                if (slot > 1) const SizedBox(width: 6),
+                Expanded(
+                  child: _buildDailySlotBadge(
+                    c,
+                    slot: slot,
+                    threshold: thresholds[slot - 1],
+                    draw: drawsBySlot[slot],
+                    unlocked: slot <= drawsUnlocked,
+                    onTapReady: canDrawNow ? _handleDrawToday : null,
                   ),
                 ),
               ],
-            ),
-            const SizedBox(height: 7),
-            Container(
-              height: 5.5,
-              decoration: BoxDecoration(
-                color: c.surfaceSubtle,
-                borderRadius: BorderRadius.circular(QingyaRadius.pill),
-              ),
-              alignment: Alignment.centerLeft,
-              child: TweenAnimationBuilder<double>(
-                tween: Tween<double>(
-                  end: (effectiveScore / 260.0).clamp(0.0, 1.0),
-                ),
-                duration: const Duration(milliseconds: 320),
-                curve: Curves.easeOutCubic,
-                builder: (context, val, _) => val <= 0.005
-                    ? const SizedBox.shrink()
-                    : FractionallySizedBox(
-                        widthFactor: val.clamp(0.03, 1.0),
-                        child: Container(
-                          height: 5.5,
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              colors: [
-                                c.done.withValues(alpha: 0.72),
-                                c.done,
-                              ],
-                            ),
-                            borderRadius:
-                                BorderRadius.circular(QingyaRadius.pill),
-                          ),
-                        ),
-                      ),
-              ),
-            ),
-            const SizedBox(height: 12),
-          ],
+            ],
+          ),
+          const SizedBox(height: 12),
           Wrap(
             alignment: WrapAlignment.spaceBetween,
             crossAxisAlignment: WrapCrossAlignment.center,
@@ -1030,14 +1117,14 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
             ],
           ),
           const SizedBox(height: 7),
-          if (pityTarget <= 12)
+          if (pityTarget <= 16)
             SizedBox(
               height: 6,
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   for (var step = 0; step < pityTarget; step++) ...[
-                    if (step > 0) const SizedBox(width: 3),
+                    if (step > 0) const SizedBox(width: 2.5),
                     Expanded(
                       child: AnimatedContainer(
                         duration: const Duration(milliseconds: 240),
@@ -1703,7 +1790,7 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
     for (var dayNum = 1; dayNum <= daysInMonth; dayNum++) {
       final key =
           '${activeMonth.year.toString().padLeft(4, '0')}-${activeMonth.month.toString().padLeft(2, '0')}-${dayNum.toString().padLeft(2, '0')}';
-      if (byDay[key]?.isBloom == true) monthBlooms++;
+      monthBlooms += byDay[key]?.effectiveDrawCount ?? 0;
     }
 
     const weekLabels = ['一', '二', '三', '四', '五', '六', '日'];
@@ -1722,7 +1809,9 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
       final isToday = key == garden.today;
       final hasActivity = spec != null && spec.score > 0;
       final isBloom = spec?.isBloom == true;
+      final drawCount = spec?.effectiveDrawCount ?? 0;
       final isDrawPending = spec?.drawPending == true;
+      final showMystery = isDrawPending && !isBloom;
 
       final bg = isBloom
           ? c.done.withValues(alpha: c.isDark ? 0.14 : 0.08)
@@ -1795,21 +1884,42 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
                         ],
                       ),
                       Expanded(
-                        child: Center(
-                          child: isDrawPending
-                              ? QingyaPropArt(
-                                  prop: SproutPropKind.mysterySeed,
-                                  size: compactCells ? 20 : 22,
-                                )
-                              : QingyaPlantArt(
-                                  stage: spec.stage,
-                                  variety: spec.variety,
-                                  mood: isBloom
-                                      ? SproutMood.done
-                                      : SproutMood.idle,
-                                  size: compactCells ? 21 : 23,
-                                  glowStrength: isBloom ? 0.30 : 0.08,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            Center(
+                              child: showMystery
+                                  ? QingyaPropArt(
+                                      prop: SproutPropKind.mysterySeed,
+                                      size: compactCells ? 20 : 22,
+                                    )
+                                  : QingyaPlantArt(
+                                      stage: spec.stage,
+                                      variety: spec.variety,
+                                      mood: isBloom
+                                          ? SproutMood.done
+                                          : SproutMood.idle,
+                                      size: compactCells ? 21 : 23,
+                                      glowStrength: isBloom ? 0.30 : 0.08,
+                                    ),
+                            ),
+                            if (drawCount > 1)
+                              Positioned(
+                                right: 0,
+                                bottom: 0,
+                                child: Text(
+                                  '×$drawCount',
+                                  textScaler: TextScaler.noScaling,
+                                  style: TextStyle(
+                                    fontSize: 8.5,
+                                    height: 1.0,
+                                    fontWeight: FontWeight.w700,
+                                    color: c.working,
+                                    fontFeatures: kTabularFigures,
+                                  ),
                                 ),
+                              ),
+                          ],
                         ),
                       ),
                     ],
@@ -2452,223 +2562,89 @@ class _SproutGardenPageState extends ConsumerState<SproutGardenPage>
         SproutRarity.rare => c.device,
         SproutRarity.legendary => c.working,
       };
-}
+  /// 每日三档抽花槽位胶囊（150 / 500·1.2× / 1200·1.5×）。
+  Widget _buildDailySlotBadge(
+    QingyaPalette c, {
+    required int slot,
+    required int threshold,
+    required SproutDayDraw? draw,
+    required bool unlocked,
+    VoidCallback? onTapReady,
+  }) {
+    final mult = sproutDrawBonusMultiplier(slot);
+    final isReady = draw == null && unlocked;
+    final label = draw != null
+        ? draw.variety.labelZh
+        : (isReady
+            ? (mult > 1.0 ? '可抽 ${mult.toStringAsFixed(1)}×' : '可抽取')
+            : (mult > 1.0
+                ? '$threshold分 · ${mult.toStringAsFixed(1)}×'
+                : '$threshold分'));
 
-/// 抽取今日花朵揭晓弹窗：轻盈暗色典藏卡 + 柔和弹性入场。
-class _SproutDrawRevealDialog extends StatelessWidget {
-  const _SproutDrawRevealDialog({
-    required this.result,
-    required this.pot,
-  });
+    final borderColor = draw != null
+        ? c.done.withValues(alpha: c.isDark ? 0.34 : 0.28)
+        : (isReady
+            ? c.working.withValues(alpha: c.isDark ? 0.50 : 0.42)
+            : c.hairline);
+    final bgColor = draw != null
+        ? c.doneSoft.withValues(alpha: c.isDark ? 0.38 : 0.55)
+        : (isReady
+            ? c.workingSoft.withValues(alpha: c.isDark ? 0.45 : 0.65)
+            : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.55 : 0.72));
 
-  final SproutDrawResult result;
-  final SproutPot pot;
-
-  @override
-  Widget build(BuildContext context) {
-    final v = result.variety;
-    final isGolden = v == SproutVariety.golden;
-    final isAurora = v == SproutVariety.aurora;
-    final isLegendary = v.isLegendary;
-    final accent = isGolden
-        ? const Color(0xFFFBBF24)
-        : (isAurora ? const Color(0xFFA78BFA) : const Color(0xFF4AE4A2));
-
-    return Dialog(
-      elevation: 0,
-      backgroundColor: Colors.transparent,
-      surfaceTintColor: Colors.transparent,
-      shape: const RoundedRectangleBorder(side: BorderSide.none),
-      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 340),
-        child: TweenAnimationBuilder<double>(
-          tween: Tween<double>(begin: 0.90, end: 1.0),
-          duration: const Duration(milliseconds: 340),
-          curve: Curves.easeOutBack,
-          builder: (context, scale, child) => Transform.scale(
-            scale: scale,
-            child: child,
-          ),
-          child: Container(
-            padding: const EdgeInsets.fromLTRB(22, 20, 22, 20),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(20),
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: isGolden
-                    ? const [
-                        Color(0xFF282012),
-                        Color(0xFF171410),
-                        Color(0xFF0E0D0B),
-                      ]
-                    : (isAurora
-                        ? const [
-                            Color(0xFF191B2E),
-                            Color(0xFF131926),
-                            Color(0xFF0C1018),
-                          ]
-                        : const [
-                            Color(0xFF16241F),
-                            Color(0xFF0E1618),
-                            Color(0xFF0B1013),
-                          ]),
+    final child = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+        border: Border.all(color: borderColor, width: 0.8),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          if (draw != null)
+            QingyaPlantArt(
+              stage: SproutStage.bloom,
+              variety: draw.variety,
+              mood: SproutMood.done,
+              size: 15,
+              glowStrength: 0.20,
+            )
+          else
+            Icon(
+              isReady ? Icons.auto_awesome_rounded : Icons.lock_outline_rounded,
+              size: 11.5,
+              color: isReady ? c.working : c.textTertiary,
+            ),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: draw != null || isReady
+                    ? FontWeight.w600
+                    : FontWeight.w400,
+                color: draw != null
+                    ? c.textPrimary
+                    : (isReady ? c.working : c.textTertiary),
+                fontFeatures: kTabularFigures,
               ),
-              border: Border.all(color: accent.withValues(alpha: 0.34)),
-              boxShadow: const [
-                BoxShadow(
-                  color: Color(0x73000000),
-                  blurRadius: 28,
-                  offset: Offset(0, 12),
-                ),
-              ],
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 4,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 9,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: accent.withValues(alpha: 0.16),
-                        borderRadius: BorderRadius.circular(99),
-                      ),
-                      child: Text(
-                        v.rarity.labelZh,
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
-                          color: accent,
-                        ),
-                      ),
-                    ),
-                    if (result.isPity)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 9,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0x2EFBBF24),
-                          borderRadius: BorderRadius.circular(99),
-                        ),
-                        child: const Text(
-                          '典藏保底达成',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: Color(0xFFFDE68A),
-                          ),
-                        ),
-                      ),
-                    if (result.isNewVariety)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 9,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0x2934D399),
-                          borderRadius: BorderRadius.circular(99),
-                        ),
-                        child: const Text(
-                          '新解锁品种',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: Color(0xFFA7F3D0),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                Container(
-                  width: 148,
-                  height: 148,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: RadialGradient(
-                      colors: [
-                        accent.withValues(alpha: 0.24),
-                        Colors.transparent,
-                      ],
-                    ),
-                  ),
-                  child: QingyaPottedSprout(
-                    stage: SproutStage.bloom,
-                    variety: v,
-                    pot: pot,
-                    mood: SproutMood.done,
-                    size: 132,
-                    glowStrength: 0.62,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  v.labelZh,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: Colors.white,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  v.poemZh,
-                  textAlign: TextAlign.center,
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    height: 1.45,
-                    color: Color(0xFFD1D5DB),
-                  ),
-                ),
-                const SizedBox(height: 14),
-                Text(
-                  isLegendary
-                      ? '典藏保底已重置（0 / ${result.pityTarget}）'
-                      : '典藏保底进度 ${result.pityCount} / ${result.pityTarget}',
-                  style: const TextStyle(
-                    fontSize: 11.5,
-                    color: Color(0xFF9CA3AF),
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    style: FilledButton.styleFrom(
-                      minimumSize: const Size(0, 38),
-                      backgroundColor: accent,
-                      foregroundColor: const Color(0xFF0E1512),
-                      textStyle: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    child: const Text('收入温室'),
-                  ),
-                ),
-              ],
             ),
           ),
-        ),
+        ],
       ),
     );
+
+    if (isReady && onTapReady != null) {
+      return GestureDetector(
+        onTap: onTapReady,
+        child: child,
+      );
+    }
+    return child;
   }
 }
 
@@ -2746,7 +2722,7 @@ class _DaySpecimenDetailSheetState extends State<_DaySpecimenDetailSheet> {
                       : c.surfaceSubtle,
                   borderRadius: BorderRadius.circular(QingyaRadius.md),
                 ),
-                child: s.drawPending
+                child: (s.drawPending && s.variety == null)
                     ? const QingyaPropArt(
                         prop: SproutPropKind.mysterySeed,
                         size: 54,
@@ -2777,6 +2753,12 @@ class _DaySpecimenDetailSheetState extends State<_DaySpecimenDetailSheet> {
                             color: c.textPrimary,
                           ),
                         ),
+                        if (s.effectiveDrawCount > 1)
+                          _SmallTagPill(
+                            text: '共 ${s.effectiveDrawCount} 株',
+                            color: c.working,
+                            softColor: c.workingSoft,
+                          ),
                         if (_harvested)
                           _SmallTagPill(
                             text: '已收录',
@@ -2793,8 +2775,8 @@ class _DaySpecimenDetailSheetState extends State<_DaySpecimenDetailSheet> {
                     ),
                     const SizedBox(height: 5),
                     Text(
-                      s.drawPending
-                          ? '今日成长分已满 260 分，回到主舞台即可抽取今日花朵。'
+                      (s.drawPending && s.variety == null)
+                          ? '今日成长分已达抽花门槛（150 / 500 / 1200 分），回到主舞台即可抽取花朵。'
                           : (s.variety?.poemZh ?? s.stage.descriptionZh),
                       style: TextStyle(
                         fontSize: 12,
@@ -2807,6 +2789,83 @@ class _DaySpecimenDetailSheetState extends State<_DaySpecimenDetailSheet> {
               ),
             ],
           ),
+          if (s.draws.length > 1) ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: c.surfaceSubtle,
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '当日收获（${s.draws.length} 株）',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      for (var i = 0; i < s.draws.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 8),
+                        Expanded(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 7,
+                            ),
+                            decoration: BoxDecoration(
+                              color: c.card,
+                              borderRadius:
+                                  BorderRadius.circular(QingyaRadius.sm),
+                              border: Border.all(color: c.hairline, width: 0.7),
+                            ),
+                            child: Column(
+                              children: [
+                                QingyaPlantArt(
+                                  stage: SproutStage.bloom,
+                                  variety: s.draws[i].variety,
+                                  mood: SproutMood.done,
+                                  size: 28,
+                                  glowStrength: 0.25,
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  s.draws[i].variety.labelZh,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: c.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '第 ${s.draws[i].slot} 抽 · ${s.draws[i].variety.rarity.labelZh}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    color: c.textTertiary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 14),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
@@ -3427,8 +3486,20 @@ class _GreenhousePulseBar extends StatelessWidget {
     final drawnToday = garden.lottery.drawnToday ||
         (todaySpec?.isBloom == true && drawnVariety != null);
     final effectiveScore = math.max(live.score, todaySpec?.score ?? 0);
-    final canDrawNow =
-        !drawnToday && (garden.lottery.canDrawToday || effectiveScore >= 260);
+    final maxDraws = garden.lottery.maxDrawsPerDay > 0
+        ? garden.lottery.maxDrawsPerDay
+        : kSproutMaxDailyDraws;
+    final drawsUsed = garden.lottery.todayDrawsUsed > 0
+        ? garden.lottery.todayDrawsUsed
+        : (drawnToday ? 1 : 0);
+    final drawsUnlocked = math
+        .max(
+          garden.lottery.todayDrawsUnlocked,
+          sproutUnlockedDrawsFromScore(effectiveScore),
+        )
+        .clamp(drawsUsed, maxDraws);
+    final drawsRemaining = math.max(0, drawsUnlocked - drawsUsed);
+    final canDrawNow = drawsRemaining > 0;
     final dotColor = canDrawNow ? c.working : c.done;
     final skyPhase = GreenhouseSkyPhase.fromHour(DateTime.now().hour);
 
@@ -3506,8 +3577,12 @@ class _GreenhousePulseBar extends StatelessWidget {
           const SizedBox(width: 12),
           _SmallTagPill(
             text: canDrawNow
-                ? '今日可抽花'
-                : (drawnToday ? '今日已绽放' : '今日生长中'),
+                ? (drawsRemaining > 1
+                    ? '今日可抽 $drawsRemaining 朵'
+                    : '今日可抽花')
+                : (drawnToday
+                    ? '今日已抽 $drawsUsed/$maxDraws'
+                    : '今日生长中'),
             color: canDrawNow ? c.working : c.done,
             softColor: canDrawNow ? c.workingSoft : c.doneSoft,
           ),

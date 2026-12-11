@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	_ "modernc.org/sqlite"
@@ -57,6 +59,78 @@ func statWithWAL(path string) (size, modNs, walSize, walModNs int64, ok bool) {
 		walModNs = wi.ModTime().UnixNano()
 	}
 	return size, modNs, walSize, walModNs, true
+}
+
+// sqliteFileFingerprint 用于判断 SQLite 数据库是否发生变化，避免反复打开未改动的本地库。
+type sqliteFileFingerprint struct {
+	size          int64
+	modNs         int64
+	walSize       int64
+	walModNs      int64
+	changeCounter uint32
+	schemaCookie  uint32
+	hasHeader     bool
+}
+
+const sqliteHotCheckWindow = 2 * time.Second
+
+// readSQLiteHeaderCounters 只读 SQLite 文件头前 44 字节，提取写变更计数器（offset 24）与结构版本（offset 40）。
+func readSQLiteHeaderCounters(path string) (changeCounter, schemaCookie uint32, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer f.Close()
+	var hdr [44]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return 0, 0, false
+	}
+	return binary.BigEndian.Uint32(hdr[24:28]), binary.BigEndian.Uint32(hdr[40:44]), true
+}
+
+// probeSQLiteFingerprint 检查数据库指纹是否相对 prev 发生变化：
+// - 超过 2 秒未改动的冷库仅靠 Stat（含 -wal）即可零开文件命中缓存；
+// - 近 2 秒内改动过的热库补充校验 SQLite 文件头计数器（或活跃 WAL 直接重查），避免同毫秒原地 UPDATE 命中旧缓存。
+func probeSQLiteFingerprint(path string, prev *sqliteFileFingerprint) (fp sqliteFileFingerprint, changed bool, exists bool) {
+	size, modNs, walSize, walModNs, ok := statWithWAL(path)
+	if !ok {
+		return sqliteFileFingerprint{}, false, false
+	}
+	fp = sqliteFileFingerprint{
+		size:     size,
+		modNs:    modNs,
+		walSize:  walSize,
+		walModNs: walModNs,
+	}
+	latestModNs := modNs
+	if walModNs > latestModNs {
+		latestModNs = walModNs
+	}
+	isHot := latestModNs > 0 && time.Since(time.Unix(0, latestModNs)) <= sqliteHotCheckWindow
+
+	if prev != nil &&
+		prev.size == size &&
+		prev.modNs == modNs &&
+		prev.walSize == walSize &&
+		prev.walModNs == walModNs {
+		if !isHot {
+			return *prev, false, true
+		}
+		if walSize > 0 {
+			// 热 WAL 文件可能出现同大小帧覆写，直接重查单个活跃库（开销极低）。
+			fp.changeCounter, fp.schemaCookie, fp.hasHeader = readSQLiteHeaderCounters(path)
+			return fp, true, true
+		}
+		cc, sc, hdrOK := readSQLiteHeaderCounters(path)
+		fp.changeCounter, fp.schemaCookie, fp.hasHeader = cc, sc, hdrOK
+		if prev.hasHeader && hdrOK && prev.changeCounter == cc && prev.schemaCookie == sc {
+			return fp, false, true
+		}
+		return fp, true, true
+	}
+
+	fp.changeCounter, fp.schemaCookie, fp.hasHeader = readSQLiteHeaderCounters(path)
+	return fp, true, true
 }
 
 func sqliteTableExists(db *sql.DB, table string) bool {

@@ -32,8 +32,8 @@ func TestSproutHTTPFlow(t *testing.T) {
 			SessionID:    "s1",
 			Cwd:          "/work/agent-status",
 			OccurredAt:   now,
-			InputTokens:  56_000_000,
-			OutputTokens: 1_000_000,
+			InputTokens:  60_000_000, // 300 pts
+			OutputTokens: 2_500_000,  // 250 pts -> total 558 pts -> 2 draws unlocked
 		}},
 	})
 
@@ -65,7 +65,7 @@ func TestSproutHTTPFlow(t *testing.T) {
 		t.Fatalf("expected 401, got %d", unauth.StatusCode)
 	}
 
-	// 2. 获取温室全貌（今日满 260 分但尚未抽花）
+	// 2. 获取温室全貌（今日满 500 分解锁 2 抽，尚未抽花）
 	resp := doReq(http.MethodGet, "/api/v1/sprout/garden?days=30&tz_offset_min=480", nil)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -75,23 +75,43 @@ func TestSproutHTTPFlow(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&garden); err != nil {
 		t.Fatalf("decode garden: %v", err)
 	}
-	if !garden.Lottery.CanDrawToday || garden.Summary.TotalBlooms != 0 {
-		t.Fatalf("expected CanDrawToday=true and 0 blooms before draw, got lottery=%+v blooms=%d",
+	if !garden.Lottery.CanDrawToday || garden.Lottery.TodayDrawsUnlocked != 2 || garden.Summary.TotalBlooms != 0 {
+		t.Fatalf("expected CanDrawToday=true, 2 unlocked draws and 0 blooms before draw, got lottery=%+v blooms=%d",
 			garden.Lottery, garden.Summary.TotalBlooms)
 	}
 
-	// 3. 抽取今日花朵
+	// 3. 连续抽取今日第 1、2 朵花
 	drawResp := doReq(http.MethodPost, "/api/v1/sprout/draw?tz_offset_min=480", nil)
 	defer drawResp.Body.Close()
 	if drawResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 drawing sprout, got %d", drawResp.StatusCode)
+		t.Fatalf("expected 200 drawing sprout #1, got %d", drawResp.StatusCode)
 	}
 	var drawRes apitypes.SproutDrawResult
 	if err := json.NewDecoder(drawResp.Body).Decode(&drawRes); err != nil {
 		t.Fatalf("decode drawRes: %v", err)
 	}
-	if drawRes.Variety == "" || drawRes.Garden.Summary.TotalBlooms != 1 {
-		t.Fatalf("expected 1 bloom after draw, got %+v", drawRes)
+	if drawRes.Variety == "" || drawRes.DrawSlot != 1 || drawRes.Garden.Summary.TotalBlooms != 1 {
+		t.Fatalf("expected slot 1 and 1 bloom after first draw, got %+v", drawRes)
+	}
+
+	drawResp2 := doReq(http.MethodPost, "/api/v1/sprout/draw?tz_offset_min=480", nil)
+	defer drawResp2.Body.Close()
+	if drawResp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 drawing sprout #2, got %d", drawResp2.StatusCode)
+	}
+	var drawRes2 apitypes.SproutDrawResult
+	if err := json.NewDecoder(drawResp2.Body).Decode(&drawRes2); err != nil {
+		t.Fatalf("decode drawRes2: %v", err)
+	}
+	if drawRes2.DrawSlot != 2 || drawRes2.BonusMultiplier != 1.2 || drawRes2.Garden.Summary.TotalBlooms != 2 {
+		t.Fatalf("expected slot 2 with 1.2x bonus and 2 blooms after second draw, got %+v", drawRes2)
+	}
+
+	// 第 3 次抽取因尚未达 1200 分，应返回 400
+	drawResp3 := doReq(http.MethodPost, "/api/v1/sprout/draw?tz_offset_min=480", nil)
+	defer drawResp3.Body.Close()
+	if drawResp3.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 drawing sprout #3 before 1200 pts, got %d", drawResp3.StatusCode)
 	}
 
 	// 4. 装备已解锁的初次破土徽章

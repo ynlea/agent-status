@@ -21,16 +21,19 @@ import (
 
 // CodexFileWatchOptions controls filesystem watching and periodic recovery scans.
 type CodexFileWatchOptions struct {
-	RescanInterval time.Duration
+	RescanInterval     time.Duration
+	ActivePollInterval time.Duration
 }
 
-// CodexFileSource watches ordinary Codex rollout files. Each file maintains its
-// own read offset, so appending a new JSONL line only reparses that file's delta.
+// CodexFileSource watches ordinary Codex rollout files across one or more roots.
+// Each recent file maintains its own read offset, so appending a new JSONL line
+// only reparses that file's delta while cold (>24h) files are never opened.
 type CodexFileSource struct {
-	root           string
-	logger         *slog.Logger
-	rescanInterval time.Duration
-	ready          atomic.Bool
+	roots              []string
+	logger             *slog.Logger
+	rescanInterval     time.Duration
+	activePollInterval time.Duration
+	ready              atomic.Bool
 
 	mu      sync.RWMutex
 	watcher *fsnotify.Watcher
@@ -42,46 +45,77 @@ type CodexFileSource struct {
 
 type codexTrackedFile struct {
 	offset  int64
+	modTime time.Time
 	state   codexRolloutState
 	session apitypes.Session
 	present bool
 }
 
 func NewCodexFileSource(root string, logger *slog.Logger, opts CodexFileWatchOptions) *CodexFileSource {
+	return NewCodexFileSourceMulti([]string{root}, logger, opts)
+}
+
+// NewCodexFileSourceMulti 创建覆盖多个本地 Codex 会话根目录的增量文件监听器。
+func NewCodexFileSourceMulti(roots []string, logger *slog.Logger, opts CodexFileWatchOptions) *CodexFileSource {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if opts.RescanInterval <= 0 {
-		// Windows file notifications are easier to miss under bursty appends;
-		// keep a tighter light rescan so detail updates do not wait a full minute.
+	cleanRoots := make([]string, 0, len(roots))
+	seen := make(map[string]struct{}, len(roots))
+	for _, r := range roots {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		clean := filepath.Clean(r)
+		key := clean
 		if runtime.GOOS == "windows" {
-			opts.RescanInterval = 15 * time.Second
+			key = strings.ToLower(clean)
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		cleanRoots = append(cleanRoots, clean)
+	}
+	defaultRescan := opts.RescanInterval <= 0
+	if defaultRescan {
+		// 跳过冷文件后目录校准极轻，默认 30s（Windows）/ 60s（Unix）兜底发现新目录或漏事件。
+		if runtime.GOOS == "windows" {
+			opts.RescanInterval = 30 * time.Second
 		} else {
 			opts.RescanInterval = time.Minute
 		}
 	}
+	activePoll := opts.ActivePollInterval
+	if activePoll <= 0 && defaultRescan && runtime.GOOS == "windows" {
+		// Windows NTFS 在写端持句柄追加时可能延迟触发目录通知，仅对少量活跃文件每 2s 通过句柄检查增量。
+		activePoll = 2 * time.Second
+	}
 	return &CodexFileSource{
-		root:           root,
-		logger:         logger,
-		rescanInterval: opts.RescanInterval,
-		watched:        make(map[string]struct{}),
-		files:          make(map[string]*codexTrackedFile),
-		changes:        make(chan struct{}, 1),
+		roots:              cleanRoots,
+		logger:             logger,
+		rescanInterval:     opts.RescanInterval,
+		activePollInterval: activePoll,
+		watched:            make(map[string]struct{}),
+		files:              make(map[string]*codexTrackedFile),
+		changes:            make(chan struct{}, 1),
 	}
 }
 
-// Start begins recursive directory watching and an initial state rebuild.
+// Start begins recursive directory watching across all configured roots and an initial baseline scan.
 func (s *CodexFileSource) Start(ctx context.Context) error {
-	if s.root == "" {
+	if len(s.roots) == 0 {
 		return errors.New("Codex 会话目录为空")
 	}
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
 		return err
 	}
-	if err := s.watchTree(w, s.root); err != nil {
-		_ = w.Close()
-		return err
+	for _, root := range s.roots {
+		if err := s.watchTree(w, root); err != nil {
+			s.logger.Warn("添加 Codex 根目录监听失败，将继续监听其余目录", "目录", root, "错误", err)
+		}
 	}
 	s.mu.Lock()
 	s.watcher = w
@@ -94,7 +128,7 @@ func (s *CodexFileSource) Start(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	s.ready.Store(true)
-	s.logger.Info("Codex 会话文件监听已启动", "目录", s.root, "轻量校准间隔", s.rescanInterval.String())
+	s.logger.Info("Codex 会话文件监听已启动", "目录数", len(s.roots), "主目录", s.roots[0], "轻量校准间隔", s.rescanInterval.String())
 	go s.loop(ctx, w)
 	return nil
 }
@@ -129,14 +163,22 @@ func (s *CodexFileSource) Snapshot() []apitypes.Session {
 // SnapshotWithMeta returns watched Codex sessions along with thread IDs and
 // last tool-output timestamps so StateEngine can fuse PermissionRequest markers.
 func (s *CodexFileSource) SnapshotWithMeta() []CodexSessionMeta {
+	now := time.Now().UTC()
 	s.mu.RLock()
 	items := make([]codexSessionItem, 0, len(s.files))
 	for _, file := range s.files {
 		if !file.present {
 			continue
 		}
-		// Rebuild from cached state so parent attach always sees thread meta.
+		// 在内存里按当前时间实时重算空闲/过期状态，无需等待下一次目录校准。
 		sess := file.session
+		if !file.modTime.IsZero() {
+			next, ok := file.state.session(file.modTime, now)
+			if !ok {
+				continue
+			}
+			sess = next
+		}
 		if sess.SessionID == "" {
 			continue
 		}
@@ -152,6 +194,15 @@ func (s *CodexFileSource) SnapshotWithMeta() []CodexSessionMeta {
 func (s *CodexFileSource) loop(ctx context.Context, w *fsnotify.Watcher) {
 	ticker := time.NewTicker(s.rescanInterval)
 	defer ticker.Stop()
+
+	var activeTicker *time.Ticker
+	var activeC <-chan time.Time
+	if s.activePollInterval > 0 {
+		activeTicker = time.NewTicker(s.activePollInterval)
+		defer activeTicker.Stop()
+		activeC = activeTicker.C
+	}
+
 	defer s.ready.Store(false)
 	for {
 		select {
@@ -167,11 +218,35 @@ func (s *CodexFileSource) loop(ctx context.Context, w *fsnotify.Watcher) {
 				return
 			}
 			s.handleEvent(w, event)
+		case <-activeC:
+			s.pollActiveFiles()
 		case <-ticker.C:
 			if err := s.rescan(); err != nil {
 				s.logger.Warn("Codex 会话文件轻量校准失败", "错误", err)
 			}
 		}
+	}
+}
+
+// pollActiveFiles 仅对内存里处于运行/待确认或近 5 分钟活跃的少量文件直接通过打开句柄检查增量，
+// 避免 Windows NTFS 目录元数据延迟更新导致状态滞后，同时不触碰任何历史冷文件。
+func (s *CodexFileSource) pollActiveFiles() {
+	now := time.Now().UTC()
+	s.mu.RLock()
+	var activePaths []string
+	for path, file := range s.files {
+		if !file.present {
+			continue
+		}
+		if file.session.State == apitypes.StateWorking ||
+			file.session.State == apitypes.StateConfirm ||
+			now.Sub(file.modTime) <= 5*time.Minute {
+			activePaths = append(activePaths, path)
+		}
+	}
+	s.mu.RUnlock()
+	for _, path := range activePaths {
+		s.updateFileFromHandle(path)
 	}
 }
 
@@ -231,35 +306,46 @@ func (s *CodexFileSource) watchTree(w *fsnotify.Watcher, root string) error {
 	})
 }
 
-// rescan recovers missed filesystem events without re-reading unchanged files.
-// New/truncated/appended files are reconciled; size-stable files only re-evaluate
+// rescan recovers missed filesystem events without re-reading unchanged or cold (>24h) files.
+// New/truncated/appended recent files are reconciled; size-stable files only re-evaluate
 // time-based idle transitions from the cached rollout state.
 func (s *CodexFileSource) rescan() error {
 	s.mu.RLock()
 	w := s.watcher
 	s.mu.RUnlock()
 	if w != nil {
-		if err := s.watchTree(w, s.root); err != nil {
-			s.logger.Warn("校准阶段补充目录监听失败", "错误", err)
+		for _, root := range s.roots {
+			if err := s.watchTree(w, root); err != nil {
+				s.logger.Warn("校准阶段补充目录监听失败", "目录", root, "错误", err)
+			}
 		}
 	}
 
+	now := time.Now().UTC()
 	found := make(map[string]struct{})
-	err := filepath.WalkDir(s.root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if isCodexRollout(path) {
+	for _, root := range s.roots {
+		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !isCodexRollout(path) {
+				return nil
+			}
+			info, infoErr := d.Info()
+			s.mu.RLock()
+			_, tracked := s.files[path]
+			s.mu.RUnlock()
+			// 未跟踪且超过 24 小时未改动的冷文件直接跳过，不打开也不加入内存。
+			if !tracked && infoErr == nil && now.Sub(info.ModTime().UTC()) > codexIdleDrop {
+				return nil
+			}
 			found[path] = struct{}{}
 			s.reconcileFile(path)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
+			return nil
+		})
 	}
 
 	changed := false
@@ -277,7 +363,7 @@ func (s *CodexFileSource) rescan() error {
 	return nil
 }
 
-// reconcileFile is the cheap recovery path: Stat first, then read only when needed.
+// reconcileFile is the cheap recovery path: Stat first, skip cold (>24h) files, then read only when needed.
 func (s *CodexFileSource) reconcileFile(path string) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -286,6 +372,8 @@ func (s *CodexFileSource) reconcileFile(path string) {
 		}
 		return
 	}
+	modTime := info.ModTime().UTC()
+	now := time.Now().UTC()
 
 	s.mu.RLock()
 	file, exists := s.files[path]
@@ -295,13 +383,20 @@ func (s *CodexFileSource) reconcileFile(path string) {
 	}
 	s.mu.RUnlock()
 
+	if now.Sub(modTime) > codexIdleDrop {
+		if exists {
+			s.removeFile(path)
+		}
+		return
+	}
+
 	switch {
 	case !exists || info.Size() < offset:
 		s.reloadFile(path)
 	case info.Size() > offset:
 		s.updateFile(path)
 	default:
-		s.refreshDerived(path, info.ModTime().UTC())
+		s.refreshDerived(path, modTime)
 	}
 }
 
@@ -313,6 +408,7 @@ func (s *CodexFileSource) refreshDerived(path string, modTime time.Time) {
 		s.mu.Unlock()
 		return
 	}
+	file.modTime = modTime
 	next, present := file.state.session(modTime, time.Now().UTC())
 	changed := !sameCodexSession(file.session, file.present, next, present)
 	file.session = next
@@ -328,10 +424,14 @@ func (s *CodexFileSource) reloadFile(path string) {
 	if state.sessionID == "" {
 		return
 	}
+	modTime := time.Now().UTC()
+	if fi, err := os.Stat(path); err == nil {
+		modTime = fi.ModTime().UTC()
+	}
 	s.mu.Lock()
 	old, existed := s.files[path]
 	changed := !existed || !sameCodexSession(old.session, old.present, session, ok)
-	s.files[path] = &codexTrackedFile{offset: offset, state: state, session: session, present: ok}
+	s.files[path] = &codexTrackedFile{offset: offset, modTime: modTime, state: state, session: session, present: ok}
 	s.mu.Unlock()
 	if changed {
 		s.notifyChange()
@@ -339,32 +439,44 @@ func (s *CodexFileSource) reloadFile(path string) {
 }
 
 func (s *CodexFileSource) updateFile(path string) {
-	info, err := os.Stat(path)
+	s.updateFileFromHandle(path)
+}
+
+// updateFileFromHandle 直接打开句柄读取实时文件大小并从上次偏移量增量解析新增行。
+func (s *CodexFileSource) updateFileFromHandle(path string) {
+	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.removeFile(path)
 		}
 		return
 	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return
+	}
+	modTime := info.ModTime().UTC()
 
 	s.mu.RLock()
 	file, exists := s.files[path]
-	needReload := !exists || info.Size() < file.offset
+	var curOffset int64
+	if exists {
+		curOffset = file.offset
+	}
+	needReload := !exists || info.Size() < curOffset
 	s.mu.RUnlock()
 	if needReload {
+		_ = f.Close()
 		s.reloadFile(path)
 		return
 	}
-	if info.Size() == file.offset {
-		return
-	}
-
-	f, err := os.Open(path)
-	if err != nil {
+	if info.Size() == curOffset {
+		_ = f.Close()
 		return
 	}
 	defer f.Close()
-	if _, err := f.Seek(file.offset, io.SeekStart); err != nil {
+	if _, err := f.Seek(curOffset, io.SeekStart); err != nil {
 		s.reloadFile(path)
 		return
 	}
@@ -395,16 +507,17 @@ func (s *CodexFileSource) updateFile(path string) {
 
 	s.mu.Lock()
 	file, exists = s.files[path]
-	if !exists || info.Size() < file.offset {
+	if !exists || info.Size() < file.offset || file.offset != curOffset {
 		s.mu.Unlock()
 		s.reloadFile(path)
 		return
 	}
 	for _, line := range lines {
-		file.state.applyLine(line, info.ModTime().UTC())
+		file.state.applyLine(line, modTime)
 	}
 	file.offset += advance
-	next, present := file.state.session(info.ModTime().UTC(), time.Now().UTC())
+	file.modTime = modTime
+	next, present := file.state.session(modTime, time.Now().UTC())
 	changed := !sameCodexSession(file.session, file.present, next, present)
 	file.session = next
 	file.present = present

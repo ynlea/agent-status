@@ -17,6 +17,7 @@ import '../widgets/common/skeleton.dart';
 import '../widgets/common/smooth_scroll.dart';
 import '../widgets/mcp/mcp_common_widgets.dart';
 import '../widgets/mcp/mcp_projects_tab.dart';
+import '../widgets/workspace/workspace_master_detail.dart';
 import '../widgets/workspace/workspace_navigation.dart';
 
 /// 合并后的工作区「项目」页面（同时管理 MCP 项目专属服务与项目级技能）：
@@ -181,97 +182,147 @@ class _ProjectsPageState extends ConsumerState<ProjectsPage> {
         : null;
 
     final hPad = qingyaHorizontalPadding(context);
-    // 固定槽位数量，避免 busyHint 显隐导致 ListView.builder 索引偏移并卸载项目列表
-    final sections = <Widget>[
-      QingyaDisconnectBanner(
-        connected: statusConnected,
-        error: mcpState.error ?? skillState.error,
-        connection: conn,
-        onRetry: () => unawaited(_refreshAll(selected)),
-      ),
-      if (busyHint != null)
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          margin: const EdgeInsets.only(bottom: 12),
-          decoration: BoxDecoration(
-            color: c.primarySoft,
-            borderRadius: BorderRadius.circular(QingyaRadius.md),
-          ),
-          child: Row(
-            children: [
-              SizedBox(
-                width: 14,
-                height: 14,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: c.primary,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  busyHint,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w500,
+    final disconnectBanner = QingyaDisconnectBanner(
+      connected: statusConnected,
+      error: mcpState.error ?? skillState.error,
+      connection: conn,
+      onRetry: () => unawaited(_refreshAll(selected)),
+    );
+    final busyBanner = busyHint != null
+        ? Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            margin: const EdgeInsets.only(bottom: 12),
+            decoration: BoxDecoration(
+              color: c.primarySoft,
+              borderRadius: BorderRadius.circular(QingyaRadius.md),
+            ),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
                     color: c.primary,
                   ),
                 ),
-              ),
-            ],
-          ),
-        )
-      else
-        const SizedBox.shrink(),
-      QingyaFadeThroughSwitcher(
-        child: loading
-            ? const KeyedSubtree(
-                key: ValueKey('projects-loading'),
-                child: QingyaListSkeleton(
-                  itemCount: 3,
-                  showMetricsStrip: false,
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    busyHint,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: c.primary,
+                    ),
+                  ),
                 ),
-              )
-            : KeyedSubtree(
-                key: ValueKey(
-                  'projects-content-${selected?.machineId ?? 'none'}',
-                ),
-                child: McpProjectsTab(
-                  state: mcpState,
-                  machine: selected?.toMcpOverviewFallback(),
-                  onCreateProject: () =>
-                      unawaited(_openCreateProject(selected)),
-                ),
-              ),
-      ),
-    ];
-
-    final listContent = ListView.builder(
-      controller: _scrollCtrl,
-      physics: qingyaScrollPhysics(alwaysScrollable: true),
-      cacheExtent: kQingyaScrollCacheExtent,
-      padding: EdgeInsets.fromLTRB(
-        hPad,
-        wide ? 16 : 12,
-        hPad,
-        wide ? 40 : MediaQuery.paddingOf(context).bottom + 32,
-      ),
-      itemCount: sections.length,
-      itemBuilder: (context, index) => sections[index],
-    );
-
-    final scrollBody = wide
-        ? Align(
-            alignment: Alignment.topCenter,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: kQingyaFluidMaxWidth),
-              child: listContent,
+              ],
             ),
           )
-        : QingyaRefreshIndicator(
-            onRefresh: () => _refreshAll(selected),
-            child: listContent,
+        : null;
+
+    final bodyContent = LayoutBuilder(
+      builder: (context, constraints) {
+        final availableContentW =
+            (constraints.maxWidth - hPad * 2).clamp(0.0, kQingyaFluidMaxWidth);
+        final useMasterDetail =
+            wide && availableContentW >= kQingyaMasterDetailMinWidth;
+
+        // 桌面宽屏：主从双栏（左侧项目列表 + 右侧常驻项目配置工作区）
+        if (useMasterDetail) {
+          return Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(
+                maxWidth: kQingyaSettingsSplitMaxWidth,
+              ),
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(hPad, 16, hPad, 20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    disconnectBanner,
+                    if (busyBanner != null) busyBanner,
+                    Expanded(
+                      child: loading
+                          ? const SingleChildScrollView(
+                              child: KeyedSubtree(
+                                key: ValueKey('projects-loading'),
+                                child: QingyaListSkeleton(
+                                  itemCount: 3,
+                                  showMetricsStrip: false,
+                                ),
+                              ),
+                            )
+                          : KeyedSubtree(
+                              key: ValueKey(
+                                'projects-content-${selected?.machineId ?? 'none'}',
+                              ),
+                              child: McpProjectsTab(
+                                state: mcpState,
+                                machine: selected?.toMcpOverviewFallback(),
+                                onCreateProject: () =>
+                                    unawaited(_openCreateProject(selected)),
+                              ),
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           );
+        }
+
+        // 窄屏与移动端：保留纵向卡片流与下拉刷新
+        final sections = <Widget>[
+          disconnectBanner,
+          busyBanner ?? const SizedBox.shrink(),
+          QingyaFadeThroughSwitcher(
+            child: loading
+                ? const KeyedSubtree(
+                    key: ValueKey('projects-loading'),
+                    child: QingyaListSkeleton(
+                      itemCount: 3,
+                      showMetricsStrip: false,
+                    ),
+                  )
+                : KeyedSubtree(
+                    key: ValueKey(
+                      'projects-content-${selected?.machineId ?? 'none'}',
+                    ),
+                    child: McpProjectsTab(
+                      state: mcpState,
+                      machine: selected?.toMcpOverviewFallback(),
+                      onCreateProject: () =>
+                          unawaited(_openCreateProject(selected)),
+                    ),
+                  ),
+          ),
+        ];
+
+        final listContent = ListView.builder(
+          controller: _scrollCtrl,
+          physics: qingyaScrollPhysics(alwaysScrollable: true),
+          cacheExtent: kQingyaScrollCacheExtent,
+          padding: EdgeInsets.fromLTRB(
+            hPad,
+            wide ? 16 : 12,
+            hPad,
+            wide ? 40 : MediaQuery.paddingOf(context).bottom + 32,
+          ),
+          itemCount: sections.length,
+          itemBuilder: (context, index) => sections[index],
+        );
+
+        return wide
+            ? listContent
+            : QingyaRefreshIndicator(
+                onRefresh: () => _refreshAll(selected),
+                child: listContent,
+              );
+      },
+    );
 
     return Scaffold(
       backgroundColor: c.scaffold,
@@ -312,7 +363,7 @@ class _ProjectsPageState extends ConsumerState<ProjectsPage> {
               ),
             ],
           ),
-          Expanded(child: scrollBody),
+          Expanded(child: bodyContent),
         ],
       ),
     );

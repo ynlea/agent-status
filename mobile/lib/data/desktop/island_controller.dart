@@ -66,6 +66,8 @@ class IslandController extends StateNotifier<IslandViewModel> {
         _todayTokens = 0;
         _todayCostUsd = null;
         _todayEvents = 0;
+        _todayMetrics = null;
+        _gardenTodayScore = null;
         _suppressAnnouncements(seedBaseline: true);
         _recompute(previousSessions: const [], nudge: false);
         unawaited(_refreshTodayTokens());
@@ -112,9 +114,13 @@ class IslandController extends StateNotifier<IslandViewModel> {
       if (garden == null) return;
       final nextPot = garden.profile.equippedPot;
       final nextVariety = garden.todaySpecimen?.variety;
-      if (_sproutPot != nextPot || _sproutVariety != nextVariety) {
+      final nextScore = garden.todaySpecimen?.score;
+      if (_sproutPot != nextPot ||
+          _sproutVariety != nextVariety ||
+          (nextScore != null && nextScore != _gardenTodayScore)) {
         _sproutPot = nextPot;
         _sproutVariety = nextVariety;
+        _gardenTodayScore = nextScore;
         _recompute(previousSessions: _lastAllSessions, nudge: false);
       }
     });
@@ -201,6 +207,8 @@ class IslandController extends StateNotifier<IslandViewModel> {
   int? _todayTokens;
   double? _todayCostUsd;
   int _todayEvents = 0;
+  UsageMetrics? _todayMetrics;
+  int? _gardenTodayScore;
   SproutVariety? _sproutVariety;
   SproutPot _sproutPot = SproutPot.terracotta;
   StreamSubscription<DesktopWindowMode>? _modeSub;
@@ -281,6 +289,29 @@ class IslandController extends StateNotifier<IslandViewModel> {
     final snapshot = _ref.read(statusRepositoryProvider);
     final settings = _ref.read(settingsProvider);
     final stats = _liveStats(snapshot);
+    final doneCnt =
+        filtered.where((s) => s.state == SessionState.done).length;
+    final hasAct = filtered.any(
+      (s) =>
+          s.state == SessionState.working ||
+          s.state == SessionState.confirm ||
+          s.state == SessionState.done,
+    );
+    int? resolvedGrowthScore;
+    if (_todayMetrics != null || _gardenTodayScore != null) {
+      final liveScore = _todayMetrics != null
+          ? computeSproutWeightedScore(
+              metrics: _todayMetrics,
+              fallbackTotalTokens: stats.$3,
+              fallbackEvents: _todayEvents,
+              sessionCount: doneCnt,
+              hasActiveActivity: hasAct,
+            )
+          : 0;
+      final gardenScore = _gardenTodayScore ?? 0;
+      resolvedGrowthScore =
+          gardenScore > liveScore ? gardenScore : liveScore;
+    }
     return IslandViewModel.fromSessions(
       filtered,
       phase: phase,
@@ -293,6 +324,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       todayTokens: stats.$3,
       todayCostUsd: _todayCostUsd,
       todayEvents: _todayEvents,
+      todayGrowthScore: resolvedGrowthScore,
       sproutEnabled: settings.islandSproutEnabled,
       sproutVariety: _sproutVariety,
       sproutPot: _sproutPot,
@@ -360,14 +392,18 @@ class IslandController extends StateNotifier<IslandViewModel> {
       final next = summary.metrics.realUsage;
       final nextCost = summary.metrics.estimatedCostUsd;
       final nextEvents = summary.metrics.eventCount;
+      final nextMetrics = summary.metrics;
       if (_todayTokens == next &&
           _todayCostUsd == nextCost &&
-          _todayEvents == nextEvents) {
+          _todayEvents == nextEvents &&
+          _todayMetrics?.outputTokens == nextMetrics.outputTokens &&
+          _todayMetrics?.reasoningTokens == nextMetrics.reasoningTokens) {
         return;
       }
       _todayTokens = next;
       _todayCostUsd = nextCost;
       _todayEvents = nextEvents;
+      _todayMetrics = nextMetrics;
       if (!_disposed && state.enabled) {
         _recompute(previousSessions: _lastAllSessions, nudge: false);
       }
@@ -702,6 +738,7 @@ class IslandController extends StateNotifier<IslandViewModel> {
       todayTokens: vm.todayTokens,
       todayCostUsd: vm.todayCostUsd,
       todayEvents: vm.todayEvents,
+      todayGrowthScore: vm.todayGrowthScore,
       sproutEnabled: vm.sproutEnabled,
       sproutVariety: vm.sproutVariety,
       sproutPot: vm.sproutPot,

@@ -18,9 +18,11 @@ import '../common/dashboard_card.dart';
 import '../common/glass_surface.dart';
 import '../common/local_path_picker.dart';
 import '../common/qingya_form_widgets.dart';
+import '../common/smooth_scroll.dart';
 import '../empty_state.dart';
 import '../skills/skill_detail_drawer.dart';
 import '../skills/skill_import_wizard.dart';
+import '../workspace/workspace_master_detail.dart';
 import '../workspace/workspace_navigation.dart';
 import 'mcp_common_widgets.dart';
 import 'mcp_editors.dart';
@@ -81,9 +83,9 @@ Future<bool> openAndSaveWorkspaceProjectEditor(
   return true;
 }
 
-/// 工作区项目网格视图：
-/// - 主页面展示严格等高的项目摘要卡片网格（名称、标识色、当前设备目录映射、服务与技能计数）
-/// - 点击项目卡片打开右侧项目详情抽屉，集中管理目录映射、专属工具服务与项目级技能
+/// 工作区项目视图：
+/// - 桌面宽屏采用主从双栏（Master-Detail）：左侧精简项目列表，右侧常驻详情区管理目录映射、专属服务与项目级技能
+/// - 窄屏与移动端保持卡片列表与右侧详情抽屉
 class McpProjectsTab extends ConsumerStatefulWidget {
   const McpProjectsTab({
     super.key,
@@ -105,6 +107,8 @@ enum _ProjectQuickFilter { all, mapped }
 class _McpProjectsTabState extends ConsumerState<McpProjectsTab> {
   String _lastHydrateMachineId = '';
   _ProjectQuickFilter _filter = _ProjectQuickFilter.all;
+  String? _selectedProjectId;
+  int _detailTab = 0;
 
   MCPMachineOverviewItem? _activeMachine() {
     if (widget.machine != null) return widget.machine;
@@ -213,47 +217,34 @@ class _McpProjectsTabState extends ConsumerState<McpProjectsTab> {
             .toList()
         : projects;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (!desktopEdit) ...[
-          const McpDesktopOnlyHintCard(
-            compact: true,
-            title: '项目配置请在桌面端操作',
-            subtitle: '手机端可浏览项目列表及绑定的服务与技能；新建项目、映射目录与配置服务请在桌面端操作。',
-          ),
-          const SizedBox(height: 12),
-        ],
-        _ProjectsPulseBar(
-          totalProjects: projects.length,
-          mappedCount: mappedCount,
-          hasActiveMachine: selectedMid.isNotEmpty,
-          totalServices: totalServices,
-          totalSkills: totalSkills,
-          showFilter: showMappedFilter,
-          filter: effectiveFilter,
-          onFilterChanged: (next) => setState(() => _filter = next),
-          trailingAction: (!wide && desktopEdit)
-              ? McpSoftActionButton(
-                  label: '新建项目',
-                  icon: Icons.add_rounded,
-                  primary: true,
-                  compact: true,
-                  onTap: busy
-                      ? null
-                      : () => unawaited(_createProject(targetMachine)),
-                )
-              : null,
-        ),
-        const SizedBox(height: 12),
-        if (projects.isEmpty)
-          DashboardCard(
-            child: EmptyState(
-              compact: true,
-              icon: Icons.folder_open_rounded,
-              title: '暂无工作区项目',
-              subtitle: '选择或填写本机项目目录即可创建项目，统一管理该仓库的专属工具服务与项目级技能。',
-              action: desktopEdit
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final c = context.qingya;
+        final useMasterDetail =
+            wide && constraints.maxWidth >= kQingyaMasterDetailMinWidth;
+
+        final headerBlock = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!desktopEdit) ...[
+              const McpDesktopOnlyHintCard(
+                compact: true,
+                title: '项目配置请在桌面端操作',
+                subtitle: '手机端可浏览项目列表及绑定的服务与技能；新建项目、映射目录与配置服务请在桌面端操作。',
+              ),
+              const SizedBox(height: 12),
+            ],
+            _ProjectsPulseBar(
+              totalProjects: projects.length,
+              mappedCount: mappedCount,
+              hasActiveMachine: selectedMid.isNotEmpty,
+              totalServices: totalServices,
+              totalSkills: totalSkills,
+              showFilter: showMappedFilter,
+              filter: effectiveFilter,
+              onFilterChanged: (next) => setState(() => _filter = next),
+              trailingAction: (!wide && desktopEdit)
                   ? McpSoftActionButton(
                       label: '新建项目',
                       icon: Icons.add_rounded,
@@ -265,22 +256,203 @@ class _McpProjectsTabState extends ConsumerState<McpProjectsTab> {
                     )
                   : null,
             ),
-          )
-        else
-          _ProjectSummaryCardGrid(
-            projects: visibleProjects,
-            projectRoots: projectRoots,
-            hasActiveMachine: selectedMid.isNotEmpty,
-            skillState: skillState,
-            onOpenProject: (p) =>
-                unawaited(_openProjectDetail(p, targetMachine)),
-            onAddProject: (wide &&
-                    desktopEdit &&
-                    effectiveFilter == _ProjectQuickFilter.all)
-                ? () => unawaited(_createProject(targetMachine))
-                : null,
-          ),
-      ],
+            const SizedBox(height: 12),
+          ],
+        );
+
+        Widget buildEmptyProjects() => DashboardCard(
+              child: EmptyState(
+                compact: true,
+                icon: Icons.folder_open_rounded,
+                title: '暂无工作区项目',
+                subtitle: '选择或填写本机项目目录即可创建项目，统一管理该仓库的专属工具服务与项目级技能。',
+                action: desktopEdit
+                    ? McpSoftActionButton(
+                        label: '新建项目',
+                        icon: Icons.add_rounded,
+                        primary: true,
+                        compact: true,
+                        onTap: busy
+                            ? null
+                            : () => unawaited(_createProject(targetMachine)),
+                      )
+                    : null,
+              ),
+            );
+
+        Widget buildFilteredEmpty() => DashboardCard(
+              child: EmptyState(
+                compact: true,
+                icon: Icons.filter_list_off_rounded,
+                title: '当前设备上没有已映射目录的项目',
+                subtitle: '切换查看全部项目，选中项目后可在右侧为当前设备配置本地代码目录。',
+                action: McpSoftActionButton(
+                  label: '查看全部',
+                  icon: Icons.grid_view_rounded,
+                  compact: true,
+                  onTap: () => setState(() => _filter = _ProjectQuickFilter.all),
+                ),
+              ),
+            );
+
+        if (useMasterDetail) {
+          final hasVisible = projects.isNotEmpty && visibleProjects.isNotEmpty;
+          final activeProject = hasVisible
+              ? (visibleProjects
+                      .where((p) => p.id == _selectedProjectId)
+                      .firstOrNull ??
+                  visibleProjects.first)
+              : null;
+
+          Widget buildProjectRailItem(MCPProject project, bool isSelected) {
+            final title =
+                project.name.trim().isNotEmpty ? project.name : project.id;
+            final accent = parseMcpHexColor(project.color) ?? c.done;
+            final mappedPath = (projectRoots[project.id] ?? '').trim();
+            final hasPath = mappedPath.isNotEmpty;
+            final skillCount = skillState.skillsForProject(project.id).length;
+
+            final subtitle = [
+              '${project.upstreams.length} 服务 · $skillCount 技能',
+              if (selectedMid.isNotEmpty && !hasPath) '未映射',
+            ].join(' · ');
+
+            return WorkspaceMasterRailTile(
+              key: ValueKey('project-rail-${project.id}'),
+              selected: isSelected,
+              accentColor: accent,
+              onTap: () {
+                if (isSelected) return;
+                setState(() => _selectedProjectId = project.id);
+              },
+              leading: Container(
+                width: 32,
+                height: 32,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: c.isDark ? 0.16 : 0.11),
+                  borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                  border: Border.all(
+                    color: accent.withValues(alpha: c.isDark ? 0.28 : 0.20),
+                    width: 0.7,
+                  ),
+                ),
+                child: Icon(Icons.folder_rounded, size: 16, color: accent),
+              ),
+              title: title,
+              subtitle: subtitle,
+              trailing: selectedMid.isNotEmpty
+                  ? WorkspaceRailStatusDot(
+                      color: hasPath ? accent : c.border,
+                      filled: hasPath,
+                      tooltip: hasPath ? '已映射：$mappedPath' : '未映射当前设备目录',
+                    )
+                  : null,
+            );
+          }
+
+          final Widget mainContent;
+          if (projects.isEmpty) {
+            mainContent = buildEmptyProjects();
+          } else if (activeProject == null) {
+            mainContent = buildFilteredEmpty();
+          } else {
+            mainContent = WorkspaceMasterDetailShell(
+              railTitle: '工作区项目 (${visibleProjects.length})',
+              railLegend: selectedMid.isNotEmpty
+                  ? Tooltip(
+                      message: '实心点：当前设备已映射目录 · 空心圈：尚未映射',
+                      child: Text(
+                        '目录映射',
+                        style: TextStyle(fontSize: 10.5, color: c.textTertiary),
+                      ),
+                    )
+                  : null,
+              itemCount: visibleProjects.length,
+              itemBuilder: (context, i) => buildProjectRailItem(
+                visibleProjects[i],
+                visibleProjects[i].id == activeProject.id,
+              ),
+              railFooter: (desktopEdit &&
+                      !busy &&
+                      effectiveFilter == _ProjectQuickFilter.all)
+                  ? WorkspaceRailFooterButton(
+                      label: '新建更多项目',
+                      onTap: () => unawaited(_createProject(targetMachine)),
+                    )
+                  : null,
+              detailKey: ValueKey(
+                'project-inline-$selectedMid-${activeProject.id}',
+              ),
+              detail: _ProjectDetailDrawer(
+                key: ValueKey(
+                  'project-detail-pane-$selectedMid-${activeProject.id}',
+                ),
+                embedded: true,
+                initialTab: _detailTab,
+                onTabChanged: (t) => _detailTab = t,
+                onDeleted: () {
+                  if (!mounted) return;
+                  setState(() => _selectedProjectId = null);
+                },
+                projectId: activeProject.id,
+                initialProject: activeProject,
+                fallbackState: widget.state,
+                initialMachine: targetMachine,
+              ),
+            );
+          }
+
+          if (constraints.hasBoundedHeight) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                headerBlock,
+                Expanded(
+                  child: hasVisible
+                      ? mainContent
+                      : SingleChildScrollView(
+                          physics: qingyaScrollPhysics(),
+                          child: mainContent,
+                        ),
+                ),
+              ],
+            );
+          }
+
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              headerBlock,
+              if (hasVisible)
+                SizedBox(height: 600, child: mainContent)
+              else
+                mainContent,
+            ],
+          );
+        }
+
+        // 窄屏与移动端：紧凑卡片流 + 点击打开项目详情抽屉
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            headerBlock,
+            if (projects.isEmpty)
+              buildEmptyProjects()
+            else if (visibleProjects.isEmpty)
+              buildFilteredEmpty()
+            else
+              _ProjectSummaryCardGrid(
+                projects: visibleProjects,
+                projectRoots: projectRoots,
+                hasActiveMachine: selectedMid.isNotEmpty,
+                skillState: skillState,
+                onOpenProject: (p) =>
+                    unawaited(_openProjectDetail(p, targetMachine)),
+              ),
+          ],
+        );
+      },
     );
   }
 }
@@ -407,7 +579,6 @@ class _ProjectSummaryCardGrid extends StatelessWidget {
     required this.hasActiveMachine,
     required this.skillState,
     required this.onOpenProject,
-    this.onAddProject,
   });
 
   final List<MCPProject> projects;
@@ -415,18 +586,14 @@ class _ProjectSummaryCardGrid extends StatelessWidget {
   final bool hasActiveMachine;
   final SkillState skillState;
   final ValueChanged<MCPProject> onOpenProject;
-  final VoidCallback? onAddProject;
 
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
         final maxW = constraints.maxWidth;
-        final cols = maxW >= 1720
-            ? 4
-            : (maxW >= 980 ? 3 : (maxW >= 600 ? 2 : 1));
-        final totalSlots = projects.length + (onAddProject != null ? 1 : 0);
-        final rowCount = (totalSlots + cols - 1) ~/ cols;
+        final cols = maxW >= 600 ? 2 : 1;
+        final rowCount = (projects.length + cols - 1) ~/ cols;
 
         Widget buildCard(MCPProject project, int index) {
           final mappedPath = (projectRoots[project.id] ?? '').trim();
@@ -473,12 +640,6 @@ class _ProjectSummaryCardGrid extends StatelessWidget {
                             final idx = r * cols + col;
                             if (idx < projects.length) {
                               return buildCard(projects[idx], idx);
-                            }
-                            if (idx == projects.length &&
-                                onAddProject != null) {
-                              return _AddProjectGhostCard(
-                                onTap: onAddProject!,
-                              );
                             }
                             return const SizedBox.shrink();
                           }(),
@@ -655,69 +816,28 @@ class _ProjectSummaryCard extends StatelessWidget {
   }
 }
 
-/// 末尾虚线幽灵新建卡：与代理页「添加更多代理」保持 1:1 轻量呼吸节奏。
-class _AddProjectGhostCard extends StatelessWidget {
-  const _AddProjectGhostCard({required this.onTap});
-
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.qingya;
-    return QingyaTapScale(
-      onTap: onTap,
-      pressedScale: 0.985,
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(QingyaRadius.md),
-          hoverColor: c.surfaceSubtle.withValues(alpha: 0.55),
-          onTap: onTap,
-          child: Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(QingyaRadius.md),
-              border: Border.all(
-                color: c.hairline.withValues(alpha: c.isDark ? 0.9 : 1.0),
-                width: 1,
-              ),
-              color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.22 : 0.35),
-            ),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(Icons.add_rounded, size: 20, color: c.textTertiary),
-                const SizedBox(height: 6),
-                Text(
-                  '新建更多项目',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w500,
-                    color: c.textTertiary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 右侧项目详情抽屉：集中管理当前设备目录映射、项目专属工具服务与项目级技能。
+/// 项目详情配置工作区（同时支持桌面端常驻内嵌与移动端侧滑抽屉）：三页签（基础信息 | MCP管理 | SKILL管理）集中管理目录映射、项目专属工具服务与项目级技能。
 class _ProjectDetailDrawer extends ConsumerStatefulWidget {
   const _ProjectDetailDrawer({
+    super.key,
     required this.projectId,
     required this.initialProject,
     required this.fallbackState,
     this.initialMachine,
+    this.embedded = false,
+    this.initialTab = 0,
+    this.onTabChanged,
+    this.onDeleted,
   });
 
   final String projectId;
   final MCPProject initialProject;
   final McpGatewayState fallbackState;
   final MCPMachineOverviewItem? initialMachine;
+  final bool embedded;
+  final int initialTab;
+  final ValueChanged<int>? onTabChanged;
+  final VoidCallback? onDeleted;
 
   @override
   ConsumerState<_ProjectDetailDrawer> createState() =>
@@ -725,7 +845,29 @@ class _ProjectDetailDrawer extends ConsumerStatefulWidget {
 }
 
 class _ProjectDetailDrawerState extends ConsumerState<_ProjectDetailDrawer> {
+  late int _tab;
+  bool _reverseTab = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _tab = widget.initialTab.clamp(0, 2);
+  }
+
+  void _switchTab(int next) {
+    if (next == _tab) return;
+    setState(() {
+      _reverseTab = next < _tab;
+      _tab = next;
+    });
+    widget.onTabChanged?.call(next);
+  }
+
   void _closeDrawer() {
+    if (widget.embedded) {
+      widget.onDeleted?.call();
+      return;
+    }
     final stack = QingyaDrawerStack.maybeOf(context);
     if (stack != null) {
       stack.closeAll();
@@ -998,7 +1140,8 @@ class _ProjectDetailDrawerState extends ConsumerState<_ProjectDetailDrawer> {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final drawerStack = QingyaDrawerStack.maybeOf(context);
-    final showTopHeader = drawerStack == null || drawerStack.depth <= 1;
+    final showTopHeader =
+        !widget.embedded && (drawerStack == null || drawerStack.depth <= 1);
     final desktopEdit = isMcpDesktopEditMode(context);
     final conn = ref.watch(activeConnectionProvider);
     final liveMcpState = ref.watch(mcpGatewayRepositoryProvider);
@@ -1043,6 +1186,699 @@ class _ProjectDetailDrawerState extends ConsumerState<_ProjectDetailDrawer> {
       if (override != null) ...override.localUpstreams,
     ];
 
+    final projectHeroHeader = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          children: [
+            Container(
+              width: 42,
+              height: 42,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: c.isDark ? 0.18 : 0.12),
+                borderRadius: BorderRadius.circular(QingyaRadius.md),
+              ),
+              child: Icon(Icons.folder_rounded, size: 21, color: accent),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    [
+                      '标识 ${project.id}',
+                      if (project.disabledTools.isNotEmpty)
+                        '禁用 ${project.disabledTools.length} 项工具',
+                    ].join(' · '),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: c.textTertiary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (desktopEdit)
+              McpSoftActionButton(
+                label: '编辑项目',
+                icon: Icons.edit_outlined,
+                compact: true,
+                onTap: busy
+                    ? null
+                    : () => unawaited(
+                          openAndSaveWorkspaceProjectEditor(
+                            context,
+                            ref,
+                            initial: project,
+                            machineId: selectedMid,
+                            machineName: targetMachine?.machineName ?? '',
+                          ),
+                        ),
+              ),
+          ],
+        ),
+        if (project.description.isNotEmpty || project.note.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Text(
+            [
+              if (project.description.isNotEmpty) project.description,
+              if (project.note.isNotEmpty) project.note,
+            ].join(' · '),
+            style: TextStyle(
+              fontSize: 12,
+              color: c.textSecondary,
+              height: 1.4,
+            ),
+          ),
+        ],
+      ],
+    );
+
+    Widget buildBasicInfoTab() => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // 1. 当前设备项目目录映射
+            if (targetMachine != null && override != null) ...[
+              Row(
+                children: [
+                  Text(
+                    '项目目录（${targetMachine.machineName}）',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                  const Spacer(),
+                  if (desktopEdit) ...[
+                    if (canPickLocal) ...[
+                      QingyaInlineGhostPill(
+                        label: '浏览选择…',
+                        icon: Icons.folder_open_rounded,
+                        onTap: busy
+                            ? null
+                            : () => unawaited(
+                                  _quickBrowseAndSaveRoot(
+                                    repo,
+                                    override: override,
+                                    project: project,
+                                  ),
+                                ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    QingyaInlineGhostPill(
+                      label: mappedPath.isEmpty ? '填写目录' : '修改目录',
+                      onTap: busy
+                          ? null
+                          : () => unawaited(
+                                _editLocalRoot(
+                                  repo,
+                                  machine: targetMachine,
+                                  override: override,
+                                  project: project,
+                                  currentPath: mappedPath,
+                                  canPickLocalDir: canPickLocal,
+                                ),
+                              ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: c.surfaceSubtle.withValues(
+                    alpha: c.isDark ? 0.45 : 0.68,
+                  ),
+                  borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                  border: Border.all(
+                    color: c.hairline.withValues(alpha: 0.7),
+                    width: 0.8,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      mappedPath.isNotEmpty
+                          ? Icons.folder_open_rounded
+                          : Icons.link_off_rounded,
+                      size: 15,
+                      color: mappedPath.isNotEmpty
+                          ? c.textSecondary
+                          : c.textTertiary,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: mappedPath.isNotEmpty
+                          ? SelectableText(
+                              mappedPath,
+                              style: qingyaMonoStyle(
+                                size: 12,
+                                color: c.textPrimary,
+                                tabular: false,
+                              ),
+                            )
+                          : Text(
+                              '尚未映射当前设备上的代码目录',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: c.textTertiary,
+                              ),
+                            ),
+                    ),
+                    if (mappedPath.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      QingyaInlineGhostPill(
+                        label: '复制',
+                        icon: Icons.copy_rounded,
+                        onTap: () => copyMcpText(context, '项目目录', mappedPath),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+
+            // 2. 项目覆写概览（快捷查看专属服务、项目技能与同步目录）
+            const SizedBox(height: 18),
+            Text(
+              '覆写配置概览',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: c.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                Widget buildSummaryTile({
+                  required IconData icon,
+                  required String label,
+                  required String value,
+                  required String hint,
+                  required VoidCallback onTap,
+                }) {
+                  return Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      onTap: onTap,
+                      borderRadius: BorderRadius.circular(QingyaRadius.sm + 2),
+                      hoverColor: c.surfaceHover.withValues(
+                        alpha: c.isDark ? 0.5 : 0.7,
+                      ),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 13,
+                          vertical: 11,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.surfaceSubtle.withValues(
+                            alpha: c.isDark ? 0.42 : 0.62,
+                          ),
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.sm + 2),
+                          border: Border.all(
+                            color: c.hairline.withValues(alpha: 0.72),
+                            width: 0.8,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 32,
+                              height: 32,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: c.card,
+                                borderRadius:
+                                    BorderRadius.circular(QingyaRadius.sm),
+                                border: Border.all(
+                                  color: c.hairline,
+                                  width: 0.7,
+                                ),
+                              ),
+                              child: Icon(
+                                icon,
+                                size: 16,
+                                color: c.textSecondary,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Text(
+                                        label,
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: c.textPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        value,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: accent,
+                                          fontFeatures: kTabularFigures,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    hint,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 16,
+                              color: c.textTertiary,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }
+
+                final mcpTile = buildSummaryTile(
+                  icon: Icons.hub_outlined,
+                  label: '项目专属服务',
+                  value: '${project.upstreams.length}',
+                  hint: project.upstreams.isEmpty
+                      ? '默认继承全局共享服务，点击前往配置'
+                      : '已配置 ${project.upstreams.length} 项项目级 MCP 服务',
+                  onTap: () => _switchTab(1),
+                );
+                final skillTile = buildSummaryTile(
+                  icon: Icons.auto_awesome_outlined,
+                  label: '项目级技能',
+                  value: '${projectSkills.length}',
+                  hint: projectSkills.isEmpty
+                      ? '从技能库添加或扫描当前仓库目录'
+                      : '已绑定 ${projectSkills.length} 项项目级 SKILL',
+                  onTap: () => _switchTab(2),
+                );
+
+                if (constraints.maxWidth < 520) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      mcpTile,
+                      const SizedBox(height: 8),
+                      skillTile,
+                    ],
+                  );
+                }
+                return Row(
+                  children: [
+                    Expanded(child: mcpTile),
+                    const SizedBox(width: 10),
+                    Expanded(child: skillTile),
+                  ],
+                );
+              },
+            ),
+
+            if (projectSkillDirs.isNotEmpty) ...[
+              const SizedBox(height: 14),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    '已识别技能目录：',
+                    style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                  ),
+                  for (final d in projectSkillDirs.take(4))
+                    Tooltip(
+                      message: [
+                        d.path,
+                        '已同步 ${d.managedCount} · 本地未纳管 ${d.unmanagedCount}',
+                        if (d.agents.isNotEmpty)
+                          '关联代理：${d.agents.map(skillClientDisplayName).join('、')}',
+                      ].join('\n'),
+                      child: McpTagPill(
+                        label: d.shortLabel,
+                        color: c.textSecondary,
+                        background: c.surfaceSubtle,
+                        icon: Icons.folder_outlined,
+                      ),
+                    ),
+                ],
+              ),
+            ],
+
+            // 3. 底部删除操作
+            if (desktopEdit) ...[
+              const SizedBox(height: 24),
+              Divider(height: 1, color: c.divider),
+              const SizedBox(height: 16),
+              Align(
+                alignment: Alignment.centerRight,
+                child: McpSoftActionButton(
+                  label: '删除项目',
+                  icon: Icons.delete_outline_rounded,
+                  danger: true,
+                  compact: true,
+                  onTap: busy
+                      ? null
+                      : () => unawaited(
+                            _confirmDeleteProject(repo, project),
+                          ),
+                ),
+              ),
+            ],
+          ],
+        );
+
+    Widget buildMcpManageTab() => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Text(
+                  '项目专属服务（${project.upstreams.length}）',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: c.textSecondary,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+                const Spacer(),
+                if (desktopEdit)
+                  McpSoftActionButton(
+                    label: '添加专属服务',
+                    icon: Icons.add_rounded,
+                    compact: true,
+                    onTap: busy
+                        ? null
+                        : () => unawaited(
+                              _addService(
+                                repo,
+                                project: project,
+                                globalServices: mcpState.config?.upstreams ??
+                                    const <MCPUpstreamTemplate>[],
+                                localServices: allLocalServices,
+                                machineName:
+                                    targetMachine?.machineName ?? '设备专属',
+                              ),
+                            ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            if (project.upstreams.isEmpty)
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 16,
+                ),
+                decoration: BoxDecoration(
+                  color: c.surfaceSubtle.withValues(
+                    alpha: c.isDark ? 0.38 : 0.58,
+                  ),
+                  borderRadius: BorderRadius.circular(QingyaRadius.md),
+                  border: Border.all(
+                    color: c.hairline.withValues(alpha: 0.7),
+                    width: 0.8,
+                  ),
+                ),
+                child: Text(
+                  '该项目暂无专属工具服务，编码代理在此目录下将使用全局共享服务。',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: c.textTertiary,
+                  ),
+                ),
+              )
+            else
+              WorkspaceResponsiveTileGrid(
+                itemCount: project.upstreams.length,
+                singleColumnPadding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                itemBuilder: (_, i) => _ProjectUpstreamRow(
+                  svc: project.upstreams[i],
+                  desktopEdit: desktopEdit,
+                  busy: busy,
+                  onTap: targetMachine == null
+                      ? null
+                      : () => unawaited(
+                            showMcpServiceDetailSheet(
+                              context,
+                              machineId: targetMachine.machineId,
+                              machineName: targetMachine.machineName,
+                              serviceId: mcpServiceId(
+                                project.id,
+                                project.upstreams[i].id,
+                              ),
+                              upstreamId: project.upstreams[i].id,
+                              isLocalOnly: false,
+                              machineOnline: targetMachine.online,
+                            ),
+                          ),
+                  onEdit: () async {
+                    final edited = await showMcpUpstreamEditorSheet(
+                      context,
+                      initial: project.upstreams[i],
+                      scope: project.id,
+                      sheetTitle:
+                          '编辑项目服务 · ${project.upstreams[i].displayTitle}',
+                    );
+                    if (edited != null) {
+                      await repo.upsertProjectUpstream(
+                        project.id,
+                        edited,
+                      );
+                    }
+                  },
+                  onToggle: (v) => unawaited(
+                    repo.toggleProjectUpstream(
+                      project.id,
+                      project.upstreams[i],
+                      v,
+                    ),
+                  ),
+                  onDelete: () async {
+                    final ok = await showMcpConfirmDialog(
+                      context,
+                      title: '移除项目服务',
+                      message:
+                          '确定从项目「$title」移除服务「${project.upstreams[i].displayTitle}」吗？',
+                    );
+                    if (ok) {
+                      await repo.deleteProjectUpstream(
+                        project.id,
+                        project.upstreams[i].id,
+                      );
+                    }
+                  },
+                ),
+              ),
+          ],
+        );
+
+    Widget buildSkillManageTab() => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '项目级技能（${projectSkills.length}）',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textSecondary,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                    if (projectSkillDirs.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      for (final d in projectSkillDirs.take(2)) ...[
+                        Tooltip(
+                          message: [
+                            d.path,
+                            '已同步 ${d.managedCount} · 本地未纳管 ${d.unmanagedCount}',
+                            if (d.agents.isNotEmpty)
+                              '关联代理：${d.agents.map(skillClientDisplayName).join('、')}',
+                          ].join('\n'),
+                          child: McpTagPill(
+                            label: d.shortLabel,
+                            color: c.textSecondary,
+                            background: c.surfaceSubtle,
+                            icon: Icons.folder_outlined,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                      ],
+                    ],
+                  ],
+                ),
+                if (desktopEdit)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (targetMachine != null &&
+                          targetMachine.online &&
+                          mappedPath.isNotEmpty) ...[
+                        McpSoftActionButton(
+                          label: '扫描项目目录',
+                          icon: Icons.folder_copy_outlined,
+                          compact: true,
+                          onTap: busy
+                              ? null
+                              : () => unawaited(
+                                    showSkillImportWizardDialog(
+                                      context,
+                                      machineId: targetMachine.machineId,
+                                      machineName: targetMachine.machineName,
+                                      projectId: project.id,
+                                      projectName: title,
+                                    ),
+                                  ),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
+                      McpSoftActionButton(
+                        label: '添加技能',
+                        icon: Icons.add_rounded,
+                        compact: true,
+                        onTap: busy
+                            ? null
+                            : () => unawaited(
+                                  _addProjectSkills(
+                                    skillRepo,
+                                    project: project,
+                                    skillState: skillState,
+                                    managedAgents: managedAgents,
+                                    machineId: selectedMid,
+                                  ),
+                                ),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            if (projectSkills.isEmpty)
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 16,
+                ),
+                decoration: BoxDecoration(
+                  color: c.surfaceSubtle.withValues(
+                    alpha: c.isDark ? 0.38 : 0.58,
+                  ),
+                  borderRadius: BorderRadius.circular(QingyaRadius.md),
+                  border: Border.all(
+                    color: c.hairline.withValues(alpha: 0.7),
+                    width: 0.8,
+                  ),
+                ),
+                child: Text(
+                  mappedPath.isNotEmpty
+                      ? '该项目暂无项目级技能，可从技能库勾选添加，或点击「扫描项目目录」导入该项目内的已有技能。'
+                      : '该项目暂无项目级技能，可从技能库勾选添加（映射项目目录后将自动同步到项目内）。',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: c.textTertiary,
+                  ),
+                ),
+              )
+            else
+              WorkspaceResponsiveTileGrid(
+                itemCount: projectSkills.length,
+                singleColumnPadding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                itemBuilder: (_, i) => _ProjectSkillRow(
+                  skill: projectSkills[i],
+                  enabled: skillState.isSkillEnabledInProject(
+                    projectSkills[i],
+                    project.id,
+                    machineId: selectedMid,
+                  ),
+                  enabledClients: skillState.enabledClientsForSkill(
+                    projectSkills[i].id,
+                    machineId: selectedMid,
+                    scope: kSkillScopeProject,
+                    projectId: project.id,
+                    managedOnly: selectedMid.isNotEmpty,
+                  ),
+                  desktopEdit: desktopEdit,
+                  busy: busy,
+                  onTap: () => unawaited(
+                    showSkillDetailPanel(
+                      context,
+                      skill: projectSkills[i],
+                      machineId: selectedMid,
+                    ),
+                  ),
+                  onToggle: (v) => unawaited(
+                    _toggleProjectSkill(
+                      skillRepo,
+                      skillState: skillState,
+                      project: project,
+                      skill: projectSkills[i],
+                      enabled: v,
+                      managedAgents: managedAgents,
+                    ),
+                  ),
+                  onRemove: () => unawaited(
+                    _removeProjectSkill(
+                      skillRepo,
+                      skillState: skillState,
+                      project: project,
+                      skill: projectSkills[i],
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+
     return Material(
       color: Colors.transparent,
       child: Column(
@@ -1077,525 +1913,57 @@ class _ProjectDetailDrawerState extends ConsumerState<_ProjectDetailDrawer> {
             ),
             Divider(height: 1, color: c.divider),
           ],
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              widget.embedded ? 22 : 20,
+              widget.embedded ? 16 : 14,
+              widget.embedded ? 22 : 20,
+              12,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                projectHeroHeader,
+                const SizedBox(height: 12),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: SegmentedToggle<int>(
+                    compact: true,
+                    value: _tab,
+                    options: [
+                      const (0, '基础信息'),
+                      (1, 'MCP管理 (${project.upstreams.length})'),
+                      (2, 'SKILL管理 (${projectSkills.length})'),
+                    ],
+                    onChanged: _switchTab,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: c.divider),
           Expanded(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // 1. 项目头部
-                  Row(
-                    children: [
-                      Container(
-                        width: 42,
-                        height: 42,
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color:
-                              accent.withValues(alpha: c.isDark ? 0.18 : 0.12),
-                          borderRadius: BorderRadius.circular(QingyaRadius.md),
-                        ),
-                        child:
-                            Icon(Icons.folder_rounded, size: 21, color: accent),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              title,
-                              style: TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w700,
-                                color: c.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              [
-                                '标识 ${project.id}',
-                                if (project.disabledTools.isNotEmpty)
-                                  '禁用 ${project.disabledTools.length} 项工具',
-                              ].join(' · '),
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: c.textTertiary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (desktopEdit)
-                        McpSoftActionButton(
-                          label: '编辑项目',
-                          icon: Icons.edit_outlined,
-                          compact: true,
-                          onTap: busy
-                              ? null
-                              : () => unawaited(
-                                    openAndSaveWorkspaceProjectEditor(
-                                      context,
-                                      ref,
-                                      initial: project,
-                                      machineId: selectedMid,
-                                      machineName:
-                                          targetMachine?.machineName ?? '',
-                                    ),
-                                  ),
-                        ),
-                    ],
+            child: QingyaScrollHost(
+              builder: (context, scrollCtrl) => SingleChildScrollView(
+                controller: scrollCtrl,
+                physics: qingyaScrollPhysics(),
+                padding: EdgeInsets.fromLTRB(
+                  widget.embedded ? 22 : 20,
+                  16,
+                  widget.embedded ? 22 : 20,
+                  24,
+                ),
+                child: QingyaSharedAxisSwitcher(
+                  reverse: _reverseTab,
+                  child: KeyedSubtree(
+                    key: ValueKey('project-detail-tab-$_tab'),
+                    child: switch (_tab) {
+                      1 => buildMcpManageTab(),
+                      2 => buildSkillManageTab(),
+                      _ => buildBasicInfoTab(),
+                    },
                   ),
-                  if (project.description.isNotEmpty ||
-                      project.note.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    Text(
-                      [
-                        if (project.description.isNotEmpty) project.description,
-                        if (project.note.isNotEmpty) project.note,
-                      ].join(' · '),
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: c.textSecondary,
-                        height: 1.4,
-                      ),
-                    ),
-                  ],
-
-                  // 2. 当前设备项目目录映射
-                  if (targetMachine != null && override != null) ...[
-                    const SizedBox(height: 18),
-                    Row(
-                      children: [
-                        Text(
-                          '项目目录（${targetMachine.machineName}）',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: c.textSecondary,
-                          ),
-                        ),
-                        const Spacer(),
-                        if (desktopEdit) ...[
-                          if (canPickLocal) ...[
-                            QingyaInlineGhostPill(
-                              label: '浏览选择…',
-                              icon: Icons.folder_open_rounded,
-                              onTap: busy
-                                  ? null
-                                  : () => unawaited(
-                                        _quickBrowseAndSaveRoot(
-                                          repo,
-                                          override: override,
-                                          project: project,
-                                        ),
-                                      ),
-                            ),
-                            const SizedBox(width: 6),
-                          ],
-                          QingyaInlineGhostPill(
-                            label: mappedPath.isEmpty ? '填写目录' : '修改目录',
-                            onTap: busy
-                                ? null
-                                : () => unawaited(
-                                      _editLocalRoot(
-                                        repo,
-                                        machine: targetMachine,
-                                        override: override,
-                                        project: project,
-                                        currentPath: mappedPath,
-                                        canPickLocalDir: canPickLocal,
-                                      ),
-                                    ),
-                          ),
-                        ],
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: c.surfaceSubtle.withValues(
-                          alpha: c.isDark ? 0.45 : 0.68,
-                        ),
-                        borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                        border: Border.all(
-                          color: c.hairline.withValues(alpha: 0.7),
-                          width: 0.8,
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            mappedPath.isNotEmpty
-                                ? Icons.folder_open_rounded
-                                : Icons.link_off_rounded,
-                            size: 15,
-                            color: mappedPath.isNotEmpty
-                                ? c.textSecondary
-                                : c.textTertiary,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: mappedPath.isNotEmpty
-                                ? SelectableText(
-                                    mappedPath,
-                                    style: qingyaMonoStyle(
-                                      size: 12,
-                                      color: c.textPrimary,
-                                      tabular: false,
-                                    ),
-                                  )
-                                : Text(
-                                    '尚未映射当前设备上的代码目录',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: c.textTertiary,
-                                    ),
-                                  ),
-                          ),
-                          if (mappedPath.isNotEmpty) ...[
-                            const SizedBox(width: 8),
-                            QingyaInlineGhostPill(
-                              label: '复制',
-                              icon: Icons.copy_rounded,
-                              onTap: () =>
-                                  copyMcpText(context, '项目目录', mappedPath),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-
-                  // 3. 项目专属服务
-                  const SizedBox(height: 22),
-                  Row(
-                    children: [
-                      Text(
-                        '项目专属服务（${project.upstreams.length}）',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textSecondary,
-                          fontFeatures: kTabularFigures,
-                        ),
-                      ),
-                      const Spacer(),
-                      if (desktopEdit)
-                        McpSoftActionButton(
-                          label: '添加专属服务',
-                          icon: Icons.add_rounded,
-                          compact: true,
-                          onTap: busy
-                              ? null
-                              : () => unawaited(
-                                    _addService(
-                                      repo,
-                                      project: project,
-                                      globalServices: mcpState.config?.upstreams ??
-                                          const <MCPUpstreamTemplate>[],
-                                      localServices: allLocalServices,
-                                      machineName:
-                                          targetMachine?.machineName ?? '设备专属',
-                                    ),
-                                  ),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: c.surfaceSubtle.withValues(
-                        alpha: c.isDark ? 0.38 : 0.58,
-                      ),
-                      borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                      border: Border.all(
-                        color: c.hairline.withValues(alpha: 0.7),
-                        width: 0.8,
-                      ),
-                    ),
-                    child: project.upstreams.isEmpty
-                        ? Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 10),
-                            child: Text(
-                              '该项目暂无专属工具服务，编码代理在此目录下将使用全局共享服务。',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: c.textTertiary,
-                              ),
-                            ),
-                          )
-                        : Column(
-                            children: [
-                              for (var i = 0;
-                                  i < project.upstreams.length;
-                                  i++) ...[
-                                if (i > 0) Divider(height: 1, color: c.divider),
-                                _ProjectUpstreamRow(
-                                  svc: project.upstreams[i],
-                                  desktopEdit: desktopEdit,
-                                  busy: busy,
-                                  onTap: targetMachine == null
-                                      ? null
-                                      : () => unawaited(
-                                            showMcpServiceDetailSheet(
-                                              context,
-                                              machineId:
-                                                  targetMachine.machineId,
-                                              machineName:
-                                                  targetMachine.machineName,
-                                              serviceId: mcpServiceId(
-                                                project.id,
-                                                project.upstreams[i].id,
-                                              ),
-                                              upstreamId:
-                                                  project.upstreams[i].id,
-                                              isLocalOnly: false,
-                                              machineOnline:
-                                                  targetMachine.online,
-                                            ),
-                                          ),
-                                  onEdit: () async {
-                                    final edited =
-                                        await showMcpUpstreamEditorSheet(
-                                      context,
-                                      initial: project.upstreams[i],
-                                      scope: project.id,
-                                      sheetTitle:
-                                          '编辑项目服务 · ${project.upstreams[i].displayTitle}',
-                                    );
-                                    if (edited != null) {
-                                      await repo.upsertProjectUpstream(
-                                        project.id,
-                                        edited,
-                                      );
-                                    }
-                                  },
-                                  onToggle: (v) => unawaited(
-                                    repo.toggleProjectUpstream(
-                                      project.id,
-                                      project.upstreams[i],
-                                      v,
-                                    ),
-                                  ),
-                                  onDelete: () async {
-                                    final ok = await showMcpConfirmDialog(
-                                      context,
-                                      title: '移除项目服务',
-                                      message:
-                                          '确定从项目「$title」移除服务「${project.upstreams[i].displayTitle}」吗？',
-                                    );
-                                    if (ok) {
-                                      await repo.deleteProjectUpstream(
-                                        project.id,
-                                        project.upstreams[i].id,
-                                      );
-                                    }
-                                  },
-                                ),
-                              ],
-                            ],
-                          ),
-                  ),
-
-                  // 4. 项目级技能
-                  const SizedBox(height: 22),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            '项目级技能（${projectSkills.length}）',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: c.textSecondary,
-                              fontFeatures: kTabularFigures,
-                            ),
-                          ),
-                          if (projectSkillDirs.isNotEmpty) ...[
-                            const SizedBox(width: 8),
-                            for (final d in projectSkillDirs.take(2)) ...[
-                              Tooltip(
-                                message: [
-                                  d.path,
-                                  '已同步 ${d.managedCount} · 本地未纳管 ${d.unmanagedCount}',
-                                  if (d.agents.isNotEmpty)
-                                    '关联代理：${d.agents.map(skillClientDisplayName).join('、')}',
-                                ].join('\n'),
-                                child: McpTagPill(
-                                  label: d.shortLabel,
-                                  color: c.textSecondary,
-                                  background: c.surfaceSubtle,
-                                  icon: Icons.folder_outlined,
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                            ],
-                          ],
-                        ],
-                      ),
-                      if (desktopEdit)
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (targetMachine != null &&
-                                targetMachine.online &&
-                                mappedPath.isNotEmpty) ...[
-                              McpSoftActionButton(
-                                label: '扫描项目目录',
-                                icon: Icons.folder_copy_outlined,
-                                compact: true,
-                                onTap: busy
-                                    ? null
-                                    : () => unawaited(
-                                          showSkillImportWizardDialog(
-                                            context,
-                                            machineId: targetMachine.machineId,
-                                            machineName:
-                                                targetMachine.machineName,
-                                            projectId: project.id,
-                                            projectName: title,
-                                          ),
-                                        ),
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            McpSoftActionButton(
-                              label: '添加技能',
-                              icon: Icons.add_rounded,
-                              compact: true,
-                              onTap: busy
-                                  ? null
-                                  : () => unawaited(
-                                        _addProjectSkills(
-                                          skillRepo,
-                                          project: project,
-                                          skillState: skillState,
-                                          managedAgents: managedAgents,
-                                          machineId: selectedMid,
-                                        ),
-                                      ),
-                            ),
-                          ],
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: c.surfaceSubtle.withValues(
-                        alpha: c.isDark ? 0.38 : 0.58,
-                      ),
-                      borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                      border: Border.all(
-                        color: c.hairline.withValues(alpha: 0.7),
-                        width: 0.8,
-                      ),
-                    ),
-                    child: projectSkills.isEmpty
-                        ? Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 10),
-                            child: Text(
-                              mappedPath.isNotEmpty
-                                  ? '该项目暂无项目级技能，可从技能库勾选添加，或点击「扫描项目目录」导入该项目内的已有技能。'
-                                  : '该项目暂无项目级技能，可从技能库勾选添加（映射项目目录后将自动同步到项目内）。',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: c.textTertiary,
-                              ),
-                            ),
-                          )
-                        : Column(
-                            children: [
-                              for (var i = 0; i < projectSkills.length; i++) ...[
-                                if (i > 0) Divider(height: 1, color: c.divider),
-                                _ProjectSkillRow(
-                                  skill: projectSkills[i],
-                                  enabled: skillState.isSkillEnabledInProject(
-                                    projectSkills[i],
-                                    project.id,
-                                    machineId: selectedMid,
-                                  ),
-                                  enabledClients:
-                                      skillState.enabledClientsForSkill(
-                                    projectSkills[i].id,
-                                    machineId: selectedMid,
-                                    scope: kSkillScopeProject,
-                                    projectId: project.id,
-                                    managedOnly: selectedMid.isNotEmpty,
-                                  ),
-                                  desktopEdit: desktopEdit,
-                                  busy: busy,
-                                  onTap: () => unawaited(
-                                    showSkillDetailPanel(
-                                      context,
-                                      skill: projectSkills[i],
-                                      machineId: selectedMid,
-                                    ),
-                                  ),
-                                  onToggle: (v) => unawaited(
-                                    _toggleProjectSkill(
-                                      skillRepo,
-                                      skillState: skillState,
-                                      project: project,
-                                      skill: projectSkills[i],
-                                      enabled: v,
-                                      managedAgents: managedAgents,
-                                    ),
-                                  ),
-                                  onRemove: () => unawaited(
-                                    _removeProjectSkill(
-                                      skillRepo,
-                                      skillState: skillState,
-                                      project: project,
-                                      skill: projectSkills[i],
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                  ),
-
-                  // 5. 底部删除操作
-                  if (desktopEdit) ...[
-                    const SizedBox(height: 24),
-                    Divider(height: 1, color: c.divider),
-                    const SizedBox(height: 16),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: McpSoftActionButton(
-                        label: '删除项目',
-                        icon: Icons.delete_outline_rounded,
-                        danger: true,
-                        compact: true,
-                        onTap: busy
-                            ? null
-                            : () => unawaited(
-                                  _confirmDeleteProject(repo, project),
-                                ),
-                      ),
-                    ),
-                  ],
-                ],
+                ),
               ),
             ),
           ),

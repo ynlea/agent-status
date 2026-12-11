@@ -555,12 +555,14 @@ class SegmentedToggle<T> extends StatefulWidget {
     required this.value,
     required this.options,
     required this.onChanged,
+    this.onChangedWithOrigin,
     this.compact = false,
   });
 
   final T value;
   final List<(T, String)> options;
   final ValueChanged<T> onChanged;
+  final void Function(T value, Offset? globalOrigin)? onChangedWithOrigin;
   final bool compact;
 
   @override
@@ -713,7 +715,18 @@ class _SegmentedToggleState<T> extends State<SegmentedToggle<T>> {
                     final key = widget.options[i].$1;
                     if (key != widget.value) {
                       qingyaHapticSelection();
-                      widget.onChanged(key);
+                      if (widget.onChangedWithOrigin != null) {
+                        final itemBox = _itemKeys[i]
+                            .currentContext
+                            ?.findRenderObject() as RenderBox?;
+                        final origin = (itemBox != null && itemBox.hasSize)
+                            ? itemBox
+                                .localToGlobal(itemBox.size.center(Offset.zero))
+                            : null;
+                        widget.onChangedWithOrigin!(key, origin);
+                      } else {
+                        widget.onChanged(key);
+                      }
                     }
                   },
                   child: Container(

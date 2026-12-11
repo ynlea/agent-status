@@ -54,7 +54,12 @@ class SessionsPage extends ConsumerStatefulWidget {
   ConsumerState<SessionsPage> createState() => _SessionsPageState();
 }
 
-class _SessionsPageState extends ConsumerState<SessionsPage> {
+class _SessionsPageState extends ConsumerState<SessionsPage>
+    with WidgetsBindingObserver {
+  static const Duration _liveWorkingPollInterval = Duration(seconds: 5);
+  static const Duration _liveCalmPollInterval = Duration(seconds: 20);
+  static const Duration _todayFallbackMinInterval = Duration(seconds: 15);
+
   final _scrollCtrl = QingyaScrollController();
   final _searchCtrl = TextEditingController();
   final _searchFocus = FocusNode();
@@ -68,16 +73,153 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
   _SessionViewMode _viewMode = _SessionViewMode.flow;
   SessionFlowTargetMode _flowTargetMode = SessionFlowTargetMode.model;
 
+  ProviderSubscription<UsageUpdateSignal>? _usageSignalSub;
+  ProviderSubscription<int>? _historyTriggerSub;
+  ProviderSubscription<ActiveConnection>? _connSub;
+  Timer? _livePollTimer;
+  Duration? _livePollPeriod;
+  int _livePollTick = 0;
+  DateTime? _lastTodaySilentAt;
+  bool _branchVisible = false;
+  bool _appForeground = true;
+  bool _hasLiveSessions = false;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _searchFocus.addListener(_handleSearchFocusChanged);
+    _usageSignalSub = ref.listenManual<UsageUpdateSignal>(
+      usageUpdateSignalProvider,
+      (prev, next) {
+        if (next.seq != prev?.seq && next.seq > 0) {
+          _onRealtimeUsageSignal();
+        }
+      },
+    );
+    _historyTriggerSub = ref.listenManual<int>(
+      statusRepositoryProvider.select((s) => s.historyTriggerSeq),
+      (prev, next) {
+        if (next != prev && next > 0) {
+          _onRealtimeUsageSignal();
+        }
+      },
+    );
+    _connSub = ref.listenManual<ActiveConnection>(
+      activeConnectionProvider,
+      (prev, next) {
+        if (prev?.endpointKey != next.endpointKey) {
+          _syncLiveTelemetryTimer(forceImmediate: next.canRequestApi);
+        }
+      },
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       unawaited(
         ref.read(sessionHistoryRepositoryProvider.notifier).ensureLoaded(),
       );
+      _syncLiveTelemetryTimer();
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final visible = ShellBranchScope.isVisibleOf(context);
+    if (_branchVisible != visible) {
+      final becameVisible = visible && !_branchVisible;
+      _branchVisible = visible;
+      _syncLiveTelemetryTimer(forceImmediate: becameVisible);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final nextFg = state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.inactive;
+    if (_appForeground == nextFg) return;
+    _appForeground = nextFg;
+    _syncLiveTelemetryTimer(forceImmediate: nextFg && _branchVisible);
+  }
+
+  bool get _canRunLiveTelemetry {
+    if (!mounted || !_branchVisible || !_appForeground) return false;
+    return ref.read(activeConnectionProvider).canRequestApi;
+  }
+
+  void _onRealtimeUsageSignal() {
+    if (!_canRunLiveTelemetry) return;
+    ref
+        .read(sessionHistoryRepositoryProvider.notifier)
+        .scheduleLiveMetricsRefresh();
+    _maybeRefreshTodayFallback();
+  }
+
+  void _maybeRefreshTodayFallback({bool force = false}) {
+    if (!_canRunLiveTelemetry) return;
+    final now = DateTime.now();
+    if (!force &&
+        _lastTodaySilentAt != null &&
+        now.difference(_lastTodaySilentAt!) < _todayFallbackMinInterval) {
+      return;
+    }
+    _lastTodaySilentAt = now;
+    unawaited(
+      ref.read(todayOverviewUsageProvider.notifier).refresh(silent: true),
+    );
+  }
+
+  void _syncLiveTelemetryTimer({bool forceImmediate = false}) {
+    if (!_canRunLiveTelemetry) {
+      _livePollTimer?.cancel();
+      _livePollTimer = null;
+      _livePollPeriod = null;
+      return;
+    }
+    final desired = _hasLiveSessions
+        ? _liveWorkingPollInterval
+        : _liveCalmPollInterval;
+    if (_livePollTimer == null || _livePollPeriod != desired) {
+      _livePollTimer?.cancel();
+      _livePollPeriod = desired;
+      _livePollTick = 0;
+      _livePollTimer = Timer.periodic(desired, (_) => _onLivePollTick());
+    }
+    if (forceImmediate) {
+      unawaited(
+        ref.read(sessionHistoryRepositoryProvider.notifier).refreshLiveMetrics(),
+      );
+      _maybeRefreshTodayFallback();
+    }
+  }
+
+  void _onLivePollTick() {
+    if (!_canRunLiveTelemetry) {
+      _livePollTimer?.cancel();
+      _livePollTimer = null;
+      _livePollPeriod = null;
+      return;
+    }
+    _livePollTick++;
+    unawaited(
+      ref.read(sessionHistoryRepositoryProvider.notifier).refreshLiveMetrics(),
+    );
+    // 每 3 个工作轮询周期（约 15 秒）或静息周期同步一次状态快照与今日兜底指标。
+    if (!_hasLiveSessions || _livePollTick % 3 == 0) {
+      unawaited(ref.read(statusRepositoryProvider.notifier).softRefresh());
+      _maybeRefreshTodayFallback();
+    }
+  }
+
+  Future<void> _refreshAllLive() async {
+    await Future.wait([
+      ref.read(statusRepositoryProvider.notifier).refresh(),
+      ref
+          .read(sessionHistoryRepositoryProvider.notifier)
+          .refreshLiveMetrics(force: true),
+      ref.read(todayOverviewUsageProvider.notifier).refresh(silent: true),
+      ref.read(quotaRepositoryProvider.notifier).refresh(silent: true),
+    ]);
   }
 
   void _handleSearchFocusChanged() {
@@ -110,6 +252,12 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
 
   @override
   void dispose() {
+    _livePollTimer?.cancel();
+    _livePollTimer = null;
+    _usageSignalSub?.close();
+    _historyTriggerSub?.close();
+    _connSub?.close();
+    WidgetsBinding.instance.removeObserver(this);
     _scrollCtrl.dispose();
     _searchFocus.removeListener(_handleSearchFocusChanged);
     _searchFocus.dispose();
@@ -342,6 +490,12 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
     );
     final machines = status.machines;
     final machineMap = {for (final m in machines) m.machineId: m.machineName};
+    final liveHistoryItems = hist.effectiveLiveItems;
+    final liveHistoryByKey = <String, SessionHistoryItem>{};
+    for (final item in liveHistoryItems) {
+      final k = '${item.machineId}|${item.agent}|${item.sessionId}';
+      liveHistoryByKey.putIfAbsent(k, () => item);
+    }
 
     final childCountByParent = <String, int>{};
     for (final s in status.sessions) {
@@ -353,7 +507,16 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
 
     final roots = status.sessions.where((s) => s.isRoot).map((s) {
       final name = machineMap[s.machineId];
-      return name == null ? s : s.copyWith(machineName: name);
+      final key = '${s.machineId}|${s.agent}|${s.sessionId}';
+      final liveTokens = liveHistoryByKey[key]?.metrics.realUsage ?? 0;
+      final mergedUsage =
+          liveTokens > (s.realUsage ?? 0) ? liveTokens : s.realUsage;
+      return (name == null && mergedUsage == s.realUsage)
+          ? s
+          : s.copyWith(
+              machineName: name ?? s.machineName,
+              realUsage: mergedUsage,
+            );
     }).toList();
 
     final confirmTotal =
@@ -361,6 +524,13 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
     final workingTotal =
         roots.where((s) => s.state == SessionState.working).length;
     final doneTotal = roots.where((s) => s.state == SessionState.done).length;
+    final nextHasLiveSessions = workingTotal > 0 || confirmTotal > 0;
+    if (_hasLiveSessions != nextHasLiveSessions) {
+      _hasLiveSessions = nextHasLiveSessions;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _syncLiveTelemetryTimer();
+      });
+    }
     final activeTotal = confirmTotal + workingTotal + doneTotal;
     final activeUsageTotal = roots
         .where((s) => s.state.isActive)
@@ -474,6 +644,13 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
             .clamp(0.0, kQingyaFluidMaxWidth);
         final canRenderFlow = wide && contentWidth >= 740;
         final useFlowView = canRenderFlow && _viewMode == _SessionViewMode.flow;
+        // 扣减顶部脉搏栏与上下留白后，将剩余可视高度透传给流向舞台，让其在大屏上自然满屏居中。
+        final topReserve = listPadding.top +
+            (wide && showControls ? 44.0 : 0.0) +
+            listPadding.bottom;
+        final flowAvailableHeight = constraints.hasBoundedHeight
+            ? (constraints.maxHeight - topReserve).clamp(320.0, 1400.0)
+            : null;
         final cols = qingyaGridColumns(
           contentWidth,
           minCardWidth: 330,
@@ -488,13 +665,101 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                 sessions: filtered,
                 machines: machines,
                 childCountByParent: childCountByParent,
-                historyItems: hist.items,
+                historyItems: liveHistoryItems,
                 targetMode: _flowTargetMode,
                 todayMetrics: todayMetrics,
                 quotas: quotaState.quotas,
                 connected: status.connected,
               )
             : null;
+
+        final isInitialLoading = status.loading &&
+            status.sessions.isEmpty &&
+            status.machines.isEmpty;
+
+        // 桌面宽屏活跃流向态采用「一屏锁定舞台」：中枢永远居中不动，左右两栏各自独立轻滚。
+        if (!isInitialLoading &&
+            filtered.isNotEmpty &&
+            useFlowView &&
+            flowVm != null &&
+            constraints.hasBoundedHeight) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: EdgeInsets.fromLTRB(
+                  listPadding.left,
+                  listPadding.top,
+                  listPadding.right,
+                  0,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    QingyaDisconnectBanner(
+                      connected: status.connected,
+                      error: status.error,
+                      connection: ref.watch(activeConnectionProvider),
+                      onRetry: () => unawaited(
+                        ref.read(statusRepositoryProvider.notifier).refresh(),
+                      ),
+                    ),
+                    if (wide && showControls) ...[
+                      _SessionsPulseBar(
+                        activeTotal: activeTotal,
+                        confirmTotal: confirmTotal,
+                        workingTotal: workingTotal,
+                        doneTotal: doneTotal,
+                        visibleCount: filtered.length,
+                        activeUsageTotal: activeUsageTotal,
+                        activeMachineCount: activeMachineCount,
+                        hasAnyFilter: hasAnyFilter,
+                        canRenderFlow: canRenderFlow,
+                        viewMode: _viewMode,
+                        targetMode: _flowTargetMode,
+                        onViewModeChanged: (next) =>
+                            setState(() => _viewMode = next),
+                        onTargetModeChanged: (next) =>
+                            setState(() => _flowTargetMode = next),
+                        onResetFilters: () {
+                          _searchCtrl.clear();
+                          _searchFocus.unfocus();
+                          setState(() {
+                            _query = '';
+                            _searchExpanded = false;
+                            _statusFilter = _SessionStatusFilter.all;
+                            _agentFilter = '';
+                            _machineFilter = '';
+                            _includeIdle = false;
+                            _sort = _SessionSort.updated;
+                          });
+                        },
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    listPadding.left,
+                    0,
+                    listPadding.right,
+                    12,
+                  ),
+                  child: SessionLiveFlowPanel(
+                    viewModel: flowVm,
+                    targetMode: _flowTargetMode,
+                    availableHeight: flowAvailableHeight,
+                    sproutEnabled: sproutEnabled,
+                    onSelectSession: _openSession,
+                  ),
+                ),
+              ),
+            ],
+          );
+        }
 
         return CustomScrollView(
           controller: _scrollCtrl,
@@ -639,6 +904,7 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                         SessionLiveFlowPanel(
                           viewModel: flowVm,
                           targetMode: _flowTargetMode,
+                          availableHeight: flowAvailableHeight,
                           sproutEnabled: sproutEnabled,
                           onSelectSession: _openSession,
                         ),
@@ -771,12 +1037,13 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                   listPadding.left,
                   0,
                   listPadding.right,
-                  listPadding.bottom,
+                  wide ? 16 : listPadding.bottom,
                 ),
                 sliver: SliverToBoxAdapter(
                   child: SessionLiveFlowPanel(
                     viewModel: flowVm,
                     targetMode: _flowTargetMode,
+                    availableHeight: flowAvailableHeight,
                     sproutEnabled: sproutEnabled,
                     onSelectSession: _openSession,
                   ),
@@ -868,8 +1135,7 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
             ),
           )
         : QingyaRefreshIndicator(
-            onRefresh: () =>
-                ref.read(statusRepositoryProvider.notifier).refresh(),
+            onRefresh: _refreshAllLive,
             child: listContent,
           );
 
@@ -922,9 +1188,7 @@ class _SessionsPageState extends ConsumerState<SessionsPage> {
                   icon: Icons.refresh_rounded,
                   tooltip: '刷新',
                   loading: status.loading,
-                  onTap: () => unawaited(
-                    ref.read(statusRepositoryProvider.notifier).refresh(),
-                  ),
+                  onTap: () => unawaited(_refreshAllLive()),
                 ),
             ],
             bottom: (wide && !inlineStatusInHeader && showControls)

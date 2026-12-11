@@ -17,6 +17,7 @@ import 'data/repo/status_repository.dart';
 import 'domain/models.dart';
 import 'theme/qingya_motion.dart';
 import 'theme/qingya_theme.dart';
+import 'theme/qingya_theme_reveal.dart';
 import 'ui/desktop/desktop_host.dart';
 import 'ui/pages/agents_page.dart';
 import 'ui/pages/devices_page.dart';
@@ -323,16 +324,42 @@ class _SettingsRefresh extends ChangeNotifier {
   final Ref ref;
 }
 
-class QingyaApp extends ConsumerWidget {
+class QingyaApp extends ConsumerStatefulWidget {
   const QingyaApp({super.key, this.theme, this.darkTheme});
 
   final ThemeData? theme;
   final ThemeData? darkTheme;
 
-  void _openSession(WidgetRef ref, Session session) {
+  @override
+  ConsumerState<QingyaApp> createState() => _QingyaAppState();
+}
+
+class _QingyaAppState extends ConsumerState<QingyaApp> {
+  final QingyaThemeRevealController _themeRevealController =
+      QingyaThemeRevealController();
+  Brightness _lastPlatformBrightness = Brightness.light;
+  bool _lastReducedMotion = false;
+  bool _revealInteractionActive = false;
+
+  void _handleThemeRevealChanged(bool active) {
+    if (_revealInteractionActive == active) return;
+    _revealInteractionActive = active;
+    if (active) {
+      UiInteractionGate.instance.beginInteraction();
+    } else {
+      UiInteractionGate.instance.endInteraction();
+    }
+  }
+
+  @override
+  void dispose() {
+    _handleThemeRevealChanged(false);
+    super.dispose();
+  }
+
+  void _openSession(Session session) {
     unawaited(
       _openSessionByIds(
-        ref,
         machineId: session.machineId,
         agent: session.agent,
         sessionId: session.sessionId,
@@ -340,8 +367,7 @@ class QingyaApp extends ConsumerWidget {
     );
   }
 
-  Future<void> _openSessionByIds(
-    WidgetRef ref, {
+  Future<void> _openSessionByIds({
     required String machineId,
     required String agent,
     required String sessionId,
@@ -357,8 +383,61 @@ class QingyaApp extends ConsumerWidget {
     router.push(path);
   }
 
+  Brightness _resolveBrightness(
+    AppThemeMode mode,
+    Brightness platformBrightness,
+  ) {
+    return switch (mode) {
+      AppThemeMode.light => Brightness.light,
+      AppThemeMode.dark => Brightness.dark,
+      AppThemeMode.system => platformBrightness,
+    };
+  }
+
+  void _toggleTheme({Offset? origin}) {
+    final cur = ref.read(settingsProvider);
+    final currentBrightness =
+        _resolveBrightness(cur.themeMode, _lastPlatformBrightness);
+    final next = currentBrightness == Brightness.dark
+        ? AppThemeMode.light
+        : AppThemeMode.dark;
+    _setThemeMode(next, origin: origin);
+  }
+
+  void _setThemeMode(AppThemeMode next, {Offset? origin}) {
+    final cur = ref.read(settingsProvider);
+    if (cur.themeMode == next) return;
+
+    final currentBrightness =
+        _resolveBrightness(cur.themeMode, _lastPlatformBrightness);
+    final nextBrightness = _resolveBrightness(next, _lastPlatformBrightness);
+
+    void commit() {
+      final latest = ref.read(settingsProvider);
+      if (latest.themeMode == next) return;
+      unawaited(
+        ref.read(settingsProvider.notifier).save(
+              latest.copyWith(themeMode: next),
+            ),
+      );
+    }
+
+    // 实际呈现明暗未变（如系统浅色下从「跟随系统」切为「浅色」）时直接保存即可。
+    if (currentBrightness == nextBrightness) {
+      commit();
+      return;
+    }
+
+    final reduced = _lastReducedMotion || cur.reducedMotion;
+    _themeRevealController.trigger(
+      origin: origin,
+      reducedMotion: reduced,
+      onSwitchTheme: commit,
+    );
+  }
+
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final router = ref.watch(routerProvider);
     final themeMode = ref.watch(
       settingsProvider.select((s) => s.themeMode),
@@ -369,81 +448,102 @@ class QingyaApp extends ConsumerWidget {
     final reducedMotionPref = ref.watch(
       settingsProvider.select((s) => s.reducedMotion),
     );
-    return MaterialApp.router(
-      title: '轻芽',
-      scaffoldMessengerKey: rootScaffoldMessengerKey,
-      debugShowCheckedModeBanner: false,
-      scrollBehavior: const QingyaScrollBehavior(),
-      theme: theme ?? QingyaTheme.light(preset: colorPreset),
-      darkTheme: darkTheme ?? QingyaTheme.dark(preset: colorPreset),
-      themeMode: switch (themeMode) {
-        AppThemeMode.system => ThemeMode.system,
-        AppThemeMode.light => ThemeMode.light,
-        AppThemeMode.dark => ThemeMode.dark,
-      },
-      routerConfig: router,
-      builder: (context, child) {
-        final mq = MediaQuery.of(context);
-        final effectiveReduced = mq.disableAnimations || reducedMotionPref;
-        final scale = mq.textScaler.scale(14) / 14.0;
-        final clamped = scale.clamp(0.9, 1.25);
-        final isDark = Theme.of(context).brightness == Brightness.dark;
-        final overlayStyle = SystemUiOverlayStyle(
-          statusBarColor: Colors.transparent,
-          statusBarIconBrightness:
-              isDark ? Brightness.light : Brightness.dark,
-          statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
-          systemNavigationBarColor: Colors.transparent,
-          systemNavigationBarDividerColor: Colors.transparent,
-          systemNavigationBarIconBrightness:
-              isDark ? Brightness.light : Brightness.dark,
-          systemNavigationBarContrastEnforced: false,
-        );
-        final content = QingyaMotionScope(
-          reducedMotion: effectiveReduced,
-          child: AnnotatedRegion<SystemUiOverlayStyle>(
-            value: overlayStyle,
-            child: _MobileNotificationHost(
-              onOpenSessionByIds: (machineId, agent, sessionId) => unawaited(
-                _openSessionByIds(
-                  ref,
-                  machineId: machineId,
-                  agent: agent,
-                  sessionId: sessionId,
-                ),
-              ),
-              child: DesktopHost(
-                onOpenSession: (session) => _openSession(ref, session),
-                onOpenSessionByIds: (machineId, agent, sessionId) => unawaited(
-                  _openSessionByIds(
-                    ref,
-                    machineId: machineId,
-                    agent: agent,
-                    sessionId: sessionId,
+    return QingyaThemeRevealHost(
+      controller: _themeRevealController,
+      onRevealingChanged: _handleThemeRevealChanged,
+      builder: (context, isRevealing) {
+        final systemDisableAnimations =
+            MediaQuery.maybeDisableAnimationsOf(context) ??
+                WidgetsBinding.instance.platformDispatcher
+                    .accessibilityFeatures.disableAnimations;
+        final instantThemeSwitch =
+            isRevealing || reducedMotionPref || systemDisableAnimations;
+        return MaterialApp.router(
+          title: '轻芽',
+          scaffoldMessengerKey: rootScaffoldMessengerKey,
+          debugShowCheckedModeBanner: false,
+          scrollBehavior: const QingyaScrollBehavior(),
+          theme: widget.theme ?? QingyaTheme.light(preset: colorPreset),
+          darkTheme: widget.darkTheme ?? QingyaTheme.dark(preset: colorPreset),
+          themeAnimationDuration:
+              instantThemeSwitch ? Duration.zero : kThemeAnimationDuration,
+          themeMode: switch (themeMode) {
+            AppThemeMode.system => ThemeMode.system,
+            AppThemeMode.light => ThemeMode.light,
+            AppThemeMode.dark => ThemeMode.dark,
+          },
+          routerConfig: router,
+          builder: (context, child) {
+            final mq = MediaQuery.of(context);
+            final effectiveReduced = mq.disableAnimations || reducedMotionPref;
+            _lastPlatformBrightness = mq.platformBrightness;
+            _lastReducedMotion = effectiveReduced;
+            final scale = mq.textScaler.scale(14) / 14.0;
+            final clamped = scale.clamp(0.9, 1.25);
+            final isDark = Theme.of(context).brightness == Brightness.dark;
+            final overlayStyle = SystemUiOverlayStyle(
+              statusBarColor: Colors.transparent,
+              statusBarIconBrightness:
+                  isDark ? Brightness.light : Brightness.dark,
+              statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
+              systemNavigationBarColor: Colors.transparent,
+              systemNavigationBarDividerColor: Colors.transparent,
+              systemNavigationBarIconBrightness:
+                  isDark ? Brightness.light : Brightness.dark,
+              systemNavigationBarContrastEnforced: false,
+            );
+            final content = QingyaMotionScope(
+              reducedMotion: effectiveReduced,
+              child: QingyaThemeToggleScope(
+                onToggle: _toggleTheme,
+                onSetThemeMode: _setThemeMode,
+                child: AnnotatedRegion<SystemUiOverlayStyle>(
+                  value: overlayStyle,
+                  child: _MobileNotificationHost(
+                    onOpenSessionByIds: (machineId, agent, sessionId) =>
+                        unawaited(
+                      _openSessionByIds(
+                        machineId: machineId,
+                        agent: agent,
+                        sessionId: sessionId,
+                      ),
+                    ),
+                    child: DesktopHost(
+                      onOpenSession: _openSession,
+                      onOpenSessionByIds: (machineId, agent, sessionId) =>
+                          unawaited(
+                        _openSessionByIds(
+                          machineId: machineId,
+                          agent: agent,
+                          sessionId: sessionId,
+                        ),
+                      ),
+                      child: NotificationListener<ScrollNotification>(
+                        onNotification: (notification) {
+                          UiInteractionGate.instance
+                              .onScrollNotification(notification);
+                          return false;
+                        },
+                        child: child ?? const SizedBox.shrink(),
+                      ),
+                    ),
                   ),
                 ),
-                child: NotificationListener<ScrollNotification>(
-                  onNotification: (notification) {
-                    UiInteractionGate.instance
-                        .onScrollNotification(notification);
-                    return false;
-                  },
-                  child: child ?? const SizedBox.shrink(),
-                ),
               ),
-            ),
-          ),
-        );
-        final needsMqOverride =
-            clamped != scale || effectiveReduced != mq.disableAnimations;
-        if (!needsMqOverride) return content;
-        return MediaQuery(
-          data: mq.copyWith(
-            textScaler:
-                clamped == scale ? mq.textScaler : TextScaler.linear(clamped),
-            disableAnimations: effectiveReduced,
-          ),
-          child: content,
+            );
+            final needsMqOverride =
+                clamped != scale || effectiveReduced != mq.disableAnimations;
+            if (!needsMqOverride) return content;
+            return MediaQuery(
+              data: mq.copyWith(
+                textScaler: clamped == scale
+                    ? mq.textScaler
+                    : TextScaler.linear(clamped),
+                disableAnimations: effectiveReduced,
+              ),
+              child: content,
+            );
+          },
         );
       },
     );
@@ -642,13 +742,65 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
           excluding: !visible,
           child: ExcludeSemantics(
             excluding: !visible,
-            child: _FrozenConstraints(
+            child: _FrozenTheme(
               frozen: !visible,
-              child: child,
+              child: _FrozenConstraints(
+                frozen: !visible,
+                child: child,
+              ),
             ),
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 隐藏期间冻结 Theme 传播：配合 [Offstage] 使用，切换深浅主题时仅重建当前可见页签，
+/// 后台隐藏页签切回前台时再同步最新 Theme，消除一次性重建十余个隐藏页的卡顿。
+class _FrozenTheme extends StatefulWidget {
+  const _FrozenTheme({
+    required this.frozen,
+    required this.child,
+  });
+
+  final bool frozen;
+  final Widget child;
+
+  @override
+  State<_FrozenTheme> createState() => _FrozenThemeState();
+}
+
+class _FrozenThemeState extends State<_FrozenTheme> {
+  ThemeData? _frozenTheme;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!widget.frozen || _frozenTheme == null) {
+      _frozenTheme = Theme.of(context);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _FrozenTheme oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.frozen && !widget.frozen) {
+      _frozenTheme = Theme.of(context);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.frozen
+        ? (_frozenTheme ?? Theme.of(context))
+        : Theme.of(context);
+    if (!widget.frozen) {
+      _frozenTheme = theme;
+    }
+    return Theme(
+      data: theme,
+      child: widget.child,
     );
   }
 }

@@ -829,7 +829,7 @@ class RestClient {
     );
   }
 
-  /// 抽取今日满 260 分后的随机花朵（含 10 抽典藏保底推进）。
+  /// 抽取今日花朵（150 / 500 / 1200 分每日最多 3 抽，含 15 抽典藏保底推进）。
   Future<SproutDrawResult> drawTodaySprout() async {
     final tzMin = DateTime.now().timeZoneOffset.inMinutes;
     final uri = _u('/api/v1/sprout/draw').replace(

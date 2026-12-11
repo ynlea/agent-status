@@ -4,6 +4,7 @@ import 'package:animations/animations.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../domain/models.dart';
 import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 
@@ -95,6 +96,37 @@ class QingyaSidebarScope extends InheritedWidget {
   bool updateShouldNotify(covariant QingyaSidebarScope oldWidget) {
     return collapsed != oldWidget.collapsed;
   }
+}
+
+/// 全局深浅主题快捷切换回调：可传入按钮全局中心坐标作为圆形揭露动画圆心。
+typedef QingyaThemeToggleCallback = void Function({Offset? origin});
+
+/// 指定目标主题模式的切换回调：支持携带触发源坐标播放圆形揭露过渡。
+typedef QingyaThemeModeChangeCallback = void Function(
+  AppThemeMode mode, {
+  Offset? origin,
+});
+
+/// 全局深浅主题快捷切换作用域：由 [QingyaApp] 在应用根部注入，
+/// 供桌面端顶栏最右侧按钮、设置页分段切换条及快捷面板统一触发圆形揭露主题切换。
+class QingyaThemeToggleScope extends InheritedWidget {
+  const QingyaThemeToggleScope({
+    super.key,
+    required this.onToggle,
+    this.onSetThemeMode,
+    required super.child,
+  });
+
+  final QingyaThemeToggleCallback onToggle;
+  final QingyaThemeModeChangeCallback? onSetThemeMode;
+
+  static QingyaThemeToggleScope? maybeOf(BuildContext context) {
+    return context
+        .dependOnInheritedWidgetOfExactType<QingyaThemeToggleScope>();
+  }
+
+  @override
+  bool updateShouldNotify(covariant QingyaThemeToggleScope oldWidget) => false;
 }
 
 /// 主导航分支可见状态作用域：由壳层分支容器注入，隐藏页签借此暂停 Riverpod 订阅与后台重排。

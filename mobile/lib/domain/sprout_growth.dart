@@ -1,5 +1,94 @@
 import 'models.dart';
 
+/// 单自然日最多可抽取花朵次数。
+const int kSproutMaxDailyDraws = 3;
+
+/// 单日解锁第 1 / 2 / 3 次抽花对应的成长分阈值（150 / 500 / 1200）。
+const List<int> kSproutDrawThresholds = [150, 500, 1200];
+
+/// 按当日成长分计算已解锁的抽花次数（0..3）。
+int sproutUnlockedDrawsFromScore(int score) {
+  var unlocked = 0;
+  for (final th in kSproutDrawThresholds) {
+    if (score >= th) unlocked++;
+  }
+  return unlocked;
+}
+
+/// 返回第 1 / 2 / 3 次抽花对应的门槛分。
+int sproutThresholdForSlot(int slot) {
+  if (slot <= 1) return kSproutDrawThresholds.first;
+  if (slot >= kSproutDrawThresholds.length) return kSproutDrawThresholds.last;
+  return kSproutDrawThresholds[slot - 1];
+}
+
+/// 返回尚未解锁的下一档抽花门槛分（已满 3 抽返回 0）。
+int sproutNextDrawThreshold(int score) {
+  for (final th in kSproutDrawThresholds) {
+    if (score < th) return th;
+  }
+  return 0;
+}
+
+/// 返回第 1 / 2 / 3 次抽花对应的稀有与传说权重倍率（1.0x / 1.2x / 1.5x）。
+double sproutDrawBonusMultiplier(int slot) {
+  if (slot >= 3) return 1.5;
+  if (slot == 2) return 1.2;
+  return 1.0;
+}
+
+/// 按等效产出加权计算单日成长分（与后端 computeSproutScore 完全一致）：
+/// - 输出与推理每满 10,000 +1 分
+/// - 新输入与缓存写入每满 200,000 +1 分
+/// - 缓存命中每满 5,000,000 +1 分（大幅降权）
+/// - 每 2 次调用 +1 分，每个主会话 +8 分；有任意活跃保底 1 分
+int computeSproutWeightedScore({
+  UsageMetrics? metrics,
+  int? fallbackTotalTokens,
+  int fallbackEvents = 0,
+  int sessionCount = 0,
+  bool hasActiveActivity = false,
+}) {
+  final safeSessions = sessionCount < 0 ? 0 : sessionCount;
+  if (metrics != null) {
+    final inTok = metrics.inputTokens < 0 ? 0 : metrics.inputTokens;
+    final outTok = metrics.outputTokens < 0 ? 0 : metrics.outputTokens;
+    final reasonTok = metrics.reasoningTokens < 0 ? 0 : metrics.reasoningTokens;
+    final cwTok = metrics.cacheWriteTokens < 0 ? 0 : metrics.cacheWriteTokens;
+    final chTok = metrics.cacheHitTokens < 0 ? 0 : metrics.cacheHitTokens;
+    final events = metrics.eventCount > fallbackEvents
+        ? metrics.eventCount
+        : (fallbackEvents < 0 ? 0 : fallbackEvents);
+    final raw = (outTok + reasonTok) ~/ 10000 +
+        (inTok + cwTok) ~/ 200000 +
+        chTok ~/ 5000000 +
+        events ~/ 2 +
+        safeSessions * 8;
+    if (raw > 0) return raw;
+    if (inTok > 0 ||
+        outTok > 0 ||
+        reasonTok > 0 ||
+        cwTok > 0 ||
+        chTok > 0 ||
+        events > 0 ||
+        safeSessions > 0 ||
+        hasActiveActivity) {
+      return 1;
+    }
+    return 0;
+  }
+
+  final safeTokens = (fallbackTotalTokens ?? 0) < 0 ? 0 : (fallbackTotalTokens ?? 0);
+  final safeEvents = fallbackEvents < 0 ? 0 : fallbackEvents;
+  // 缺少拆分明细时（如仅拿到总用量估算）按温和折算系数估算等效产出。
+  final raw = safeTokens ~/ 400000 + safeEvents ~/ 2 + safeSessions * 8;
+  if (raw > 0) return raw;
+  if (safeTokens > 0 || safeEvents > 0 || safeSessions > 0 || hasActiveActivity) {
+    return 1;
+  }
+  return 0;
+}
+
 /// 轻芽灵动岛每日成长阶段（按当日任务产出自动进阶，次日零点自然开启新一株）。
 enum SproutStage {
   /// 休眠种：今日尚无活跃产出
@@ -51,8 +140,8 @@ enum SproutStage {
   int? get nextThreshold => switch (this) {
         SproutStage.seed => 1,
         SproutStage.germinate => 25,
-        SproutStage.sprout => 100,
-        SproutStage.flourish => 260,
+        SproutStage.sprout => 75,
+        SproutStage.flourish => 150,
         SproutStage.bloom => null,
       };
 
@@ -60,13 +149,13 @@ enum SproutStage {
         SproutStage.seed => 0,
         SproutStage.germinate => 1,
         SproutStage.sprout => 25,
-        SproutStage.flourish => 100,
-        SproutStage.bloom => 260,
+        SproutStage.flourish => 75,
+        SproutStage.bloom => 150,
       };
 
   static SproutStage fromScore(int score) {
-    if (score >= 260) return SproutStage.bloom;
-    if (score >= 100) return SproutStage.flourish;
+    if (score >= 150) return SproutStage.bloom;
+    if (score >= 75) return SproutStage.flourish;
     if (score >= 25) return SproutStage.sprout;
     if (score >= 1) return SproutStage.germinate;
     return SproutStage.seed;
@@ -150,7 +239,7 @@ enum SproutVariety {
       };
 
   String get conditionZh => switch (this) {
-        SproutVariety.sunny => '每日满 260 分抽花可出 · 常规品种',
+        SproutVariety.sunny => '每日满 150 分抽花可出 · 常规品种',
         SproutVariety.dew => '每日抽花可出 · 清晨活跃概率微升',
         SproutVariety.moonlight => '每日抽花可出 · 深夜专注概率微升',
         SproutVariety.sakura => '每日抽花可出 · 多轮顺滑完结概率微升',
@@ -160,8 +249,8 @@ enum SproutVariety {
         SproutVariety.amber => '每日抽花可出 · 深度推理概率微升',
         SproutVariety.lotus => '每日抽花可出 · 单项目深耕概率微升',
         SproutVariety.wisteria => '每日抽花可出 · 连续活跃概率微升',
-        SproutVariety.golden => '每日抽花传说掉落 · 10 抽典藏保底优先补齐未解锁传说',
-        SproutVariety.aurora => '每日抽花传说掉落 · 10 抽典藏保底优先补齐未解锁传说',
+        SproutVariety.golden => '每日抽花传说掉落 · 15 抽典藏保底优先补齐未解锁传说',
+        SproutVariety.aurora => '每日抽花传说掉落 · 15 抽典藏保底优先补齐未解锁传说',
       };
 
   String get poemZh => switch (this) {
@@ -403,6 +492,8 @@ class SproutGrowthState {
     required int doneCount,
     int? todayTokens,
     int todayEvents = 0,
+    UsageMetrics? todayMetrics,
+    int? scoreOverride,
     SproutVariety? variety,
     SproutPot equippedPot = SproutPot.terracotta,
   }) {
@@ -416,20 +507,25 @@ class SproutGrowthState {
                     ? SproutMood.done
                     : SproutMood.idle;
 
-    final safeTokens = (todayTokens ?? 0) < 0 ? 0 : (todayTokens ?? 0);
-    final safeEvents = todayEvents < 0 ? 0 : todayEvents;
-    final activeBoost =
-        (workingCount > 0 || confirmCount > 0 || doneCount > 0) ? 1 : 0;
+    final safeTokens = todayMetrics != null
+        ? (todayMetrics.realUsage < 0 ? 0 : todayMetrics.realUsage)
+        : ((todayTokens ?? 0) < 0 ? 0 : (todayTokens ?? 0));
+    final safeEvents = todayMetrics != null
+        ? (todayMetrics.eventCount > todayEvents
+            ? todayMetrics.eventCount
+            : (todayEvents < 0 ? 0 : todayEvents))
+        : (todayEvents < 0 ? 0 : todayEvents);
+    final hasActive = workingCount > 0 || confirmCount > 0 || doneCount > 0;
 
-    // 成长分规则（每日自然开启新株，历史成果归档进轻芽温室）：
-    // - 每 200k 真实用量记 1 分（52M 即可单独达满级）
-    // - 每次有效调用记 1 分（260 次调用亦可满级）
-    // - 当日每个已完成根会话额外 +8 分，只要开始工作至少 1 分（破土）
-    final tokenPoints = safeTokens ~/ 200000;
-    final donePoints = doneCount * 8;
-    final rawScore = tokenPoints + safeEvents + donePoints;
-    final score =
-        rawScore > 0 ? rawScore : ((safeTokens > 0 || activeBoost > 0) ? 1 : 0);
+    final score = scoreOverride != null && scoreOverride >= 0
+        ? scoreOverride
+        : computeSproutWeightedScore(
+            metrics: todayMetrics,
+            fallbackTotalTokens: safeTokens,
+            fallbackEvents: safeEvents,
+            sessionCount: doneCount,
+            hasActiveActivity: hasActive,
+          );
 
     final stage = SproutStage.fromScore(score);
     final next = stage.nextThreshold;
@@ -472,9 +568,9 @@ class SproutGrowthState {
     final previewScore = switch (stage) {
       SproutStage.seed => 0,
       SproutStage.germinate => 12,
-      SproutStage.sprout => 62,
-      SproutStage.flourish => 180,
-      SproutStage.bloom => 320,
+      SproutStage.sprout => 48,
+      SproutStage.flourish => 112,
+      SproutStage.bloom => 220,
     };
     final next = stage.nextThreshold;
     final progress = next == null
@@ -531,7 +627,7 @@ String sproutWhisperText(
       '今天缓存命中率 ${(cacheHitRate * 100).round()}%，省下了不少力气。',
     if (streak >= 3) '已经连续活跃 $streak 天了，温室里的绿意越来越茂盛。',
     if (!growth.isMaxStage && growth.score > 0)
-      '距离今天绽放还差 ${260 - growth.score} 分，慢慢推进就好。',
+      '距离今天绽放还差 ${150 - growth.score} 分，慢慢推进就好。',
     '点进轻芽温室，可以翻看过去开出的每一株标本。',
   ];
   if (pool.isEmpty) {

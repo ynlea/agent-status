@@ -47,7 +47,7 @@ var (
 		"golden":    "鎏金繁花",
 		"aurora":    "极光星兰",
 	}
-	// 每日抽花基础权重（常规约 21%，进阶约 33%，稀有约 40%，双传说典藏约 5.4% + 10 抽硬保底）。
+	// 每日抽花基础权重（常规约 21%，进阶约 33%，稀有约 40%，双传说典藏约 5.4% + 15 抽硬保底）。
 	sproutLotteryBaseWeights = map[string]int{
 		"sunny":     220,
 		"dew":       115,
@@ -63,10 +63,142 @@ var (
 		"aurora":    28,
 	}
 	sproutLegendaryOrder = []string{"golden", "aurora"}
+	sproutDrawThresholds = []int64{
+		apitypes.SproutDrawThreshold1,
+		apitypes.SproutDrawThreshold2,
+		apitypes.SproutDrawThreshold3,
+	}
 )
 
 func isLegendarySproutVariety(id string) bool {
 	return id == "golden" || id == "aurora"
+}
+
+func sproutVarietyRarityRank(id string) int {
+	switch id {
+	case "golden", "aurora":
+		return 3
+	case "twin", "cloud", "frost", "amber", "lotus", "wisteria":
+		return 2
+	case "dew", "moonlight", "sakura":
+		return 1
+	case "sunny":
+		return 0
+	default:
+		return -1
+	}
+}
+
+func isRareOrLegendarySproutVariety(id string) bool {
+	return sproutVarietyRarityRank(id) >= 2
+}
+
+func sproutDrawBonusMultiplier(slot int) float64 {
+	switch {
+	case slot >= 3:
+		return 1.5
+	case slot == 2:
+		return 1.2
+	default:
+		return 1.0
+	}
+}
+
+func sproutUnlockedDrawsFromScore(score int64) int {
+	unlocked := 0
+	for _, th := range sproutDrawThresholds {
+		if score >= th {
+			unlocked++
+		}
+	}
+	return unlocked
+}
+
+func sproutThresholdForSlot(slot int) int64 {
+	if slot <= 1 {
+		return sproutDrawThresholds[0]
+	}
+	if slot >= len(sproutDrawThresholds) {
+		return sproutDrawThresholds[len(sproutDrawThresholds)-1]
+	}
+	return sproutDrawThresholds[slot-1]
+}
+
+func sproutNextDrawThreshold(score int64) int64 {
+	for _, th := range sproutDrawThresholds {
+		if score < th {
+			return th
+		}
+	}
+	return 0
+}
+
+func normalizeDayDraws(raw []apitypes.SproutDayDraw) []apitypes.SproutDayDraw {
+	if len(raw) == 0 {
+		return nil
+	}
+	filtered := make([]apitypes.SproutDayDraw, 0, len(raw))
+	for _, d := range raw {
+		if !isKnownSproutVariety(d.Variety) {
+			continue
+		}
+		filtered = append(filtered, d)
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		si, sj := filtered[i].Slot, filtered[j].Slot
+		if si <= 0 {
+			si = i + 1
+		}
+		if sj <= 0 {
+			sj = j + 1
+		}
+		if si != sj {
+			return si < sj
+		}
+		return filtered[i].DrawnAt < filtered[j].DrawnAt
+	})
+	out := make([]apitypes.SproutDayDraw, 0, minInt(len(filtered), apitypes.SproutMaxDailyDraws))
+	usedSlots := make(map[int]bool, apitypes.SproutMaxDailyDraws)
+	for _, d := range filtered {
+		slot := d.Slot
+		if slot < 1 || slot > apitypes.SproutMaxDailyDraws || usedSlots[slot] {
+			slot = 0
+			for candidate := 1; candidate <= apitypes.SproutMaxDailyDraws; candidate++ {
+				if !usedSlots[candidate] {
+					slot = candidate
+					break
+				}
+			}
+		}
+		if slot == 0 {
+			break
+		}
+		usedSlots[slot] = true
+		d.Slot = slot
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Slot < out[j].Slot })
+	return out
+}
+
+// pickPrimaryDayDraw 选出当日主展示标本：最高稀有度优先，同级取最新一抽。
+func pickPrimaryDayDraw(draws []apitypes.SproutDayDraw) (apitypes.SproutDayDraw, bool) {
+	if len(draws) == 0 {
+		return apitypes.SproutDayDraw{}, false
+	}
+	best := draws[0]
+	bestRank := sproutVarietyRarityRank(best.Variety)
+	for _, d := range draws[1:] {
+		r := sproutVarietyRarityRank(d.Variety)
+		if r > bestRank || (r == bestRank && d.Slot >= best.Slot) {
+			best = d
+			bestRank = r
+		}
+	}
+	return best, true
 }
 
 type sproutPotSpec struct {
@@ -182,9 +314,9 @@ func (d *sproutDayRaw) addHourBucket(
 
 func sproutStageFromScore(score int64) string {
 	switch {
-	case score >= 260:
+	case score >= apitypes.SproutDrawThreshold1:
 		return "bloom"
-	case score >= 100:
+	case score >= 75:
 		return "flourish"
 	case score >= 25:
 		return "sprout"
@@ -195,9 +327,29 @@ func sproutStageFromScore(score int64) string {
 	}
 }
 
-func computeSproutScore(realUsage, eventCount int64, sessionCount int) int64 {
-	if realUsage < 0 {
-		realUsage = 0
+// computeSproutScore 按等效产出加权计算单日成长分：
+// - 输出与推理每满 10,000 记 1 分
+// - 新输入与缓存写入每满 200,000 记 1 分
+// - 缓存命中每满 5,000,000 记 1 分（大幅降权避免大上下文刷屏虚高）
+// - 有效调用每 2 次记 1 分，主会话每个记 8 分；有任意活跃保底 1 分
+func computeSproutScore(
+	inputTokens, outputTokens, reasoningTokens, cacheWriteTokens, cacheHitTokens, eventCount int64,
+	sessionCount int,
+) int64 {
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
+	if reasoningTokens < 0 {
+		reasoningTokens = 0
+	}
+	if cacheWriteTokens < 0 {
+		cacheWriteTokens = 0
+	}
+	if cacheHitTokens < 0 {
+		cacheHitTokens = 0
 	}
 	if eventCount < 0 {
 		eventCount = 0
@@ -205,11 +357,16 @@ func computeSproutScore(realUsage, eventCount int64, sessionCount int) int64 {
 	if sessionCount < 0 {
 		sessionCount = 0
 	}
-	raw := realUsage/200000 + eventCount + int64(sessionCount)*8
+	raw := (outputTokens+reasoningTokens)/10000 +
+		(inputTokens+cacheWriteTokens)/200000 +
+		cacheHitTokens/5000000 +
+		eventCount/2 +
+		int64(sessionCount)*8
 	if raw > 0 {
 		return raw
 	}
-	if realUsage > 0 || eventCount > 0 || sessionCount > 0 {
+	if inputTokens > 0 || outputTokens > 0 || reasoningTokens > 0 ||
+		cacheWriteTokens > 0 || cacheHitTokens > 0 || eventCount > 0 || sessionCount > 0 {
 		return 1
 	}
 	return 0
@@ -361,13 +518,15 @@ func pickPityLegendary(seed uint64, unlocked map[string]bool) string {
 	return sproutLegendaryOrder[int(seed%uint64(len(sproutLegendaryOrder)))]
 }
 
-// drawSproutVariety 执行带 10 抽双传说硬保底、未解锁加权与近 2 次防连重的抽花算法。
+// drawSproutVariety 执行带 15 抽双传说硬保底、档位稀有加成（1.0x/1.2x/1.5x）、未解锁加权、近 2 抽防连重与同日防重的抽花算法。
 func drawSproutVariety(
 	seed uint64,
 	pityCount int,
 	unlocked map[string]bool,
 	recent []string,
+	sameDayUsed []string,
 	affinityTraits []string,
+	drawSlot int,
 ) (variety string, isPity bool) {
 	if pityCount+1 >= apitypes.SproutLotteryPityTarget {
 		return pickPityLegendary(seed, unlocked), true
@@ -377,46 +536,72 @@ func drawSproutVariety(
 	for _, t := range affinityTraits {
 		affinitySet[t] = true
 	}
-	recentSet := make(map[string]bool, len(recent))
+	blockedSet := make(map[string]bool, len(recent)+len(sameDayUsed))
 	for _, r := range recent {
 		if r != "" && !isLegendarySproutVariety(r) {
-			recentSet[r] = true
+			blockedSet[r] = true
+		}
+	}
+	for _, s := range sameDayUsed {
+		if s != "" && !isLegendarySproutVariety(s) {
+			blockedSet[s] = true
 		}
 	}
 
-	weights := make([]int, len(sproutVarietyDisplayOrder))
-	totalWeight := 0
-	for i, id := range sproutVarietyDisplayOrder {
-		w := sproutLotteryBaseWeights[id]
-		if isLegendarySproutVariety(id) {
-			// 第 8、9 抽软保底温和抬升双传说概率，第 10 抽在上方 100% 硬保底优先补齐未解锁传说。
-			switch pityCount {
-			case 7:
-				w = 65
-			case 8:
-				w = 125
+	bonusPct := 100
+	switch {
+	case drawSlot >= 3:
+		bonusPct = 150
+	case drawSlot == 2:
+		bonusPct = 120
+	}
+
+	buildWeights := func(ignoreBlocked bool) ([]int, int) {
+		weights := make([]int, len(sproutVarietyDisplayOrder))
+		totalWeight := 0
+		for i, id := range sproutVarietyDisplayOrder {
+			w := sproutLotteryBaseWeights[id]
+			if isLegendarySproutVariety(id) {
+				// 第 13、14 抽软保底温和抬升双传说概率，第 15 抽在上方 100% 硬保底优先补齐未解锁传说。
+				switch pityCount {
+				case apitypes.SproutLotteryPityTarget - 3:
+					w = 65
+				case apitypes.SproutLotteryPityTarget - 2:
+					w = 125
+				}
+				if bonusPct > 100 {
+					w = w * bonusPct / 100
+				}
+				if !unlocked[id] {
+					w = w * 165 / 100
+				}
+			} else {
+				if isRareOrLegendarySproutVariety(id) && bonusPct > 100 {
+					w = w * bonusPct / 100
+				}
+				if !unlocked[id] {
+					w = w * 185 / 100
+				}
+				if affinitySet[id] {
+					w = w * 125 / 100
+				}
+				if !ignoreBlocked && blockedSet[id] {
+					w = 0
+				}
 			}
-			if !unlocked[id] {
-				w = w * 165 / 100
-			}
-		} else {
-			if !unlocked[id] {
-				w = w * 185 / 100
-			}
-			if affinitySet[id] {
-				w = w * 125 / 100
-			}
-			if recentSet[id] {
+			if w < 0 {
 				w = 0
 			}
+			weights[i] = w
+			totalWeight += w
 		}
-		if w < 0 {
-			w = 0
-		}
-		weights[i] = w
-		totalWeight += w
+		return weights, totalWeight
 	}
 
+	weights, totalWeight := buildWeights(false)
+	if totalWeight <= 0 {
+		weights, totalWeight = buildWeights(true)
+	}
 	if totalWeight <= 0 {
 		return "sunny", false
 	}
@@ -506,23 +691,24 @@ func localTodayStr(nowUTC time.Time, tzOffsetMin int) (string, time.Time) {
 }
 
 type sproutLotteryEval struct {
-	Garden            apitypes.SproutGardenResponse
-	TodayScore        int64
-	TodayAffinity     []string
-	PityBeforeToday   int
-	UnlockedBeforeNow map[string]bool
-	RecentBeforeNow   []string
-	AutoSettledDraws  []apitypes.SproutDayDraw
+	Garden             apitypes.SproutGardenResponse
+	TodayScore         int64
+	TodayAffinity      []string
+	PityBeforeNext     int
+	UnlockedBeforeNext map[string]bool
+	RecentBeforeNext   []string
+	SameDayBeforeNext  []string
+	AutoSettledDraws   []apitypes.SproutDayDraw
 }
 
-// evaluateSproutGarden 从起算日（profile.SinceDay）开始重放每日成长与抽花保底进度。
+// evaluateSproutGarden 从起算日（profile.SinceDay）开始重放每日成长与多抽保底进度。
 func evaluateSproutGarden(
 	nowUTC time.Time,
 	q apitypes.SproutGardenQuery,
 	rawByDay map[string]*sproutDayRaw,
 	profile apitypes.SproutProfile,
 	notesByDay map[string]apitypes.SproutDayNote,
-	drawsByDay map[string]apitypes.SproutDayDraw,
+	drawsByDay map[string][]apitypes.SproutDayDraw,
 ) sproutLotteryEval {
 	windowDays := normalizeSproutWindowDays(q.Days)
 	todayStr, todayDate := localTodayStr(nowUTC, q.TZOffsetMin)
@@ -577,15 +763,20 @@ func evaluateSproutGarden(
 		goldenBloomDay string
 		activeDaySet   = make(map[string]bool)
 
-		todayScore        int64
-		todayAffinity     []string
-		pityBeforeToday   int
-		unlockedBeforeNow = make(map[string]bool)
-		recentBeforeNow   []string
-		canDrawToday      bool
-		drawnToday        bool
-		todayVariety      string
-		todayIsPity       bool
+		todayScore          int64
+		todayAffinity       []string
+		pityBeforeNext      int
+		unlockedBeforeNext  = make(map[string]bool)
+		recentBeforeNext    []string
+		sameDayBeforeNext   []string
+		todayDrawsUnlocked  int
+		todayDrawsUsed      int
+		todayDrawsRemaining int
+		todayDraws          []apitypes.SproutDayDraw
+		canDrawToday        bool
+		drawnToday          bool
+		todayVariety        string
+		todayIsPity         bool
 	)
 
 	pushRecent := func(v string) {
@@ -642,10 +833,25 @@ func evaluateSproutGarden(
 			raw.CacheHitTokens,
 			raw.EventCount,
 		)
-		score := computeSproutScore(m.RealUsage, m.EventCount, raw.SessionCount)
-		existingDraw, hasDraw := drawsByDay[day]
-		if hasDraw && isKnownSproutVariety(existingDraw.Variety) && score < 260 {
-			score = 260
+		score := computeSproutScore(
+			raw.InputTokens,
+			raw.OutputTokens,
+			raw.ReasoningTokens,
+			raw.CacheWriteTokens,
+			raw.CacheHitTokens,
+			m.EventCount,
+			raw.SessionCount,
+		)
+		dayDraws := normalizeDayDraws(drawsByDay[day])
+		if len(dayDraws) > 0 {
+			minFloor := sproutThresholdForSlot(len(dayDraws))
+			if score < minFloor {
+				score = minFloor
+			}
+		}
+		unlockedDraws := sproutUnlockedDrawsFromScore(score)
+		if len(dayDraws) > unlockedDraws {
+			unlockedDraws = len(dayDraws)
 		}
 		stage := sproutStageFromScore(score)
 		machineCount := countActiveEntities(raw.MachineUsage, raw.MachineEvents)
@@ -665,54 +871,80 @@ func evaluateSproutGarden(
 		}
 		affinity := qualifyDayAffinity(raw, m, machineCount, agentCount, projectedStreak)
 
-		if day == todayStr {
-			todayScore = score
-			todayAffinity = affinity
-			pityBeforeToday = pityCount
-			for k, v := range unlockedVarieties {
-				if v {
-					unlockedBeforeNow[k] = true
-				}
-			}
-			recentBeforeNow = append([]string(nil), recentVarieties...)
+		sameDayVarieties := make([]string, 0, apitypes.SproutMaxDailyDraws)
+		for _, d := range dayDraws {
+			recordDraw(day, d.Variety, d.IsPity)
+			sameDayVarieties = append(sameDayVarieties, d.Variety)
 		}
 
-		var (
-			variety     string
-			drawPending bool
-			isPity      bool
-		)
-		if stage == "bloom" {
-			if hasDraw && isKnownSproutVariety(existingDraw.Variety) {
-				variety = existingDraw.Variety
-				isPity = existingDraw.IsPity
-				recordDraw(day, variety, isPity)
-				if day == todayStr {
-					drawnToday = true
-					todayVariety = variety
-					todayIsPity = isPity
-				}
-			} else if day < todayStr {
-				// 过去达标但未手动点击的日期自动按保底序列结算，避免漏抽损失。
-				variety, isPity = drawSproutVariety(
+		// 过去自然日若已达标但存在未手动抽取的档位，按保底序列自动补齐结算，避免漏抽损失。
+		if day < todayStr && len(dayDraws) < unlockedDraws {
+			for slot := len(dayDraws) + 1; slot <= unlockedDraws; slot++ {
+				v, pity := drawSproutVariety(
 					deterministicDaySeed(day, totalBlooms),
 					pityCount,
 					unlockedVarieties,
 					recentVarieties,
+					sameDayVarieties,
 					affinity,
+					slot,
 				)
-				autoSettled = append(autoSettled, apitypes.SproutDayDraw{
+				settled := apitypes.SproutDayDraw{
 					Day:     day,
-					Variety: variety,
-					IsPity:  isPity,
-					DrawnAt: day + "T23:59:59Z",
-				})
-				recordDraw(day, variety, isPity)
-			} else {
-				// 今日已满 260 分但尚未抽花：留给用户手动点击抽取揭晓。
-				drawPending = true
-				canDrawToday = true
+					Slot:    slot,
+					Variety: v,
+					IsPity:  pity,
+					DrawnAt: fmt.Sprintf("%sT23:59:%02dZ", day, 50+slot),
+				}
+				dayDraws = append(dayDraws, settled)
+				autoSettled = append(autoSettled, settled)
+				recordDraw(day, v, pity)
+				sameDayVarieties = append(sameDayVarieties, v)
 			}
+		}
+
+		drawsRemaining := unlockedDraws - len(dayDraws)
+		if drawsRemaining < 0 {
+			drawsRemaining = 0
+		}
+
+		primaryDraw, hasPrimary := pickPrimaryDayDraw(dayDraws)
+		variety := ""
+		isPity := false
+		hasLegendary := false
+		if hasPrimary {
+			variety = primaryDraw.Variety
+			isPity = primaryDraw.IsPity
+			for _, d := range dayDraws {
+				if d.IsPity {
+					isPity = true
+				}
+				if isLegendarySproutVariety(d.Variety) {
+					hasLegendary = true
+				}
+			}
+		}
+		drawPending := day == todayStr && drawsRemaining > 0
+
+		if day == todayStr {
+			todayScore = score
+			todayAffinity = affinity
+			todayDrawsUnlocked = unlockedDraws
+			todayDrawsUsed = len(dayDraws)
+			todayDrawsRemaining = drawsRemaining
+			todayDraws = append([]apitypes.SproutDayDraw(nil), dayDraws...)
+			canDrawToday = drawsRemaining > 0
+			drawnToday = len(dayDraws) > 0
+			todayVariety = variety
+			todayIsPity = isPity
+			pityBeforeNext = pityCount
+			for k, v := range unlockedVarieties {
+				if v {
+					unlockedBeforeNext[k] = true
+				}
+			}
+			recentBeforeNext = append([]string(nil), recentVarieties...)
+			sameDayBeforeNext = append([]string(nil), sameDayVarieties...)
 		}
 
 		for _, t := range affinity {
@@ -758,14 +990,18 @@ func evaluateSproutGarden(
 
 		noteEntry := notesByDay[day]
 		harvestedAt := noteEntry.HarvestedAt
-		if variety != "" && harvestedAt == "" && existingDraw.DrawnAt != "" {
-			harvestedAt = existingDraw.DrawnAt
+		if variety != "" && harvestedAt == "" && primaryDraw.DrawnAt != "" {
+			harvestedAt = primaryDraw.DrawnAt
 		}
 		specimensByDay[day] = apitypes.SproutDaySpecimen{
 			Day:             day,
 			Score:           score,
 			Stage:           stage,
 			Variety:         variety,
+			Draws:           append([]apitypes.SproutDayDraw(nil), dayDraws...),
+			DrawCount:       len(dayDraws),
+			DrawsUnlocked:   unlockedDraws,
+			DrawsRemaining:  drawsRemaining,
 			Traits:          affinity,
 			DrawPending:     drawPending,
 			IsPity:          isPity,
@@ -778,7 +1014,7 @@ func evaluateSproutGarden(
 			AgentCount:      agentCount,
 			TopAgent:        topAgent,
 			TopProject:      topProject,
-			IsRecord:        isLegendarySproutVariety(variety),
+			IsRecord:        hasLegendary,
 			Note:            noteEntry.Note,
 			HarvestedAt:     harvestedAt,
 			Pinned:          noteEntry.Pinned,
@@ -885,19 +1121,26 @@ func evaluateSproutGarden(
 		remToPity = 1
 	}
 	lottery := apitypes.SproutLotteryStatus{
-		Version:         2,
-		SinceDay:        sinceDay,
-		PityCount:       pityCount,
-		PityTarget:      apitypes.SproutLotteryPityTarget,
-		RemainingToPity: remToPity,
-		CanDrawToday:    canDrawToday,
-		DrawnToday:      drawnToday,
-		TodayVariety:    todayVariety,
-		TodayIsPity:     todayIsPity,
+		Version:             3,
+		SinceDay:            sinceDay,
+		PityCount:           pityCount,
+		PityTarget:          apitypes.SproutLotteryPityTarget,
+		RemainingToPity:     remToPity,
+		MaxDrawsPerDay:      apitypes.SproutMaxDailyDraws,
+		DrawThresholds:      append([]int64(nil), sproutDrawThresholds...),
+		TodayDrawsUnlocked:  todayDrawsUnlocked,
+		TodayDrawsUsed:      todayDrawsUsed,
+		TodayDrawsRemaining: todayDrawsRemaining,
+		NextDrawScore:       sproutNextDrawThreshold(todayScore),
+		TodayDraws:          todayDraws,
+		CanDrawToday:        canDrawToday,
+		DrawnToday:          drawnToday,
+		TodayVariety:        todayVariety,
+		TodayIsPity:         todayIsPity,
 	}
 
 	todaySpec := specimensByDay[todayStr]
-	forecast := buildLotteryTodayForecast(todaySpec, lottery, unlockedBeforeNow)
+	forecast := buildLotteryTodayForecast(todaySpec, lottery, unlockedBeforeNext)
 
 	resp := apitypes.SproutGardenResponse{
 		Today:      todayStr,
@@ -929,13 +1172,14 @@ func evaluateSproutGarden(
 	}
 
 	return sproutLotteryEval{
-		Garden:            resp,
-		TodayScore:        todayScore,
-		TodayAffinity:     todayAffinity,
-		PityBeforeToday:   pityBeforeToday,
-		UnlockedBeforeNow: unlockedBeforeNow,
-		RecentBeforeNow:   recentBeforeNow,
-		AutoSettledDraws:  autoSettled,
+		Garden:             resp,
+		TodayScore:         todayScore,
+		TodayAffinity:      todayAffinity,
+		PityBeforeNext:     pityBeforeNext,
+		UnlockedBeforeNext: unlockedBeforeNext,
+		RecentBeforeNext:   recentBeforeNext,
+		SameDayBeforeNext:  sameDayBeforeNext,
+		AutoSettledDraws:   autoSettled,
 	}
 }
 
@@ -944,49 +1188,60 @@ func buildLotteryTodayForecast(
 	lottery apitypes.SproutLotteryStatus,
 	unlocked map[string]bool,
 ) apitypes.SproutTodayForecast {
+	nextSlot := lottery.TodayDrawsUsed + 1
+	bonus := sproutDrawBonusMultiplier(nextSlot)
+	bonusSuffix := ""
+	if bonus > 1.0 {
+		bonusSuffix = fmt.Sprintf("（稀有与传说 %.1f×）", bonus)
+	}
+
 	if lottery.CanDrawToday {
 		if lottery.RemainingToPity <= 1 {
 			if !unlocked["golden"] && unlocked["aurora"] {
 				return apitypes.SproutTodayForecast{
 					CandidateVariety: "golden",
-					HintZh:           "今日养分已满，本次触发典藏保底，必出传说「鎏金繁花」",
+					HintZh:           "今日养分已达标，本次触发典藏保底，必出传说「鎏金繁花」",
 				}
 			}
 			if unlocked["golden"] && !unlocked["aurora"] {
 				return apitypes.SproutTodayForecast{
 					CandidateVariety: "aurora",
-					HintZh:           "今日养分已满，本次触发典藏保底，必出传说「极光星兰」",
+					HintZh:           "今日养分已达标，本次触发典藏保底，必出传说「极光星兰」",
 				}
 			}
 			if !unlocked["golden"] && !unlocked["aurora"] {
 				return apitypes.SproutTodayForecast{
 					CandidateVariety: "golden",
-					HintZh:           "今日养分已满，本次触发典藏保底，必出传说「鎏金繁花」",
+					HintZh:           "今日养分已达标，本次触发典藏保底，必出传说「鎏金繁花」",
 				}
 			}
 			return apitypes.SproutTodayForecast{
 				CandidateVariety: "aurora",
-				HintZh:           "今日养分已满，本次触发典藏保底，必出传说典藏品种（鎏金繁花 / 极光星兰）",
+				HintZh:           "今日养分已达标，本次触发典藏保底，必出传说典藏品种（鎏金繁花 / 极光星兰）",
 			}
 		}
 		return apitypes.SproutTodayForecast{
-			HintZh: fmt.Sprintf("今日已满 260 分，可抽取今日花朵（距典藏保底还差 %d 抽）", lottery.RemainingToPity),
+			HintZh: fmt.Sprintf("可抽取今日第 %d 朵花%s（距典藏保底还差 %d 抽）", nextSlot, bonusSuffix, lottery.RemainingToPity),
 		}
 	}
-	if lottery.DrawnToday {
-		return apitypes.SproutTodayForecast{}
+	if lottery.TodayDrawsUsed >= apitypes.SproutMaxDailyDraws {
+		return apitypes.SproutTodayForecast{
+			HintZh: fmt.Sprintf("今日 %d 抽已全部完成（典藏保底 %d/%d）", apitypes.SproutMaxDailyDraws, lottery.PityCount, lottery.PityTarget),
+		}
 	}
-	remain := int64(260) - today.Score
+	nextTarget := sproutThresholdForSlot(nextSlot)
+	remain := nextTarget - today.Score
 	if remain < 1 {
 		remain = 1
 	}
 	if today.Score == 0 {
 		return apitypes.SproutTodayForecast{
-			HintZh: fmt.Sprintf("满 260 分即可抽取今日花朵（典藏保底 %d/%d）", lottery.PityCount, lottery.PityTarget),
+			HintZh: fmt.Sprintf("满 %d 分即可抽取第 1 朵花，每日最多 %d 抽（典藏保底 %d/%d）",
+				apitypes.SproutDrawThreshold1, apitypes.SproutMaxDailyDraws, lottery.PityCount, lottery.PityTarget),
 		}
 	}
 	return apitypes.SproutTodayForecast{
-		HintZh: fmt.Sprintf("再添 %d 分即可抽取今日花朵", remain),
+		HintZh: fmt.Sprintf("再添 %d 分即可解锁第 %d 抽%s", remain, nextSlot, bonusSuffix),
 	}
 }
 

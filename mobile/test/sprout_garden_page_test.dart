@@ -8,6 +8,7 @@ import 'package:qingya/domain/sprout_growth.dart';
 import 'package:qingya/theme/qingya_theme.dart';
 import 'package:qingya/ui/pages/sprout_garden_page.dart';
 import 'package:qingya/ui/widgets/common/sprout_art.dart';
+import 'package:qingya/ui/widgets/common/sprout_draw_ceremony.dart';
 import 'package:qingya/ui/widgets/common/sprout_living_stage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -153,41 +154,63 @@ void main() {
     expect(snap.unlockedBadgeCount, 1);
   });
 
-  test('10-draw dual-legendary pity prioritizes uncollected legendary and epoch filters old history', () {
-    // 第 10 抽（pityCount == 9）未解锁双传说时先出鎏金繁花
+  test('15-draw dual-legendary pity, same-day anti-repeat, 3-draw tiers and epoch reset', () {
+    // 第 15 抽（pityCount == 14）未解锁双传说时先出鎏金繁花
     final guaranteed = drawLotteryVariety(
-      pityCount: 9,
+      pityCount: 14,
       unlocked: const {},
       recentVarieties: const [SproutVariety.sunny, SproutVariety.dew],
       affinityTraits: const [],
+      drawSlot: 1,
       nextUnitRandom: () => 0.01,
     );
     expect(guaranteed.variety, SproutVariety.golden);
     expect(guaranteed.isPity, isTrue);
 
-    // 已解锁鎏金繁花时，第 10 抽保底必补齐极光星兰
+    // 已解锁鎏金繁花时，第 15 抽保底必补齐极光星兰
     final guaranteedAurora = drawLotteryVariety(
-      pityCount: 9,
+      pityCount: 14,
       unlocked: const {SproutVariety.golden},
       recentVarieties: const [SproutVariety.sunny, SproutVariety.sakura],
       affinityTraits: const [],
+      drawSlot: 2,
       nextUnitRandom: () => 0.01,
     );
     expect(guaranteedAurora.variety, SproutVariety.aurora);
     expect(guaranteedAurora.isPity, isTrue);
 
-    // 已解锁极光星兰时，第 10 抽保底必补齐鎏金繁花
+    // 已解锁极光星兰时，第 15 抽保底必补齐鎏金繁花
     final guaranteedGolden = drawLotteryVariety(
-      pityCount: 9,
+      pityCount: 14,
       unlocked: const {SproutVariety.aurora},
       recentVarieties: const [SproutVariety.sunny, SproutVariety.lotus],
       affinityTraits: const [],
+      drawSlot: 3,
       nextUnitRandom: () => 0.99,
     );
     expect(guaranteedGolden.variety, SproutVariety.golden);
     expect(guaranteedGolden.isPity, isTrue);
 
-    // 验证 8 款花盆 slug 与解锁门槛
+    // 同日已抽出的非传说品种在同一天剩余抽次中屏蔽
+    for (var i = 0; i < 40; i++) {
+      final pick = drawLotteryVariety(
+        pityCount: 2,
+        unlocked: const {},
+        recentVarieties: const [SproutVariety.sunny],
+        sameDayUsed: const [SproutVariety.sakura, SproutVariety.dew],
+        affinityTraits: const [],
+        drawSlot: 3,
+        nextUnitRandom: () => (i * 0.023) % 0.99,
+      );
+      expect(pick.variety, isNot(SproutVariety.sakura));
+      expect(pick.variety, isNot(SproutVariety.dew));
+    }
+
+    // 验证 3 档门槛与 8 款花盆 slug
+    expect(sproutUnlockedDrawsFromScore(149), 0);
+    expect(sproutUnlockedDrawsFromScore(150), 1);
+    expect(sproutUnlockedDrawsFromScore(500), 2);
+    expect(sproutUnlockedDrawsFromScore(1200), 3);
     expect(SproutPot.values.length, 8);
     expect(SproutVariety.values.length, 12);
     expect(SproutPot.fromSlug('moss_stone'), SproutPot.mossStone);
@@ -209,7 +232,7 @@ void main() {
         },
         {
           'day': '2026-12-08',
-          'score': 280,
+          'score': 620,
           'stage': 'bloom',
           'variety': 'golden',
         },
@@ -228,13 +251,15 @@ void main() {
     expect(clean.days.first.isBloom, isFalse);
     expect(clean.todaySpecimen?.drawPending, isTrue);
     expect(clean.lottery.canDrawToday, isTrue);
+    expect(clean.lottery.todayDrawsUnlocked, 2);
+    expect(clean.lottery.todayDrawsRemaining, 2);
     expect(clean.lottery.pityCount, 0);
-    expect(clean.lottery.pityTarget, 10);
+    expect(clean.lottery.pityTarget, 15);
     expect(clean.profile.equippedPot, SproutPot.terracotta);
   });
 
   testWidgets(
-      'SproutGardenPage renders daily draw & pity, reveals drawn flower and scrolls cleanly on 360px mobile with 1.25x text scale',
+      'SproutGardenPage renders 3-draw tiers & 15-pity, chains ceremony draws and scrolls cleanly on 360px mobile with 1.25x text scale',
       (tester) async {
     tester.view.physicalSize = const Size(360, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -266,12 +291,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
 
-    // 初始从今日全新起算，呈现待抽取主舞台与 10 抽典藏保底进度
+    // 演示模式今日 620 分直接解锁 2/3 抽，呈现待抽取主舞台与 15 抽典藏保底进度
     expect(find.text('轻芽温室'), findsOneWidget);
     expect(find.text('今日花朵待抽取'), findsOneWidget);
-    expect(find.text('典藏保底 0 / 10'), findsOneWidget);
+    expect(find.text('典藏保底 0 / 15'), findsOneWidget);
 
-    // 点击「抽取今日花朵」，弹出揭晓卡片并收入温室
+    // 点击「抽取今日花朵」，弹出仪式揭晓卡，可直接连抽第 2 朵（1.2× 加成）
     final drawBtn = find.text('抽取今日花朵');
     expect(drawBtn, findsOneWidget);
     await tester.ensureVisible(drawBtn);
@@ -279,13 +304,22 @@ void main() {
     await tester.tap(drawBtn);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('新解锁品种'), findsOneWidget);
+    expect(find.text('第 1 / 3 朵'), findsOneWidget);
+    expect(find.text('再抽第 2 朵 · 1.2×'), findsOneWidget);
+
+    // 在仪式弹窗内直接连抽第 2 朵
+    await tester.tap(find.text('再抽第 2 朵 · 1.2×'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('第 2 / 3 朵'), findsOneWidget);
+    expect(find.text('稀有 1.2×'), findsOneWidget);
     expect(find.text('收入温室'), findsOneWidget);
 
     await tester.tap(find.text('收入温室'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.text('抽取今日花朵'), findsNothing);
+    expect(find.text('今日 2/3 抽'), findsOneWidget);
     expect(find.text('已收录'), findsOneWidget);
 
     final mainScrollable = find
@@ -482,5 +516,54 @@ void main() {
     await tester.pump(const Duration(milliseconds: 350));
     expect(mistTriggered, isTrue);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'SproutDrawCeremonyDialog plays 3-act botanical bloom animation smoothly and supports tap-to-skip',
+      (tester) async {
+    final demo = buildDemoSproutGarden();
+    final res = SproutDrawResult(
+      day: demo.today,
+      drawSlot: 2,
+      bonusMultiplier: 1.2,
+      drawsUsedToday: 2,
+      drawsUnlockedToday: 3,
+      maxDrawsPerDay: 3,
+      variety: SproutVariety.aurora,
+      isNewVariety: true,
+      isPity: true,
+      pityCount: 0,
+      pityTarget: 15,
+      garden: demo,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: QingyaTheme.dark(),
+        home: Scaffold(
+          body: SproutDrawCeremonyDialog(
+            initialResult: res,
+            pot: SproutPot.astral,
+          ),
+        ),
+      ),
+    );
+    // 第一幕：凝露蓄光阶段呈现星轨文案与轻点跳过提示
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(tester.takeException(), isNull);
+    expect(find.text('轻点跳过'), findsOneWidget);
+
+    // 第二幕：破壳绽放峰值阶段（花瓣与星芒粒子飞散）
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(tester.takeException(), isNull);
+
+    // 第三幕：芳名揭晓 + 柔和余韵动画
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(tester.takeException(), isNull);
+    expect(find.text('极光星兰'), findsOneWidget);
+    expect(find.text('第 2 / 3 朵'), findsOneWidget);
+    expect(find.text('稀有 1.2×'), findsOneWidget);
+    expect(find.text('典藏保底达成'), findsOneWidget);
+    expect(find.text('收入温室'), findsOneWidget);
   });
 }

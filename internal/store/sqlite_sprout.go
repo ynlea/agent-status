@@ -26,14 +26,19 @@ CREATE TABLE IF NOT EXISTS sprout_daily_notes (
   updated_at   TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sprout_daily_draws (
-  day        TEXT PRIMARY KEY,
+  day        TEXT NOT NULL,
+  slot       INTEGER NOT NULL DEFAULT 1,
   variety    TEXT NOT NULL,
   is_pity    INTEGER NOT NULL DEFAULT 0,
   drawn_at   TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (day, slot)
 );
 `)
 	if err != nil {
+		return err
+	}
+	if err := s.migrateSproutDrawsSlotPrimaryKey(); err != nil {
 		return err
 	}
 	if _, err := s.execAddColumn("sprout_profile", "since_day TEXT NOT NULL DEFAULT ''"); err != nil {
@@ -113,9 +118,59 @@ func (s *SQLiteStore) loadSproutNotesSQL() map[string]apitypes.SproutDayNote {
 	return out
 }
 
-func (s *SQLiteStore) loadSproutDrawsSQL() map[string]apitypes.SproutDayDraw {
-	out := make(map[string]apitypes.SproutDayDraw)
-	rows, err := s.rdb().Query(`SELECT day, variety, is_pity, drawn_at, updated_at FROM sprout_daily_draws`)
+func (s *SQLiteStore) migrateSproutDrawsSlotPrimaryKey() error {
+	rows, err := s.db.Query(`PRAGMA table_info(sprout_daily_draws)`)
+	if err != nil {
+		return err
+	}
+	hasSlot := false
+	for rows.Next() {
+		var (
+			cid        int
+			name, ctyp string
+			notNull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &ctyp, &notNull, &dflt, &pk); err == nil && name == "slot" {
+			hasSlot = true
+		}
+	}
+	_ = rows.Close()
+	if hasSlot {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS sprout_daily_draws_v3 (
+  day        TEXT NOT NULL,
+  slot       INTEGER NOT NULL DEFAULT 1,
+  variety    TEXT NOT NULL,
+  is_pity    INTEGER NOT NULL DEFAULT 0,
+  drawn_at   TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (day, slot)
+)`,
+		`INSERT OR IGNORE INTO sprout_daily_draws_v3(day, slot, variety, is_pity, drawn_at, updated_at)
+SELECT day, 1, variety, is_pity, drawn_at, updated_at FROM sprout_daily_draws`,
+		`DROP TABLE sprout_daily_draws`,
+		`ALTER TABLE sprout_daily_draws_v3 RENAME TO sprout_daily_draws`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) loadSproutDrawsSQL() map[string][]apitypes.SproutDayDraw {
+	out := make(map[string][]apitypes.SproutDayDraw)
+	rows, err := s.rdb().Query(`SELECT day, slot, variety, is_pity, drawn_at, updated_at FROM sprout_daily_draws ORDER BY day ASC, slot ASC`)
 	if err != nil {
 		return out
 	}
@@ -124,29 +179,35 @@ func (s *SQLiteStore) loadSproutDrawsSQL() map[string]apitypes.SproutDayDraw {
 		var d apitypes.SproutDayDraw
 		var pityInt int
 		var updated string
-		if err := rows.Scan(&d.Day, &d.Variety, &pityInt, &d.DrawnAt, &updated); err != nil {
+		if err := rows.Scan(&d.Day, &d.Slot, &d.Variety, &pityInt, &d.DrawnAt, &updated); err != nil {
 			continue
+		}
+		if d.Slot <= 0 {
+			d.Slot = 1
 		}
 		d.IsPity = pityInt != 0
 		if t, perr := time.Parse(time.RFC3339Nano, updated); perr == nil {
 			d.UpdatedAt = t
 		}
-		out[d.Day] = d
+		out[d.Day] = append(out[d.Day], d)
 	}
 	return out
 }
 
 func (s *SQLiteStore) persistSproutDrawSQL(d apitypes.SproutDayDraw) error {
+	if d.Slot <= 0 {
+		d.Slot = 1
+	}
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err := s.db.Exec(`
-INSERT INTO sprout_daily_draws(day, variety, is_pity, drawn_at, updated_at)
-VALUES(?, ?, ?, ?, ?)
-ON CONFLICT(day) DO UPDATE SET
+INSERT INTO sprout_daily_draws(day, slot, variety, is_pity, drawn_at, updated_at)
+VALUES(?, ?, ?, ?, ?, ?)
+ON CONFLICT(day, slot) DO UPDATE SET
   variety = excluded.variety,
   is_pity = excluded.is_pity,
   drawn_at = excluded.drawn_at,
   updated_at = excluded.updated_at`,
-		d.Day, d.Variety, boolToInt(d.IsPity), d.DrawnAt, nowStr,
+		d.Day, d.Slot, d.Variety, boolToInt(d.IsPity), d.DrawnAt, nowStr,
 	)
 	return err
 }
@@ -256,7 +317,7 @@ func (s *SQLiteStore) SproutGarden(q apitypes.SproutGardenQuery) apitypes.Sprout
 	return ev.Garden
 }
 
-// DrawTodaySprout 在当日成长分满 260 分后执行一次抽花并落库（带 10 抽传说硬保底与防连重）。
+// DrawTodaySprout 在当日成长分达到下一档（150 / 500 / 1200，每日最多 3 抽）后执行一次抽花并落库。
 func (s *SQLiteStore) DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResult, error) {
 	now := time.Now().UTC()
 	todayStr, _ := localTodayStr(now, tzOffsetMin)
@@ -275,40 +336,43 @@ func (s *SQLiteStore) DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResul
 	)
 	for _, settled := range ev.AutoSettledDraws {
 		if err := s.persistSproutDrawSQL(settled); err == nil {
-			draws[settled.Day] = settled
+			draws[settled.Day] = append(draws[settled.Day], settled)
 		}
 	}
 
-	if existing, ok := draws[todayStr]; ok && isKnownSproutVariety(existing.Variety) {
-		return apitypes.SproutDrawResult{
-			Day:          todayStr,
-			Variety:      existing.Variety,
-			IsNewVariety: false,
-			IsPity:       existing.IsPity,
-			PityCount:    ev.Garden.Lottery.PityCount,
-			PityTarget:   ev.Garden.Lottery.PityTarget,
-			Garden:       ev.Garden,
-		}, nil
-	}
-
-	if ev.TodayScore < 260 {
+	if ev.Garden.Lottery.TodayDrawsRemaining <= 0 {
+		if ev.Garden.Lottery.TodayDrawsUsed >= apitypes.SproutMaxDailyDraws {
+			return apitypes.SproutDrawResult{}, fmt.Errorf(
+				"%w: today's daily draw limit (%d) has been reached",
+				ErrSproutInvalidInput,
+				apitypes.SproutMaxDailyDraws,
+			)
+		}
+		nextSlot := ev.Garden.Lottery.TodayDrawsUsed + 1
+		needScore := sproutThresholdForSlot(nextSlot)
 		return apitypes.SproutDrawResult{}, fmt.Errorf(
-			"%w: today's growth score (%d) has not reached 260 yet",
+			"%w: today's growth score (%d) has not reached %d for draw #%d yet",
 			ErrSproutInvalidInput,
 			ev.TodayScore,
+			needScore,
+			nextSlot,
 		)
 	}
 
+	nextSlot := ev.Garden.Lottery.TodayDrawsUsed + 1
 	variety, isPity := drawSproutVariety(
 		cryptoRandSeed(),
-		ev.PityBeforeToday,
-		ev.UnlockedBeforeNow,
-		ev.RecentBeforeNow,
+		ev.PityBeforeNext,
+		ev.UnlockedBeforeNext,
+		ev.RecentBeforeNext,
+		ev.SameDayBeforeNext,
 		ev.TodayAffinity,
+		nextSlot,
 	)
-	isNew := !ev.UnlockedBeforeNow[variety]
+	isNew := !ev.UnlockedBeforeNext[variety]
 	newDraw := apitypes.SproutDayDraw{
 		Day:       todayStr,
+		Slot:      nextSlot,
 		Variety:   variety,
 		IsPity:    isPity,
 		DrawnAt:   now.Format(time.RFC3339),
@@ -317,7 +381,7 @@ func (s *SQLiteStore) DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResul
 	if err := s.persistSproutDrawSQL(newDraw); err != nil {
 		return apitypes.SproutDrawResult{}, err
 	}
-	draws[todayStr] = newDraw
+	draws[todayStr] = append(draws[todayStr], newDraw)
 
 	finalEv := evaluateSproutGarden(
 		now,
@@ -328,13 +392,18 @@ func (s *SQLiteStore) DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResul
 		draws,
 	)
 	return apitypes.SproutDrawResult{
-		Day:          todayStr,
-		Variety:      variety,
-		IsNewVariety: isNew,
-		IsPity:       isPity,
-		PityCount:    finalEv.Garden.Lottery.PityCount,
-		PityTarget:   finalEv.Garden.Lottery.PityTarget,
-		Garden:       finalEv.Garden,
+		Day:                todayStr,
+		DrawSlot:           nextSlot,
+		BonusMultiplier:    sproutDrawBonusMultiplier(nextSlot),
+		DrawsUsedToday:     finalEv.Garden.Lottery.TodayDrawsUsed,
+		DrawsUnlockedToday: finalEv.Garden.Lottery.TodayDrawsUnlocked,
+		MaxDrawsPerDay:     apitypes.SproutMaxDailyDraws,
+		Variety:            variety,
+		IsNewVariety:       isNew,
+		IsPity:             isPity,
+		PityCount:          finalEv.Garden.Lottery.PityCount,
+		PityTarget:         finalEv.Garden.Lottery.PityTarget,
+		Garden:             finalEv.Garden,
 	}, nil
 }
 

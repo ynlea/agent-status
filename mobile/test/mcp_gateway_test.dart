@@ -241,13 +241,21 @@ void main() {
         expect(find.text('技能管理'), findsNothing);
         expect(find.text('客户端'), findsNothing);
 
+        Future<void> pumpLiveRoutingFrames([
+          Duration step = const Duration(milliseconds: 420),
+        ]) async {
+          await tester.pump();
+          await tester.pump(step);
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+
         // 点击侧栏「实时路由」进入网关实时路由页（桌面端顶栏不重复渲染内联 Tab 条）
         await tester.tap(find.text('实时路由'));
-        await tester.pumpAndSettle();
+        await pumpLiveRoutingFrames();
         expect(tester.takeException(), isNull);
         expect(find.byType(McpGatewayPage), findsOneWidget);
 
-        // 实时路由拓扑：多设备同页平铺，展示已接入代理、端点地址、上游服务、项目分组与回放按钮
+        // 实时路由拓扑：单设备全幅锁屏舞台，展示已接入代理、端点地址、上游服务、项目分组与回放按钮
         expect(find.text('2 已连接'), findsWidgets);
         expect(find.text('http://127.0.0.1:18790/mcp'), findsWidgets);
         expect(find.text('回放最近调用'), findsWidgets);
@@ -261,36 +269,37 @@ void main() {
         expect(find.text('手机端为快捷控台'), findsNothing);
         expect(find.text('最近轨迹'), findsNothing);
 
-        // 触发「回放最近调用」脉冲动画并平稳收敛
+        // 触发「回放最近调用」脉冲动画并平稳走完 1.22s 单次流光周期
         await tester.tap(find.text('回放最近调用').first);
-        await tester.pump(const Duration(milliseconds: 300));
-        await tester.pumpAndSettle();
+        for (var f = 0; f < 30; f++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
         expect(tester.takeException(), isNull);
 
         // 展开右侧项目分组卡片，查看其内部成员服务
         await tester.tap(find.text('1 服务').first);
-        await tester.pumpAndSettle();
+        await pumpLiveRoutingFrames();
         expect(find.text('本地 SQLite 调试'), findsWidgets);
 
         // 点选拓扑中的「Context7 文档库」卡片直接打开服务详情抽屉
         await tester.tap(find.text('Context7 文档库').first);
-        await tester.pumpAndSettle();
+        await pumpLiveRoutingFrames();
         expect(find.text('测试连接'), findsOneWidget);
         expect(find.text('本机覆写'), findsOneWidget);
         expect(find.text('context7__find_lib'), findsOneWidget);
         await tester.tap(find.text('context7__find_lib'));
-        await tester.pumpAndSettle();
+        await pumpLiveRoutingFrames();
         expect(find.text('暴露工具名与长度预算'), findsOneWidget);
         expect(find.text('单工具试跑'), findsOneWidget);
         await tester.tap(find.byIcon(Icons.close_rounded).last);
-        await tester.pumpAndSettle();
+        await pumpLiveRoutingFrames();
         await tester.tap(find.byIcon(Icons.close_rounded).last);
-        await tester.pumpAndSettle();
+        await pumpLiveRoutingFrames();
 
-        // 点击底部「查看日志」直达调用日志视图
+        // 点击底部「查看日志」直达调用日志视图（离开实时路由后动效立即停止）
         final viewLogsBtn = find.text('查看日志').first;
         await tester.ensureVisible(viewLogsBtn);
-        await tester.pumpAndSettle();
+        await pumpLiveRoutingFrames(const Duration(milliseconds: 120));
         await tester.tap(viewLogsBtn);
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
@@ -396,27 +405,47 @@ void main() {
         expect(find.text('在线连接'), findsWidgets);
         expect(find.text('Claude Code'), findsWidgets);
 
-        // 通过桌面侧栏切换到共用「项目覆写」页：展示等高项目摘要卡片，点击进入右侧项目详情抽屉管理目录、专属服务与项目级技能
+        // 通过桌面侧栏切换到共用「项目覆写」页：桌面端主从双栏 + 三页签常驻展示右侧项目详情区
         await tester.tap(find.text('项目覆写'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.byType(ProjectsPage), findsOneWidget);
         expect(find.byType(QingyaHeaderDeviceMenu), findsOneWidget);
         expect(find.text('新建项目'), findsOneWidget);
-        expect(find.text('Qingya 轻芽'), findsOneWidget);
-        await tester.tap(find.text('Qingya 轻芽'));
+        expect(find.text('Qingya 轻芽'), findsWidgets);
+        await tester.tap(find.text('Qingya 轻芽').first);
         await tester.pumpAndSettle();
+        expect(find.text('基础信息'), findsOneWidget);
         expect(find.text('修改目录'), findsWidgets);
+        await tester.tap(
+          find.descendant(
+            of: find.byType(ProjectsPage),
+            matching: find.textContaining('MCP管理'),
+          ),
+        );
+        await tester.pumpAndSettle();
         expect(find.text('本地 SQLite 调试'), findsOneWidget);
         expect(find.text('添加专属服务'), findsWidgets);
+        await tester.tap(
+          find.descendant(
+            of: find.byType(ProjectsPage),
+            matching: find.textContaining('SKILL管理'),
+          ),
+        );
+        await tester.pumpAndSettle();
         expect(find.textContaining('项目级技能'), findsWidgets);
         expect(find.text('添加技能'), findsWidgets);
+        await tester.tap(
+          find.descendant(
+            of: find.byType(ProjectsPage),
+            matching: find.text('基础信息'),
+          ),
+        );
+        await tester.pumpAndSettle();
         await tester.tap(find.text('删除项目'));
         await tester.pumpAndSettle();
         expect(find.text('确认删除'), findsOneWidget);
         await tester.tap(find.text('取消'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byIcon(Icons.close_rounded).last);
         await tester.pumpAndSettle();
 
         // 通过桌面侧栏切换到「调用日志」：按当前设备过滤并展示具体时间，验证筛选弹层、重置与清空二次确认

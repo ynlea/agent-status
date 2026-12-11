@@ -143,6 +143,7 @@ class IslandViewModel {
     this.todayTokens,
     this.todayCostUsd,
     this.todayEvents = 0,
+    this.todayGrowthScore,
     this.sproutEnabled = true,
     this.sproutVariety,
     this.sproutPot = SproutPot.terracotta,
@@ -166,6 +167,7 @@ class IslandViewModel {
   final int? todayTokens;
   final double? todayCostUsd;
   final int todayEvents;
+  final int? todayGrowthScore;
   final bool sproutEnabled;
   final SproutVariety? sproutVariety;
   final SproutPot sproutPot;
@@ -182,6 +184,7 @@ class IslandViewModel {
         doneCount: doneCount,
         todayTokens: todayTokens,
         todayEvents: todayEvents,
+        scoreOverride: todayGrowthScore,
         variety: sproutVariety,
         equippedPot: sproutPot,
       );
@@ -249,6 +252,7 @@ class IslandViewModel {
     int? todayTokens,
     double? todayCostUsd,
     int? todayEvents,
+    int? todayGrowthScore,
     bool? sproutEnabled,
     SproutVariety? sproutVariety,
     SproutPot? sproutPot,
@@ -277,6 +281,9 @@ class IslandViewModel {
       todayCostUsd:
           clearTodayTokens ? null : (todayCostUsd ?? this.todayCostUsd),
       todayEvents: clearTodayTokens ? 0 : (todayEvents ?? this.todayEvents),
+      todayGrowthScore: clearTodayTokens
+          ? null
+          : (todayGrowthScore ?? this.todayGrowthScore),
       sproutEnabled: sproutEnabled ?? this.sproutEnabled,
       sproutVariety: sproutVariety ?? this.sproutVariety,
       sproutPot: sproutPot ?? this.sproutPot,
@@ -319,6 +326,7 @@ class IslandViewModel {
     int? todayTokens,
     double? todayCostUsd,
     int todayEvents = 0,
+    int? todayGrowthScore,
     bool sproutEnabled = true,
     SproutVariety? sproutVariety,
     SproutPot sproutPot = SproutPot.terracotta,
@@ -341,6 +349,7 @@ class IslandViewModel {
         todayTokens: todayTokens,
         todayCostUsd: todayCostUsd,
         todayEvents: todayEvents,
+        todayGrowthScore: todayGrowthScore,
         sproutEnabled: sproutEnabled,
         sproutVariety: sproutVariety,
         sproutPot: sproutPot,
@@ -374,6 +383,7 @@ class IslandViewModel {
       todayTokens: todayTokens,
       todayCostUsd: todayCostUsd,
       todayEvents: todayEvents,
+      todayGrowthScore: todayGrowthScore,
       sproutEnabled: sproutEnabled,
       sproutVariety: sproutVariety,
       sproutPot: sproutPot,

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -219,6 +220,12 @@ func FoldSubagentStates(sessions []apitypes.Session) []apitypes.Session {
 	return out
 }
 
+const (
+	defaultFastSweepEvery   = 5 * time.Second
+	defaultSlowRefreshEvery = 10 * time.Second
+	defaultRootsCacheTTL    = 30 * time.Second
+)
+
 // StateEngine is the unified multi-agent session status aggregator and reconciler.
 // It watches local marker directories via fsnotify, fuses Codex rollout logs + structured
 // IDE task logs + passive WAL/file activity, enforces inferred-only semantics, sweeps dead PIDs,
@@ -228,21 +235,41 @@ type StateEngine struct {
 	logger *slog.Logger
 
 	// Injectable hooks for deterministic tests.
-	isPIDAlive func(int) bool
-	nowFn      func() time.Time
+	isPIDAlive       func(int) bool
+	nowFn            func() time.Time
+	fastSweepEvery   time.Duration
+	slowRefreshEvery time.Duration
+	rootsCacheTTL    time.Duration
 
-	mu               sync.RWMutex
-	codexWatch       *CodexFileSource
-	watcher          *fsnotify.Watcher
-	watchedDirs      map[string]struct{}
-	cancel           context.CancelFunc
-	changes          chan struct{}
+	mu                  sync.RWMutex
+	started             bool
+	codexWatch          *CodexFileSource
+	codexWatchedRoots   map[string]struct{}
+	watcher             *fsnotify.Watcher
+	watchedDirs         map[string]struct{}
+	cancel              context.CancelFunc
+	changes             chan struct{}
+	slowTrigger         chan struct{}
 	lastDigest          string
 	lastPrune           time.Time
 	lastCandidates      []SessionLinkCandidate
 	lastCandidatesAt    time.Time
 	lastCandidatesSig   string
 	onCandidatesChanged func()
+
+	// 根目录发现缓存（常驻模式下减少高频扫盘，Reload 或发现未知 Antigravity 会话时主动刷新）。
+	rootsMu            sync.RWMutex
+	rootsCacheAt       time.Time
+	rootsCacheByAgent  map[string][]string
+	lastAgyMissRefresh time.Time
+
+	// 慢路径后台缓存：被动扫盘、结构化 IDE 日志与跨边界 WSL 数据独立更新，绝不阻塞实时事件通道。
+	slowMu           sync.RWMutex
+	slowReady        bool
+	cachedCline      []apitypes.Session
+	cachedPassive    []apitypes.Session
+	cachedWSLMarkers []MarkerEntry
+	cachedExtraCodex []CodexSessionMeta
 }
 
 // SetOnCandidatesChanged 注册会话候选变化回调（用于同进程内嵌 MCP 网关即时同步归属与清理死进程连接）。
@@ -291,12 +318,18 @@ func NewStateEngine(cfg *Config, logger *slog.Logger) *StateEngine {
 		logger = slog.Default()
 	}
 	return &StateEngine{
-		cfg:         cfg,
-		logger:      logger,
-		isPIDAlive:  IsPIDAlive,
-		nowFn:       func() time.Time { return time.Now().UTC() },
-		watchedDirs: make(map[string]struct{}),
-		changes:     make(chan struct{}, 1),
+		cfg:               cfg,
+		logger:            logger,
+		isPIDAlive:        IsPIDAlive,
+		nowFn:             func() time.Time { return time.Now().UTC() },
+		fastSweepEvery:    defaultFastSweepEvery,
+		slowRefreshEvery:  defaultSlowRefreshEvery,
+		rootsCacheTTL:     defaultRootsCacheTTL,
+		watchedDirs:       make(map[string]struct{}),
+		codexWatchedRoots: make(map[string]struct{}),
+		rootsCacheByAgent: make(map[string][]string),
+		changes:           make(chan struct{}, 1),
+		slowTrigger:       make(chan struct{}, 1),
 	}
 }
 
@@ -313,11 +346,13 @@ func (e *StateEngine) CodexWatchReady() bool {
 	return cw != nil && cw.Ready()
 }
 
-// Start launches marker fsnotify watching, optional Codex file watching, and periodic reconciliation.
+// Start launches marker fsnotify watching, multi-root Codex file watching, initial baseline,
+// and decoupled fast/slow reconciliation goroutines.
 func (e *StateEngine) Start(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	e.mu.Lock()
 	e.cancel = cancel
+	e.started = true
 	e.mu.Unlock()
 
 	// Ensure native markers root exists so fsnotify can immediately watch new agent subdirs.
@@ -334,16 +369,22 @@ func (e *StateEngine) Start(ctx context.Context) error {
 		e.refreshMarkerWatches(w)
 	}
 
-	// Start real-time Codex rollout watcher when enabled and codex mode allows file signals.
+	// Start real-time Codex rollout watcher across all native Codex roots (including Orca managed dirs).
 	if e.cfg.FileWatchEnabled() && e.cfg.StatusAgentMode("codex") != StatusModeOff && e.cfg.StatusAgentMode("codex") != StatusModeHook {
 		codexRoots := e.cfg.StatusDataRoots("codex")
-		if len(codexRoots) > 0 {
-			cw := NewCodexFileSource(codexRoots[0], e.logger, CodexFileWatchOptions{})
+		nativeCodexRoots, _ := splitNativeAndWSLRoots(codexRoots)
+		if len(nativeCodexRoots) > 0 {
+			cw := NewCodexFileSourceMulti(nativeCodexRoots, e.logger, CodexFileWatchOptions{})
 			if err := cw.Start(ctx); err != nil {
 				e.logger.Warn("Codex 会话文件监听启动失败，将使用定时扫描", "错误", err)
 			} else {
+				watchedSet := make(map[string]struct{}, len(nativeCodexRoots))
+				for _, r := range nativeCodexRoots {
+					watchedSet[normalizeRootKey(r)] = struct{}{}
+				}
 				e.mu.Lock()
 				e.codexWatch = cw
+				e.codexWatchedRoots = watchedSet
 				e.mu.Unlock()
 				go func() {
 					src := cw.Changes()
@@ -360,7 +401,11 @@ func (e *StateEngine) Start(ctx context.Context) error {
 		}
 	}
 
+	// 首次启动先建一次慢通道基线（被动代理、结构化日志与跨边界 WSL），此后实时路径仅读取内存缓存与增量事件。
+	e.refreshSlowSources(e.nowFn())
+
 	go e.loop(ctx, w)
+	go e.reconcileLoop(ctx, w)
 	return nil
 }
 
@@ -372,6 +417,7 @@ func (e *StateEngine) Stop() {
 	cw := e.codexWatch
 	e.watcher = nil
 	e.codexWatch = nil
+	e.started = false
 	e.mu.Unlock()
 
 	if cancel != nil {
@@ -385,13 +431,21 @@ func (e *StateEngine) Stop() {
 	}
 }
 
-// Reload refreshes marker directory watches and signals an immediate snapshot report.
+// Reload refreshes marker directory watches, clears root discovery cache, and triggers a fresh snapshot.
 func (e *StateEngine) Reload() {
+	e.invalidateRootsCache()
 	e.mu.RLock()
 	w := e.watcher
+	started := e.started
 	e.mu.RUnlock()
 	if w != nil {
 		e.refreshMarkerWatches(w)
+	}
+	if started {
+		select {
+		case e.slowTrigger <- struct{}{}:
+		default:
+		}
 	}
 	e.notifyChange()
 }
@@ -407,7 +461,8 @@ func (e *StateEngine) refreshMarkerWatches(w *fsnotify.Watcher) {
 	if w == nil || e.cfg == nil {
 		return
 	}
-	for _, root := range e.cfg.MarkersDirs() {
+	// 仅对本机原生信号目录挂 fsnotify；Windows 下的 WSL UNC 目录由慢通道后台轮询，避免 9P 阻塞或失效。
+	for _, root := range e.nativeMarkerRoots() {
 		if strings.TrimSpace(root.Dir) == "" {
 			continue
 		}
@@ -428,6 +483,33 @@ func (e *StateEngine) refreshMarkerWatches(w *fsnotify.Watcher) {
 	}
 }
 
+func (e *StateEngine) nativeMarkerRoots() []MarkerRoot {
+	if e.cfg == nil {
+		return nil
+	}
+	dir := strings.TrimSpace(e.cfg.EffectiveMarkersDir())
+	if dir == "" {
+		return nil
+	}
+	if e.cfg.EffectiveWSLMode() == WSLModeWSLOnly {
+		return nil
+	}
+	return []MarkerRoot{{Dir: dir, CrossBoundary: false}}
+}
+
+func (e *StateEngine) crossBoundaryMarkerRoots() []MarkerRoot {
+	if e.cfg == nil {
+		return nil
+	}
+	var out []MarkerRoot
+	for _, r := range e.cfg.MarkersDirs() {
+		if r.CrossBoundary {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func (e *StateEngine) addWatchDir(w *fsnotify.Watcher, dir string) {
 	clean := filepath.Clean(dir)
 	e.mu.Lock()
@@ -440,17 +522,14 @@ func (e *StateEngine) addWatchDir(w *fsnotify.Watcher, dir string) {
 	}
 }
 
+// loop 仅处理实时文件系统事件（零扫盘、零阻塞），确保 Hook 写入在毫秒内直达上报循环。
 func (e *StateEngine) loop(ctx context.Context, w *fsnotify.Watcher) {
-	sweepTicker := time.NewTicker(5 * time.Second)
-	defer sweepTicker.Stop()
-
-	var eventsCh <-chan fsnotify.Event
-	var errsCh <-chan error
-	if w != nil {
-		eventsCh = w.Events
-		errsCh = w.Errors
+	if w == nil {
+		<-ctx.Done()
+		return
 	}
-
+	eventsCh := w.Events
+	errsCh := w.Errors
 	for {
 		select {
 		case <-ctx.Done():
@@ -475,7 +554,45 @@ func (e *StateEngine) loop(ctx context.Context, w *fsnotify.Watcher) {
 				continue
 			}
 			e.notifyChange()
-		case <-sweepTicker.C:
+		}
+	}
+}
+
+// reconcileLoop 在独立协程里按快慢两个节奏巡检：
+// - 快节奏（默认 5s）：轻量内存超时/进程存活检查与目录监听补齐（耗时毫秒级）；
+// - 慢节奏（默认 10s）：后台刷新被动文件、结构化日志与跨边界 WSL 缓存（不阻塞实时通道）。
+func (e *StateEngine) reconcileLoop(ctx context.Context, w *fsnotify.Watcher) {
+	fastEvery := e.fastSweepEvery
+	if fastEvery <= 0 {
+		fastEvery = defaultFastSweepEvery
+	}
+	slowEvery := e.slowRefreshEvery
+	if slowEvery <= 0 {
+		slowEvery = defaultSlowRefreshEvery
+	}
+
+	fastTicker := time.NewTicker(fastEvery)
+	defer fastTicker.Stop()
+	slowTicker := time.NewTicker(slowEvery)
+	defer slowTicker.Stop()
+
+	checkAndNotify := func() {
+		snap := e.Snapshot()
+		digest := sessionsDigest(snap)
+		e.mu.Lock()
+		changed := digest != e.lastDigest
+		e.lastDigest = digest
+		e.mu.Unlock()
+		if changed {
+			e.notifyChange()
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-fastTicker.C:
 			if w != nil {
 				e.refreshMarkerWatches(w)
 			}
@@ -489,19 +606,163 @@ func (e *StateEngine) loop(ctx context.Context, w *fsnotify.Watcher) {
 			if shouldPrune {
 				PruneStaleMarkers(e.cfg.EffectiveMarkersDir(), 24*time.Hour, now)
 			}
-			// Emit change notification only when reconciled snapshot digest actually changed
-			// (e.g. a PID died, a WSL marker arrived, or a passive WAL file became active/idle).
-			snap := e.Snapshot()
-			digest := sessionsDigest(snap)
-			e.mu.Lock()
-			changed := digest != e.lastDigest
-			e.lastDigest = digest
-			e.mu.Unlock()
-			if changed {
-				e.notifyChange()
-			}
+			checkAndNotify()
+		case <-slowTicker.C:
+			e.refreshSlowSources(e.nowFn())
+			checkAndNotify()
+		case <-e.slowTrigger:
+			e.refreshSlowSources(e.nowFn())
+			checkAndNotify()
 		}
 	}
+}
+
+func (e *StateEngine) invalidateRootsCache() {
+	e.rootsMu.Lock()
+	e.rootsCacheAt = time.Time{}
+	e.rootsCacheByAgent = make(map[string][]string)
+	e.rootsMu.Unlock()
+}
+
+func (e *StateEngine) statusRootsFor(agent string, useCache bool) []string {
+	if e.cfg == nil {
+		return nil
+	}
+	slug := strings.ToLower(strings.TrimSpace(agent))
+	if !useCache {
+		return e.cfg.StatusDataRoots(slug)
+	}
+	ttl := e.rootsCacheTTL
+	if ttl <= 0 {
+		ttl = defaultRootsCacheTTL
+	}
+	now := time.Now()
+	e.rootsMu.RLock()
+	if !e.rootsCacheAt.IsZero() && now.Sub(e.rootsCacheAt) < ttl {
+		if cached, ok := e.rootsCacheByAgent[slug]; ok {
+			out := append([]string(nil), cached...)
+			e.rootsMu.RUnlock()
+			return out
+		}
+	}
+	e.rootsMu.RUnlock()
+
+	roots := e.cfg.StatusDataRoots(slug)
+	e.rootsMu.Lock()
+	if e.rootsCacheAt.IsZero() || now.Sub(e.rootsCacheAt) >= ttl {
+		e.rootsCacheAt = now
+		e.rootsCacheByAgent = make(map[string][]string)
+	}
+	e.rootsCacheByAgent[slug] = append([]string(nil), roots...)
+	e.rootsMu.Unlock()
+	return roots
+}
+
+// refreshSlowSources 后台刷新被动扫描代理、结构化 IDE 日志、跨边界 WSL 信号与未被监听的额外 Codex 目录。
+// 内部全部走文件/数据库指纹缓存，未改动的文件与数据库不会重复解析。
+func (e *StateEngine) refreshSlowSources(now time.Time) {
+	if e.cfg == nil {
+		return
+	}
+	// 1. 跨边界 WSL 信号目录（仅在 Windows + WSL 场景存在）。
+	var wslMarkers []MarkerEntry
+	if wslRoots := e.crossBoundaryMarkerRoots(); len(wslRoots) > 0 {
+		wslMarkers = ReadAllMarkers(wslRoots)
+	}
+
+	// 2. 未被 CodexFileSource 实时监听的额外 Codex 目录（例如 WSL UNC 目录或降级模式）。
+	var extraCodex []CodexSessionMeta
+	codexMode := e.cfg.StatusAgentMode("codex")
+	if codexMode != StatusModeOff && codexMode != StatusModeHook {
+		extraCodex = e.scanUnwatchedCodexRoots()
+	}
+
+	// 3. 结构化 IDE 任务日志（Cline / Roo / Kilo）。
+	var clineList []apitypes.Session
+	for _, agent := range []string{"cline", "roo", "kilo"} {
+		mode := e.cfg.StatusAgentMode(agent)
+		if mode == StatusModeOff || mode == StatusModeHook {
+			continue
+		}
+		roots := e.statusRootsFor(agent, true)
+		if len(roots) == 0 {
+			continue
+		}
+		clineList = append(clineList, scanClineFamilyStates(agent, roots, now)...)
+	}
+
+	// 4. 其余代理的被动文件 / SQLite WAL 推断。
+	var passiveList []apitypes.Session
+	for _, spec := range allAgentSpecs {
+		if spec.Slug == "codex" || spec.Slug == "cline" || spec.Slug == "roo" {
+			continue
+		}
+		mode := e.cfg.StatusAgentMode(spec.Slug)
+		if mode == StatusModeOff || mode == StatusModeHook {
+			continue
+		}
+		roots := e.statusRootsFor(spec.Slug, true)
+		if len(roots) == 0 {
+			continue
+		}
+		passiveList = append(passiveList, scanPassiveAgentStates(spec.Slug, roots, now)...)
+	}
+
+	e.slowMu.Lock()
+	e.cachedWSLMarkers = wslMarkers
+	e.cachedExtraCodex = extraCodex
+	e.cachedCline = clineList
+	e.cachedPassive = passiveList
+	e.slowReady = true
+	e.slowMu.Unlock()
+}
+
+func (e *StateEngine) scanUnwatchedCodexRoots() []CodexSessionMeta {
+	e.mu.RLock()
+	cw := e.codexWatch
+	watched := e.codexWatchedRoots
+	e.mu.RUnlock()
+
+	roots := e.statusRootsFor("codex", true)
+	var out []CodexSessionMeta
+	for _, r := range roots {
+		if cw != nil && cw.Ready() {
+			if _, ok := watched[normalizeRootKey(r)]; ok {
+				continue
+			}
+		}
+		metas, _ := ScanCodexWithMeta(r)
+		out = append(out, metas...)
+	}
+	return out
+}
+
+func isWSLUncPath(p string) bool {
+	low := strings.ToLower(strings.TrimSpace(p))
+	return strings.HasPrefix(low, `\\wsl.localhost\`) || strings.HasPrefix(low, `\\wsl$\`) ||
+		low == `\\wsl.localhost` || low == `\\wsl$`
+}
+
+func splitNativeAndWSLRoots(roots []string) (native []string, wsl []string) {
+	for _, r := range roots {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		if isWSLUncPath(r) {
+			wsl = append(wsl, r)
+		} else {
+			native = append(native, r)
+		}
+	}
+	return native, wsl
+}
+
+func normalizeRootKey(p string) string {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
 }
 
 func sessionsDigest(sessions []apitypes.Session) string {
@@ -526,14 +787,45 @@ func sessionsDigest(sessions []apitypes.Session) string {
 }
 
 // Snapshot computes the authoritative, fused, reconciled session list across all 26 agents.
+// In live watch mode (after Start), Snapshot runs purely on the fast path (native markers +
+// in-memory incremental Codex watcher + background-cached passive/Cline/WSL + fingerprinted DB meta).
+// In one-shot/test mode (without Start), it evaluates all sources synchronously.
 func (e *StateEngine) Snapshot() []apitypes.Session {
 	now := e.nowFn()
 	if e.cfg == nil {
 		return []apitypes.Session{}
 	}
 
-	// 1. Collect & reconcile local marker bus (native + WSL cross-boundary).
-	rawMarkers := ReadAllMarkers(e.cfg.MarkersDirs())
+	e.mu.RLock()
+	liveMode := e.started
+	e.mu.RUnlock()
+
+	var (
+		slowReady        bool
+		cachedWSLMarkers []MarkerEntry
+		cachedExtraCodex []CodexSessionMeta
+		cachedCline      []apitypes.Session
+		cachedPassive    []apitypes.Session
+	)
+	if liveMode {
+		e.slowMu.RLock()
+		slowReady = e.slowReady
+		if slowReady {
+			cachedWSLMarkers = append([]MarkerEntry(nil), e.cachedWSLMarkers...)
+			cachedExtraCodex = append([]CodexSessionMeta(nil), e.cachedExtraCodex...)
+			cachedCline = append([]apitypes.Session(nil), e.cachedCline...)
+			cachedPassive = append([]apitypes.Session(nil), e.cachedPassive...)
+		}
+		e.slowMu.RUnlock()
+	}
+
+	// 1. Collect & reconcile local marker bus (native real-time + WSL cross-boundary).
+	var rawMarkers []MarkerEntry
+	if liveMode && slowReady {
+		rawMarkers = mergeMarkerSlices(ReadAllMarkers(e.nativeMarkerRoots()), cachedWSLMarkers)
+	} else {
+		rawMarkers = ReadAllMarkers(e.cfg.MarkersDirs())
+	}
 	markerByKey := make(map[string]MarkerEntry, len(rawMarkers))
 	codexMarkers := make([]MarkerEntry, 0, 4)
 
@@ -567,7 +859,11 @@ func (e *StateEngine) Snapshot() []apitypes.Session {
 	if codexMode != StatusModeOff {
 		var rollouts []CodexSessionMeta
 		if codexMode != StatusModeHook {
-			rollouts = e.collectCodexRollouts()
+			if liveMode && slowReady {
+				rollouts = e.collectCodexRolloutsFast(cachedExtraCodex)
+			} else {
+				rollouts = e.collectCodexRollouts()
+			}
 		}
 		fusedCodex := fuseCodexSignals(codexMarkers, rollouts, now)
 		for _, s := range fusedCodex {
@@ -576,52 +872,85 @@ func (e *StateEngine) Snapshot() []apitypes.Session {
 	}
 
 	// 3. Structured IDE task logs (Cline / Roo / Kilo VS Code ui_messages.json + Cline CLI).
-	for _, agent := range []string{"cline", "roo", "kilo"} {
-		mode := e.cfg.StatusAgentMode(agent)
+	mergeCline := func(sess apitypes.Session) {
+		mode := e.cfg.StatusAgentMode(sess.Agent)
 		if mode == StatusModeOff || mode == StatusModeHook {
-			continue
+			return
 		}
-		roots := e.cfg.StatusDataRoots(agent)
-		for _, sess := range scanClineFamilyStates(agent, roots, now) {
-			key := sess.Agent + "\x00" + sess.SessionID
-			if existing, exists := resultByKey[key]; exists {
-				// Exact marker wins if newer; still borrow richer display/cwd/assistant text.
-				resultByKey[key] = mergeSessionMeta(existing, sess)
-			} else {
-				resultByKey[key] = sess
+		sess, keep := reconcileCachedClineSession(sess, now)
+		if !keep {
+			return
+		}
+		key := sess.Agent + "\x00" + sess.SessionID
+		if existing, exists := resultByKey[key]; exists {
+			resultByKey[key] = mergeSessionMeta(existing, sess)
+		} else {
+			resultByKey[key] = sess
+		}
+	}
+	if liveMode && slowReady {
+		for _, sess := range cachedCline {
+			mergeCline(sess)
+		}
+	} else {
+		for _, agent := range []string{"cline", "roo", "kilo"} {
+			mode := e.cfg.StatusAgentMode(agent)
+			if mode == StatusModeOff || mode == StatusModeHook {
+				continue
+			}
+			roots := e.statusRootsFor(agent, false)
+			for _, sess := range scanClineFamilyStates(agent, roots, now) {
+				mergeCline(sess)
 			}
 		}
 	}
 
 	// 4. Passive / file fallback across remaining agents (strictly ConfidenceInferred, working<->idle only).
-	for _, spec := range allAgentSpecs {
-		if spec.Slug == "codex" || spec.Slug == "cline" || spec.Slug == "roo" {
-			continue
-		}
-		mode := e.cfg.StatusAgentMode(spec.Slug)
+	mergePassive := func(sess apitypes.Session) {
+		mode := e.cfg.StatusAgentMode(sess.Agent)
 		if mode == StatusModeOff || mode == StatusModeHook {
-			continue
+			return
 		}
-		roots := e.cfg.StatusDataRoots(spec.Slug)
-		if len(roots) == 0 {
-			continue
+		sess, keep := reconcileCachedPassiveSession(sess, now)
+		if !keep {
+			return
 		}
-		for _, sess := range scanPassiveAgentStates(spec.Slug, roots, now) {
-			// Enforce Lock #6: inferred channels ONLY transition working <-> idle, NEVER done/confirm.
-			sess = enforceInferredSemantics(sess)
-			key := sess.Agent + "\x00" + sess.SessionID
-			if existing, exists := resultByKey[key]; exists {
-				// Fresh marker wins over passive file scan (never let mtime overwrite exact done/idle/confirm).
-				resultByKey[key] = mergeSessionMeta(existing, sess)
+		// Enforce Lock #6: inferred channels ONLY transition working <-> idle, NEVER done/confirm.
+		sess = enforceInferredSemantics(sess)
+		key := sess.Agent + "\x00" + sess.SessionID
+		if existing, exists := resultByKey[key]; exists {
+			// Fresh marker wins over passive file scan (never let mtime overwrite exact done/idle/confirm).
+			resultByKey[key] = mergeSessionMeta(existing, sess)
+			return
+		}
+		// Avoid duplicate passive entry when an exact marker for the same agent + cwd
+		// uses a synthetic session ID; skip for antigravity where conversation_id is exact
+		// and multiple independent tabs often share one project cwd.
+		if sess.Agent != "antigravity" && hasExactMarkerForAgentCwd(resultByKey, sess.Agent, sess.Cwd, now) {
+			return
+		}
+		resultByKey[key] = sess
+	}
+	if liveMode && slowReady {
+		for _, sess := range cachedPassive {
+			mergePassive(sess)
+		}
+	} else {
+		for _, spec := range allAgentSpecs {
+			if spec.Slug == "codex" || spec.Slug == "cline" || spec.Slug == "roo" {
 				continue
 			}
-			// Avoid duplicate passive entry when an exact marker for the same agent + cwd
-			// uses a synthetic session ID; skip for antigravity where conversation_id is exact
-			// and multiple independent tabs often share one project cwd.
-			if sess.Agent != "antigravity" && hasExactMarkerForAgentCwd(resultByKey, sess.Agent, sess.Cwd, now) {
+			mode := e.cfg.StatusAgentMode(spec.Slug)
+			if mode == StatusModeOff || mode == StatusModeHook {
 				continue
 			}
-			resultByKey[key] = sess
+			roots := e.statusRootsFor(spec.Slug, false)
+			if len(roots) == 0 {
+				continue
+			}
+			for _, sess := range scanPassiveAgentStates(spec.Slug, roots, now) {
+				mergePassive(sess)
+			}
 		}
 	}
 
@@ -634,8 +963,8 @@ func (e *StateEngine) Snapshot() []apitypes.Session {
 	}
 
 	// 4.5 Enrich Antigravity sessions with parent_conversation_id, title, agent_name,
-	// and live background-task run state from conversation_summaries.db before universal subagent folding.
-	enrichAntigravitySessions(out, e.cfg.StatusDataRoots("antigravity"), markerByKey, now)
+	// and live background-task run state from fingerprinted conversation_summaries.db cache.
+	e.enrichAntigravitySessionsLive(out, markerByKey, now, liveMode)
 
 	// 5. Universal subagent folding + deterministic sort.
 	out = FoldSubagentStates(out)
@@ -743,9 +1072,111 @@ func formatLinkCandidatesSignature(candidates []SessionLinkCandidate) string {
 	return b.String()
 }
 
+func mergeMarkerSlices(native, cross []MarkerEntry) []MarkerEntry {
+	if len(cross) == 0 {
+		return native
+	}
+	if len(native) == 0 {
+		return cross
+	}
+	byKey := make(map[string]MarkerEntry, len(native)+len(cross))
+	for _, m := range native {
+		byKey[m.Agent+"\x00"+m.SessionID] = m
+	}
+	for _, m := range cross {
+		k := m.Agent + "\x00" + m.SessionID
+		if prev, exists := byKey[k]; !exists || m.UpdatedAt.After(prev.UpdatedAt) {
+			byKey[k] = m
+		}
+	}
+	out := make([]MarkerEntry, 0, len(byKey))
+	for _, m := range byKey {
+		out = append(out, m)
+	}
+	return out
+}
+
+func reconcileCachedClineSession(s apitypes.Session, now time.Time) (apitypes.Session, bool) {
+	if s.UpdatedAt.IsZero() {
+		return s, true
+	}
+	age := now.Sub(s.UpdatedAt)
+	if s.Confidence == apitypes.ConfidenceInferred {
+		return reconcileCachedPassiveSession(s, now)
+	}
+	switch s.State {
+	case apitypes.StateWorking:
+		if age > clineWorkingStale {
+			s.State = apitypes.StateIdle
+		}
+	case apitypes.StateConfirm:
+		if age > clineConfirmStale {
+			s.State = apitypes.StateIdle
+			s.AttentionReason = ""
+		}
+	case apitypes.StateDone:
+		if age > clineDoneStale {
+			s.State = apitypes.StateIdle
+		}
+	}
+	if s.State == apitypes.StateIdle && age > passiveIdleDrop {
+		return s, false
+	}
+	if s.State != apitypes.StateConfirm {
+		s.AttentionReason = ""
+	}
+	return s, true
+}
+
+func reconcileCachedPassiveSession(s apitypes.Session, now time.Time) (apitypes.Session, bool) {
+	if s.UpdatedAt.IsZero() {
+		return s, true
+	}
+	age := now.Sub(s.UpdatedAt)
+	if age > passiveIdleDrop {
+		return s, false
+	}
+	if age <= passiveWorkingWindow {
+		s.State = apitypes.StateWorking
+	} else {
+		s.State = apitypes.StateIdle
+	}
+	return s, true
+}
+
+func (e *StateEngine) collectCodexRolloutsFast(cachedExtra []CodexSessionMeta) []CodexSessionMeta {
+	e.mu.RLock()
+	cw := e.codexWatch
+	e.mu.RUnlock()
+
+	var all []CodexSessionMeta
+	byID := make(map[string]int)
+	addOrKeepNewer := func(m CodexSessionMeta) {
+		if idx, dup := byID[m.Session.SessionID]; dup {
+			if m.Session.UpdatedAt.After(all[idx].Session.UpdatedAt) {
+				all[idx] = m
+			}
+			return
+		}
+		byID[m.Session.SessionID] = len(all)
+		all = append(all, m)
+	}
+
+	if cw != nil && cw.Ready() {
+		for _, m := range cw.SnapshotWithMeta() {
+			addOrKeepNewer(m)
+		}
+	}
+	for _, m := range cachedExtra {
+		addOrKeepNewer(m)
+	}
+	return all
+}
+
 func (e *StateEngine) collectCodexRollouts() []CodexSessionMeta {
 	e.mu.RLock()
 	cw := e.codexWatch
+	watched := e.codexWatchedRoots
 	e.mu.RUnlock()
 
 	roots := e.cfg.StatusDataRoots("codex")
@@ -766,9 +1197,11 @@ func (e *StateEngine) collectCodexRollouts() []CodexSessionMeta {
 		for _, m := range cw.SnapshotWithMeta() {
 			addOrKeepNewer(m)
 		}
-		// Scan any additional roots (e.g. WSL or Orca managed codex sessions).
-		for i := 1; i < len(roots); i++ {
-			extra, _ := ScanCodexWithMeta(roots[i])
+		for _, r := range roots {
+			if _, ok := watched[normalizeRootKey(r)]; ok {
+				continue
+			}
+			extra, _ := ScanCodexWithMeta(r)
 			for _, m := range extra {
 				addOrKeepNewer(m)
 			}
@@ -973,14 +1406,11 @@ func hasExactMarkerForAgentCwd(byKey map[string]apitypes.Session, agent, cwd str
 	return false
 }
 
-// enrichAntigravitySessions attaches parent_session_id, real title, cwd, subagent role name,
-// and live background-task run state from Antigravity's local conversation_summaries.db.
-func enrichAntigravitySessions(sessions []apitypes.Session, roots []string, markerByKey map[string]MarkerEntry, now time.Time) {
-	if len(sessions) == 0 || len(roots) == 0 {
+// enrichAntigravitySessionsLive 在常驻模式下优先复用根目录缓存，
+// 若遇到新创建的 Antigravity 会话槽位则自动节流刷新一次目录列表，避免漏掉新会话标题或子代理映射。
+func (e *StateEngine) enrichAntigravitySessionsLive(sessions []apitypes.Session, markerByKey map[string]MarkerEntry, now time.Time, liveMode bool) {
+	if len(sessions) == 0 {
 		return
-	}
-	if now.IsZero() {
-		now = time.Now().UTC()
 	}
 	hasAgy := false
 	for i := range sessions {
@@ -992,9 +1422,62 @@ func enrichAntigravitySessions(sessions []apitypes.Session, roots []string, mark
 	if !hasAgy {
 		return
 	}
+	roots := e.statusRootsFor("antigravity", liveMode)
 	meta := loadAntigravityMeta(roots)
-	if len(meta) == 0 {
+	if liveMode {
+		missing := false
+		for i := range sessions {
+			if sessions[i].Agent == "antigravity" {
+				if _, ok := meta[sessions[i].SessionID]; !ok {
+					missing = true
+					break
+				}
+			}
+		}
+		if missing {
+			e.rootsMu.Lock()
+			canRefresh := e.lastAgyMissRefresh.IsZero() || time.Since(e.lastAgyMissRefresh) >= 2*time.Second
+			if canRefresh {
+				e.lastAgyMissRefresh = time.Now()
+			}
+			e.rootsMu.Unlock()
+			if canRefresh {
+				freshRoots := e.cfg.StatusDataRoots("antigravity")
+				e.rootsMu.Lock()
+				e.rootsCacheByAgent["antigravity"] = append([]string(nil), freshRoots...)
+				e.rootsMu.Unlock()
+				meta = loadAntigravityMeta(freshRoots)
+			}
+		}
+	}
+	applyAntigravityMetaToSessions(sessions, meta, markerByKey, now)
+}
+
+// enrichAntigravitySessions attaches parent_conversation_id, real title, cwd, subagent role name,
+// and live background-task run state from Antigravity's local conversation_summaries.db.
+func enrichAntigravitySessions(sessions []apitypes.Session, roots []string, markerByKey map[string]MarkerEntry, now time.Time) {
+	if len(sessions) == 0 || len(roots) == 0 {
 		return
+	}
+	hasAgy := false
+	for i := range sessions {
+		if sessions[i].Agent == "antigravity" {
+			hasAgy = true
+			break
+		}
+	}
+	if !hasAgy {
+		return
+	}
+	applyAntigravityMetaToSessions(sessions, loadAntigravityMeta(roots), markerByKey, now)
+}
+
+func applyAntigravityMetaToSessions(sessions []apitypes.Session, meta map[string]antigravitySessionMeta, markerByKey map[string]MarkerEntry, now time.Time) {
+	if len(sessions) == 0 || len(meta) == 0 {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 	for i := range sessions {
 		s := &sessions[i]

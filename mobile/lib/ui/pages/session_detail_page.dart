@@ -984,7 +984,6 @@ class _SessionTrendCardState extends State<_SessionTrendCard> {
       case _SessionTrendTab.context:
         body = _SessionContextGrowthChart(
           points: widget.contextTrace,
-          anomalyCount: widget.cacheAnomalyCount,
         );
     }
 
@@ -1045,11 +1044,9 @@ class _SessionTrendCardState extends State<_SessionTrendCard> {
 class _SessionContextGrowthChart extends StatelessWidget {
   const _SessionContextGrowthChart({
     required this.points,
-    required this.anomalyCount,
   });
 
   final List<SessionContextPoint> points;
-  final int anomalyCount;
 
   @override
   Widget build(BuildContext context) {
@@ -1069,26 +1066,45 @@ class _SessionContextGrowthChart extends StatelessWidget {
     final indexed = <({int seq, SessionContextPoint pt})>[
       for (var i = 0; i < points.length; i++) (seq: i + 1, pt: points[i]),
     ];
+    final hasCacheRate = points.any((p) => p.cacheHitRate != null);
     final anomalies = indexed.where((e) => e.pt.cacheAnomaly).toList();
+    final cacheAnomalies = hasCacheRate
+        ? anomalies.where((e) => e.pt.cacheHitRate != null).toList()
+        : const <({int seq, SessionContextPoint pt})>[];
+    final fallbackAnomalies = hasCacheRate
+        ? anomalies.where((e) => e.pt.cacheHitRate == null).toList()
+        : anomalies;
+    final cacheLineColor = c.done.withValues(alpha: c.isDark ? 0.88 : 0.92);
+
+    // 统一合并同 X 坐标的多序列提示，避免上下文曲线、缓存命中曲线与异常标记触发重复浮窗。
     final trackball = TrackballBehavior(
       enable: true,
       activationMode: ActivationMode.singleTap,
+      tooltipDisplayMode: TrackballDisplayMode.groupAllPoints,
+      tooltipAlignment: ChartAlignment.center,
       lineType: TrackballLineType.vertical,
       lineDashArray: const [3, 3],
       lineWidth: 1.1,
       lineColor: c.primary.withValues(alpha: 0.5),
+      markerSettings: const TrackballMarkerSettings(
+        markerVisibility: TrackballVisibilityMode.visible,
+        width: 7,
+        height: 7,
+        borderWidth: 1.5,
+      ),
       builder: (BuildContext context, TrackballDetails details) {
-        final idx = details.pointIndex;
-        // 序列 1 为缓存异常散点，需从 anomalies 列表按索引取值，避免错位读取主序列。
-        final source = details.seriesIndex == 1 ? anomalies : indexed;
-        if (idx == null || idx < 0 || idx >= source.length) {
+        final groupIndices = details.groupingModeInfo?.currentPointIndices;
+        final idx = (groupIndices != null && groupIndices.isNotEmpty)
+            ? groupIndices.first
+            : details.pointIndex;
+        if (idx == null || idx < 0 || idx >= indexed.length) {
           return const SizedBox.shrink();
         }
-        final entry = source[idx];
+        final entry = indexed[idx];
         final pt = entry.pt;
         return Container(
-          constraints: const BoxConstraints(maxWidth: 210),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          constraints: const BoxConstraints(maxWidth: 224),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
           decoration: BoxDecoration(
             color: c.isDark ? const Color(0xF022222A) : const Color(0xF51C1917),
             borderRadius: BorderRadius.circular(8),
@@ -1106,20 +1122,62 @@ class _SessionContextGrowthChart extends StatelessWidget {
                   fontFeatures: kTabularFigures,
                 ),
               ),
-              const SizedBox(height: 2),
-              Text(
-                '上下文 ${formatTokens(pt.contextTokens, empty: '0')}${pt.cacheHitRate != null ? ' · 命中 ${formatPercent(pt.cacheHitRate)}' : ''}',
-                style: const TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w700,
-                  color: Color(0xFFF6F5F2),
-                  fontFeatures: kTabularFigures,
-                ),
+              const SizedBox(height: 3),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: c.primary,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    '上下文 ${formatTokens(pt.contextTokens, empty: '0')}',
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFFF6F5F2),
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                ],
               ),
-              if (pt.cacheAnomaly && pt.anomalyReason.isNotEmpty) ...[
+              if (pt.cacheHitRate != null) ...[
                 const SizedBox(height: 2),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: pt.cacheAnomaly ? c.confirm : cacheLineColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      '缓存命中 ${formatPercent(pt.cacheHitRate)}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: pt.cacheAnomaly
+                            ? c.confirm
+                            : const Color(0xE6F6F5F2),
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              if (pt.cacheAnomaly && pt.anomalyReason.isNotEmpty) ...[
+                const SizedBox(height: 3),
                 Text(
-                  '异常：${pt.anomalyReason}',
+                  '回落：${pt.anomalyReason}',
                   style: TextStyle(
                     fontSize: 10,
                     fontWeight: FontWeight.w600,
@@ -1136,8 +1194,27 @@ class _SessionContextGrowthChart extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        Padding(
+          padding: const EdgeInsets.only(bottom: 4),
+          child: Wrap(
+            spacing: 12,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _ContextLegendItem(color: c.primary, label: '上下文'),
+              if (hasCacheRate)
+                _ContextLegendItem(color: cacheLineColor, label: '缓存命中'),
+              if (anomalies.isNotEmpty)
+                _ContextLegendItem(
+                  color: c.confirm,
+                  label: '异常回落',
+                  isDot: true,
+                ),
+            ],
+          ),
+        ),
         SizedBox(
-          height: 136,
+          height: 148,
           child: SfCartesianChart(
             margin: const EdgeInsets.fromLTRB(0, 6, 4, 0),
             plotAreaBorderWidth: 0,
@@ -1156,6 +1233,7 @@ class _SessionContextGrowthChart extends StatelessWidget {
             primaryYAxis: NumericAxis(
               minimum: 0,
               desiredIntervals: 3,
+              plotOffset: 4,
               axisLine: const AxisLine(width: 0),
               majorTickLines: const MajorTickLines(size: 0),
               majorGridLines: MajorGridLines(
@@ -1173,6 +1251,29 @@ class _SessionContextGrowthChart extends StatelessWidget {
                 ),
               ),
             ),
+            axes: <ChartAxis>[
+              if (hasCacheRate)
+                NumericAxis(
+                  name: 'cacheHitAxis',
+                  opposedPosition: true,
+                  minimum: 0,
+                  maximum: 100,
+                  interval: 50,
+                  plotOffset: 4,
+                  axisLine: const AxisLine(width: 0),
+                  majorTickLines: const MajorTickLines(size: 0),
+                  majorGridLines: const MajorGridLines(width: 0),
+                  axisLabelFormatter: (AxisLabelRenderDetails details) =>
+                      ChartAxisLabel(
+                    '${details.value.round()}%',
+                    TextStyle(
+                      fontSize: 9.5,
+                      color: cacheLineColor.withValues(alpha: 0.78),
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                ),
+            ],
             series: <CartesianSeries<({int seq, SessionContextPoint pt}),
                 String>>[
               SplineAreaSeries<({int seq, SessionContextPoint pt}), String>(
@@ -1188,24 +1289,62 @@ class _SessionContextGrowthChart extends StatelessWidget {
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
                   colors: [
-                    c.primary.withValues(alpha: c.isDark ? 0.28 : 0.20),
+                    c.primary.withValues(alpha: c.isDark ? 0.26 : 0.18),
                     c.primary.withValues(alpha: 0.0),
                   ],
                 ),
                 animationDuration: 360,
               ),
-              if (anomalies.isNotEmpty)
+              if (hasCacheRate)
+                LineSeries<({int seq, SessionContextPoint pt}), String>(
+                  name: '缓存命中',
+                  yAxisName: 'cacheHitAxis',
+                  dataSource: indexed,
+                  xValueMapper: (p, _) => '#${p.seq}',
+                  yValueMapper: (p, _) => p.pt.cacheHitRate == null
+                      ? null
+                      : (p.pt.cacheHitRate! * 100.0).clamp(0.0, 100.0),
+                  emptyPointSettings: const EmptyPointSettings(
+                    mode: EmptyPointMode.gap,
+                  ),
+                  color: cacheLineColor,
+                  width: 1.6,
+                  animationDuration: 360,
+                ),
+              if (cacheAnomalies.isNotEmpty)
                 ScatterSeries<({int seq, SessionContextPoint pt}), String>(
                   name: '缓存回落',
-                  dataSource: anomalies,
+                  yAxisName: 'cacheHitAxis',
+                  dataSource: cacheAnomalies,
+                  xValueMapper: (p, _) => '#${p.seq}',
+                  yValueMapper: (p, _) =>
+                      (p.pt.cacheHitRate! * 100.0).clamp(0.0, 100.0),
+                  color: c.confirm,
+                  enableTrackball: false,
+                  enableTooltip: false,
+                  markerSettings: MarkerSettings(
+                    isVisible: true,
+                    width: 8.5,
+                    height: 8.5,
+                    borderWidth: 1.8,
+                    borderColor: c.card,
+                  ),
+                  animationDuration: 360,
+                ),
+              if (fallbackAnomalies.isNotEmpty)
+                ScatterSeries<({int seq, SessionContextPoint pt}), String>(
+                  name: '缓存回落',
+                  dataSource: fallbackAnomalies,
                   xValueMapper: (p, _) => '#${p.seq}',
                   yValueMapper: (p, _) => p.pt.contextTokens.toDouble(),
                   color: c.confirm,
+                  enableTrackball: false,
+                  enableTooltip: false,
                   markerSettings: MarkerSettings(
                     isVisible: true,
-                    width: 8,
-                    height: 8,
-                    borderWidth: 1.5,
+                    width: 8.5,
+                    height: 8.5,
+                    borderWidth: 1.8,
                     borderColor: c.card,
                   ),
                   animationDuration: 360,
@@ -1213,47 +1352,55 @@ class _SessionContextGrowthChart extends StatelessWidget {
             ],
           ),
         ),
-        if (anomalies.isNotEmpty) ...[
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              for (final a in anomalies.take(4))
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: c.confirmSoft,
-                    borderRadius: BorderRadius.circular(QingyaRadius.xs),
-                  ),
-                  child: Text(
-                    '#${a.seq} ${formatTokens(a.pt.contextTokens, empty: '0')} · ${a.pt.anomalyReason.isNotEmpty ? a.pt.anomalyReason : '缓存回落'}',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
-                      color: c.confirm,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                ),
-              if (anomalyCount > 4)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Text(
-                    '+${anomalyCount - 4} 处',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: c.textTertiary,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                ),
-            ],
+      ],
+    );
+  }
+}
+
+class _ContextLegendItem extends StatelessWidget {
+  const _ContextLegendItem({
+    required this.color,
+    required this.label,
+    this.isDot = false,
+  });
+
+  final Color color;
+  final String label;
+  final bool isDot;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (isDot)
+          Container(
+            width: 6.5,
+            height: 6.5,
+            decoration: BoxDecoration(
+              color: color,
+              shape: BoxShape.circle,
+            ),
+          )
+        else
+          Container(
+            width: 11,
+            height: 2,
+            decoration: BoxDecoration(
+              color: color,
+              borderRadius: BorderRadius.circular(1),
+            ),
           ),
-        ],
+        const SizedBox(width: 5),
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 10.5,
+            color: c.textTertiary,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
       ],
     );
   }

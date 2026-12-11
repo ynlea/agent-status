@@ -199,6 +199,67 @@ void main() {
         find.descendant(of: homeHeader, matching: find.byTooltip('刷新')),
         findsOneWidget,
       );
+
+      // 桌面顶栏最右侧全局固定显示深浅主题切换按钮，跨页坐标完全一致且一键切换深浅主题
+      final initialToggle = find.descendant(
+        of: homeHeader,
+        matching: find.byTooltip('切换深色外观'),
+      );
+      final isLightInitially = initialToggle.evaluate().isNotEmpty;
+      final toggleOnHome = isLightInitially
+          ? initialToggle
+          : find.descendant(
+              of: homeHeader,
+              matching: find.byTooltip('切换浅色外观'),
+            );
+      expect(toggleOnHome, findsOneWidget);
+      final homeToggleCenter = tester.getCenter(toggleOnHome);
+
+      // 切换到「用量」与「会话」页，验证主题按钮在所有页面都固定在完全相同的全局右上角坐标
+      await tester.tap(find.text('用量'));
+      await tester.pumpAndSettle();
+      final usageHeader = find.descendant(
+        of: find.byType(UsagePage),
+        matching: find.byType(QingyaGlassHeader),
+      );
+      final toggleOnUsage = find.descendant(
+        of: usageHeader,
+        matching: find.byTooltip(isLightInitially ? '切换深色外观' : '切换浅色外观'),
+      );
+      expect(toggleOnUsage, findsOneWidget);
+      final usageToggleCenter = tester.getCenter(toggleOnUsage);
+      expect(usageToggleCenter.dx, closeTo(homeToggleCenter.dx, 0.5));
+      expect(usageToggleCenter.dy, closeTo(homeToggleCenter.dy, 0.5));
+
+      await tester.tap(find.text('会话'));
+      // 桌面会话页含持续流动光学动效，先完成页签转场再按帧推进而非 pumpAndSettle
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 420));
+      final sessionsHeader = find.descendant(
+        of: find.byType(SessionsPage),
+        matching: find.byType(QingyaGlassHeader),
+      );
+      final toggleOnSessions = find.descendant(
+        of: sessionsHeader,
+        matching: find.byTooltip(isLightInitially ? '切换深色外观' : '切换浅色外观'),
+      );
+      expect(toggleOnSessions, findsOneWidget);
+      final sessionsToggleCenter = tester.getCenter(toggleOnSessions);
+      expect(sessionsToggleCenter.dx, closeTo(homeToggleCenter.dx, 0.5));
+      expect(sessionsToggleCenter.dy, closeTo(homeToggleCenter.dy, 0.5));
+
+      // 点击切换主题，提示文案与实际外观亮度立即翻转
+      await tester.tap(toggleOnSessions);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      final flippedTooltip = isLightInitially ? '切换浅色外观' : '切换深色外观';
+      expect(
+        find.descendant(
+          of: sessionsHeader,
+          matching: find.byTooltip(flippedTooltip),
+        ),
+        findsOneWidget,
+      );
     },
   );
 

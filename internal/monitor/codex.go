@@ -34,12 +34,21 @@ func ScanCodex(root string) ([]apitypes.Session, error) {
 	return out, nil
 }
 
+const (
+	// codexIdleDrop 与状态机保持一致，超过 24 小时未改动的历史日志在打开前直接跳过。
+	codexIdleDrop = 24 * time.Hour
+	// codexTailReadThreshold 超过该大小的活跃日志采用“读头部元信息 + 读尾部事件窗”，避免重读整个大文件。
+	codexTailReadThreshold int64 = 512 * 1024
+	codexHeadMetaBytes     int64 = 64 * 1024
+)
+
 // ScanCodexWithMeta returns finalized Codex sessions together with thread IDs and
 // last tool-output timestamps for multi-signal reconciliation.
 func ScanCodexWithMeta(root string) ([]CodexSessionMeta, error) {
 	if root == "" {
 		return nil, nil
 	}
+	now := time.Now().UTC()
 	var items []codexSessionItem
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -50,6 +59,10 @@ func ScanCodexWithMeta(root string) ([]CodexSessionMeta, error) {
 		}
 		base := d.Name()
 		if !strings.HasPrefix(base, "rollout-") || !strings.HasSuffix(base, ".jsonl") {
+			return nil
+		}
+		// 先按文件修改时间剪枝，避免每次扫描都打开数百个已过期的历史日志。
+		if info, err := d.Info(); err == nil && now.Sub(info.ModTime().UTC()) > codexIdleDrop {
 			return nil
 		}
 		if item, ok := parseCodexRolloutItem(path); ok {
@@ -527,18 +540,65 @@ func extractCodexAssistantText(rowType, payloadType string, payload map[string]i
 }
 
 func loadCodexRollout(path string) (codexRolloutState, int64, apitypes.Session, bool) {
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		return codexRolloutState{}, 0, apitypes.Session{}, false
+	}
+	now := time.Now().UTC()
+	fileMod := fi.ModTime().UTC()
+	// 超过 24 小时未改动的冷文件直接跳过，不打开读取磁盘内容。
+	if now.Sub(fileMod) > codexIdleDrop {
+		return codexRolloutState{}, fi.Size(), apitypes.Session{}, false
+	}
+
 	f, err := os.Open(path)
 	if err != nil {
 		return codexRolloutState{}, 0, apitypes.Session{}, false
 	}
 	defer f.Close()
 
-	// Keep session_meta (usually line 1) plus a trailing event window so large
-	// rollouts still attach parent hierarchy without replaying entire history.
+	// 重新通过已打开句柄获取实时文件大小，防止 Windows NTFS 目录缓存滞后。
+	if openInfo, statErr := f.Stat(); statErr == nil && !openInfo.IsDir() {
+		fi = openInfo
+		fileMod = fi.ModTime().UTC()
+	}
+
 	var metaLines []string
 	var recent []string
-	reader := bufio.NewReaderSize(f, 64*1024)
 	var offset int64
+
+	if fi.Size() > codexTailReadThreshold {
+		metaLines, recent, offset = readCodexHeadAndTail(f, fi.Size())
+	}
+	if offset == 0 && fi.Size() > 0 && len(metaLines) == 0 && len(recent) == 0 {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return codexRolloutState{}, 0, apitypes.Session{}, false
+		}
+		var ok bool
+		metaLines, recent, offset, ok = readCodexSequential(f)
+		if !ok {
+			return codexRolloutState{}, 0, apitypes.Session{}, false
+		}
+	}
+	if len(metaLines) == 0 && len(recent) == 0 {
+		return newCodexRolloutState(path), offset, apitypes.Session{}, false
+	}
+
+	state := newCodexRolloutState(path)
+	for _, line := range metaLines {
+		state.applyLine(line, fileMod)
+	}
+	for _, line := range recent {
+		state.applyLine(line, fileMod)
+	}
+	session, ok := state.session(fileMod, now)
+	return state, offset, session, ok
+}
+
+func readCodexSequential(f *os.File) (metaLines []string, recent []string, offset int64, ok bool) {
+	// Keep session_meta (usually line 1) plus a trailing event window so large
+	// rollouts still attach parent hierarchy without replaying entire history.
+	reader := bufio.NewReaderSize(f, 64*1024)
 	for {
 		line, readErr := reader.ReadString('\n')
 		if len(line) > 0 && strings.HasSuffix(line, "\n") {
@@ -560,27 +620,87 @@ func loadCodexRollout(path string) (codexRolloutState, int64, apitypes.Session, 
 			break
 		}
 		if readErr != nil {
-			return codexRolloutState{}, 0, apitypes.Session{}, false
+			return nil, nil, 0, false
 		}
 	}
-	if len(metaLines) == 0 && len(recent) == 0 {
-		return newCodexRolloutState(path), offset, apitypes.Session{}, false
+	return metaLines, recent, offset, true
+}
+
+// readCodexHeadAndTail 读取大日志的头部元信息（前 64KB）与尾部事件窗（后 512KB），
+// 并精确计算末尾完整换行符的字节偏移供后续增量追加读取；若尾部完整行过少则回退全量读取。
+func readCodexHeadAndTail(f *os.File, fileSize int64) (metaLines []string, recent []string, offset int64) {
+	headLen := codexHeadMetaBytes
+	if headLen > fileSize {
+		headLen = fileSize
+	}
+	headBuf := make([]byte, headLen)
+	n, _ := io.ReadFull(f, headBuf)
+	headStr := string(headBuf[:n])
+	if int64(n) < fileSize {
+		if idx := strings.LastIndexByte(headStr, '\n'); idx >= 0 {
+			headStr = headStr[:idx]
+		}
+	}
+	for _, rawLine := range strings.Split(headStr, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if line != "" && strings.Contains(line, `"session_meta"`) {
+			metaLines = append(metaLines, line)
+		}
 	}
 
-	fi, _ := os.Stat(path)
-	fileMod := time.Now().UTC()
-	if fi != nil {
-		fileMod = fi.ModTime().UTC()
+	tailStart := fileSize - codexTailReadThreshold
+	if tailStart < 0 {
+		tailStart = 0
 	}
-	state := newCodexRolloutState(path)
-	for _, line := range metaLines {
-		state.applyLine(line, fileMod)
+	if _, err := f.Seek(tailStart, io.SeekStart); err != nil {
+		return nil, nil, 0
 	}
-	for _, line := range recent {
-		state.applyLine(line, fileMod)
+	reader := bufio.NewReaderSize(f, 64*1024)
+	pos := tailStart
+	// 非文件头起步时丢弃第一条截断残行，对齐到下一条完整记录。
+	if tailStart > 0 {
+		discard, err := reader.ReadString('\n')
+		if err != nil && err != io.EOF {
+			return nil, nil, 0
+		}
+		if !strings.HasSuffix(discard, "\n") {
+			// 末尾 512KB 内连一条完整换行都没有（例如超大单行），回退全量读取。
+			return nil, nil, 0
+		}
+		pos += int64(len(discard))
 	}
-	session, ok := state.session(fileMod, time.Now().UTC())
-	return state, offset, session, ok
+
+	var tailCompleteLines int
+	for {
+		line, readErr := reader.ReadString('\n')
+		if len(line) > 0 && strings.HasSuffix(line, "\n") {
+			pos += int64(len(line))
+			tailCompleteLines++
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			if line != "" {
+				if strings.Contains(line, `"session_meta"`) {
+					metaLines = append(metaLines, line)
+				} else {
+					recent = append(recent, line)
+					if len(recent) > 200 {
+						recent = recent[1:]
+					}
+				}
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return nil, nil, 0
+		}
+	}
+	if tailCompleteLines < 4 {
+		// 尾部完整行太少时安全回退顺序读取，确保不丢失关键状态事件。
+		return nil, nil, 0
+	}
+	return metaLines, recent, pos
 }
 
 func parseCodexRollout(path string) (apitypes.Session, bool) {

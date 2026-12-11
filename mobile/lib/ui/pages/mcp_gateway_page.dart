@@ -537,6 +537,38 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
           )
         : null;
 
+    Widget buildBusyBanner() => Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          margin: const EdgeInsets.only(bottom: 12),
+          decoration: BoxDecoration(
+            color: c.primarySoft,
+            borderRadius: BorderRadius.circular(QingyaRadius.md),
+          ),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: c.primary,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  mcpState.busyHint!,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: c.primary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+
     Widget buildListContent({double? availableHeight}) {
       // 固定各槽位数量，避免 busyHint 显隐导致 ListView.builder 索引偏移并卸载当前子页
       final sections = <Widget>[
@@ -555,37 +587,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
         else
           const SizedBox.shrink(),
         if (mcpState.busyHint != null)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            margin: const EdgeInsets.only(bottom: 12),
-            decoration: BoxDecoration(
-              color: c.primarySoft,
-              borderRadius: BorderRadius.circular(QingyaRadius.md),
-            ),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 14,
-                  height: 14,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: c.primary,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    mcpState.busyHint!,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                      color: c.primary,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          )
+          buildBusyBanner()
         else
           const SizedBox.shrink(),
         if (mcpState.loading && !mcpState.initialized)
@@ -617,15 +619,50 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
       );
     }
 
+    Widget buildLockedRoutingContent(double availableHeight) {
+      return Padding(
+        padding: EdgeInsets.fromLTRB(hPad, 10, hPad, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            QingyaDisconnectBanner(
+              connected: connected,
+              error: mcpState.error,
+              connection: conn,
+              onRetry: () => unawaited(_refreshCurrentDevice(selectedMachine)),
+            ),
+            if (mcpState.busyHint != null) buildBusyBanner(),
+            Expanded(
+              child: QingyaSharedAxisSwitcher(
+                reverse: _reverseTab,
+                child: KeyedSubtree(
+                  key: ValueKey('mcp_tab_$tabIndex'),
+                  child: buildTabBody(availableHeight: availableHeight),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     final scrollBody = wide
         ? (isRoutingTab
-            // 实时路由舞台全幅贯通视口宽高，不施加额外 maxWidth 限制
+            // 实时路由舞台在桌面视口一屏锁定，中枢固定居中、左右通道独立轻滚；窗口极矮时回退整页滚动
             ? LayoutBuilder(
-                builder: (context, constraints) => buildListContent(
-                  availableHeight: constraints.hasBoundedHeight
-                      ? constraints.maxHeight
-                      : null,
-                ),
+                builder: (context, constraints) {
+                  final canLockStage = !(mcpState.loading && !mcpState.initialized) &&
+                      constraints.hasBoundedHeight &&
+                      constraints.maxHeight >= 460;
+                  if (canLockStage) {
+                    return buildLockedRoutingContent(constraints.maxHeight);
+                  }
+                  return buildListContent(
+                    availableHeight: constraints.hasBoundedHeight
+                        ? constraints.maxHeight
+                        : null,
+                  );
+                },
               )
             : Align(
                 alignment: Alignment.topCenter,

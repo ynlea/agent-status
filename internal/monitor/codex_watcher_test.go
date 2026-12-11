@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -231,4 +232,78 @@ func TestCodexFileSourceNotifiesOnAssistantDetail(t *testing.T) {
 	if sessions[0].LastAssistantMessage != "hello detail" {
 		t.Fatalf("last=%q", sessions[0].LastAssistantMessage)
 	}
+}
+
+func TestCodexFileSourceMultiRootSkipsColdAndHeadTailLargeActive(t *testing.T) {
+	nativeRoot := t.TempDir()
+	orcaRoot := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+	// 1. 超过 24 小时的冷文件在扫描与监听校准阶段均直接跳过，不加入内存映射。
+	coldPath := writeWatcherRollout(t, orcaRoot, "rollout-cold-old.jsonl",
+		`{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"task_complete"}}`+"\n")
+	coldTime := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(coldPath, coldTime, coldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 大于 512KB 的活跃日志走头部元信息 + 尾部事件窗读取，并保持精确字节偏移支持后续增量追加。
+	var big strings.Builder
+	big.WriteString(`{"timestamp":"` + now + `","type":"session_meta","payload":{"id":"big-thread-1","cwd":"/work/big-repo"}}` + "\n")
+	filler := `{"timestamp":"` + now + `","type":"response_item","payload":{"type":"reasoning","text":"` + strings.Repeat("x", 1024) + `"}}` + "\n"
+	for big.Len() < 650*1024 {
+		big.WriteString(filler)
+	}
+	big.WriteString(`{"timestamp":"` + now + `","type":"event_msg","payload":{"type":"task_started"}}` + "\n")
+	big.WriteString(`{"timestamp":"` + now + `","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"working on big"}]}}` + "\n")
+	bigPath := writeWatcherRollout(t, nativeRoot, "rollout-big-active.jsonl", big.String())
+
+	// 3. 第二个根目录（模拟 Orca 托管 Codex 目录）同样纳入多根增量监听。
+	orcaActive := writeWatcherRollout(t, orcaRoot, "rollout-orca-active.jsonl",
+		`{"timestamp":"`+now+`","type":"session_meta","payload":{"id":"orca-thread-1","cwd":"/work/orca-repo"}}`+"\n"+
+			`{"timestamp":"`+now+`","type":"event_msg","payload":{"type":"user_message","message":"检查状态"}}`+"\n")
+
+	source := NewCodexFileSourceMulti([]string{nativeRoot, orcaRoot}, nil, CodexFileWatchOptions{RescanInterval: time.Hour})
+	if err := source.rescan(); err != nil {
+		t.Fatal(err)
+	}
+
+	source.mu.RLock()
+	_, coldTracked := source.files[coldPath]
+	bigOffset := int64(0)
+	if bf := source.files[bigPath]; bf != nil {
+		bigOffset = bf.offset
+	}
+	source.mu.RUnlock()
+	if coldTracked {
+		t.Fatalf("cold (>24h) rollout must be skipped without tracking in memory")
+	}
+	if bigOffset != int64(big.Len()) {
+		t.Fatalf("head+tail offset=%d want exact file len=%d", bigOffset, big.Len())
+	}
+
+	byID := map[string]apitypes.Session{}
+	for _, s := range source.Snapshot() {
+		byID[s.SessionID] = s
+	}
+	if len(byID) != 2 {
+		t.Fatalf("want 2 active sessions across both roots, got %d: %+v", len(byID), byID)
+	}
+	if byID["big-active"].DisplayName != "big-repo" || byID["big-active"].State != apitypes.StateWorking || byID["big-active"].LastAssistantMessage != "working on big" {
+		t.Fatalf("big-active unexpected: %+v", byID["big-active"])
+	}
+	if byID["orca-active"].DisplayName != "orca-repo" || byID["orca-active"].State != apitypes.StateWorking {
+		t.Fatalf("orca-active unexpected: %+v", byID["orca-active"])
+	}
+
+	// 追加新行后仅增量推进偏移，无需全量重读即可切换到 done。
+	appendWatcherLine(t, bigPath, `{"timestamp":"`+now+`","type":"event_msg","payload":{"type":"task_complete"}}`+"\n")
+	appendWatcherLine(t, orcaActive, `{"timestamp":"`+now+`","type":"event_msg","payload":{"type":"task_complete"}}`+"\n")
+	source.updateFile(bigPath)
+	source.updateFile(orcaActive)
+
+	assertWatcherStates(t, source.Snapshot(), map[string]apitypes.SessionState{
+		"big-active":  apitypes.StateDone,
+		"orca-active": apitypes.StateDone,
+	})
 }

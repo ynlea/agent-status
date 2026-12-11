@@ -119,6 +119,7 @@ class SproutGardenNotifier
   static const _kInitialized = 'sprout_celebration_seeded_v2';
   static const _kLocalSinceDayV2 = 'sprout_local_since_day_v2';
   static const _kLocalDrawsV2 = 'sprout_local_draws_v2';
+  static const _kLocalDrawsV3 = 'sprout_local_draws_v3';
 
   int _reqSeq = 0;
   bool _fetching = false;
@@ -126,7 +127,7 @@ class SproutGardenNotifier
   bool _dirtyWhileHidden = false;
   SproutGardenSnapshot? _demoCache;
   SproutGardenSnapshot? _rawV1Base;
-  final Map<String, SproutDayDraw> _demoDraws = {};
+  final Map<String, List<SproutDayDraw>> _demoDraws = {};
 
   Duration get _currentCooldown =>
       _pageVisible ? _visibleMinInterval : _hiddenMinInterval;
@@ -194,6 +195,7 @@ class SproutGardenNotifier
       doneCount: doneCount,
       todayTokens: tokens,
       todayEvents: todayMetrics?.eventCount ?? 0,
+      todayMetrics: todayMetrics,
     );
     return g.score;
   }
@@ -208,7 +210,9 @@ class SproutGardenNotifier
       sinceDay = raw.today;
       await prefs.setString(_kLocalSinceDayV2, sinceDay);
     }
-    final draws = _decodeDraws(prefs.getString(_kLocalDrawsV2));
+    final draws = _decodeDraws(
+      prefs.getString(_kLocalDrawsV3) ?? prefs.getString(_kLocalDrawsV2),
+    );
     final evaluated = evaluateLocalLotteryEpoch(
       raw,
       sinceDay: sinceDay,
@@ -217,24 +221,34 @@ class SproutGardenNotifier
     );
     if (evaluated.autoSettled.isNotEmpty) {
       for (final d in evaluated.autoSettled) {
-        draws[d.day] = d;
+        (draws[d.day] ??= <SproutDayDraw>[]).add(d);
       }
-      await prefs.setString(_kLocalDrawsV2, _encodeDraws(draws));
+      await prefs.setString(_kLocalDrawsV3, _encodeDraws(draws));
     }
     return evaluated.garden;
   }
 
-  Map<String, SproutDayDraw> _decodeDraws(String? rawJson) {
+  Map<String, List<SproutDayDraw>> _decodeDraws(String? rawJson) {
     if (rawJson == null || rawJson.trim().isEmpty) return {};
     try {
       final decoded = jsonDecode(rawJson);
       if (decoded is Map<String, dynamic>) {
-        final out = <String, SproutDayDraw>{};
+        final out = <String, List<SproutDayDraw>>{};
         decoded.forEach((k, v) {
-          if (v is Map<String, dynamic>) {
-            out[k] = SproutDayDraw.fromJson(v);
+          if (v is List) {
+            final list = <SproutDayDraw>[];
+            for (final item in v) {
+              if (item is Map<String, dynamic>) {
+                list.add(SproutDayDraw.fromJson(item));
+              } else if (item is Map) {
+                list.add(SproutDayDraw.fromJson(item.cast<String, dynamic>()));
+              }
+            }
+            if (list.isNotEmpty) out[k] = list;
+          } else if (v is Map<String, dynamic>) {
+            out[k] = [SproutDayDraw.fromJson(v)];
           } else if (v is Map) {
-            out[k] = SproutDayDraw.fromJson(v.cast<String, dynamic>());
+            out[k] = [SproutDayDraw.fromJson(v.cast<String, dynamic>())];
           }
         });
         return out;
@@ -243,9 +257,10 @@ class SproutGardenNotifier
     return {};
   }
 
-  String _encodeDraws(Map<String, SproutDayDraw> draws) {
+  String _encodeDraws(Map<String, List<SproutDayDraw>> draws) {
     return jsonEncode({
-      for (final e in draws.entries) e.key: e.value.toJson(),
+      for (final e in draws.entries)
+        e.key: [for (final d in e.value) d.toJson()],
     });
   }
 
@@ -351,7 +366,7 @@ class SproutGardenNotifier
     }
   }
 
-  /// 抽取今日花朵（满 260 分可抽 1 次，10 抽典藏保底必出鎏金繁花）。
+  /// 抽取今日花朵（满 150 / 500 / 1200 分每日最多 3 抽，15 抽典藏保底必出传说）。
   Future<SproutDrawResult> drawToday() async {
     final cur = state.valueOrNull;
     if (cur == null) {
@@ -392,7 +407,7 @@ class SproutGardenNotifier
       }
       return res;
     } on RestException catch (e) {
-      // 兼容尚未升级至 v2 接口的远端服务端：本地持久化抽花与 10 抽保底
+      // 兼容尚未升级至 v3 接口的远端服务端：本地持久化多抽与 15 抽保底
       if (e.statusCode != 404 && e.statusCode != 405) rethrow;
       final prefs = await SharedPreferences.getInstance();
       var sinceDay = (prefs.getString(_kLocalSinceDayV2) ?? '').trim();
@@ -400,14 +415,16 @@ class SproutGardenNotifier
         sinceDay = cur.today;
         await prefs.setString(_kLocalSinceDayV2, sinceDay);
       }
-      final draws = _decodeDraws(prefs.getString(_kLocalDrawsV2));
+      final draws = _decodeDraws(
+        prefs.getString(_kLocalDrawsV3) ?? prefs.getString(_kLocalDrawsV2),
+      );
       final res = _drawInMemory(
         base: _rawV1Base ?? cur,
         sinceDay: sinceDay,
         draws: draws,
         liveTodayScore: _currentLiveTodayScore(),
       );
-      await prefs.setString(_kLocalDrawsV2, _encodeDraws(draws));
+      await prefs.setString(_kLocalDrawsV3, _encodeDraws(draws));
       if (mounted) {
         state = AsyncValue.data(res.garden);
         if (settings.islandSproutEnabled) {
@@ -421,7 +438,7 @@ class SproutGardenNotifier
   SproutDrawResult _drawInMemory({
     required SproutGardenSnapshot base,
     required String sinceDay,
-    required Map<String, SproutDayDraw> draws,
+    required Map<String, List<SproutDayDraw>> draws,
     int? liveTodayScore,
   }) {
     final before = evaluateLocalLotteryEpoch(
@@ -431,38 +448,38 @@ class SproutGardenNotifier
       liveTodayScore: liveTodayScore,
     );
     for (final d in before.autoSettled) {
-      draws[d.day] = d;
+      (draws[d.day] ??= <SproutDayDraw>[]).add(d);
     }
-    final existing = draws[base.today];
-    if (existing != null) {
-      return SproutDrawResult(
-        day: existing.day,
-        variety: existing.variety,
-        isNewVariety: false,
-        isPity: existing.isPity,
-        pityCount: before.garden.lottery.pityCount,
-        pityTarget: before.garden.lottery.pityTarget,
-        garden: before.garden,
-      );
-    }
+    final lot = before.garden.lottery;
     final todayScore = before.garden.todaySpecimen?.score ?? 0;
-    if (todayScore < 260) {
-      throw StateError('今日成长分尚未达到 260 分（当前 $todayScore 分）');
+    if (lot.todayDrawsRemaining <= 0) {
+      if (lot.todayDrawsUsed >= lot.maxDrawsPerDay) {
+        throw StateError('今日 ${lot.maxDrawsPerDay} 次抽花机会已全部用完');
+      }
+      final nextSlot = lot.todayDrawsUsed + 1;
+      final needScore = sproutThresholdForSlot(nextSlot);
+      throw StateError('今日成长分尚未达到第 $nextSlot 抽门槛 $needScore 分（当前 $todayScore 分）');
     }
+    final nextSlot = lot.todayDrawsUsed + 1;
     final rng = math.Random();
     final picked = drawLotteryVariety(
-      pityCount: before.pityBeforeToday,
-      unlocked: before.unlockedBeforeToday,
-      recentVarieties: before.recentBeforeToday,
+      pityCount: before.pityBeforeNext,
+      unlocked: before.unlockedBeforeNext,
+      recentVarieties: before.recentBeforeNext,
+      sameDayUsed: before.sameDayBeforeNext,
       affinityTraits: before.garden.todaySpecimen?.traits ?? const [],
+      drawSlot: nextSlot,
       nextUnitRandom: rng.nextDouble,
     );
-    final isNew = !before.unlockedBeforeToday.contains(picked.variety);
-    draws[base.today] = SproutDayDraw(
-      day: base.today,
-      variety: picked.variety,
-      isPity: picked.isPity,
-      drawnAt: DateTime.now().toUtc().toIso8601String(),
+    final isNew = !before.unlockedBeforeNext.contains(picked.variety);
+    (draws[base.today] ??= <SproutDayDraw>[]).add(
+      SproutDayDraw(
+        day: base.today,
+        slot: nextSlot,
+        variety: picked.variety,
+        isPity: picked.isPity,
+        drawnAt: DateTime.now().toUtc().toIso8601String(),
+      ),
     );
     final after = evaluateLocalLotteryEpoch(
       base,
@@ -472,6 +489,11 @@ class SproutGardenNotifier
     );
     return SproutDrawResult(
       day: base.today,
+      drawSlot: nextSlot,
+      bonusMultiplier: sproutDrawBonusMultiplier(nextSlot),
+      drawsUsedToday: after.garden.lottery.todayDrawsUsed,
+      drawsUnlockedToday: after.garden.lottery.todayDrawsUnlocked,
+      maxDrawsPerDay: after.garden.lottery.maxDrawsPerDay,
       variety: picked.variety,
       isNewVariety: isNew,
       isPity: picked.isPity,
@@ -793,6 +815,10 @@ bool _sameSproutGardenSnapshot(
       a.profile.featuredBadge != b.profile.featuredBadge ||
       a.profile.sinceDay != b.profile.sinceDay ||
       a.lottery.pityCount != b.lottery.pityCount ||
+      a.lottery.pityTarget != b.lottery.pityTarget ||
+      a.lottery.todayDrawsUnlocked != b.lottery.todayDrawsUnlocked ||
+      a.lottery.todayDrawsUsed != b.lottery.todayDrawsUsed ||
+      a.lottery.todayDrawsRemaining != b.lottery.todayDrawsRemaining ||
       a.lottery.canDrawToday != b.lottery.canDrawToday ||
       a.lottery.drawnToday != b.lottery.drawnToday ||
       a.lottery.todayVariety != b.lottery.todayVariety ||
@@ -807,6 +833,8 @@ bool _sameSproutGardenSnapshot(
       ta?.score != tb?.score ||
       ta?.stage != tb?.stage ||
       ta?.variety != tb?.variety ||
+      ta?.effectiveDrawCount != tb?.effectiveDrawCount ||
+      ta?.drawsRemaining != tb?.drawsRemaining ||
       ta?.realUsage != tb?.realUsage ||
       ta?.eventCount != tb?.eventCount ||
       ta?.note != tb?.note ||

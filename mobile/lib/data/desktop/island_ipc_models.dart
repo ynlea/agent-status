@@ -54,6 +54,7 @@ class IslandRemoteSnapshot {
     this.todayTokens,
     this.todayCostUsd,
     this.todayEvents = 0,
+    this.todayGrowthScore,
     this.sproutEnabled = true,
     this.sproutVariety,
     this.sproutPot = SproutPot.terracotta,
@@ -73,6 +74,7 @@ class IslandRemoteSnapshot {
   final int? todayTokens;
   final double? todayCostUsd;
   final int todayEvents;
+  final int? todayGrowthScore;
   final bool sproutEnabled;
   final SproutVariety? sproutVariety;
   final SproutPot sproutPot;
@@ -92,6 +94,7 @@ class IslandRemoteSnapshot {
     int? todayTokens,
     double? todayCostUsd,
     int? todayEvents,
+    int? todayGrowthScore,
     bool? sproutEnabled,
     SproutVariety? sproutVariety,
     SproutPot? sproutPot,
@@ -112,6 +115,7 @@ class IslandRemoteSnapshot {
       todayTokens: todayTokens ?? this.todayTokens,
       todayCostUsd: todayCostUsd ?? this.todayCostUsd,
       todayEvents: todayEvents ?? this.todayEvents,
+      todayGrowthScore: todayGrowthScore ?? this.todayGrowthScore,
       sproutEnabled: sproutEnabled ?? this.sproutEnabled,
       sproutVariety: sproutVariety ?? this.sproutVariety,
       sproutPot: sproutPot ?? this.sproutPot,
@@ -143,6 +147,7 @@ class IslandRemoteSnapshot {
       todayTokens: todayTokens,
       todayCostUsd: todayCostUsd,
       todayEvents: todayEvents,
+      todayGrowthScore: todayGrowthScore,
       sproutEnabled: sproutEnabled,
       sproutVariety: sproutVariety,
       sproutPot: sproutPot,
@@ -162,6 +167,7 @@ class IslandRemoteSnapshot {
       if (todayTokens != null) 'todayTokens': todayTokens,
       if (todayCostUsd != null) 'todayCostUsd': todayCostUsd,
       'todayEvents': todayEvents,
+      if (todayGrowthScore != null) 'todayGrowthScore': todayGrowthScore,
       'sproutEnabled': sproutEnabled,
       if (sproutVariety != null) 'sproutVariety': sproutVariety!.slug,
       'sproutPot': sproutPot.slug,
@@ -199,6 +205,7 @@ class IslandRemoteSnapshot {
       todayTokens: _asInt(json['todayTokens']),
       todayCostUsd: _asDouble(json['todayCostUsd']),
       todayEvents: _asInt(json['todayEvents']) ?? 0,
+      todayGrowthScore: _asInt(json['todayGrowthScore']),
       sproutEnabled: json['sproutEnabled'] != false,
       sproutVariety: SproutVariety.fromSlug(json['sproutVariety']?.toString()),
       sproutPot: SproutPot.fromSlug(json['sproutPot']?.toString()),

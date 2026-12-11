@@ -1495,6 +1495,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                       ],
                       onChanged: (mode) =>
                           saveLocal(settings.copyWith(themeMode: mode)),
+                      onChangedWithOrigin: (mode, origin) {
+                        final scope = QingyaThemeToggleScope.maybeOf(context);
+                        if (scope?.onSetThemeMode != null) {
+                          scope!.onSetThemeMode!(mode, origin: origin);
+                        } else {
+                          unawaited(
+                            saveLocal(settings.copyWith(themeMode: mode)),
+                          );
+                        }
+                      },
                     ),
                   ],
                 )
@@ -1521,6 +1531,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
                         ],
                         onChanged: (mode) =>
                             saveLocal(settings.copyWith(themeMode: mode)),
+                        onChangedWithOrigin: (mode, origin) {
+                          final scope = QingyaThemeToggleScope.maybeOf(context);
+                          if (scope?.onSetThemeMode != null) {
+                            scope!.onSetThemeMode!(mode, origin: origin);
+                          } else {
+                            unawaited(
+                              saveLocal(settings.copyWith(themeMode: mode)),
+                            );
+                          }
+                        },
                       ),
                     ),
                   ],

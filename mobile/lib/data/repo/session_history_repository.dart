@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import '../../domain/models.dart';
 import '../api/rest_client.dart';
 import '../prefs/active_connection.dart';
+import 'live_refresh_coordinator.dart';
 
 enum SessionHistoryRange { all, today, day7, day30 }
 
@@ -37,6 +38,16 @@ class SessionHistoryQueryState {
   final bool rollupSubagents;
 
   bool get hasCustomDate => customFrom != null || customTo != null;
+
+  /// 是否处于默认的「全部时间 · 最近活跃 · 合并子会话」无筛选实时口径。
+  bool get isDefaultLiveScope =>
+      query.trim().isEmpty &&
+      machineId.trim().isEmpty &&
+      agent.trim().isEmpty &&
+      range == SessionHistoryRange.all &&
+      !hasCustomDate &&
+      sort == 'last_at' &&
+      rollupSubagents;
 
   SessionHistoryQueryState copyWith({
     String? query,
@@ -86,42 +97,70 @@ class SessionHistoryState {
   const SessionHistoryState({
     this.query = const SessionHistoryQueryState(),
     this.items = const [],
+    this.liveItems = const [],
     this.total = 0,
     this.hasMore = false,
     this.loading = false,
     this.loadingMore = false,
     this.initialized = false,
+    this.liveUpdatedAt,
     this.error,
   });
 
   final SessionHistoryQueryState query;
   final List<SessionHistoryItem> items;
+  /// 专供实时会话流向中枢使用的无筛选最新快照（不干扰历史页筛选状态）。
+  final List<SessionHistoryItem> liveItems;
   final int total;
   final bool hasMore;
   final bool loading;
   final bool loadingMore;
   final bool initialized;
+  final DateTime? liveUpdatedAt;
   final String? error;
+
+  /// 实时会话页消费的历史指标合并视图：优先使用无筛选最新实时快照，兼容仅注入 [items] 的测试与首次加载态。
+  List<SessionHistoryItem> get effectiveLiveItems {
+    if (liveItems.isEmpty) return items;
+    if (items.isEmpty) return liveItems;
+    final seen = <String>{};
+    final merged = <SessionHistoryItem>[];
+    for (final it in liveItems) {
+      final k = '${it.machineId}|${it.agent}|${it.sessionId}';
+      if (seen.add(k)) merged.add(it);
+    }
+    for (final it in items) {
+      final k = '${it.machineId}|${it.agent}|${it.sessionId}';
+      if (seen.add(k)) merged.add(it);
+    }
+    return merged;
+  }
 
   SessionHistoryState copyWith({
     SessionHistoryQueryState? query,
     List<SessionHistoryItem>? items,
+    List<SessionHistoryItem>? liveItems,
     int? total,
     bool? hasMore,
     bool? loading,
     bool? loadingMore,
     bool? initialized,
+    DateTime? liveUpdatedAt,
+    bool clearLiveUpdatedAt = false,
     String? error,
     bool clearError = false,
   }) {
     return SessionHistoryState(
       query: query ?? this.query,
       items: items ?? this.items,
+      liveItems: liveItems ?? this.liveItems,
       total: total ?? this.total,
       hasMore: hasMore ?? this.hasMore,
       loading: loading ?? this.loading,
       loadingMore: loadingMore ?? this.loadingMore,
       initialized: initialized ?? this.initialized,
+      liveUpdatedAt:
+          clearLiveUpdatedAt ? null : (liveUpdatedAt ?? this.liveUpdatedAt),
       error: clearError ? null : (error ?? this.error),
     );
   }
@@ -131,13 +170,22 @@ class SessionHistoryRepository extends StateNotifier<SessionHistoryState> {
   SessionHistoryRepository(
     this._ref, {
     RestClient Function(String baseUrl, String apiKey)? clientFactory,
+    Duration liveDebounce = const Duration(milliseconds: 1100),
+    Duration liveMinInterval = const Duration(milliseconds: 3500),
   })  : _clientFactory = clientFactory ?? _defaultRestClient,
+        _liveGate = LiveRefreshGate(
+          debounce: liveDebounce,
+          minInterval: liveMinInterval,
+        ),
         super(const SessionHistoryState()) {
     _ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
       if (prev?.endpointKey != next.endpointKey) {
         final shouldReload =
             _hasLoadIntent || state.initialized || state.loading;
         _seq++;
+        _liveSeq++;
+        _liveGate.cancelPending();
+        UiInteractionGate.instance.cancelPending('session_history_live');
         // 切换模式或连接端点时立即清空旧环境历史记录，并在曾加载过该页时跨 starting/error 自动补刷。
         state = SessionHistoryState(
           query: state.query.copyWith(machineId: ''),
@@ -154,11 +202,20 @@ class SessionHistoryRepository extends StateNotifier<SessionHistoryState> {
 
   final Ref _ref;
   final RestClient Function(String baseUrl, String apiKey) _clientFactory;
+  final LiveRefreshGate _liveGate;
   static const int _pageSize = 30;
   int _seq = 0;
+  int _liveSeq = 0;
   bool _hasLoadIntent = false;
 
   ActiveConnection get _conn => _ref.read(activeConnectionProvider);
+
+  @override
+  void dispose() {
+    _liveGate.dispose();
+    UiInteractionGate.instance.cancelPending('session_history_live');
+    super.dispose();
+  }
 
   Future<void> ensureLoaded() async {
     _hasLoadIntent = true;
@@ -181,16 +238,96 @@ class SessionHistoryRepository extends StateNotifier<SessionHistoryState> {
         : state.query;
     final nextItems =
         state.items.where((e) => e.machineId != mid).toList();
+    final nextLiveItems =
+        state.liveItems.where((e) => e.machineId != mid).toList();
     final removed = state.items.length - nextItems.length;
     state = state.copyWith(
       query: nextQuery,
       items: nextItems,
+      liveItems: nextLiveItems,
       total: state.total > 0
           ? (state.total - removed).clamp(0, state.total)
           : state.total,
     );
     if (state.initialized && _conn.canRequestApi) {
       unawaited(refresh());
+    }
+  }
+
+  /// 预约一次实时会话遥测静默刷新（合并短时间连续 usage_updated 推送，避免频繁打满接口）。
+  void scheduleLiveMetricsRefresh() {
+    if (!mounted || !_conn.canRequestApi) return;
+    _liveGate.schedule(() {
+      if (!mounted) return;
+      unawaited(refreshLiveMetrics());
+    });
+  }
+
+  /// 静默拉取最新 30 条实时会话遥测（TPS / Token 用量 / 缓存命中 / 首字耗时 / 模型），
+  /// 不触发整页 loading 闪烁，也不覆盖历史列表页的自定义筛选条件。
+  Future<void> refreshLiveMetrics({bool force = false}) async {
+    final c = _conn;
+    if (!c.canRequestApi) return;
+    if (force) {
+      _liveGate.cancelPending();
+      UiInteractionGate.instance.cancelPending('session_history_live');
+    }
+    if (!_liveGate.tryBegin()) return;
+
+    final liveSeq = ++_liveSeq;
+    final endpointKey = c.endpointKey;
+    try {
+      final client = _clientFactory(c.baseUrl, c.apiKey);
+      final page = await client.fetchSessionHistory(
+        sort: 'last_at',
+        rollupSubagents: true,
+        limit: _pageSize,
+        offset: 0,
+      );
+      if (!mounted ||
+          liveSeq != _liveSeq ||
+          _ref.read(activeConnectionProvider).endpointKey != endpointKey) {
+        return;
+      }
+      final canMirrorDefault = state.query.isDefaultLiveScope &&
+          (!state.initialized || state.items.length <= _pageSize);
+      final liveChanged =
+          !_sameSessionHistoryItems(state.liveItems, page.items);
+      final itemsChanged = canMirrorDefault &&
+          (!state.initialized ||
+              !_sameSessionHistoryItems(state.items, page.items) ||
+              state.total != page.total ||
+              state.hasMore != page.hasMore);
+      if (!liveChanged && !itemsChanged) {
+        return;
+      }
+      final now = DateTime.now();
+      UiInteractionGate.instance.runWhenIdle('session_history_live', () {
+        if (!mounted ||
+            liveSeq != _liveSeq ||
+            _ref.read(activeConnectionProvider).endpointKey != endpointKey) {
+          return;
+        }
+        final stillMirror = state.query.isDefaultLiveScope &&
+            (!state.initialized || state.items.length <= _pageSize);
+        state = state.copyWith(
+          liveItems: page.items,
+          liveUpdatedAt: now,
+          items: stillMirror ? page.items : null,
+          total: stillMirror ? page.total : null,
+          hasMore: stillMirror ? page.hasMore : null,
+          initialized: stillMirror ? true : null,
+        );
+      });
+    } catch (_) {
+      // 静默刷新失败不覆盖已有遥测数据，也不弹出干扰性报错。
+    } finally {
+      _liveGate.markCompleted(
+        onPending: () {
+          if (!mounted) return;
+          unawaited(refreshLiveMetrics());
+        },
+      );
     }
   }
 
@@ -206,6 +343,7 @@ class SessionHistoryRepository extends StateNotifier<SessionHistoryState> {
       final page = demoSessionHistoryPage(state.query);
       state = state.copyWith(
         items: page.items,
+        liveItems: state.query.isDefaultLiveScope ? page.items : null,
         total: page.total,
         hasMore: page.hasMore,
         loading: false,
@@ -253,8 +391,14 @@ class SessionHistoryRepository extends StateNotifier<SessionHistoryState> {
           _ref.read(activeConnectionProvider).endpointKey != endpointKey) {
         return;
       }
+      final now = DateTime.now();
+      if (state.query.isDefaultLiveScope) {
+        _liveGate.markExternalRefreshCompleted();
+      }
       state = state.copyWith(
         items: page.items,
+        liveItems: state.query.isDefaultLiveScope ? page.items : null,
+        liveUpdatedAt: state.query.isDefaultLiveScope ? now : null,
         total: page.total,
         hasMore: page.hasMore,
         loading: false,
@@ -312,6 +456,45 @@ final sessionHistoryRepositoryProvider =
     StateNotifierProvider<SessionHistoryRepository, SessionHistoryState>((ref) {
   return SessionHistoryRepository(ref);
 });
+
+bool _sameSessionHistoryItems(
+  List<SessionHistoryItem> a,
+  List<SessionHistoryItem> b,
+) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    final x = a[i];
+    final y = b[i];
+    if (x.machineId != y.machineId ||
+        x.agent != y.agent ||
+        x.sessionId != y.sessionId ||
+        x.title != y.title ||
+        x.subagentCount != y.subagentCount ||
+        x.turnCount != y.turnCount ||
+        x.durationSec != y.durationSec ||
+        x.lastAt != y.lastAt ||
+        x.models.length != y.models.length) {
+      return false;
+    }
+    for (var j = 0; j < x.models.length; j++) {
+      if (x.models[j] != y.models[j]) return false;
+    }
+    final xm = x.metrics;
+    final ym = y.metrics;
+    if (xm.realUsage != ym.realUsage ||
+        xm.inputTokens != ym.inputTokens ||
+        xm.outputTokens != ym.outputTokens ||
+        xm.cacheHitTokens != ym.cacheHitTokens ||
+        xm.cacheHitRate != ym.cacheHitRate ||
+        xm.avgTps != ym.avgTps ||
+        xm.peakTps != ym.peakTps ||
+        xm.avgTtftMs != ym.avgTtftMs ||
+        xm.eventCount != ym.eventCount) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /// 跨页下钻桥接：从总览或用量图表点击渠道、日期、项目、模型后，直接带条件跳转到历史会话页。
 void navigateToFilteredHistory(

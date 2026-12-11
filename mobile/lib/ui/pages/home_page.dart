@@ -214,10 +214,20 @@ class _HomePageState extends ConsumerState<HomePage> {
         todayData == null;
     final todayMetrics = todayData?.summary.metrics;
     final yesterdayMetrics = todayData?.yesterdaySummary?.metrics;
-    // 与桌面灵动岛共用同一成长公式：优先采用今日汇总，未就绪时回退活跃会话用量总和。
+    // 与桌面灵动岛共用同一成长公式：优先采用今日明细指标，缺失时回退活跃会话用量。
     final sproutTokens = todayMetrics?.realUsage ??
         status.sessions.fold<int>(0, (sum, s) => sum + (s.realUsage ?? 0));
     final todaySpecimen = gardenSnap?.todaySpecimen;
+    final liveComputedScore = computeSproutWeightedScore(
+      metrics: todayMetrics,
+      fallbackTotalTokens: sproutTokens,
+      fallbackEvents: todayMetrics?.eventCount ?? 0,
+      sessionCount: doneCount,
+      hasActiveActivity: workingCount > 0 || confirmCount > 0 || doneCount > 0,
+    );
+    final mergedSproutScore = todaySpecimen != null && todaySpecimen.score > liveComputedScore
+        ? todaySpecimen.score
+        : liveComputedScore;
     final sproutGrowth = SproutGrowthState.compute(
       connected: status.connected,
       confirmCount: confirmCount,
@@ -225,6 +235,8 @@ class _HomePageState extends ConsumerState<HomePage> {
       doneCount: doneCount,
       todayTokens: sproutTokens,
       todayEvents: todayMetrics?.eventCount ?? 0,
+      todayMetrics: todayMetrics,
+      scoreOverride: mergedSproutScore,
       variety: todaySpecimen?.variety,
       equippedPot: gardenSnap?.profile.equippedPot ?? SproutPot.terracotta,
     );
@@ -958,6 +970,14 @@ class _HomePageState extends ConsumerState<HomePage> {
                                   0,
                                   (sum, s) => sum + (s.realUsage ?? 0),
                                 );
+                            final liveRaw = computeSproutWeightedScore(
+                              metrics: td,
+                              fallbackTotalTokens: tok,
+                              fallbackEvents: td?.eventCount ?? 0,
+                              sessionCount: dCnt,
+                              hasActiveActivity: wCnt > 0 || cCnt > 0 || dCnt > 0,
+                            );
+                            final specScore = gd?.todaySpecimen?.score ?? 0;
                             final liveG = SproutGrowthState.compute(
                               connected: st.connected,
                               confirmCount: cCnt,
@@ -965,6 +985,9 @@ class _HomePageState extends ConsumerState<HomePage> {
                               doneCount: dCnt,
                               todayTokens: tok,
                               todayEvents: td?.eventCount ?? 0,
+                              todayMetrics: td,
+                              scoreOverride:
+                                  specScore > liveRaw ? specScore : liveRaw,
                               variety: gd?.todaySpecimen?.variety,
                               equippedPot:
                                   gd?.profile.equippedPot ?? SproutPot.terracotta,

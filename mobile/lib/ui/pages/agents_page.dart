@@ -28,6 +28,7 @@ import '../widgets/mcp/mcp_client_dialogs.dart';
 import '../widgets/mcp/mcp_common_widgets.dart';
 import '../widgets/skills/skill_common_widgets.dart';
 import '../widgets/skills/skills_agents_tab.dart';
+import '../widgets/workspace/workspace_master_detail.dart';
 import '../widgets/workspace/workspace_navigation.dart';
 
 /// 弹出统一的「添加编码代理」面板（一步勾选代理并内联选择是否启用网关与技能同步）。
@@ -81,9 +82,9 @@ Future<void> showWorkspaceSnapshotsSheet(
 }
 
 /// 工作区「代理」页面：
-/// - 卡片存在性与能力开关完全解耦：手动添加的代理常驻展示，双开关全关也不会使卡片消失
-/// - 网关与技能独立一键直切：开启/关闭自动生成快照，无二次确认打断
-/// - 卡片严格等高极简：路径、分发策略、网关高级配置与移除代理统一归入右侧详情抽屉
+/// - 桌面宽屏采用主从双栏（Master-Detail）：左侧精简代理列表只用圆点标示状态，右侧常驻详情工作区集中承接双开关与三页签配置
+/// - 窄屏与移动端自动回退卡片流与详情抽屉，保持触控友好且无溢出
+/// - 代理存在性与能力开关完全解耦：手动添加的代理常驻展示，双开关全关也不会从列表消失
 class AgentsPage extends ConsumerStatefulWidget {
   const AgentsPage({
     super.key,
@@ -104,6 +105,8 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
   final _scrollCtrl = QingyaScrollController();
   String _hydratedMachineId = '';
   _AgentQuickFilter _filter = _AgentQuickFilter.all;
+  String? _selectedClientId;
+  int _detailTab = 0;
 
   @override
   void initState() {
@@ -388,71 +391,87 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
         : null;
 
     final hPad = qingyaHorizontalPadding(context);
-    final bottomPad = wide ? 40.0 : MediaQuery.paddingOf(context).bottom + 32.0;
-    final showAddGhostCard = desktopEdit &&
+    final bottomPad = wide ? 24.0 : MediaQuery.paddingOf(context).bottom + 32.0;
+    final showAddFooter = desktopEdit &&
         (selected?.online == true) &&
         !busy &&
         _filter == _AgentQuickFilter.all;
-    final totalAgentSlots = filteredEntries.length + (showAddGhostCard ? 1 : 0);
 
-    final listContent = LayoutBuilder(
-      builder: (context, constraints) {
-        final maxW = (constraints.maxWidth - hPad * 2)
-            .clamp(0.0, kQingyaFluidMaxWidth);
-        final cols = maxW >= 1880
-            ? 5
-            : (maxW >= 1360 ? 4 : (maxW >= 960 ? 3 : (maxW >= 600 ? 2 : 1)));
-        final colWidth = (maxW - (cols - 1) * 14.0) / cols;
-        final sideBySideSlots = colWidth >= 260;
-        final rowCount = cols == 1
-            ? totalAgentSlots
-            : (totalAgentSlots + cols - 1) ~/ cols;
-
-        Widget buildAgentSlot(int index) {
-          if (selected == null) return const SizedBox.shrink();
-          if (index < filteredEntries.length) {
-            final entry = filteredEntries[index];
-            return QingyaEntrance(
-              key: ValueKey('agent-card-${entry.clientId}'),
-              index: index,
-              child: _UnifiedAgentCard(
-                entry: entry,
-                desktopEdit: desktopEdit,
-                machineOnline: selected.online,
-                sideBySideSlots: sideBySideSlots,
-                togglingMcp: false,
-                togglingSkill: false,
-                onOpenDetail: () => unawaited(
-                  _openAgentDetailDrawer(
-                    machine: selected,
-                    entry: entry,
-                    tokens: tokens,
-                    defaultServerKey: defaultServerKey,
-                    currentVisibleIds: currentVisibleIds,
-                  ),
+    Widget buildTopNotices() => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            QingyaDisconnectBanner(
+              connected: statusConnected,
+              error: mcpState.error ?? skillState.error,
+              connection: conn,
+              onRetry: () => unawaited(_refreshAll(selected)),
+            ),
+            if (!desktopEdit) ...[
+              const QingyaDesktopOnlyHintCard(
+                compact: true,
+                title: '代理开关与配置请在桌面端操作',
+                message: '手机端可浏览已添加代理的接入与同步状态；添加代理、开关网关与技能同步请在桌面端操作。',
+              ),
+              const SizedBox(height: 12),
+            ],
+            if (busyHint != null) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
                 ),
-                onToggleMcp: (v) => _toggleMcpCapability(
-                  machine: selected,
-                  entry: entry,
-                  enable: v,
-                  defaultServerKey: defaultServerKey,
-                  currentVisibleIds: currentVisibleIds,
+                margin: const EdgeInsets.only(bottom: 12),
+                decoration: BoxDecoration(
+                  color: c.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(QingyaRadius.md),
+                  border: Border.all(color: c.hairline),
                 ),
-                onToggleSkill: (v) => _toggleSkillCapability(
-                  machine: selected,
-                  entry: entry,
-                  enable: v,
-                  currentVisibleIds: currentVisibleIds,
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        busyHint,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            );
-          }
-          if (showAddGhostCard && index == filteredEntries.length) {
-            return QingyaEntrance(
-              key: const ValueKey('agent-card-add-ghost'),
-              index: index,
-              child: _AddAgentGhostCard(
-                onTap: () => unawaited(
+            ],
+            if (!loading && selected != null) ...[
+              _WorkspacePulseBar(
+                online: selected.online,
+                wide: wide,
+                desktopEdit: desktopEdit,
+                busy: busy,
+                totalAgents: entries.length,
+                liveAgents: liveAgentCount,
+                mcpConfiguredCount: mcpConfiguredCount,
+                totalSyncedSkills: totalSyncedSkills,
+                filter: _filter,
+                onFilterChanged: (next) => setState(() => _filter = next),
+                onOpenRules: () => unawaited(showMcpAgentRulesSheet(context)),
+                onOpenSnapshots: () => unawaited(
+                  showWorkspaceSnapshotsSheet(
+                    context,
+                    machineId: selected.machineId,
+                    machineName: selected.displayName,
+                  ),
+                ),
+                onAddAgent: () => unawaited(
                   showAddWorkspaceAgentSheet(
                     context,
                     machineId: selected.machineId,
@@ -464,204 +483,348 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
                   ),
                 ),
               ),
-            );
-          }
-          return const SizedBox.shrink();
+              const SizedBox(height: 12),
+            ],
+          ],
+        );
+
+    Widget buildNonListState() {
+      if (loading) {
+        return const KeyedSubtree(
+          key: ValueKey('agents-loading'),
+          child: QingyaListSkeleton(
+            itemCount: 4,
+            showMetricsStrip: false,
+          ),
+        );
+      }
+      if (selected == null) {
+        return KeyedSubtree(
+          key: const ValueKey('agents-no-device'),
+          child: DashboardCard(
+            child: EmptyState(
+              compact: true,
+              icon: isLocalMode
+                  ? Icons.computer_outlined
+                  : Icons.devices_other_rounded,
+              title: isLocalMode ? '正在等待本机服务就绪' : '暂无可管理设备',
+              subtitle: isLocalMode
+                  ? '本机服务启动后即可添加并管理编码代理。'
+                  : '请先在设备页连接电脑后再管理编码代理。',
+            ),
+          ),
+        );
+      }
+      if (entries.isEmpty) {
+        return DashboardCard(
+          child: EmptyState(
+            compact: true,
+            icon: Icons.add_circle_outline_rounded,
+            title: '尚未添加要管理的代理',
+            subtitle: '点击「添加代理」扫描本机已安装的编码代理，添加后可随时独立开关网关接入与技能同步。',
+            action: (desktopEdit && selected.online)
+                ? McpSoftActionButton(
+                    label: '添加代理',
+                    icon: Icons.add_rounded,
+                    primary: true,
+                    compact: true,
+                    onTap: () => unawaited(
+                      showAddWorkspaceAgentSheet(
+                        context,
+                        machineId: selected.machineId,
+                        machineName: selected.displayName,
+                        machineOnline: selected.online,
+                        tokens: tokens,
+                        defaultServerKey: defaultServerKey,
+                        currentVisibleIds: currentVisibleIds,
+                      ),
+                    ),
+                  )
+                : null,
+          ),
+        );
+      }
+      return DashboardCard(
+        child: EmptyState(
+          compact: true,
+          icon: Icons.filter_list_off_rounded,
+          title: _filter == _AgentQuickFilter.live
+              ? '当前没有在线连接的代理'
+              : '当前没有已同步技能的代理',
+          subtitle: '切换筛选查看全部工作区代理，或进入代理详情配置同步。',
+          action: McpSoftActionButton(
+            label: '查看全部',
+            icon: Icons.grid_view_rounded,
+            compact: true,
+            onTap: () => setState(() => _filter = _AgentQuickFilter.all),
+          ),
+        ),
+      );
+    }
+
+    Widget buildAgentRailItem(_UnifiedAgentEntry entry, bool isSelected) {
+      final mcp = entry.mcpClient;
+      final mcpOn = mcp?.configured == true;
+      final isLive = entry.liveMcpConnected;
+      final hasSkills = entry.skillManaged && entry.totalSkillManaged > 0;
+      final hasConflicts = entry.totalSkillConflicts > 0;
+      final isIdleOff = !isLive && !hasSkills && !mcpOn && !entry.skillManaged;
+
+      final String subtitle;
+      if (isLive) {
+        subtitle = hasSkills
+            ? '在线连接 · ${entry.totalSkillManaged} 项技能'
+            : '在线连接';
+      } else if (hasConflicts) {
+        subtitle = '${entry.totalSkillManaged} 项技能 · ${entry.totalSkillConflicts} 冲突';
+      } else if (hasSkills) {
+        subtitle = mcpOn
+            ? '网关就绪 · ${entry.totalSkillManaged} 项技能'
+            : '已同步 ${entry.totalSkillManaged} 项技能';
+      } else if (mcpOn || entry.skillManaged) {
+        subtitle = entry.skillManaged ? '已接入 · 暂无技能' : '已接入网关';
+      } else {
+        subtitle = '待配置';
+      }
+
+      final Color subtitleColor;
+      if (hasConflicts) {
+        subtitleColor = c.confirm;
+      } else if (isLive) {
+        subtitleColor = c.done;
+      } else {
+        subtitleColor = c.textTertiary;
+      }
+
+      final mcpDot = WorkspaceRailStatusDot(
+        color: mcp == null
+            ? c.border
+            : (isLive ? c.done : (mcpOn ? c.primary : c.border)),
+        filled: mcp != null && (isLive || mcpOn),
+        breathing: isLive,
+        tooltip: mcp == null
+            ? '网关：不支持'
+            : (isLive ? '网关：在线连接' : (mcpOn ? '网关：已启用' : '网关：未启用')),
+      );
+      final skillDot = WorkspaceRailStatusDot(
+        color: !entry.supportsSkill
+            ? c.border
+            : (hasConflicts
+                ? c.confirm
+                : (hasSkills
+                    ? c.done
+                    : (entry.skillManaged ? c.primary : c.border))),
+        filled: entry.supportsSkill && entry.skillManaged,
+        tooltip: !entry.supportsSkill
+            ? '技能：不支持'
+            : (entry.skillManaged
+                ? '技能：已同步 ${entry.totalSkillManaged} 项'
+                : '技能：未启用'),
+      );
+
+      return WorkspaceMasterRailTile(
+        key: ValueKey('agent-rail-${entry.clientId}'),
+        selected: isSelected,
+        accentColor: hasConflicts ? c.confirm : (isLive ? c.done : c.primary),
+        onTap: () {
+          if (isSelected) return;
+          setState(() => _selectedClientId = entry.clientId);
+        },
+        leading: Opacity(
+          opacity: isIdleOff ? 0.65 : 1.0,
+          child: AgentIcon(
+            agent: skillClientAgentSlug(entry.clientId),
+            size: 17,
+            framed: true,
+            frameSize: 32,
+            borderRadius: QingyaRadius.sm,
+          ),
+        ),
+        title: entry.displayName,
+        titleTrailing: entry.customClient != null
+            ? McpTagPill(
+                label: '自定义',
+                color: c.textTertiary,
+                background: c.surfaceSubtle,
+              )
+            : null,
+        subtitle: subtitle,
+        subtitleColor: subtitleColor,
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            mcpDot,
+            const SizedBox(width: 4),
+            skillDot,
+          ],
+        ),
+      );
+    }
+
+    final bodyContent = LayoutBuilder(
+      builder: (context, constraints) {
+        final availableContentW =
+            (constraints.maxWidth - hPad * 2).clamp(0.0, kQingyaFluidMaxWidth);
+        final useMasterDetail =
+            wide && availableContentW >= kQingyaMasterDetailMinWidth;
+
+        // 桌面宽屏：主从双栏（左侧精简列表 + 右侧常驻配置工作区）
+        if (useMasterDetail) {
+          final hasEntries =
+              !loading && selected != null && filteredEntries.isNotEmpty;
+          final activeEntry = hasEntries
+              ? (filteredEntries
+                      .where((e) => e.clientId == _selectedClientId)
+                      .firstOrNull ??
+                  filteredEntries.first)
+              : null;
+
+          return Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(
+                maxWidth: kQingyaSettingsSplitMaxWidth,
+              ),
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(hPad, 16, hPad, 20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    buildTopNotices(),
+                    Expanded(
+                      child: activeEntry == null
+                          ? SingleChildScrollView(
+                              physics: qingyaScrollPhysics(),
+                              child: buildNonListState(),
+                            )
+                          : WorkspaceMasterDetailShell(
+                              railTitle: '工作区代理 (${filteredEntries.length})',
+                              railLegend: Tooltip(
+                                message: '左点：网关状态 · 右点：技能同步状态',
+                                child: Text(
+                                  '网关 / 技能',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    color: c.textTertiary,
+                                  ),
+                                ),
+                              ),
+                              itemCount: filteredEntries.length,
+                              itemBuilder: (context, i) => buildAgentRailItem(
+                                filteredEntries[i],
+                                filteredEntries[i].clientId ==
+                                    activeEntry.clientId,
+                              ),
+                              railFooter: showAddFooter
+                                  ? WorkspaceRailFooterButton(
+                                      label: '添加更多代理',
+                                      onTap: () => unawaited(
+                                        showAddWorkspaceAgentSheet(
+                                          context,
+                                          machineId: selected!.machineId,
+                                          machineName: selected.displayName,
+                                          machineOnline: selected.online,
+                                          tokens: tokens,
+                                          defaultServerKey: defaultServerKey,
+                                          currentVisibleIds: currentVisibleIds,
+                                        ),
+                                      ),
+                                    )
+                                  : null,
+                              detailKey: ValueKey(
+                                'agent-inline-${selected!.machineId}-${activeEntry.clientId}',
+                              ),
+                              detail: _AgentDetailDrawer(
+                                key: ValueKey(
+                                  'agent-detail-pane-${selected.machineId}-${activeEntry.clientId}',
+                                ),
+                                embedded: true,
+                                initialTab: _detailTab,
+                                onTabChanged: (t) => _detailTab = t,
+                                onRemoved: () {
+                                  if (!mounted) return;
+                                  setState(() => _selectedClientId = null);
+                                },
+                                machineId: selected.machineId,
+                                machineName: selected.displayName,
+                                machineOnline: selected.online,
+                                clientId: activeEntry.clientId,
+                                initialEntry: activeEntry,
+                                tokens: tokens,
+                                defaultServerKey: defaultServerKey,
+                                seedVisibleIds: currentVisibleIds,
+                              ),
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
         }
 
-        return CustomScrollView(
+        // 窄屏与移动端：紧凑卡片列表 + 点击打开详情抽屉
+        final cols = availableContentW >= 600 ? 2 : 1;
+        final colWidth = (availableContentW - (cols - 1) * 14.0) / cols;
+        final sideBySideSlots = colWidth >= 260;
+        final rowCount = cols == 1
+            ? filteredEntries.length
+            : (filteredEntries.length + cols - 1) ~/ cols;
+
+        Widget buildCardSlot(int index) {
+          if (selected == null || index >= filteredEntries.length) {
+            return const SizedBox.shrink();
+          }
+          final entry = filteredEntries[index];
+          return QingyaEntrance(
+            key: ValueKey('agent-card-${entry.clientId}'),
+            index: index,
+            child: _UnifiedAgentCard(
+              entry: entry,
+              desktopEdit: desktopEdit,
+              machineOnline: selected.online,
+              sideBySideSlots: sideBySideSlots,
+              togglingMcp: false,
+              togglingSkill: false,
+              onOpenDetail: () => unawaited(
+                _openAgentDetailDrawer(
+                  machine: selected,
+                  entry: entry,
+                  tokens: tokens,
+                  defaultServerKey: defaultServerKey,
+                  currentVisibleIds: currentVisibleIds,
+                ),
+              ),
+              onToggleMcp: (v) => _toggleMcpCapability(
+                machine: selected,
+                entry: entry,
+                enable: v,
+                defaultServerKey: defaultServerKey,
+                currentVisibleIds: currentVisibleIds,
+              ),
+              onToggleSkill: (v) => _toggleSkillCapability(
+                machine: selected,
+                entry: entry,
+                enable: v,
+                currentVisibleIds: currentVisibleIds,
+              ),
+            ),
+          );
+        }
+
+        final narrowScroll = CustomScrollView(
           controller: _scrollCtrl,
           physics: qingyaScrollPhysics(alwaysScrollable: true),
           cacheExtent: kQingyaScrollCacheExtent,
           slivers: [
             SliverPadding(
               padding: EdgeInsets.fromLTRB(hPad, wide ? 16 : 12, hPad, 0),
-              sliver: SliverToBoxAdapter(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    QingyaDisconnectBanner(
-                      connected: statusConnected,
-                      error: mcpState.error ?? skillState.error,
-                      connection: conn,
-                      onRetry: () => unawaited(_refreshAll(selected)),
-                    ),
-                    if (!desktopEdit) ...[
-                      const QingyaDesktopOnlyHintCard(
-                        compact: true,
-                        title: '代理开关与配置请在桌面端操作',
-                        message:
-                            '手机端可浏览已添加代理的接入与同步状态；添加代理、开关网关与技能同步请在桌面端操作。',
-                      ),
-                      const SizedBox(height: 12),
-                    ],
-                    if (busyHint != null) ...[
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 10,
-                        ),
-                        margin: const EdgeInsets.only(bottom: 12),
-                        decoration: BoxDecoration(
-                          color: c.surfaceSubtle,
-                          borderRadius: BorderRadius.circular(QingyaRadius.md),
-                          border: Border.all(color: c.hairline),
-                        ),
-                        child: Row(
-                          children: [
-                            SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: c.textSecondary,
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                busyHint,
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: c.textSecondary,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                    if (!loading && selected != null) ...[
-                      _WorkspacePulseBar(
-                        online: selected.online,
-                        wide: wide,
-                        desktopEdit: desktopEdit,
-                        busy: busy,
-                        totalAgents: entries.length,
-                        liveAgents: liveAgentCount,
-                        mcpConfiguredCount: mcpConfiguredCount,
-                        totalSyncedSkills: totalSyncedSkills,
-                        filter: _filter,
-                        onFilterChanged: (next) =>
-                            setState(() => _filter = next),
-                        onOpenRules: () =>
-                            unawaited(showMcpAgentRulesSheet(context)),
-                        onOpenSnapshots: () => unawaited(
-                          showWorkspaceSnapshotsSheet(
-                            context,
-                            machineId: selected.machineId,
-                            machineName: selected.displayName,
-                          ),
-                        ),
-                        onAddAgent: () => unawaited(
-                          showAddWorkspaceAgentSheet(
-                            context,
-                            machineId: selected.machineId,
-                            machineName: selected.displayName,
-                            machineOnline: selected.online,
-                            tokens: tokens,
-                            defaultServerKey: defaultServerKey,
-                            currentVisibleIds: currentVisibleIds,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                    ],
-                  ],
-                ),
-              ),
+              sliver: SliverToBoxAdapter(child: buildTopNotices()),
             ),
-            if (loading)
+            if (loading || selected == null || filteredEntries.isEmpty)
               SliverPadding(
                 padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
-                sliver: const SliverToBoxAdapter(
-                  child: KeyedSubtree(
-                    key: ValueKey('agents-loading'),
-                    child: QingyaListSkeleton(
-                      itemCount: 4,
-                      showMetricsStrip: false,
-                    ),
-                  ),
-                ),
-              )
-            else if (selected == null)
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
-                sliver: SliverToBoxAdapter(
-                  child: KeyedSubtree(
-                    key: const ValueKey('agents-no-device'),
-                    child: DashboardCard(
-                      child: EmptyState(
-                        compact: true,
-                        icon: isLocalMode
-                            ? Icons.computer_outlined
-                            : Icons.devices_other_rounded,
-                        title: isLocalMode ? '正在等待本机服务就绪' : '暂无可管理设备',
-                        subtitle: isLocalMode
-                            ? '本机服务启动后即可添加并管理编码代理。'
-                            : '请先在设备页连接电脑后再管理编码代理。',
-                      ),
-                    ),
-                  ),
-                ),
-              )
-            else if (entries.isEmpty)
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
-                sliver: SliverToBoxAdapter(
-                  child: DashboardCard(
-                    child: EmptyState(
-                      compact: true,
-                      icon: Icons.add_circle_outline_rounded,
-                      title: '尚未添加要管理的代理',
-                      subtitle:
-                          '点击「添加代理」扫描本机已安装的编码代理，添加后可随时独立开关网关接入与技能同步。',
-                      action: (desktopEdit && selected.online)
-                          ? McpSoftActionButton(
-                              label: '添加代理',
-                              icon: Icons.add_rounded,
-                              primary: true,
-                              compact: true,
-                              onTap: () => unawaited(
-                                showAddWorkspaceAgentSheet(
-                                  context,
-                                  machineId: selected.machineId,
-                                  machineName: selected.displayName,
-                                  machineOnline: selected.online,
-                                  tokens: tokens,
-                                  defaultServerKey: defaultServerKey,
-                                  currentVisibleIds: currentVisibleIds,
-                                ),
-                              ),
-                            )
-                          : null,
-                    ),
-                  ),
-                ),
-              )
-            else if (filteredEntries.isEmpty)
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(hPad, 0, hPad, bottomPad),
-                sliver: SliverToBoxAdapter(
-                  child: DashboardCard(
-                    child: EmptyState(
-                      compact: true,
-                      icon: Icons.filter_list_off_rounded,
-                      title: _filter == _AgentQuickFilter.live
-                          ? '当前没有在线连接的代理'
-                          : '当前没有已同步技能的代理',
-                      subtitle: '切换筛选查看全部工作区代理，或进入卡片详情配置同步。',
-                      action: McpSoftActionButton(
-                        label: '查看全部',
-                        icon: Icons.grid_view_rounded,
-                        compact: true,
-                        onTap: () =>
-                            setState(() => _filter = _AgentQuickFilter.all),
-                      ),
-                    ),
-                  ),
-                ),
+                sliver: SliverToBoxAdapter(child: buildNonListState()),
               )
             else
               SliverPadding(
@@ -672,18 +835,18 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
                     if (cols == 1) {
                       return Padding(
                         padding: EdgeInsets.only(top: r == 0 ? 0 : 10),
-                        child: buildAgentSlot(r),
+                        child: buildCardSlot(r),
                       );
                     }
                     return Padding(
-                      padding: EdgeInsets.only(top: r == 0 ? 0 : 14),
+                      padding: EdgeInsets.only(top: r == 0 ? 0 : 12),
                       child: IntrinsicHeight(
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             for (var col = 0; col < cols; col++) ...[
-                              if (col > 0) const SizedBox(width: 14),
-                              Expanded(child: buildAgentSlot(r * cols + col)),
+                              if (col > 0) const SizedBox(width: 12),
+                              Expanded(child: buildCardSlot(r * cols + col)),
                             ],
                           ],
                         ),
@@ -694,21 +857,15 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
               ),
           ],
         );
+
+        return wide
+            ? narrowScroll
+            : QingyaRefreshIndicator(
+                onRefresh: () => _refreshAll(selected),
+                child: narrowScroll,
+              );
       },
     );
-
-    final scrollBody = wide
-        ? Align(
-            alignment: Alignment.topCenter,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: kQingyaFluidMaxWidth),
-              child: listContent,
-            ),
-          )
-        : QingyaRefreshIndicator(
-            onRefresh: () => _refreshAll(selected),
-            child: listContent,
-          );
 
     return Scaffold(
       backgroundColor: c.scaffold,
@@ -772,7 +929,7 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
               ),
             ],
           ),
-          Expanded(child: scrollBody),
+          Expanded(child: bodyContent),
         ],
       ),
     );
@@ -1645,140 +1802,226 @@ class _DashedHLinePainter extends CustomPainter {
       oldDelegate.color != color;
 }
 
-/// 网格末尾发丝虚线「添加更多代理」占位卡：填补多列末行空位并把入口带到视线终点。
-class _AddAgentGhostCard extends StatefulWidget {
-  const _AddAgentGhostCard({required this.onTap});
+/// 主从双栏右侧顶部双列能力拨档条：只在当前选中的单个代理展示一次，彻底消除列表页“开关墙”。
+class _EmbeddedCapabilityStrip extends StatelessWidget {
+  const _EmbeddedCapabilityStrip({
+    required this.entry,
+    required this.mcp,
+    required this.defaultServerKey,
+    required this.canToggleMcp,
+    required this.canToggleSkill,
+    required this.onToggleMcp,
+    required this.onToggleSkill,
+  });
 
-  final VoidCallback onTap;
-
-  @override
-  State<_AddAgentGhostCard> createState() => _AddAgentGhostCardState();
-}
-
-class _AddAgentGhostCardState extends State<_AddAgentGhostCard> {
-  bool _hovered = false;
+  final _UnifiedAgentEntry entry;
+  final MCPClientSetupStatus? mcp;
+  final String defaultServerKey;
+  final bool canToggleMcp;
+  final bool canToggleSkill;
+  final ValueChanged<bool> onToggleMcp;
+  final ValueChanged<bool> onToggleSkill;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final stroke = _hovered
-        ? c.primary.withValues(alpha: c.isDark ? 0.56 : 0.48)
-        : c.border.withValues(alpha: c.isDark ? 0.72 : 0.85);
+    final mcpOn = mcp?.configured == true;
+    final isLive = entry.liveMcpConnected;
+    final hasSkills = entry.skillManaged && entry.totalSkillManaged > 0;
+    final hasConflicts = entry.totalSkillConflicts > 0;
+    final serverKey = (mcp?.serverKey.isNotEmpty == true)
+        ? mcp!.serverKey
+        : defaultServerKey;
 
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: QingyaTapScale(
-        onTap: widget.onTap,
-        pressedScale: 0.985,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onTap,
-          child: CustomPaint(
-            painter: _DashedRRectBorderPainter(
-              color: stroke,
-              radius: QingyaRadius.md,
+    final String mcpDesc;
+    if (mcp == null) {
+      mcpDesc = '该代理仅用于技能同步';
+    } else if (isLive) {
+      mcpDesc = '在线连接 · 入口 $serverKey';
+    } else if (mcpOn) {
+      mcpDesc = '已启用 · 入口 $serverKey';
+    } else {
+      mcpDesc = '未启用 · 开启后自动备份配置';
+    }
+
+    final String skillDesc;
+    if (!entry.supportsSkill) {
+      skillDesc = '暂不支持技能目录同步';
+    } else if (entry.skillManaged) {
+      skillDesc = hasConflicts
+          ? '已同步 ${entry.totalSkillManaged} 项 · ${entry.totalSkillConflicts} 冲突'
+          : '已同步 ${entry.totalSkillManaged} 项受管技能';
+    } else {
+      skillDesc = '未启用 · 按分配关系自动投放';
+    }
+
+    final mcpTile = _EmbeddedCapabilityTile(
+      title: 'MCP 网关接入',
+      subtitle: mcpDesc,
+      subtitleColor: isLive ? c.done : c.textTertiary,
+      emphasized: isLive,
+      supported: mcp != null,
+      value: mcpOn,
+      onChanged: canToggleMcp ? onToggleMcp : null,
+    );
+
+    final skillTile = _EmbeddedCapabilityTile(
+      title: '技能目录同步',
+      subtitle: skillDesc,
+      subtitleColor: hasConflicts
+          ? c.confirm
+          : (hasSkills ? c.done : c.textTertiary),
+      emphasized: hasSkills && !hasConflicts,
+      warning: hasConflicts,
+      supported: entry.supportsSkill,
+      value: entry.skillManaged,
+      onChanged: canToggleSkill ? onToggleSkill : null,
+    );
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < 460) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              mcpTile,
+              const SizedBox(height: 8),
+              skillTile,
+            ],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: mcpTile),
+            const SizedBox(width: 10),
+            Expanded(child: skillTile),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _EmbeddedCapabilityTile extends StatelessWidget {
+  const _EmbeddedCapabilityTile({
+    required this.title,
+    required this.subtitle,
+    required this.subtitleColor,
+    required this.emphasized,
+    this.warning = false,
+    required this.supported,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final String title;
+  final String subtitle;
+  final Color subtitleColor;
+  final bool emphasized;
+  final bool warning;
+  final bool supported;
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final borderColor = warning
+        ? c.confirm.withValues(alpha: c.isDark ? 0.42 : 0.34)
+        : (emphasized
+            ? c.done.withValues(alpha: c.isDark ? 0.38 : 0.30)
+            : c.hairline);
+    final activeTrack = emphasized
+        ? c.done.withValues(alpha: c.isDark ? 0.80 : 0.90)
+        : c.primary.withValues(alpha: c.isDark ? 0.72 : 0.78);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+      decoration: BoxDecoration(
+        color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.48 : 0.62),
+        borderRadius: BorderRadius.circular(QingyaRadius.sm + 2),
+        border: Border.all(color: borderColor, width: 0.9),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: c.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: subtitleColor,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+              ],
             ),
-            child: AnimatedContainer(
-              duration: QingyaMotion.duration(context, QingyaMotion.fast),
-              constraints: const BoxConstraints(minHeight: 112),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              decoration: BoxDecoration(
-                color: _hovered
-                    ? c.card.withValues(alpha: c.isDark ? 0.55 : 0.72)
-                    : c.card.withValues(alpha: c.isDark ? 0.22 : 0.35),
-                borderRadius: BorderRadius.circular(QingyaRadius.md),
-              ),
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    AnimatedContainer(
-                      duration:
-                          QingyaMotion.duration(context, QingyaMotion.fast),
-                      width: 30,
-                      height: 30,
-                      decoration: BoxDecoration(
-                        color: _hovered ? c.primarySoft : c.surfaceSubtle,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.add_rounded,
-                        size: 17,
-                        color: _hovered ? c.primary : c.textSecondary,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      '添加更多代理',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: _hovered ? c.textPrimary : c.textSecondary,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '扫描本机已安装的编程助手',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: c.textTertiary,
-                      ),
-                    ),
-                  ],
+          ),
+          const SizedBox(width: 10),
+          if (!supported)
+            Text(
+              '—',
+              style: TextStyle(fontSize: 12, color: c.textTertiary),
+            )
+          else
+            SizedBox(
+              width: 40,
+              height: 26,
+              child: Transform.scale(
+                scale: 0.76,
+                alignment: Alignment.centerRight,
+                child: Switch(
+                  value: value,
+                  onChanged: onChanged,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  thumbColor: WidgetStateProperty.resolveWith((states) {
+                    if (states.contains(WidgetState.selected)) {
+                      return Colors.white;
+                    }
+                    return c.isDark ? c.textSecondary : c.card;
+                  }),
+                  trackColor: WidgetStateProperty.resolveWith((states) {
+                    if (states.contains(WidgetState.selected)) {
+                      return activeTrack;
+                    }
+                    return c.surfaceSubtle;
+                  }),
+                  trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+                    if (states.contains(WidgetState.selected)) {
+                      return Colors.transparent;
+                    }
+                    return c.border.withValues(alpha: 0.78);
+                  }),
+                  trackOutlineWidth: const WidgetStatePropertyAll(1.1),
                 ),
               ),
             ),
-          ),
-        ),
+        ],
       ),
     );
   }
 }
 
-class _DashedRRectBorderPainter extends CustomPainter {
-  const _DashedRRectBorderPainter({
-    required this.color,
-    required this.radius,
-  });
-
-  final Color color;
-  final double radius;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.1;
-    final path = Path()
-      ..addRRect(
-        RRect.fromRectAndRadius(
-          Offset.zero & size,
-          Radius.circular(radius),
-        ),
-      );
-    for (final metric in path.computeMetrics()) {
-      var dist = 0.0;
-      while (dist < metric.length) {
-        final next = math.min(dist + 4.5, metric.length);
-        canvas.drawPath(metric.extractPath(dist, next), paint);
-        dist += 8.5;
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _DashedRRectBorderPainter oldDelegate) =>
-      oldDelegate.color != color || oldDelegate.radius != radius;
-}
-
-/// 右侧代理详情抽屉：三页签（基础信息 | MCP管理 | SKILL管理），集中承载能力配置、服务/技能按代理快捷开关与历史快照。
+/// 代理详情配置工作区（同时支持桌面端常驻内嵌与移动端侧滑抽屉）：三页签（基础信息 | MCP管理 | SKILL管理）。
 class _AgentDetailDrawer extends ConsumerStatefulWidget {
   const _AgentDetailDrawer({
+    super.key,
     required this.machineId,
     required this.machineName,
     required this.machineOnline,
@@ -1787,6 +2030,10 @@ class _AgentDetailDrawer extends ConsumerStatefulWidget {
     required this.tokens,
     required this.defaultServerKey,
     required this.seedVisibleIds,
+    this.embedded = false,
+    this.initialTab = 0,
+    this.onTabChanged,
+    this.onRemoved,
   });
 
   final String machineId;
@@ -1797,6 +2044,10 @@ class _AgentDetailDrawer extends ConsumerStatefulWidget {
   final List<MCPEntryToken> tokens;
   final String defaultServerKey;
   final List<String> seedVisibleIds;
+  final bool embedded;
+  final int initialTab;
+  final ValueChanged<int>? onTabChanged;
+  final VoidCallback? onRemoved;
 
   @override
   ConsumerState<_AgentDetailDrawer> createState() => _AgentDetailDrawerState();
@@ -1805,12 +2056,18 @@ class _AgentDetailDrawer extends ConsumerStatefulWidget {
 class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
   static const int _kDrawerDescMaxChars = 56;
 
-  int _tab = 0;
+  late int _tab;
   bool _reverseTab = false;
   bool _removing = false;
   bool _mcpAdvancedExpanded = false;
   final TextEditingController _mcpSearchCtrl = TextEditingController();
   final TextEditingController _skillSearchCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _tab = widget.initialTab.clamp(0, 2);
+  }
 
   @override
   void dispose() {
@@ -1829,6 +2086,10 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
   }
 
   void _closeDrawer() {
+    if (widget.embedded) {
+      widget.onRemoved?.call();
+      return;
+    }
     final stack = QingyaDrawerStack.maybeOf(context);
     if (stack != null) {
       stack.closeAll();
@@ -2184,37 +2445,39 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 1. 独立能力开关
-        const _DrawerSectionTitle(title: '接管能力'),
-        const SizedBox(height: 8),
-        if (mcp != null) ...[
-          QingyaSwitchRow(
-            title: 'MCP 网关接入',
-            subtitle: mcp.configured
-                ? '已写入网关配置（服务键名 ${mcp.serverKey.isNotEmpty ? mcp.serverKey : widget.defaultServerKey}）'
-                : '开启后自动向该代理写入网关地址并备份原配置',
-            value: mcp.configured,
-            onChanged: (desktopEdit && widget.machineOnline)
-                ? (v) => _toggleMcp(entry, v)
-                : null,
-          ),
+        // 1. 独立能力开关（桌面主从内嵌模式已置顶到头部双槽，仅抽屉模式在基础信息内展示）
+        if (!widget.embedded) ...[
+          const _DrawerSectionTitle(title: '接管能力'),
           const SizedBox(height: 8),
+          if (mcp != null) ...[
+            QingyaSwitchRow(
+              title: 'MCP 网关接入',
+              subtitle: mcp.configured
+                  ? '已写入网关配置（服务键名 ${mcp.serverKey.isNotEmpty ? mcp.serverKey : widget.defaultServerKey}）'
+                  : '开启后自动向该代理写入网关地址并备份原配置',
+              value: mcp.configured,
+              onChanged: (desktopEdit && widget.machineOnline)
+                  ? (v) => _toggleMcp(entry, v)
+                  : null,
+            ),
+            const SizedBox(height: 8),
+          ],
+          if (entry.supportsSkill)
+            QingyaSwitchRow(
+              title: '技能目录同步',
+              subtitle: entry.skillManaged
+                  ? '已同步 ${entry.totalSkillManaged} 项技能${entry.totalSkillUnmanaged > 0 ? ' · 本地未纳管 ${entry.totalSkillUnmanaged}' : ''}${entry.totalSkillConflicts > 0 ? ' · ${entry.totalSkillConflicts} 项冲突待处理' : ''}'
+                  : '开启后自动按 SKILL 分配关系向该代理投放技能',
+              value: entry.skillManaged,
+              onChanged: (desktopEdit && widget.machineOnline)
+                  ? (v) => _toggleSkill(entry, v)
+                  : null,
+            ),
         ],
-        if (entry.supportsSkill)
-          QingyaSwitchRow(
-            title: '技能目录同步',
-            subtitle: entry.skillManaged
-                ? '已同步 ${entry.totalSkillManaged} 项技能${entry.totalSkillUnmanaged > 0 ? ' · 本地未纳管 ${entry.totalSkillUnmanaged}' : ''}${entry.totalSkillConflicts > 0 ? ' · ${entry.totalSkillConflicts} 项冲突待处理' : ''}'
-                : '开启后自动按 SKILL 分配关系向该代理投放技能',
-            value: entry.skillManaged,
-            onChanged: (desktopEdit && widget.machineOnline)
-                ? (v) => _toggleSkill(entry, v)
-                : null,
-          ),
 
         // 2. 路径与生效说明
         if (pathItems.isNotEmpty) ...[
-          const SizedBox(height: 20),
+          if (!widget.embedded) const SizedBox(height: 20),
           const _DrawerSectionTitle(title: '目录与配置路径'),
           const SizedBox(height: 8),
           Container(
@@ -2452,48 +2715,75 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
             subtitle: '在左侧「MCP管理」中添加或导入服务后，可在此快捷启用或关闭。',
           )
         else ...[
-          _buildDrawerSearchField(
-            c,
-            controller: _mcpSearchCtrl,
-            hintText: '搜索 MCP 服务名称或说明...',
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  '已启用 $enabledCount / ${mcpServices.length} 项 MCP 服务',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: c.textSecondary,
-                    fontFeatures: kTabularFigures,
-                  ),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final searchBox = _buildDrawerSearchField(
+                c,
+                controller: _mcpSearchCtrl,
+                hintText: '搜索 MCP 服务名称或说明...',
+              );
+              final statusSummary = Text(
+                '已启用 $enabledCount / ${mcpServices.length} 项 MCP 服务',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: c.textSecondary,
+                  fontFeatures: kTabularFigures,
                 ),
-              ),
-              if (desktopEdit && visibleServices.isNotEmpty) ...[
-                if (canBatchEnable)
-                  QingyaInlineGhostPill(
-                    label: '全部启用',
-                    onTap: () => _batchSetAgentMcpServices(
-                      visibleServices,
-                      entry.clientId,
-                      true,
-                    ),
+              );
+              final batchActions = Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (desktopEdit && visibleServices.isNotEmpty) ...[
+                    if (canBatchEnable)
+                      QingyaInlineGhostPill(
+                        label: '全部启用',
+                        onTap: () => _batchSetAgentMcpServices(
+                          visibleServices,
+                          entry.clientId,
+                          true,
+                        ),
+                      ),
+                    if (canBatchEnable && canBatchDisable)
+                      const SizedBox(width: 6),
+                    if (canBatchDisable)
+                      QingyaInlineGhostPill(
+                        label: '全部关闭',
+                        onTap: () => _batchSetAgentMcpServices(
+                          visibleServices,
+                          entry.clientId,
+                          false,
+                        ),
+                      ),
+                  ],
+                ],
+              );
+
+              if (constraints.maxWidth >= 680) {
+                return Row(
+                  children: [
+                    SizedBox(width: 320, child: searchBox),
+                    const SizedBox(width: 14),
+                    Expanded(child: statusSummary),
+                    batchActions,
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  searchBox,
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(child: statusSummary),
+                      batchActions,
+                    ],
                   ),
-                if (canBatchEnable && canBatchDisable) const SizedBox(width: 6),
-                if (canBatchDisable)
-                  QingyaInlineGhostPill(
-                    label: '全部关闭',
-                    onTap: () => _batchSetAgentMcpServices(
-                      visibleServices,
-                      entry.clientId,
-                      false,
-                    ),
-                  ),
-              ],
-            ],
+                ],
+              );
+            },
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           if (visibleServices.isEmpty)
             const EmptyState(
               compact: true,
@@ -2502,172 +2792,152 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
               subtitle: '请尝试更换搜索关键词。',
             )
           else
-            Container(
-              decoration: BoxDecoration(
-                color: c.surfaceSubtle.withValues(
-                  alpha: c.isDark ? 0.42 : 0.62,
-                ),
-                borderRadius: BorderRadius.circular(QingyaRadius.md),
-                border: Border.all(
-                  color: c.hairline.withValues(alpha: 0.72),
-                  width: 0.8,
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (var i = 0; i < visibleServices.length; i++) ...[
-                    if (i > 0) Divider(height: 1, color: c.divider),
-                    Builder(
-                      builder: (_) {
-                        final item = visibleServices[i];
-                        final tpl = item.singleDeviceLocalTemplate ??
-                            item.globalTemplate;
-                        final visibleForAgent =
-                            tpl?.agents.isVisibleTo(entry.clientId) ?? true;
-                        final serviceEnabled = item.effectiveEnabled;
-                        final desc = (tpl?.description ?? '').trim();
-                        final (shortDesc, truncated) = _truncateDesc(desc);
-                        final effectiveActive =
-                            visibleForAgent && serviceEnabled;
+            WorkspaceResponsiveTileGrid(
+              itemCount: visibleServices.length,
+              itemBuilder: (_, i) {
+                final item = visibleServices[i];
+                final tpl = item.singleDeviceLocalTemplate ??
+                    item.globalTemplate;
+                final visibleForAgent =
+                    tpl?.agents.isVisibleTo(entry.clientId) ?? true;
+                final serviceEnabled = item.effectiveEnabled;
+                final desc = (tpl?.description ?? '').trim();
+                final (shortDesc, truncated) = _truncateDesc(desc);
+                final effectiveActive = visibleForAgent && serviceEnabled;
 
-                        return Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 10,
+                return Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 32,
+                        height: 32,
+                        decoration: BoxDecoration(
+                          color: c.card,
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.sm),
+                          border: Border.all(
+                            color: c.hairline,
+                            width: 0.7,
                           ),
-                          child: Row(
-                            children: [
-                              Container(
-                                width: 32,
-                                height: 32,
-                                decoration: BoxDecoration(
-                                  color: c.card,
-                                  borderRadius:
-                                      BorderRadius.circular(QingyaRadius.sm),
-                                  border: Border.all(
-                                    color: c.hairline,
-                                    width: 0.7,
-                                  ),
-                                ),
-                                alignment: Alignment.center,
-                                child: Icon(
-                                  mcpServiceSemanticIcon(
-                                    item.upstreamId,
+                        ),
+                        alignment: Alignment.center,
+                        child: Icon(
+                          mcpServiceSemanticIcon(
+                            item.upstreamId,
+                            item.displayName,
+                            item.transport,
+                          ),
+                          size: 16,
+                          color: effectiveActive
+                              ? c.textSecondary
+                              : c.textTertiary,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
                                     item.displayName,
-                                    item.transport,
-                                  ),
-                                  size: 16,
-                                  color: effectiveActive
-                                      ? c.textSecondary
-                                      : c.textTertiary,
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Row(
-                                      children: [
-                                        Flexible(
-                                          child: Text(
-                                            item.displayName,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 13,
-                                              fontWeight: FontWeight.w600,
-                                              color: effectiveActive
-                                                  ? c.textPrimary
-                                                  : c.textTertiary,
-                                            ),
-                                          ),
-                                        ),
-                                        if (item.singleDeviceLocalTemplate !=
-                                            null) ...[
-                                          const SizedBox(width: 6),
-                                          McpTagPill(
-                                            label: '仅本机',
-                                            color: c.device,
-                                            background: c.deviceSoft,
-                                          ),
-                                        ],
-                                        if (!serviceEnabled) ...[
-                                          const SizedBox(width: 6),
-                                          McpTagPill(
-                                            label: '全局已停用',
-                                            color: c.textTertiary,
-                                            background: c.surfaceSubtle,
-                                          ),
-                                        ],
-                                      ],
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: effectiveActive
+                                          ? c.textPrimary
+                                          : c.textTertiary,
                                     ),
-                                    if (shortDesc.isNotEmpty) ...[
-                                      const SizedBox(height: 2),
-                                      truncated
-                                          ? Tooltip(
-                                              message: desc,
-                                              waitDuration: const Duration(
-                                                milliseconds: 350,
-                                              ),
-                                              child: Text(
-                                                shortDesc,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  fontSize: 11.5,
-                                                  color: c.textTertiary,
-                                                ),
-                                              ),
-                                            )
-                                          : Text(
-                                              shortDesc,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                fontSize: 11.5,
-                                                color: c.textTertiary,
-                                              ),
-                                            ),
-                                    ] else if (item.transport.isNotEmpty) ...[
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        mcpTransportLabel(item.transport)
-                                            .toUpperCase(),
-                                        style: qingyaMonoStyle(
-                                          size: 10.5,
+                                  ),
+                                ),
+                                if (item.singleDeviceLocalTemplate !=
+                                    null) ...[
+                                  const SizedBox(width: 6),
+                                  McpTagPill(
+                                    label: '仅本机',
+                                    color: c.device,
+                                    background: c.deviceSoft,
+                                  ),
+                                ],
+                                if (!serviceEnabled) ...[
+                                  const SizedBox(width: 6),
+                                  McpTagPill(
+                                    label: '全局已停用',
+                                    color: c.textTertiary,
+                                    background: c.surfaceSubtle,
+                                  ),
+                                ],
+                              ],
+                            ),
+                            if (shortDesc.isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              truncated
+                                  ? Tooltip(
+                                      message: desc,
+                                      waitDuration: const Duration(
+                                        milliseconds: 350,
+                                      ),
+                                      child: Text(
+                                        shortDesc,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
                                           color: c.textTertiary,
-                                          tabular: false,
                                         ),
                                       ),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Transform.scale(
-                                scale: 0.78,
-                                child: Switch(
-                                  value: visibleForAgent,
-                                  onChanged: (desktopEdit && tpl != null)
-                                      ? (next) => _toggleAgentMcpService(
-                                            item,
-                                            entry.clientId,
-                                            next,
-                                          )
-                                      : null,
+                                    )
+                                  : Text(
+                                      shortDesc,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: c.textTertiary,
+                                      ),
+                                    ),
+                            ] else if (item.transport.isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                mcpTransportLabel(item.transport)
+                                    .toUpperCase(),
+                                style: qingyaMonoStyle(
+                                  size: 10.5,
+                                  color: c.textTertiary,
+                                  tabular: false,
                                 ),
                               ),
                             ],
-                          ),
-                        );
-                      },
-                    ),
-                  ],
-                ],
-              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Transform.scale(
+                        scale: 0.78,
+                        child: Switch(
+                          value: visibleForAgent,
+                          onChanged: (desktopEdit && tpl != null)
+                              ? (next) => _toggleAgentMcpService(
+                                    item,
+                                    entry.clientId,
+                                    next,
+                                  )
+                              : null,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
             ),
         ],
       ],
@@ -2745,50 +3015,77 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
             subtitle: '在左侧「SKILL管理」中添加或导入技能后，可在此快捷启用或关闭。',
           )
         else ...[
-          _buildDrawerSearchField(
-            c,
-            controller: _skillSearchCtrl,
-            hintText: '搜索 SKILL 名称或说明...',
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  '已启用 $enabledCount / ${managedSkills.length} 项 SKILL',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: c.textSecondary,
-                    fontFeatures: kTabularFigures,
-                  ),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final searchBox = _buildDrawerSearchField(
+                c,
+                controller: _skillSearchCtrl,
+                hintText: '搜索 SKILL 名称或说明...',
+              );
+              final statusSummary = Text(
+                '已启用 $enabledCount / ${managedSkills.length} 项 SKILL',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: c.textSecondary,
+                  fontFeatures: kTabularFigures,
                 ),
-              ),
-              if (desktopEdit && visibleSkills.isNotEmpty) ...[
-                if (canBatchEnable)
-                  QingyaInlineGhostPill(
-                    label: '全部启用',
-                    onTap: () => _batchSetAgentSkills(
-                      skillState,
-                      visibleSkills,
-                      entry.clientId,
-                      true,
-                    ),
+              );
+              final batchActions = Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (desktopEdit && visibleSkills.isNotEmpty) ...[
+                    if (canBatchEnable)
+                      QingyaInlineGhostPill(
+                        label: '全部启用',
+                        onTap: () => _batchSetAgentSkills(
+                          skillState,
+                          visibleSkills,
+                          entry.clientId,
+                          true,
+                        ),
+                      ),
+                    if (canBatchEnable && canBatchDisable)
+                      const SizedBox(width: 6),
+                    if (canBatchDisable)
+                      QingyaInlineGhostPill(
+                        label: '全部关闭',
+                        onTap: () => _batchSetAgentSkills(
+                          skillState,
+                          visibleSkills,
+                          entry.clientId,
+                          false,
+                        ),
+                      ),
+                  ],
+                ],
+              );
+
+              if (constraints.maxWidth >= 680) {
+                return Row(
+                  children: [
+                    SizedBox(width: 320, child: searchBox),
+                    const SizedBox(width: 14),
+                    Expanded(child: statusSummary),
+                    batchActions,
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  searchBox,
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(child: statusSummary),
+                      batchActions,
+                    ],
                   ),
-                if (canBatchEnable && canBatchDisable) const SizedBox(width: 6),
-                if (canBatchDisable)
-                  QingyaInlineGhostPill(
-                    label: '全部关闭',
-                    onTap: () => _batchSetAgentSkills(
-                      skillState,
-                      visibleSkills,
-                      entry.clientId,
-                      false,
-                    ),
-                  ),
-              ],
-            ],
+                ],
+              );
+            },
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           if (visibleSkills.isEmpty)
             const EmptyState(
               compact: true,
@@ -2797,174 +3094,154 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
               subtitle: '请尝试更换搜索关键词。',
             )
           else
-            Container(
-              decoration: BoxDecoration(
-                color: c.surfaceSubtle.withValues(
-                  alpha: c.isDark ? 0.42 : 0.62,
-                ),
-                borderRadius: BorderRadius.circular(QingyaRadius.md),
-                border: Border.all(
-                  color: c.hairline.withValues(alpha: 0.72),
-                  width: 0.8,
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (var i = 0; i < visibleSkills.length; i++) ...[
-                    if (i > 0) Divider(height: 1, color: c.divider),
-                    Builder(
-                      builder: (_) {
-                        final skill = visibleSkills[i];
-                        final assigned = skillState.isAssignedEnabled(
-                          skill.id,
-                          entry.clientId,
-                          machineId: widget.machineId,
-                          scope: kSkillScopeGlobal,
-                        );
-                        final conflicts = skillState.conflictsForSkill(
-                          skill,
-                          machineId: widget.machineId,
-                        );
-                        final desc = skill.description.trim();
-                        final (shortDesc, truncated) = _truncateDesc(desc);
-                        final effectiveActive = assigned && skill.enabled;
+            WorkspaceResponsiveTileGrid(
+              itemCount: visibleSkills.length,
+              itemBuilder: (_, i) {
+                final skill = visibleSkills[i];
+                final assigned = skillState.isAssignedEnabled(
+                  skill.id,
+                  entry.clientId,
+                  machineId: widget.machineId,
+                  scope: kSkillScopeGlobal,
+                );
+                final conflicts = skillState.conflictsForSkill(
+                  skill,
+                  machineId: widget.machineId,
+                );
+                final desc = skill.description.trim();
+                final (shortDesc, truncated) = _truncateDesc(desc);
+                final effectiveActive = assigned && skill.enabled;
 
-                        return Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 10,
+                return Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 32,
+                        height: 32,
+                        decoration: BoxDecoration(
+                          color: conflicts.isNotEmpty
+                              ? c.confirmSoft
+                              : c.card,
+                          borderRadius:
+                              BorderRadius.circular(QingyaRadius.sm),
+                          border: Border.all(
+                            color: conflicts.isNotEmpty
+                                ? c.confirm.withValues(alpha: 0.28)
+                                : c.hairline,
+                            width: 0.7,
                           ),
-                          child: Row(
-                            children: [
-                              Container(
-                                width: 32,
-                                height: 32,
-                                decoration: BoxDecoration(
-                                  color: conflicts.isNotEmpty
-                                      ? c.confirmSoft
-                                      : c.card,
-                                  borderRadius:
-                                      BorderRadius.circular(QingyaRadius.sm),
-                                  border: Border.all(
-                                    color: conflicts.isNotEmpty
-                                        ? c.confirm.withValues(alpha: 0.28)
-                                        : c.hairline,
-                                    width: 0.7,
-                                  ),
-                                ),
-                                alignment: Alignment.center,
-                                child: Icon(
-                                  skillSemanticIcon(
-                                    skill.slug,
+                        ),
+                        alignment: Alignment.center,
+                        child: Icon(
+                          skillSemanticIcon(
+                            skill.slug,
+                            skill.displayName,
+                            skill.description,
+                          ),
+                          size: 16,
+                          color: conflicts.isNotEmpty
+                              ? c.confirm
+                              : (effectiveActive
+                                  ? c.textSecondary
+                                  : c.textTertiary),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
                                     skill.displayName,
-                                    skill.description,
-                                  ),
-                                  size: 16,
-                                  color: conflicts.isNotEmpty
-                                      ? c.confirm
-                                      : (effectiveActive
-                                          ? c.textSecondary
-                                          : c.textTertiary),
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Row(
-                                      children: [
-                                        Flexible(
-                                          child: Text(
-                                            skill.displayName,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 13,
-                                              fontWeight: FontWeight.w600,
-                                              color: effectiveActive
-                                                  ? c.textPrimary
-                                                  : c.textTertiary,
-                                            ),
-                                          ),
-                                        ),
-                                        if (skill.scope !=
-                                            kSkillScopeGlobal) ...[
-                                          const SizedBox(width: 6),
-                                          SkillScopePill(scope: skill.scope),
-                                        ],
-                                        if (!skill.enabled) ...[
-                                          const SizedBox(width: 6),
-                                          McpTagPill(
-                                            label: '全局已停用',
-                                            color: c.textTertiary,
-                                            background: c.surfaceSubtle,
-                                          ),
-                                        ] else if (conflicts.isNotEmpty) ...[
-                                          const SizedBox(width: 6),
-                                          McpTagPill(
-                                            label: '${conflicts.length} 冲突',
-                                            color: c.confirm,
-                                            background: c.confirmSoft,
-                                          ),
-                                        ],
-                                      ],
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: effectiveActive
+                                          ? c.textPrimary
+                                          : c.textTertiary,
                                     ),
-                                    if (shortDesc.isNotEmpty) ...[
-                                      const SizedBox(height: 2),
-                                      truncated
-                                          ? Tooltip(
-                                              message: desc,
-                                              waitDuration: const Duration(
-                                                milliseconds: 350,
-                                              ),
-                                              child: Text(
-                                                shortDesc,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  fontSize: 11.5,
-                                                  color: c.textTertiary,
-                                                ),
-                                              ),
-                                            )
-                                          : Text(
-                                              shortDesc,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                fontSize: 11.5,
-                                                color: c.textTertiary,
-                                              ),
-                                            ),
-                                    ],
-                                  ],
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(width: 8),
-                              Transform.scale(
-                                scale: 0.78,
-                                child: Switch(
-                                  value: assigned,
-                                  onChanged: desktopEdit
-                                      ? (next) => _toggleAgentSkill(
-                                            skill,
-                                            entry.clientId,
-                                            next,
-                                          )
-                                      : null,
-                                ),
-                              ),
+                                if (skill.scope != kSkillScopeGlobal) ...[
+                                  const SizedBox(width: 6),
+                                  SkillScopePill(scope: skill.scope),
+                                ],
+                                if (!skill.enabled) ...[
+                                  const SizedBox(width: 6),
+                                  McpTagPill(
+                                    label: '全局已停用',
+                                    color: c.textTertiary,
+                                    background: c.surfaceSubtle,
+                                  ),
+                                ] else if (conflicts.isNotEmpty) ...[
+                                  const SizedBox(width: 6),
+                                  McpTagPill(
+                                    label: '${conflicts.length} 冲突',
+                                    color: c.confirm,
+                                    background: c.confirmSoft,
+                                  ),
+                                ],
+                              ],
+                            ),
+                            if (shortDesc.isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              truncated
+                                  ? Tooltip(
+                                      message: desc,
+                                      waitDuration: const Duration(
+                                        milliseconds: 350,
+                                      ),
+                                      child: Text(
+                                        shortDesc,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: c.textTertiary,
+                                        ),
+                                      ),
+                                    )
+                                  : Text(
+                                      shortDesc,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: c.textTertiary,
+                                      ),
+                                    ),
                             ],
-                          ),
-                        );
-                      },
-                    ),
-                  ],
-                ],
-              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Transform.scale(
+                        scale: 0.78,
+                        child: Switch(
+                          value: assigned,
+                          onChanged: desktopEdit
+                              ? (next) => _toggleAgentSkill(
+                                    skill,
+                                    entry.clientId,
+                                    next,
+                                  )
+                              : null,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
             ),
         ],
       ],
@@ -2975,7 +3252,8 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final drawerStack = QingyaDrawerStack.maybeOf(context);
-    final showTopHeader = drawerStack == null || drawerStack.depth <= 1;
+    final showTopHeader =
+        !widget.embedded && (drawerStack == null || drawerStack.depth <= 1);
     final desktopEdit = isMcpDesktopEditMode(context);
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
     final skillState = ref.watch(skillRepositoryProvider);
@@ -3095,7 +3373,12 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
             Divider(height: 1, color: c.divider),
           ],
           Padding(
-            padding: const EdgeInsets.fromLTRB(20, 14, 20, 12),
+            padding: EdgeInsets.fromLTRB(
+              widget.embedded ? 22 : 20,
+              widget.embedded ? 16 : 14,
+              widget.embedded ? 22 : 20,
+              12,
+            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -3164,6 +3447,20 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
                   ],
                 ),
                 const SizedBox(height: 12),
+                if (widget.embedded) ...[
+                  _EmbeddedCapabilityStrip(
+                    entry: entry,
+                    mcp: mcp,
+                    defaultServerKey: widget.defaultServerKey,
+                    canToggleMcp: desktopEdit && widget.machineOnline && mcp != null,
+                    canToggleSkill: desktopEdit &&
+                        widget.machineOnline &&
+                        entry.supportsSkill,
+                    onToggleMcp: (v) => _toggleMcp(entry, v),
+                    onToggleSkill: (v) => _toggleSkill(entry, v),
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: SegmentedToggle<int>(
@@ -3184,10 +3481,13 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
                             : 'SKILL管理',
                       ),
                     ],
-                    onChanged: (v) => setState(() {
-                      _reverseTab = v < _tab;
-                      _tab = v;
-                    }),
+                    onChanged: (v) {
+                      setState(() {
+                        _reverseTab = v < _tab;
+                        _tab = v;
+                      });
+                      widget.onTabChanged?.call(v);
+                    },
                   ),
                 ),
               ],
@@ -3195,38 +3495,47 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
           ),
           Divider(height: 1, color: c.divider),
           Expanded(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
-              child: QingyaSharedAxisSwitcher(
-                reverse: _reverseTab,
-                child: KeyedSubtree(
-                  key: ValueKey('agent-detail-tab-$_tab'),
-                  child: switch (_tab) {
-                    1 => _buildMcpManageTab(
-                        c: c,
-                        entry: entry,
-                        mcp: mcp,
-                        mcpServices: mcpServices,
-                        desktopEdit: desktopEdit,
-                      ),
-                    2 => _buildSkillManageTab(
-                        c: c,
-                        entry: entry,
-                        skillState: skillState,
-                        managedSkills: managedSkills,
-                        desktopEdit: desktopEdit,
-                      ),
-                    _ => _buildBasicInfoTab(
-                        context: context,
-                        c: c,
-                        entry: entry,
-                        mcp: mcp,
-                        desktopEdit: desktopEdit,
-                        overrideMode: overrideMode,
-                        pathItems: pathItems,
-                        reloadHints: reloadHints,
-                      ),
-                  },
+            child: QingyaScrollHost(
+              builder: (context, scrollCtrl) => SingleChildScrollView(
+                controller: scrollCtrl,
+                physics: qingyaScrollPhysics(),
+                padding: EdgeInsets.fromLTRB(
+                  widget.embedded ? 22 : 20,
+                  16,
+                  widget.embedded ? 22 : 20,
+                  24,
+                ),
+                child: QingyaSharedAxisSwitcher(
+                  reverse: _reverseTab,
+                  child: KeyedSubtree(
+                    key: ValueKey('agent-detail-tab-$_tab'),
+                    child: switch (_tab) {
+                      1 => _buildMcpManageTab(
+                          c: c,
+                          entry: entry,
+                          mcp: mcp,
+                          mcpServices: mcpServices,
+                          desktopEdit: desktopEdit,
+                        ),
+                      2 => _buildSkillManageTab(
+                          c: c,
+                          entry: entry,
+                          skillState: skillState,
+                          managedSkills: managedSkills,
+                          desktopEdit: desktopEdit,
+                        ),
+                      _ => _buildBasicInfoTab(
+                          context: context,
+                          c: c,
+                          entry: entry,
+                          mcp: mcp,
+                          desktopEdit: desktopEdit,
+                          overrideMode: overrideMode,
+                          pathItems: pathItems,
+                          reloadHints: reloadHints,
+                        ),
+                    },
+                  ),
                 ),
               ),
             ),

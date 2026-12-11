@@ -105,14 +105,14 @@ func (m *Memory) SproutGarden(q apitypes.SproutGardenQuery) apitypes.SproutGarde
 	for k, v := range m.sproutNotes {
 		notesCopy[k] = v
 	}
-	drawsCopy := make(map[string]apitypes.SproutDayDraw, len(m.sproutDraws))
+	drawsCopy := make(map[string][]apitypes.SproutDayDraw, len(m.sproutDraws))
 	for k, v := range m.sproutDraws {
-		drawsCopy[k] = v
+		drawsCopy[k] = append([]apitypes.SproutDayDraw(nil), v...)
 	}
 	return evaluateSproutGarden(time.Now().UTC(), q, rawByDay, m.sproutProfile, notesCopy, drawsCopy).Garden
 }
 
-// DrawTodaySprout 在内存中执行当日抽花与 10 抽保底。
+// DrawTodaySprout 在内存中执行当日抽花（每日最多 3 抽与 15 抽保底）。
 func (m *Memory) DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -129,40 +129,45 @@ func (m *Memory) DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResult, er
 		m.sproutDraws,
 	)
 	for _, settled := range ev.AutoSettledDraws {
-		m.sproutDraws[settled.Day] = settled
+		m.sproutDraws[settled.Day] = append(m.sproutDraws[settled.Day], settled)
 	}
-	if existing, ok := m.sproutDraws[todayStr]; ok && isKnownSproutVariety(existing.Variety) {
-		return apitypes.SproutDrawResult{
-			Day:        todayStr,
-			Variety:    existing.Variety,
-			IsPity:     existing.IsPity,
-			PityCount:  ev.Garden.Lottery.PityCount,
-			PityTarget: ev.Garden.Lottery.PityTarget,
-			Garden:     ev.Garden,
-		}, nil
-	}
-	if ev.TodayScore < 260 {
+	if ev.Garden.Lottery.TodayDrawsRemaining <= 0 {
+		if ev.Garden.Lottery.TodayDrawsUsed >= apitypes.SproutMaxDailyDraws {
+			return apitypes.SproutDrawResult{}, fmt.Errorf(
+				"%w: today's daily draw limit (%d) has been reached",
+				ErrSproutInvalidInput,
+				apitypes.SproutMaxDailyDraws,
+			)
+		}
+		nextSlot := ev.Garden.Lottery.TodayDrawsUsed + 1
+		needScore := sproutThresholdForSlot(nextSlot)
 		return apitypes.SproutDrawResult{}, fmt.Errorf(
-			"%w: today's growth score (%d) has not reached 260 yet",
+			"%w: today's growth score (%d) has not reached %d for draw #%d yet",
 			ErrSproutInvalidInput,
 			ev.TodayScore,
+			needScore,
+			nextSlot,
 		)
 	}
+	nextSlot := ev.Garden.Lottery.TodayDrawsUsed + 1
 	variety, isPity := drawSproutVariety(
 		cryptoRandSeed(),
-		ev.PityBeforeToday,
-		ev.UnlockedBeforeNow,
-		ev.RecentBeforeNow,
+		ev.PityBeforeNext,
+		ev.UnlockedBeforeNext,
+		ev.RecentBeforeNext,
+		ev.SameDayBeforeNext,
 		ev.TodayAffinity,
+		nextSlot,
 	)
-	isNew := !ev.UnlockedBeforeNow[variety]
-	m.sproutDraws[todayStr] = apitypes.SproutDayDraw{
+	isNew := !ev.UnlockedBeforeNext[variety]
+	m.sproutDraws[todayStr] = append(m.sproutDraws[todayStr], apitypes.SproutDayDraw{
 		Day:       todayStr,
+		Slot:      nextSlot,
 		Variety:   variety,
 		IsPity:    isPity,
 		DrawnAt:   now.Format(time.RFC3339),
 		UpdatedAt: now,
-	}
+	})
 	finalEv := evaluateSproutGarden(
 		now,
 		apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin},
@@ -172,13 +177,18 @@ func (m *Memory) DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResult, er
 		m.sproutDraws,
 	)
 	return apitypes.SproutDrawResult{
-		Day:          todayStr,
-		Variety:      variety,
-		IsNewVariety: isNew,
-		IsPity:       isPity,
-		PityCount:    finalEv.Garden.Lottery.PityCount,
-		PityTarget:   finalEv.Garden.Lottery.PityTarget,
-		Garden:       finalEv.Garden,
+		Day:                todayStr,
+		DrawSlot:           nextSlot,
+		BonusMultiplier:    sproutDrawBonusMultiplier(nextSlot),
+		DrawsUsedToday:     finalEv.Garden.Lottery.TodayDrawsUsed,
+		DrawsUnlockedToday: finalEv.Garden.Lottery.TodayDrawsUnlocked,
+		MaxDrawsPerDay:     apitypes.SproutMaxDailyDraws,
+		Variety:            variety,
+		IsNewVariety:       isNew,
+		IsPity:             isPity,
+		PityCount:          finalEv.Garden.Lottery.PityCount,
+		PityTarget:         finalEv.Garden.Lottery.PityTarget,
+		Garden:             finalEv.Garden,
 	}, nil
 }
 
@@ -188,7 +198,7 @@ func (m *Memory) ResetSproutGarden(tzOffsetMin int) (apitypes.SproutGardenRespon
 	now := time.Now().UTC()
 	todayStr, _ := localTodayStr(now, tzOffsetMin)
 	m.sproutNotes = make(map[string]apitypes.SproutDayNote)
-	m.sproutDraws = make(map[string]apitypes.SproutDayDraw)
+	m.sproutDraws = make(map[string][]apitypes.SproutDayDraw)
 	m.sproutProfile = apitypes.SproutProfile{
 		EquippedPot: "terracotta",
 		SinceDay:    todayStr,

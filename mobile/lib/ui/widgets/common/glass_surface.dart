@@ -465,8 +465,10 @@ class QingyaGlassHeader extends StatelessWidget {
     final wide = isWideLayout(context);
     final topPad = MediaQuery.paddingOf(context).top;
     final sidebar = QingyaSidebarScope.maybeOf(context);
+    final themeToggle = QingyaThemeToggleScope.maybeOf(context);
     final inDrawer = QingyaDrawerStack.maybeOf(context) != null;
     final showSidebarToggle = wide && sidebar != null && !inDrawer;
+    final showThemeToggle = wide && !inDrawer && themeToggle != null;
 
     final effectiveActions = <Widget>[
       ...actions,
@@ -498,7 +500,7 @@ class QingyaGlassHeader extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           ConstrainedBox(
-            constraints: BoxConstraints(minHeight: wide ? 34 : 40),
+            constraints: BoxConstraints(minHeight: wide ? 36 : 40),
             child: Row(
               children: [
                 if (showSidebarToggle) ...[
@@ -545,10 +547,21 @@ class QingyaGlassHeader extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (effectiveActions.isNotEmpty) const SizedBox(width: 10),
+                if (effectiveActions.isNotEmpty || showThemeToggle)
+                  const SizedBox(width: 10),
                 for (var i = 0; i < effectiveActions.length; i++) ...[
                   if (i > 0) const SizedBox(width: 8),
                   effectiveActions[i],
+                ],
+                if (showThemeToggle) ...[
+                  if (effectiveActions.isNotEmpty)
+                    Container(
+                      width: 1,
+                      height: 16,
+                      margin: const EdgeInsets.symmetric(horizontal: 10),
+                      color: c.border,
+                    ),
+                  _GlobalThemeToggleButton(onTap: themeToggle.onToggle),
                 ],
               ],
             ),
@@ -626,6 +639,93 @@ class QingyaGlassHeader extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _GlobalThemeToggleButton extends StatefulWidget {
+  const _GlobalThemeToggleButton({required this.onTap});
+
+  final QingyaThemeToggleCallback onTap;
+
+  @override
+  State<_GlobalThemeToggleButton> createState() =>
+      _GlobalThemeToggleButtonState();
+}
+
+class _GlobalThemeToggleButtonState extends State<_GlobalThemeToggleButton> {
+  bool _hovered = false;
+
+  void _handleTap() {
+    final box = context.findRenderObject() as RenderBox?;
+    final origin = (box != null && box.hasSize)
+        ? box.localToGlobal(box.size.center(Offset.zero))
+        : null;
+    widget.onTap(origin: origin);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final reduced = QingyaMotion.isReduced(context);
+    final isDark = c.isDark;
+    final tooltip = isDark ? '切换浅色外观' : '切换深色外观';
+
+    final iconWidget = Icon(
+      isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
+      key: ValueKey(isDark),
+      size: 17,
+      color: _hovered ? c.textPrimary : c.textSecondary,
+    );
+
+    return Tooltip(
+      message: tooltip,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: QingyaTapScale(
+          onTap: _handleTap,
+          pressedScale: 0.94,
+          child: SizedBox(
+            width: 34,
+            height: 34,
+            child: Material(
+              color: _hovered
+                  ? c.surfaceHover
+                  : c.surfaceSubtle.withValues(alpha: isDark ? 0.72 : 0.78),
+              borderRadius: BorderRadius.circular(QingyaRadius.pill),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                hoverColor: Colors.transparent,
+                onTap: _handleTap,
+                child: Center(
+                  child: reduced
+                      ? iconWidget
+                      : AnimatedSwitcher(
+                          duration: QingyaMotion.fast,
+                          switchInCurve: QingyaMotion.enterCurve,
+                          switchOutCurve: QingyaMotion.exitCurve,
+                          transitionBuilder: (child, anim) => RotationTransition(
+                            turns: Tween<double>(begin: 0.88, end: 1.0)
+                                .animate(anim),
+                            child: FadeTransition(
+                              opacity: anim,
+                              child: ScaleTransition(
+                                scale: Tween<double>(begin: 0.82, end: 1.0)
+                                    .animate(anim),
+                                child: child,
+                              ),
+                            ),
+                          ),
+                          child: iconWidget,
+                        ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

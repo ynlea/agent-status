@@ -7,22 +7,84 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ynlea/agent-status/pkg/apitypes"
 )
 
 const (
-	passiveWorkingWindow = 2 * time.Minute
-	passiveIdleDrop      = 24 * time.Hour
-	clineWorkingStale    = 5 * time.Minute
-	clineConfirmStale    = 30 * time.Minute
-	clineDoneStale       = 10 * time.Minute
-	maxPassiveFilesScan  = 30
+	passiveWorkingWindow  = 2 * time.Minute
+	passiveIdleDrop       = 24 * time.Hour
+	clineWorkingStale     = 5 * time.Minute
+	clineConfirmStale     = 30 * time.Minute
+	clineDoneStale        = 10 * time.Minute
+	maxPassiveFilesScan   = 30
+	maxStateProviderCache = 512
 )
+
+type cachedClineRaw struct {
+	size      int64
+	modNs     int64
+	valid     bool
+	taskID    string
+	firstTask string
+	lastAsst  string
+	state     apitypes.SessionState
+	reason    string
+	lastTS    time.Time
+	cwd       string
+}
+
+type cachedPiRaw struct {
+	size  int64
+	modNs int64
+	valid bool
+	state piSessionState
+}
+
+type cachedGenericHeader struct {
+	size      int64
+	modNs     int64
+	sessionID string
+	cwd       string
+	summary   string
+}
+
+type cachedSQLiteRow struct {
+	id       string
+	parentID string
+	display  string
+	message  string
+	cwd      string
+	ts       time.Time
+}
+
+type cachedPassiveSQLite struct {
+	fp             sqliteFileFingerprint
+	fallbackSingle bool
+	rows           []cachedSQLiteRow
+}
+
+var (
+	stateProviderCacheMu sync.Mutex
+	clineUICache         = map[string]*cachedClineRaw{}
+	piSessionCache       = map[string]*cachedPiRaw{}
+	genericHeaderCache   = map[string]*cachedGenericHeader{}
+	passiveSQLiteCache   = map[string]*cachedPassiveSQLite{}
+)
+
+func providerCacheKey(path string) string {
+	clean := filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
 
 // scanClineFamilyStates derives structured exact 4-state sessions from Cline / Roo / Kilo
 // VS Code globalStorage ui_messages.json and Cline CLI ~/.cline/data/sessions/*.messages.json.
@@ -66,103 +128,19 @@ func scanClineFamilyStates(agent string, roots []string, now time.Time) []apityp
 }
 
 func parseClineUIMessagesState(path, agent string, fileMod, now time.Time) (apitypes.Session, bool) {
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) == 0 {
-		return apitypes.Session{}, false
-	}
-	var entries []map[string]interface{}
-	if err := json.Unmarshal(raw, &entries); err != nil || len(entries) == 0 {
+	raw, ok := loadClineUIMessagesRawCached(path, fileMod)
+	if !ok {
 		return apitypes.Session{}, false
 	}
 
-	taskDir := filepath.Dir(path)
-	taskID := filepath.Base(taskDir)
-	if taskID == "" || taskID == "." {
-		taskID = MarkerSessionHash(path)
+	state := raw.state
+	reason := raw.reason
+	lastTS := raw.lastTS
+	if lastTS.IsZero() {
+		lastTS = fileMod
 	}
 
-	var firstTask string
-	var lastAsst string
-	state := apitypes.StateIdle
-	reason := ""
-	lastTS := fileMod
-
-	for _, entry := range entries {
-		if ts := parseClineEntryTS(entry); !ts.IsZero() && ts.After(lastTS) {
-			lastTS = ts
-		}
-		typ := strings.ToLower(strings.TrimSpace(strField(entry, "type")))
-		say := strings.ToLower(strings.TrimSpace(strField(entry, "say")))
-		ask := strings.ToLower(strings.TrimSpace(strField(entry, "ask")))
-		text := strings.TrimSpace(strField(entry, "text"))
-		partial, _ := entry["partial"].(bool)
-
-		switch typ {
-		case "say":
-			switch say {
-			case "task":
-				if firstTask == "" && text != "" {
-					firstTask = text
-				}
-				state = apitypes.StateWorking
-				reason = ""
-			case "completion_result":
-				if text != "" {
-					lastAsst = text
-				}
-				if partial {
-					state = apitypes.StateWorking
-					reason = ""
-				} else {
-					state = apitypes.StateDone
-					reason = ""
-				}
-			case "api_req_started":
-				state, reason = classifyClineAPIReqStarted(text)
-			case "text", "reasoning", "command_output", "tool", "user_feedback", "user_feedback_diff":
-				if say == "text" && text != "" {
-					lastAsst = text
-				}
-				state = apitypes.StateWorking
-				reason = ""
-			case "error":
-				state = apitypes.StateIdle
-				reason = ""
-			}
-		case "ask":
-			switch ask {
-			case "completion_result":
-				if text != "" {
-					lastAsst = text
-				}
-				state = apitypes.StateDone
-				reason = ""
-			case "resume_task", "resume_completed_task":
-				state = apitypes.StateIdle
-				reason = ""
-			case "command", "command_output":
-				state = apitypes.StateConfirm
-				reason = "等待命令审批"
-			case "tool", "use_mcp_server", "browser_action_launch":
-				state = apitypes.StateConfirm
-				reason = "等待工具审批"
-			case "plan_mode_respond":
-				state = apitypes.StateConfirm
-				reason = "等待方案审批"
-			case "followup":
-				state = apitypes.StateConfirm
-				reason = "等待用户提问"
-			case "api_req_failed", "mistake_limit_reached":
-				state = apitypes.StateConfirm
-				reason = "等待错误处理"
-			default:
-				state = apitypes.StateConfirm
-				reason = "等待确认"
-			}
-		}
-	}
-
-	// Apply structured staleness windows.
+	// Apply structured staleness windows in memory against current now.
 	age := now.Sub(lastTS)
 	switch state {
 	case apitypes.StateWorking:
@@ -186,33 +164,158 @@ func parseClineUIMessagesState(path, agent string, fileMod, now time.Time) (apit
 		reason = ""
 	}
 
-	cwd := readClineTaskCwd(taskDir)
 	display := ""
-	if cwd != "" {
-		display = filepath.Base(cwd)
-	} else if firstTask != "" {
-		display = ShortSummary(firstTask, defaultSummaryRunes)
+	if raw.cwd != "" {
+		display = filepath.Base(raw.cwd)
+	} else if raw.firstTask != "" {
+		display = ShortSummary(raw.firstTask, defaultSummaryRunes)
 	} else {
-		display = taskID
+		display = raw.taskID
 	}
-	msg := ShortSummary(firstTask, defaultSummaryRunes)
+	msg := ShortSummary(raw.firstTask, defaultSummaryRunes)
 	if msg == "" && state == apitypes.StateConfirm {
 		msg = reason
 	}
 
 	return apitypes.Session{
 		Agent:                agent,
-		SessionID:            taskID,
+		SessionID:            raw.taskID,
 		DisplayName:          display,
 		State:                state,
 		Confidence:           apitypes.ConfidenceExact,
 		AttentionReason:      reason,
 		Message:              msg,
-		Cwd:                  cwd,
-		LastAssistantMessage: lastAsst,
+		Cwd:                  raw.cwd,
+		LastAssistantMessage: raw.lastAsst,
 		Source:               agent + "-task-log",
 		UpdatedAt:            lastTS.UTC(),
 	}, true
+}
+
+func loadClineUIMessagesRawCached(path string, fileMod time.Time) (*cachedClineRaw, bool) {
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		return nil, false
+	}
+	size := fi.Size()
+	modNs := fi.ModTime().UnixNano()
+	key := providerCacheKey(path)
+
+	stateProviderCacheMu.Lock()
+	prev := clineUICache[key]
+	stateProviderCacheMu.Unlock()
+	if prev != nil && prev.size == size && prev.modNs == modNs {
+		return prev, prev.valid
+	}
+
+	entry := &cachedClineRaw{size: size, modNs: modNs}
+	data, err := os.ReadFile(path)
+	if err == nil && len(data) > 0 {
+		var entries []map[string]interface{}
+		if json.Unmarshal(data, &entries) == nil && len(entries) > 0 {
+			taskDir := filepath.Dir(path)
+			taskID := filepath.Base(taskDir)
+			if taskID == "" || taskID == "." {
+				taskID = MarkerSessionHash(path)
+			}
+			var firstTask, lastAsst string
+			state := apitypes.StateIdle
+			reason := ""
+			lastTS := fileMod
+
+			for _, item := range entries {
+				if ts := parseClineEntryTS(item); !ts.IsZero() && ts.After(lastTS) {
+					lastTS = ts
+				}
+				typ := strings.ToLower(strings.TrimSpace(strField(item, "type")))
+				say := strings.ToLower(strings.TrimSpace(strField(item, "say")))
+				ask := strings.ToLower(strings.TrimSpace(strField(item, "ask")))
+				text := strings.TrimSpace(strField(item, "text"))
+				partial, _ := item["partial"].(bool)
+
+				switch typ {
+				case "say":
+					switch say {
+					case "task":
+						if firstTask == "" && text != "" {
+							firstTask = text
+						}
+						state = apitypes.StateWorking
+						reason = ""
+					case "completion_result":
+						if text != "" {
+							lastAsst = text
+						}
+						if partial {
+							state = apitypes.StateWorking
+							reason = ""
+						} else {
+							state = apitypes.StateDone
+							reason = ""
+						}
+					case "api_req_started":
+						state, reason = classifyClineAPIReqStarted(text)
+					case "text", "reasoning", "command_output", "tool", "user_feedback", "user_feedback_diff":
+						if say == "text" && text != "" {
+							lastAsst = text
+						}
+						state = apitypes.StateWorking
+						reason = ""
+					case "error":
+						state = apitypes.StateIdle
+						reason = ""
+					}
+				case "ask":
+					switch ask {
+					case "completion_result":
+						if text != "" {
+							lastAsst = text
+						}
+						state = apitypes.StateDone
+						reason = ""
+					case "resume_task", "resume_completed_task":
+						state = apitypes.StateIdle
+						reason = ""
+					case "command", "command_output":
+						state = apitypes.StateConfirm
+						reason = "等待命令审批"
+					case "tool", "use_mcp_server", "browser_action_launch":
+						state = apitypes.StateConfirm
+						reason = "等待工具审批"
+					case "plan_mode_respond":
+						state = apitypes.StateConfirm
+						reason = "等待方案审批"
+					case "followup":
+						state = apitypes.StateConfirm
+						reason = "等待用户提问"
+					case "api_req_failed", "mistake_limit_reached":
+						state = apitypes.StateConfirm
+						reason = "等待错误处理"
+					default:
+						state = apitypes.StateConfirm
+						reason = "等待确认"
+					}
+				}
+			}
+
+			entry.valid = true
+			entry.taskID = taskID
+			entry.firstTask = firstTask
+			entry.lastAsst = lastAsst
+			entry.state = state
+			entry.reason = reason
+			entry.lastTS = lastTS
+			entry.cwd = readClineTaskCwd(taskDir)
+		}
+	}
+
+	stateProviderCacheMu.Lock()
+	if len(clineUICache) >= maxStateProviderCache {
+		clineUICache = map[string]*cachedClineRaw{}
+	}
+	clineUICache[key] = entry
+	stateProviderCacheMu.Unlock()
+	return entry, entry.valid
 }
 
 func classifyClineAPIReqStarted(text string) (apitypes.SessionState, string) {
@@ -361,27 +464,9 @@ func scanPiFamilyPassive(agent string, roots []string, now time.Time) []apitypes
 }
 
 func loadPiSessionPassive(path, agent string, fileMod, now time.Time) (apitypes.Session, bool) {
-	f, err := os.Open(path)
-	if err != nil {
+	st, ok := loadPiSessionStateCached(path, fileMod)
+	if !ok {
 		return apitypes.Session{}, false
-	}
-	defer f.Close()
-	st := piSessionState{fileMod: fileMod}
-	r := bufio.NewReader(f)
-	for {
-		line, err := r.ReadString('\n')
-		if len(line) > 0 {
-			st.applyLine(strings.TrimSpace(line))
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return apitypes.Session{}, false
-		}
-	}
-	if st.sessionID == "" {
-		st.sessionID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
 	}
 	anchor := fileMod
 	if !st.lastTime.IsZero() && st.lastTime.After(anchor) {
@@ -426,6 +511,148 @@ func loadPiSessionPassive(path, agent string, fileMod, now time.Time) (apitypes.
 	}, true
 }
 
+func loadPiSessionStateCached(path string, fileMod time.Time) (piSessionState, bool) {
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		return piSessionState{}, false
+	}
+	size := fi.Size()
+	modNs := fi.ModTime().UnixNano()
+	key := providerCacheKey(path)
+
+	stateProviderCacheMu.Lock()
+	prev := piSessionCache[key]
+	stateProviderCacheMu.Unlock()
+	if prev != nil && prev.size == size && prev.modNs == modNs {
+		return prev.state, prev.valid
+	}
+
+	entry := &cachedPiRaw{size: size, modNs: modNs}
+	f, err := os.Open(path)
+	if err == nil {
+		st := piSessionState{fileMod: fileMod}
+		r := bufio.NewReader(f)
+		readOK := true
+		for {
+			line, readErr := r.ReadString('\n')
+			if len(line) > 0 {
+				st.applyLine(strings.TrimSpace(line))
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				readOK = false
+				break
+			}
+		}
+		_ = f.Close()
+		if readOK {
+			if st.sessionID == "" {
+				st.sessionID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+			}
+			entry.valid = true
+			entry.state = st
+		}
+	}
+
+	stateProviderCacheMu.Lock()
+	if len(piSessionCache) >= maxStateProviderCache {
+		piSessionCache = map[string]*cachedPiRaw{}
+	}
+	piSessionCache[key] = entry
+	stateProviderCacheMu.Unlock()
+	return entry.state, entry.valid
+}
+
+func materializePassiveSQLiteSessions(agent, dbPath string, latestMod, now time.Time, snap *cachedPassiveSQLite) []apitypes.Session {
+	if snap == nil {
+		return nil
+	}
+	if snap.fallbackSingle {
+		return fallbackSingleWALSession(agent, dbPath, latestMod, now)
+	}
+	out := make([]apitypes.Session, 0, len(snap.rows))
+	for _, row := range snap.rows {
+		ts := row.ts
+		if ts.IsZero() {
+			ts = latestMod
+		}
+		if now.Sub(ts) > passiveIdleDrop {
+			continue
+		}
+		state := apitypes.StateIdle
+		if now.Sub(ts) <= passiveWorkingWindow {
+			state = apitypes.StateWorking
+		}
+		out = append(out, apitypes.Session{
+			Agent:           agent,
+			SessionID:       row.id,
+			ParentSessionID: row.parentID,
+			DisplayName:     row.display,
+			State:           state,
+			Confidence:      apitypes.ConfidenceInferred,
+			Message:         row.message,
+			Cwd:             row.cwd,
+			Source:          agent + "-passive",
+			UpdatedAt:       ts.UTC(),
+		})
+	}
+	return out
+}
+
+func loadPassiveSQLiteCached(agent, dbPath string, now time.Time, queryFn func(db *sql.DB, latestMod time.Time) ([]cachedSQLiteRow, bool)) []apitypes.Session {
+	key := agent + "\x00" + providerCacheKey(dbPath)
+	stateProviderCacheMu.Lock()
+	prev := passiveSQLiteCache[key]
+	var prevFP *sqliteFileFingerprint
+	if prev != nil {
+		cp := prev.fp
+		prevFP = &cp
+	}
+	stateProviderCacheMu.Unlock()
+
+	fp, changed, exists := probeSQLiteFingerprint(dbPath, prevFP)
+	if !exists {
+		if prev != nil {
+			stateProviderCacheMu.Lock()
+			delete(passiveSQLiteCache, key)
+			stateProviderCacheMu.Unlock()
+		}
+		return nil
+	}
+	latestMod := maxUnixNanoTime(fp.modNs, fp.walModNs)
+	if now.Sub(latestMod) > passiveIdleDrop {
+		return nil
+	}
+	if !changed && prev != nil {
+		return materializePassiveSQLiteSessions(agent, dbPath, latestMod, now, prev)
+	}
+
+	db, err := openReadOnlySQLite(dbPath)
+	if err != nil {
+		if prev != nil {
+			return materializePassiveSQLiteSessions(agent, dbPath, latestMod, now, prev)
+		}
+		return nil
+	}
+	rows, fallbackSingle := queryFn(db, latestMod)
+	_ = db.Close()
+
+	entry := &cachedPassiveSQLite{
+		fp:             fp,
+		fallbackSingle: fallbackSingle,
+		rows:           rows,
+	}
+	stateProviderCacheMu.Lock()
+	if len(passiveSQLiteCache) >= maxStateProviderCache {
+		passiveSQLiteCache = map[string]*cachedPassiveSQLite{}
+	}
+	passiveSQLiteCache[key] = entry
+	stateProviderCacheMu.Unlock()
+	return materializePassiveSQLiteSessions(agent, dbPath, latestMod, now, entry)
+}
+
 func scanOpenCodeFamilyWAL(agent string, roots []string, now time.Time) []apitypes.Session {
 	dbNames := []string{"opencode.db"}
 	switch agent {
@@ -439,20 +666,7 @@ func scanOpenCodeFamilyWAL(agent string, roots []string, now time.Time) []apityp
 	seen := make(map[string]struct{})
 
 	for _, dbPath := range dbPaths {
-		_, modNs, _, walModNs, ok := statWithWAL(dbPath)
-		if !ok {
-			continue
-		}
-		latestMod := maxUnixNanoTime(modNs, walModNs)
-		if now.Sub(latestMod) > passiveIdleDrop {
-			continue
-		}
-		db, err := openReadOnlySQLite(dbPath)
-		if err != nil {
-			continue
-		}
-		sessions := queryOpenCodeSessions(db, agent, dbPath, latestMod, now)
-		_ = db.Close()
+		sessions := loadPassiveSQLiteCached(agent, dbPath, now, queryOpenCodeRows)
 		for _, s := range sessions {
 			if _, dup := seen[s.SessionID]; !dup {
 				seen[s.SessionID] = struct{}{}
@@ -466,9 +680,9 @@ func scanOpenCodeFamilyWAL(agent string, roots []string, now time.Time) []apityp
 	return out
 }
 
-func queryOpenCodeSessions(db *sql.DB, agent, dbPath string, latestMod, now time.Time) []apitypes.Session {
+func queryOpenCodeRows(db *sql.DB, latestMod time.Time) ([]cachedSQLiteRow, bool) {
 	if !sqliteTableExists(db, "session") {
-		return fallbackSingleWALSession(agent, dbPath, latestMod, now)
+		return nil, true
 	}
 	hasParent := sqliteColumnExists(db, "session", "parent_id")
 	hasDir := sqliteColumnExists(db, "session", "directory")
@@ -501,11 +715,11 @@ func queryOpenCodeSessions(db *sql.DB, agent, dbPath string, latestMod, now time
 		" FROM session ORDER BY " + orderCol + " DESC LIMIT 20"
 	rows, err := db.Query(q)
 	if err != nil {
-		return fallbackSingleWALSession(agent, dbPath, latestMod, now)
+		return nil, true
 	}
 	defer rows.Close()
 
-	var out []apitypes.Session
+	var out []cachedSQLiteRow
 	for rows.Next() {
 		var id, title, dir, parentID, rawTS string
 		if err := rows.Scan(&id, &title, &dir, &parentID, &rawTS); err != nil {
@@ -516,13 +730,6 @@ func queryOpenCodeSessions(db *sql.DB, agent, dbPath string, latestMod, now time
 			continue
 		}
 		ts := parseFlexibleTimestamp(rawTS, latestMod)
-		if now.Sub(ts) > passiveIdleDrop {
-			continue
-		}
-		state := apitypes.StateIdle
-		if now.Sub(ts) <= passiveWorkingWindow {
-			state = apitypes.StateWorking
-		}
 		display := strings.TrimSpace(title)
 		if display == "" && strings.TrimSpace(dir) != "" {
 			display = filepath.Base(dir)
@@ -530,20 +737,16 @@ func queryOpenCodeSessions(db *sql.DB, agent, dbPath string, latestMod, now time
 		if display == "" {
 			display = id
 		}
-		out = append(out, apitypes.Session{
-			Agent:           agent,
-			SessionID:       id,
-			ParentSessionID: strings.TrimSpace(parentID),
-			DisplayName:     display,
-			State:           state,
-			Confidence:      apitypes.ConfidenceInferred,
-			Message:         ShortSummary(title, defaultSummaryRunes),
-			Cwd:             strings.TrimSpace(dir),
-			Source:          agent + "-passive",
-			UpdatedAt:       ts.UTC(),
+		out = append(out, cachedSQLiteRow{
+			id:       id,
+			parentID: strings.TrimSpace(parentID),
+			display:  display,
+			message:  ShortSummary(title, defaultSummaryRunes),
+			cwd:      strings.TrimSpace(dir),
+			ts:       ts.UTC(),
 		})
 	}
-	return out
+	return out, false
 }
 
 func scanZedThreadsWAL(roots []string, now time.Time) []apitypes.Session {
@@ -551,20 +754,7 @@ func scanZedThreadsWAL(roots []string, now time.Time) []apitypes.Session {
 	var out []apitypes.Session
 	seen := make(map[string]struct{})
 	for _, dbPath := range dbPaths {
-		_, modNs, _, walModNs, ok := statWithWAL(dbPath)
-		if !ok {
-			continue
-		}
-		latestMod := maxUnixNanoTime(modNs, walModNs)
-		if now.Sub(latestMod) > passiveIdleDrop {
-			continue
-		}
-		db, err := openReadOnlySQLite(dbPath)
-		if err != nil {
-			continue
-		}
-		sessions := queryZedThreads(db, dbPath, latestMod, now)
-		_ = db.Close()
+		sessions := loadPassiveSQLiteCached("zed", dbPath, now, queryZedThreadRows)
 		for _, s := range sessions {
 			if _, dup := seen[s.SessionID]; !dup {
 				seen[s.SessionID] = struct{}{}
@@ -575,9 +765,9 @@ func scanZedThreadsWAL(roots []string, now time.Time) []apitypes.Session {
 	return out
 }
 
-func queryZedThreads(db *sql.DB, dbPath string, latestMod, now time.Time) []apitypes.Session {
+func queryZedThreadRows(db *sql.DB, latestMod time.Time) ([]cachedSQLiteRow, bool) {
 	if !sqliteTableExists(db, "threads") {
-		return fallbackSingleWALSession("zed", dbPath, latestMod, now)
+		return nil, true
 	}
 	sumCol := "''"
 	if sqliteColumnExists(db, "threads", "summary") {
@@ -592,11 +782,11 @@ func queryZedThreads(db *sql.DB, dbPath string, latestMod, now time.Time) []apit
 	q := "SELECT id, " + sumCol + ", " + tsCol + " FROM threads ORDER BY " + orderCol + " DESC LIMIT 20"
 	rows, err := db.Query(q)
 	if err != nil {
-		return fallbackSingleWALSession("zed", dbPath, latestMod, now)
+		return nil, true
 	}
 	defer rows.Close()
 
-	var out []apitypes.Session
+	var out []cachedSQLiteRow
 	for rows.Next() {
 		var id, summary, rawTS string
 		if err := rows.Scan(&id, &summary, &rawTS); err != nil {
@@ -607,29 +797,18 @@ func queryZedThreads(db *sql.DB, dbPath string, latestMod, now time.Time) []apit
 			continue
 		}
 		ts := parseFlexibleTimestamp(rawTS, latestMod)
-		if now.Sub(ts) > passiveIdleDrop {
-			continue
-		}
-		state := apitypes.StateIdle
-		if now.Sub(ts) <= passiveWorkingWindow {
-			state = apitypes.StateWorking
-		}
 		display := ShortSummary(summary, defaultSummaryRunes)
 		if display == "" {
 			display = id
 		}
-		out = append(out, apitypes.Session{
-			Agent:       "zed",
-			SessionID:   id,
-			DisplayName: display,
-			State:       state,
-			Confidence:  apitypes.ConfidenceInferred,
-			Message:     ShortSummary(summary, defaultSummaryRunes),
-			Source:      "zed-passive",
-			UpdatedAt:   ts.UTC(),
+		out = append(out, cachedSQLiteRow{
+			id:      id,
+			display: display,
+			message: ShortSummary(summary, defaultSummaryRunes),
+			ts:      ts.UTC(),
 		})
 	}
-	return out
+	return out, false
 }
 
 func scanSQLiteSessionsPassive(agent string, roots []string, dbNames []string, now time.Time) []apitypes.Session {
@@ -637,20 +816,7 @@ func scanSQLiteSessionsPassive(agent string, roots []string, dbNames []string, n
 	var out []apitypes.Session
 	seen := make(map[string]struct{})
 	for _, dbPath := range dbPaths {
-		_, modNs, _, walModNs, ok := statWithWAL(dbPath)
-		if !ok {
-			continue
-		}
-		latestMod := maxUnixNanoTime(modNs, walModNs)
-		if now.Sub(latestMod) > passiveIdleDrop {
-			continue
-		}
-		db, err := openReadOnlySQLite(dbPath)
-		if err != nil {
-			continue
-		}
-		sessions := queryGenericSQLiteSessions(db, agent, dbPath, latestMod, now)
-		_ = db.Close()
+		sessions := loadPassiveSQLiteCached(agent, dbPath, now, queryGenericSQLiteRows)
 		for _, s := range sessions {
 			if _, dup := seen[s.SessionID]; !dup {
 				seen[s.SessionID] = struct{}{}
@@ -661,7 +827,7 @@ func scanSQLiteSessionsPassive(agent string, roots []string, dbNames []string, n
 	return out
 }
 
-func queryGenericSQLiteSessions(db *sql.DB, agent, dbPath string, latestMod, now time.Time) []apitypes.Session {
+func queryGenericSQLiteRows(db *sql.DB, latestMod time.Time) ([]cachedSQLiteRow, bool) {
 	table := ""
 	for _, candidate := range []string{"sessions", "session", "threads"} {
 		if sqliteTableExists(db, candidate) {
@@ -670,7 +836,7 @@ func queryGenericSQLiteSessions(db *sql.DB, agent, dbPath string, latestMod, now
 		}
 	}
 	if table == "" {
-		return fallbackSingleWALSession(agent, dbPath, latestMod, now)
+		return nil, true
 	}
 	idCol := "rowid"
 	for _, c := range []string{"id", "session_id", "thread_id"} {
@@ -707,11 +873,11 @@ func queryGenericSQLiteSessions(db *sql.DB, agent, dbPath string, latestMod, now
 		" FROM " + table + " ORDER BY " + orderCol + " DESC LIMIT 20"
 	rows, err := db.Query(q)
 	if err != nil {
-		return fallbackSingleWALSession(agent, dbPath, latestMod, now)
+		return nil, true
 	}
 	defer rows.Close()
 
-	var out []apitypes.Session
+	var out []cachedSQLiteRow
 	for rows.Next() {
 		var id, title, cwd, rawTS string
 		if err := rows.Scan(&id, &title, &cwd, &rawTS); err != nil {
@@ -722,13 +888,6 @@ func queryGenericSQLiteSessions(db *sql.DB, agent, dbPath string, latestMod, now
 			continue
 		}
 		ts := parseFlexibleTimestamp(rawTS, latestMod)
-		if now.Sub(ts) > passiveIdleDrop {
-			continue
-		}
-		state := apitypes.StateIdle
-		if now.Sub(ts) <= passiveWorkingWindow {
-			state = apitypes.StateWorking
-		}
 		display := ShortSummary(title, defaultSummaryRunes)
 		if display == "" && strings.TrimSpace(cwd) != "" {
 			display = filepath.Base(cwd)
@@ -736,19 +895,15 @@ func queryGenericSQLiteSessions(db *sql.DB, agent, dbPath string, latestMod, now
 		if display == "" {
 			display = id
 		}
-		out = append(out, apitypes.Session{
-			Agent:       agent,
-			SessionID:   id,
-			DisplayName: display,
-			State:       state,
-			Confidence:  apitypes.ConfidenceInferred,
-			Message:     ShortSummary(title, defaultSummaryRunes),
-			Cwd:         strings.TrimSpace(cwd),
-			Source:      agent + "-passive",
-			UpdatedAt:   ts.UTC(),
+		out = append(out, cachedSQLiteRow{
+			id:      id,
+			display: display,
+			message: ShortSummary(title, defaultSummaryRunes),
+			cwd:     strings.TrimSpace(cwd),
+			ts:      ts.UTC(),
 		})
 	}
-	return out
+	return out, false
 }
 
 func fallbackSingleWALSession(agent, dbPath string, latestMod, now time.Time) []apitypes.Session {
@@ -833,6 +988,7 @@ func scanAntigravityPassive(roots []string, now time.Time) []apitypes.Session {
 
 type recentFile struct {
 	path string
+	size int64
 	mod  time.Time
 }
 
@@ -848,7 +1004,7 @@ func scanGenericSessionFilesPassive(agent string, roots []string, now time.Time)
 		}
 		if !info.IsDir() {
 			if now.Sub(info.ModTime().UTC()) <= passiveIdleDrop {
-				candidates = append(candidates, recentFile{path: root, mod: info.ModTime().UTC()})
+				candidates = append(candidates, recentFile{path: root, size: info.Size(), mod: info.ModTime().UTC()})
 			}
 			continue
 		}
@@ -878,7 +1034,7 @@ func scanGenericSessionFilesPassive(agent string, roots []string, now time.Time)
 			if now.Sub(mod) > passiveIdleDrop {
 				return nil
 			}
-			candidates = append(candidates, recentFile{path: path, mod: mod})
+			candidates = append(candidates, recentFile{path: path, size: fi.Size(), mod: mod})
 			return nil
 		})
 	}
@@ -890,7 +1046,7 @@ func scanGenericSessionFilesPassive(agent string, roots []string, now time.Time)
 	out := make([]apitypes.Session, 0, len(candidates))
 	seen := make(map[string]struct{})
 	for _, c := range candidates {
-		sid, cwd, summary := peekGenericSessionHeader(c.path)
+		sid, cwd, summary := peekGenericSessionHeaderCached(c.path, c.size, c.mod.UnixNano())
 		if sid == "" {
 			sid = strings.TrimSuffix(strings.TrimSuffix(filepath.Base(c.path), ".jsonl"), ".json")
 		}
@@ -929,6 +1085,37 @@ func scanGenericSessionFilesPassive(agent string, roots []string, now time.Time)
 		})
 	}
 	return out
+}
+
+func peekGenericSessionHeaderCached(path string, size, modNs int64) (sessionID, cwd, summary string) {
+	key := providerCacheKey(path)
+	stateProviderCacheMu.Lock()
+	prev := genericHeaderCache[key]
+	stateProviderCacheMu.Unlock()
+	if prev != nil {
+		// 元信息全部拿到且文件未截断，或大小与修改时间未变时直接命中缓存。
+		if prev.sessionID != "" && prev.cwd != "" && prev.summary != "" && size >= prev.size {
+			return prev.sessionID, prev.cwd, prev.summary
+		}
+		if prev.size == size && prev.modNs == modNs {
+			return prev.sessionID, prev.cwd, prev.summary
+		}
+	}
+
+	sessionID, cwd, summary = peekGenericSessionHeader(path)
+	stateProviderCacheMu.Lock()
+	if len(genericHeaderCache) >= maxStateProviderCache {
+		genericHeaderCache = map[string]*cachedGenericHeader{}
+	}
+	genericHeaderCache[key] = &cachedGenericHeader{
+		size:      size,
+		modNs:     modNs,
+		sessionID: sessionID,
+		cwd:       cwd,
+		summary:   summary,
+	}
+	stateProviderCacheMu.Unlock()
+	return sessionID, cwd, summary
 }
 
 func peekGenericSessionHeader(path string) (sessionID, cwd, summary string) {

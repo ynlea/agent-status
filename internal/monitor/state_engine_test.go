@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -510,6 +511,119 @@ func TestStateEngineAntigravityBackgroundTaskReconciliation(t *testing.T) {
 		if s.SessionID == "agy-omitted" && s.State != apitypes.StateDone {
 			t.Fatalf("agy-omitted should become done after DB not_fully_idle=0, got %+v", s)
 		}
+	}
+}
+
+func TestStateEngineLiveModeFastPathAndMultiRootCodexWatch(t *testing.T) {
+	markersDir := t.TempDir()
+	codexRoot1 := t.TempDir()
+	codexRoot2 := t.TempDir()
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
+
+	// 在第二个 Codex 目录写入活跃日志，验证常驻模式下多根统一纳入实时增量监听（而非回退全量扫盘）。
+	r2Path := filepath.Join(codexRoot2, "rollout-extra-root.jsonl")
+	if err := os.WriteFile(r2Path, []byte(
+		`{"timestamp":"`+nowStr+`","type":"session_meta","payload":{"id":"extra-t1","cwd":"/work/extra"}}`+"\n"+
+			`{"timestamp":"`+nowStr+`","type":"event_msg","payload":{"type":"task_started"}}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &Config{
+		MarkersDir:       markersDir,
+		CodexSessionsDir: codexRoot1 + "," + codexRoot2,
+	}
+	eng := NewStateEngine(cfg, nil)
+	eng.isPIDAlive = func(int) bool { return true }
+	// 拉长后台巡检周期，确保下面的实时状态变化完全由快通道触发而非定时巡检兜底。
+	eng.fastSweepEvery = time.Hour
+	eng.slowRefreshEvery = time.Hour
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Stop()
+
+	// 等待启动阶段的转发事件落稳后排空通知，确保后续监听完全来自本次写入。
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-eng.Changes():
+	default:
+	}
+
+	snap := eng.Snapshot()
+	var foundExtra *apitypes.Session
+	for i := range snap {
+		if snap[i].SessionID == "extra-root" {
+			foundExtra = &snap[i]
+			break
+		}
+	}
+	if foundExtra == nil || foundExtra.Source != "codex-file-watch" || foundExtra.State != apitypes.StateWorking {
+		t.Fatalf("second codex root should be watched via codex-file-watch, got %+v", snap)
+	}
+
+	// 写入新的 Claude Hook 信号文件，验证 fsnotify 快通道立即触发 Changes 并在 Snapshot 中立刻可见。
+	if _, err := WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:       "claude",
+		SessionID:   "fast-hook-1",
+		DisplayName: "demo",
+		State:       apitypes.StateWorking,
+		PID:         1234,
+		UpdatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-eng.Changes():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected immediate fast-path notification after marker write")
+	}
+
+	snap = eng.Snapshot()
+	foundHook := false
+	for _, s := range snap {
+		if s.Agent == "claude" && s.SessionID == "fast-hook-1" && s.State == apitypes.StateWorking {
+			foundHook = true
+			break
+		}
+	}
+	if !foundHook {
+		t.Fatalf("expected fast-hook-1 immediately visible in fast-path snapshot, got %+v", snap)
+	}
+
+	// 再更新一次 marker 状态为 done，确认快通道持续实时响应而无需等待后台巡检。
+	if _, err := WriteMarkerAtomic(markersDir, MarkerEntry{
+		Agent:       "claude",
+		SessionID:   "fast-hook-1",
+		DisplayName: "demo",
+		State:       apitypes.StateDone,
+		PID:         1234,
+		UpdatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-eng.Changes():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected immediate fast-path notification after marker done update")
+	}
+
+	snap = eng.Snapshot()
+	foundDone := false
+	for _, s := range snap {
+		if s.Agent == "claude" && s.SessionID == "fast-hook-1" && s.State == apitypes.StateDone {
+			foundDone = true
+			break
+		}
+	}
+	if !foundDone {
+		t.Fatalf("expected fast-hook-1 to transition to done immediately, got %+v", snap)
 	}
 }
 

@@ -89,8 +89,8 @@ void main() {
         confirmCount: 0,
         workingCount: 1,
         doneCount: 0,
-        todayTokens: 100000,
-        todayEvents: 2,
+        todayTokens: 800000,
+        todayEvents: 6,
       );
       expect(germ.stage, SproutStage.germinate);
       expect(germ.stageProgress, greaterThan(0));
@@ -126,6 +126,25 @@ void main() {
       expect(bloom.stage, SproutStage.bloom);
       expect(bloom.isMaxStage, isTrue);
       expect(bloom.stageProgress, 1.0);
+
+      // 校验带明细的新加权等效产出计分（与后端公式一致：重度一天约 2200 分，缓存命中不再虚高）
+      final heavyWeighted = SproutGrowthState.compute(
+        connected: true,
+        confirmCount: 0,
+        workingCount: 1,
+        doneCount: 25,
+        todayMetrics: const UsageMetrics(
+          inputTokens: 40000000,
+          outputTokens: 3000000,
+          reasoningTokens: 2000000,
+          cacheWriteTokens: 100000000,
+          cacheHitTokens: 1500000000,
+          realUsage: 1643000000,
+          eventCount: 1000,
+        ),
+      );
+      expect(heavyWeighted.score, 2200);
+      expect(sproutUnlockedDrawsFromScore(heavyWeighted.score), 3);
     });
 
     test('IslandViewModel derives sproutGrowth and respects sproutOverride', () {
@@ -133,8 +152,8 @@ void main() {
         [_session(state: SessionState.confirm)],
         phase: IslandPhase.card,
         connected: true,
-        todayTokens: 15000000,
-        todayEvents: 35,
+        todayTokens: 28000000,
+        todayEvents: 40,
       );
       expect(vm.sproutGrowth.mood, SproutMood.confirm);
       expect(vm.sproutGrowth.stage, SproutStage.flourish);

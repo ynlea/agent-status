@@ -18,6 +18,7 @@ import 'package:qingya/ui/widgets/charts/usage_trend_chart.dart';
 import 'package:qingya/ui/widgets/common/glass_surface.dart';
 import 'package:qingya/ui/widgets/common/liquid_nav_bar.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:syncfusion_flutter_charts/charts.dart';
 
 void main() {
   test('sessionStateSignature detects working -> done with unchanged length', () {
@@ -577,6 +578,135 @@ void main() {
       expect(find.text('设备范围'), findsOneWidget);
       expect(find.text('渠道范围'), findsOneWidget);
       expect(find.text('免打扰时段'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'SessionDetailPage context chart overlays cache hit rate with single tooltip and no anomaly pill list',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues(const {});
+      final prefs = await SharedPreferences.getInstance();
+
+      const key = SessionUsageKey(
+        machineId: 'm1',
+        agent: 'antigravity',
+        sessionId: 's-ctx',
+      );
+      final baseAt = DateTime(2026, 12, 11, 15, 50);
+      const metrics = UsageMetrics(
+        inputTokens: 42000,
+        outputTokens: 8000,
+        cacheWriteTokens: 10000,
+        cacheHitTokens: 460000,
+        realUsage: 520000,
+        cacheHitRate: 0.90,
+        eventCount: 4,
+        priced: true,
+      );
+      final trace = [
+        SessionContextPoint(
+          at: baseAt,
+          contextTokens: 120000,
+          cacheHitRate: 0.96,
+        ),
+        SessionContextPoint(
+          at: baseAt.add(const Duration(minutes: 2)),
+          contextTokens: 320000,
+          cacheHitRate: 1.0,
+        ),
+        SessionContextPoint(
+          at: baseAt.add(const Duration(minutes: 5)),
+          contextTokens: 31500,
+          cacheHitRate: 0.0,
+          cacheAnomaly: true,
+          prevCacheRate: 1.0,
+          anomalyReason: '100% → 0%（新增未命中 31.5K）',
+        ),
+        SessionContextPoint(
+          at: baseAt.add(const Duration(minutes: 7)),
+          contextTokens: 84000,
+          cacheHitRate: 0.88,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            sessionUsageProvider(key).overrideWith(
+              (ref) async => SessionUsageData(
+                machineId: 'm1',
+                agent: 'antigravity',
+                sessionId: 's-ctx',
+                summary: metrics,
+                series: const [
+                  SessionUsagePoint(bucket: '15:50', metrics: metrics),
+                ],
+                contextTrace: trace,
+                cacheAnomalyCount: 1,
+              ),
+            ),
+            sessionHistoryProvider(key).overrideWith((ref) async => const []),
+          ],
+          child: MaterialApp(
+            theme: QingyaTheme.dark(),
+            home: const SessionDetailPage(
+              machineId: 'm1',
+              agent: 'antigravity',
+              sessionId: 's-ctx',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 切到「上下文」页签查看上下文增长轨迹
+      await tester.tap(find.text('上下文'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('上下文增长轨迹'), findsOneWidget);
+      expect(find.text('检测到 1 次缓存命中异常回落'), findsOneWidget);
+      // 底部红色文字列表已移除
+      expect(
+        find.text('#3 31.5k · 100% → 0%（新增未命中 31.5K）'),
+        findsNothing,
+      );
+
+      final chart = tester.widget<SfCartesianChart>(
+        find.byType(SfCartesianChart),
+      );
+      // 单一合并浮窗模式，杜绝多序列叠加产生双浮窗
+      expect(
+        chart.trackballBehavior?.tooltipDisplayMode,
+        TrackballDisplayMode.groupAllPoints,
+      );
+      // 右侧独立 0%–100% 缓存命中轴
+      expect(chart.axes.length, 1);
+      final cacheAxis = chart.axes.single as NumericAxis;
+      expect(cacheAxis.name, 'cacheHitAxis');
+      expect(cacheAxis.opposedPosition, isTrue);
+
+      // 序列顺序：上下文面积曲线 + 缓存命中折线 + 异常回落红色散点（禁用独立 trackball）
+      expect(chart.series.length, 3);
+      expect(chart.series[0].name, '上下文');
+      expect(chart.series[1].name, '缓存命中');
+      final anomalySeries = chart.series[2] as ScatterSeries;
+      expect(anomalySeries.name, '缓存回落');
+      expect(anomalySeries.yAxisName, 'cacheHitAxis');
+      expect(anomalySeries.enableTrackball, isFalse);
+      expect(anomalySeries.enableTooltip, isFalse);
+
+      // 在第 3 个点（异常回落点）直接触发 trackball，验证弹出且仅弹出 1 个合并浮窗
+      chart.trackballBehavior!.showByIndex(2);
+      await tester.pump();
+      expect(find.text('上下文 31.5k'), findsOneWidget);
+      expect(find.text('缓存命中 0.0%'), findsOneWidget);
+      expect(find.text('回落：100% → 0%（新增未命中 31.5K）'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

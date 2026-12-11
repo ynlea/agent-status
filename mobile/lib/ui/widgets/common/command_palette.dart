@@ -390,9 +390,16 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
         ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: settings.themeMode == AppThemeMode.dark ? '切换为浅色外观' : '切换为深色外观',
+        title: Theme.of(context).brightness == Brightness.dark
+            ? '切换为浅色外观'
+            : '切换为深色外观',
         icon: Icons.contrast_rounded,
         onSelect: () => closeAnd(() {
+          final scope = QingyaThemeToggleScope.maybeOf(navCtx);
+          if (scope != null) {
+            scope.onToggle();
+            return;
+          }
           final next = settings.themeMode == AppThemeMode.dark
               ? AppThemeMode.light
               : AppThemeMode.dark;

@@ -885,11 +885,26 @@ extension QingyaThemeContext on BuildContext {
 }
 
 class QingyaTheme {
+  static final Map<(Brightness, AppColorPreset, TargetPlatform), ThemeData>
+      _cache = <(Brightness, AppColorPreset, TargetPlatform), ThemeData>{};
+
   static ThemeData light({AppColorPreset preset = AppColorPreset.neutral}) =>
-      _build(Brightness.light, QingyaPalette.resolve(Brightness.light, preset));
+      _cache.putIfAbsent(
+        (Brightness.light, preset, defaultTargetPlatform),
+        () => _build(
+          Brightness.light,
+          QingyaPalette.resolve(Brightness.light, preset),
+        ),
+      );
 
   static ThemeData dark({AppColorPreset preset = AppColorPreset.neutral}) =>
-      _build(Brightness.dark, QingyaPalette.resolve(Brightness.dark, preset));
+      _cache.putIfAbsent(
+        (Brightness.dark, preset, defaultTargetPlatform),
+        () => _build(
+          Brightness.dark,
+          QingyaPalette.resolve(Brightness.dark, preset),
+        ),
+      );
 
   static ThemeData _build(Brightness brightness, QingyaPalette p) {
     final isWin = !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
