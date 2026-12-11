@@ -4,7 +4,9 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../../domain/sprout_growth.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
+import '../../shell/responsive_layout.dart';
 import 'glass_surface.dart';
 import 'sprout_art.dart';
 
@@ -50,7 +52,13 @@ class QingyaGreenhouseWindowStage extends StatefulWidget {
     this.animate = true,
     this.onTapPlant,
     this.onMistPlant,
+    this.onTapCritter,
     this.hourOverride,
+    this.skyPhaseOverride,
+    this.mistTriggerTick = 0,
+    this.breezeTriggerTick = 0,
+    this.showCornerMistButton = true,
+    this.animatePotSwap = true,
   });
 
   final SproutStage stage;
@@ -64,7 +72,13 @@ class QingyaGreenhouseWindowStage extends StatefulWidget {
   final bool animate;
   final VoidCallback? onTapPlant;
   final VoidCallback? onMistPlant;
+  final VoidCallback? onTapCritter;
   final int? hourOverride;
+  final GreenhouseSkyPhase? skyPhaseOverride;
+  final int mistTriggerTick;
+  final int breezeTriggerTick;
+  final bool showCornerMistButton;
+  final bool animatePotSwap;
 
   @override
   State<QingyaGreenhouseWindowStage> createState() =>
@@ -76,6 +90,8 @@ class _QingyaGreenhouseWindowStageState
   late final AnimationController _ambientCtrl;
   late final AnimationController _tapCtrl;
   late final AnimationController _mistCtrl;
+  late final AnimationController _critterCtrl;
+  late final AnimationController _breezeCtrl;
 
   @override
   void initState() {
@@ -92,6 +108,14 @@ class _QingyaGreenhouseWindowStageState
       vsync: this,
       duration: const Duration(milliseconds: 1150),
     );
+    _critterCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 960),
+    );
+    _breezeCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1120),
+    );
   }
 
   @override
@@ -106,12 +130,28 @@ class _QingyaGreenhouseWindowStageState
     if (oldWidget.animate != widget.animate || oldWidget.mood != widget.mood) {
       _syncAmbient();
     }
+    if (oldWidget.mistTriggerTick != widget.mistTriggerTick &&
+        widget.mistTriggerTick > 0 &&
+        widget.animate &&
+        !QingyaMotion.isReducedNow(context)) {
+      unawaited(_mistCtrl.forward(from: 0));
+    }
+    if (oldWidget.breezeTriggerTick != widget.breezeTriggerTick &&
+        widget.breezeTriggerTick > 0 &&
+        widget.animate &&
+        !QingyaMotion.isReducedNow(context)) {
+      unawaited(_breezeCtrl.forward(from: 0));
+    }
   }
 
   void _syncAmbient() {
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final reduced = QingyaMotion.isReduced(context);
+    final visible = ShellBranchScope.isVisibleOf(context);
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
     final wantsRun = widget.animate &&
-        !disableAnim &&
+        !reduced &&
+        visible &&
+        tickerEnabled &&
         widget.mood != SproutMood.offline;
     if (wantsRun) {
       if (!_ambientCtrl.isAnimating) {
@@ -130,12 +170,14 @@ class _QingyaGreenhouseWindowStageState
     _ambientCtrl.dispose();
     _tapCtrl.dispose();
     _mistCtrl.dispose();
+    _critterCtrl.dispose();
+    _breezeCtrl.dispose();
     super.dispose();
   }
 
   void _handlePlantTap() {
     qingyaHapticSelection();
-    if (!MediaQuery.disableAnimationsOf(context) && widget.animate) {
+    if (!QingyaMotion.isReducedNow(context) && widget.animate) {
       unawaited(_tapCtrl.forward(from: 0));
     }
     widget.onTapPlant?.call();
@@ -143,10 +185,18 @@ class _QingyaGreenhouseWindowStageState
 
   void _handleMistTap() {
     qingyaHapticLight();
-    if (!MediaQuery.disableAnimationsOf(context) && widget.animate) {
+    if (!QingyaMotion.isReducedNow(context) && widget.animate) {
       unawaited(_mistCtrl.forward(from: 0));
     }
     widget.onMistPlant?.call();
+  }
+
+  void _handleCritterTap() {
+    qingyaHapticSelection();
+    if (!QingyaMotion.isReducedNow(context) && widget.animate) {
+      unawaited(_critterCtrl.forward(from: 0));
+    }
+    widget.onTapCritter?.call();
   }
 
   SproutCritterKind _resolveCritter(GreenhouseSkyPhase phase) {
@@ -203,21 +253,25 @@ class _QingyaGreenhouseWindowStageState
     final c = context.qingya;
     final isDark = c.isDark;
     final hour = widget.hourOverride ?? DateTime.now().hour;
-    final skyPhase = GreenhouseSkyPhase.fromHour(hour);
+    final skyPhase = widget.skyPhaseOverride ?? GreenhouseSkyPhase.fromHour(hour);
     final critter = _resolveCritter(skyPhase);
     final w = widget.width;
     final h = widget.height;
-    final sillH = (h * 0.135).clamp(18.0, 26.0);
+    final sillH = (h * 0.135).clamp(18.0, 28.0);
     final plantBoxSize = math.min(w * 0.90, (h - sillH * 0.55) * 0.92);
 
     final (List<Color> skyColors, Color beamColor, Color borderColor) =
         _paletteForSky(skyPhase, isDark);
 
-    final sillTop = isDark ? const Color(0xFF332B24) : const Color(0xFFE3D5BE);
-    final sillBot = isDark ? const Color(0xFF211C18) : const Color(0xFFCCB899);
+    final sillTop = isDark
+        ? Color.lerp(c.cardElevated, const Color(0xFF4B3D30), 0.42)!
+        : Color.lerp(c.card, const Color(0xFFE0CFB5), 0.55)!;
+    final sillBot = isDark
+        ? Color.lerp(c.card, const Color(0xFF282019), 0.62)!
+        : Color.lerp(c.surfaceSubtle, const Color(0xFFC5AF90), 0.58)!;
     final sillHighlight = isDark
-        ? const Color(0x22FFF2DB)
-        : const Color(0xB8FFFDF8);
+        ? const Color(0x26FFF2DB)
+        : const Color(0xCCFFFDF8);
 
     final archRadius = BorderRadius.vertical(
       top: Radius.circular(w * 0.48),
@@ -230,11 +284,16 @@ class _QingyaGreenhouseWindowStageState
       child: Stack(
         clipBehavior: Clip.none,
         children: [
-          // 拱形玻璃景窗主体
+          // 拱形玻璃景窗主体（支持天光时段平滑渐变）
           Positioned.fill(
             child: ClipRRect(
               borderRadius: archRadius,
-              child: DecoratedBox(
+              child: AnimatedContainer(
+                duration: QingyaMotion.duration(
+                  context,
+                  const Duration(milliseconds: 520),
+                ),
+                curve: QingyaMotion.standardCurve,
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
@@ -309,74 +368,105 @@ class _QingyaGreenhouseWindowStageState
                       ),
                     ),
 
-                    // 核心三层真栽种盆栽（点击摇叶散瓣）
+                    // 核心三层真栽种盆栽（点击摇叶散瓣 + 换盆弹性过渡 + 微风联动）
                     Positioned(
                       bottom: sillH * 0.36,
                       left: (w - plantBoxSize) / 2,
                       width: plantBoxSize,
                       height: plantBoxSize,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.translucent,
-                        onTap: _handlePlantTap,
-                        child: AnimatedBuilder(
-                          animation: Listenable.merge([_tapCtrl, _mistCtrl]),
-                          builder: (context, _) {
-                            double extraTilt = 0;
-                            double extraScale = 1.0;
-                            final tapT = _tapCtrl.value;
-                            if (tapT > 0 && tapT < 1) {
-                              final env = math.sin(tapT * math.pi);
-                              extraTilt +=
-                                  math.sin(tapT * 4 * math.pi) * 0.075 * env;
-                              extraScale += 0.045 * env;
-                            }
-                            final mistT = _mistCtrl.value;
-                            if (mistT > 0 && mistT < 1) {
-                              final env = math.sin(mistT * math.pi);
-                              extraScale += 0.055 * env;
-                              extraTilt +=
-                                  math.sin(mistT * 2 * math.pi) * 0.03 * env;
-                            }
-                            if (widget.canDrawNow) {
-                              return Center(
-                                child: Transform.scale(
-                                  scale: extraScale,
-                                  child: Transform.rotate(
-                                    angle: extraTilt,
-                                    child: QingyaPropArt(
-                                      prop: SproutPropKind.mysterySeed,
-                                      size: plantBoxSize * 0.72,
+                      child: Semantics(
+                        button: widget.onTapPlant != null,
+                        label: widget.canDrawNow
+                            ? '待抽取今日花朵'
+                            : (widget.variety?.labelZh ?? widget.stage.labelZh),
+                        child: MouseRegion(
+                          cursor: widget.onTapPlant != null
+                              ? SystemMouseCursors.click
+                              : MouseCursor.defer,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.translucent,
+                            onTap: _handlePlantTap,
+                            child: AnimatedBuilder(
+                              animation: Listenable.merge([
+                                _tapCtrl,
+                                _mistCtrl,
+                                _breezeCtrl,
+                              ]),
+                              builder: (context, _) {
+                                double extraTilt = 0;
+                                double extraScale = 1.0;
+                                final tapT = _tapCtrl.value;
+                                if (tapT > 0 && tapT < 1) {
+                                  final env = math.sin(tapT * math.pi);
+                                  extraTilt +=
+                                      math.sin(tapT * 4 * math.pi) * 0.075 * env;
+                                  extraScale += 0.045 * env;
+                                }
+                                final mistT = _mistCtrl.value;
+                                if (mistT > 0 && mistT < 1) {
+                                  final env = math.sin(mistT * math.pi);
+                                  extraScale += 0.055 * env;
+                                  extraTilt +=
+                                      math.sin(mistT * 2 * math.pi) * 0.03 * env;
+                                }
+                                final breezeT = _breezeCtrl.value;
+                                if (breezeT > 0 && breezeT < 1) {
+                                  final decay = math.exp(-breezeT * 2.2) *
+                                      math.sin(breezeT * math.pi);
+                                  extraTilt += math.sin(breezeT * 3.5 * math.pi) *
+                                      0.13 *
+                                      decay;
+                                }
+                                if (widget.canDrawNow) {
+                                  return Center(
+                                    child: Transform.scale(
+                                      scale: extraScale,
+                                      child: Transform.rotate(
+                                        angle: extraTilt,
+                                        child: QingyaPropArt(
+                                          prop: SproutPropKind.mysterySeed,
+                                          size: plantBoxSize * 0.72,
+                                        ),
+                                      ),
                                     ),
-                                  ),
-                                ),
-                              );
-                            }
-                            return QingyaPottedSprout(
-                              stage: widget.stage,
-                              variety: widget.variety,
-                              pot: widget.pot,
-                              mood: widget.mood,
-                              size: plantBoxSize,
-                              glowStrength: 0.48,
-                              animate: widget.animate,
-                              extraTilt: extraTilt,
-                              extraScale: extraScale,
-                            );
-                          },
+                                  );
+                                }
+                                return QingyaPottedSprout(
+                                  stage: widget.stage,
+                                  variety: widget.variety,
+                                  pot: widget.pot,
+                                  mood: widget.mood,
+                                  size: plantBoxSize,
+                                  glowStrength: 0.48,
+                                  animate: widget.animate,
+                                  extraTilt: extraTilt,
+                                  extraScale: extraScale,
+                                  animatePotSwap: widget.animatePotSwap,
+                                );
+                              },
+                            ),
+                          ),
                         ),
                       ),
                     ),
 
-                    // 品种氛围粒子 + 轻触散瓣 + 细密喷雾水珠层
+                    // 品种氛围粒子 + 轻触散瓣 + 细密喷雾水珠 + 微风波纹 + 惊飞星尘层
                     IgnorePointer(
                       child: AnimatedBuilder(
-                        animation:
-                            Listenable.merge([_ambientCtrl, _tapCtrl, _mistCtrl]),
+                        animation: Listenable.merge([
+                          _ambientCtrl,
+                          _tapCtrl,
+                          _mistCtrl,
+                          _breezeCtrl,
+                          _critterCtrl,
+                        ]),
                         builder: (context, _) => CustomPaint(
                           painter: _GreenhouseAtmospherePainter(
                             ambientT: _ambientCtrl.value,
                             tapT: _tapCtrl.value,
                             mistT: _mistCtrl.value,
+                            breezeT: _breezeCtrl.value,
+                            critterT: _critterCtrl.value,
                             particleColor: _particleColor(skyPhase, isDark),
                             isPetalVariety: widget.variety ==
                                     SproutVariety.sakura ||
@@ -390,46 +480,71 @@ class _QingyaGreenhouseWindowStageState
                       ),
                     ),
 
-                    // 温室水彩小生灵访客（轻盈盘旋 / 呼吸）
+                    // 温室水彩小生灵访客（轻盈盘旋，可点击惊飞绕弧返回）
                     if (!widget.canDrawNow &&
                         widget.mood != SproutMood.offline)
                       AnimatedBuilder(
-                        animation: _ambientCtrl,
+                        animation: Listenable.merge([_ambientCtrl, _critterCtrl]),
                         builder: (context, _) {
                           final t = _ambientCtrl.value * 2 * math.pi;
+                          final ct = _critterCtrl.value;
                           final isLadybug =
                               critter == SproutCritterKind.ladybug;
                           final baseLeft =
                               isLadybug ? w * 0.17 : w * 0.14;
                           final baseTop =
                               isLadybug ? h * 0.56 : h * 0.19;
-                          final dx = isLadybug
+                          var dx = isLadybug
                               ? math.sin(t) * 3.0
                               : math.sin(t) * (w * 0.085);
-                          final dy = isLadybug
+                          var dy = isLadybug
                               ? math.cos(t * 2) * 1.4
                               : math.sin(t * 2) * (h * 0.045);
-                          final wingPulse = isLadybug
+                          var wingPulse = isLadybug
                               ? 1.0 + 0.03 * math.sin(t * 2)
                               : 1.0 + 0.07 * math.sin(t * 14);
-                          final tilt = isLadybug
+                          var tilt = isLadybug
                               ? math.sin(t) * 0.06
                               : math.cos(t) * 0.14;
-                          final critterSize = (w * 0.155).clamp(18.0, 28.0);
+
+                          if (ct > 0.01 && ct < 0.99) {
+                            final arc = math.sin(ct * math.pi);
+                            dx += w * (isLadybug ? 0.14 : 0.44) * arc;
+                            dy -= h * (isLadybug ? 0.10 : 0.14) * math.sin(ct * 2 * math.pi).abs();
+                            wingPulse = 1.0 + 0.16 * math.sin(ct * 26 * math.pi);
+                            tilt += math.cos(ct * 2 * math.pi) * 0.34;
+                          }
+
+                          final critterSize = (w * 0.155).clamp(20.0, 32.0);
                           return Positioned(
-                            left: baseLeft + dx,
-                            top: baseTop + dy,
-                            child: IgnorePointer(
-                              child: Transform.rotate(
-                                angle: tilt,
-                                child: Transform.scale(
-                                  scaleX: isLadybug ? 1.0 : wingPulse,
-                                  scaleY: wingPulse,
-                                  child: Opacity(
-                                    opacity: 0.90,
-                                    child: QingyaCritterArt(
-                                      critter: critter,
-                                      size: critterSize,
+                            left: (baseLeft + dx).clamp(4.0, w - critterSize - 4),
+                            top: (baseTop + dy).clamp(6.0, h - sillH - critterSize),
+                            child: Semantics(
+                              button: true,
+                              label: '轻触${critter.labelZh}',
+                              child: Tooltip(
+                                message: '${critter.labelZh} · 轻点互动',
+                                child: MouseRegion(
+                                  cursor: SystemMouseCursors.click,
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: _handleCritterTap,
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(4),
+                                      child: Transform.rotate(
+                                        angle: tilt,
+                                        child: Transform.scale(
+                                          scaleX: isLadybug ? 1.0 : wingPulse,
+                                          scaleY: wingPulse,
+                                          child: Opacity(
+                                            opacity: 0.92,
+                                            child: QingyaCritterArt(
+                                              critter: critter,
+                                              size: critterSize,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -459,19 +574,33 @@ class _QingyaGreenhouseWindowStageState
           // 右上角展示徽章
           if (widget.featuredBadge != null)
             Positioned(
-              top: 7,
-              right: 7,
+              top: 8,
+              right: 8,
               child: Tooltip(
                 message: widget.featuredBadge!.labelZh,
-                child: QingyaMilestoneBadgeArt(
-                  badge: widget.featuredBadge!,
-                  size: 24,
+                child: AnimatedSwitcher(
+                  duration: QingyaMotion.duration(context, QingyaMotion.standard),
+                  transitionBuilder: (child, anim) => ScaleTransition(
+                    scale: CurvedAnimation(
+                      parent: anim,
+                      curve: Curves.easeOutBack,
+                    ),
+                    child: FadeTransition(opacity: anim, child: child),
+                  ),
+                  child: KeyedSubtree(
+                    key: ValueKey(widget.featuredBadge),
+                    child: QingyaMilestoneBadgeArt(
+                      badge: widget.featuredBadge!,
+                      size: (w * 0.14).clamp(24.0, 32.0),
+                    ),
+                  ),
                 ),
               ),
             ),
 
-          // 右下角细雾照料微互动按钮（静雅透明，不抢画面）
-          if (!widget.canDrawNow &&
+          // 右下角细雾照料微互动按钮（独立嵌入时保留，主舞台改由窗台照料栏控制）
+          if (widget.showCornerMistButton &&
+              !widget.canDrawNow &&
               widget.onMistPlant != null &&
               widget.mood != SproutMood.offline)
             Positioned(
@@ -486,14 +615,14 @@ class _QingyaGreenhouseWindowStageState
                     behavior: HitTestBehavior.opaque,
                     onTap: _handleMistTap,
                     child: Container(
-                      width: 24,
-                      height: 24,
+                      width: 26,
+                      height: 26,
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
                         color: (isDark
                                 ? const Color(0xFF172220)
                                 : const Color(0xFFFDFBF7))
-                            .withValues(alpha: 0.82),
+                            .withValues(alpha: 0.84),
                         border: Border.all(
                           color: (isDark ? c.done : const Color(0xFF5D8F74))
                               .withValues(alpha: 0.35),
@@ -502,7 +631,7 @@ class _QingyaGreenhouseWindowStageState
                       ),
                       child: Icon(
                         Icons.water_drop_outlined,
-                        size: 13,
+                        size: 13.5,
                         color: isDark
                             ? const Color(0xFF8BE2BC)
                             : const Color(0xFF3E7F61),
@@ -634,12 +763,14 @@ class _ConservatoryGlassPainter extends CustomPainter {
       old.isNight != isNight;
 }
 
-/// 品种专属微粒子、轻触散瓣与细雾水滴绘制器。
+/// 品种专属微粒子、轻触散瓣、细雾水滴、穿堂微风与小生灵惊飞星尘绘制器。
 class _GreenhouseAtmospherePainter extends CustomPainter {
   const _GreenhouseAtmospherePainter({
     required this.ambientT,
     required this.tapT,
     required this.mistT,
+    required this.breezeT,
+    required this.critterT,
     required this.particleColor,
     required this.isPetalVariety,
     required this.isFrost,
@@ -649,6 +780,8 @@ class _GreenhouseAtmospherePainter extends CustomPainter {
   final double ambientT;
   final double tapT;
   final double mistT;
+  final double breezeT;
+  final double critterT;
   final Color particleColor;
   final bool isPetalVariety;
   final bool isFrost;
@@ -736,21 +869,82 @@ class _GreenhouseAtmospherePainter extends CustomPainter {
       }
     }
 
-    // 喷雾照料晶莹细雾水珠
+    // 喷雾照料晶莹细雾水珠 + 柔和叶面水光晕
     if (mistT > 0.01 && mistT < 0.99) {
       final fade = math.sin(mistT * math.pi).clamp(0.0, 1.0);
+      canvas.drawCircle(
+        Offset(w * 0.50, h * 0.48),
+        w * 0.36,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              const Color(0xFFBDEBFF).withValues(alpha: fade * 0.22),
+              Colors.transparent,
+            ],
+          ).createShader(Rect.fromCircle(center: Offset(w * 0.50, h * 0.48), radius: w * 0.36)),
+      );
       final dropPaint = Paint()
         ..color = const Color(0xFFBDEBFF).withValues(alpha: fade * 0.88);
       final corePaint = Paint()
         ..color = Colors.white.withValues(alpha: fade * 0.92);
-      for (var i = 0; i < 11; i++) {
-        final frac = i / 10.0;
-        final sx = w * (0.24 + frac * 0.52);
-        final sy = h * (0.14 + (i % 3) * 0.05) +
-            mistT * h * (0.34 + (i % 2) * 0.08);
-        final r = (i.isEven ? 2.4 : 1.7);
+      for (var i = 0; i < 13; i++) {
+        final frac = i / 12.0;
+        final sx = w * (0.20 + frac * 0.60);
+        final sy = h * (0.12 + (i % 3) * 0.05) +
+            mistT * h * (0.36 + (i % 2) * 0.08);
+        final r = (i.isEven ? 2.5 : 1.7);
         canvas.drawCircle(Offset(sx, sy), r, dropPaint);
         canvas.drawCircle(Offset(sx - 0.5, sy - 0.5), r * 0.42, corePaint);
+      }
+    }
+
+    // 穿堂微风丝带与横掠花瓣
+    if (breezeT > 0.01 && breezeT < 0.99) {
+      final fade = math.sin(breezeT * math.pi).clamp(0.0, 1.0);
+      final ribbonPaint = Paint()
+        ..color = Colors.white.withValues(alpha: fade * 0.36)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.3
+        ..strokeCap = StrokeCap.round;
+      for (var row = 0; row < 2; row++) {
+        final yBase = h * (0.28 + row * 0.24);
+        final startX = -w * 0.25 + breezeT * w * 1.15;
+        final path = Path()
+          ..moveTo(startX, yBase)
+          ..quadraticBezierTo(
+            startX + w * 0.22,
+            yBase - 9 + row * 6,
+            startX + w * 0.46,
+            yBase + 3,
+          );
+        canvas.drawPath(path, ribbonPaint);
+      }
+      for (var i = 0; i < 5; i++) {
+        final px = w * 0.12 + breezeT * w * (0.72 + (i % 2) * 0.14);
+        final py = h * (0.24 + i * 0.10) + math.sin(breezeT * 3 * math.pi + i) * 7;
+        canvas.save();
+        canvas.translate(px, py);
+        canvas.rotate(breezeT * 4.5 + i);
+        canvas.drawOval(
+          Rect.fromCenter(center: Offset.zero, width: 5.0, height: 2.8),
+          Paint()..color = particleColor.withValues(alpha: fade * 0.85),
+        );
+        canvas.restore();
+      }
+    }
+
+    // 小生灵惊飞微光轨迹
+    if (critterT > 0.02 && critterT < 0.98) {
+      final fade = math.sin(critterT * math.pi).clamp(0.0, 1.0);
+      for (var i = 0; i < 4; i++) {
+        final lag = (critterT - i * 0.06).clamp(0.0, 1.0);
+        final px = w * (0.22 + 0.42 * math.sin(lag * math.pi));
+        final py = h * (0.24 - 0.10 * math.sin(lag * 2 * math.pi).abs()) + i * 2;
+        canvas.drawCircle(
+          Offset(px, py),
+          (2.2 - i * 0.35).clamp(0.9, 2.5),
+          Paint()..color = particleColor.withValues(alpha: fade * (0.72 - i * 0.14)),
+        );
       }
     }
   }
@@ -760,6 +954,8 @@ class _GreenhouseAtmospherePainter extends CustomPainter {
       old.ambientT != ambientT ||
       old.tapT != tapT ||
       old.mistT != mistT ||
+      old.breezeT != breezeT ||
+      old.critterT != critterT ||
       old.particleColor != particleColor ||
       old.active != active;
 }

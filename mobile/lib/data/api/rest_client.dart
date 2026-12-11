@@ -767,10 +767,11 @@ class RestClient {
     );
   }
 
-  /// 更新服务端同步的轻芽花盆外观或展示徽章。
+  /// 更新服务端同步的轻芽花盆外观、展示徽章或精选展示架槽位（自由排序与单盆独立花器）。
   Future<SproutProfile> updateSproutProfile({
     String? equippedPot,
     String? featuredBadge,
+    List<SproutShowcaseSlot>? showcaseSlots,
   }) async {
     final tzMin = DateTime.now().timeZoneOffset.inMinutes;
     final uri = _u('/api/v1/sprout/profile').replace(
@@ -779,6 +780,8 @@ class RestClient {
     final payload = <String, dynamic>{
       if (equippedPot != null) 'equipped_pot': equippedPot,
       if (featuredBadge != null) 'featured_badge': featuredBadge,
+      if (showcaseSlots != null)
+        'showcase_slots': [for (final s in showcaseSlots) s.toJson()],
     };
     final res = await _client
         .put(

@@ -921,7 +921,7 @@ class QingyaDevicesSkeleton extends StatelessWidget {
   }
 }
 
-/// 轻芽温室首屏骨架：对齐主舞台、精选花架、概览指标与花圃日历，替代居中转圈。
+/// 轻芽温室首屏骨架：对齐新版左右主舞台、整行五槽展示架与底部指标带。
 class QingyaSproutGardenSkeleton extends StatelessWidget {
   const QingyaSproutGardenSkeleton({super.key});
 
@@ -929,61 +929,92 @@ class QingyaSproutGardenSkeleton extends StatelessWidget {
   Widget build(BuildContext context) {
     final wide = isWideLayout(context);
 
-    Widget heroStage() => const _SkeletonCard(
-          padding: EdgeInsets.all(18),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Row(
-                children: [
-                  QingyaSkeletonBox(width: 84, height: 15, radius: 99),
-                  Spacer(),
-                  QingyaSkeletonBox(width: 64, height: 20, radius: 99),
-                ],
-              ),
-              SizedBox(height: 22),
-              QingyaSkeletonBox(width: 96, height: 96, radius: 99),
-              SizedBox(height: 16),
-              QingyaSkeletonBox(width: 132, height: 16, radius: 6),
-              SizedBox(height: 8),
-              QingyaSkeletonBox(width: 176, height: 11, radius: 99),
-              SizedBox(height: 16),
-              QingyaSkeletonBox(height: 8, radius: 99),
-              SizedBox(height: 14),
-              QingyaSkeletonBox(width: 124, height: 34, radius: 99),
-            ],
-          ),
+    Widget heroStage(bool split) => _SkeletonCard(
+          padding: const EdgeInsets.all(20),
+          child: split
+              ? const Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    QingyaSkeletonBox(width: 210, height: 248, radius: 99),
+                    SizedBox(width: 24),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          QingyaSkeletonBox(width: 156, height: 22, radius: 6),
+                          SizedBox(height: 10),
+                          QingyaSkeletonBox(width: 240, height: 13, radius: 99),
+                          SizedBox(height: 16),
+                          Row(
+                            children: [
+                              QingyaSkeletonBox(width: 120, height: 34, radius: 99),
+                              SizedBox(width: 10),
+                              QingyaSkeletonBox(width: 84, height: 34, radius: 99),
+                            ],
+                          ),
+                          SizedBox(height: 22),
+                          QingyaSkeletonBox(height: 8, radius: 99),
+                          SizedBox(height: 14),
+                          Row(
+                            children: [
+                              Expanded(child: QingyaSkeletonBox(height: 44, radius: 10)),
+                              SizedBox(width: 8),
+                              Expanded(child: QingyaSkeletonBox(height: 44, radius: 10)),
+                              SizedBox(width: 8),
+                              Expanded(child: QingyaSkeletonBox(height: 44, radius: 10)),
+                            ],
+                          ),
+                          SizedBox(height: 18),
+                          QingyaSkeletonBox(height: 6, radius: 99),
+                        ],
+                      ),
+                    ),
+                  ],
+                )
+              : const Column(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    QingyaSkeletonBox(width: 160, height: 186, radius: 99),
+                    SizedBox(height: 16),
+                    QingyaSkeletonBox(width: 148, height: 18, radius: 6),
+                    SizedBox(height: 8),
+                    QingyaSkeletonBox(width: 200, height: 12, radius: 99),
+                    SizedBox(height: 16),
+                    QingyaSkeletonBox(height: 8, radius: 99),
+                    SizedBox(height: 14),
+                    QingyaSkeletonBox(width: 132, height: 36, radius: 99),
+                  ],
+                ),
         );
 
-    Widget showcaseShelf() => const _SkeletonCard(
-          padding: EdgeInsets.all(16),
+    Widget showcaseShelf(bool split) => _SkeletonCard(
+          padding: const EdgeInsets.all(18),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
+              const Row(
                 children: [
-                  QingyaSkeletonBox(width: 72, height: 14, radius: 99),
+                  QingyaSkeletonBox(width: 88, height: 15, radius: 99),
                   Spacer(),
-                  QingyaSkeletonBox(width: 48, height: 11, radius: 99),
+                  QingyaSkeletonBox(width: 68, height: 24, radius: 99),
                 ],
               ),
-              SizedBox(height: 14),
+              const SizedBox(height: 14),
               Row(
                 children: [
-                  Expanded(child: QingyaSkeletonBox(height: 76, radius: 12)),
-                  SizedBox(width: 10),
-                  Expanded(child: QingyaSkeletonBox(height: 76, radius: 12)),
-                  SizedBox(width: 10),
-                  Expanded(child: QingyaSkeletonBox(height: 76, radius: 12)),
-                  SizedBox(width: 10),
-                  Expanded(child: QingyaSkeletonBox(height: 76, radius: 12)),
+                  for (var i = 0; i < (split ? 5 : 3); i++) ...[
+                    if (i > 0) const SizedBox(width: 10),
+                    const Expanded(
+                      child: QingyaSkeletonBox(height: 112, radius: 12),
+                    ),
+                  ],
                 ],
               ),
             ],
           ),
         );
 
-    Widget summaryCard() => const _SkeletonCard(
+    Widget metricStrip() => const _SkeletonCard(
           padding: EdgeInsets.all(16),
           child: Row(
             children: [
@@ -991,64 +1022,45 @@ class QingyaSproutGardenSkeleton extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    QingyaSkeletonBox(width: 44, height: 10, radius: 99),
-                    SizedBox(height: 8),
-                    QingyaSkeletonBox(width: 58, height: 20, radius: 6),
+                    QingyaSkeletonBox(width: 48, height: 11, radius: 99),
+                    SizedBox(height: 10),
+                    QingyaSkeletonBox(width: 64, height: 22, radius: 6),
                   ],
                 ),
               ),
-              SizedBox(width: 12),
+              SizedBox(width: 14),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    QingyaSkeletonBox(width: 44, height: 10, radius: 99),
-                    SizedBox(height: 8),
-                    QingyaSkeletonBox(width: 58, height: 20, radius: 6),
+                    QingyaSkeletonBox(width: 48, height: 11, radius: 99),
+                    SizedBox(height: 10),
+                    QingyaSkeletonBox(width: 64, height: 22, radius: 6),
                   ],
                 ),
               ),
-              SizedBox(width: 12),
+              SizedBox(width: 14),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    QingyaSkeletonBox(width: 44, height: 10, radius: 99),
-                    SizedBox(height: 8),
-                    QingyaSkeletonBox(width: 58, height: 20, radius: 6),
+                    QingyaSkeletonBox(width: 48, height: 11, radius: 99),
+                    SizedBox(height: 10),
+                    QingyaSkeletonBox(width: 64, height: 22, radius: 6),
                   ],
                 ),
               ),
-            ],
-          ),
-        );
-
-    Widget calendarCard() => _SkeletonCard(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Row(
-                children: [
-                  QingyaSkeletonBox(width: 72, height: 14, radius: 99),
-                  Spacer(),
-                  QingyaSkeletonBox(width: 68, height: 20, radius: 99),
-                ],
-              ),
-              const SizedBox(height: 14),
-              for (var r = 0; r < 4; r++) ...[
-                if (r > 0) const SizedBox(height: 8),
-                Row(
+              SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    for (var col = 0; col < 7; col++) ...[
-                      if (col > 0) const SizedBox(width: 6),
-                      const Expanded(
-                        child: QingyaSkeletonBox(height: 30, radius: 8),
-                      ),
-                    ],
+                    QingyaSkeletonBox(width: 48, height: 11, radius: 99),
+                    SizedBox(height: 10),
+                    QingyaSkeletonBox(width: 64, height: 22, radius: 6),
                   ],
                 ),
-              ],
+              ),
             ],
           ),
         );
@@ -1061,9 +1073,7 @@ class QingyaSproutGardenSkeleton extends StatelessWidget {
           builder: (context, constraints) {
             final availW = constraints.maxWidth;
             final splitDesktop = availW >= 880;
-            final horizontalPad = availW >= 1800
-                ? 36.0
-                : (splitDesktop ? 28.0 : (availW >= 600 ? 20.0 : 16.0));
+            final horizontalPad = qingyaHorizontalPadding(context);
             return ListView(
               physics: const NeverScrollableScrollPhysics(),
               padding: EdgeInsets.fromLTRB(
@@ -1074,47 +1084,16 @@ class QingyaSproutGardenSkeleton extends StatelessWidget {
               ),
               children: [
                 QingyaShimmer(
-                  child: splitDesktop
-                      ? Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                              flex: 11,
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  heroStage(),
-                                  const SizedBox(height: 14),
-                                  showcaseShelf(),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 16),
-                            Expanded(
-                              flex: 13,
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  summaryCard(),
-                                  const SizedBox(height: 14),
-                                  calendarCard(),
-                                ],
-                              ),
-                            ),
-                          ],
-                        )
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            heroStage(),
-                            const SizedBox(height: 14),
-                            showcaseShelf(),
-                            const SizedBox(height: 14),
-                            summaryCard(),
-                            const SizedBox(height: 14),
-                            calendarCard(),
-                          ],
-                        ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      heroStage(splitDesktop),
+                      const SizedBox(height: 16),
+                      showcaseShelf(splitDesktop),
+                      const SizedBox(height: 16),
+                      metricStrip(),
+                    ],
+                  ),
                 ),
               ],
             );

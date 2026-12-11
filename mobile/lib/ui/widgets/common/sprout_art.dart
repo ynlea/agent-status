@@ -1,8 +1,12 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
 import '../../../domain/sprout_growth.dart';
+import '../../../theme/qingya_motion.dart';
+import '../../../theme/qingya_theme.dart';
+import '../../shell/responsive_layout.dart';
 
 /// 轻芽手绘水彩界面小标枚举（对应第 7 组绿幕图板 4 张透明位图）。
 enum SproutPropKind {
@@ -175,7 +179,7 @@ class QingyaPropArt extends StatelessWidget {
   }
 }
 
-/// 轻芽植物本体渲染组件（优先直接渲染手绘水彩透明 PNG，异常时回退水彩精绘）。
+/// 轻芽植物本体渲染组件（优先直接渲染手绘水彩透明 PNG，支持品种剪影态与异常水彩回退）。
 class QingyaPlantArt extends StatelessWidget {
   const QingyaPlantArt({
     super.key,
@@ -185,6 +189,8 @@ class QingyaPlantArt extends StatelessWidget {
     this.size = 48,
     this.glowStrength = 0.28,
     this.locked = false,
+    this.silhouette = false,
+    this.silhouetteColor,
   });
 
   final SproutStage stage;
@@ -193,6 +199,8 @@ class QingyaPlantArt extends StatelessWidget {
   final double size;
   final double glowStrength;
   final bool locked;
+  final bool silhouette;
+  final Color? silhouetteColor;
 
   String get assetFileName =>
       stage == SproutStage.bloom && variety != null
@@ -201,6 +209,25 @@ class QingyaPlantArt extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (silhouette) {
+      final c = context.qingya;
+      final tint = silhouetteColor ??
+          (c.isDark
+              ? const Color(0xFF94A3B8).withValues(alpha: 0.34)
+              : const Color(0xFF475569).withValues(alpha: 0.26));
+      return ColorFiltered(
+        colorFilter: ColorFilter.mode(tint, BlendMode.srcIn),
+        child: Image.asset(
+          '$_kSproutAssetPrefix$assetFileName',
+          width: size,
+          height: size,
+          fit: BoxFit.contain,
+          filterQuality: FilterQuality.medium,
+          errorBuilder: (_, __, ___) => _fallbackPainter(),
+        ),
+      );
+    }
+
     if (locked) {
       return Opacity(
         opacity: 0.72,
@@ -368,6 +395,8 @@ class QingyaPottedSprout extends StatefulWidget {
     this.swayPhaseOffset = 0.0,
     this.extraTilt = 0.0,
     this.extraScale = 1.0,
+    this.animatePotSwap = false,
+    this.breezeTick = 0,
   });
 
   final SproutStage stage;
@@ -380,14 +409,18 @@ class QingyaPottedSprout extends StatefulWidget {
   final double swayPhaseOffset;
   final double extraTilt;
   final double extraScale;
+  final bool animatePotSwap;
+  final int breezeTick;
 
   @override
   State<QingyaPottedSprout> createState() => _QingyaPottedSproutState();
 }
 
 class _QingyaPottedSproutState extends State<QingyaPottedSprout>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late final AnimationController _swayCtrl;
+  late final AnimationController _potSwapCtrl;
+  late final AnimationController _breezeCtrl;
 
   Duration get _period => switch (widget.mood) {
         SproutMood.confirm => const Duration(milliseconds: 2200),
@@ -403,6 +436,16 @@ class _QingyaPottedSproutState extends State<QingyaPottedSprout>
   void initState() {
     super.initState();
     _swayCtrl = AnimationController(vsync: this, duration: _period);
+    _potSwapCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 380),
+      value: 1.0,
+    );
+    _breezeCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 920),
+      value: 1.0,
+    );
   }
 
   @override
@@ -418,11 +461,23 @@ class _QingyaPottedSproutState extends State<QingyaPottedSprout>
       _swayCtrl.duration = _period;
       _syncTicker();
     }
+    if (widget.animatePotSwap &&
+        oldWidget.pot != widget.pot &&
+        !QingyaMotion.isReducedNow(context)) {
+      unawaited(_potSwapCtrl.forward(from: 0.0));
+    }
+    if (oldWidget.breezeTick != widget.breezeTick &&
+        widget.breezeTick > 0 &&
+        !QingyaMotion.isReducedNow(context)) {
+      unawaited(_breezeCtrl.forward(from: 0.0));
+    }
   }
 
   void _syncTicker() {
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
-    if (_shouldAnimate && !disableAnim) {
+    final reduced = QingyaMotion.isReduced(context);
+    final visible = ShellBranchScope.isVisibleOf(context);
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
+    if (_shouldAnimate && !reduced && visible && tickerEnabled) {
       if (!_swayCtrl.isAnimating) {
         _swayCtrl.repeat();
       }
@@ -437,6 +492,8 @@ class _QingyaPottedSproutState extends State<QingyaPottedSprout>
   @override
   void dispose() {
     _swayCtrl.dispose();
+    _potSwapCtrl.dispose();
+    _breezeCtrl.dispose();
     super.dispose();
   }
 
@@ -470,8 +527,18 @@ class _QingyaPottedSproutState extends State<QingyaPottedSprout>
       glowStrength: widget.glowStrength,
     );
 
+    final potBack = QingyaPotArt(pot: widget.pot, size: potSize);
+    final potFront = Image.asset(
+      '$_kSproutAssetPrefix${widget.pot.frontAssetFileName}',
+      width: potSize,
+      height: potSize,
+      fit: BoxFit.contain,
+      filterQuality: FilterQuality.medium,
+      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+    );
+
     final animatedPlant = AnimatedBuilder(
-      animation: _swayCtrl,
+      animation: Listenable.merge([_swayCtrl, _potSwapCtrl, _breezeCtrl]),
       child: plantCore,
       builder: (context, child) {
         final phase = _swayCtrl.value * 2 * math.pi + widget.swayPhaseOffset;
@@ -502,6 +569,22 @@ class _QingyaPottedSproutState extends State<QingyaPottedSprout>
           }
         }
 
+        // 换盆瞬间：花株轻盈微抬并微振，与新花盆弹入衔接自然
+        final swapT = _potSwapCtrl.value;
+        if (swapT > 0.0 && swapT < 1.0) {
+          final env = math.sin(swapT * math.pi);
+          breatheY -= size * 0.085 * env;
+          swayAngle += math.sin(swapT * 3 * math.pi) * 0.055 * env;
+        }
+
+        // 温室穿堂微风：顺次阻尼轻摇
+        final breezeT = _breezeCtrl.value;
+        if (breezeT > 0.0 && breezeT < 1.0) {
+          final decay = math.exp(-breezeT * 2.6) * math.sin(breezeT * math.pi);
+          swayAngle += math.sin(breezeT * 3.5 * math.pi) * 0.125 * decay;
+          breatheScale += 0.025 * decay;
+        }
+
         return Transform.translate(
           offset: Offset(0, breatheY),
           child: Transform.scale(
@@ -517,6 +600,24 @@ class _QingyaPottedSproutState extends State<QingyaPottedSprout>
       },
     );
 
+    Widget wrapPotScale(Widget child) {
+      return AnimatedBuilder(
+        animation: _potSwapCtrl,
+        child: child,
+        builder: (context, c) {
+          final t = _potSwapCtrl.value;
+          if (t <= 0.0 || t >= 1.0) return c!;
+          final eased = Curves.easeOutBack.transform(t.clamp(0.0, 1.0));
+          final scale = (0.84 + 0.16 * eased).clamp(0.8, 1.08);
+          return Transform.scale(
+            scale: scale,
+            alignment: Alignment.bottomCenter,
+            child: c,
+          );
+        },
+      );
+    }
+
     return SizedBox(
       width: size,
       height: size,
@@ -529,7 +630,7 @@ class _QingyaPottedSproutState extends State<QingyaPottedSprout>
             top: potTop,
             width: potSize,
             height: potSize,
-            child: QingyaPotArt(pot: widget.pot, size: potSize),
+            child: wrapPotScale(potBack),
           ),
           // 第 2 层：花茎入土接触柔影
           Positioned(
@@ -565,16 +666,7 @@ class _QingyaPottedSproutState extends State<QingyaPottedSprout>
             top: potTop,
             width: potSize,
             height: potSize,
-            child: IgnorePointer(
-              child: Image.asset(
-                '$_kSproutAssetPrefix${widget.pot.frontAssetFileName}',
-                width: potSize,
-                height: potSize,
-                fit: BoxFit.contain,
-                filterQuality: FilterQuality.medium,
-                errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-              ),
-            ),
+            child: IgnorePointer(child: wrapPotScale(potFront)),
           ),
         ],
       ),

@@ -12,7 +12,16 @@ const (
 	SproutDrawThreshold1 int64 = 150
 	SproutDrawThreshold2 int64 = 500
 	SproutDrawThreshold3 int64 = 1200
+	// SproutMaxShowcaseSlots 是精选陈列展示架最大槽位数。
+	SproutMaxShowcaseSlots = 5
 )
+
+// SproutShowcaseSlot 描述精选陈列展示架上的单个槽位（支持自由排序与单盆独立花器）。
+type SproutShowcaseSlot struct {
+	Day      string `json:"day"`
+	DrawSlot int    `json:"draw_slot,omitempty"` // 1..3，0 表示当日主展示品种
+	Pot      string `json:"pot,omitempty"`       // 为空时跟随全局 equipped_pot
+}
 
 // SproutGardenQuery 是 GET /api/v1/sprout/garden 的查询参数。
 type SproutGardenQuery struct {
@@ -20,18 +29,20 @@ type SproutGardenQuery struct {
 	TZOffsetMin int // 客户端相对 UTC 的分钟偏移（如东八区 +480）
 }
 
-// SproutProfile 保存轻芽温室的双端同步装扮偏好与起算日期。
+// SproutProfile 保存轻芽温室的双端同步装扮偏好、展示架槽位与起算日期。
 type SproutProfile struct {
-	EquippedPot   string    `json:"equipped_pot"`
-	FeaturedBadge string    `json:"featured_badge,omitempty"`
-	SinceDay      string    `json:"since_day,omitempty"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	EquippedPot   string               `json:"equipped_pot"`
+	FeaturedBadge string               `json:"featured_badge,omitempty"`
+	ShowcaseSlots []SproutShowcaseSlot `json:"showcase_slots,omitempty"`
+	SinceDay      string               `json:"since_day,omitempty"`
+	UpdatedAt     time.Time            `json:"updated_at"`
 }
 
 // SproutProfileUpdateRequest 是 PUT /api/v1/sprout/profile 的请求体。
 type SproutProfileUpdateRequest struct {
-	EquippedPot   *string `json:"equipped_pot,omitempty"`
-	FeaturedBadge *string `json:"featured_badge,omitempty"`
+	EquippedPot   *string               `json:"equipped_pot,omitempty"`
+	FeaturedBadge *string               `json:"featured_badge,omitempty"`
+	ShowcaseSlots *[]SproutShowcaseSlot `json:"showcase_slots,omitempty"`
 }
 
 // SproutDayDraw 记录单日第 1..3 次抽花结果。

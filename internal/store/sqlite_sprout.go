@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ CREATE TABLE IF NOT EXISTS sprout_profile (
   id             TEXT PRIMARY KEY,
   equipped_pot   TEXT NOT NULL DEFAULT 'terracotta',
   featured_badge TEXT NOT NULL DEFAULT '',
+  showcase_slots TEXT NOT NULL DEFAULT '[]',
   since_day      TEXT NOT NULL DEFAULT '',
   updated_at     TEXT NOT NULL
 );
@@ -42,6 +44,9 @@ CREATE TABLE IF NOT EXISTS sprout_daily_draws (
 		return err
 	}
 	if _, err := s.execAddColumn("sprout_profile", "since_day TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := s.execAddColumn("sprout_profile", "showcase_slots TEXT NOT NULL DEFAULT '[]'"); err != nil {
 		return err
 	}
 	if _, err := s.execAddColumn("sprout_daily_notes", "pinned INTEGER NOT NULL DEFAULT 0"); err != nil {
@@ -78,10 +83,10 @@ ON CONFLICT(id) DO UPDATE SET
 
 func (s *SQLiteStore) loadSproutProfileSQL() apitypes.SproutProfile {
 	p := apitypes.SproutProfile{EquippedPot: "terracotta"}
-	var updated string
+	var updated, rawSlots string
 	err := s.rdb().QueryRow(`
-SELECT equipped_pot, featured_badge, since_day, updated_at
-FROM sprout_profile WHERE id = 'default'`).Scan(&p.EquippedPot, &p.FeaturedBadge, &p.SinceDay, &updated)
+SELECT equipped_pot, featured_badge, showcase_slots, since_day, updated_at
+FROM sprout_profile WHERE id = 'default'`).Scan(&p.EquippedPot, &p.FeaturedBadge, &rawSlots, &p.SinceDay, &updated)
 	if err != nil {
 		return p
 	}
@@ -90,6 +95,12 @@ FROM sprout_profile WHERE id = 'default'`).Scan(&p.EquippedPot, &p.FeaturedBadge
 	}
 	if strings.TrimSpace(p.EquippedPot) == "" {
 		p.EquippedPot = "terracotta"
+	}
+	if strings.TrimSpace(rawSlots) != "" {
+		var decoded []apitypes.SproutShowcaseSlot
+		if jerr := json.Unmarshal([]byte(rawSlots), &decoded); jerr == nil && len(decoded) > 0 {
+			p.ShowcaseSlots = decoded
+		}
 	}
 	p.SinceDay = strings.TrimSpace(p.SinceDay)
 	return p
@@ -415,11 +426,12 @@ func (s *SQLiteStore) ResetSproutGarden(tzOffsetMin int) (apitypes.SproutGardenR
 		return apitypes.SproutGardenResponse{}, err
 	}
 	_, err := s.db.Exec(`
-INSERT INTO sprout_profile(id, equipped_pot, featured_badge, since_day, updated_at)
-VALUES('default', 'terracotta', '', ?, ?)
+INSERT INTO sprout_profile(id, equipped_pot, featured_badge, showcase_slots, since_day, updated_at)
+VALUES('default', 'terracotta', '', '[]', ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   equipped_pot = 'terracotta',
   featured_badge = '',
+  showcase_slots = '[]',
   since_day = excluded.since_day,
   updated_at = excluded.updated_at`,
 		todayStr, now.Format(time.RFC3339Nano),
@@ -473,17 +485,33 @@ func (s *SQLiteStore) UpdateSproutProfile(req apitypes.SproutProfileUpdateReques
 		next.FeaturedBadge = badgeID
 	}
 
+	if req.ShowcaseSlots != nil {
+		validated, err := validateAndNormalizeShowcaseSlots(*req.ShowcaseSlots, garden.Pots, next.SinceDay)
+		if err != nil {
+			return apitypes.SproutProfile{}, err
+		}
+		next.ShowcaseSlots = validated
+	}
+
+	rawSlotsJSON := "[]"
+	if len(next.ShowcaseSlots) > 0 {
+		if b, merr := json.Marshal(next.ShowcaseSlots); merr == nil {
+			rawSlotsJSON = string(b)
+		}
+	}
+
 	now := time.Now().UTC()
 	next.UpdatedAt = now
 	_, err := s.db.Exec(`
-INSERT INTO sprout_profile(id, equipped_pot, featured_badge, since_day, updated_at)
-VALUES('default', ?, ?, ?, ?)
+INSERT INTO sprout_profile(id, equipped_pot, featured_badge, showcase_slots, since_day, updated_at)
+VALUES('default', ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   equipped_pot = excluded.equipped_pot,
   featured_badge = excluded.featured_badge,
+  showcase_slots = excluded.showcase_slots,
   since_day = excluded.since_day,
   updated_at = excluded.updated_at`,
-		next.EquippedPot, next.FeaturedBadge, next.SinceDay, now.Format(time.RFC3339Nano),
+		next.EquippedPot, next.FeaturedBadge, rawSlotsJSON, next.SinceDay, now.Format(time.RFC3339Nano),
 	)
 	if err != nil {
 		return apitypes.SproutProfile{}, err

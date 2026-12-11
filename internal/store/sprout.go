@@ -682,6 +682,272 @@ func isKnownSproutBadge(id string) bool {
 	return false
 }
 
+// validateAndNormalizeShowcaseSlots 校验用户提交的精选陈列架槽位（自由排序 + 单盆独立花器）。
+func validateAndNormalizeShowcaseSlots(
+	slots []apitypes.SproutShowcaseSlot,
+	pots []apitypes.SproutPotStatus,
+	sinceDay string,
+) ([]apitypes.SproutShowcaseSlot, error) {
+	if len(slots) > apitypes.SproutMaxShowcaseSlots {
+		return nil, fmt.Errorf(
+			"%w: showcase_slots cannot exceed %d items",
+			ErrSproutInvalidInput,
+			apitypes.SproutMaxShowcaseSlots,
+		)
+	}
+	potUnlocked := make(map[string]bool, len(pots))
+	for _, p := range pots {
+		potUnlocked[p.ID] = p.Unlocked
+	}
+	seen := make(map[string]bool, len(slots))
+	out := make([]apitypes.SproutShowcaseSlot, 0, len(slots))
+	for _, item := range slots {
+		normDay, err := normalizeSproutDay(item.Day)
+		if err != nil {
+			return nil, err
+		}
+		if sinceDay != "" && normDay < sinceDay {
+			return nil, fmt.Errorf("%w: showcase day %q is before reset date %q", ErrSproutInvalidInput, normDay, sinceDay)
+		}
+		drawSlot := item.DrawSlot
+		if drawSlot < 0 || drawSlot > apitypes.SproutMaxDailyDraws {
+			return nil, fmt.Errorf("%w: invalid showcase draw_slot %d", ErrSproutInvalidInput, drawSlot)
+		}
+		key := fmt.Sprintf("%s#%d", normDay, drawSlot)
+		if seen[key] {
+			return nil, fmt.Errorf("%w: duplicate showcase slot %s", ErrSproutInvalidInput, key)
+		}
+		seen[key] = true
+
+		potID := strings.TrimSpace(item.Pot)
+		if potID != "" {
+			if !isKnownSproutPot(potID) {
+				return nil, fmt.Errorf("%w: unknown pot %q", ErrSproutInvalidInput, potID)
+			}
+			if !potUnlocked[potID] {
+				return nil, fmt.Errorf("%w: pot %q is not unlocked yet", ErrSproutInvalidInput, potID)
+			}
+		}
+		out = append(out, apitypes.SproutShowcaseSlot{
+			Day:      normDay,
+			DrawSlot: drawSlot,
+			Pot:      potID,
+		})
+	}
+	return out, nil
+}
+
+// sanitizeShowcaseSlots 在读取快照时清理失效的展示架槽位与未解锁花盆。
+func sanitizeShowcaseSlots(
+	slots []apitypes.SproutShowcaseSlot,
+	potUnlocked map[string]bool,
+	sinceDay string,
+) []apitypes.SproutShowcaseSlot {
+	if len(slots) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(slots))
+	out := make([]apitypes.SproutShowcaseSlot, 0, minInt(len(slots), apitypes.SproutMaxShowcaseSlots))
+	for _, item := range slots {
+		if len(out) >= apitypes.SproutMaxShowcaseSlots {
+			break
+		}
+		normDay, err := normalizeSproutDay(item.Day)
+		if err != nil {
+			continue
+		}
+		if sinceDay != "" && normDay < sinceDay {
+			continue
+		}
+		drawSlot := item.DrawSlot
+		if drawSlot < 0 || drawSlot > apitypes.SproutMaxDailyDraws {
+			drawSlot = 0
+		}
+		key := fmt.Sprintf("%s#%d", normDay, drawSlot)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		potID := strings.TrimSpace(item.Pot)
+		if potID != "" && (!isKnownSproutPot(potID) || !potUnlocked[potID]) {
+			potID = ""
+		}
+		out = append(out, apitypes.SproutShowcaseSlot{
+			Day:      normDay,
+			DrawSlot: drawSlot,
+			Pot:      potID,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func clampRatio01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+// buildTodayTraitProgress 构造当日习惯亲和度进度列表，驱动「今日花缘微气候」提示与图鉴实时联动。
+func buildTodayTraitProgress(
+	raw *sproutDayRaw,
+	m apitypes.UsageMetrics,
+	machineCount, agentCount, streakDays int,
+) []apitypes.SproutTraitProgress {
+	if raw == nil {
+		return nil
+	}
+	var traits []apitypes.SproutTraitProgress
+
+	if m.CacheHitRate != nil && m.RealUsage > 0 {
+		rate := *m.CacheHitRate
+		qualified := rate >= 0.75 && m.RealUsage >= 10_000_000
+		ratio := clampRatio01(rate / 0.75)
+		if m.RealUsage < 10_000_000 {
+			usageRatio := clampRatio01(float64(m.RealUsage) / 10_000_000.0)
+			if usageRatio < ratio {
+				ratio = usageRatio
+			}
+		}
+		traits = append(traits, apitypes.SproutTraitProgress{
+			Variety:     "frost",
+			LabelZh:     "高缓存命中",
+			CurrentText: fmt.Sprintf("缓存 %.0f%% / 75%%", rate*100),
+			Ratio:       ratio,
+			Qualified:   qualified,
+		})
+	}
+
+	if agentCount > 0 {
+		traits = append(traits, apitypes.SproutTraitProgress{
+			Variety:     "twin",
+			LabelZh:     "多工具协同",
+			CurrentText: fmt.Sprintf("%d / 2 工具", agentCount),
+			Ratio:       clampRatio01(float64(agentCount) / 2.0),
+			Qualified:   agentCount >= 2,
+		})
+	}
+
+	if machineCount > 0 {
+		traits = append(traits, apitypes.SproutTraitProgress{
+			Variety:     "cloud",
+			LabelZh:     "多端接力",
+			CurrentText: fmt.Sprintf("%d / 2 设备", machineCount),
+			Ratio:       clampRatio01(float64(machineCount) / 2.0),
+			Qualified:   machineCount >= 2,
+		})
+	}
+
+	if raw.ReasoningTokens > 0 || raw.LongestSessionSec >= 1800 {
+		qualified := (raw.ReasoningTokens >= 20_000 && raw.ReasoningTokens*5 >= raw.OutputTokens) ||
+			raw.LongestSessionSec >= 5400
+		ratio := clampRatio01(float64(raw.ReasoningTokens) / 20_000.0)
+		durRatio := clampRatio01(float64(raw.LongestSessionSec) / 5400.0)
+		if durRatio > ratio {
+			ratio = durRatio
+		}
+		if qualified {
+			ratio = 1.0
+		}
+		curText := fmt.Sprintf("推理 %dk / 20k", raw.ReasoningTokens/1000)
+		if raw.LongestSessionSec >= 5400 || (raw.ReasoningTokens < 20_000 && raw.LongestSessionSec >= 1800) {
+			curText = fmt.Sprintf("专注 %d / 90 分钟", raw.LongestSessionSec/60)
+		}
+		traits = append(traits, apitypes.SproutTraitProgress{
+			Variety:     "amber",
+			LabelZh:     "深度推演",
+			CurrentText: curText,
+			Ratio:       ratio,
+			Qualified:   qualified,
+		})
+	}
+
+	if raw.SessionCount > 0 {
+		traits = append(traits, apitypes.SproutTraitProgress{
+			Variety:     "sakura",
+			LabelZh:     "顺滑多轮",
+			CurrentText: fmt.Sprintf("%d / 4 会话", raw.SessionCount),
+			Ratio:       clampRatio01(float64(raw.SessionCount) / 4.0),
+			Qualified:   raw.SessionCount >= 4,
+		})
+	}
+
+	if streakDays > 0 {
+		traits = append(traits, apitypes.SproutTraitProgress{
+			Variety:     "wisteria",
+			LabelZh:     "连续活跃",
+			CurrentText: fmt.Sprintf("连击 %d / 3 天", streakDays),
+			Ratio:       clampRatio01(float64(streakDays) / 3.0),
+			Qualified:   streakDays >= 3,
+		})
+	}
+
+	nightRatio, morningRatio := computeDayTimeRatios(raw, m.RealUsage)
+	if morningRatio > 0.05 {
+		traits = append(traits, apitypes.SproutTraitProgress{
+			Variety:     "dew",
+			LabelZh:     "清晨灵感",
+			CurrentText: fmt.Sprintf("晨间 %.0f%% / 35%%", morningRatio*100),
+			Ratio:       clampRatio01(morningRatio / 0.35),
+			Qualified:   morningRatio >= 0.35,
+		})
+	}
+	if nightRatio > 0.05 {
+		traits = append(traits, apitypes.SproutTraitProgress{
+			Variety:     "moonlight",
+			LabelZh:     "深夜专注",
+			CurrentText: fmt.Sprintf("深夜 %.0f%% / 35%%", nightRatio*100),
+			Ratio:       clampRatio01(nightRatio / 0.35),
+			Qualified:   nightRatio >= 0.35,
+		})
+	}
+
+	if len(raw.ProjectUsage) > 0 && m.RealUsage > 0 {
+		var total, top int64
+		for _, u := range raw.ProjectUsage {
+			if u <= 0 {
+				continue
+			}
+			total += u
+			if u > top {
+				top = u
+			}
+		}
+		if total > 0 {
+			share := float64(top) / float64(total)
+			qualified := isSingleProjectDeepFocus(raw.ProjectUsage, m.RealUsage)
+			ratio := clampRatio01(share / 0.85)
+			if m.RealUsage < 12_000_000 {
+				uRatio := clampRatio01(float64(m.RealUsage) / 12_000_000.0)
+				if uRatio < ratio {
+					ratio = uRatio
+				}
+			}
+			traits = append(traits, apitypes.SproutTraitProgress{
+				Variety:     "lotus",
+				LabelZh:     "单项目深耕",
+				CurrentText: fmt.Sprintf("专注度 %.0f%% / 85%%", share*100),
+				Ratio:       ratio,
+				Qualified:   qualified,
+			})
+		}
+	}
+
+	sort.SliceStable(traits, func(i, j int) bool {
+		if traits[i].Qualified != traits[j].Qualified {
+			return traits[i].Qualified
+		}
+		return traits[i].Ratio > traits[j].Ratio
+	})
+	return traits
+}
+
 func localTodayStr(nowUTC time.Time, tzOffsetMin int) (string, time.Time) {
 	tzOff := time.Duration(clampTZOffsetMin(tzOffsetMin)) * time.Minute
 	localNow := nowUTC.UTC().Add(tzOff)
@@ -765,6 +1031,10 @@ func evaluateSproutGarden(
 
 		todayScore          int64
 		todayAffinity       []string
+		todayRawRef         *sproutDayRaw
+		todayMetricsRef     apitypes.UsageMetrics
+		todayMachineCount   int
+		todayAgentCount     int
 		pityBeforeNext      int
 		unlockedBeforeNext  = make(map[string]bool)
 		recentBeforeNext    []string
@@ -929,6 +1199,10 @@ func evaluateSproutGarden(
 		if day == todayStr {
 			todayScore = score
 			todayAffinity = affinity
+			todayRawRef = raw
+			todayMetricsRef = m
+			todayMachineCount = machineCount
+			todayAgentCount = agentCount
 			todayDrawsUnlocked = unlockedDraws
 			todayDrawsUsed = len(dayDraws)
 			todayDrawsRemaining = drawsRemaining
@@ -1140,7 +1414,9 @@ func evaluateSproutGarden(
 	}
 
 	todaySpec := specimensByDay[todayStr]
-	forecast := buildLotteryTodayForecast(todaySpec, lottery, unlockedBeforeNext)
+	todayTraits := buildTodayTraitProgress(todayRawRef, todayMetricsRef, todayMachineCount, todayAgentCount, currentStreak)
+	forecast := buildLotteryTodayForecast(todaySpec, lottery, unlockedBeforeNext, todayAffinity, todayTraits)
+	sanitizedShowcase := sanitizeShowcaseSlots(profile.ShowcaseSlots, potUnlocked, sinceDay)
 
 	resp := apitypes.SproutGardenResponse{
 		Today:      todayStr,
@@ -1160,6 +1436,7 @@ func evaluateSproutGarden(
 		Profile: apitypes.SproutProfile{
 			EquippedPot:   equippedPot,
 			FeaturedBadge: featuredBadge,
+			ShowcaseSlots: sanitizedShowcase,
 			SinceDay:      sinceDay,
 			UpdatedAt:     profile.UpdatedAt,
 		},
@@ -1187,7 +1464,10 @@ func buildLotteryTodayForecast(
 	today apitypes.SproutDaySpecimen,
 	lottery apitypes.SproutLotteryStatus,
 	unlocked map[string]bool,
+	affinity []string,
+	traits []apitypes.SproutTraitProgress,
 ) apitypes.SproutTodayForecast {
+	qualifying := append([]string(nil), affinity...)
 	nextSlot := lottery.TodayDrawsUsed + 1
 	bonus := sproutDrawBonusMultiplier(nextSlot)
 	bonusSuffix := ""
@@ -1199,34 +1479,46 @@ func buildLotteryTodayForecast(
 		if lottery.RemainingToPity <= 1 {
 			if !unlocked["golden"] && unlocked["aurora"] {
 				return apitypes.SproutTodayForecast{
-					CandidateVariety: "golden",
-					HintZh:           "今日养分已达标，本次触发典藏保底，必出传说「鎏金繁花」",
+					CandidateVariety:    "golden",
+					QualifyingVarieties: qualifying,
+					HintZh:              "今日养分已达标，本次触发典藏保底，必出传说「鎏金繁花」",
+					Traits:              traits,
 				}
 			}
 			if unlocked["golden"] && !unlocked["aurora"] {
 				return apitypes.SproutTodayForecast{
-					CandidateVariety: "aurora",
-					HintZh:           "今日养分已达标，本次触发典藏保底，必出传说「极光星兰」",
+					CandidateVariety:    "aurora",
+					QualifyingVarieties: qualifying,
+					HintZh:              "今日养分已达标，本次触发典藏保底，必出传说「极光星兰」",
+					Traits:              traits,
 				}
 			}
 			if !unlocked["golden"] && !unlocked["aurora"] {
 				return apitypes.SproutTodayForecast{
-					CandidateVariety: "golden",
-					HintZh:           "今日养分已达标，本次触发典藏保底，必出传说「鎏金繁花」",
+					CandidateVariety:    "golden",
+					QualifyingVarieties: qualifying,
+					HintZh:              "今日养分已达标，本次触发典藏保底，必出传说「鎏金繁花」",
+					Traits:              traits,
 				}
 			}
 			return apitypes.SproutTodayForecast{
-				CandidateVariety: "aurora",
-				HintZh:           "今日养分已达标，本次触发典藏保底，必出传说典藏品种（鎏金繁花 / 极光星兰）",
+				CandidateVariety:    "aurora",
+				QualifyingVarieties: qualifying,
+				HintZh:              "今日养分已达标，本次触发典藏保底，必出传说典藏品种（鎏金繁花 / 极光星兰）",
+				Traits:              traits,
 			}
 		}
 		return apitypes.SproutTodayForecast{
-			HintZh: fmt.Sprintf("可抽取今日第 %d 朵花%s（距典藏保底还差 %d 抽）", nextSlot, bonusSuffix, lottery.RemainingToPity),
+			QualifyingVarieties: qualifying,
+			HintZh:              fmt.Sprintf("可抽取今日第 %d 朵花%s（距典藏保底还差 %d 抽）", nextSlot, bonusSuffix, lottery.RemainingToPity),
+			Traits:              traits,
 		}
 	}
 	if lottery.TodayDrawsUsed >= apitypes.SproutMaxDailyDraws {
 		return apitypes.SproutTodayForecast{
-			HintZh: fmt.Sprintf("今日 %d 抽已全部完成（典藏保底 %d/%d）", apitypes.SproutMaxDailyDraws, lottery.PityCount, lottery.PityTarget),
+			QualifyingVarieties: qualifying,
+			HintZh:              fmt.Sprintf("今日 %d 抽已全部完成（典藏保底 %d/%d）", apitypes.SproutMaxDailyDraws, lottery.PityCount, lottery.PityTarget),
+			Traits:              traits,
 		}
 	}
 	nextTarget := sproutThresholdForSlot(nextSlot)
@@ -1236,12 +1528,16 @@ func buildLotteryTodayForecast(
 	}
 	if today.Score == 0 {
 		return apitypes.SproutTodayForecast{
+			QualifyingVarieties: qualifying,
 			HintZh: fmt.Sprintf("满 %d 分即可抽取第 1 朵花，每日最多 %d 抽（典藏保底 %d/%d）",
 				apitypes.SproutDrawThreshold1, apitypes.SproutMaxDailyDraws, lottery.PityCount, lottery.PityTarget),
+			Traits: traits,
 		}
 	}
 	return apitypes.SproutTodayForecast{
-		HintZh: fmt.Sprintf("再添 %d 分即可解锁第 %d 抽%s", remain, nextSlot, bonusSuffix),
+		QualifyingVarieties: qualifying,
+		HintZh:              fmt.Sprintf("再添 %d 分即可解锁第 %d 抽%s", remain, nextSlot, bonusSuffix),
+		Traits:              traits,
 	}
 }
 

@@ -568,6 +568,38 @@ class SproutGardenNotifier
     }
   }
 
+  /// 更新精选陈列架槽位配置（自由排序 + 每盆独立花器，支持乐观更新与双端同步）。
+  Future<void> updateShowcaseSlots(List<SproutShowcaseSlot> slots) async {
+    final cur = state.valueOrNull;
+    if (cur == null) return;
+    final clamped = List<SproutShowcaseSlot>.unmodifiable(
+      slots.take(kSproutMaxShowcaseSlots),
+    );
+    final conn = _ref.read(activeConnectionProvider);
+    final optimistic = cur.withProfile(
+      cur.profile.copyWith(
+        showcaseSlots: clamped,
+        updatedAt: DateTime.now(),
+      ),
+    );
+    state = AsyncValue.data(optimistic);
+    if (conn.demoMode || !conn.canRequestApi) {
+      if (!conn.isLocalMode) _demoCache = optimistic;
+      return;
+    }
+    try {
+      final client = _clientFactory(conn.baseUrl, conn.apiKey);
+      final saved = await client.updateSproutProfile(showcaseSlots: clamped);
+      if (!mounted) return;
+      _rawV1Base = _rawV1Base?.withProfile(saved);
+      state = AsyncValue.data(cur.withProfile(saved));
+    } catch (e) {
+      if (!mounted) return;
+      state = AsyncValue.data(cur);
+      rethrow;
+    }
+  }
+
   /// 保存某一天的开发手记（双端同步）。
   Future<void> saveDayNote(String day, String note) async {
     final cur = state.valueOrNull;
@@ -814,6 +846,7 @@ bool _sameSproutGardenSnapshot(
       a.profile.equippedPot != b.profile.equippedPot ||
       a.profile.featuredBadge != b.profile.featuredBadge ||
       a.profile.sinceDay != b.profile.sinceDay ||
+      a.profile.showcaseSlots.length != b.profile.showcaseSlots.length ||
       a.lottery.pityCount != b.lottery.pityCount ||
       a.lottery.pityTarget != b.lottery.pityTarget ||
       a.lottery.todayDrawsUnlocked != b.lottery.todayDrawsUnlocked ||
@@ -826,6 +859,11 @@ bool _sameSproutGardenSnapshot(
       a.unlockedBadgeCount != b.unlockedBadgeCount ||
       a.days.length != b.days.length) {
     return false;
+  }
+  for (var i = 0; i < a.profile.showcaseSlots.length; i++) {
+    if (a.profile.showcaseSlots[i] != b.profile.showcaseSlots[i]) {
+      return false;
+    }
   }
   final ta = a.todaySpecimen;
   final tb = b.todaySpecimen;

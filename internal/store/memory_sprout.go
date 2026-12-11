@@ -262,6 +262,14 @@ func (m *Memory) UpdateSproutProfile(req apitypes.SproutProfileUpdateRequest, tz
 		next.FeaturedBadge = badgeID
 	}
 
+	if req.ShowcaseSlots != nil {
+		validated, err := validateAndNormalizeShowcaseSlots(*req.ShowcaseSlots, garden.Pots, next.SinceDay)
+		if err != nil {
+			return apitypes.SproutProfile{}, err
+		}
+		next.ShowcaseSlots = validated
+	}
+
 	next.UpdatedAt = time.Now().UTC()
 	m.sproutProfile = next
 	return next, nil

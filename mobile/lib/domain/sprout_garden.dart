@@ -5,10 +5,93 @@ import 'sprout_growth.dart';
 /// 传说典藏（鎏金繁花 / 极光星兰）保底抽数。
 const int kSproutLotteryPityTarget = 15;
 
+/// 精选展示架最大槽位数（支持自由排序与单盆独立花器）。
+const int kSproutMaxShowcaseSlots = 5;
+
 const List<SproutVariety> kSproutLegendaryPool = [
   SproutVariety.golden,
   SproutVariety.aurora,
 ];
+
+/// 精选展示架上的单个自定义槽位配置（双端同步）。
+class SproutShowcaseSlot {
+  const SproutShowcaseSlot({
+    required this.day,
+    this.drawSlot = 0,
+    this.pot,
+  });
+
+  final String day;
+  final int drawSlot;
+  final SproutPot? pot;
+
+  String get identityKey => '$day#$drawSlot';
+
+  SproutShowcaseSlot copyWith({
+    String? day,
+    int? drawSlot,
+    SproutPot? pot,
+    bool clearPot = false,
+  }) {
+    return SproutShowcaseSlot(
+      day: day ?? this.day,
+      drawSlot: drawSlot ?? this.drawSlot,
+      pot: clearPot ? null : (pot ?? this.pot),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'day': day,
+        if (drawSlot > 0) 'draw_slot': drawSlot,
+        if (pot != null) 'pot': pot!.slug,
+      };
+
+  factory SproutShowcaseSlot.fromJson(Map<String, dynamic> json) {
+    final rawPot = '${json['pot'] ?? ''}'.trim();
+    final parsedSlot = _asInt(json['draw_slot']);
+    return SproutShowcaseSlot(
+      day: '${json['day'] ?? ''}'.trim(),
+      drawSlot: parsedSlot.clamp(0, kSproutMaxDailyDraws),
+      pot: rawPot.isEmpty ? null : SproutPot.fromSlug(rawPot),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SproutShowcaseSlot &&
+          other.day == day &&
+          other.drawSlot == drawSlot &&
+          other.pot == pot;
+
+  @override
+  int get hashCode => Object.hash(day, drawSlot, pot);
+}
+
+/// 精选展示架解析后的单盆展示项（含具体品种与独立花盆）。
+class SproutShowcaseEntry {
+  const SproutShowcaseEntry({
+    required this.specimen,
+    required this.variety,
+    required this.drawSlot,
+    required this.pot,
+    this.customPot,
+    this.isCustomSlot = false,
+  });
+
+  final SproutDaySpecimen specimen;
+  final SproutVariety variety;
+  final int drawSlot;
+  final SproutPot pot;
+  final SproutPot? customPot;
+  final bool isCustomSlot;
+
+  SproutShowcaseSlot toSlot() => SproutShowcaseSlot(
+        day: specimen.day,
+        drawSlot: drawSlot,
+        pot: customPot,
+      );
+}
 
 /// 温室长期汇总与树龄等级。
 class SproutGardenSummary {
@@ -66,17 +149,19 @@ class SproutGardenSummary {
   }
 }
 
-/// 服务端双端同步的装扮与起算日期配置。
+/// 服务端双端同步的装扮、展示架槽位与起算日期配置。
 class SproutProfile {
   const SproutProfile({
     this.equippedPot = SproutPot.terracotta,
     this.featuredBadge,
+    this.showcaseSlots = const [],
     this.sinceDay = '',
     this.updatedAt,
   });
 
   final SproutPot equippedPot;
   final SproutBadgeKind? featuredBadge;
+  final List<SproutShowcaseSlot> showcaseSlots;
   final String sinceDay;
   final DateTime? updatedAt;
 
@@ -84,21 +169,35 @@ class SproutProfile {
     SproutPot? equippedPot,
     SproutBadgeKind? featuredBadge,
     bool clearBadge = false,
+    List<SproutShowcaseSlot>? showcaseSlots,
     String? sinceDay,
     DateTime? updatedAt,
   }) {
     return SproutProfile(
       equippedPot: equippedPot ?? this.equippedPot,
       featuredBadge: clearBadge ? null : (featuredBadge ?? this.featuredBadge),
+      showcaseSlots: showcaseSlots ?? this.showcaseSlots,
       sinceDay: sinceDay ?? this.sinceDay,
       updatedAt: updatedAt ?? this.updatedAt,
     );
   }
 
   factory SproutProfile.fromJson(Map<String, dynamic> json) {
+    final rawSlots = json['showcase_slots'] as List?;
+    final slots = <SproutShowcaseSlot>[
+      if (rawSlots != null)
+        for (final item in rawSlots)
+          if (item is Map<String, dynamic>)
+            SproutShowcaseSlot.fromJson(item)
+          else if (item is Map)
+            SproutShowcaseSlot.fromJson(item.cast<String, dynamic>()),
+    ];
     return SproutProfile(
       equippedPot: SproutPot.fromSlug(json['equipped_pot'] as String?),
       featuredBadge: SproutBadgeKind.fromSlug(json['featured_badge'] as String?),
+      showcaseSlots: List<SproutShowcaseSlot>.unmodifiable(
+        slots.where((s) => s.day.isNotEmpty).take(kSproutMaxShowcaseSlots),
+      ),
       sinceDay: '${json['since_day'] ?? ''}'.trim(),
       updatedAt: _parseTime(json['updated_at']),
     );
@@ -759,7 +858,97 @@ class SproutGardenSnapshot {
       }
       return b.day.compareTo(a.day);
     });
-    return blooms.take(5).toList();
+    return blooms.take(kSproutMaxShowcaseSlots).toList();
+  }
+
+  /// 解析精选展示架当前生效的 0..5 个陈列位（优先使用用户自由排序与独立花器配置，未配置时回退自动精选）。
+  List<SproutShowcaseEntry> get resolvedShowcaseEntries {
+    final unlockedPots = {
+      for (final p in pots)
+        if (p.unlocked) p.pot,
+    };
+    final byDay = {for (final d in days) d.day: d};
+    if (profile.showcaseSlots.isNotEmpty) {
+      final out = <SproutShowcaseEntry>[];
+      final seen = <String>{};
+      for (final slot in profile.showcaseSlots) {
+        if (out.length >= kSproutMaxShowcaseSlots) break;
+        final spec = byDay[slot.day];
+        if (spec == null || !spec.isBloom || spec.variety == null) continue;
+        SproutVariety? pickedVariety;
+        var resolvedDrawSlot = slot.drawSlot;
+        if (slot.drawSlot > 0 && spec.draws.isNotEmpty) {
+          for (final d in spec.draws) {
+            if (d.slot == slot.drawSlot) {
+              pickedVariety = d.variety;
+              break;
+            }
+          }
+        }
+        if (pickedVariety == null) {
+          pickedVariety = spec.variety!;
+          resolvedDrawSlot = 0;
+        }
+        final key = '${spec.day}#$resolvedDrawSlot';
+        if (!seen.add(key)) continue;
+        final customPot = (slot.pot != null &&
+                (unlockedPots.isEmpty || unlockedPots.contains(slot.pot)))
+            ? slot.pot
+            : null;
+        out.add(
+          SproutShowcaseEntry(
+            specimen: spec,
+            variety: pickedVariety,
+            drawSlot: resolvedDrawSlot,
+            pot: customPot ?? profile.equippedPot,
+            customPot: customPot,
+            isCustomSlot: true,
+          ),
+        );
+      }
+      if (out.isNotEmpty) return out;
+    }
+
+    return [
+      for (final spec in showcaseSpecimens)
+        SproutShowcaseEntry(
+          specimen: spec,
+          variety: spec.variety!,
+          drawSlot: 0,
+          pot: profile.equippedPot,
+        ),
+    ];
+  }
+
+  /// 列出所有可挑选上展示架的历史开花条目（同一天多抽支持逐株挑选）。
+  List<SproutShowcaseEntry> get allBloomCandidates {
+    final out = <SproutShowcaseEntry>[];
+    for (var i = days.length - 1; i >= 0; i--) {
+      final spec = days[i];
+      if (!spec.isBloom || spec.variety == null) continue;
+      if (spec.draws.length > 1) {
+        for (final draw in spec.draws.reversed) {
+          out.add(
+            SproutShowcaseEntry(
+              specimen: spec,
+              variety: draw.variety,
+              drawSlot: draw.slot,
+              pot: profile.equippedPot,
+            ),
+          );
+        }
+      } else {
+        out.add(
+          SproutShowcaseEntry(
+            specimen: spec,
+            variety: spec.variety!,
+            drawSlot: 0,
+            pot: profile.equippedPot,
+          ),
+        );
+      }
+    }
+    return out;
   }
 
   SproutGardenSnapshot withProfile(SproutProfile next) {
@@ -1360,6 +1549,33 @@ LocalLotteryEvaluation evaluateLocalLotteryEpoch(
         : '再添 $remain 分即可解锁第 $nextSlot 抽$bonusSuffix';
   }
 
+  final unlockedPotSet = {
+    for (final p in pots)
+      if (p.unlocked) p.pot,
+  };
+  final sanitizedSlots = <SproutShowcaseSlot>[];
+  final seenSlotKeys = <String>{};
+  for (final slot in raw.profile.showcaseSlots) {
+    if (sanitizedSlots.length >= kSproutMaxShowcaseSlots) break;
+    if (slot.day.isEmpty || slot.day.compareTo(effectiveSince) < 0) continue;
+    if (!seenSlotKeys.add(slot.identityKey)) continue;
+    final pot =
+        (slot.pot != null && unlockedPotSet.contains(slot.pot)) ? slot.pot : null;
+    sanitizedSlots.add(
+      SproutShowcaseSlot(
+        day: slot.day,
+        drawSlot: slot.drawSlot,
+        pot: pot,
+      ),
+    );
+  }
+
+  final localTraits = _buildLocalTodayTraitProgress(todaySpec, currentStreak);
+  final qualifying = <SproutVariety>[
+    for (final t in localTraits)
+      if (t.qualified) t.variety,
+  ];
+
   final garden = SproutGardenSnapshot(
     today: raw.today,
     windowDays: raw.windowDays,
@@ -1378,13 +1594,16 @@ LocalLotteryEvaluation evaluateLocalLotteryEpoch(
     profile: SproutProfile(
       equippedPot: equippedPot,
       featuredBadge: featuredBadge,
+      showcaseSlots: List<SproutShowcaseSlot>.unmodifiable(sanitizedSlots),
       sinceDay: effectiveSince,
       updatedAt: raw.profile.updatedAt,
     ),
     lottery: lottery,
     todayForecast: SproutTodayForecast(
       candidateVariety: canDrawToday && remToPity <= 1 ? nextPityTarget : null,
+      qualifyingVarieties: qualifying,
       hintZh: hintZh,
+      traits: localTraits,
     ),
     days: nextDays,
     almanac: [
@@ -1418,6 +1637,92 @@ LocalLotteryEvaluation evaluateLocalLotteryEpoch(
   if (blooms >= 15) return (3, '温室主理人', 30);
   if (blooms >= 5) return (2, '新叶园丁', 15);
   return (1, '萌芽见习', 5);
+}
+
+List<SproutTraitProgress> _buildLocalTodayTraitProgress(
+  SproutDaySpecimen? today,
+  int streakDays,
+) {
+  if (today == null || today.score <= 0) return const [];
+  final traits = <SproutTraitProgress>[];
+  if (today.cacheHitRate != null && today.realUsage > 0) {
+    final rate = today.cacheHitRate!;
+    final qualified = rate >= 0.75 && today.realUsage >= 10000000;
+    final ratio = math.min(
+      (rate / 0.75).clamp(0.0, 1.0),
+      (today.realUsage / 10000000.0).clamp(0.0, 1.0),
+    );
+    traits.add(
+      SproutTraitProgress(
+        variety: SproutVariety.frost,
+        labelZh: '高缓存命中',
+        currentText: '缓存 ${(rate * 100).round()}% / 75%',
+        ratio: qualified ? 1.0 : ratio,
+        qualified: qualified,
+      ),
+    );
+  }
+  if (today.agentCount > 0) {
+    traits.add(
+      SproutTraitProgress(
+        variety: SproutVariety.twin,
+        labelZh: '多工具协同',
+        currentText: '${today.agentCount} / 2 工具',
+        ratio: (today.agentCount / 2.0).clamp(0.0, 1.0),
+        qualified: today.agentCount >= 2,
+      ),
+    );
+  }
+  if (today.machineCount > 0) {
+    traits.add(
+      SproutTraitProgress(
+        variety: SproutVariety.cloud,
+        labelZh: '多端接力',
+        currentText: '${today.machineCount} / 2 设备',
+        ratio: (today.machineCount / 2.0).clamp(0.0, 1.0),
+        qualified: today.machineCount >= 2,
+      ),
+    );
+  }
+  if (today.reasoningTokens > 0) {
+    final qualified = today.reasoningTokens >= 20000;
+    traits.add(
+      SproutTraitProgress(
+        variety: SproutVariety.amber,
+        labelZh: '深度推演',
+        currentText: '推理 ${today.reasoningTokens ~/ 1000}k / 20k',
+        ratio: (today.reasoningTokens / 20000.0).clamp(0.0, 1.0),
+        qualified: qualified,
+      ),
+    );
+  }
+  if (today.sessionCount > 0) {
+    traits.add(
+      SproutTraitProgress(
+        variety: SproutVariety.sakura,
+        labelZh: '顺滑多轮',
+        currentText: '${today.sessionCount} / 4 会话',
+        ratio: (today.sessionCount / 4.0).clamp(0.0, 1.0),
+        qualified: today.sessionCount >= 4,
+      ),
+    );
+  }
+  if (streakDays > 0) {
+    traits.add(
+      SproutTraitProgress(
+        variety: SproutVariety.wisteria,
+        labelZh: '连续活跃',
+        currentText: '连击 $streakDays / 3 天',
+        ratio: (streakDays / 3.0).clamp(0.0, 1.0),
+        qualified: streakDays >= 3,
+      ),
+    );
+  }
+  traits.sort((a, b) {
+    if (a.qualified != b.qualified) return a.qualified ? -1 : 1;
+    return b.ratio.compareTo(a.ratio);
+  });
+  return traits;
 }
 
 /// 构造演示模式下的轻芽温室（今日 620 分直接解锁 2/3 抽，可连续体验抽花仪式与 1.2× 加成）。

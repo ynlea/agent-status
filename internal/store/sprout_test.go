@@ -157,10 +157,50 @@ func TestSproutScoringMultiDrawPityAndReset(t *testing.T) {
 		t.Fatalf("expected today specimen to contain 3 draws, got %+v", todaySpec)
 	}
 
-	// 验证重置温室历史为从今日起算：旧 6 天花朵归零，今日重新变为待抽取状态（3 抽可用）。
+	// 校验精选展示架自由排序与单盆独立花器持久化及越界拦截
+	slotDay1 := afterThree.Days[len(afterThree.Days)-2].Day
+	slotDay2 := afterThree.Days[len(afterThree.Days)-1].Day
+	customSlots := []apitypes.SproutShowcaseSlot{
+		{Day: slotDay2, DrawSlot: 2, Pot: "obsidian"},
+		{Day: slotDay1, DrawSlot: 1, Pot: "wicker"},
+	}
+	savedProf, err := st.UpdateSproutProfile(apitypes.SproutProfileUpdateRequest{
+		ShowcaseSlots: &customSlots,
+	}, tz)
+	if err != nil {
+		t.Fatalf("UpdateSproutProfile showcase_slots: %v", err)
+	}
+	if len(savedProf.ShowcaseSlots) != 2 || savedProf.ShowcaseSlots[0].Pot != "obsidian" || savedProf.ShowcaseSlots[1].Pot != "wicker" {
+		t.Fatalf("unexpected saved showcase slots: %+v", savedProf.ShowcaseSlots)
+	}
+	withShowcase := st.SproutGarden(apitypes.SproutGardenQuery{Days: 14, TZOffsetMin: tz})
+	if len(withShowcase.Profile.ShowcaseSlots) != 2 ||
+		withShowcase.Profile.ShowcaseSlots[0].Day != slotDay2 ||
+		withShowcase.Profile.ShowcaseSlots[0].DrawSlot != 2 ||
+		withShowcase.Profile.ShowcaseSlots[0].Pot != "obsidian" {
+		t.Fatalf("expected persisted showcase slots in SproutGarden, got %+v", withShowcase.Profile.ShowcaseSlots)
+	}
+	if len(withShowcase.TodayForecast.Traits) == 0 {
+		t.Fatalf("expected non-empty today_forecast.traits on active day")
+	}
+
+	// 未解锁花盆与重复槽位均应拦截
+	lockedSlots := []apitypes.SproutShowcaseSlot{{Day: slotDay2, Pot: "moss_stone"}}
+	if _, err := st.UpdateSproutProfile(apitypes.SproutProfileUpdateRequest{ShowcaseSlots: &lockedSlots}, tz); !errors.Is(err, ErrSproutInvalidInput) {
+		t.Fatalf("expected ErrSproutInvalidInput for locked pot in showcase slot, got %v", err)
+	}
+	dupSlots := []apitypes.SproutShowcaseSlot{{Day: slotDay2, DrawSlot: 1}, {Day: slotDay2, DrawSlot: 1}}
+	if _, err := st.UpdateSproutProfile(apitypes.SproutProfileUpdateRequest{ShowcaseSlots: &dupSlots}, tz); !errors.Is(err, ErrSproutInvalidInput) {
+		t.Fatalf("expected ErrSproutInvalidInput for duplicate showcase slot, got %v", err)
+	}
+
+	// 验证重置温室历史为从今日起算：旧 6 天花朵归零，今日重新变为待抽取状态（3 抽可用），展示架槽位清空。
 	resetGarden, err := st.ResetSproutGarden(tz)
 	if err != nil {
 		t.Fatalf("ResetSproutGarden: %v", err)
+	}
+	if len(resetGarden.Profile.ShowcaseSlots) != 0 {
+		t.Fatalf("expected showcase_slots cleared after reset, got %+v", resetGarden.Profile.ShowcaseSlots)
 	}
 	if resetGarden.Profile.SinceDay != resetGarden.Today {
 		t.Fatalf("expected SinceDay=%s, got %s", resetGarden.Today, resetGarden.Profile.SinceDay)

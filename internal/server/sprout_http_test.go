@@ -114,14 +114,36 @@ func TestSproutHTTPFlow(t *testing.T) {
 		t.Fatalf("expected 400 drawing sprout #3 before 1200 pts, got %d", drawResp3.StatusCode)
 	}
 
-	// 4. 装备已解锁的初次破土徽章
+	// 4. 装备已解锁的初次破土徽章并保存自定义展示架排序与单盆独立花盆（2 朵已解锁 wicker）
 	resp2 := doReq(http.MethodPut, "/api/v1/sprout/profile?tz_offset_min=480", map[string]any{
 		"equipped_pot":   "terracotta",
 		"featured_badge": "first_bloom",
+		"showcase_slots": []map[string]any{
+			{"day": garden.Today, "draw_slot": 2, "pot": "wicker"},
+			{"day": garden.Today, "draw_slot": 1, "pot": "terracotta"},
+		},
 	})
 	defer resp2.Body.Close()
 	if resp2.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 updating profile, got %d", resp2.StatusCode)
+		t.Fatalf("expected 200 updating profile with showcase_slots, got %d", resp2.StatusCode)
+	}
+	var updatedProf apitypes.SproutProfile
+	if err := json.NewDecoder(resp2.Body).Decode(&updatedProf); err != nil {
+		t.Fatalf("decode updated profile: %v", err)
+	}
+	if len(updatedProf.ShowcaseSlots) != 2 || updatedProf.ShowcaseSlots[0].Pot != "wicker" || updatedProf.ShowcaseSlots[0].DrawSlot != 2 {
+		t.Fatalf("unexpected showcase_slots in response: %+v", updatedProf.ShowcaseSlots)
+	}
+
+	// 未解锁花盆放入展示架应返回 400
+	respBadSlot := doReq(http.MethodPut, "/api/v1/sprout/profile?tz_offset_min=480", map[string]any{
+		"showcase_slots": []map[string]any{
+			{"day": garden.Today, "draw_slot": 1, "pot": "astral"},
+		},
+	})
+	defer respBadSlot.Body.Close()
+	if respBadSlot.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for locked pot in showcase_slots, got %d", respBadSlot.StatusCode)
 	}
 
 	// 5. 写入当日手记与花架置顶
