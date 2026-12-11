@@ -352,23 +352,12 @@ jobs:
               --notes-file "$notes_file"
           fi
 
-      - name: Stage bundle for mirror sync
-        run: |
-          set -euo pipefail
-          cp -f "${{ steps.notes.outputs.file }}" dist/release/release-notes.md
-
-      - name: Upload full release bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-bundle
-          path: dist/release/*
-          if-no-files-found: error
-
-  sync-mirror:
+  deploy-server:
     needs: [release]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Check mirror deploy secrets
+      - name: Check remote deploy secrets
         id: cfg
         env:
           MIRROR_HOST: ${{ secrets.MIRROR_HOST }}
@@ -378,228 +367,100 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "MIRROR_HOST / MIRROR_SSH_KEY 未配置，跳过同步远程软件源。"
+            echo "MIRROR_HOST / MIRROR_SSH_KEY 未配置，跳过远端服务端更新。"
           fi
 
-      - name: Download release bundle
+      - name: Download Go server binaries
         if: steps.cfg.outputs.enabled == 'true'
         uses: actions/download-artifact@v4
         with:
-          name: release-bundle
-          path: dist/release
+          name: go-binaries
+          path: dist/go-binaries
 
-      - name: Generate latest.json
-        if: steps.cfg.outputs.enabled == 'true'
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}" python3 - <<'PY'
-          import datetime, json, os, pathlib
-          tag = os.environ["TAG"].strip()
-          notes_path = pathlib.Path("dist/release/release-notes.md")
-          notes = notes_path.read_text(encoding="utf-8").strip() if notes_path.exists() else ""
-          meta = {
-              "tag": tag,
-              "version": tag.lstrip("vV"),
-              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "notes": notes,
-          }
-          pathlib.Path("dist/release/latest.json").write_text(
-              json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
-              encoding="utf-8",
-          )
-          PY
-
-      - name: Sync release mirror and update remote server
+      - name: Update remote server binary and use GitHub Releases
         if: steps.cfg.outputs.enabled == 'true'
         env:
           MIRROR_HOST: ${{ secrets.MIRROR_HOST }}
           MIRROR_PORT: ${{ secrets.MIRROR_PORT }}
           MIRROR_USER: ${{ secrets.MIRROR_USER }}
           MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
-          MIRROR_GH_PROXY: ${{ secrets.MIRROR_GH_PROXY }}
           TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           PORT="${MIRROR_PORT:-22}"
           USER_NAME="${MIRROR_USER:-ubuntu}"
-          # 默认内置两个实测可用的免部署公共加速源，亦可通过 MIRROR_GH_PROXY 覆盖（逗号分隔）
-          PROXY_LIST="${MIRROR_GH_PROXY:-https://ghfast.top/,https://gh-proxy.com/}"
 
           mkdir -p "$HOME/.ssh"
           chmod 700 "$HOME/.ssh"
           KEY_FILE="$HOME/.ssh/mirror_deploy"
+          trap 'rm -f "$KEY_FILE"' EXIT
           printf '%s\n' "$MIRROR_SSH_KEY" > "$KEY_FILE"
           chmod 600 "$KEY_FILE"
           ssh-keyscan -p "$PORT" -H "$MIRROR_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null
-          SSH_OPTS=(-i "$KEY_FILE" -p "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=8 -o TCPKeepAlive=yes)
-          SCP_OPTS=(-i "$KEY_FILE" -P "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=8 -o TCPKeepAlive=yes)
+          SSH_OPTS=(-i "$KEY_FILE" -p "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=6 -o TCPKeepAlive=yes)
+          SCP_OPTS=(-i "$KEY_FILE" -P "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=6 -o TCPKeepAlive=yes)
 
           REMOTE_BASE="/home/${USER_NAME}/.local/share/agent-status"
-          STAGE_DIR="${REMOTE_BASE}/releases/${TAG}.staging"
 
-          # 1) 创建临时目录，仅经 SSH 直传体积不足 3KB 的真实校验清单与版本元数据（不信任第三方代理的哈希）
-          ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
-            "mkdir -p '${REMOTE_BASE}/releases' && rm -rf '${STAGE_DIR}' && mkdir -p '${STAGE_DIR}'"
-
-          scp "${SCP_OPTS[@]}" \
-            dist/release/sha256sums.txt \
-            dist/release/latest.json \
-            dist/release/release-notes.md \
-            "${USER_NAME}@${MIRROR_HOST}:${STAGE_DIR}/"
-
-          # 2) 服务器端先复用旧版本哈希一致的文件，其余通过加速源列表 4 路并发拉取并逐个校验真实 SHA-256
-          MISSING_OUT="$(ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
-            bash -s -- "$TAG" "$REMOTE_BASE" "$REPO" "$PROXY_LIST" <<'PULL_EOF'
-          set -euo pipefail
-          TAG="$1"
-          REMOTE_BASE="$2"
-          REPO="$3"
-          PROXY_LIST="$4"
-          REL_ROOT="${REMOTE_BASE}/releases"
-          STAGE_DIR="${REL_ROOT}/${TAG}.staging"
-          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
-          MISS_DIR="${STAGE_DIR}/.missing"
-          mkdir -p "$MISS_DIR"
-
-          fetch_one() {
-            local expect="$1" name="$2"
-            local dst="${STAGE_DIR}/${name}"
-            local part="${dst}.part"
-
-            # 优先从已有版本目录复用哈希完全相同的未改动产物
-            for prev in "${REL_ROOT}"/v*/"${name}"; do
-              [ -f "$prev" ] || continue
-              local cur_sum
-              cur_sum="$(sha256sum "$prev" | awk '{print $1}')"
-              if [ "$cur_sum" = "$expect" ]; then
-                cp -f "$prev" "$dst"
-                echo "[reuse] ${name}" >&2
-                return 0
-              fi
-            done
-
-            # 按加速源列表顺序拉取，最后尝试直连 GitHub；每次下载后必须与 SSH 直传的真实哈希一致
-            IFS=',' read -r -a proxies <<< "$PROXY_LIST"
-            proxies+=("")
-            for raw_p in "${proxies[@]}"; do
-              local p="${raw_p#"${raw_p%%[![:space:]]*}"}"
-              p="${p%"${p##*[![:space:]]}"}"
-              local url="${BASE_URL}/${name}"
-              if [ -n "$p" ]; then
-                p="${p%/}/"
-                url="${p}${url}"
-              fi
-              rm -f "$part"
-              echo "[try] ${name} (${p:-direct})" >&2
-              if curl -fsSL --retry 2 --connect-timeout 10 --speed-time 20 --speed-limit 51200 --max-time 180 -o "$part" "$url" 2>/dev/null; then
-                local got
-                got="$(sha256sum "$part" | awk '{print $1}')"
-                if [ "$got" = "$expect" ]; then
-                  mv -f "$part" "$dst"
-                  echo "[pull] ${name} ok" >&2
-                  return 0
-                fi
-              fi
-              rm -f "$part"
-            done
-
-            echo "[miss] ${name}" >&2
-            printf '%s\n' "$name" > "${MISS_DIR}/${name}.miss"
-            return 0
-          }
-
-          # 4 路并发拉取全部发行版产物
-          MAX_JOBS=4
-          while read -r sum fname; do
-            [ -n "${sum:-}" ] && [ -n "${fname:-}" ] || continue
-            fname="${fname#\*}"
-            while [ "$(jobs -rp | wc -l)" -ge "$MAX_JOBS" ]; do
-              sleep 0.2
-            done
-            fetch_one "$sum" "$fname" &
-          done < "${STAGE_DIR}/sha256sums.txt"
-          wait
-
-          for mf in "${MISS_DIR}"/*.miss; do
-            [ -f "$mf" ] && cat "$mf"
-          done
-          rm -rf "$MISS_DIR"
-          PULL_EOF
-          )"
-
-          # 3) 若个别文件未能通过加速源拉取，自动回退为 4 路并发无压缩直传补齐
-          if [ -n "${MISSING_OUT:-}" ]; then
-            echo "加速源未命中的文件，回退并发直传："
-            printf '%s\n' "$MISSING_OUT"
-            MAX_UP=4
-            while IFS= read -r fname; do
-              [ -n "$fname" ] || continue
-              while [ "$(jobs -rp | wc -l)" -ge "$MAX_UP" ]; do
-                sleep 0.2
-              done
-              scp "${SCP_OPTS[@]}" "dist/release/${fname}" "${USER_NAME}@${MIRROR_HOST}:${STAGE_DIR}/${fname}" &
-            done <<< "$MISSING_OUT"
-            wait
-          fi
-
-          # 4) 全量 SHA-256 校验通过后原子切换软件源目录并升级重启服务端
-          ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" bash -s -- "$TAG" "$REMOTE_BASE" <<'REMOTE_EOF'
-          set -euo pipefail
-          TAG="$1"
-          REMOTE_BASE="$2"
-          REL_ROOT="${REMOTE_BASE}/releases"
-          STAGE_DIR="${REL_ROOT}/${TAG}.staging"
-          FINAL_DIR="${REL_ROOT}/${TAG}"
-
-          (cd "$STAGE_DIR" && sha256sum -c sha256sums.txt)
-
-          rm -rf "$FINAL_DIR"
-          mv "$STAGE_DIR" "$FINAL_DIR"
-          cp -f "${FINAL_DIR}/latest.json" "${REL_ROOT}/latest.json.tmp"
-          mv -f "${REL_ROOT}/latest.json.tmp" "${REL_ROOT}/latest.json"
-
-          # 保留最近 2 个版本目录，避免磁盘堆积
-          mapfile -t OLD_DIRS < <(find "$REL_ROOT" -mindepth 1 -maxdepth 1 -type d ! -name '*.staging' -printf '%T@ %p\n' | sort -rn | awk 'NR>2 {print $2}')
-          for d in "${OLD_DIRS[@]}"; do
-            if [ "$(basename "$d")" != "$TAG" ]; then
-              rm -rf "$d"
-            fi
-          done
-          rm -rf "${REMOTE_BASE}/data/release-cache"
-
-          # 确保 server.env 指向本机软件源目录
-          ENV_FILE="${REMOTE_BASE}/config/server.env"
-          if [ -f "$ENV_FILE" ]; then
-            if grep -q '^AGENT_STATUS_RELEASE_BASE_URL=' "$ENV_FILE"; then
-              sed -i "s|^AGENT_STATUS_RELEASE_BASE_URL=.*|AGENT_STATUS_RELEASE_BASE_URL=${REL_ROOT}|" "$ENV_FILE"
-            else
-              printf '\nAGENT_STATUS_RELEASE_BASE_URL=%s\n' "$REL_ROOT" >> "$ENV_FILE"
-            fi
-          fi
-
-          # 原子更新服务端二进制并保留最近 5 份备份
-          ARCH="$(uname -m)"
+          # 1) 探测远端架构并准备目录，仅直传对应架构的服务端二进制（不再同步镜像源大产物）
+          ARCH="$(ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
+            "mkdir -p '${REMOTE_BASE}/bin' && uname -m" | tr -d '\r\n')"
           case "$ARCH" in
             x86_64|amd64) GOARCH="amd64" ;;
             aarch64|arm64) GOARCH="arm64" ;;
-            *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
+            *) echo "unsupported remote arch: $ARCH" >&2; exit 1 ;;
           esac
-          SRV_SRC="${FINAL_DIR}/agent-status-server-linux-${GOARCH}"
-          SRV_DST="${REMOTE_BASE}/bin/agent-status-server"
-          if [ -f "$SRV_SRC" ]; then
-            TS="$(date +%Y%m%d-%H%M%S)"
-            if [ -f "$SRV_DST" ]; then
-              cp -p "$SRV_DST" "${SRV_DST}.bak.${TS}"
-            fi
-            cp -f "$SRV_SRC" "${SRV_DST}.new"
-            chmod +x "${SRV_DST}.new"
-            mv -f "${SRV_DST}.new" "$SRV_DST"
-            mapfile -t OLD_BAKS < <(ls -1t "${REMOTE_BASE}"/bin/agent-status-server.bak.* 2>/dev/null | tail -n +6 || true)
-            for b in "${OLD_BAKS[@]}"; do
-              rm -f "$b"
-            done
+
+          BIN_NAME="agent-status-server-linux-${GOARCH}"
+          LOCAL_BIN="dist/go-binaries/${BIN_NAME}"
+          if [ ! -f "$LOCAL_BIN" ]; then
+            echo "missing server binary: $LOCAL_BIN" >&2
+            exit 1
           fi
+          EXPECT_SHA="$(awk -v name="$BIN_NAME" '{sub(/^\*/, "", $2); if ($2 == name) print $1}' dist/go-binaries/sha256sums.txt)"
+          if [ -z "$EXPECT_SHA" ]; then
+            echo "missing sha256 entry for $BIN_NAME" >&2
+            exit 1
+          fi
+
+          # 2) 直传单个服务端二进制并在远端校验哈希、清理旧镜像源配置后重启服务
+          timeout 120 scp "${SCP_OPTS[@]}" \
+            "$LOCAL_BIN" \
+            "${USER_NAME}@${MIRROR_HOST}:${REMOTE_BASE}/bin/agent-status-server.new"
+
+          ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" bash -s -- "$TAG" "$REMOTE_BASE" "$EXPECT_SHA" <<'REMOTE_EOF'
+          set -euo pipefail
+          TAG="$1"
+          REMOTE_BASE="$2"
+          EXPECT_SHA="$3"
+          SRV_DST="${REMOTE_BASE}/bin/agent-status-server"
+          SRV_NEW="${SRV_DST}.new"
+
+          GOT_SHA="$(sha256sum "$SRV_NEW" | awk '{print $1}')"
+          if [ "$GOT_SHA" != "$EXPECT_SHA" ]; then
+            rm -f "$SRV_NEW"
+            echo "server binary sha256 mismatch: want ${EXPECT_SHA}, got ${GOT_SHA}" >&2
+            exit 1
+          fi
+
+          # 移除旧自建镜像目录与缓存，并清除 server.env 中的自定义软件源，统一改用 GitHub Releases
+          rm -rf "${REMOTE_BASE}/releases" "${REMOTE_BASE}/data/release-cache"
+          ENV_FILE="${REMOTE_BASE}/config/server.env"
+          if [ -f "$ENV_FILE" ]; then
+            sed -i '/^AGENT_STATUS_RELEASE_BASE_URL=/d' "$ENV_FILE"
+          fi
+
+          # 原子更新服务端二进制并保留最近 5 份备份
+          TS="$(date +%Y%m%d-%H%M%S)"
+          if [ -f "$SRV_DST" ]; then
+            cp -p "$SRV_DST" "${SRV_DST}.bak.${TS}"
+          fi
+          chmod +x "$SRV_NEW"
+          mv -f "$SRV_NEW" "$SRV_DST"
+          mapfile -t OLD_BAKS < <(ls -1t "${REMOTE_BASE}"/bin/agent-status-server.bak.* 2>/dev/null | tail -n +6 || true)
+          for b in "${OLD_BAKS[@]}"; do
+            rm -f "$b"
+          done
 
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
@@ -633,6 +494,5 @@ jobs:
             exit 1
           fi
           echo ""
-          echo "remote mirror & server synced to ${TAG}"
+          echo "remote server updated to ${TAG} (GitHub Releases mode)"
           REMOTE_EOF
-          rm -f "$KEY_FILE"
