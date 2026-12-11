@@ -142,18 +142,21 @@ func (m *Memory) listSkillSourcesLocked(st *memorySkillState) []apitypes.SkillSo
 }
 
 func (m *Memory) deleteSkillMachineDataLocked(machineID string) {
-	if m.skills == nil {
+	memorySkillStatesMu.Lock()
+	st := memorySkillStates[m]
+	memorySkillStatesMu.Unlock()
+	if st == nil {
 		return
 	}
-	delete(m.skills.machineStatus, machineID)
-	for id, a := range m.skills.assignments {
+	delete(st.machineStatus, machineID)
+	for id, a := range st.assignments {
 		if a.MachineID == machineID {
-			delete(m.skills.assignments, id)
+			delete(st.assignments, id)
 		}
 	}
-	for id, rec := range m.skills.records {
+	for id, rec := range st.records {
 		if rec.MachineID == machineID {
-			delete(m.skills.records, id)
+			delete(st.records, id)
 		}
 	}
 }
