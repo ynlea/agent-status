@@ -6,12 +6,19 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      deploy_tag:
+        description: "仅重新部署已有 Release 版本的远端服务端（例如 v0.9.10）"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build-go:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -70,6 +77,7 @@ jobs:
           if-no-files-found: error
 
   build-flutter-android:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -140,6 +148,7 @@ jobs:
           if-no-files-found: error
 
   build-flutter-windows:
+    if: github.event_name == 'push'
     needs: [build-go]
     runs-on: windows-latest
     defaults:
@@ -233,6 +242,7 @@ jobs:
           if-no-files-found: error
 
   release:
+    if: github.event_name == 'push'
     needs: [build-go, build-flutter-android, build-flutter-windows]
     runs-on: ubuntu-latest
     steps:
@@ -354,8 +364,9 @@ jobs:
 
   deploy-server:
     needs: [release]
+    if: ${{ always() && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
       - name: Check remote deploy secrets
         id: cfg
@@ -370,12 +381,28 @@ jobs:
             echo "MIRROR_HOST / MIRROR_SSH_KEY 未配置，跳过远端服务端更新。"
           fi
 
-      - name: Download Go server binaries
-        if: steps.cfg.outputs.enabled == 'true'
+      - name: Download Go server binaries (from current run)
+        if: steps.cfg.outputs.enabled == 'true' && github.event_name == 'push'
         uses: actions/download-artifact@v4
         with:
           name: go-binaries
           path: dist/go-binaries
+
+      - name: Download Go server binaries (from GitHub Release)
+        if: steps.cfg.outputs.enabled == 'true' && github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_TAG: ${{ inputs.deploy_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/go-binaries
+          gh release download "$DEPLOY_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'agent-status-server-linux-*' \
+            --pattern 'sha256sums.txt' \
+            --dir dist/go-binaries \
+            --clobber
+          ls -la dist/go-binaries
 
       - name: Update remote server binary and use GitHub Releases
         if: steps.cfg.outputs.enabled == 'true'
@@ -384,11 +411,14 @@ jobs:
           MIRROR_PORT: ${{ secrets.MIRROR_PORT }}
           MIRROR_USER: ${{ secrets.MIRROR_USER }}
           MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
-          TAG: ${{ github.ref_name }}
+          MIRROR_GH_PROXY: ${{ secrets.MIRROR_GH_PROXY }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy_tag || github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           PORT="${MIRROR_PORT:-22}"
           USER_NAME="${MIRROR_USER:-ubuntu}"
+          PROXY_LIST="${MIRROR_GH_PROXY:-https://ghfast.top/,https://gh-proxy.com/}"
 
           mkdir -p "$HOME/.ssh"
           chmod 700 "$HOME/.ssh"
@@ -397,14 +427,16 @@ jobs:
           printf '%s\n' "$MIRROR_SSH_KEY" > "$KEY_FILE"
           chmod 600 "$KEY_FILE"
           ssh-keyscan -p "$PORT" -H "$MIRROR_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null
-          SSH_OPTS=(-i "$KEY_FILE" -p "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=6 -o TCPKeepAlive=yes)
-          SCP_OPTS=(-i "$KEY_FILE" -P "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=6 -o TCPKeepAlive=yes)
+          SSH_OPTS=(-i "$KEY_FILE" -p "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=8 -o TCPKeepAlive=yes)
+          SCP_OPTS=(-i "$KEY_FILE" -P "$PORT" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=8 -o TCPKeepAlive=yes)
 
           REMOTE_BASE="/home/${USER_NAME}/.local/share/agent-status"
 
-          # 1) 探测远端架构并准备目录，仅直传对应架构的服务端二进制（不再同步镜像源大产物）
-          ARCH="$(ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
-            "mkdir -p '${REMOTE_BASE}/bin' && uname -m" | tr -d '\r\n')"
+          # 1) 探测远端架构与 rsync 能力
+          PROBE="$(ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
+            "mkdir -p '${REMOTE_BASE}/bin' && printf '%s %s\n' \"\$(uname -m)\" \"\$(command -v rsync >/dev/null 2>&1 && echo yes || echo no)\"" | tr -d '\r')"
+          ARCH="$(printf '%s' "$PROBE" | awk '{print $1}')"
+          HAS_RSYNC="$(printf '%s' "$PROBE" | awk '{print $2}')"
           case "$ARCH" in
             x86_64|amd64) GOARCH="amd64" ;;
             aarch64|arm64) GOARCH="arm64" ;;
@@ -422,12 +454,92 @@ jobs:
             echo "missing sha256 entry for $BIN_NAME" >&2
             exit 1
           fi
+          echo "target=${TAG} bin=${BIN_NAME} arch=${GOARCH} rsync=${HAS_RSYNC}"
 
-          # 2) 直传单个服务端二进制并在远端校验哈希、清理旧镜像源配置后重启服务
-          timeout 120 scp "${SCP_OPTS[@]}" \
-            "$LOCAL_BIN" \
-            "${USER_NAME}@${MIRROR_HOST}:${REMOTE_BASE}/bin/agent-status-server.new"
+          # 2) 优先由远端经加速源/直连快速拉取单个服务端二进制并校验真实 SHA-256
+          PULLED=0
+          if ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
+            bash -s -- "$TAG" "$REMOTE_BASE" "$REPO" "$BIN_NAME" "$EXPECT_SHA" "$PROXY_LIST" <<'PULL_EOF'
+          set -euo pipefail
+          TAG="$1"
+          REMOTE_BASE="$2"
+          REPO="$3"
+          BIN_NAME="$4"
+          EXPECT_SHA="$5"
+          PROXY_LIST="$6"
+          SRV_NEW="${REMOTE_BASE}/bin/agent-status-server.new"
+          PART="${SRV_NEW}.part"
+          RAW_URL="https://github.com/${REPO}/releases/download/${TAG}/${BIN_NAME}"
 
+          IFS=',' read -r -a proxies <<< "$PROXY_LIST"
+          proxies+=("")
+          for raw_p in "${proxies[@]}"; do
+            p="${raw_p#"${raw_p%%[![:space:]]*}"}"
+            p="${p%"${p##*[![:space:]]}"}"
+            url="$RAW_URL"
+            if [ -n "$p" ]; then
+              p="${p%/}/"
+              url="${p}${RAW_URL}"
+            fi
+            rm -f "$PART"
+            echo "[pull] trying ${p:-direct} ..."
+            if curl -fsSL --retry 1 --connect-timeout 10 --speed-time 15 --speed-limit 51200 --max-time 90 -o "$PART" "$url"; then
+              got="$(sha256sum "$PART" | awk '{print $1}')"
+              if [ "$got" = "$EXPECT_SHA" ]; then
+                mv -f "$PART" "$SRV_NEW"
+                echo "[pull] ok via ${p:-direct}"
+                exit 0
+              fi
+              echo "[pull] sha256 mismatch via ${p:-direct}: got ${got}" >&2
+            fi
+            rm -f "$PART"
+          done
+          exit 1
+          PULL_EOF
+          then
+            PULLED=1
+          fi
+
+          # 3) 若远端拉取全部未命中，则回退为 gzip 压缩 + 可断点续传推送（体积缩减约 65%，最多重试 3 次）
+          if [ "$PULLED" -ne 1 ]; then
+            echo "[fallback] remote pull failed; compressing binary for SSH upload ..."
+            GZ_BIN="${LOCAL_BIN}.gz"
+            gzip -6 -c "$LOCAL_BIN" > "$GZ_BIN"
+            ls -lh "$LOCAL_BIN" "$GZ_BIN"
+
+            UPLOAD_OK=0
+            printf -v RSYNC_SSH_CMD '%q ' ssh "${SSH_OPTS[@]}"
+            for attempt in 1 2 3; do
+              echo "[upload] attempt ${attempt}/3 (rsync=${HAS_RSYNC}) ..."
+              if [ "$HAS_RSYNC" = "yes" ]; then
+                if timeout 180 rsync -a --partial --inplace --timeout=60 \
+                  -e "$RSYNC_SSH_CMD" \
+                  "$GZ_BIN" \
+                  "${USER_NAME}@${MIRROR_HOST}:${REMOTE_BASE}/bin/agent-status-server.new.gz"; then
+                  UPLOAD_OK=1
+                  break
+                fi
+              else
+                if timeout 180 scp "${SCP_OPTS[@]}" \
+                  "$GZ_BIN" \
+                  "${USER_NAME}@${MIRROR_HOST}:${REMOTE_BASE}/bin/agent-status-server.new.gz"; then
+                  UPLOAD_OK=1
+                  break
+                fi
+              fi
+              sleep 3
+            done
+            rm -f "$GZ_BIN"
+            if [ "$UPLOAD_OK" -ne 1 ]; then
+              echo "failed to upload compressed server binary after 3 attempts" >&2
+              exit 1
+            fi
+
+            ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
+              "set -euo pipefail; gzip -dc '${REMOTE_BASE}/bin/agent-status-server.new.gz' > '${REMOTE_BASE}/bin/agent-status-server.new' && rm -f '${REMOTE_BASE}/bin/agent-status-server.new.gz'"
+          fi
+
+          # 4) 远端二次校验哈希、清理旧镜像源目录与环境变量后原子替换并重启服务
           ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" bash -s -- "$TAG" "$REMOTE_BASE" "$EXPECT_SHA" <<'REMOTE_EOF'
           set -euo pipefail
           TAG="$1"
