@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../ui/widgets/common/global_notice.dart';
+import '../api/local_skill_fetcher.dart';
+import '../api/local_skill_market.dart';
 import '../api/rest_client.dart';
 import '../api/skill_api.dart';
 import '../api/skill_file_reader.dart';
@@ -342,6 +344,39 @@ class SkillRepository extends StateNotifier<SkillState> {
   @visibleForTesting
   RestClient createRestClient(String baseUrl, String apiKey) =>
       RestClient(baseUrl: baseUrl, apiKey: apiKey);
+
+  /// 供测试覆写本机市场搜索能力与行为。
+  @visibleForTesting
+  bool get canUseLocalSkillMarket => supportsLocalSkillMarket;
+
+  @visibleForTesting
+  Future<SkillSearchResponse> runLocalSkillMarketSearch({
+    required String query,
+    required String source,
+    required bool enableSkillsSh,
+    required bool enableClawHub,
+  }) =>
+      discoverSkillsLocally(
+        query: query,
+        source: source,
+        enableSkillsSh: enableSkillsSh,
+        enableClawHub: enableClawHub,
+      );
+
+  /// 供测试覆写本机技能拉取能力与行为。
+  @visibleForTesting
+  bool get canUseLocalSkillFetch => supportsLocalSkillFetch;
+
+  @visibleForTesting
+  Future<LocalSkillFetchOutcome> runLocalSkillFetch(SkillFetchRequest req) =>
+      fetchSkillLocallyForUpload(
+        sourceInput: req.sourceInput,
+        ref: req.ref,
+        subpath: req.subpath,
+        maxCompressedBytes: state.settings.maxBundleCompressedBytes,
+        maxUncompressedBytes: state.settings.maxBundleUncompressedBytes,
+        maxFileCount: state.settings.maxBundleFileCount,
+      );
 
   @override
   void dispose() {
@@ -1816,7 +1851,18 @@ class SkillRepository extends StateNotifier<SkillState> {
     }
     final client = _client();
     if (client == null) return null;
-    state = state.copyWith(busyHint: '正在拉取并执行静态安全审计...', clearError: true);
+
+    final useLocalAppFetch = req.fetcherMachineId.trim().isEmpty &&
+        req.sourceId.trim().isEmpty &&
+        req.preferLocalFetch &&
+        canUseLocalSkillFetch;
+
+    state = state.copyWith(
+      busyHint: useLocalAppFetch
+          ? '正在本机拉取并上传服务端审计...'
+          : '正在拉取并执行静态安全审计...',
+      clearError: true,
+    );
     try {
       final SkillFetchPreviewResponse preview;
       if (req.fetcherMachineId.trim().isNotEmpty) {
@@ -1829,6 +1875,8 @@ class SkillRepository extends StateNotifier<SkillState> {
           uploadBundle: true,
         );
         preview = remote.preview;
+      } else if (useLocalAppFetch) {
+        preview = await _previewFetchViaLocalAppWithFallback(client, req);
       } else {
         preview = await client.fetchSkillPreview(req);
       }
@@ -1839,6 +1887,78 @@ class SkillRepository extends StateNotifier<SkillState> {
       if (!mounted) return null;
       state = state.copyWith(clearBusyHint: true, error: _friendlyError(e));
       return null;
+    }
+  }
+
+  /// 桌面端优先通过本机网络/代理下载或浅克隆远端技能并打包上传服务端完成权威静态审计；
+  /// 本机无 git 或网络不通时自动平滑回退到服务端拉取。
+  Future<SkillFetchPreviewResponse> _previewFetchViaLocalAppWithFallback(
+    RestClient client,
+    SkillFetchRequest req,
+  ) async {
+    try {
+      final outcome = await runLocalSkillFetch(req);
+      final baseOrigin = outcome.origin;
+      final resolvedOrigin = SkillOrigin(
+        kind: baseOrigin.kind.isNotEmpty
+            ? baseOrigin.kind
+            : (req.marketName.isNotEmpty
+                ? kSkillSourceKindMarket
+                : kSkillSourceKindArchive),
+        rawInput: baseOrigin.rawInput.isNotEmpty
+            ? baseOrigin.rawInput
+            : req.sourceInput,
+        sourceId: baseOrigin.sourceId,
+        repoUrl: baseOrigin.repoUrl,
+        owner: baseOrigin.owner,
+        repo: baseOrigin.repo,
+        ref: baseOrigin.ref,
+        subpath: baseOrigin.subpath,
+        commitSha: baseOrigin.commitSha,
+        marketName: baseOrigin.marketName.isNotEmpty
+            ? baseOrigin.marketName
+            : req.marketName,
+        marketSlug: baseOrigin.marketSlug.isNotEmpty
+            ? baseOrigin.marketSlug
+            : req.marketSlug,
+        fetcherMachineId: baseOrigin.fetcherMachineId,
+      );
+
+      if (outcome.hasMultipleCandidates) {
+        return SkillFetchPreviewResponse(
+          ok: true,
+          origin: resolvedOrigin,
+          availablePaths: outcome.availablePaths,
+          warnings: outcome.warnings,
+        );
+      }
+      if (!outcome.hasArchive) {
+        throw const LocalSkillFetchException(
+          '本机拉取未生成有效技能归档',
+          fallbackToServer: true,
+        );
+      }
+
+      if (mounted) {
+        state = state.copyWith(busyHint: '正在上传归档并由服务端执行安全审计...');
+      }
+      final uploaded = await client.uploadSkillBundle(
+        outcome.archiveBytes!,
+        contentType: outcome.contentType,
+      );
+      return uploaded.toPreviewResponse(
+        rawInput: req.sourceInput,
+        originOverride: resolvedOrigin,
+        fallbackSlugHint: outcome.suggestedSlugHint.isNotEmpty
+            ? outcome.suggestedSlugHint
+            : req.marketSlug,
+      );
+    } on LocalSkillFetchException catch (e) {
+      if (!e.fallbackToServer) rethrow;
+      if (mounted) {
+        state = state.copyWith(busyHint: '本机拉取失败，正在改由服务端拉取...');
+      }
+      return client.fetchSkillPreview(req);
     }
   }
 
@@ -2226,7 +2346,40 @@ class SkillRepository extends StateNotifier<SkillState> {
     if (client == null) return null;
     state = state.copyWith(discoverLoading: true, clearError: true);
     try {
-      final resp = await client.discoverSkills(query: query, source: source);
+      SkillSearchResponse? resp;
+      SkillSearchResponse? failedLocalResp;
+
+      // 桌面端优先通过本机网络/系统代理直连公开技能市场，失败或全部数据源受限时再回退服务端。
+      if (canUseLocalSkillMarket) {
+        try {
+          final localResp = await runLocalSkillMarketSearch(
+            query: query,
+            source: source,
+            enableSkillsSh: state.settings.enableSkillsSh,
+            enableClawHub: state.settings.enableClawHub,
+          );
+          if (localResp.items.isNotEmpty || localResp.warnings.isEmpty) {
+            resp = localResp;
+          } else {
+            failedLocalResp = localResp;
+          }
+        } catch (_) {
+          // 本机直连异常时平滑回退中心服务端搜索
+        }
+      }
+
+      if (resp == null) {
+        try {
+          resp = await client.discoverSkills(query: query, source: source);
+        } catch (serverErr) {
+          if (failedLocalResp != null) {
+            resp = failedLocalResp;
+          } else {
+            rethrow;
+          }
+        }
+      }
+
       if (!mounted) return null;
       state = state.copyWith(
         discoverResponse: resp,

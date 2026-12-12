@@ -1,7 +1,7 @@
 {
   "theme": "qingya-sprout",
-  "version": "3.0.0",
-  "style": "Refined botanical museum watercolor with fine colored-ink linework, translucent petals, and ceramic/glass/brass material luster (512px plants & pots, 3-layer true-planting front-rim splits).",
+  "version": "4.0.0",
+  "style": "Refined botanical museum watercolor with fine colored-ink linework, translucent petals, and ceramic/glass/brass material luster (512px plants/pots/props, 3-layer true-planting front-rim splits, 1440x960 4-phase full-room conservatory backdrops, layered furniture, living decor & parchment UI skins).",
   "assets": {
     "stages": [
       "stage_seed.png",
@@ -21,7 +21,27 @@
       "bloom_lotus.png",
       "bloom_wisteria.png",
       "bloom_golden.png",
-      "bloom_aurora.png"
+      "bloom_aurora.png",
+      "bloom_cn_yingchun.png",
+      "bloom_cn_peach.png",
+      "bloom_cn_gardenia.png",
+      "bloom_cn_chinarose.png",
+      "bloom_cn_apricot.png",
+      "bloom_cn_begonia.png",
+      "bloom_cn_azalea.png",
+      "bloom_cn_pomegranate.png",
+      "bloom_cn_osmanthus.png",
+      "bloom_cn_narcissus.png",
+      "bloom_cn_orchid.png",
+      "bloom_cn_chrysanthemum.png",
+      "bloom_cn_red_lotus.png",
+      "bloom_cn_camellia.png",
+      "bloom_cn_magnolia.png",
+      "bloom_cn_hibiscus.png",
+      "bloom_cn_wintersweet.png",
+      "bloom_cn_plum.png",
+      "bloom_cn_peony.png",
+      "bloom_cn_qionghua.png"
     ],
     "pots": [
       "pot_terracotta.png",
@@ -31,7 +51,12 @@
       "pot_celadon.png",
       "pot_glass.png",
       "pot_astral.png",
-      "pot_moss_stone.png"
+      "pot_moss_stone.png",
+      "pot_cn_zisha.png",
+      "pot_cn_geyao.png",
+      "pot_cn_junyao.png",
+      "pot_cn_tihong.png",
+      "pot_cn_cloisonne.png"
     ],
     "potFrontRims": [
       "pot_terracotta_front.png",
@@ -41,7 +66,12 @@
       "pot_celadon_front.png",
       "pot_glass_front.png",
       "pot_astral_front.png",
-      "pot_moss_stone_front.png"
+      "pot_moss_stone_front.png",
+      "pot_cn_zisha_front.png",
+      "pot_cn_geyao_front.png",
+      "pot_cn_junyao_front.png",
+      "pot_cn_tihong_front.png",
+      "pot_cn_cloisonne_front.png"
     ],
     "badges": [
       "badge_first_bloom.png",
@@ -51,13 +81,69 @@
       "badge_cache_master.png",
       "badge_multi_device.png",
       "badge_multi_agent.png",
-      "badge_record_breaker.png"
+      "badge_record_breaker.png",
+      "badge_cn_gentlemen.png",
+      "badge_cn_yutang.png",
+      "badge_cn_top_ten.png",
+      "badge_cn_twelve_gods.png",
+      "badge_cn_full_almanac.png"
     ],
     "props": [
       "prop_greenhouse.png",
       "prop_almanac.png",
       "prop_harvest_seal.png",
-      "prop_mystery_seed.png"
+      "prop_mystery_seed.png",
+      "prop_watering_can.png",
+      "prop_wind_chime.png",
+      "prop_pot_rack.png",
+      "prop_calendar_board.png",
+      "prop_sun_dial.png",
+      "prop_photo_card.png",
+      "prop_brass_lantern.png",
+      "prop_seed_jar.png",
+      "prop_wooden_sign.png",
+      "prop_quest_scroll.png",
+      "prop_wish_ticket.png"
+    ],
+    "sceneBackdrops": [
+      "scene_bg_morning.png",
+      "scene_bg_day.png",
+      "scene_bg_dusk.png",
+      "scene_bg_night.png"
+    ],
+    "gachaBanners": [
+      "banner_pool_all.png",
+      "banner_pool_classic.png",
+      "banner_pool_cn.png"
+    ],
+    "sceneFurniture": [
+      "scene_potting_table.png",
+      "scene_display_shelf.png",
+      "scene_side_shelf_left.png",
+      "scene_side_shelf_right.png",
+      "scene_hanging_vines.png"
+    ],
+    "sceneDecor": [
+      "deco_woven_rug.png",
+      "deco_sleeping_cat.png",
+      "deco_cat_basket_empty.png",
+      "deco_cat_walk_1.png",
+      "deco_cat_walk_2.png",
+      "deco_cat_walk_3.png",
+      "deco_cat_walk_4.png",
+      "deco_cat_walk_5.png",
+      "deco_cat_walk_6.png",
+      "deco_cat_sit.png",
+      "deco_tool_basket.png",
+      "deco_hanging_terrarium.png",
+      "deco_tea_set.png"
+    ],
+    "uiSkins": [
+      "ui_journal_spread.png",
+      "ui_parchment_panel.png",
+      "ui_whisper_bubble.png",
+      "ui_hud_ribbon.png",
+      "ui_ceremony_altar.png"
     ],
     "critters": [
       "critter_butterfly.png",

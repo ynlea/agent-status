@@ -202,7 +202,9 @@ class _QingyaGreenhouseWindowStageState
   SproutCritterKind _resolveCritter(GreenhouseSkyPhase phase) {
     if (phase == GreenhouseSkyPhase.night ||
         widget.variety == SproutVariety.moonlight ||
-        widget.variety == SproutVariety.aurora) {
+        widget.variety == SproutVariety.aurora ||
+        widget.variety == SproutVariety.cnWintersweet ||
+        widget.variety == SproutVariety.cnQionghua) {
       return SproutCritterKind.firefly;
     }
     if (widget.stage == SproutStage.seed ||
@@ -214,12 +216,26 @@ class _QingyaGreenhouseWindowStageState
       SproutVariety.sakura ||
       SproutVariety.wisteria ||
       SproutVariety.twin ||
-      SproutVariety.lotus =>
+      SproutVariety.lotus ||
+      SproutVariety.cnPeach ||
+      SproutVariety.cnApricot ||
+      SproutVariety.cnBegonia ||
+      SproutVariety.cnRedLotus ||
+      SproutVariety.cnHibiscus ||
+      SproutVariety.cnPeony ||
+      SproutVariety.cnPlum ||
+      SproutVariety.cnMagnolia =>
         SproutCritterKind.butterfly,
       SproutVariety.sunny ||
       SproutVariety.golden ||
       SproutVariety.amber ||
-      SproutVariety.dew =>
+      SproutVariety.dew ||
+      SproutVariety.cnYingchun ||
+      SproutVariety.cnOsmanthus ||
+      SproutVariety.cnChrysanthemum ||
+      SproutVariety.cnPomegranate ||
+      SproutVariety.cnChinarose ||
+      SproutVariety.cnAzalea =>
         SproutCritterKind.bee,
       SproutVariety.frost || SproutVariety.cloud => SproutCritterKind.butterfly,
       _ => SproutCritterKind.butterfly,
@@ -231,8 +247,31 @@ class _QingyaGreenhouseWindowStageState
       return switch (widget.variety!) {
         SproutVariety.sakura ||
         SproutVariety.twin ||
-        SproutVariety.lotus =>
+        SproutVariety.lotus ||
+        SproutVariety.cnPeach ||
+        SproutVariety.cnBegonia ||
+        SproutVariety.cnHibiscus ||
+        SproutVariety.cnRedLotus =>
           const Color(0xFFF6B8C8),
+        SproutVariety.cnChinarose ||
+        SproutVariety.cnAzalea ||
+        SproutVariety.cnPomegranate ||
+        SproutVariety.cnCamellia ||
+        SproutVariety.cnPlum ||
+        SproutVariety.cnPeony =>
+          const Color(0xFFF08A95),
+        SproutVariety.cnGardenia ||
+        SproutVariety.cnApricot ||
+        SproutVariety.cnNarcissus ||
+        SproutVariety.cnMagnolia ||
+        SproutVariety.cnQionghua =>
+          const Color(0xFFFAF3E0),
+        SproutVariety.cnOrchid => const Color(0xFFA7DFC6),
+        SproutVariety.cnYingchun ||
+        SproutVariety.cnOsmanthus ||
+        SproutVariety.cnChrysanthemum ||
+        SproutVariety.cnWintersweet =>
+          const Color(0xFFF7CE68),
         SproutVariety.wisteria => const Color(0xFFD8B4FE),
         SproutVariety.frost || SproutVariety.cloud => const Color(0xFFBAE6FD),
         SproutVariety.moonlight => const Color(0xFFBFDBFE),
@@ -472,8 +511,19 @@ class _QingyaGreenhouseWindowStageState
                                     SproutVariety.sakura ||
                                 widget.variety == SproutVariety.wisteria ||
                                 widget.variety == SproutVariety.twin ||
-                                widget.variety == SproutVariety.lotus,
-                            isFrost: widget.variety == SproutVariety.frost,
+                                widget.variety == SproutVariety.lotus ||
+                                widget.variety == SproutVariety.cnPeach ||
+                                widget.variety == SproutVariety.cnApricot ||
+                                widget.variety == SproutVariety.cnBegonia ||
+                                widget.variety == SproutVariety.cnRedLotus ||
+                                widget.variety == SproutVariety.cnCamellia ||
+                                widget.variety == SproutVariety.cnMagnolia ||
+                                widget.variety == SproutVariety.cnHibiscus ||
+                                widget.variety == SproutVariety.cnPlum ||
+                                widget.variety == SproutVariety.cnPeony ||
+                                widget.variety == SproutVariety.cnQionghua,
+                            isFrost: widget.variety == SproutVariety.frost ||
+                                widget.variety == SproutVariety.cnWintersweet,
                             active: widget.mood != SproutMood.offline,
                           ),
                         ),

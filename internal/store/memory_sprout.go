@@ -100,6 +100,8 @@ func (m *Memory) SproutGarden(q apitypes.SproutGardenQuery) apitypes.SproutGarde
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	now := time.Now().UTC()
+	todayStr, _ := localTodayStr(now, q.TZOffsetMin)
 	rawByDay := m.loadSproutDailyRawLocked(q.TZOffsetMin, m.sproutProfile.SinceDay)
 	notesCopy := make(map[string]apitypes.SproutDayNote, len(m.sproutNotes))
 	for k, v := range m.sproutNotes {
@@ -109,86 +111,254 @@ func (m *Memory) SproutGarden(q apitypes.SproutGardenQuery) apitypes.SproutGarde
 	for k, v := range m.sproutDraws {
 		drawsCopy[k] = append([]apitypes.SproutDayDraw(nil), v...)
 	}
-	return evaluateSproutGarden(time.Now().UTC(), q, rawByDay, m.sproutProfile, notesCopy, drawsCopy).Garden
+	claimedCopy := make(map[string]string)
+	if dayMap := m.sproutClaimedQuests[todayStr]; dayMap != nil {
+		for k, v := range dayMap {
+			claimedCopy[k] = v
+		}
+	}
+	return evaluateSproutGardenWithQuests(now, q, rawByDay, m.sproutProfile, notesCopy, drawsCopy, claimedCopy).Garden
 }
 
-// DrawTodaySprout 在内存中执行当日抽花（每日最多 3 抽与 15 抽保底）。
+// DrawTodaySprout 兼容单抽入口（委托给 DrawSproutBatch）。
 func (m *Memory) DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResult, error) {
+	return m.DrawSproutBatch(tzOffsetMin, 1, "")
+}
+
+// DrawSproutBatch 在内存中支持单抽与五连抽，支持每日成长免费抽次 + 持久花种券。
+func (m *Memory) DrawSproutBatch(tzOffsetMin int, count int, pool string) (apitypes.SproutDrawResult, error) {
+	if count <= 0 {
+		count = 1
+	}
+	if count > 10 {
+		return apitypes.SproutDrawResult{}, fmt.Errorf("%w: draw count %d exceeds max 10", ErrSproutInvalidInput, count)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := time.Now().UTC()
+	todayStr, _ := localTodayStr(now, tzOffsetMin)
+	activePool := normalizeSproutDrawPool(m.sproutProfile.DrawPool)
+	if strings.TrimSpace(pool) != "" {
+		if !isValidSproutDrawPool(pool) {
+			return apitypes.SproutDrawResult{}, fmt.Errorf("%w: unknown draw_pool %q", ErrSproutInvalidInput, pool)
+		}
+		activePool = normalizeSproutDrawPool(pool)
+		m.sproutProfile.DrawPool = activePool
+	}
+	rawByDay := m.loadSproutDailyRawLocked(tzOffsetMin, m.sproutProfile.SinceDay)
+	claimedToday := m.sproutClaimedQuests[todayStr]
+	ev := evaluateSproutGardenWithQuests(
+		now,
+		apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin},
+		rawByDay,
+		m.sproutProfile,
+		m.sproutNotes,
+		m.sproutDraws,
+		claimedToday,
+	)
+	for _, settled := range ev.AutoSettledDraws {
+		m.sproutDraws[settled.Day] = append(m.sproutDraws[settled.Day], settled)
+	}
+	avail := ev.Garden.Lottery.AvailableDraws
+	if avail < count {
+		if count == 1 && ev.Garden.Lottery.TicketBalance == 0 {
+			if ev.Garden.Lottery.TodayDrawsUsed >= apitypes.SproutMaxDailyDraws {
+				return apitypes.SproutDrawResult{}, fmt.Errorf(
+					"%w: today's daily draw limit (%d) has been reached and ticket balance is 0",
+					ErrSproutInvalidInput,
+					apitypes.SproutMaxDailyDraws,
+				)
+			}
+			nextSlot := ev.Garden.Lottery.TodayDrawsUsed + 1
+			needScore := sproutThresholdForSlot(nextSlot)
+			return apitypes.SproutDrawResult{}, fmt.Errorf(
+				"%w: today's growth score (%d) has not reached %d for draw #%d yet",
+				ErrSproutInvalidInput,
+				ev.TodayScore,
+				needScore,
+				nextSlot,
+			)
+		}
+		return apitypes.SproutDrawResult{}, fmt.Errorf(
+			"%w: need %d draws but only %d available",
+			ErrSproutInvalidInput,
+			count,
+			avail,
+		)
+	}
+
+	freeUsed := minInt(count, ev.Garden.Lottery.TodayDrawsRemaining)
+	ticketsToSpend := count - freeUsed
+	newBalance := m.sproutProfile.TicketBalance - ticketsToSpend
+	if newBalance < 0 {
+		newBalance = 0
+	}
+
+	pityCur := ev.PityBeforeNext
+	unlockedCur := make(map[string]bool, len(ev.UnlockedBeforeNext))
+	for k, v := range ev.UnlockedBeforeNext {
+		unlockedCur[k] = v
+	}
+	recentCur := append([]string(nil), ev.RecentBeforeNext...)
+	sameDayCur := append([]string(nil), ev.SameDayBeforeNext...)
+	maxSlotToday := 0
+	for _, d := range m.sproutDraws[todayStr] {
+		if d.Slot > maxSlotToday {
+			maxSlotToday = d.Slot
+		}
+	}
+
+	batchItems := make([]apitypes.SproutDrawItem, 0, count)
+	allCommonSoFar := true
+	for i := 0; i < count; i++ {
+		slot := maxSlotToday + i + 1
+		seed := cryptoRandSeed()
+		variety, isPity := drawSproutVarietyInPool(
+			seed,
+			pityCur,
+			unlockedCur,
+			recentCur,
+			sameDayCur,
+			ev.TodayAffinity,
+			slot,
+			activePool,
+		)
+		if count >= 5 && i == count-1 && allCommonSoFar && sproutVarietyRarityRank(variety) == 0 {
+			variety = upgradeGuaranteedUncommonOrRare(seed, activePool)
+		}
+		if sproutVarietyRarityRank(variety) > 0 {
+			allCommonSoFar = false
+		}
+		isNew := !unlockedCur[variety]
+		unlockedCur[variety] = true
+		if isLegendarySproutVariety(variety) {
+			pityCur = 0
+		} else {
+			pityCur++
+		}
+		recentCur = append(recentCur, variety)
+		if len(recentCur) > 2 {
+			recentCur = recentCur[len(recentCur)-2:]
+		}
+		sameDayCur = append(sameDayCur, variety)
+
+		m.sproutDraws[todayStr] = append(m.sproutDraws[todayStr], apitypes.SproutDayDraw{
+			Day:       todayStr,
+			Slot:      slot,
+			Variety:   variety,
+			IsPity:    isPity,
+			DrawnAt:   now.Add(time.Duration(i) * time.Millisecond).Format(time.RFC3339),
+			UpdatedAt: now,
+		})
+		batchItems = append(batchItems, apitypes.SproutDrawItem{
+			Day:             todayStr,
+			DrawSlot:        slot,
+			BonusMultiplier: sproutDrawBonusMultiplier(slot),
+			Variety:         variety,
+			IsNewVariety:    isNew,
+			IsPity:          isPity,
+		})
+	}
+	m.sproutProfile.TicketBalance = newBalance
+	m.sproutProfile.UpdatedAt = now
+
+	finalEv := evaluateSproutGardenWithQuests(
+		now,
+		apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin},
+		rawByDay,
+		m.sproutProfile,
+		m.sproutNotes,
+		m.sproutDraws,
+		claimedToday,
+	)
+	headline := batchItems[0]
+	for _, it := range batchItems[1:] {
+		if sproutVarietyRarityRank(it.Variety) > sproutVarietyRarityRank(headline.Variety) ||
+			(it.IsPity && !headline.IsPity) {
+			headline = it
+		}
+	}
+	return apitypes.SproutDrawResult{
+		Day:                todayStr,
+		Count:              count,
+		DrawSlot:           headline.DrawSlot,
+		BonusMultiplier:    headline.BonusMultiplier,
+		DrawsUsedToday:     finalEv.Garden.Lottery.TodayDrawsUsed,
+		DrawsUnlockedToday: finalEv.Garden.Lottery.TodayDrawsUnlocked,
+		MaxDrawsPerDay:     apitypes.SproutMaxDailyDraws,
+		TicketBalance:      newBalance,
+		Variety:            headline.Variety,
+		IsNewVariety:       headline.IsNewVariety,
+		IsPity:             headline.IsPity,
+		PityCount:          finalEv.Garden.Lottery.PityCount,
+		PityTarget:         finalEv.Garden.Lottery.PityTarget,
+		Draws:              batchItems,
+		Garden:             finalEv.Garden,
+	}, nil
+}
+
+// ClaimSproutQuest 在内存中领取每日任务花种券。
+func (m *Memory) ClaimSproutQuest(questID string, tzOffsetMin int) (apitypes.SproutClaimQuestResult, error) {
+	qid := strings.TrimSpace(questID)
+	if qid == "" {
+		return apitypes.SproutClaimQuestResult{}, fmt.Errorf("%w: quest_id is required", ErrSproutInvalidInput)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	now := time.Now().UTC()
 	todayStr, _ := localTodayStr(now, tzOffsetMin)
 	rawByDay := m.loadSproutDailyRawLocked(tzOffsetMin, m.sproutProfile.SinceDay)
-	ev := evaluateSproutGarden(
+	if m.sproutClaimedQuests == nil {
+		m.sproutClaimedQuests = make(map[string]map[string]string)
+	}
+	claimedToday := m.sproutClaimedQuests[todayStr]
+	ev := evaluateSproutGardenWithQuests(
 		now,
 		apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin},
 		rawByDay,
 		m.sproutProfile,
 		m.sproutNotes,
 		m.sproutDraws,
+		claimedToday,
 	)
-	for _, settled := range ev.AutoSettledDraws {
-		m.sproutDraws[settled.Day] = append(m.sproutDraws[settled.Day], settled)
-	}
-	if ev.Garden.Lottery.TodayDrawsRemaining <= 0 {
-		if ev.Garden.Lottery.TodayDrawsUsed >= apitypes.SproutMaxDailyDraws {
-			return apitypes.SproutDrawResult{}, fmt.Errorf(
-				"%w: today's daily draw limit (%d) has been reached",
-				ErrSproutInvalidInput,
-				apitypes.SproutMaxDailyDraws,
-			)
+	var target *apitypes.SproutDailyQuest
+	for i := range ev.Garden.DailyQuests {
+		if ev.Garden.DailyQuests[i].ID == qid {
+			target = &ev.Garden.DailyQuests[i]
+			break
 		}
-		nextSlot := ev.Garden.Lottery.TodayDrawsUsed + 1
-		needScore := sproutThresholdForSlot(nextSlot)
-		return apitypes.SproutDrawResult{}, fmt.Errorf(
-			"%w: today's growth score (%d) has not reached %d for draw #%d yet",
-			ErrSproutInvalidInput,
-			ev.TodayScore,
-			needScore,
-			nextSlot,
-		)
 	}
-	nextSlot := ev.Garden.Lottery.TodayDrawsUsed + 1
-	variety, isPity := drawSproutVariety(
-		cryptoRandSeed(),
-		ev.PityBeforeNext,
-		ev.UnlockedBeforeNext,
-		ev.RecentBeforeNext,
-		ev.SameDayBeforeNext,
-		ev.TodayAffinity,
-		nextSlot,
-	)
-	isNew := !ev.UnlockedBeforeNext[variety]
-	m.sproutDraws[todayStr] = append(m.sproutDraws[todayStr], apitypes.SproutDayDraw{
-		Day:       todayStr,
-		Slot:      nextSlot,
-		Variety:   variety,
-		IsPity:    isPity,
-		DrawnAt:   now.Format(time.RFC3339),
-		UpdatedAt: now,
-	})
-	finalEv := evaluateSproutGarden(
+	if target == nil {
+		return apitypes.SproutClaimQuestResult{}, fmt.Errorf("%w: unknown quest_id %q", ErrSproutInvalidInput, qid)
+	}
+	if !target.Completed {
+		return apitypes.SproutClaimQuestResult{}, fmt.Errorf("%w: quest %q is not completed yet", ErrSproutInvalidInput, qid)
+	}
+	if target.Claimed {
+		return apitypes.SproutClaimQuestResult{}, fmt.Errorf("%w: quest %q has already been claimed today", ErrSproutInvalidInput, qid)
+	}
+	if m.sproutClaimedQuests[todayStr] == nil {
+		m.sproutClaimedQuests[todayStr] = make(map[string]string)
+	}
+	m.sproutClaimedQuests[todayStr][qid] = now.Format(time.RFC3339)
+	m.sproutProfile.TicketBalance += target.RewardTickets
+	m.sproutProfile.UpdatedAt = now
+	finalEv := evaluateSproutGardenWithQuests(
 		now,
 		apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin},
 		rawByDay,
 		m.sproutProfile,
 		m.sproutNotes,
 		m.sproutDraws,
+		m.sproutClaimedQuests[todayStr],
 	)
-	return apitypes.SproutDrawResult{
-		Day:                todayStr,
-		DrawSlot:           nextSlot,
-		BonusMultiplier:    sproutDrawBonusMultiplier(nextSlot),
-		DrawsUsedToday:     finalEv.Garden.Lottery.TodayDrawsUsed,
-		DrawsUnlockedToday: finalEv.Garden.Lottery.TodayDrawsUnlocked,
-		MaxDrawsPerDay:     apitypes.SproutMaxDailyDraws,
-		Variety:            variety,
-		IsNewVariety:       isNew,
-		IsPity:             isPity,
-		PityCount:          finalEv.Garden.Lottery.PityCount,
-		PityTarget:         finalEv.Garden.Lottery.PityTarget,
-		Garden:             finalEv.Garden,
+	return apitypes.SproutClaimQuestResult{
+		QuestID:       qid,
+		RewardTickets: target.RewardTickets,
+		TicketBalance: m.sproutProfile.TicketBalance,
+		Garden:        finalEv.Garden,
 	}, nil
 }
 
@@ -199,10 +369,13 @@ func (m *Memory) ResetSproutGarden(tzOffsetMin int) (apitypes.SproutGardenRespon
 	todayStr, _ := localTodayStr(now, tzOffsetMin)
 	m.sproutNotes = make(map[string]apitypes.SproutDayNote)
 	m.sproutDraws = make(map[string][]apitypes.SproutDayDraw)
+	m.sproutClaimedQuests = make(map[string]map[string]string)
 	m.sproutProfile = apitypes.SproutProfile{
-		EquippedPot: "terracotta",
-		SinceDay:    todayStr,
-		UpdatedAt:   now,
+		EquippedPot:   "terracotta",
+		DrawPool:      apitypes.SproutPoolAll,
+		TicketBalance: 0,
+		SinceDay:      todayStr,
+		UpdatedAt:     now,
 	}
 	m.mu.Unlock()
 	return m.SproutGarden(apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin}), nil
@@ -261,6 +434,15 @@ func (m *Memory) UpdateSproutProfile(req apitypes.SproutProfileUpdateRequest, tz
 		}
 		next.FeaturedBadge = badgeID
 	}
+
+	if req.DrawPool != nil {
+		pool := strings.TrimSpace(strings.ToLower(*req.DrawPool))
+		if !isValidSproutDrawPool(pool) {
+			return apitypes.SproutProfile{}, fmt.Errorf("%w: unknown draw_pool %q", ErrSproutInvalidInput, *req.DrawPool)
+		}
+		next.DrawPool = pool
+	}
+	next.DrawPool = normalizeSproutDrawPool(next.DrawPool)
 
 	if req.ShowcaseSlots != nil {
 		validated, err := validateAndNormalizeShowcaseSlots(*req.ShowcaseSlots, garden.Pots, next.SinceDay)

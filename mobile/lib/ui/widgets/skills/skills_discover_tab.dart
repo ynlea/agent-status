@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../data/api/local_skill_fetcher.dart';
 import '../../../data/models/skill_models.dart';
 import '../../../data/prefs/active_connection.dart';
 import '../../../data/repo/mcp_repository.dart';
@@ -121,6 +122,9 @@ Future<bool> previewAndReviewSkillInstall(
   String sourceId = '',
   String subpath = '',
   String fetcherMachineId = '',
+  bool preferLocalFetch = true,
+  String marketName = '',
+  String marketSlug = '',
   required List<SkillMachineStatus> machines,
   SkillMachineStatus? selectedMachine,
   ValueChanged<bool>? onFetchingChanged,
@@ -155,6 +159,9 @@ Future<bool> previewAndReviewSkillInstall(
           sourceId: sourceId,
           subpath: subpath,
           fetcherMachineId: effectiveFetcher,
+          preferLocalFetch: preferLocalFetch,
+          marketName: marketName,
+          marketSlug: marketSlug,
         ),
       );
     }
@@ -180,6 +187,9 @@ Future<bool> previewAndReviewSkillInstall(
       sourceId: sourceId,
       subpath: pickedPath.trim(),
       fetcherMachineId: fetcherMachineId,
+      preferLocalFetch: preferLocalFetch,
+      marketName: marketName,
+      marketSlug: marketSlug,
       machines: machines,
       selectedMachine: selectedMachine,
       onFetchingChanged: onFetchingChanged,
@@ -215,6 +225,8 @@ class _AddSkillSheet extends ConsumerStatefulWidget {
 }
 
 class _AddSkillSheetState extends ConsumerState<_AddSkillSheet> {
+  static const _kFetchNodeServerDirect = '__server_direct__';
+
   final _inputCtrl = TextEditingController();
   String _fetcherMachineId = '';
   bool _advancedExpanded = false;
@@ -262,12 +274,15 @@ class _AddSkillSheetState extends ConsumerState<_AddSkillSheet> {
       return;
     }
     setState(() => _error = null);
+    final forceServer = _fetcherMachineId == _kFetchNodeServerDirect;
+    final effectiveFetcherMachineId = forceServer ? '' : _fetcherMachineId;
     final ok = await previewAndReviewSkillInstall(
       context,
       ref,
       input: raw,
       sourceId: sourceId,
-      fetcherMachineId: _fetcherMachineId,
+      fetcherMachineId: effectiveFetcherMachineId,
+      preferLocalFetch: !forceServer,
       machines: widget.machines,
       selectedMachine: widget.selectedMachine,
       onFetchingChanged: (loading) {
@@ -431,11 +446,17 @@ class _AddSkillSheetState extends ConsumerState<_AddSkillSheet> {
               ],
             ),
           ],
-          if (onlineMachines.isNotEmpty) ...[
+          if (supportsLocalSkillFetch || onlineMachines.isNotEmpty) ...[
             const SizedBox(height: 12),
             QingyaFormAdvancedSection(
               title: '高级拉取选项',
-              summary: _fetcherMachineId.isEmpty ? '服务端直连拉取' : '经指定设备内网拉取',
+              summary: _fetcherMachineId == _kFetchNodeServerDirect
+                  ? '仅服务端直连拉取'
+                  : (_fetcherMachineId.isEmpty
+                      ? (supportsLocalSkillFetch
+                          ? '本机代理拉取后上传'
+                          : '服务端直连拉取')
+                      : '经指定设备中转拉取'),
               expanded: _advancedExpanded,
               onToggle: () =>
                   setState(() => _advancedExpanded = !_advancedExpanded),
@@ -443,7 +464,11 @@ class _AddSkillSheetState extends ConsumerState<_AddSkillSheet> {
                 label: '仓库下载节点',
                 value: _fetcherMachineId,
                 options: [
-                  const ('', '服务端直连（公网优先）'),
+                  if (supportsLocalSkillFetch) ...[
+                    const ('', '本机拉取后上传（推荐）'),
+                    const (_kFetchNodeServerDirect, '仅服务端直连'),
+                  ] else
+                    const ('', '服务端直连（公网优先）'),
                   for (final m in onlineMachines)
                     (m.machineId, '经 ${m.displayName} 中转'),
                 ],
@@ -525,6 +550,8 @@ class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
         ref,
         input: item.installSpec,
         subpath: item.subpath,
+        marketName: item.market,
+        marketSlug: item.slug,
         machines: widget.machines,
         selectedMachine: widget.selectedMachine,
       );
@@ -831,9 +858,7 @@ class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
           const SizedBox(width: 7),
           Expanded(
             child: Text(
-              queryText.isEmpty
-                  ? '共 ${marketResp.items.length} 个公开技能 · 按热度排序'
-                  : '「$queryText」共 ${marketResp.items.length} 个结果 · 点击卡片可查看完整说明',
+              '${queryText.isEmpty ? '共 ${marketResp.items.length} 个公开技能 · 按热度排序' : '「$queryText」共 ${marketResp.items.length} 个结果 · 点击卡片可查看完整说明'}${marketResp.fetchedLocally ? ' · 本机检索' : ''}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
@@ -930,6 +955,8 @@ class _SkillsDiscoverTabState extends ConsumerState<SkillsDiscoverTab> {
                   ref,
                   input: item.installSpec,
                   subpath: item.subpath,
+                  marketName: item.market,
+                  marketSlug: item.slug,
                   machines: widget.machines,
                   selectedMachine: widget.selectedMachine,
                 ),

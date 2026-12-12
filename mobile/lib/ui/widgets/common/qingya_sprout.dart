@@ -99,6 +99,11 @@ class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
         SproutPot.glass => const Color(0xFF1B2A30),
         SproutPot.astral => const Color(0xFF1F2238),
         SproutPot.mossStone => const Color(0xFF212622),
+        SproutPot.cnZisha => const Color(0xFF29201E),
+        SproutPot.cnGeyao => const Color(0xFF262520),
+        SproutPot.cnJunyao => const Color(0xFF281F2D),
+        SproutPot.cnTihong => const Color(0xFF2D1B1A),
+        SproutPot.cnCloisonne => const Color(0xFF192438),
       };
 
   Color _backdropBottomForPot(SproutPot pot) => switch (pot) {
@@ -110,6 +115,11 @@ class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
         SproutPot.glass => const Color(0xFF0F181C),
         SproutPot.astral => const Color(0xFF101220),
         SproutPot.mossStone => const Color(0xFF121513),
+        SproutPot.cnZisha => const Color(0xFF161110),
+        SproutPot.cnGeyao => const Color(0xFF151411),
+        SproutPot.cnJunyao => const Color(0xFF15111A),
+        SproutPot.cnTihong => const Color(0xFF180E0E),
+        SproutPot.cnCloisonne => const Color(0xFF0D1420),
       };
 
   @override
@@ -131,6 +141,30 @@ class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
       SproutVariety.golden => const Color(0xFFFBBF24),
       SproutVariety.aurora => const Color(0xFFC4B5FD),
       SproutVariety.dew => const Color(0xFFFED7AA),
+      SproutVariety.cnYingchun ||
+      SproutVariety.cnOsmanthus ||
+      SproutVariety.cnChrysanthemum ||
+      SproutVariety.cnWintersweet =>
+        const Color(0xFFF5C451),
+      SproutVariety.cnPeach ||
+      SproutVariety.cnBegonia ||
+      SproutVariety.cnHibiscus ||
+      SproutVariety.cnRedLotus =>
+        const Color(0xFFF5A3B7),
+      SproutVariety.cnChinarose ||
+      SproutVariety.cnAzalea ||
+      SproutVariety.cnPomegranate ||
+      SproutVariety.cnCamellia ||
+      SproutVariety.cnPlum ||
+      SproutVariety.cnPeony =>
+        const Color(0xFFE86F7A),
+      SproutVariety.cnGardenia ||
+      SproutVariety.cnApricot ||
+      SproutVariety.cnNarcissus ||
+      SproutVariety.cnMagnolia ||
+      SproutVariety.cnQionghua =>
+        const Color(0xFFFAF1DC),
+      SproutVariety.cnOrchid => const Color(0xFF9CD4BE),
       _ => const Color(0xFFFDE68A),
     };
 

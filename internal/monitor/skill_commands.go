@@ -7,9 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -19,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ynlea/agent-status/internal/mcp"
 	"github.com/ynlea/agent-status/internal/skillclients"
 	"github.com/ynlea/agent-status/internal/skills"
 	"github.com/ynlea/agent-status/pkg/apitypes"
@@ -31,6 +34,13 @@ const (
 	skillReadFileMaxHashBytes = 16 << 20
 	skillGitFetchTimeout      = 90 * time.Second
 	skillGitCheckTimeout      = 15 * time.Second
+	skillHTTPArchiveTimeout   = 45 * time.Second
+)
+
+var (
+	errMonitorUpstreamArchiveNotFound = errors.New("upstream archive not found")
+	resolveMonitorSkillProxy          = func() mcp.ResolvedProxy { return mcp.ResolveEffectiveProxy(nil) }
+	monitorClawHubSearchBaseURL       = "https://clawhub.ai/api/v1/search"
 )
 
 // isSkillCommand 判断命令类型是否属于 9 条技能管理远程交互命令。
@@ -939,6 +949,122 @@ func (c *SkillController) FetchSource(ctx context.Context, cmdID string, sp apit
 	if err := skills.ValidateRemoteSource(parsed, allowPrivateNet); err != nil {
 		return apitypes.SkillFetchSourceResult{}, err
 	}
+
+	var settings apitypes.SkillSettings
+	if env != nil {
+		settings = env.Settings
+	} else {
+		settings = apitypes.DefaultSkillSettings()
+	}
+	bundleOpts := bundleOptionsFromSettings(settings)
+
+	// 场景 A：支持直接在本机经系统代理拉取 ClawHub 压缩包或 HTTP(S) .zip / .tar.gz 技能归档。
+	if parsed.IsArchive || looksLikeMonitorHTTPArchiveURL(parsed.RepoURL) {
+		targetURL := parsed.RepoURL
+		archiveAllowPrivate := allowPrivateNet
+		origin := parsed.ToSkillOrigin()
+		origin.SourceID = sourceID
+		origin.FetcherMachineID = c.machineID()
+		if parsed.MarketName == apitypes.SkillMarketClawHub {
+			if overrideURL, overridden := resolveMonitorClawHubDownloadURL(parsed.RepoURL); overridden {
+				targetURL = overrideURL
+				archiveAllowPrivate = true
+			}
+		} else {
+			origin.Kind = apitypes.SkillSourceKindArchive
+		}
+		if err := skills.ValidateRemoteFetchURL(targetURL, archiveAllowPrivate); err != nil {
+			return apitypes.SkillFetchSourceResult{}, err
+		}
+
+		c.reportCommandProgress(cmdID, apitypes.CommandStageFetching, "正在本机下载技能归档包", 15, 60)
+		rawArchive, derr := downloadMonitorSkillArchive(ctx, targetURL, archiveAllowPrivate, authType, secretToken, bundleOpts.MaxCompressedBytes)
+		if derr != nil {
+			// ClawHub 联合索引自 skills.sh 的技能在 zip 接口返回 404 时，回退解析其上游 Git 仓库。
+			if parsed.MarketName == apitypes.SkillMarketClawHub && errors.Is(derr, errMonitorUpstreamArchiveNotFound) &&
+				parsed.Owner != "" && parsed.SkillSelector != "" {
+				if fallbackSpec := resolveMonitorClawHubFederatedSpec(ctx, parsed.Owner, parsed.SkillSelector); fallbackSpec != "" {
+					fbPayload := sp
+					fbPayload.SourceInput = fallbackSpec
+					fbPayload.SourceID = ""
+					return c.FetchSource(ctx, cmdID, fbPayload)
+				}
+			}
+			return apitypes.SkillFetchSourceResult{}, fmt.Errorf("download archive failed: %s", redactSecret(derr.Error(), secretToken))
+		}
+
+		tmpDir, err := os.MkdirTemp("", "qingya-skill-archive-*")
+		if err != nil {
+			return apitypes.SkillFetchSourceResult{}, err
+		}
+		defer os.RemoveAll(tmpDir)
+
+		unpackOpts := bundleOpts
+		unpackOpts.StripSingleRootDir = false
+		if _, err := skills.UnpackArchiveBytes(rawArchive, tmpDir, &unpackOpts); err != nil {
+			return apitypes.SkillFetchSourceResult{}, fmt.Errorf("unpack archive: %w", err)
+		}
+		skillDir, wrapperHint, ok := resolveMonitorUnpackedSkillRoot(tmpDir)
+		if !ok {
+			return apitypes.SkillFetchSourceResult{}, fmt.Errorf("SKILL.md not found in downloaded archive")
+		}
+
+		c.reportCommandProgress(cmdID, apitypes.CommandStageAuditing, "正在解析 SKILL.md 并执行静态安全审计", 55, 60)
+		skillMDPath, _ := findMonitorSkillMDInDir(skillDir)
+		parsedMD, err := skills.ParseSkillFile(skillMDPath)
+		if err != nil {
+			return apitypes.SkillFetchSourceResult{}, fmt.Errorf("parse SKILL.md: %w", err)
+		}
+		auditSum, err := skills.AuditDir(skillDir)
+		if err != nil {
+			return apitypes.SkillFetchSourceResult{}, fmt.Errorf("audit skill directory: %w", err)
+		}
+
+		c.reportCommandProgress(cmdID, apitypes.CommandStageUnpacking, "正在打包内容寻址归档", 80, 60)
+		tarBytes, meta, err := skills.PackTarGzBytes(skillDir, &bundleOpts)
+		if err != nil {
+			return apitypes.SkillFetchSourceResult{}, fmt.Errorf("pack fetched skill: %w", err)
+		}
+
+		uploaded := false
+		if sp.UploadBundle && (!auditSum.BlockedByDefault || sp.AllowHighRisk) && c.rep != nil && c.cfg != nil && strings.TrimSpace(c.cfg.ServerURL) != "" {
+			if _, err := c.rep.UploadSkillBundle(ctx, meta.SHA256, tarBytes); err != nil {
+				return apitypes.SkillFetchSourceResult{}, fmt.Errorf("upload fetched bundle: %s", c.redactText(err.Error()))
+			}
+			uploaded = true
+		}
+
+		suggestedSlug := deriveSuggestedSlug(parsedMD.Frontmatter.Name, wrapperHint, parsed.SkillSelector, parsed.Repo)
+		displayName := strings.TrimSpace(parsedMD.Frontmatter.Name)
+		if displayName == "" {
+			displayName = suggestedSlug
+		}
+		mdBody, truncated := boundUTF8Text(parsedMD.Body, apitypes.SkillReadFileMaxBytes)
+
+		return apitypes.SkillFetchSourceResult{
+			OK:             true,
+			MachineID:      c.machineID(),
+			UploadedBundle: uploaded,
+			Preview: apitypes.SkillFetchPreviewResponse{
+				OK:            true,
+				SuggestedSlug: suggestedSlug,
+				Name:          displayName,
+				Description:   parsedMD.Frontmatter.Description,
+				License:       parsedMD.Frontmatter.License,
+				Compatibility: parsedMD.Frontmatter.Compatibility,
+				AllowedTools:  parsedMD.Frontmatter.AllowedTools,
+				Metadata:      parsedMD.Frontmatter.Metadata,
+				Extensions:    parsedMD.Frontmatter.Extensions,
+				MarkdownBody:  mdBody,
+				Truncated:     truncated,
+				Origin:        origin,
+				Bundle:        *meta,
+				Audit:         *auditSum,
+				Warnings:      parsedMD.Warnings,
+			},
+		}, nil
+	}
+
 	if !parsed.IsSSH {
 		if err := validateGitRemoteDNS(ctx, parsed.RepoURL, allowPrivateNet); err != nil {
 			return apitypes.SkillFetchSourceResult{}, err
@@ -1019,13 +1145,6 @@ func (c *SkillController) FetchSource(ctx context.Context, cmdID string, sp apit
 
 	c.reportCommandProgress(cmdID, apitypes.CommandStageUnpacking, "正在打包内容寻址归档", 80, 60)
 
-	var settings apitypes.SkillSettings
-	if env != nil {
-		settings = env.Settings
-	} else {
-		settings = apitypes.DefaultSkillSettings()
-	}
-	bundleOpts := bundleOptionsFromSettings(settings)
 	tarBytes, meta, err := skills.PackTarGzBytes(skillDir, &bundleOpts)
 	if err != nil {
 		return apitypes.SkillFetchSourceResult{}, fmt.Errorf("pack fetched skill: %w", err)
@@ -1701,6 +1820,10 @@ func validateGitRemoteDNS(ctx context.Context, rawURL string, allowPrivateNet bo
 	defer cancel()
 	addrs, err := lookupSkillGitIPs(lookupCtx, host)
 	if err != nil {
+		// 若本机启用了系统代理且目标地址由代理转发，允许仅靠代理远端解析域名，同时保留前述静态 URL/元数据拦截。
+		if monitorProxyHandlesURL(resolveMonitorSkillProxy(), u) {
+			return nil
+		}
 		return fmt.Errorf("resolve git host %q: %w", host, err)
 	}
 	if len(addrs) == 0 {
@@ -1838,11 +1961,14 @@ func resolveSkillSourceSecret(env *apitypes.SkillConfigSyncEnvelope, src apitype
 	return ""
 }
 
-// buildSafeGitEnv 构造禁用交互提示与钩子的安全 Git 环境变量，并通过 GIT_CONFIG_* 注入与服务端一致的 HTTP Basic 鉴权头（绝不出现在命令行 argv 中）。
+// buildSafeGitEnv 构造禁用交互提示与钩子的安全 Git 环境变量，合并本机系统代理并注入 HTTP Basic 鉴权头（绝不出现在命令行 argv 中）。
 func buildSafeGitEnv(authType, secret string) []string {
-	base := make([]string, 0, len(os.Environ())+8)
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "GIT_CONFIG_") || strings.HasPrefix(kv, "GIT_TERMINAL_PROMPT=") {
+	rp := resolveMonitorSkillProxy()
+	merged := mcp.MergeProcessEnvWithProxy(rp)
+	base := make([]string, 0, len(merged)+8)
+	for _, kv := range merged {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "GIT_CONFIG_") || strings.HasPrefix(upper, "GIT_TERMINAL_PROMPT=") {
 			continue
 		}
 		base = append(base, kv)
@@ -1864,6 +1990,304 @@ func buildSafeGitEnv(authType, secret string) []string {
 		)
 	}
 	return base
+}
+
+func monitorProxyHandlesURL(rp mcp.ResolvedProxy, target *url.URL) bool {
+	if !rp.HasProxy() || target == nil {
+		return false
+	}
+	proxyFn := mcp.BuildHTTPProxyFunc(rp)
+	pURL, err := proxyFn(&http.Request{URL: target})
+	return err == nil && pURL != nil
+}
+
+func looksLikeMonitorHTTPArchiveURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	p := strings.ToLower(strings.TrimSpace(u.Path))
+	return strings.HasSuffix(p, ".tar.gz") || strings.HasSuffix(p, ".tgz") || strings.HasSuffix(p, ".zip")
+}
+
+func resolveMonitorClawHubDownloadURL(rawURL string) (string, bool) {
+	base := strings.TrimSpace(os.Getenv("AGENT_STATUS_CLAWHUB_DOWNLOAD_URL"))
+	if base == "" {
+		return rawURL, false
+	}
+	parsedRaw, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL, false
+	}
+	parsedBase, err := url.Parse(base)
+	if err != nil {
+		return rawURL, false
+	}
+	parsedBase.RawQuery = parsedRaw.RawQuery
+	return parsedBase.String(), true
+}
+
+func monitorArchiveHTTPClient(allowPrivateNet bool, timeout time.Duration) *http.Client {
+	rp := resolveMonitorSkillProxy()
+	proxyFn := mcp.BuildHTTPProxyFunc(rp)
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	transport := &http.Transport{
+		Proxy: proxyFn,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// 若本次拨号目标正是本地代理自身地址，直接连接代理，不再对其做公网 SSRF 校验。
+			if rp.HasProxy() && isMonitorProxyDialTarget(rp, addr) {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := lookupSkillGitIPs(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var v4IPs, v6IPs []net.IP
+			for _, ipAddr := range ips {
+				probeURL := "https://" + net.JoinHostPort(ipAddr.IP.String(), "443")
+				if verr := skills.ValidateRemoteFetchURL(probeURL, allowPrivateNet); verr != nil {
+					return nil, verr
+				}
+				if ip4 := ipAddr.IP.To4(); ip4 != nil {
+					v4IPs = append(v4IPs, ip4)
+				} else {
+					v6IPs = append(v6IPs, ipAddr.IP)
+				}
+			}
+			candidates := append(v4IPs, v6IPs...)
+			if len(candidates) == 0 {
+				return nil, fmt.Errorf("%w: no valid IP resolved for %s", skills.ErrSSRFBlocked, host)
+			}
+			var lastErr error
+			for _, ip := range candidates {
+				conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if derr == nil {
+					return conn, nil
+				}
+				lastErr = derr
+			}
+			return nil, lastErr
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			return skills.ValidateRemoteFetchURL(req.URL.String(), allowPrivateNet)
+		},
+	}
+}
+
+func isMonitorProxyDialTarget(rp mcp.ResolvedProxy, dialAddr string) bool {
+	for _, raw := range []string{rp.HTTPSProxy, rp.HTTPProxy, rp.AllProxy, rp.PrimaryURL} {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		if strings.EqualFold(u.Host, dialAddr) {
+			return true
+		}
+	}
+	return false
+}
+
+func downloadMonitorSkillArchive(ctx context.Context, rawURL string, allowPrivateNet bool, authType, secret string, maxBytes int64) ([]byte, error) {
+	client := monitorArchiveHTTPClient(allowPrivateNet, skillHTTPArchiveTimeout)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "agent-status-monitor/1.0")
+	tok := strings.TrimSpace(secret)
+	normAuth := strings.ToLower(strings.TrimSpace(authType))
+	if tok != "" && normAuth != apitypes.SkillSourceAuthSSH && normAuth != apitypes.SkillSourceAuthNone {
+		cred := tok
+		if !strings.Contains(cred, ":") {
+			cred = "x-access-token:" + tok
+		}
+		req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(cred)))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%w: upstream archive returned HTTP 404", errMonitorUpstreamArchiveNotFound)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("upstream archive returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: exceeds %d bytes", skills.ErrArchiveTooLarge, maxBytes)
+	}
+	return data, nil
+}
+
+func resolveMonitorClawHubFederatedSpec(ctx context.Context, owner, slug string) string {
+	base := strings.TrimSpace(os.Getenv("AGENT_STATUS_CLAWHUB_SEARCH_URL"))
+	if base == "" {
+		base = monitorClawHubSearchBaseURL
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	q.Set("q", strings.TrimSpace(owner+" "+slug))
+	q.Set("limit", "8")
+	u.RawQuery = q.Encode()
+
+	client := monitorArchiveHTTPClient(strings.TrimSpace(os.Getenv("AGENT_STATUS_CLAWHUB_SEARCH_URL")) != "", 8*time.Second)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "agent-status-monitor/1.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return ""
+	}
+	var env map[string]any
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return ""
+	}
+	var items []any
+	for _, k := range []string{"results", "skills", "items", "data"} {
+		if arr, ok := env[k].([]any); ok {
+			items = arr
+			break
+		}
+	}
+	wantOwner := strings.ToLower(strings.TrimSpace(owner))
+	wantSlug := strings.ToLower(strings.TrimSpace(slug))
+	for _, elem := range items {
+		obj, ok := elem.(map[string]any)
+		if !ok {
+			continue
+		}
+		itemSlug := strings.ToLower(strings.TrimSpace(monitorMapStr(obj, "slug", "id", "name")))
+		if itemSlug != wantSlug {
+			continue
+		}
+		sidObj, _ := obj["sourceIdentity"].(map[string]any)
+		installObj, _ := obj["install"].(map[string]any)
+		itemOwner := strings.ToLower(strings.TrimSpace(monitorMapStr(obj, "owner", "author", "handle", "ownerHandle")))
+		if itemOwner == "" && sidObj != nil {
+			itemOwner = strings.ToLower(strings.TrimSpace(monitorMapStr(sidObj, "owner")))
+		}
+		if wantOwner != "" && itemOwner != "" && itemOwner != wantOwner {
+			continue
+		}
+		repo := strings.TrimSpace(monitorMapStr(obj, "repo", "repository", "github"))
+		if repo == "" && sidObj != nil {
+			o := strings.TrimSpace(monitorMapStr(sidObj, "owner"))
+			r := strings.TrimSpace(monitorMapStr(sidObj, "repo"))
+			if o != "" && r != "" {
+				repo = o + "/" + r
+			}
+		}
+		spec := strings.TrimSpace(monitorMapStr(obj, "install_spec", "installSpec"))
+		if spec == "" && repo != "" && itemSlug != "" {
+			spec = repo + "@" + itemSlug
+		}
+		if spec == "" && installObj != nil {
+			spec = strings.TrimSpace(monitorMapStr(installObj, "sourceUrl", "source_url"))
+		}
+		if spec != "" {
+			if p, perr := skills.ParseSourceInput(spec); perr == nil && p.MarketName != apitypes.SkillMarketClawHub {
+				return spec
+			}
+		}
+	}
+	return ""
+}
+
+func monitorMapStr(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func findMonitorSkillMDInDir(dir string) (string, bool) {
+	exact := filepath.Join(dir, skillclients.SkillMarkdownFilename)
+	if info, err := os.Stat(exact); err == nil && !info.IsDir() {
+		return exact, true
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		if strings.EqualFold(ent.Name(), skillclients.SkillMarkdownFilename) {
+			return filepath.Join(dir, ent.Name()), true
+		}
+	}
+	return "", false
+}
+
+func resolveMonitorUnpackedSkillRoot(tmpDir string) (skillDir string, wrapperHint string, ok bool) {
+	if _, found := findMonitorSkillMDInDir(tmpDir); found {
+		return tmpDir, "", true
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return "", "", false
+	}
+	var candidateDirs []string
+	for _, ent := range entries {
+		name := ent.Name()
+		if skills.ShouldExcludeEntryName(name) || strings.EqualFold(name, "__MACOSX") {
+			continue
+		}
+		if !ent.IsDir() {
+			return "", "", false
+		}
+		candidateDirs = append(candidateDirs, name)
+	}
+	if len(candidateDirs) == 1 {
+		sub := filepath.Join(tmpDir, candidateDirs[0])
+		if _, found := findMonitorSkillMDInDir(sub); found {
+			return sub, candidateDirs[0], true
+		}
+	}
+	return "", "", false
 }
 
 func redactSecret(raw, secret string) string {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -254,5 +255,229 @@ VALUES('2026-12-01', 'sakura', 0, '2026-12-01T12:00:00Z', '2026-12-01T12:00:00Z'
 	draws := st2.loadSproutDrawsSQL()["2026-12-01"]
 	if len(draws) != 2 || draws[0].Slot != 1 || draws[0].Variety != "sakura" || draws[1].Slot != 2 || draws[1].Variety != "aurora" {
 		t.Fatalf("unexpected migrated draws: %+v", draws)
+	}
+}
+
+func TestSproutCNTraditionalPoolPotsAndBadges(t *testing.T) {
+	// 1. 验证按主题池抽花：classic 仅出经典 12 种，cn_traditional 仅出传统花 20 种，保底按当前池传说顺序补齐。
+	unlocked := map[string]bool{}
+	for seed := uint64(1); seed <= 80; seed++ {
+		vClassic, _ := drawSproutVarietyInPool(seed*313, 3, unlocked, nil, nil, nil, 1, apitypes.SproutPoolClassic)
+		if sp, ok := sproutVarietyByID[vClassic]; !ok || sp.Theme != apitypes.SproutThemeClassic {
+			t.Fatalf("classic pool returned non-classic variety %q", vClassic)
+		}
+		vCN, _ := drawSproutVarietyInPool(seed*313, 3, unlocked, nil, nil, nil, 1, apitypes.SproutPoolCNTraditional)
+		if sp, ok := sproutVarietyByID[vCN]; !ok || sp.Theme != apitypes.SproutThemeCNTraditional {
+			t.Fatalf("cn_traditional pool returned non-cn variety %q", vCN)
+		}
+	}
+
+	p1, isPity1 := drawSproutVarietyInPool(7, 14, map[string]bool{}, nil, nil, nil, 1, apitypes.SproutPoolCNTraditional)
+	if p1 != "cn_plum" || !isPity1 {
+		t.Fatalf("expected cn_plum on cn_traditional pity #1, got %q (isPity=%v)", p1, isPity1)
+	}
+	p2, _ := drawSproutVarietyInPool(7, 14, map[string]bool{"cn_plum": true}, nil, nil, nil, 1, apitypes.SproutPoolCNTraditional)
+	if p2 != "cn_peony" {
+		t.Fatalf("expected cn_peony on cn_traditional pity #2, got %q", p2)
+	}
+	p3, _ := drawSproutVarietyInPool(7, 14, map[string]bool{"cn_plum": true, "cn_peony": true}, nil, nil, nil, 1, apitypes.SproutPoolCNTraditional)
+	if p3 != "cn_qionghua" {
+		t.Fatalf("expected cn_qionghua on cn_traditional pity #3, got %q", p3)
+	}
+
+	// 2. 验证 5 款传统花盆按本主题图鉴收录数（2/6/10/15/20）解锁，以及 5 枚雅集徽章达成与解锁日期。
+	now := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	buildDraws := func(ids []string) map[string][]apitypes.SproutDayDraw {
+		m := make(map[string][]apitypes.SproutDayDraw)
+		for i, id := range ids {
+			day := time.Date(2026, 12, 1+i, 0, 0, 0, 0, time.UTC).Format("2006-01-02")
+			m[day] = []apitypes.SproutDayDraw{{
+				Day:     day,
+				Slot:    1,
+				Variety: id,
+				DrawnAt: day + "T10:00:00Z",
+			}}
+		}
+		return m
+	}
+
+	// 仅收录 2 种经典花不应解锁宜兴紫砂盆；收录 2 种传统花即解锁宜兴紫砂盆，6 种解锁哥窑。
+	evClassicOnly := evaluateSproutGarden(
+		now,
+		apitypes.SproutGardenQuery{Days: 30, TZOffsetMin: 480},
+		map[string]*sproutDayRaw{},
+		apitypes.SproutProfile{EquippedPot: "terracotta", DrawPool: apitypes.SproutPoolCNTraditional},
+		map[string]apitypes.SproutDayNote{},
+		buildDraws([]string{"sunny", "sakura", "frost", "golden"}),
+	)
+	potMap := func(pots []apitypes.SproutPotStatus) map[string]apitypes.SproutPotStatus {
+		out := make(map[string]apitypes.SproutPotStatus, len(pots))
+		for _, p := range pots {
+			out[p.ID] = p
+		}
+		return out
+	}
+	badgeMap := func(badges []apitypes.SproutBadgeStatus) map[string]apitypes.SproutBadgeStatus {
+		out := make(map[string]apitypes.SproutBadgeStatus, len(badges))
+		for _, b := range badges {
+			out[b.ID] = b
+		}
+		return out
+	}
+
+	if len(evClassicOnly.Garden.Almanac) != 32 || len(evClassicOnly.Garden.Pots) != 13 || len(evClassicOnly.Garden.Badges) != 13 {
+		t.Fatalf("expected 32 varieties, 13 pots, 13 badges; got %d/%d/%d",
+			len(evClassicOnly.Garden.Almanac), len(evClassicOnly.Garden.Pots), len(evClassicOnly.Garden.Badges))
+	}
+	if potMap(evClassicOnly.Garden.Pots)["cn_zisha"].Unlocked {
+		t.Fatalf("expected cn_zisha locked when 0 cn_traditional varieties unlocked")
+	}
+
+	// 收录 6 种传统花（含岁寒四清友全部 4 种 + 迎春 + 海棠）：解锁 cn_zisha(2)、cn_geyao(6) 和 cn_gentlemen(4/4)。
+	sixCN := []string{"cn_plum", "cn_orchid", "cn_chrysanthemum", "cn_wintersweet", "cn_yingchun", "cn_begonia"}
+	evSix := evaluateSproutGarden(
+		now,
+		apitypes.SproutGardenQuery{Days: 30, TZOffsetMin: 480},
+		map[string]*sproutDayRaw{},
+		apitypes.SproutProfile{EquippedPot: "terracotta", DrawPool: apitypes.SproutPoolCNTraditional},
+		map[string]apitypes.SproutDayNote{},
+		buildDraws(sixCN),
+	)
+	pmSix := potMap(evSix.Garden.Pots)
+	if !pmSix["cn_zisha"].Unlocked || !pmSix["cn_geyao"].Unlocked || pmSix["cn_junyao"].Unlocked {
+		t.Fatalf("unexpected pot unlocks at 6 CN varieties: zisha=%+v geyao=%+v junyao=%+v",
+			pmSix["cn_zisha"], pmSix["cn_geyao"], pmSix["cn_junyao"])
+	}
+	bmSix := badgeMap(evSix.Garden.Badges)
+	if !bmSix["cn_gentlemen"].Unlocked || bmSix["cn_gentlemen"].UnlockedDay != "2026-12-04" {
+		t.Fatalf("expected cn_gentlemen unlocked on 2026-12-04, got %+v", bmSix["cn_gentlemen"])
+	}
+	if bmSix["cn_yutang"].Unlocked || bmSix["cn_yutang"].Progress != 2 || bmSix["cn_yutang"].Target != 5 {
+		t.Fatalf("expected cn_yutang progress 2/5, got %+v", bmSix["cn_yutang"])
+	}
+
+	// 集齐全部 20 种传统花：5 款传统花盆与 5 枚传统雅集徽章应全部解锁。
+	evAll20 := evaluateSproutGarden(
+		now,
+		apitypes.SproutGardenQuery{Days: 30, TZOffsetMin: 480},
+		map[string]*sproutDayRaw{},
+		apitypes.SproutProfile{EquippedPot: "cn_cloisonne", DrawPool: apitypes.SproutPoolCNTraditional},
+		map[string]apitypes.SproutDayNote{},
+		buildDraws(cnTraditionalAllVarieties),
+	)
+	pm20 := potMap(evAll20.Garden.Pots)
+	for _, pid := range []string{"cn_zisha", "cn_geyao", "cn_junyao", "cn_tihong", "cn_cloisonne"} {
+		if !pm20[pid].Unlocked {
+			t.Fatalf("expected pot %q unlocked with all 20 CN varieties", pid)
+		}
+	}
+	if !pm20["cn_cloisonne"].Equipped {
+		t.Fatalf("expected cn_cloisonne equipped when unlocked")
+	}
+	bm20 := badgeMap(evAll20.Garden.Badges)
+	for _, bid := range []string{"cn_gentlemen", "cn_yutang", "cn_top_ten", "cn_twelve_gods", "cn_full_almanac"} {
+		if !bm20[bid].Unlocked || bm20[bid].Progress != bm20[bid].Target {
+			t.Fatalf("expected badge %q unlocked with all 20 CN varieties, got %+v", bid, bm20[bid])
+		}
+	}
+}
+
+func TestSproutDailyQuestsTicketSavingAndFivePull(t *testing.T) {
+	st, err := NewSQLite(t.TempDir() + "/sprout_quests.db")
+	if err != nil {
+		t.Fatalf("NewSQLite: %v", err)
+	}
+	defer st.Close()
+
+	tz := 480
+	now := time.Now().UTC()
+	// 写入当日满额用量（成长分 > 1200 + 25 次调用）解锁全部 5 项每日任务
+	events := make([]apitypes.UsageEvent, 0, 25)
+	for i := 0; i < 25; i++ {
+		events = append(events, apitypes.UsageEvent{
+			DedupeKey:    fmt.Sprintf("ev-q-%d", i),
+			MachineID:    "m1",
+			Agent:        "claude",
+			Model:        "claude-sonnet-4-6",
+			SessionID:    "s1",
+			InputTokens:  8_000_000,
+			OutputTokens: 2_500_000,
+			OccurredAt:   now.Add(time.Duration(i) * time.Second),
+		})
+	}
+	st.ApplyUsageReport(apitypes.UsageReportRequest{
+		MachineID:   "m1",
+		MachineName: "m1",
+		Platform:    "linux",
+		ReportedAt:  now,
+		Events:      events,
+	})
+
+	g0 := st.SproutGarden(apitypes.SproutGardenQuery{Days: 7, TZOffsetMin: tz})
+	if len(g0.DailyQuests) != 5 {
+		t.Fatalf("expected 5 daily quests, got %d", len(g0.DailyQuests))
+	}
+	if g0.Lottery.ClaimableQuestCount != 5 {
+		t.Fatalf("expected 5 claimable quests, got %d", g0.Lottery.ClaimableQuestCount)
+	}
+
+	// 依次领取全部 5 项任务共获 6 张花种券（1+1+1+2+1）
+	expectedTotal := 0
+	for _, q := range g0.DailyQuests {
+		res, err := st.ClaimSproutQuest(q.ID, tz)
+		if err != nil {
+			t.Fatalf("ClaimSproutQuest(%s): %v", q.ID, err)
+		}
+		expectedTotal += q.RewardTickets
+		if res.TicketBalance != expectedTotal {
+			t.Fatalf("after %s want ticket_balance=%d, got %d", q.ID, expectedTotal, res.TicketBalance)
+		}
+	}
+	if expectedTotal != 6 {
+		t.Fatalf("expected 6 total daily quest tickets, got %d", expectedTotal)
+	}
+	// 重复领取应报错
+	if _, err := st.ClaimSproutQuest("daily_checkin", tz); !errors.Is(err, ErrSproutInvalidInput) {
+		t.Fatalf("expected ErrSproutInvalidInput on duplicate quest claim, got %v", err)
+	}
+
+	// 当前今日免费 3 抽 + 6 张券 = 9 次可用，直接在「中国传统花」池执行五连抽
+	res5, err := st.DrawSproutBatch(tz, 5, apitypes.SproutPoolCNTraditional)
+	if err != nil {
+		t.Fatalf("DrawSproutBatch(5, cn_traditional): %v", err)
+	}
+	if res5.Count != 5 || len(res5.Draws) != 5 {
+		t.Fatalf("expected 5 draws in batch, got count=%d len=%d", res5.Count, len(res5.Draws))
+	}
+	hasNonCommon := false
+	for _, item := range res5.Draws {
+		sp, ok := sproutVarietyByID[item.Variety]
+		if !ok || sp.Theme != apitypes.SproutThemeCNTraditional {
+			t.Fatalf("expected CN traditional variety in 5-pull, got %q", item.Variety)
+		}
+		if sp.Rarity >= 1 {
+			hasNonCommon = true
+		}
+	}
+	if !hasNonCommon {
+		t.Fatalf("expected at least one uncommon/rare/legendary bloom in 5-pull")
+	}
+	// 9 - 5 = 4 次剩余（消耗 3 次免费 + 2 张券，剩余 4 张券）
+	if res5.TicketBalance != 4 || res5.Garden.Lottery.AvailableDraws != 4 {
+		t.Fatalf("expected ticket_balance=4 available=4 after 5-pull, got ticket=%d avail=%d",
+			res5.TicketBalance, res5.Garden.Lottery.AvailableDraws)
+	}
+	// 单抽一次经典池，剩余 3 张券
+	res1, err := st.DrawSproutBatch(tz, 1, apitypes.SproutPoolClassic)
+	if err != nil {
+		t.Fatalf("DrawSproutBatch(1, classic): %v", err)
+	}
+	if res1.TicketBalance != 3 || res1.Garden.Lottery.AvailableDraws != 3 {
+		t.Fatalf("expected ticket_balance=3 available=3 after 1-pull, got ticket=%d avail=%d",
+			res1.TicketBalance, res1.Garden.Lottery.AvailableDraws)
+	}
+	// 余额仅 3 时请求五连抽应拒绝
+	if _, err := st.DrawSproutBatch(tz, 5, apitypes.SproutPoolAll); !errors.Is(err, ErrSproutInvalidInput) {
+		t.Fatalf("expected ErrSproutInvalidInput when balance < 5, got %v", err)
 	}
 }

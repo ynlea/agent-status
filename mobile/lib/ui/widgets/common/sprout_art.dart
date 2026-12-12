@@ -8,15 +8,103 @@ import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../shell/responsive_layout.dart';
 
-/// 轻芽手绘水彩界面小标枚举（对应第 7 组绿幕图板 4 张透明位图）。
+/// 轻芽手绘水彩道具与界面小标枚举（涵盖基础 4 道具 + 全景游戏空间 11 互动道具）。
 enum SproutPropKind {
   greenhouse('prop_greenhouse.png'),
   almanac('prop_almanac.png'),
   harvestSeal('prop_harvest_seal.png'),
-  mysterySeed('prop_mystery_seed.png');
+  mysterySeed('prop_mystery_seed.png'),
+  wateringCan('prop_watering_can.png'),
+  windChime('prop_wind_chime.png'),
+  potRack('prop_pot_rack.png'),
+  calendarBoard('prop_calendar_board.png'),
+  sunDial('prop_sun_dial.png'),
+  photoCard('prop_photo_card.png'),
+  brassLantern('prop_brass_lantern.png'),
+  seedJar('prop_seed_jar.png'),
+  woodenSign('prop_wooden_sign.png'),
+  questScroll('prop_quest_scroll.png'),
+  wishTicket('prop_wish_ticket.png');
 
   const SproutPropKind(this.fileName);
   final String fileName;
+  String get assetPath => '$_kSproutAssetPrefix$fileName';
+}
+
+/// 轻芽温室四时段全景背景枚举（视角像素级对齐，支持平滑天光渐变切换）。
+enum SproutSceneBackdrop {
+  morning('scene_bg_morning.png'),
+  day('scene_bg_day.png'),
+  dusk('scene_bg_dusk.png'),
+  night('scene_bg_night.png');
+
+  const SproutSceneBackdrop(this.fileName);
+  final String fileName;
+  String get assetPath => '$_kSproutAssetPrefix$fileName';
+}
+
+/// 轻芽温室前景与陈设结构图层枚举（雕花主花台 / 左右多层侧花架 / 顶部展示架 / 顶部垂挂藤蔓）。
+enum SproutSceneFurniture {
+  pottingTable('scene_potting_table.png'),
+  displayShelf('scene_display_shelf.png'),
+  sideShelfLeft('scene_side_shelf_left.png'),
+  sideShelfRight('scene_side_shelf_right.png'),
+  hangingVines('scene_hanging_vines.png');
+
+  const SproutSceneFurniture(this.fileName);
+  final String fileName;
+  String get assetPath => '$_kSproutAssetPrefix$fileName';
+}
+
+/// 轻芽温室角落软装与活物摆件枚举（地毯 / 橘猫睡篮、空篮、6 帧流畅步态与坐姿 / 花具篮 / 生态瓶 / 青瓷花茶）。
+enum SproutSceneDecor {
+  wovenRug('deco_woven_rug.png'),
+  sleepingCat('deco_sleeping_cat.png'),
+  catBasketEmpty('deco_cat_basket_empty.png'),
+  catWalk1('deco_cat_walk_1.png'),
+  catWalk2('deco_cat_walk_2.png'),
+  catWalk3('deco_cat_walk_3.png'),
+  catWalk4('deco_cat_walk_4.png'),
+  catWalk5('deco_cat_walk_5.png'),
+  catWalk6('deco_cat_walk_6.png'),
+  catSit('deco_cat_sit.png'),
+  toolBasket('deco_tool_basket.png'),
+  hangingTerrarium('deco_hanging_terrarium.png'),
+  teaSet('deco_tea_set.png');
+
+  const SproutSceneDecor(this.fileName);
+  final String fileName;
+  String get assetPath => '$_kSproutAssetPrefix$fileName';
+}
+
+/// 轻芽祈愿花亭主题卡池大海报枚举（16:9 手绘水彩主题主视觉）。
+enum SproutGachaBanner {
+  all('banner_pool_all.png'),
+  classic('banner_pool_classic.png'),
+  cnTraditional('banner_pool_cn.png');
+
+  const SproutGachaBanner(this.fileName);
+  final String fileName;
+  String get assetPath => '$_kSproutAssetPrefix$fileName';
+
+  static SproutGachaBanner forPool(SproutDrawPool pool) => switch (pool) {
+        SproutDrawPool.all => SproutGachaBanner.all,
+        SproutDrawPool.classic => SproutGachaBanner.classic,
+        SproutDrawPool.cnTraditional => SproutGachaBanner.cnTraditional,
+      };
+}
+
+/// 轻芽温室游戏化手账与仪式界面皮肤枚举。
+enum SproutGameUiSkin {
+  journalSpread('ui_journal_spread.png'),
+  parchmentPanel('ui_parchment_panel.png'),
+  whisperBubble('ui_whisper_bubble.png'),
+  hudRibbon('ui_hud_ribbon.png'),
+  ceremonyAltar('ui_ceremony_altar.png');
+
+  const SproutGameUiSkin(this.fileName);
+  final String fileName;
+  String get assetPath => '$_kSproutAssetPrefix$fileName';
 }
 
 /// 轻芽温室小生灵枚举（水彩手绘活物访客：粉蝶 / 流萤 / 瓢虫 / 绒蜂）。
@@ -116,6 +204,46 @@ class PotPlantingSpec {
             plunge: 0.044,
             shadowWidthRatio: 0.26,
           ),
+        SproutPot.cnZisha => const PotPlantingSpec(
+            potRatio: 0.52,
+            plantRatio: 0.68,
+            soilX: 0.50,
+            soilY: 0.252,
+            plunge: 0.052,
+            shadowWidthRatio: 0.28,
+          ),
+        SproutPot.cnGeyao => const PotPlantingSpec(
+            potRatio: 0.52,
+            plantRatio: 0.68,
+            soilX: 0.50,
+            soilY: 0.275,
+            plunge: 0.050,
+            shadowWidthRatio: 0.28,
+          ),
+        SproutPot.cnJunyao => const PotPlantingSpec(
+            potRatio: 0.52,
+            plantRatio: 0.68,
+            soilX: 0.50,
+            soilY: 0.272,
+            plunge: 0.050,
+            shadowWidthRatio: 0.28,
+          ),
+        SproutPot.cnTihong => const PotPlantingSpec(
+            potRatio: 0.52,
+            plantRatio: 0.68,
+            soilX: 0.50,
+            soilY: 0.236,
+            plunge: 0.048,
+            shadowWidthRatio: 0.26,
+          ),
+        SproutPot.cnCloisonne => const PotPlantingSpec(
+            potRatio: 0.52,
+            plantRatio: 0.68,
+            soilX: 0.50,
+            soilY: 0.260,
+            plunge: 0.050,
+            shadowWidthRatio: 0.28,
+          ),
       };
 }
 
@@ -172,9 +300,49 @@ class QingyaPropArt extends StatelessWidget {
           SproutPropKind.almanac => Icons.menu_book_rounded,
           SproutPropKind.harvestSeal => Icons.verified_rounded,
           SproutPropKind.mysterySeed => Icons.eco_outlined,
+          SproutPropKind.wateringCan => Icons.water_drop_outlined,
+          SproutPropKind.windChime => Icons.air_rounded,
+          SproutPropKind.potRack => Icons.palette_outlined,
+          SproutPropKind.calendarBoard => Icons.calendar_month_rounded,
+          SproutPropKind.sunDial => Icons.wb_sunny_outlined,
+          SproutPropKind.photoCard => Icons.ios_share_rounded,
+          SproutPropKind.brassLantern => Icons.light_mode_outlined,
+          SproutPropKind.seedJar => Icons.auto_awesome_rounded,
+          SproutPropKind.woodenSign => Icons.signpost_outlined,
+          SproutPropKind.questScroll => Icons.assignment_outlined,
+          SproutPropKind.wishTicket => Icons.confirmation_number_outlined,
         },
         size: size * 0.82,
       ),
+    );
+  }
+}
+
+/// 轻芽温室游戏化场景装饰图层渲染组件。
+class QingyaDecorArt extends StatelessWidget {
+  const QingyaDecorArt({
+    super.key,
+    required this.decor,
+    this.width,
+    this.height,
+    this.fit = BoxFit.contain,
+  });
+
+  final SproutSceneDecor decor;
+  final double? width;
+  final double? height;
+  final BoxFit fit;
+
+  @override
+  Widget build(BuildContext context) {
+    return Image.asset(
+      decor.assetPath,
+      width: width,
+      height: height,
+      fit: fit,
+      gaplessPlayback: true,
+      filterQuality: FilterQuality.medium,
+      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
     );
   }
 }
@@ -896,6 +1064,46 @@ class _WatercolorBotanicalPainter extends CustomPainter {
           leftLeafBottom = const Color(0xFFC4B5FD);
           glowColor = const Color(0xFFA78BFA);
           break;
+        case SproutVariety.cnYingchun:
+        case SproutVariety.cnOsmanthus:
+        case SproutVariety.cnChrysanthemum:
+        case SproutVariety.cnWintersweet:
+          leafBottom = const Color(0xFF566E4C);
+          leafTop = const Color(0xFFA5B87B);
+          glowColor = const Color(0xFFF5B841);
+          break;
+        case SproutVariety.cnPeach:
+        case SproutVariety.cnBegonia:
+        case SproutVariety.cnHibiscus:
+        case SproutVariety.cnRedLotus:
+          leafBottom = const Color(0xFF497662);
+          leafTop = const Color(0xFF93BA9D);
+          glowColor = const Color(0xFFF48FB1);
+          break;
+        case SproutVariety.cnGardenia:
+        case SproutVariety.cnApricot:
+        case SproutVariety.cnNarcissus:
+        case SproutVariety.cnMagnolia:
+        case SproutVariety.cnQionghua:
+          leafBottom = const Color(0xFF3E6F62);
+          leafTop = const Color(0xFF8BB8A8);
+          glowColor = const Color(0xFFFAF0D7);
+          break;
+        case SproutVariety.cnChinarose:
+        case SproutVariety.cnAzalea:
+        case SproutVariety.cnPomegranate:
+        case SproutVariety.cnCamellia:
+        case SproutVariety.cnPlum:
+        case SproutVariety.cnPeony:
+          leafBottom = const Color(0xFF3D6655);
+          leafTop = const Color(0xFF82AA92);
+          glowColor = const Color(0xFFE05A6D);
+          break;
+        case SproutVariety.cnOrchid:
+          leafBottom = const Color(0xFF356B5E);
+          leafTop = const Color(0xFF88BDA9);
+          glowColor = const Color(0xFFA7DFC6);
+          break;
       }
     }
 
@@ -1418,6 +1626,31 @@ class _WatercolorPotPainter extends CustomPainter {
           const Color(0xFF5E615E),
           const Color(0xFF8A9A78),
         ),
+      SproutPot.cnZisha => (
+          const Color(0xFF946152),
+          const Color(0xFF633B32),
+          const Color(0xFFA87464),
+        ),
+      SproutPot.cnGeyao => (
+          const Color(0xFFE6DEC9),
+          const Color(0xFFBDB49B),
+          const Color(0xFFF0E9D8),
+        ),
+      SproutPot.cnJunyao => (
+          const Color(0xFFA85C7E),
+          const Color(0xFF5F6E96),
+          const Color(0xFFC5829D),
+        ),
+      SproutPot.cnTihong => (
+          const Color(0xFFC64137),
+          const Color(0xFF85221D),
+          const Color(0xFFD6B06A),
+        ),
+      SproutPot.cnCloisonne => (
+          const Color(0xFF2E5C9A),
+          const Color(0xFF1A3A68),
+          const Color(0xFFE3C06B),
+        ),
     };
 
     // 盆身
@@ -1546,6 +1779,31 @@ class _WatercolorBadgePainter extends CustomPainter {
                 const Color(0xFFFCD34D),
                 const Color(0xFFD97706),
                 Colors.white,
+              ),
+            SproutBadgeKind.cnGentlemen => (
+                const Color(0xFF8FB5A8),
+                const Color(0xFF476F66),
+                const Color(0xFFE2695A),
+              ),
+            SproutBadgeKind.cnYutang => (
+                const Color(0xFFF3ECDD),
+                const Color(0xFFCBBFA5),
+                const Color(0xFFD4564E),
+              ),
+            SproutBadgeKind.cnTopTen => (
+                const Color(0xFFD96459),
+                const Color(0xFF962E2A),
+                const Color(0xFFFDE68A),
+              ),
+            SproutBadgeKind.cnTwelveGods => (
+                const Color(0xFFF3C6A5),
+                const Color(0xFFC47A63),
+                const Color(0xFFFFFBEB),
+              ),
+            SproutBadgeKind.cnFullAlmanac => (
+                const Color(0xFF3462A4),
+                const Color(0xFF1E3A66),
+                const Color(0xFFFCD34D),
               ),
           };
 

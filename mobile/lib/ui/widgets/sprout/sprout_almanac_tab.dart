@@ -1,14 +1,16 @@
+import 'dart:math' as math;
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 
 import '../../../domain/sprout_garden.dart';
 import '../../../domain/sprout_growth.dart';
 import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
-import '../../shell/responsive_layout.dart';
 import '../common/dashboard_card.dart';
-import '../common/glass_surface.dart';
 import '../common/sprout_art.dart';
 import '../common/sprout_living_stage.dart';
+import 'sprout_game_chrome.dart';
 import 'sprout_theme_tokens.dart';
 
 enum _AlmanacFilter { all, unlocked, locked, boosted }
@@ -38,22 +40,8 @@ class SproutAlmanacTab extends StatefulWidget {
 
 class _SproutAlmanacTabState extends State<SproutAlmanacTab> {
   _AlmanacFilter _filter = _AlmanacFilter.all;
+  SproutTheme? _themeFilter;
   SproutRarity? _rarityFilter;
-
-  String _shortTraitCue(SproutVariety v) => switch (v) {
-        SproutVariety.sunny => '满 150 分抽花可出',
-        SproutVariety.dew => '清晨活跃概率微升',
-        SproutVariety.moonlight => '深夜专注概率微升',
-        SproutVariety.sakura => '多轮完结概率微升',
-        SproutVariety.twin => '多工具协同概率微升',
-        SproutVariety.cloud => '多设备接力概率微升',
-        SproutVariety.frost => '高缓存命中概率微升',
-        SproutVariety.amber => '深度推理概率微升',
-        SproutVariety.lotus => '单项目深耕概率微升',
-        SproutVariety.wisteria => '连续活跃概率微升',
-        SproutVariety.golden => '传说 · 15 抽保底补齐',
-        SproutVariety.aurora => '传说 · 15 抽保底补齐',
-      };
 
   @override
   Widget build(BuildContext context) {
@@ -64,14 +52,21 @@ class _SproutAlmanacTabState extends State<SproutAlmanacTab> {
       for (final t in garden.todayForecast.traits)
         if (t.qualified) t.variety,
     };
-    final legendaryUnlocked = garden.almanac
+    final themeItems = [
+      for (final item in garden.almanac)
+        if (_themeFilter == null || item.variety.theme == _themeFilter) item,
+    ];
+    final legendaryPoolCount = themeItems
+        .where((a) => a.variety.isLegendary)
+        .length;
+    final legendaryUnlocked = themeItems
         .where((a) => a.unlocked && a.variety.isLegendary)
         .length;
-    final total = SproutVariety.values.length;
-    final unlocked = garden.unlockedVarietyCount;
+    final total = themeItems.length;
+    final unlocked = themeItems.where((a) => a.unlocked).length;
 
     final filtered = [
-      for (final item in garden.almanac)
+      for (final item in themeItems)
         if ((_filter == _AlmanacFilter.all ||
                 (_filter == _AlmanacFilter.unlocked && item.unlocked) ||
                 (_filter == _AlmanacFilter.locked && !item.unlocked) ||
@@ -124,7 +119,7 @@ class _SproutAlmanacTabState extends State<SproutAlmanacTab> {
                         softColor: c.doneSoft,
                       ),
                       SproutTagPill(
-                        text: '传说 $legendaryUnlocked / ${kSproutLegendaryPool.length}',
+                        text: '传说 $legendaryUnlocked / $legendaryPoolCount',
                         icon: Icons.workspace_premium_outlined,
                         color: c.working,
                         softColor: c.workingSoft,
@@ -148,8 +143,30 @@ class _SproutAlmanacTabState extends State<SproutAlmanacTab> {
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   FilterPill(
-                    label: '全部',
+                    label: '全部主题',
                     count: garden.almanac.length,
+                    selected: _themeFilter == null,
+                    onTap: () => setState(() => _themeFilter = null),
+                  ),
+                  for (final th in SproutTheme.values)
+                    FilterPill(
+                      label: th.labelZh,
+                      count: garden.almanac
+                          .where((a) => a.variety.theme == th)
+                          .length,
+                      selected: _themeFilter == th,
+                      onTap: () => setState(
+                        () => _themeFilter = _themeFilter == th ? null : th,
+                      ),
+                    ),
+                  Container(
+                    width: 1,
+                    height: 16,
+                    color: c.divider,
+                  ),
+                  FilterPill(
+                    label: '全部',
+                    count: total,
                     selected: _filter == _AlmanacFilter.all,
                     onTap: () => setState(() => _filter = _AlmanacFilter.all),
                   ),
@@ -170,7 +187,9 @@ class _SproutAlmanacTabState extends State<SproutAlmanacTab> {
                   if (boostedSet.isNotEmpty)
                     FilterPill(
                       label: '今日加成',
-                      count: boostedSet.length,
+                      count: themeItems
+                          .where((a) => boostedSet.contains(a.variety))
+                          .length,
                       dotColor: c.done,
                       selected: _filter == _AlmanacFilter.boosted,
                       onTap: () =>
@@ -227,6 +246,7 @@ class _SproutAlmanacTabState extends State<SproutAlmanacTab> {
                 FilledButton.tonal(
                   onPressed: () => setState(() {
                     _filter = _AlmanacFilter.all;
+                    _themeFilter = null;
                     _rarityFilter = null;
                   }),
                   child: const Text('查看全部品种'),
@@ -264,7 +284,7 @@ class _SproutAlmanacTabState extends State<SproutAlmanacTab> {
                     child: _AlmanacSpecimenTile(
                       item: item,
                       boosted: boosted,
-                      shortCue: _shortTraitCue(item.variety),
+                      shortCue: item.variety.shortCueZh,
                       onTap: () => showSproutSpecimenDetail(
                         context,
                         garden: garden,
@@ -434,7 +454,7 @@ class _AlmanacSpecimenTile extends StatelessWidget {
   }
 }
 
-/// 打开品种标本精览档案（桌面右侧毛玻璃抽屉 / 手机自适应底栏）。
+/// 以温室胡桃木镶黄铜与暖羊皮纸游戏风弹窗打开品种标本精览档案（双端自适应，全安全区适配）。
 void showSproutSpecimenDetail(
   BuildContext context, {
   required SproutGardenSnapshot garden,
@@ -444,27 +464,97 @@ void showSproutSpecimenDetail(
   Future<void> Function(SproutDaySpecimen specimen, SproutVariety variety)?
       onAddToShelf,
 }) {
-  final body = _SproutSpecimenDetailBody(
-    garden: garden,
-    item: item,
-    skyPhase: skyPhase,
-    onInspectDay: onInspectDay,
-    onAddToShelf: onAddToShelf,
+  showDialog<void>(
+    context: context,
+    useRootNavigator: true,
+    barrierColor: const Color(0x9A1B110A),
+    builder: (ctx) {
+      final size = MediaQuery.sizeOf(ctx);
+      final safePad = MediaQuery.paddingOf(ctx);
+      final reduced = QingyaMotion.isReduced(ctx);
+      final maxW = math.min(size.width - safePad.horizontal - 24, 480.0);
+      final maxH = math.min(size.height - safePad.vertical - 36, 680.0);
+      return BackdropFilter(
+        filter: reduced
+            ? ImageFilter.blur(sigmaX: 0, sigmaY: 0)
+            : ImageFilter.blur(sigmaX: 4, sigmaY: 4),
+        child: Dialog(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 14),
+          child: Theme(
+            data: sproutParchmentTheme(),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: maxW + 14,
+                maxHeight: maxH + 14,
+              ),
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10, right: 10),
+                    child: Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(20),
+                        gradient: const LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            Color(0xFF5E3E26),
+                            Color(0xFF3A2416),
+                            Color(0xFF28180E),
+                          ],
+                        ),
+                        border: Border.all(
+                          color: SproutGameColors.brassGold,
+                          width: 2.0,
+                        ),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x88150B05),
+                            blurRadius: 26,
+                            offset: Offset(0, 12),
+                          ),
+                        ],
+                      ),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: SproutGameColors.parchment,
+                          borderRadius: BorderRadius.circular(15),
+                          border: Border.all(
+                            color: SproutGameColors.woodFrame
+                                .withValues(alpha: 0.35),
+                            width: 1.0,
+                          ),
+                        ),
+                        child: _SproutSpecimenDetailBody(
+                          garden: garden,
+                          item: item,
+                          skyPhase: skyPhase,
+                          onInspectDay: onInspectDay,
+                          onAddToShelf: onAddToShelf,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    top: 0,
+                    right: 0,
+                    child: SproutWaxSealCloseButton(
+                      tooltip: '关闭标本档案',
+                      onTap: () => Navigator.of(ctx).pop(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    },
   );
-  if (isWideLayout(context)) {
-    showQingyaDetailDrawer<void>(
-      context,
-      title: item.variety.labelZh,
-      width: 480,
-      child: body,
-    );
-  } else {
-    showQingyaAdaptiveSheet<void>(
-      context: context,
-      desktopMaxWidth: 460,
-      builder: (_) => body,
-    );
-  }
 }
 
 class _SproutSpecimenDetailBody extends StatefulWidget {
@@ -583,6 +673,11 @@ class _SproutSpecimenDetailBodyState extends State<_SproutSpecimenDetailBody> {
                 ),
               ),
               SproutRarityBadge(rarity: v.rarity, muted: !unlocked),
+              SproutTagPill(
+                text: v.theme.labelZh,
+                color: c.textSecondary,
+                softColor: c.surfaceSubtle,
+              ),
               if (unlocked)
                 SproutTagPill(
                   text: '收获 ${widget.item.count} 株',

@@ -1,6 +1,8 @@
 package monitor
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ynlea/agent-status/internal/mcp"
 	"github.com/ynlea/agent-status/internal/skillclients"
 	"github.com/ynlea/agent-status/internal/skills"
 	"github.com/ynlea/agent-status/pkg/apitypes"
@@ -976,5 +979,102 @@ func TestSkillImportCommitResilientPerItemConflictAndMultiCopyRelink(t *testing.
 	codexRaw, _ := os.ReadFile(filepath.Join(codexMulti, "SKILL.md"))
 	if !strings.Contains(string(codexRaw), "Different Local") {
 		t.Fatalf("differing codex copy should be preserved under skip policy, got %q", string(codexRaw))
+	}
+}
+
+func TestSkillCommandsFetchSourceClawHubArchiveAndProxyEnv(t *testing.T) {
+	// 1. 构造含单层包裹目录的 ClawHub zip 归档
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	w, err := zw.Create("market-helper/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("---\nname: market-helper\ndescription: Fast local market archive\n---\n# Market Helper\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archiveBytes := zipBuf.Bytes()
+
+	clawSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("slug") != "market-helper" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		_, _ = w.Write(archiveBytes)
+	}))
+	defer clawSrv.Close()
+	t.Setenv("AGENT_STATUS_CLAWHUB_DOWNLOAD_URL", clawSrv.URL+"/api/v1/download")
+
+	var uploadedCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/skills/bundles/") && r.Method == http.MethodPost {
+			uploadedCount++
+			_, _ = io.ReadAll(r.Body)
+			_ = json.NewEncoder(w).Encode(apitypes.SkillBundleUploadResponse{OK: true})
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/progress") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	_, ctrl, _ := setupSkillCommandsEnv(t, srv.URL, srv.Client())
+	res, err := ctrl.FetchSource(context.Background(), "cmd-clawhub-1", apitypes.SkillCommandPayload{
+		SourceInput:  "https://clawhub.ai/alice/skills/market-helper",
+		UploadBundle: true,
+	})
+	if err != nil {
+		t.Fatalf("FetchSource clawhub archive failed: %v", err)
+	}
+	if !res.OK || !res.UploadedBundle || uploadedCount != 1 {
+		t.Fatalf("expected successful archive fetch & upload, got %+v (uploadedCount=%d)", res, uploadedCount)
+	}
+	if res.Preview.SuggestedSlug != "market-helper" || res.Preview.Name != "market-helper" {
+		t.Fatalf("unexpected archive preview metadata: %+v", res.Preview)
+	}
+	if res.Preview.Origin.MarketName != apitypes.SkillMarketClawHub {
+		t.Fatalf("expected clawhub market origin, got %+v", res.Preview.Origin)
+	}
+
+	// 2. 校验未放行内网时直接拉取回环 zip 链接仍受 SSRF 拦截
+	if _, err := ctrl.FetchSource(context.Background(), "", apitypes.SkillCommandPayload{
+		SourceInput: clawSrv.URL + "/raw.zip",
+	}); err == nil {
+		t.Fatalf("expected SSRF block for direct loopback zip archive")
+	}
+
+	// 3. 校验系统代理环境变量正确注入到 Git 调用环境
+	origProxy := resolveMonitorSkillProxy
+	t.Cleanup(func() { resolveMonitorSkillProxy = origProxy })
+	resolveMonitorSkillProxy = func() mcp.ResolvedProxy {
+		return mcp.ResolvedProxy{
+			Mode:       apitypes.MCPProxyModeSystem,
+			Source:     "test",
+			HTTPProxy:  "http://127.0.0.1:7897",
+			HTTPSProxy: "http://127.0.0.1:7897",
+			AllProxy:   "http://127.0.0.1:7897",
+			NoProxy:    "localhost,127.0.0.1,::1",
+			PrimaryURL: "http://127.0.0.1:7897",
+		}
+	}
+	env := buildSafeGitEnv(apitypes.SkillSourceAuthToken, "tok-123")
+	var hasHTTPSProxy, hasAuthHeader bool
+	for _, kv := range env {
+		if kv == "HTTPS_PROXY=http://127.0.0.1:7897" {
+			hasHTTPSProxy = true
+		}
+		if strings.HasPrefix(kv, "GIT_CONFIG_VALUE_0=Authorization: Basic ") {
+			hasAuthHeader = true
+		}
+	}
+	if !hasHTTPSProxy || !hasAuthHeader {
+		t.Fatalf("expected system proxy & auth header in git env, hasHTTPSProxy=%v hasAuthHeader=%v", hasHTTPSProxy, hasAuthHeader)
 	}
 }

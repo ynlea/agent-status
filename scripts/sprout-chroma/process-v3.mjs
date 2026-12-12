@@ -28,8 +28,13 @@ export const V3_POT_RIM_SPECS = {
   porcelain:  { soilCenterX: 0.50, soilCenterY: 0.258, leftX: 0.205, rightX: 0.795, cornerY: 0.222, archDrop: 0.086, featherPx: 2.2 },
   celadon:    { soilCenterX: 0.50, soilCenterY: 0.242, leftX: 0.215, rightX: 0.785, cornerY: 0.212, archDrop: 0.066, featherPx: 2.2 },
   glass:      { soilCenterX: 0.50, soilCenterY: 0.515, leftX: 0.268, rightX: 0.732, cornerY: 0.205, archDrop: 0.072, featherPx: 2.2, translucentGlass: true },
-  astral:     { soilCenterX: 0.50, soilCenterY: 0.242, leftX: 0.250, rightX: 0.750, cornerY: 0.208, archDrop: 0.080, featherPx: 2.2 },
-  moss_stone: { soilCenterX: 0.52, soilCenterY: 0.482, leftX: 0.165, rightX: 0.865, cornerY: 0.445, archDrop: 0.093, featherPx: 2.2 },
+  astral:       { soilCenterX: 0.50, soilCenterY: 0.242, leftX: 0.250, rightX: 0.750, cornerY: 0.208, archDrop: 0.080, featherPx: 2.2 },
+  moss_stone:   { soilCenterX: 0.52, soilCenterY: 0.482, leftX: 0.165, rightX: 0.865, cornerY: 0.445, archDrop: 0.093, featherPx: 2.2 },
+  cn_zisha:     { soilCenterX: 0.50, soilCenterY: 0.252, leftX: 0.125, rightX: 0.875, cornerY: 0.278, archDrop: 0.014, featherPx: 2.2 },
+  cn_geyao:     { soilCenterX: 0.50, soilCenterY: 0.275, leftX: 0.120, rightX: 0.880, cornerY: 0.262, archDrop: 0.068, featherPx: 2.2 },
+  cn_junyao:    { soilCenterX: 0.50, soilCenterY: 0.272, leftX: 0.115, rightX: 0.885, cornerY: 0.254, archDrop: 0.072, featherPx: 2.2 },
+  cn_tihong:    { soilCenterX: 0.50, soilCenterY: 0.236, leftX: 0.180, rightX: 0.820, cornerY: 0.226, archDrop: 0.056, featherPx: 2.2 },
+  cn_cloisonne: { soilCenterX: 0.50, soilCenterY: 0.260, leftX: 0.140, rightX: 0.860, cornerY: 0.246, archDrop: 0.064, featherPx: 2.2 },
 }
 
 export function findOpaqueBounds(rgba, width, height, alphaThreshold = 16) {

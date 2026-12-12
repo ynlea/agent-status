@@ -2,9 +2,9 @@ package apitypes
 
 import "time"
 
-// 轻芽温室抽花与保底核心常量（新等效产出计分 + 每日最多 3 抽 + 15 抽双传说硬保底）。
+// 轻芽温室抽花与保底核心常量（新等效产出计分 + 每日最多 3 抽 + 15 抽传说典藏硬保底 + 主题池切换）。
 const (
-	// SproutLotteryPityTarget 是必出传说典藏品种（鎏金繁花 / 极光星兰）的保底抽数。
+	// SproutLotteryPityTarget 是必出当前池传说典藏品种的保底抽数。
 	SproutLotteryPityTarget = 15
 	// SproutMaxDailyDraws 是单自然日最多可抽取的花朵次数。
 	SproutMaxDailyDraws = 3
@@ -14,6 +14,17 @@ const (
 	SproutDrawThreshold3 int64 = 1200
 	// SproutMaxShowcaseSlots 是精选陈列展示架最大槽位数。
 	SproutMaxShowcaseSlots = 5
+
+	// 轻芽温室主题与抽花池标识。
+	SproutThemeClassic       = "classic"
+	SproutThemeCNTraditional = "cn_traditional"
+	SproutPoolAll            = "all"
+	SproutPoolClassic        = "classic"
+	SproutPoolCNTraditional  = "cn_traditional"
+
+	// 花盆解锁类型标识。
+	SproutPotUnlockBlooms         = "blooms"
+	SproutPotUnlockThemeVarieties = "theme_varieties"
 )
 
 // SproutShowcaseSlot 描述精选陈列展示架上的单个槽位（支持自由排序与单盆独立花器）。
@@ -29,11 +40,13 @@ type SproutGardenQuery struct {
 	TZOffsetMin int // 客户端相对 UTC 的分钟偏移（如东八区 +480）
 }
 
-// SproutProfile 保存轻芽温室的双端同步装扮偏好、展示架槽位与起算日期。
+// SproutProfile 保存轻芽温室的双端同步装扮偏好、主题抽花池、展示架槽位与起算日期。
 type SproutProfile struct {
 	EquippedPot   string               `json:"equipped_pot"`
 	FeaturedBadge string               `json:"featured_badge,omitempty"`
+	DrawPool      string               `json:"draw_pool,omitempty"`
 	ShowcaseSlots []SproutShowcaseSlot `json:"showcase_slots,omitempty"`
+	TicketBalance int                  `json:"ticket_balance,omitempty"`
 	SinceDay      string               `json:"since_day,omitempty"`
 	UpdatedAt     time.Time            `json:"updated_at"`
 }
@@ -42,6 +55,7 @@ type SproutProfile struct {
 type SproutProfileUpdateRequest struct {
 	EquippedPot   *string               `json:"equipped_pot,omitempty"`
 	FeaturedBadge *string               `json:"featured_badge,omitempty"`
+	DrawPool      *string               `json:"draw_pool,omitempty"`
 	ShowcaseSlots *[]SproutShowcaseSlot `json:"showcase_slots,omitempty"`
 }
 
@@ -55,10 +69,11 @@ type SproutDayDraw struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// SproutLotteryStatus 描述当前每日抽花状态（最多 3 抽）与 15 抽典藏保底进度。
+// SproutLotteryStatus 描述当前每日抽花状态（最多 3 抽）、主题池与 15 抽典藏保底进度。
 type SproutLotteryStatus struct {
 	Version             int             `json:"version"`
 	SinceDay            string          `json:"since_day,omitempty"`
+	ActivePool          string          `json:"active_pool,omitempty"`
 	PityCount           int             `json:"pity_count"`
 	PityTarget          int             `json:"pity_target"`
 	RemainingToPity     int             `json:"remaining_to_pity"`
@@ -67,6 +82,9 @@ type SproutLotteryStatus struct {
 	TodayDrawsUnlocked  int             `json:"today_draws_unlocked,omitempty"`
 	TodayDrawsUsed      int             `json:"today_draws_used,omitempty"`
 	TodayDrawsRemaining int             `json:"today_draws_remaining,omitempty"`
+	TicketBalance       int             `json:"ticket_balance"`
+	AvailableDraws      int             `json:"available_draws"`
+	ClaimableQuestCount int             `json:"claimable_quest_count,omitempty"`
 	NextDrawScore       int64           `json:"next_draw_score,omitempty"`
 	TodayDraws          []SproutDayDraw `json:"today_draws,omitempty"`
 	CanDrawToday        bool            `json:"can_draw_today"`
@@ -75,19 +93,64 @@ type SproutLotteryStatus struct {
 	TodayIsPity         bool            `json:"today_is_pity,omitempty"`
 }
 
-// SproutDrawResult 是 POST /api/v1/sprout/draw 的响应结构。
+// SproutDrawRequest 是 POST /api/v1/sprout/draw 的可选请求体（兼容空请求体单抽）。
+type SproutDrawRequest struct {
+	Count int    `json:"count,omitempty"` // 1（单抽）或 5（五连抽），默认 1
+	Pool  string `json:"pool,omitempty"`  // all | classic | cn_traditional，为空沿用当前池
+}
+
+// SproutDrawItem 是单次或五连抽中的单株花卉揭晓项。
+type SproutDrawItem struct {
+	Day             string  `json:"day"`
+	DrawSlot        int     `json:"draw_slot"`
+	BonusMultiplier float64 `json:"bonus_multiplier,omitempty"`
+	Variety         string  `json:"variety"`
+	IsNewVariety    bool    `json:"is_new_variety"`
+	IsPity          bool    `json:"is_pity"`
+}
+
+// SproutDailyQuest 描述轻芽温室每日可领取花种券的任务进度。
+type SproutDailyQuest struct {
+	ID            string `json:"id"`
+	TitleZh       string `json:"title_zh"`
+	DescZh        string `json:"desc_zh"`
+	RewardTickets int    `json:"reward_tickets"`
+	Progress      int64  `json:"progress"`
+	Target        int64  `json:"target"`
+	Completed     bool   `json:"completed"`
+	Claimed       bool   `json:"claimed"`
+	ClaimedAt     string `json:"claimed_at,omitempty"`
+}
+
+// SproutClaimQuestRequest 是 POST /api/v1/sprout/quests/claim 的请求体。
+type SproutClaimQuestRequest struct {
+	QuestID string `json:"quest_id"`
+}
+
+// SproutClaimQuestResult 是领取每日任务花种券后的响应结构。
+type SproutClaimQuestResult struct {
+	QuestID       string               `json:"quest_id"`
+	RewardTickets int                  `json:"reward_tickets"`
+	TicketBalance int                  `json:"ticket_balance"`
+	Garden        SproutGardenResponse `json:"garden"`
+}
+
+// SproutDrawResult 是 POST /api/v1/sprout/draw 的响应结构（同时兼容单抽与五连抽）。
 type SproutDrawResult struct {
 	Day                string               `json:"day"`
+	Count              int                  `json:"count,omitempty"`
 	DrawSlot           int                  `json:"draw_slot,omitempty"`
 	BonusMultiplier    float64              `json:"bonus_multiplier,omitempty"`
 	DrawsUsedToday     int                  `json:"draws_used_today,omitempty"`
 	DrawsUnlockedToday int                  `json:"draws_unlocked_today,omitempty"`
 	MaxDrawsPerDay     int                  `json:"max_draws_per_day,omitempty"`
+	TicketBalance      int                  `json:"ticket_balance"`
 	Variety            string               `json:"variety"`
 	IsNewVariety       bool                 `json:"is_new_variety"`
 	IsPity             bool                 `json:"is_pity"`
 	PityCount          int                  `json:"pity_count"`
 	PityTarget         int                  `json:"pity_target"`
+	Draws              []SproutDrawItem     `json:"draws,omitempty"`
 	Garden             SproutGardenResponse `json:"garden"`
 }
 
@@ -138,16 +201,21 @@ type SproutDaySpecimen struct {
 // SproutVarietyProgress 是品种图鉴单条收集进度。
 type SproutVarietyProgress struct {
 	ID       string `json:"id"`
+	Theme    string `json:"theme,omitempty"`
 	Unlocked bool   `json:"unlocked"`
 	Count    int    `json:"count"`
 	FirstDay string `json:"first_day,omitempty"`
 	LastDay  string `json:"last_day,omitempty"`
 }
 
-// SproutPotStatus 是花盆底座解锁与装备状态。
+// SproutPotStatus 是花盆底座解锁与装备状态（支持按累计开花数或主题图鉴收录数解锁）。
 type SproutPotStatus struct {
 	ID             string `json:"id"`
+	Theme          string `json:"theme,omitempty"`
+	UnlockKind     string `json:"unlock_kind,omitempty"`
 	RequiredBlooms int    `json:"required_blooms"`
+	Progress       int    `json:"progress,omitempty"`
+	Target         int    `json:"target,omitempty"`
 	Unlocked       bool   `json:"unlocked"`
 	Equipped       bool   `json:"equipped"`
 }
@@ -155,6 +223,7 @@ type SproutPotStatus struct {
 // SproutBadgeStatus 是里程碑徽章达成与展示状态。
 type SproutBadgeStatus struct {
 	ID          string `json:"id"`
+	Theme       string `json:"theme,omitempty"`
 	Unlocked    bool   `json:"unlocked"`
 	Progress    int    `json:"progress"`
 	Target      int    `json:"target"`
@@ -200,6 +269,7 @@ type SproutGardenResponse struct {
 	Summary       SproutGardenSummary     `json:"summary"`
 	Profile       SproutProfile           `json:"profile"`
 	Lottery       SproutLotteryStatus     `json:"lottery"`
+	DailyQuests   []SproutDailyQuest      `json:"daily_quests,omitempty"`
 	TodayForecast SproutTodayForecast     `json:"today_forecast"`
 	Days          []SproutDaySpecimen     `json:"days"`
 	Almanac       []SproutVarietyProgress `json:"almanac"`

@@ -1822,12 +1822,16 @@ class SkillSearchResponse {
     this.enabled = true,
     this.items = const [],
     this.warnings = const [],
+    this.fetchedLocally = false,
   });
 
   final String query;
   final bool enabled;
   final List<SkillSearchResult> items;
   final List<String> warnings;
+
+  /// 标记本次搜索结果是否由桌面端经本机网络/代理直接拉取（纯客户端运行态标记）。
+  final bool fetchedLocally;
 
   factory SkillSearchResponse.fromJson(Map<String, dynamic> json) {
     final rawItems = json['items'];
@@ -1962,6 +1966,11 @@ class SkillBundleUploadResponse {
     this.suggestedSlug = '',
     this.name = '',
     this.description = '',
+    this.license = '',
+    this.compatibility = '',
+    this.allowedTools = const [],
+    this.metadata = const {},
+    this.extensions = const {},
     this.markdownBody = '',
     this.truncated = false,
     this.warnings = const [],
@@ -1974,22 +1983,46 @@ class SkillBundleUploadResponse {
   final String suggestedSlug;
   final String name;
   final String description;
+  final String license;
+  final String compatibility;
+  final List<String> allowedTools;
+  final Map<String, String> metadata;
+  final Map<String, dynamic> extensions;
   final String markdownBody;
   final bool truncated;
   final List<String> warnings;
 
-  SkillFetchPreviewResponse toPreviewResponse({String rawInput = ''}) {
+  SkillFetchPreviewResponse toPreviewResponse({
+    String rawInput = '',
+    SkillOrigin? originOverride,
+    String fallbackSlugHint = '',
+  }) {
+    final cleanHint = fallbackSlugHint
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9_-]+'), '-')
+        .replaceAll(RegExp(r'^[-_]+|[-_]+$'), '');
+    final effectiveSlug = (suggestedSlug.isEmpty ||
+            (suggestedSlug == 'skill' && cleanHint.isNotEmpty))
+        ? (cleanHint.isNotEmpty ? cleanHint : suggestedSlug)
+        : suggestedSlug;
     return SkillFetchPreviewResponse(
       ok: ok,
-      suggestedSlug: suggestedSlug,
-      name: name.isNotEmpty ? name : suggestedSlug,
+      suggestedSlug: effectiveSlug,
+      name: name.isNotEmpty ? name : effectiveSlug,
       description: description,
+      license: license,
+      compatibility: compatibility,
+      allowedTools: allowedTools,
+      metadata: metadata,
+      extensions: extensions,
       markdownBody: markdownBody,
       truncated: truncated,
-      origin: SkillOrigin(
-        kind: kSkillSourceKindArchive,
-        rawInput: rawInput,
-      ),
+      origin: originOverride ??
+          SkillOrigin(
+            kind: kSkillSourceKindArchive,
+            rawInput: rawInput,
+          ),
       bundle: bundle,
       audit: audit,
       warnings: warnings,
@@ -1999,6 +2032,7 @@ class SkillBundleUploadResponse {
   factory SkillBundleUploadResponse.fromJson(Map<String, dynamic> json) {
     final rawBundle = json['bundle'];
     final rawAudit = json['audit'];
+    final rawExt = json['extensions'];
     return SkillBundleUploadResponse(
       ok: _b(json['ok'], true),
       bundle: rawBundle is Map
@@ -2011,6 +2045,12 @@ class SkillBundleUploadResponse {
       suggestedSlug: _s(json['suggested_slug']),
       name: _s(json['name']),
       description: _s(json['description']),
+      license: _s(json['license']),
+      compatibility: _s(json['compatibility']),
+      allowedTools: _sList(json['allowed_tools']),
+      metadata: _sMap(json['metadata']),
+      extensions:
+          rawExt is Map ? rawExt.cast<String, dynamic>() : const {},
       markdownBody: _s(json['markdown_body']),
       truncated: _b(json['truncated']),
       warnings: _sList(json['warnings']),
@@ -2066,6 +2106,9 @@ class SkillFetchRequest {
     this.ref = '',
     this.subpath = '',
     this.fetcherMachineId = '',
+    this.preferLocalFetch = true,
+    this.marketName = '',
+    this.marketSlug = '',
   });
 
   final String sourceInput;
@@ -2073,6 +2116,11 @@ class SkillFetchRequest {
   final String ref;
   final String subpath;
   final String fetcherMachineId;
+
+  /// 客户端本机优先拉取开关（不序列化到服务端请求，公网公开源在桌面端默认优先本机拉取并上传归档）。
+  final bool preferLocalFetch;
+  final String marketName;
+  final String marketSlug;
 
   Map<String, dynamic> toJson() => {
         'source_input': sourceInput,

@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -9,9 +10,112 @@ import '../../../data/export/sprout_card_exporter.dart';
 import '../../../domain/formatters.dart';
 import '../../../domain/sprout_garden.dart';
 import '../../../domain/sprout_growth.dart';
+import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/sprout_art.dart';
+import '../common/sprout_living_stage.dart';
+import 'sprout_game_chrome.dart';
 import 'sprout_theme_tokens.dart';
+
+/// 以纯温室游戏风格（雕花胡桃木镶黄铜外框 + 暖羊皮纸内页 + 火漆印章）打开单日标本详情与手记弹窗。
+Future<void> showSproutDaySpecimenDialog(
+  BuildContext context, {
+  required SproutDaySpecimen specimen,
+  required SproutPot pot,
+  required Future<void> Function(String text) onSaveNote,
+  Future<void> Function()? onHarvest,
+  Future<void> Function(bool nextPinned)? onTogglePin,
+  Future<void> Function()? onAddToShelf,
+}) {
+  return showDialog<void>(
+    context: context,
+    useRootNavigator: true,
+    barrierColor: const Color(0x9A1B110A),
+    builder: (ctx) {
+      final size = MediaQuery.sizeOf(ctx);
+      final reduced = QingyaMotion.isReduced(ctx);
+      final maxW = math.min(size.width - 36, 520.0);
+      final maxH = math.min(size.height - 56, 650.0);
+      return BackdropFilter(
+        filter: reduced
+            ? ui.ImageFilter.blur(sigmaX: 0, sigmaY: 0)
+            : ui.ImageFilter.blur(sigmaX: 4, sigmaY: 4),
+        child: Dialog(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          insetPadding: const EdgeInsets.all(16),
+          child: Theme(
+            data: sproutParchmentTheme(),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxW + 16, maxHeight: maxH + 16),
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10, right: 10),
+                    child: Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(20),
+                        gradient: const LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            Color(0xFF5E3E26),
+                            Color(0xFF3A2416),
+                            Color(0xFF28180E),
+                          ],
+                        ),
+                        border: Border.all(
+                          color: SproutGameColors.brassGold,
+                          width: 2.0,
+                        ),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x88150B05),
+                            blurRadius: 26,
+                            offset: Offset(0, 12),
+                          ),
+                        ],
+                      ),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: SproutGameColors.parchment,
+                          borderRadius: BorderRadius.circular(15),
+                          border: Border.all(
+                            color: SproutGameColors.woodFrame
+                                .withValues(alpha: 0.35),
+                            width: 1.0,
+                          ),
+                        ),
+                        child: SproutDaySpecimenSheet(
+                          specimen: specimen,
+                          pot: pot,
+                          onSaveNote: onSaveNote,
+                          onHarvest: onHarvest,
+                          onTogglePin: onTogglePin,
+                          onAddToShelf: onAddToShelf,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    top: 0,
+                    right: 0,
+                    child: SproutWaxSealCloseButton(
+                      tooltip: '关闭标本手记',
+                      onTap: () => Navigator.of(ctx).pop(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
 
 /// 单日标本详情与手记弹层（供温室主舞台「写手记」与展示架点击快速打开）。
 class SproutDaySpecimenSheet extends StatefulWidget {
@@ -68,11 +172,10 @@ class _SproutDaySpecimenSheetState extends State<SproutDaySpecimenSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.qingya;
     final s = widget.specimen;
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+      padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -80,26 +183,28 @@ class _SproutDaySpecimenSheetState extends State<SproutDaySpecimenSheet> {
           Row(
             children: [
               Container(
-                width: 76,
-                height: 76,
+                width: 82,
+                height: 82,
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  color: s.isBloom
-                      ? c.done.withValues(alpha: c.isDark ? 0.14 : 0.08)
-                      : c.surfaceSubtle,
-                  borderRadius: BorderRadius.circular(QingyaRadius.md),
+                  color: SproutGameColors.parchmentCard,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: SproutGameColors.woodFrame.withValues(alpha: 0.30),
+                  ),
                 ),
                 child: (s.drawPending && s.variety == null)
                     ? const QingyaPropArt(
                         prop: SproutPropKind.mysterySeed,
-                        size: 54,
+                        size: 56,
                       )
                     : QingyaPottedSprout(
                         stage: s.stage,
                         variety: s.variety,
                         pot: widget.pot,
                         mood: s.isBloom ? SproutMood.done : SproutMood.idle,
-                        size: 64,
+                        size: 72,
+                        animate: false,
                       ),
               ),
               const SizedBox(width: 14),
@@ -114,83 +219,80 @@ class _SproutDaySpecimenSheetState extends State<SproutDaySpecimenSheet> {
                       children: [
                         Text(
                           '${s.day} · ${s.displayName}',
-                          style: TextStyle(
-                            fontSize: 15.5,
-                            fontWeight: FontWeight.w700,
-                            color: c.textPrimary,
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                            color: SproutGameColors.inkPrimary,
                           ),
                         ),
                         if (s.effectiveDrawCount > 1)
-                          SproutTagPill(
-                            text: '共 ${s.effectiveDrawCount} 株',
-                            color: c.working,
-                            softColor: c.workingSoft,
+                          const _InkBadgePill(
+                            text: '多株收获',
+                            color: SproutGameColors.botanicalAmber,
                           ),
                         if (_harvested)
-                          SproutTagPill(
+                          const _InkBadgePill(
                             text: '已收录',
-                            color: c.done,
-                            softColor: c.doneSoft,
+                            color: SproutGameColors.botanicalGreen,
                           ),
                         if (_pinned)
-                          SproutTagPill(
-                            text: '置顶',
-                            color: c.working,
-                            softColor: c.workingSoft,
+                          const _InkBadgePill(
+                            text: '已置顶',
+                            color: SproutGameColors.waxSealRed,
                           ),
                       ],
                     ),
                     const SizedBox(height: 5),
-                    Text(
-                      (s.drawPending && s.variety == null)
-                          ? '今日成长分已达抽花门槛（150 / 500 / 1200 分），回到温室主舞台即可抽取花朵。'
-                          : (s.variety?.poemZh ?? s.stage.descriptionZh),
-                      style: TextStyle(
-                        fontSize: 12,
-                        height: 1.45,
-                        color: c.textSecondary,
-                      ),
-                    ),
+                    if (s.variety != null)
+                      SproutRarityBadge(rarity: s.variety!.rarity),
                   ],
                 ),
               ),
+              const SizedBox(width: 16),
             ],
           ),
           if (s.draws.length > 1) ...[
             const SizedBox(height: 12),
             Container(
-              padding: const EdgeInsets.all(10),
+              padding: const EdgeInsets.fromLTRB(10, 9, 10, 10),
               decoration: BoxDecoration(
-                color: c.surfaceSubtle,
-                borderRadius: BorderRadius.circular(QingyaRadius.md),
+                color: SproutGameColors.parchmentCard,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: SproutGameColors.woodFrame.withValues(alpha: 0.22),
+                ),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
                     '当日收获（${s.draws.length} 株）',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: c.textSecondary,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w800,
+                      color: SproutGameColors.inkSecondary,
                     ),
                   ),
                   const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      for (var i = 0; i < s.draws.length; i++) ...[
-                        if (i > 0) const SizedBox(width: 8),
-                        Expanded(
-                          child: Container(
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (var i = 0; i < s.draws.length; i++) ...[
+                          if (i > 0) const SizedBox(width: 8),
+                          Container(
+                            width: 88,
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
+                              horizontal: 6,
                               vertical: 7,
                             ),
                             decoration: BoxDecoration(
-                              color: c.card,
-                              borderRadius:
-                                  BorderRadius.circular(QingyaRadius.sm),
-                              border: Border.all(color: c.hairline, width: 0.7),
+                              color: SproutGameColors.parchmentElevated,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: SproutGameColors.woodFrame
+                                    .withValues(alpha: 0.24),
+                              ),
                             ),
                             child: Column(
                               children: [
@@ -198,7 +300,7 @@ class _SproutDaySpecimenSheetState extends State<SproutDaySpecimenSheet> {
                                   stage: SproutStage.bloom,
                                   variety: s.draws[i].variety,
                                   mood: SproutMood.done,
-                                  size: 28,
+                                  size: 46,
                                   glowStrength: 0.25,
                                 ),
                                 const SizedBox(height: 4),
@@ -206,39 +308,43 @@ class _SproutDaySpecimenSheetState extends State<SproutDaySpecimenSheet> {
                                   s.draws[i].variety.labelZh,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
+                                  style: const TextStyle(
                                     fontSize: 11.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: c.textPrimary,
+                                    fontWeight: FontWeight.w800,
+                                    color: SproutGameColors.inkPrimary,
                                   ),
                                 ),
-                                const SizedBox(height: 2),
+                                const SizedBox(height: 1),
                                 Text(
-                                  '第 ${s.draws[i].slot} 抽 · ${s.draws[i].variety.rarity.labelZh}',
+                                  '第${s.draws[i].slot}抽 · ${s.draws[i].variety.rarity.labelZh}',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 10.5,
-                                    color: c.textTertiary,
+                                  style: const TextStyle(
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: SproutGameColors.inkMuted,
                                   ),
                                 ),
                               ],
                             ),
                           ),
-                        ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 ],
               ),
             ),
           ],
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
             decoration: BoxDecoration(
-              color: c.surfaceSubtle,
-              borderRadius: BorderRadius.circular(QingyaRadius.md),
+              color: SproutGameColors.parchmentCard,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: SproutGameColors.woodFrame.withValues(alpha: 0.22),
+              ),
             ),
             child: Row(
               children: [
@@ -266,39 +372,64 @@ class _SproutDaySpecimenSheetState extends State<SproutDaySpecimenSheet> {
               runSpacing: 6,
               children: [
                 if (s.topProject.isNotEmpty)
-                  SproutTagPill(
+                  _InkBadgePill(
                     text: s.topProject,
-                    color: c.textSecondary,
-                    softColor: c.surfaceSubtle,
+                    color: SproutGameColors.inkSecondary,
                   ),
                 if (s.topAgent.isNotEmpty)
-                  SproutTagPill(
+                  _InkBadgePill(
                     text: s.topAgent,
-                    color: c.primary,
-                    softColor: c.primarySoft,
+                    color: SproutGameColors.woodFrame,
                   ),
                 for (final t in s.traits)
-                  SproutTagPill(
+                  _InkBadgePill(
                     text: t.labelZh,
-                    color: c.done,
-                    softColor: c.doneSoft,
+                    color: SproutGameColors.botanicalGreen,
                   ),
               ],
             ),
           ],
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
           TextField(
             controller: _noteCtrl,
             maxLength: 140,
             maxLines: 2,
+            style: const TextStyle(
+              fontSize: 13,
+              color: SproutGameColors.inkPrimary,
+            ),
             decoration: InputDecoration(
               labelText: '当日手记',
+              labelStyle: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: SproutGameColors.inkSecondary,
+              ),
               hintText: '记一句今天做完的事…',
+              hintStyle: const TextStyle(
+                fontSize: 12,
+                color: SproutGameColors.inkMuted,
+              ),
               filled: true,
-              fillColor: c.card,
+              fillColor: SproutGameColors.parchmentElevated,
               border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(QingyaRadius.md),
-                borderSide: BorderSide(color: c.hairline),
+                borderRadius: BorderRadius.circular(11),
+                borderSide: BorderSide(
+                  color: SproutGameColors.woodFrame.withValues(alpha: 0.30),
+                ),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(11),
+                borderSide: BorderSide(
+                  color: SproutGameColors.woodFrame.withValues(alpha: 0.30),
+                ),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(11),
+                borderSide: const BorderSide(
+                  color: SproutGameColors.botanicalGreen,
+                  width: 1.5,
+                ),
               ),
             ),
           ),
@@ -314,8 +445,12 @@ class _SproutDaySpecimenSheetState extends State<SproutDaySpecimenSheet> {
                 runSpacing: 8,
                 children: [
                   if (widget.onHarvest != null && !_harvested)
-                    OutlinedButton.icon(
-                      onPressed: _saving
+                    SproutGameButton(
+                      label: '收录',
+                      prop: SproutPropKind.harvestSeal,
+                      tone: SproutGameButtonTone.sage,
+                      compact: true,
+                      onTap: _saving
                           ? null
                           : () async {
                               setState(() => _saving = true);
@@ -328,56 +463,85 @@ class _SproutDaySpecimenSheetState extends State<SproutDaySpecimenSheet> {
                                 if (mounted) setState(() => _saving = false);
                               }
                             },
-                      icon: const QingyaPropArt(
-                        prop: SproutPropKind.harvestSeal,
-                        size: 15,
-                      ),
-                      label: const Text('收录'),
                     ),
                   if (widget.onTogglePin != null)
-                    OutlinedButton.icon(
-                      onPressed: _saving
+                    SproutGameButton(
+                      label: _pinned ? '取消置顶' : '置顶花架',
+                      icon: _pinned
+                          ? Icons.push_pin_rounded
+                          : Icons.push_pin_outlined,
+                      tone: _pinned
+                          ? SproutGameButtonTone.sage
+                          : SproutGameButtonTone.parchment,
+                      compact: true,
+                      onTap: _saving
                           ? null
                           : () async {
                               final next = !_pinned;
                               setState(() => _pinned = next);
                               await widget.onTogglePin!(next);
                             },
-                      icon: Icon(
-                        _pinned
-                            ? Icons.push_pin_rounded
-                            : Icons.push_pin_outlined,
-                        size: 14,
-                        color: _pinned ? c.working : null,
-                      ),
-                      label: Text(_pinned ? '取消置顶' : '置顶花架'),
                     ),
                   if (widget.onAddToShelf != null && s.isBloom)
-                    OutlinedButton.icon(
-                      onPressed: _saving ? null : widget.onAddToShelf,
-                      icon: const Icon(Icons.yard_outlined, size: 15),
-                      label: const Text('摆上花架'),
+                    SproutGameButton(
+                      label: '摆上花架',
+                      icon: Icons.yard_outlined,
+                      tone: SproutGameButtonTone.parchment,
+                      compact: true,
+                      onTap: _saving ? null : widget.onAddToShelf,
                     ),
                 ],
               ),
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  TextButton(
-                    onPressed:
-                        _saving ? null : () => Navigator.of(context).pop(),
-                    child: const Text('关闭'),
+                  SproutGameButton(
+                    label: '关闭',
+                    tone: SproutGameButtonTone.parchment,
+                    compact: true,
+                    onTap: _saving ? null : () => Navigator.of(context).pop(),
                   ),
-                  const SizedBox(width: 6),
-                  FilledButton(
-                    onPressed: _saving ? null : _submitNote,
-                    child: Text(_saving ? '保存中…' : '保存'),
+                  const SizedBox(width: 8),
+                  SproutGameButton(
+                    label: _saving ? '保存中…' : '保存手记',
+                    icon: Icons.check_rounded,
+                    tone: SproutGameButtonTone.wood,
+                    compact: true,
+                    loading: _saving,
+                    onTap: _saving ? null : _submitNote,
                   ),
                 ],
               ),
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _InkBadgePill extends StatelessWidget {
+  const _InkBadgePill({required this.text, required this.color});
+
+  final String text;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(99),
+        border: Border.all(color: color.withValues(alpha: 0.36), width: 0.8),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+          color: color,
+        ),
       ),
     );
   }
@@ -391,7 +555,6 @@ class _SheetStat extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.qingya;
     return Expanded(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -400,10 +563,10 @@ class _SheetStat extends StatelessWidget {
             value,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(
+            style: const TextStyle(
               fontSize: 14,
-              fontWeight: FontWeight.w700,
-              color: c.textPrimary,
+              fontWeight: FontWeight.w800,
+              color: SproutGameColors.inkPrimary,
               fontFeatures: kTabularFigures,
             ),
           ),
@@ -412,7 +575,11 @@ class _SheetStat extends StatelessWidget {
             label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 11, color: c.textTertiary),
+            style: const TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+              color: SproutGameColors.inkMuted,
+            ),
           ),
         ],
       ),
@@ -420,16 +587,18 @@ class _SheetStat extends StatelessWidget {
   }
 }
 
-/// 温室高光标本分享卡弹窗（支持导出高清 PNG 与复制摘要）。
+/// 温室博物馆羊皮纸标本典藏卡弹窗（雕花木框 + 实景花房拱窗 + 火漆印章，支持导出高清 PNG 与复制摘要）。
 class SproutShareCardDialog extends StatefulWidget {
   const SproutShareCardDialog({
     super.key,
     required this.garden,
     required this.liveGrowth,
+    this.activeSkyPhase = GreenhouseSkyPhase.day,
   });
 
   final SproutGardenSnapshot garden;
   final SproutGrowthState liveGrowth;
+  final GreenhouseSkyPhase activeSkyPhase;
 
   @override
   State<SproutShareCardDialog> createState() => _SproutShareCardDialogState();
@@ -502,314 +671,560 @@ class _SproutShareCardDialogState extends State<SproutShareCardDialog> {
     }
   }
 
+  SproutSceneBackdrop _backdropFor(GreenhouseSkyPhase phase) => switch (phase) {
+        GreenhouseSkyPhase.morning => SproutSceneBackdrop.morning,
+        GreenhouseSkyPhase.day => SproutSceneBackdrop.day,
+        GreenhouseSkyPhase.dusk => SproutSceneBackdrop.dusk,
+        GreenhouseSkyPhase.night => SproutSceneBackdrop.night,
+      };
+
   @override
   Widget build(BuildContext context) {
-    final c = context.qingya;
     final g = widget.garden;
     final live = widget.liveGrowth;
     final todaySpec = g.todaySpecimen;
-    final poem = (live.isMaxStage && live.variety != null)
-        ? live.variety!.poemZh
-        : live.stage.descriptionZh;
+    final badge = g.profile.featuredBadge;
+    final backdrop = _backdropFor(widget.activeSkyPhase);
+    final reduced = QingyaMotion.isReduced(context);
+    final noteOrPoem = (todaySpec != null && todaySpec.note.trim().isNotEmpty)
+        ? '“${todaySpec.note.trim()}”'
+        : ((live.isMaxStage && live.variety != null)
+            ? live.variety!.poemZh
+            : null);
 
-    return Dialog(
-      elevation: 0,
-      backgroundColor: Colors.transparent,
-      surfaceTintColor: Colors.transparent,
-      shape: const RoundedRectangleBorder(side: BorderSide.none),
-      insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 20),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 360),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              RepaintBoundary(
-                key: _cardKey,
-                child: Container(
-                  padding: const EdgeInsets.all(22),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(20),
-                    gradient: const LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [
-                        Color(0xFF16241F),
-                        Color(0xFF0E1618),
-                        Color(0xFF0B1013),
-                      ],
-                    ),
-                    border: Border.all(
-                      color: const Color(0xFF4AE4A2).withValues(alpha: 0.28),
-                    ),
-                    boxShadow: const [
-                      BoxShadow(
-                        color: Color(0x66000000),
-                        blurRadius: 28,
-                        offset: Offset(0, 12),
-                      ),
-                    ],
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Row(
-                        children: [
-                          const Text(
-                            '轻芽温室 · 标本典藏卡',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: Color(0xFFA7F3D0),
-                              letterSpacing: 0.2,
-                            ),
-                          ),
-                          const Spacer(),
-                          Text(
-                            g.today,
-                            style: const TextStyle(
-                              fontSize: 11.5,
-                              color: Color(0xFF9CA3AF),
-                              fontFeatures: kTabularFigures,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 16),
-                      Container(
-                        width: 140,
-                        height: 140,
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: RadialGradient(
-                            colors: [
-                              const Color(0xFF34D399).withValues(alpha: 0.20),
-                              Colors.transparent,
-                            ],
-                          ),
-                        ),
-                        child: QingyaPottedSprout(
-                          stage: live.stage,
-                          variety: live.variety,
-                          pot: g.profile.equippedPot,
-                          mood: SproutMood.done,
-                          size: 116,
-                          glowStrength: 0.58,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        alignment: WrapAlignment.center,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Text(
-                            live.displayTitle,
-                            style: const TextStyle(
-                              fontSize: 20,
-                              fontWeight: FontWeight.w700,
-                              color: Colors.white,
-                            ),
-                          ),
-                          if (live.isMaxStage && live.variety != null)
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: const Color(0x24FBBF24),
-                                borderRadius: BorderRadius.circular(99),
-                              ),
-                              child: Text(
-                                live.variety!.rarity.labelZh,
-                                style: const TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: Color(0xFFFDE68A),
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        '${g.summary.treeTitle} · ${g.profile.equippedPot.labelZh} · ${live.score} 分',
-                        style: const TextStyle(
-                          fontSize: 11.5,
-                          color: Color(0xFFD1D5DB),
-                          fontFeatures: kTabularFigures,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        child: Text(
-                          todaySpec != null && todaySpec.note.trim().isNotEmpty
-                              ? '“${todaySpec.note.trim()}”'
-                              : poem,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            fontSize: 11.5,
-                            height: 1.42,
-                            color: Color(0xFF9CA3AF),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 14),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.05),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: _DarkCardStat(
-                                label: '累计绽放',
-                                value: '${g.summary.totalBlooms} 朵',
-                              ),
-                            ),
-                            Expanded(
-                              child: _DarkCardStat(
-                                label: '连续活跃',
-                                value: '${g.summary.currentStreak} 天',
-                              ),
-                            ),
-                            Expanded(
-                              child: _DarkCardStat(
-                                label: '品种图鉴',
-                                value:
-                                    '${g.unlockedVarietyCount}/${SproutVariety.values.length}',
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              if (_statusMsg != null) ...[
-                const SizedBox(height: 10),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: c.cardElevated,
-                    borderRadius: BorderRadius.circular(QingyaRadius.sm),
-                    border: Border.all(color: c.hairline),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        _statusMsg!,
-                        textAlign: TextAlign.center,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: _isError ? c.confirm : c.done,
-                        ),
-                      ),
-                      if (_lastExport != null &&
-                          !_lastExport!.downloadedInBrowser) ...[
-                        const SizedBox(height: 4),
-                        Wrap(
-                          spacing: 8,
-                          alignment: WrapAlignment.center,
-                          children: [
-                            if (_lastExport!.canRevealInFolder)
-                              TextButton.icon(
-                                onPressed: () => revealExportedSproutCard(
-                                  _lastExport!.savedPath,
-                                ),
-                                icon: const Icon(
-                                  Icons.folder_open_rounded,
-                                  size: 14,
-                                ),
-                                label: const Text('打开目录'),
-                                style: TextButton.styleFrom(
-                                  minimumSize: const Size(0, 28),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                  ),
-                                  textStyle: const TextStyle(fontSize: 11.5),
-                                ),
-                              ),
-                            TextButton.icon(
-                              onPressed: () async {
-                                await Clipboard.setData(
-                                  ClipboardData(text: _lastExport!.savedPath),
-                                );
-                                if (!mounted) return;
-                                setState(() => _statusMsg = '已复制图片路径');
-                              },
-                              icon: const Icon(Icons.link_rounded, size: 14),
-                              label: const Text('复制路径'),
-                              style: TextButton.styleFrom(
-                                minimumSize: const Size(0, 28),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                ),
-                                textStyle: const TextStyle(fontSize: 11.5),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ],
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                alignment: WrapAlignment.center,
-                crossAxisAlignment: WrapCrossAlignment.center,
+    return BackdropFilter(
+      filter: reduced
+          ? ui.ImageFilter.blur(sigmaX: 0, sigmaY: 0)
+          : ui.ImageFilter.blur(sigmaX: 4, sigmaY: 4),
+      child: Dialog(
+        elevation: 0,
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        shape: const RoundedRectangleBorder(side: BorderSide.none),
+        insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+        child: SafeArea(
+          child: Theme(
+            data: sproutParchmentTheme(),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 404),
+            child: SingleChildScrollView(
+              child: Stack(
+                clipBehavior: Clip.none,
                 children: [
-                  FilledButton.tonalIcon(
-                    onPressed: _copySummary,
-                    icon: const Icon(Icons.copy_rounded, size: 14),
-                    label: const Text('复制摘要'),
-                  ),
-                  FilledButton.icon(
-                    onPressed: _exporting ? null : _exportPngCard,
-                    icon: const Icon(Icons.download_rounded, size: 15),
-                    label: Text(_exporting ? '保存中…' : '保存高清图卡'),
-                  ),
-                  TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    style: TextButton.styleFrom(
-                      foregroundColor: Colors.white.withValues(alpha: 0.85),
-                      backgroundColor: Colors.black.withValues(alpha: 0.35),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12, right: 12),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // 可直接导出为高清典藏图卡的木艺镶金羊皮纸植物标本版画
+                        RepaintBoundary(
+                          key: _cardKey,
+                          child: Container(
+                            padding: const EdgeInsets.all(7),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(22),
+                              gradient: const LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [
+                                  Color(0xFF634127),
+                                  Color(0xFF3E2617),
+                                  Color(0xFF28180E),
+                                ],
+                              ),
+                              border: Border.all(
+                                color: SproutGameColors.brassGold,
+                                width: 2.0,
+                              ),
+                              boxShadow: const [
+                                BoxShadow(
+                                  color: Color(0x88160B05),
+                                  blurRadius: 28,
+                                  offset: Offset(0, 12),
+                                ),
+                              ],
+                            ),
+                            child: Container(
+                              padding: const EdgeInsets.all(6),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(16),
+                                gradient: const LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [
+                                    Color(0xFFFDF8EC),
+                                    Color(0xFFF3E8D1),
+                                  ],
+                                ),
+                              ),
+                              child: Container(
+                                padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: SproutGameColors.brassGold
+                                        .withValues(alpha: 0.62),
+                                    width: 1.1,
+                                  ),
+                                ),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        const QingyaPropArt(
+                                          prop: SproutPropKind.greenhouse,
+                                          size: 18,
+                                        ),
+                                        const SizedBox(width: 6),
+                                        const Text(
+                                          '轻芽温室 · 标本典藏卡',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w800,
+                                            color: SproutGameColors.inkPrimary,
+                                            letterSpacing: 0.3,
+                                          ),
+                                        ),
+                                        const Spacer(),
+                                        Text(
+                                          g.today,
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700,
+                                            color: SproutGameColors.inkMuted,
+                                            fontFeatures: kTabularFigures,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Container(
+                                      height: 1,
+                                      color: SproutGameColors.woodFrame
+                                          .withValues(alpha: 0.18),
+                                    ),
+                                    const SizedBox(height: 14),
+                                    // 实景玻璃花房拱窗标本主视图 + 右下角火漆典藏印章
+                                    SizedBox(
+                                      width: 214,
+                                      height: 196,
+                                      child: Stack(
+                                        alignment: Alignment.center,
+                                        clipBehavior: Clip.none,
+                                        children: [
+                                          Container(
+                                            width: 186,
+                                            height: 190,
+                                            decoration: BoxDecoration(
+                                              borderRadius:
+                                                  const BorderRadius.vertical(
+                                                top: Radius.circular(93),
+                                                bottom: Radius.circular(14),
+                                              ),
+                                              border: Border.all(
+                                                color: const Color(0xFF6B482B),
+                                                width: 2.6,
+                                              ),
+                                              boxShadow: const [
+                                                BoxShadow(
+                                                  color: Color(0x3024150A),
+                                                  blurRadius: 10,
+                                                  offset: Offset(0, 4),
+                                                ),
+                                              ],
+                                            ),
+                                            child: ClipRRect(
+                                              borderRadius:
+                                                  const BorderRadius.vertical(
+                                                top: Radius.circular(90),
+                                                bottom: Radius.circular(11),
+                                              ),
+                                              child: Stack(
+                                                alignment:
+                                                    Alignment.bottomCenter,
+                                                children: [
+                                                  Positioned.fill(
+                                                    child: Image.asset(
+                                                      backdrop.assetPath,
+                                                      fit: BoxFit.cover,
+                                                      filterQuality:
+                                                          FilterQuality.medium,
+                                                      errorBuilder: (_, __, ___) =>
+                                                          const ColoredBox(
+                                                        color:
+                                                            Color(0xFFE7DBC6),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  Positioned(
+                                                    left: 0,
+                                                    right: 0,
+                                                    bottom: 0,
+                                                    height: 26,
+                                                    child: DecoratedBox(
+                                                      decoration: BoxDecoration(
+                                                        gradient:
+                                                            const LinearGradient(
+                                                          begin: Alignment
+                                                              .topCenter,
+                                                          end: Alignment
+                                                              .bottomCenter,
+                                                          colors: [
+                                                            Color(0xFF9C724A),
+                                                            Color(0xFF6D4B2E),
+                                                          ],
+                                                        ),
+                                                        border: Border(
+                                                          top: BorderSide(
+                                                            color: const Color(
+                                                                    0xFFF6DFAB)
+                                                                .withValues(
+                                                                    alpha: 0.65),
+                                                            width: 1.2,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  Positioned(
+                                                    bottom: 8,
+                                                    child: QingyaPottedSprout(
+                                                      stage: live.stage,
+                                                      variety: live.variety,
+                                                      pot:
+                                                          g.profile.equippedPot,
+                                                      mood: SproutMood.done,
+                                                      size: 146,
+                                                      glowStrength: 0.45,
+                                                      animate: false,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                          if (badge != null)
+                                            Positioned(
+                                              top: 10,
+                                              right: 6,
+                                              child: Container(
+                                                padding:
+                                                    const EdgeInsets.all(4),
+                                                decoration: BoxDecoration(
+                                                  shape: BoxShape.circle,
+                                                  color: SproutGameColors
+                                                      .parchmentElevated,
+                                                  border: Border.all(
+                                                    color: SproutGameColors
+                                                        .brassGold,
+                                                    width: 1.4,
+                                                  ),
+                                                  boxShadow: const [
+                                                    BoxShadow(
+                                                      color: Color(0x401E1108),
+                                                      blurRadius: 6,
+                                                      offset: Offset(0, 2),
+                                                    ),
+                                                  ],
+                                                ),
+                                                child: QingyaMilestoneBadgeArt(
+                                                  badge: badge,
+                                                  size: 32,
+                                                ),
+                                              ),
+                                            ),
+                                          Positioned(
+                                            right: 4,
+                                            bottom: 2,
+                                            child: Transform.rotate(
+                                              angle: -0.14,
+                                              child: Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 7,
+                                                  vertical: 4,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: SproutGameColors
+                                                      .waxSealRed
+                                                      .withValues(alpha: 0.92),
+                                                  borderRadius:
+                                                      BorderRadius.circular(8),
+                                                  border: Border.all(
+                                                    color:
+                                                        const Color(0xFFF6DFAB),
+                                                    width: 1.1,
+                                                  ),
+                                                  boxShadow: const [
+                                                    BoxShadow(
+                                                      color: Color(0x40260F0B),
+                                                      blurRadius: 6,
+                                                      offset: Offset(0, 2),
+                                                    ),
+                                                  ],
+                                                ),
+                                                child: const Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    QingyaPropArt(
+                                                      prop: SproutPropKind
+                                                          .harvestSeal,
+                                                      size: 14,
+                                                    ),
+                                                    SizedBox(width: 3),
+                                                    Text(
+                                                      '典藏',
+                                                      style: TextStyle(
+                                                        fontSize: 10,
+                                                        fontWeight:
+                                                            FontWeight.w800,
+                                                        color:
+                                                            Color(0xFFFFF5E0),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(height: 12),
+                                    Wrap(
+                                      spacing: 6,
+                                      runSpacing: 4,
+                                      alignment: WrapAlignment.center,
+                                      crossAxisAlignment:
+                                          WrapCrossAlignment.center,
+                                      children: [
+                                        Text(
+                                          live.displayTitle,
+                                          style: const TextStyle(
+                                            fontSize: 20,
+                                            fontWeight: FontWeight.w800,
+                                            color: SproutGameColors.inkPrimary,
+                                          ),
+                                        ),
+                                        if (live.isMaxStage &&
+                                            live.variety != null)
+                                          SproutRarityBadge(
+                                            rarity: live.variety!.rarity,
+                                          ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '${g.summary.treeTitle} · ${g.profile.equippedPot.labelZh} · ${live.score} 分',
+                                      style: const TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: SproutGameColors.inkSecondary,
+                                        fontFeatures: kTabularFigures,
+                                      ),
+                                    ),
+                                    if (noteOrPoem != null &&
+                                        noteOrPoem.isNotEmpty) ...[
+                                      const SizedBox(height: 8),
+                                      Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                        ),
+                                        child: Text(
+                                          noteOrPoem,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          textAlign: TextAlign.center,
+                                          style: const TextStyle(
+                                            fontSize: 11.5,
+                                            height: 1.42,
+                                            color: SproutGameColors.inkMuted,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                    const SizedBox(height: 12),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 10,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: SproutGameColors.parchmentCard,
+                                        borderRadius: BorderRadius.circular(11),
+                                        border: Border.all(
+                                          color: SproutGameColors.woodFrame
+                                              .withValues(alpha: 0.22),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Expanded(
+                                            child: _ParchmentCardStat(
+                                              label: '累计绽放',
+                                              value:
+                                                  '${g.summary.totalBlooms} 朵',
+                                            ),
+                                          ),
+                                          Container(
+                                            width: 1,
+                                            height: 26,
+                                            color: SproutGameColors.woodFrame
+                                                .withValues(alpha: 0.18),
+                                          ),
+                                          Expanded(
+                                            child: _ParchmentCardStat(
+                                              label: '连续活跃',
+                                              value:
+                                                  '${g.summary.currentStreak} 天',
+                                            ),
+                                          ),
+                                          Container(
+                                            width: 1,
+                                            height: 26,
+                                            color: SproutGameColors.woodFrame
+                                                .withValues(alpha: 0.18),
+                                          ),
+                                          Expanded(
+                                            child: _ParchmentCardStat(
+                                              label: '品种图鉴',
+                                              value:
+                                                  '${g.unlockedVarietyCount}/${SproutVariety.values.length}',
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (_statusMsg != null) ...[
+                          const SizedBox(height: 10),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: SproutGameColors.parchmentElevated,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: SproutGameColors.woodFrame
+                                    .withValues(alpha: 0.35),
+                              ),
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  _statusMsg!,
+                                  textAlign: TextAlign.center,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: _isError
+                                        ? SproutGameColors.waxSealRed
+                                        : SproutGameColors.botanicalGreen,
+                                  ),
+                                ),
+                                if (_lastExport != null &&
+                                    !_lastExport!.downloadedInBrowser) ...[
+                                  const SizedBox(height: 6),
+                                  Wrap(
+                                    spacing: 8,
+                                    alignment: WrapAlignment.center,
+                                    children: [
+                                      if (_lastExport!.canRevealInFolder)
+                                        SproutGameButton(
+                                          label: '打开目录',
+                                          icon: Icons.folder_open_rounded,
+                                          tone: SproutGameButtonTone.parchment,
+                                          compact: true,
+                                          onTap: () => revealExportedSproutCard(
+                                            _lastExport!.savedPath,
+                                          ),
+                                        ),
+                                      SproutGameButton(
+                                        label: '复制路径',
+                                        icon: Icons.link_rounded,
+                                        tone: SproutGameButtonTone.parchment,
+                                        compact: true,
+                                        onTap: () async {
+                                          await Clipboard.setData(
+                                            ClipboardData(
+                                              text: _lastExport!.savedPath,
+                                            ),
+                                          );
+                                          if (!mounted) return;
+                                          setState(
+                                            () => _statusMsg = '已复制图片路径',
+                                          );
+                                        },
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Expanded(
+                              child: SproutGameButton(
+                                label: '复制摘要',
+                                icon: Icons.copy_rounded,
+                                tone: SproutGameButtonTone.parchment,
+                                expand: true,
+                                onTap: _copySummary,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: SproutGameButton(
+                                label: _exporting ? '保存中…' : '保存高清图卡',
+                                icon: Icons.download_rounded,
+                                tone: SproutGameButtonTone.gold,
+                                expand: true,
+                                loading: _exporting,
+                                onTap: _exporting ? null : _exportPngCard,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
-                    child: const Text('关闭'),
+                  ),
+                  Positioned(
+                    top: 0,
+                    right: 0,
+                    child: SproutWaxSealCloseButton(
+                      tooltip: '关闭标本典藏卡',
+                      onTap: () => Navigator.of(context).pop(),
+                    ),
                   ),
                 ],
               ),
-            ],
+            ),
           ),
+        ),
         ),
       ),
     );
   }
 }
 
-class _DarkCardStat extends StatelessWidget {
-  const _DarkCardStat({required this.label, required this.value});
+class _ParchmentCardStat extends StatelessWidget {
+  const _ParchmentCardStat({required this.label, required this.value});
   final String label;
   final String value;
 
@@ -822,15 +1237,19 @@ class _DarkCardStat extends StatelessWidget {
           value,
           style: const TextStyle(
             fontSize: 14.5,
-            fontWeight: FontWeight.w700,
-            color: Colors.white,
+            fontWeight: FontWeight.w800,
+            color: SproutGameColors.inkPrimary,
             fontFeatures: kTabularFigures,
           ),
         ),
         const SizedBox(height: 2),
         Text(
           label,
-          style: const TextStyle(fontSize: 10.5, color: Color(0xFF9CA3AF)),
+          style: const TextStyle(
+            fontSize: 10.5,
+            fontWeight: FontWeight.w600,
+            color: SproutGameColors.inkMuted,
+          ),
         ),
       ],
     );

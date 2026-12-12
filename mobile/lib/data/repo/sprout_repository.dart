@@ -120,6 +120,8 @@ class SproutGardenNotifier
   static const _kLocalSinceDayV2 = 'sprout_local_since_day_v2';
   static const _kLocalDrawsV2 = 'sprout_local_draws_v2';
   static const _kLocalDrawsV3 = 'sprout_local_draws_v3';
+  static const _kLocalTicketsV5 = 'sprout_local_tickets_v5';
+  static const _kLocalClaimedQuestsV5 = 'sprout_local_claimed_quests_v5';
 
   int _reqSeq = 0;
   bool _fetching = false;
@@ -128,6 +130,8 @@ class SproutGardenNotifier
   SproutGardenSnapshot? _demoCache;
   SproutGardenSnapshot? _rawV1Base;
   final Map<String, List<SproutDayDraw>> _demoDraws = {};
+  int _demoTickets = 3;
+  final Map<String, Map<String, String>> _demoClaimedQuests = {};
 
   Duration get _currentCooldown =>
       _pageVisible ? _visibleMinInterval : _hiddenMinInterval;
@@ -213,11 +217,17 @@ class SproutGardenNotifier
     final draws = _decodeDraws(
       prefs.getString(_kLocalDrawsV3) ?? prefs.getString(_kLocalDrawsV2),
     );
+    final localTickets = prefs.getInt(_kLocalTicketsV5) ?? 0;
+    final claimedMap = _decodeClaimedQuests(
+      prefs.getString(_kLocalClaimedQuestsV5),
+    );
     final evaluated = evaluateLocalLotteryEpoch(
       raw,
       sinceDay: sinceDay,
       existingDraws: draws,
       liveTodayScore: _currentLiveTodayScore(),
+      ticketBalance: localTickets,
+      claimedQuestsToday: claimedMap[raw.today] ?? const {},
     );
     if (evaluated.autoSettled.isNotEmpty) {
       for (final d in evaluated.autoSettled) {
@@ -264,6 +274,30 @@ class SproutGardenNotifier
     });
   }
 
+  Map<String, Map<String, String>> _decodeClaimedQuests(String? rawJson) {
+    if (rawJson == null || rawJson.trim().isEmpty) return {};
+    try {
+      final decoded = jsonDecode(rawJson);
+      if (decoded is Map) {
+        final out = <String, Map<String, String>>{};
+        decoded.forEach((dayKey, value) {
+          if (value is Map) {
+            final dayMap = <String, String>{};
+            value.forEach((qKey, ts) {
+              dayMap['$qKey'] = '$ts';
+            });
+            if (dayMap.isNotEmpty) out['$dayKey'] = dayMap;
+          }
+        });
+        return out;
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  String _encodeClaimedQuests(Map<String, Map<String, String>> data) =>
+      jsonEncode(data);
+
   Future<void> refresh({bool silent = false}) async {
     final settings = _ref.read(settingsProvider);
     final conn = _ref.read(activeConnectionProvider);
@@ -288,6 +322,8 @@ class SproutGardenNotifier
             ? base.profile.sinceDay
             : base.today,
         existingDraws: _demoDraws,
+        ticketBalance: _demoTickets,
+        claimedQuestsToday: _demoClaimedQuests[base.today] ?? const {},
       );
       _demoCache = evaluated.garden;
       state = AsyncValue.data(_demoCache!);
@@ -366,24 +402,40 @@ class SproutGardenNotifier
     }
   }
 
-  /// 抽取今日花朵（满 150 / 500 / 1200 分每日最多 3 抽，15 抽典藏保底必出传说）。
-  Future<SproutDrawResult> drawToday() async {
+  /// 抽取今日花朵（单抽兼容入口）。
+  Future<SproutDrawResult> drawToday() => drawBatch(count: 1);
+
+  /// 按指定次数与卡池抽取花朵（支持单抽与五连抽，自动优先扣除当日免费抽数，再扣除攒存花种券）。
+  Future<SproutDrawResult> drawBatch({
+    int count = 1,
+    SproutDrawPool? pool,
+  }) async {
     final cur = state.valueOrNull;
     if (cur == null) {
       throw StateError('温室数据尚未就绪');
     }
+    final safeCount = count < 1 ? 1 : (count > 10 ? 10 : count);
+    final targetPool = pool ?? cur.profile.drawPool;
     final settings = _ref.read(settingsProvider);
     final conn = _ref.read(activeConnectionProvider);
     if (conn.isLocalMode && !conn.canRequestApi) {
       throw StateError('本地服务尚未就绪');
     }
     if (conn.demoMode || !conn.canRequestApi) {
+      final base = (_demoCache ?? cur).withProfile(
+        (_demoCache ?? cur).profile.copyWith(drawPool: targetPool),
+      );
       final res = _drawInMemory(
-        base: _demoCache ?? cur,
+        base: base,
         sinceDay: cur.profile.sinceDay.isNotEmpty
             ? cur.profile.sinceDay
             : cur.today,
         draws: _demoDraws,
+        count: safeCount,
+        pool: targetPool,
+        ticketBalance: _demoTickets,
+        claimedQuestsToday: _demoClaimedQuests[base.today] ?? const {},
+        onTicketBalanceChanged: (next) => _demoTickets = next,
       );
       _demoCache = res.garden;
       state = AsyncValue.data(res.garden);
@@ -394,11 +446,11 @@ class SproutGardenNotifier
     }
 
     try {
-      final client = RestClient(
-        baseUrl: conn.baseUrl,
-        apiKey: conn.apiKey,
+      final client = _clientFactory(conn.baseUrl, conn.apiKey);
+      final res = await client.drawTodaySprout(
+        count: safeCount,
+        pool: targetPool.slug,
       );
-      final res = await client.drawTodaySprout();
       if (mounted) {
         state = AsyncValue.data(res.garden);
         if (settings.islandSproutEnabled) {
@@ -407,7 +459,7 @@ class SproutGardenNotifier
       }
       return res;
     } on RestException catch (e) {
-      // 兼容尚未升级至 v3 接口的远端服务端：本地持久化多抽与 15 抽保底
+      // 兼容尚未升级接口的远端服务端：本地持久化抽花、花种券与保底
       if (e.statusCode != 404 && e.statusCode != 405) rethrow;
       final prefs = await SharedPreferences.getInstance();
       var sinceDay = (prefs.getString(_kLocalSinceDayV2) ?? '').trim();
@@ -418,13 +470,26 @@ class SproutGardenNotifier
       final draws = _decodeDraws(
         prefs.getString(_kLocalDrawsV3) ?? prefs.getString(_kLocalDrawsV2),
       );
+      var localTickets = prefs.getInt(_kLocalTicketsV5) ?? 0;
+      final claimedMap = _decodeClaimedQuests(
+        prefs.getString(_kLocalClaimedQuestsV5),
+      );
+      final base = (_rawV1Base ?? cur).withProfile(
+        (_rawV1Base ?? cur).profile.copyWith(drawPool: targetPool),
+      );
       final res = _drawInMemory(
-        base: _rawV1Base ?? cur,
+        base: base,
         sinceDay: sinceDay,
         draws: draws,
         liveTodayScore: _currentLiveTodayScore(),
+        count: safeCount,
+        pool: targetPool,
+        ticketBalance: localTickets,
+        claimedQuestsToday: claimedMap[base.today] ?? const {},
+        onTicketBalanceChanged: (next) => localTickets = next,
       );
       await prefs.setString(_kLocalDrawsV3, _encodeDraws(draws));
+      await prefs.setInt(_kLocalTicketsV5, localTickets);
       if (mounted) {
         state = AsyncValue.data(res.garden);
         if (settings.islandSproutEnabled) {
@@ -435,72 +500,303 @@ class SproutGardenNotifier
     }
   }
 
-  SproutDrawResult _drawInMemory({
+  /// 领取每日任务奖励的花种券（可跨日攒存用于单抽或五连抽）。
+  Future<SproutClaimQuestResult> claimQuest(String questId) async {
+    final cur = state.valueOrNull;
+    if (cur == null) {
+      throw StateError('温室数据尚未就绪');
+    }
+    final conn = _ref.read(activeConnectionProvider);
+    if (conn.isLocalMode && !conn.canRequestApi) {
+      throw StateError('本地服务尚未就绪');
+    }
+    if (conn.demoMode || !conn.canRequestApi) {
+      final base = _demoCache ?? cur;
+      final todayClaimed = _demoClaimedQuests[base.today] ??= {};
+      final res = _claimQuestInMemory(
+        base: base,
+        questId: questId,
+        sinceDay: base.profile.sinceDay.isNotEmpty
+            ? base.profile.sinceDay
+            : base.today,
+        draws: _demoDraws,
+        ticketBalance: _demoTickets,
+        claimedToday: todayClaimed,
+        onTicketBalanceChanged: (next) => _demoTickets = next,
+      );
+      _demoCache = res.garden;
+      state = AsyncValue.data(res.garden);
+      return res;
+    }
+
+    try {
+      final client = _clientFactory(conn.baseUrl, conn.apiKey);
+      final res = await client.claimSproutQuest(questId);
+      if (mounted) {
+        state = AsyncValue.data(res.garden);
+      }
+      return res;
+    } on RestException catch (e) {
+      if (e.statusCode != 404 && e.statusCode != 405) rethrow;
+      final prefs = await SharedPreferences.getInstance();
+      var sinceDay = (prefs.getString(_kLocalSinceDayV2) ?? '').trim();
+      if (sinceDay.isEmpty) {
+        sinceDay = cur.today;
+        await prefs.setString(_kLocalSinceDayV2, sinceDay);
+      }
+      final draws = _decodeDraws(
+        prefs.getString(_kLocalDrawsV3) ?? prefs.getString(_kLocalDrawsV2),
+      );
+      var localTickets = prefs.getInt(_kLocalTicketsV5) ?? 0;
+      final claimedMap = _decodeClaimedQuests(
+        prefs.getString(_kLocalClaimedQuestsV5),
+      );
+      final todayClaimed = claimedMap[cur.today] ??= {};
+      final res = _claimQuestInMemory(
+        base: _rawV1Base ?? cur,
+        questId: questId,
+        sinceDay: sinceDay,
+        draws: draws,
+        liveTodayScore: _currentLiveTodayScore(),
+        ticketBalance: localTickets,
+        claimedToday: todayClaimed,
+        onTicketBalanceChanged: (next) => localTickets = next,
+      );
+      await prefs.setInt(_kLocalTicketsV5, localTickets);
+      await prefs.setString(
+        _kLocalClaimedQuestsV5,
+        _encodeClaimedQuests(claimedMap),
+      );
+      if (mounted) {
+        state = AsyncValue.data(res.garden);
+      }
+      return res;
+    }
+  }
+
+  SproutClaimQuestResult _claimQuestInMemory({
     required SproutGardenSnapshot base,
+    required String questId,
     required String sinceDay,
     required Map<String, List<SproutDayDraw>> draws,
     int? liveTodayScore,
+    required int ticketBalance,
+    required Map<String, String> claimedToday,
+    required void Function(int nextBalance) onTicketBalanceChanged,
   }) {
     final before = evaluateLocalLotteryEpoch(
       base,
       sinceDay: sinceDay,
       existingDraws: draws,
       liveTodayScore: liveTodayScore,
+      ticketBalance: ticketBalance,
+      claimedQuestsToday: claimedToday,
     );
-    for (final d in before.autoSettled) {
-      (draws[d.day] ??= <SproutDayDraw>[]).add(d);
-    }
-    final lot = before.garden.lottery;
-    final todayScore = before.garden.todaySpecimen?.score ?? 0;
-    if (lot.todayDrawsRemaining <= 0) {
-      if (lot.todayDrawsUsed >= lot.maxDrawsPerDay) {
-        throw StateError('今日 ${lot.maxDrawsPerDay} 次抽花机会已全部用完');
+    SproutDailyQuest? target;
+    for (final q in before.garden.dailyQuests) {
+      if (q.id == questId) {
+        target = q;
+        break;
       }
-      final nextSlot = lot.todayDrawsUsed + 1;
-      final needScore = sproutThresholdForSlot(nextSlot);
-      throw StateError('今日成长分尚未达到第 $nextSlot 抽门槛 $needScore 分（当前 $todayScore 分）');
     }
-    final nextSlot = lot.todayDrawsUsed + 1;
-    final rng = math.Random();
-    final picked = drawLotteryVariety(
-      pityCount: before.pityBeforeNext,
-      unlocked: before.unlockedBeforeNext,
-      recentVarieties: before.recentBeforeNext,
-      sameDayUsed: before.sameDayBeforeNext,
-      affinityTraits: before.garden.todaySpecimen?.traits ?? const [],
-      drawSlot: nextSlot,
-      nextUnitRandom: rng.nextDouble,
-    );
-    final isNew = !before.unlockedBeforeNext.contains(picked.variety);
-    (draws[base.today] ??= <SproutDayDraw>[]).add(
-      SproutDayDraw(
-        day: base.today,
-        slot: nextSlot,
-        variety: picked.variety,
-        isPity: picked.isPity,
-        drawnAt: DateTime.now().toUtc().toIso8601String(),
-      ),
-    );
+    if (target == null) {
+      throw StateError('未知的每日任务');
+    }
+    if (!target.completed) {
+      throw StateError('该任务尚未达成，完成后再来领取花种券吧');
+    }
+    if (target.claimed) {
+      throw StateError('今日已领取过该任务奖励');
+    }
+    claimedToday[questId] = DateTime.now().toUtc().toIso8601String();
+    final nextBalance = ticketBalance + target.rewardTickets;
+    onTicketBalanceChanged(nextBalance);
     final after = evaluateLocalLotteryEpoch(
       base,
       sinceDay: sinceDay,
       existingDraws: draws,
       liveTodayScore: liveTodayScore,
+      ticketBalance: nextBalance,
+      claimedQuestsToday: claimedToday,
     );
+    return SproutClaimQuestResult(
+      questId: questId,
+      rewardTickets: target.rewardTickets,
+      ticketBalance: nextBalance,
+      garden: after.garden,
+    );
+  }
+
+  SproutDrawResult _drawInMemory({
+    required SproutGardenSnapshot base,
+    required String sinceDay,
+    required Map<String, List<SproutDayDraw>> draws,
+    int? liveTodayScore,
+    int count = 1,
+    SproutDrawPool? pool,
+    required int ticketBalance,
+    Map<String, String> claimedQuestsToday = const {},
+    required void Function(int nextBalance) onTicketBalanceChanged,
+  }) {
+    final before = evaluateLocalLotteryEpoch(
+      base,
+      sinceDay: sinceDay,
+      existingDraws: draws,
+      liveTodayScore: liveTodayScore,
+      ticketBalance: ticketBalance,
+      claimedQuestsToday: claimedQuestsToday,
+    );
+    for (final d in before.autoSettled) {
+      (draws[d.day] ??= <SproutDayDraw>[]).add(d);
+    }
+    final lot = before.garden.lottery;
+    final available = lot.availableDraws;
+    if (available < count) {
+      if (available <= 0) {
+        throw StateError('当前没有可用抽数，完成每日任务或提升成长分即可领取花种券');
+      }
+      throw StateError('当前可用抽数仅剩 $available 次，不足以完成 $count 连抽');
+    }
+    final activePool = pool ?? before.garden.profile.drawPool;
+    final freeAvail = math.max(0, lot.todayDrawsRemaining);
+    final freeUsed = math.min(count, freeAvail);
+    final ticketsNeeded = count - freeUsed;
+    final nextBalance = math.max(0, ticketBalance - ticketsNeeded);
+
+    final rng = math.Random();
+    var pity = before.pityBeforeNext;
+    final unlocked = Set<SproutVariety>.from(before.unlockedBeforeNext);
+    final recent = List<SproutVariety>.from(before.recentBeforeNext);
+    final sameDayUsed = List<SproutVariety>.from(before.sameDayBeforeNext);
+    final todayList = draws[base.today] ??= <SproutDayDraw>[];
+    var nextSlot = todayList.length;
+
+    final drawnItems = <SproutDrawItem>[];
+    final createdDraws = <SproutDayDraw>[];
+    var hasNonCommon = false;
+
+    for (var i = 0; i < count; i++) {
+      nextSlot++;
+      final slotForBonus = nextSlot <= kSproutMaxDailyDraws ? nextSlot : 2;
+      var picked = drawLotteryVariety(
+        pityCount: pity,
+        unlocked: unlocked,
+        recentVarieties: recent,
+        sameDayUsed: sameDayUsed,
+        affinityTraits: before.garden.todaySpecimen?.traits ?? const [],
+        drawSlot: slotForBonus,
+        pool: activePool,
+        nextUnitRandom: rng.nextDouble,
+      );
+      if (count >= 5 &&
+          i == count - 1 &&
+          !hasNonCommon &&
+          picked.variety.rarity == SproutRarity.common) {
+        picked = (
+          variety: upgradeGuaranteedUncommonOrRare(
+            pool: activePool,
+            unlocked: unlocked,
+            nextUnitRandom: rng.nextDouble,
+          ),
+          isPity: false,
+        );
+      }
+      if (picked.variety.rarity != SproutRarity.common) {
+        hasNonCommon = true;
+      }
+      final isNew = !unlocked.contains(picked.variety);
+      if (picked.variety.isLegendary) {
+        pity = 0;
+      } else {
+        pity++;
+      }
+      unlocked.add(picked.variety);
+      recent.add(picked.variety);
+      sameDayUsed.add(picked.variety);
+
+      final item = SproutDrawItem(
+        day: base.today,
+        drawSlot: nextSlot,
+        bonusMultiplier: sproutDrawBonusMultiplier(slotForBonus),
+        variety: picked.variety,
+        isNewVariety: isNew,
+        isPity: picked.isPity,
+      );
+      drawnItems.add(item);
+      createdDraws.add(
+        SproutDayDraw(
+          day: base.today,
+          slot: nextSlot,
+          variety: picked.variety,
+          isPity: picked.isPity,
+          drawnAt: DateTime.now().toUtc().toIso8601String(),
+        ),
+      );
+    }
+
+    todayList.addAll(createdDraws);
+    onTicketBalanceChanged(nextBalance);
+
+    final after = evaluateLocalLotteryEpoch(
+      base,
+      sinceDay: sinceDay,
+      existingDraws: draws,
+      liveTodayScore: liveTodayScore,
+      ticketBalance: nextBalance,
+      claimedQuestsToday: claimedQuestsToday,
+    );
+
+    // 选出本次结果中最高稀有度的一株作为主摘要展示（同级取最后一株）
+    var hero = drawnItems.first;
+    for (var i = 1; i < drawnItems.length; i++) {
+      if (drawnItems[i].variety.rarity.index >= hero.variety.rarity.index) {
+        hero = drawnItems[i];
+      }
+    }
+
     return SproutDrawResult(
       day: base.today,
-      drawSlot: nextSlot,
-      bonusMultiplier: sproutDrawBonusMultiplier(nextSlot),
+      count: drawnItems.length,
+      drawSlot: hero.drawSlot,
+      bonusMultiplier: hero.bonusMultiplier,
       drawsUsedToday: after.garden.lottery.todayDrawsUsed,
       drawsUnlockedToday: after.garden.lottery.todayDrawsUnlocked,
       maxDrawsPerDay: after.garden.lottery.maxDrawsPerDay,
-      variety: picked.variety,
-      isNewVariety: isNew,
-      isPity: picked.isPity,
+      ticketBalance: after.garden.lottery.ticketBalance,
+      variety: hero.variety,
+      isNewVariety: hero.isNewVariety,
+      isPity: hero.isPity,
       pityCount: after.garden.lottery.pityCount,
       pityTarget: after.garden.lottery.pityTarget,
+      draws: List<SproutDrawItem>.unmodifiable(drawnItems),
       garden: after.garden,
     );
+  }
+
+  /// 切换每日抽花主题池（全部 / 轻芽经典 / 中国传统花，乐观更新并双端同步）。
+  Future<void> setDrawPool(SproutDrawPool pool) async {
+    final cur = state.valueOrNull;
+    if (cur == null || cur.profile.drawPool == pool) return;
+    final conn = _ref.read(activeConnectionProvider);
+    final optimistic = cur.withProfile(
+      cur.profile.copyWith(drawPool: pool, updatedAt: DateTime.now()),
+    );
+    state = AsyncValue.data(optimistic);
+    if (conn.demoMode || !conn.canRequestApi) {
+      if (!conn.isLocalMode) _demoCache = optimistic;
+      return;
+    }
+    try {
+      final client = _clientFactory(conn.baseUrl, conn.apiKey);
+      final saved = await client.updateSproutProfile(drawPool: pool.slug);
+      if (!mounted) return;
+      _rawV1Base = _rawV1Base?.withProfile(saved);
+      state = AsyncValue.data(optimistic.withProfile(saved));
+    } catch (e) {
+      if (!mounted) return;
+      state = AsyncValue.data(cur);
+      rethrow;
+    }
   }
 
   /// 切换装备花盆（乐观更新 + 双端同步服务端，失败自动回滚）。
@@ -852,6 +1148,9 @@ bool _sameSproutGardenSnapshot(
       a.lottery.todayDrawsUnlocked != b.lottery.todayDrawsUnlocked ||
       a.lottery.todayDrawsUsed != b.lottery.todayDrawsUsed ||
       a.lottery.todayDrawsRemaining != b.lottery.todayDrawsRemaining ||
+      a.lottery.ticketBalance != b.lottery.ticketBalance ||
+      a.lottery.availableDraws != b.lottery.availableDraws ||
+      a.lottery.claimableQuestCount != b.lottery.claimableQuestCount ||
       a.lottery.canDrawToday != b.lottery.canDrawToday ||
       a.lottery.drawnToday != b.lottery.drawnToday ||
       a.lottery.todayVariety != b.lottery.todayVariety ||

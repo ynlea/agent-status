@@ -767,10 +767,11 @@ class RestClient {
     );
   }
 
-  /// 更新服务端同步的轻芽花盆外观、展示徽章或精选展示架槽位（自由排序与单盆独立花器）。
+  /// 更新服务端同步的轻芽花盆外观、展示徽章、主题抽花池或精选展示架槽位（自由排序与单盆独立花器）。
   Future<SproutProfile> updateSproutProfile({
     String? equippedPot,
     String? featuredBadge,
+    String? drawPool,
     List<SproutShowcaseSlot>? showcaseSlots,
   }) async {
     final tzMin = DateTime.now().timeZoneOffset.inMinutes;
@@ -780,6 +781,7 @@ class RestClient {
     final payload = <String, dynamic>{
       if (equippedPot != null) 'equipped_pot': equippedPot,
       if (featuredBadge != null) 'featured_badge': featuredBadge,
+      if (drawPool != null) 'draw_pool': drawPool,
       if (showcaseSlots != null)
         'showcase_slots': [for (final s in showcaseSlots) s.toJson()],
     };
@@ -832,10 +834,39 @@ class RestClient {
     );
   }
 
-  /// 抽取今日花朵（150 / 500 / 1200 分每日最多 3 抽，含 15 抽典藏保底推进）。
-  Future<SproutDrawResult> drawTodaySprout() async {
+  /// 抽取花朵（支持单抽与五连抽，以及按池指定抽卡；默认先扣当日免费抽数，再扣攒存花种券）。
+  Future<SproutDrawResult> drawTodaySprout({
+    int count = 1,
+    String? pool,
+  }) async {
     final tzMin = DateTime.now().timeZoneOffset.inMinutes;
     final uri = _u('/api/v1/sprout/draw').replace(
+      queryParameters: {'tz_offset_min': '$tzMin'},
+    );
+    final payload = <String, dynamic>{
+      if (count > 1) 'count': count,
+      if (pool != null && pool.trim().isNotEmpty) 'pool': pool.trim(),
+    };
+    final res = await _client
+        .post(
+          uri,
+          headers: {
+            ..._headers,
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode(payload),
+        )
+        .timeout(const Duration(seconds: 20));
+    _ensureOk(res);
+    return SproutDrawResult.fromJson(
+      await _decodeJsonObject(res.body),
+    );
+  }
+
+  /// 领取轻芽温室每日任务奖励的花种券（可跨日攒存用于单抽或五连抽）。
+  Future<SproutClaimQuestResult> claimSproutQuest(String questId) async {
+    final tzMin = DateTime.now().timeZoneOffset.inMinutes;
+    final uri = _u('/api/v1/sprout/quests/claim').replace(
       queryParameters: {'tz_offset_min': '$tzMin'},
     );
     final res = await _client
@@ -845,11 +876,11 @@ class RestClient {
             ..._headers,
             'Content-Type': 'application/json',
           },
-          body: '{}',
+          body: jsonEncode({'quest_id': questId}),
         )
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
-    return SproutDrawResult.fromJson(
+    return SproutClaimQuestResult.fromJson(
       await _decodeJsonObject(res.body),
     );
   }

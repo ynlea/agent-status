@@ -17,76 +17,166 @@ import (
 // ErrSproutInvalidInput 表示轻芽温室接口入参不合法、未满抽花条件或目标外观尚未解锁。
 var ErrSproutInvalidInput = errors.New("invalid sprout request")
 
-// 品种展示顺序（从常规到双传说典藏，共 12 种）。
+// sproutVarietySpec 描述轻芽温室单品种的归属主题、稀有度、基础权重与习惯亲和键。
+type sproutVarietySpec struct {
+	ID            string
+	LabelZh       string
+	Theme         string
+	Rarity        int // 0=常规, 1=进阶, 2=稀有, 3=传说
+	BaseWeight    int
+	AffinityTrait string
+}
+
+// 品种展示顺序（轻芽经典 12 种 + 中国传统花 20 种，共 32 种）。
 var (
-	sproutVarietyDisplayOrder = []string{
-		"sunny",
-		"dew",
-		"moonlight",
-		"sakura",
-		"twin",
-		"cloud",
-		"frost",
-		"amber",
-		"lotus",
-		"wisteria",
-		"golden",
-		"aurora",
+	sproutVarietySpecs = []sproutVarietySpec{
+		// ── 轻芽经典（12 种）──
+		{ID: "sunny", LabelZh: "晴日青芽", Theme: apitypes.SproutThemeClassic, Rarity: 0, BaseWeight: 220},
+		{ID: "dew", LabelZh: "晨露早芽", Theme: apitypes.SproutThemeClassic, Rarity: 1, BaseWeight: 115, AffinityTrait: "dew"},
+		{ID: "moonlight", LabelZh: "月光夜芽", Theme: apitypes.SproutThemeClassic, Rarity: 1, BaseWeight: 115, AffinityTrait: "moonlight"},
+		{ID: "sakura", LabelZh: "绯樱轻芽", Theme: apitypes.SproutThemeClassic, Rarity: 1, BaseWeight: 115, AffinityTrait: "sakura"},
+		{ID: "twin", LabelZh: "双生连理芽", Theme: apitypes.SproutThemeClassic, Rarity: 2, BaseWeight: 70, AffinityTrait: "twin"},
+		{ID: "cloud", LabelZh: "云端双栖芽", Theme: apitypes.SproutThemeClassic, Rarity: 2, BaseWeight: 70, AffinityTrait: "cloud"},
+		{ID: "frost", LabelZh: "霜晶灵芽", Theme: apitypes.SproutThemeClassic, Rarity: 2, BaseWeight: 70, AffinityTrait: "frost"},
+		{ID: "amber", LabelZh: "沉思琥珀芽", Theme: apitypes.SproutThemeClassic, Rarity: 2, BaseWeight: 70, AffinityTrait: "amber"},
+		{ID: "lotus", LabelZh: "青莲静芽", Theme: apitypes.SproutThemeClassic, Rarity: 2, BaseWeight: 70, AffinityTrait: "lotus"},
+		{ID: "wisteria", LabelZh: "紫藤垂芽", Theme: apitypes.SproutThemeClassic, Rarity: 2, BaseWeight: 70, AffinityTrait: "wisteria"},
+		{ID: "golden", LabelZh: "鎏金繁花", Theme: apitypes.SproutThemeClassic, Rarity: 3, BaseWeight: 28},
+		{ID: "aurora", LabelZh: "极光星兰", Theme: apitypes.SproutThemeClassic, Rarity: 3, BaseWeight: 28},
+
+		// ── 中国传统花（20 种：常规 4 / 进阶 6 / 稀有 7 / 传说 3，总权 1045 与经典池均衡）──
+		{ID: "cn_yingchun", LabelZh: "金腰迎春", Theme: apitypes.SproutThemeCNTraditional, Rarity: 0, BaseWeight: 55},
+		{ID: "cn_peach", LabelZh: "灼灼桃花", Theme: apitypes.SproutThemeCNTraditional, Rarity: 0, BaseWeight: 55},
+		{ID: "cn_gardenia", LabelZh: "清夏栀子", Theme: apitypes.SproutThemeCNTraditional, Rarity: 0, BaseWeight: 55},
+		{ID: "cn_chinarose", LabelZh: "四季月季", Theme: apitypes.SproutThemeCNTraditional, Rarity: 0, BaseWeight: 55},
+		{ID: "cn_apricot", LabelZh: "春晓杏花", Theme: apitypes.SproutThemeCNTraditional, Rarity: 1, BaseWeight: 58, AffinityTrait: "dew"},
+		{ID: "cn_begonia", LabelZh: "西府海棠", Theme: apitypes.SproutThemeCNTraditional, Rarity: 1, BaseWeight: 58, AffinityTrait: "wisteria"},
+		{ID: "cn_azalea", LabelZh: "映山杜鹃", Theme: apitypes.SproutThemeCNTraditional, Rarity: 1, BaseWeight: 58, AffinityTrait: "sakura"},
+		{ID: "cn_pomegranate", LabelZh: "绛火石榴", Theme: apitypes.SproutThemeCNTraditional, Rarity: 1, BaseWeight: 58, AffinityTrait: "twin"},
+		{ID: "cn_osmanthus", LabelZh: "十里丹桂", Theme: apitypes.SproutThemeCNTraditional, Rarity: 1, BaseWeight: 58, AffinityTrait: "wisteria"},
+		{ID: "cn_narcissus", LabelZh: "凌波水仙", Theme: apitypes.SproutThemeCNTraditional, Rarity: 1, BaseWeight: 58, AffinityTrait: "frost"},
+		{ID: "cn_orchid", LabelZh: "空谷春兰", Theme: apitypes.SproutThemeCNTraditional, Rarity: 2, BaseWeight: 60, AffinityTrait: "lotus"},
+		{ID: "cn_chrysanthemum", LabelZh: "东篱秋菊", Theme: apitypes.SproutThemeCNTraditional, Rarity: 2, BaseWeight: 60, AffinityTrait: "amber"},
+		{ID: "cn_red_lotus", LabelZh: "映日芙蕖", Theme: apitypes.SproutThemeCNTraditional, Rarity: 2, BaseWeight: 60, AffinityTrait: "lotus"},
+		{ID: "cn_camellia", LabelZh: "醉雪山茶", Theme: apitypes.SproutThemeCNTraditional, Rarity: 2, BaseWeight: 60, AffinityTrait: "frost"},
+		{ID: "cn_magnolia", LabelZh: "望春玉兰", Theme: apitypes.SproutThemeCNTraditional, Rarity: 2, BaseWeight: 60, AffinityTrait: "dew"},
+		{ID: "cn_hibiscus", LabelZh: "三醉芙蓉", Theme: apitypes.SproutThemeCNTraditional, Rarity: 2, BaseWeight: 60, AffinityTrait: "cloud"},
+		{ID: "cn_wintersweet", LabelZh: "踏雪蜡梅", Theme: apitypes.SproutThemeCNTraditional, Rarity: 2, BaseWeight: 60, AffinityTrait: "moonlight"},
+		{ID: "cn_plum", LabelZh: "暗香朱梅", Theme: apitypes.SproutThemeCNTraditional, Rarity: 3, BaseWeight: 19},
+		{ID: "cn_peony", LabelZh: "国色牡丹", Theme: apitypes.SproutThemeCNTraditional, Rarity: 3, BaseWeight: 19},
+		{ID: "cn_qionghua", LabelZh: "广陵琼花", Theme: apitypes.SproutThemeCNTraditional, Rarity: 3, BaseWeight: 19},
 	}
-	sproutVarietyLabels = map[string]string{
-		"sunny":     "晴日青芽",
-		"dew":       "晨露早芽",
-		"moonlight": "月光夜芽",
-		"sakura":    "绯樱轻芽",
-		"twin":      "双生连理芽",
-		"cloud":     "云端双栖芽",
-		"frost":     "霜晶灵芽",
-		"amber":     "沉思琥珀芽",
-		"lotus":     "青莲静芽",
-		"wisteria":  "紫藤垂芽",
-		"golden":    "鎏金繁花",
-		"aurora":    "极光星兰",
-	}
-	// 每日抽花基础权重（常规约 21%，进阶约 33%，稀有约 40%，双传说典藏约 5.4% + 15 抽硬保底）。
-	sproutLotteryBaseWeights = map[string]int{
-		"sunny":     220,
-		"dew":       115,
-		"moonlight": 115,
-		"sakura":    115,
-		"twin":      70,
-		"cloud":     70,
-		"frost":     70,
-		"amber":     70,
-		"lotus":     70,
-		"wisteria":  70,
-		"golden":    28,
-		"aurora":    28,
-	}
-	sproutLegendaryOrder = []string{"golden", "aurora"}
-	sproutDrawThresholds = []int64{
+	sproutVarietyByID         = buildSproutVarietyMap()
+	sproutVarietyDisplayOrder = buildSproutVarietyOrder()
+	sproutVarietyLabels       = buildSproutVarietyLabels()
+	sproutLegendaryOrder      = []string{"golden", "aurora", "cn_plum", "cn_peony", "cn_qionghua"}
+	sproutDrawThresholds      = []int64{
 		apitypes.SproutDrawThreshold1,
 		apitypes.SproutDrawThreshold2,
 		apitypes.SproutDrawThreshold3,
 	}
+
+	// 中国传统花雅集徽章对应的花谱子集。
+	cnGentlemenVarieties = []string{"cn_plum", "cn_orchid", "cn_chrysanthemum", "cn_wintersweet"}
+	cnYutangVarieties    = []string{"cn_yingchun", "cn_begonia", "cn_magnolia", "cn_osmanthus", "cn_peony"}
+	cnTopTenVarieties    = []string{
+		"cn_plum", "cn_peony", "cn_chrysanthemum", "cn_orchid", "cn_chinarose",
+		"cn_azalea", "cn_camellia", "cn_red_lotus", "cn_osmanthus", "cn_narcissus",
+	}
+	cnTwelveGodsVarieties = []string{
+		"cn_plum", "cn_apricot", "cn_peach", "cn_peony", "cn_pomegranate", "cn_red_lotus",
+		"cn_orchid", "cn_osmanthus", "cn_chrysanthemum", "cn_hibiscus", "cn_chinarose", "cn_wintersweet",
+	}
+	cnTraditionalAllVarieties = buildThemeVarieties(apitypes.SproutThemeCNTraditional)
 )
 
+func buildSproutVarietyMap() map[string]sproutVarietySpec {
+	m := make(map[string]sproutVarietySpec, len(sproutVarietySpecs))
+	for _, sp := range sproutVarietySpecs {
+		m[sp.ID] = sp
+	}
+	return m
+}
+
+func buildSproutVarietyOrder() []string {
+	out := make([]string, len(sproutVarietySpecs))
+	for i, sp := range sproutVarietySpecs {
+		out[i] = sp.ID
+	}
+	return out
+}
+
+func buildSproutVarietyLabels() map[string]string {
+	m := make(map[string]string, len(sproutVarietySpecs))
+	for _, sp := range sproutVarietySpecs {
+		m[sp.ID] = sp.LabelZh
+	}
+	return m
+}
+
+func buildThemeVarieties(theme string) []string {
+	var out []string
+	for _, sp := range sproutVarietySpecs {
+		if sp.Theme == theme {
+			out = append(out, sp.ID)
+		}
+	}
+	return out
+}
+
+func isValidSproutDrawPool(raw string) bool {
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case apitypes.SproutPoolAll, apitypes.SproutPoolClassic, apitypes.SproutPoolCNTraditional:
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeSproutDrawPool(raw string) string {
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case apitypes.SproutPoolClassic:
+		return apitypes.SproutPoolClassic
+	case apitypes.SproutPoolCNTraditional:
+		return apitypes.SproutPoolCNTraditional
+	default:
+		return apitypes.SproutPoolAll
+	}
+}
+
+func sproutVarietyMatchesPool(sp sproutVarietySpec, pool string) bool {
+	switch normalizeSproutDrawPool(pool) {
+	case apitypes.SproutPoolClassic:
+		return sp.Theme == apitypes.SproutThemeClassic
+	case apitypes.SproutPoolCNTraditional:
+		return sp.Theme == apitypes.SproutThemeCNTraditional
+	default:
+		return true
+	}
+}
+
+func sproutLegendariesInPool(pool string) []string {
+	p := normalizeSproutDrawPool(pool)
+	var out []string
+	for _, id := range sproutLegendaryOrder {
+		if sp, ok := sproutVarietyByID[id]; ok && sproutVarietyMatchesPool(sp, p) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func isLegendarySproutVariety(id string) bool {
-	return id == "golden" || id == "aurora"
+	sp, ok := sproutVarietyByID[strings.TrimSpace(id)]
+	return ok && sp.Rarity == 3
 }
 
 func sproutVarietyRarityRank(id string) int {
-	switch id {
-	case "golden", "aurora":
-		return 3
-	case "twin", "cloud", "frost", "amber", "lotus", "wisteria":
-		return 2
-	case "dew", "moonlight", "sakura":
-		return 1
-	case "sunny":
-		return 0
-	default:
+	sp, ok := sproutVarietyByID[strings.TrimSpace(id)]
+	if !ok {
 		return -1
 	}
+	return sp.Rarity
 }
 
 func isRareOrLegendarySproutVariety(id string) bool {
@@ -133,6 +223,8 @@ func sproutNextDrawThreshold(score int64) int64 {
 	return 0
 }
 
+const sproutMaxStoredDrawsPerDay = 200
+
 func normalizeDayDraws(raw []apitypes.SproutDayDraw) []apitypes.SproutDayDraw {
 	if len(raw) == 0 {
 		return nil
@@ -160,21 +252,20 @@ func normalizeDayDraws(raw []apitypes.SproutDayDraw) []apitypes.SproutDayDraw {
 		}
 		return filtered[i].DrawnAt < filtered[j].DrawnAt
 	})
-	out := make([]apitypes.SproutDayDraw, 0, minInt(len(filtered), apitypes.SproutMaxDailyDraws))
-	usedSlots := make(map[int]bool, apitypes.SproutMaxDailyDraws)
+	capN := minInt(len(filtered), sproutMaxStoredDrawsPerDay)
+	out := make([]apitypes.SproutDayDraw, 0, capN)
+	usedSlots := make(map[int]bool, capN)
+	nextFree := 1
 	for _, d := range filtered {
-		slot := d.Slot
-		if slot < 1 || slot > apitypes.SproutMaxDailyDraws || usedSlots[slot] {
-			slot = 0
-			for candidate := 1; candidate <= apitypes.SproutMaxDailyDraws; candidate++ {
-				if !usedSlots[candidate] {
-					slot = candidate
-					break
-				}
-			}
-		}
-		if slot == 0 {
+		if len(out) >= sproutMaxStoredDrawsPerDay {
 			break
+		}
+		slot := d.Slot
+		if slot < 1 || slot > sproutMaxStoredDrawsPerDay || usedSlots[slot] {
+			for usedSlots[nextFree] {
+				nextFree++
+			}
+			slot = nextFree
 		}
 		usedSlots[slot] = true
 		d.Slot = slot
@@ -182,6 +273,119 @@ func normalizeDayDraws(raw []apitypes.SproutDayDraw) []apitypes.SproutDayDraw {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Slot < out[j].Slot })
 	return out
+}
+
+// buildDailySproutQuests 生成当日可领取花种券的 5 项每日任务，领得的券永久留存支持单抽与五连抽。
+func buildDailySproutQuests(
+	todayScore int64,
+	todayEvents int64,
+	todayNote string,
+	claimed map[string]string,
+) ([]apitypes.SproutDailyQuest, int) {
+	hasNote := strings.TrimSpace(todayNote) != ""
+	activityProg := todayEvents
+	if hasNote && activityProg < 20 {
+		activityProg = 20
+	}
+	if activityProg > 20 {
+		activityProg = 20
+	}
+	defs := []struct {
+		id     string
+		title  string
+		desc   string
+		reward int
+		prog   int64
+		target int64
+	}{
+		{
+			id:     "daily_checkin",
+			title:  "推开温室门",
+			desc:   "每日造访轻芽温室即可领取花种祈愿券",
+			reward: 1,
+			prog:   1,
+			target: 1,
+		},
+		{
+			id:     "daily_score_150",
+			title:  "晨露破土",
+			desc:   "今日温室成长分达到 150 分",
+			reward: 1,
+			prog:   minInt64(todayScore, apitypes.SproutDrawThreshold1),
+			target: apitypes.SproutDrawThreshold1,
+		},
+		{
+			id:     "daily_score_500",
+			title:  "枝叶繁茂",
+			desc:   "今日温室成长分达到 500 分",
+			reward: 1,
+			prog:   minInt64(todayScore, apitypes.SproutDrawThreshold2),
+			target: apitypes.SproutDrawThreshold2,
+		},
+		{
+			id:     "daily_score_1200",
+			title:  "满园盛放",
+			desc:   "今日温室成长分达到 1200 分（双倍花种券）",
+			reward: 2,
+			prog:   minInt64(todayScore, apitypes.SproutDrawThreshold3),
+			target: apitypes.SproutDrawThreshold3,
+		},
+		{
+			id:     "daily_care_note",
+			title:  "温室留墨",
+			desc:   "今日活跃调用满 20 次或写下今日标本手记",
+			reward: 1,
+			prog:   activityProg,
+			target: 20,
+		},
+	}
+
+	quests := make([]apitypes.SproutDailyQuest, 0, len(defs))
+	claimable := 0
+	for _, d := range defs {
+		claimedAt := ""
+		if claimed != nil {
+			claimedAt = claimed[d.id]
+		}
+		isClaimed := strings.TrimSpace(claimedAt) != ""
+		completed := d.prog >= d.target
+		if completed && !isClaimed {
+			claimable++
+		}
+		quests = append(quests, apitypes.SproutDailyQuest{
+			ID:            d.id,
+			TitleZh:       d.title,
+			DescZh:        d.desc,
+			RewardTickets: d.reward,
+			Progress:      d.prog,
+			Target:        d.target,
+			Completed:     completed,
+			Claimed:       isClaimed,
+			ClaimedAt:     claimedAt,
+		})
+	}
+	return quests, claimable
+}
+
+func minInt64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// upgradeGuaranteedUncommonOrRare 用于五连抽全部常规时的保底升档（至少出进阶或稀有品种）。
+func upgradeGuaranteedUncommonOrRare(seed uint64, pool string) string {
+	var candidates []string
+	for _, sp := range sproutVarietySpecs {
+		if sproutVarietyMatchesPool(sp, pool) && sp.Rarity >= 1 && sp.Rarity <= 2 {
+			candidates = append(candidates, sp.ID)
+		}
+	}
+	if len(candidates) == 0 {
+		return "dew"
+	}
+	return candidates[int(seed%uint64(len(candidates)))]
 }
 
 // pickPrimaryDayDraw 选出当日主展示标本：最高稀有度优先，同级取最新一抽。
@@ -203,18 +407,27 @@ func pickPrimaryDayDraw(draws []apitypes.SproutDayDraw) (apitypes.SproutDayDraw,
 
 type sproutPotSpec struct {
 	ID             string
+	Theme          string
+	UnlockKind     string
 	RequiredBlooms int
 }
 
 var sproutPotSpecs = []sproutPotSpec{
-	{ID: "terracotta", RequiredBlooms: 0},
-	{ID: "wicker", RequiredBlooms: 2},
-	{ID: "obsidian", RequiredBlooms: 5},
-	{ID: "porcelain", RequiredBlooms: 10},
-	{ID: "celadon", RequiredBlooms: 15},
-	{ID: "glass", RequiredBlooms: 22},
-	{ID: "astral", RequiredBlooms: 30},
-	{ID: "moss_stone", RequiredBlooms: 45},
+	// 轻芽经典 8 款（按累计开花数解锁）
+	{ID: "terracotta", Theme: apitypes.SproutThemeClassic, UnlockKind: apitypes.SproutPotUnlockBlooms, RequiredBlooms: 0},
+	{ID: "wicker", Theme: apitypes.SproutThemeClassic, UnlockKind: apitypes.SproutPotUnlockBlooms, RequiredBlooms: 2},
+	{ID: "obsidian", Theme: apitypes.SproutThemeClassic, UnlockKind: apitypes.SproutPotUnlockBlooms, RequiredBlooms: 5},
+	{ID: "porcelain", Theme: apitypes.SproutThemeClassic, UnlockKind: apitypes.SproutPotUnlockBlooms, RequiredBlooms: 10},
+	{ID: "celadon", Theme: apitypes.SproutThemeClassic, UnlockKind: apitypes.SproutPotUnlockBlooms, RequiredBlooms: 15},
+	{ID: "glass", Theme: apitypes.SproutThemeClassic, UnlockKind: apitypes.SproutPotUnlockBlooms, RequiredBlooms: 22},
+	{ID: "astral", Theme: apitypes.SproutThemeClassic, UnlockKind: apitypes.SproutPotUnlockBlooms, RequiredBlooms: 30},
+	{ID: "moss_stone", Theme: apitypes.SproutThemeClassic, UnlockKind: apitypes.SproutPotUnlockBlooms, RequiredBlooms: 45},
+	// 中国传统花 5 款（按本主题图鉴收录种数解锁：2 / 6 / 10 / 15 / 20）
+	{ID: "cn_zisha", Theme: apitypes.SproutThemeCNTraditional, UnlockKind: apitypes.SproutPotUnlockThemeVarieties, RequiredBlooms: 2},
+	{ID: "cn_geyao", Theme: apitypes.SproutThemeCNTraditional, UnlockKind: apitypes.SproutPotUnlockThemeVarieties, RequiredBlooms: 6},
+	{ID: "cn_junyao", Theme: apitypes.SproutThemeCNTraditional, UnlockKind: apitypes.SproutPotUnlockThemeVarieties, RequiredBlooms: 10},
+	{ID: "cn_tihong", Theme: apitypes.SproutThemeCNTraditional, UnlockKind: apitypes.SproutPotUnlockThemeVarieties, RequiredBlooms: 15},
+	{ID: "cn_cloisonne", Theme: apitypes.SproutThemeCNTraditional, UnlockKind: apitypes.SproutPotUnlockThemeVarieties, RequiredBlooms: 20},
 }
 
 type sproutTreeTier struct {
@@ -241,6 +454,11 @@ var sproutBadgeOrder = []string{
 	"multi_device",
 	"multi_agent",
 	"record_breaker",
+	"cn_gentlemen",
+	"cn_yutang",
+	"cn_top_ten",
+	"cn_twelve_gods",
+	"cn_full_almanac",
 }
 
 // sproutDayRaw 保存单自然日聚合后的原始行为指标（不含隐私对话内容）。
@@ -501,24 +719,25 @@ func cryptoRandSeed() uint64 {
 	return uint64(time.Now().UnixNano())
 }
 
-// pickPityLegendary 在双传说保底池中优先选出尚未解锁的传说品种（鎏金繁花 / 极光星兰）。
-func pickPityLegendary(seed uint64, unlocked map[string]bool) string {
+// pickPityLegendary 在当前抽花池的传说典藏池中优先选出尚未解锁的传说品种。
+func pickPityLegendary(seed uint64, unlocked map[string]bool, pool string) string {
+	candidates := sproutLegendariesInPool(pool)
+	if len(candidates) == 0 {
+		candidates = sproutLegendaryOrder
+	}
 	var missing []string
-	for _, id := range sproutLegendaryOrder {
+	for _, id := range candidates {
 		if !unlocked[id] {
 			missing = append(missing, id)
 		}
 	}
-	if len(missing) == 1 {
+	if len(missing) > 0 {
 		return missing[0]
 	}
-	if len(missing) > 1 {
-		return missing[0]
-	}
-	return sproutLegendaryOrder[int(seed%uint64(len(sproutLegendaryOrder)))]
+	return candidates[int(seed%uint64(len(candidates)))]
 }
 
-// drawSproutVariety 执行带 15 抽双传说硬保底、档位稀有加成（1.0x/1.2x/1.5x）、未解锁加权、近 2 抽防连重与同日防重的抽花算法。
+// drawSproutVariety 在全部主题池中执行抽花（向后兼容调用入口）。
 func drawSproutVariety(
 	seed uint64,
 	pityCount int,
@@ -528,8 +747,23 @@ func drawSproutVariety(
 	affinityTraits []string,
 	drawSlot int,
 ) (variety string, isPity bool) {
+	return drawSproutVarietyInPool(seed, pityCount, unlocked, recent, sameDayUsed, affinityTraits, drawSlot, apitypes.SproutPoolAll)
+}
+
+// drawSproutVarietyInPool 按所选主题池执行带 15 抽传说硬保底、档位稀有加成（1.0x/1.2x/1.5x）、未解锁加权、近 2 抽防连重与同日防重的抽花算法。
+func drawSproutVarietyInPool(
+	seed uint64,
+	pityCount int,
+	unlocked map[string]bool,
+	recent []string,
+	sameDayUsed []string,
+	affinityTraits []string,
+	drawSlot int,
+	pool string,
+) (variety string, isPity bool) {
+	activePool := normalizeSproutDrawPool(pool)
 	if pityCount+1 >= apitypes.SproutLotteryPityTarget {
-		return pickPityLegendary(seed, unlocked), true
+		return pickPityLegendary(seed, unlocked, activePool), true
 	}
 
 	affinitySet := make(map[string]bool, len(affinityTraits))
@@ -556,36 +790,68 @@ func drawSproutVariety(
 		bonusPct = 120
 	}
 
+	poolSpecs := make([]sproutVarietySpec, 0, len(sproutVarietySpecs))
+	legendaryCount := 0
+	for _, sp := range sproutVarietySpecs {
+		if sproutVarietyMatchesPool(sp, activePool) {
+			poolSpecs = append(poolSpecs, sp)
+			if sp.Rarity == 3 {
+				legendaryCount++
+			}
+		}
+	}
+	if len(poolSpecs) == 0 {
+		poolSpecs = sproutVarietySpecs
+		legendaryCount = len(sproutLegendaryOrder)
+	}
+	if legendaryCount < 1 {
+		legendaryCount = 1
+	}
+
+	// 计算软保底档位下单个传说品种的目标基础权重，保持不同主题池的软保底概率一致。
+	softPityWeight := func() int {
+		poolScale := 1
+		if activePool == apitypes.SproutPoolAll {
+			poolScale = 2
+		}
+		switch pityCount {
+		case apitypes.SproutLotteryPityTarget - 3:
+			return maxInt(20, (130*poolScale)/legendaryCount)
+		case apitypes.SproutLotteryPityTarget - 2:
+			return maxInt(40, (250*poolScale)/legendaryCount)
+		default:
+			return 0
+		}
+	}
+	softW := softPityWeight()
+
 	buildWeights := func(ignoreBlocked bool) ([]int, int) {
-		weights := make([]int, len(sproutVarietyDisplayOrder))
+		weights := make([]int, len(poolSpecs))
 		totalWeight := 0
-		for i, id := range sproutVarietyDisplayOrder {
-			w := sproutLotteryBaseWeights[id]
-			if isLegendarySproutVariety(id) {
-				// 第 13、14 抽软保底温和抬升双传说概率，第 15 抽在上方 100% 硬保底优先补齐未解锁传说。
-				switch pityCount {
-				case apitypes.SproutLotteryPityTarget - 3:
-					w = 65
-				case apitypes.SproutLotteryPityTarget - 2:
-					w = 125
+		for i, sp := range poolSpecs {
+			w := sp.BaseWeight
+			if sp.Rarity == 3 {
+				// 第 13、14 抽软保底温和抬升传说概率，第 15 抽在上方 100% 硬保底优先补齐池内未解锁传说。
+				if softW > w {
+					w = softW
 				}
 				if bonusPct > 100 {
 					w = w * bonusPct / 100
 				}
-				if !unlocked[id] {
+				if !unlocked[sp.ID] {
 					w = w * 165 / 100
 				}
 			} else {
-				if isRareOrLegendarySproutVariety(id) && bonusPct > 100 {
+				if sp.Rarity >= 2 && bonusPct > 100 {
 					w = w * bonusPct / 100
 				}
-				if !unlocked[id] {
+				if !unlocked[sp.ID] {
 					w = w * 185 / 100
 				}
-				if affinitySet[id] {
+				if affinitySet[sp.ID] || (sp.AffinityTrait != "" && affinitySet[sp.AffinityTrait]) {
 					w = w * 125 / 100
 				}
-				if !ignoreBlocked && blockedSet[id] {
+				if !ignoreBlocked && blockedSet[sp.ID] {
 					w = 0
 				}
 			}
@@ -603,17 +869,24 @@ func drawSproutVariety(
 		weights, totalWeight = buildWeights(true)
 	}
 	if totalWeight <= 0 {
-		return "sunny", false
+		return poolSpecs[0].ID, false
 	}
 	pick := int(seed % uint64(totalWeight))
 	acc := 0
 	for i, w := range weights {
 		acc += w
 		if pick < acc {
-			return sproutVarietyDisplayOrder[i], false
+			return poolSpecs[i].ID, false
 		}
 	}
-	return "sunny", false
+	return poolSpecs[0].ID, false
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func isKnownSproutVariety(id string) bool {
@@ -794,11 +1067,60 @@ func clampRatio01(v float64) float64 {
 	return v
 }
 
+func traitVarietyForPool(classicTrait, activePool string) string {
+	if normalizeSproutDrawPool(activePool) != apitypes.SproutPoolCNTraditional {
+		return classicTrait
+	}
+	switch classicTrait {
+	case "frost":
+		return "cn_narcissus"
+	case "twin":
+		return "cn_pomegranate"
+	case "cloud":
+		return "cn_hibiscus"
+	case "amber":
+		return "cn_chrysanthemum"
+	case "sakura":
+		return "cn_azalea"
+	case "wisteria":
+		return "cn_osmanthus"
+	case "dew":
+		return "cn_apricot"
+	case "moonlight":
+		return "cn_wintersweet"
+	case "lotus":
+		return "cn_orchid"
+	default:
+		return classicTrait
+	}
+}
+
+func qualifyingVarietiesForAffinity(affinity []string, activePool string) []string {
+	if len(affinity) == 0 {
+		return nil
+	}
+	traitSet := make(map[string]bool, len(affinity))
+	for _, t := range affinity {
+		traitSet[t] = true
+	}
+	var out []string
+	for _, sp := range sproutVarietySpecs {
+		if !sproutVarietyMatchesPool(sp, activePool) {
+			continue
+		}
+		if traitSet[sp.ID] || (sp.AffinityTrait != "" && traitSet[sp.AffinityTrait]) {
+			out = append(out, sp.ID)
+		}
+	}
+	return out
+}
+
 // buildTodayTraitProgress 构造当日习惯亲和度进度列表，驱动「今日花缘微气候」提示与图鉴实时联动。
 func buildTodayTraitProgress(
 	raw *sproutDayRaw,
 	m apitypes.UsageMetrics,
 	machineCount, agentCount, streakDays int,
+	activePool string,
 ) []apitypes.SproutTraitProgress {
 	if raw == nil {
 		return nil
@@ -816,7 +1138,7 @@ func buildTodayTraitProgress(
 			}
 		}
 		traits = append(traits, apitypes.SproutTraitProgress{
-			Variety:     "frost",
+			Variety:     traitVarietyForPool("frost", activePool),
 			LabelZh:     "高缓存命中",
 			CurrentText: fmt.Sprintf("缓存 %.0f%% / 75%%", rate*100),
 			Ratio:       ratio,
@@ -826,7 +1148,7 @@ func buildTodayTraitProgress(
 
 	if agentCount > 0 {
 		traits = append(traits, apitypes.SproutTraitProgress{
-			Variety:     "twin",
+			Variety:     traitVarietyForPool("twin", activePool),
 			LabelZh:     "多工具协同",
 			CurrentText: fmt.Sprintf("%d / 2 工具", agentCount),
 			Ratio:       clampRatio01(float64(agentCount) / 2.0),
@@ -836,7 +1158,7 @@ func buildTodayTraitProgress(
 
 	if machineCount > 0 {
 		traits = append(traits, apitypes.SproutTraitProgress{
-			Variety:     "cloud",
+			Variety:     traitVarietyForPool("cloud", activePool),
 			LabelZh:     "多端接力",
 			CurrentText: fmt.Sprintf("%d / 2 设备", machineCount),
 			Ratio:       clampRatio01(float64(machineCount) / 2.0),
@@ -860,7 +1182,7 @@ func buildTodayTraitProgress(
 			curText = fmt.Sprintf("专注 %d / 90 分钟", raw.LongestSessionSec/60)
 		}
 		traits = append(traits, apitypes.SproutTraitProgress{
-			Variety:     "amber",
+			Variety:     traitVarietyForPool("amber", activePool),
 			LabelZh:     "深度推演",
 			CurrentText: curText,
 			Ratio:       ratio,
@@ -870,7 +1192,7 @@ func buildTodayTraitProgress(
 
 	if raw.SessionCount > 0 {
 		traits = append(traits, apitypes.SproutTraitProgress{
-			Variety:     "sakura",
+			Variety:     traitVarietyForPool("sakura", activePool),
 			LabelZh:     "顺滑多轮",
 			CurrentText: fmt.Sprintf("%d / 4 会话", raw.SessionCount),
 			Ratio:       clampRatio01(float64(raw.SessionCount) / 4.0),
@@ -880,7 +1202,7 @@ func buildTodayTraitProgress(
 
 	if streakDays > 0 {
 		traits = append(traits, apitypes.SproutTraitProgress{
-			Variety:     "wisteria",
+			Variety:     traitVarietyForPool("wisteria", activePool),
 			LabelZh:     "连续活跃",
 			CurrentText: fmt.Sprintf("连击 %d / 3 天", streakDays),
 			Ratio:       clampRatio01(float64(streakDays) / 3.0),
@@ -891,7 +1213,7 @@ func buildTodayTraitProgress(
 	nightRatio, morningRatio := computeDayTimeRatios(raw, m.RealUsage)
 	if morningRatio > 0.05 {
 		traits = append(traits, apitypes.SproutTraitProgress{
-			Variety:     "dew",
+			Variety:     traitVarietyForPool("dew", activePool),
 			LabelZh:     "清晨灵感",
 			CurrentText: fmt.Sprintf("晨间 %.0f%% / 35%%", morningRatio*100),
 			Ratio:       clampRatio01(morningRatio / 0.35),
@@ -900,7 +1222,7 @@ func buildTodayTraitProgress(
 	}
 	if nightRatio > 0.05 {
 		traits = append(traits, apitypes.SproutTraitProgress{
-			Variety:     "moonlight",
+			Variety:     traitVarietyForPool("moonlight", activePool),
 			LabelZh:     "深夜专注",
 			CurrentText: fmt.Sprintf("深夜 %.0f%% / 35%%", nightRatio*100),
 			Ratio:       clampRatio01(nightRatio / 0.35),
@@ -930,7 +1252,7 @@ func buildTodayTraitProgress(
 				}
 			}
 			traits = append(traits, apitypes.SproutTraitProgress{
-				Variety:     "lotus",
+				Variety:     traitVarietyForPool("lotus", activePool),
 				LabelZh:     "单项目深耕",
 				CurrentText: fmt.Sprintf("专注度 %.0f%% / 85%%", share*100),
 				Ratio:       ratio,
@@ -976,9 +1298,22 @@ func evaluateSproutGarden(
 	notesByDay map[string]apitypes.SproutDayNote,
 	drawsByDay map[string][]apitypes.SproutDayDraw,
 ) sproutLotteryEval {
+	return evaluateSproutGardenWithQuests(nowUTC, q, rawByDay, profile, notesByDay, drawsByDay, nil)
+}
+
+func evaluateSproutGardenWithQuests(
+	nowUTC time.Time,
+	q apitypes.SproutGardenQuery,
+	rawByDay map[string]*sproutDayRaw,
+	profile apitypes.SproutProfile,
+	notesByDay map[string]apitypes.SproutDayNote,
+	drawsByDay map[string][]apitypes.SproutDayDraw,
+	claimedQuestsToday map[string]string,
+) sproutLotteryEval {
 	windowDays := normalizeSproutWindowDays(q.Days)
 	todayStr, todayDate := localTodayStr(nowUTC, q.TZOffsetMin)
 	sinceDay := strings.TrimSpace(profile.SinceDay)
+	activePool := normalizeSproutDrawPool(profile.DrawPool)
 
 	allDayKeys := make([]string, 0, len(rawByDay)+len(drawsByDay)+1)
 	seenDay := make(map[string]bool, len(rawByDay)+len(drawsByDay)+1)
@@ -1001,9 +1336,12 @@ func evaluateSproutGarden(
 
 	specimensByDay := make(map[string]apitypes.SproutDaySpecimen, len(allDayKeys))
 	unlockedVarieties := make(map[string]bool)
-	almanacMap := make(map[string]*apitypes.SproutVarietyProgress, len(sproutVarietyDisplayOrder))
-	for _, id := range sproutVarietyDisplayOrder {
-		almanacMap[id] = &apitypes.SproutVarietyProgress{ID: id}
+	almanacMap := make(map[string]*apitypes.SproutVarietyProgress, len(sproutVarietySpecs))
+	for _, sp := range sproutVarietySpecs {
+		almanacMap[sp.ID] = &apitypes.SproutVarietyProgress{
+			ID:    sp.ID,
+			Theme: sp.Theme,
+		}
 	}
 
 	var (
@@ -1113,14 +1451,15 @@ func evaluateSproutGarden(
 			raw.SessionCount,
 		)
 		dayDraws := normalizeDayDraws(drawsByDay[day])
-		if len(dayDraws) > 0 {
+		if len(dayDraws) > 0 && len(dayDraws) <= apitypes.SproutMaxDailyDraws {
 			minFloor := sproutThresholdForSlot(len(dayDraws))
 			if score < minFloor {
 				score = minFloor
 			}
 		}
-		unlockedDraws := sproutUnlockedDrawsFromScore(score)
-		if len(dayDraws) > unlockedDraws {
+		scoreUnlockedDraws := sproutUnlockedDrawsFromScore(score)
+		unlockedDraws := scoreUnlockedDraws
+		if len(dayDraws) > unlockedDraws && len(dayDraws) <= apitypes.SproutMaxDailyDraws {
 			unlockedDraws = len(dayDraws)
 		}
 		stage := sproutStageFromScore(score)
@@ -1147,10 +1486,10 @@ func evaluateSproutGarden(
 			sameDayVarieties = append(sameDayVarieties, d.Variety)
 		}
 
-		// 过去自然日若已达标但存在未手动抽取的档位，按保底序列自动补齐结算，避免漏抽损失。
+		// 过去自然日若已达标但存在未手动抽取的档位，按当前主题池与保底序列自动补齐结算，避免漏抽损失。
 		if day < todayStr && len(dayDraws) < unlockedDraws {
 			for slot := len(dayDraws) + 1; slot <= unlockedDraws; slot++ {
-				v, pity := drawSproutVariety(
+				v, pity := drawSproutVarietyInPool(
 					deterministicDaySeed(day, totalBlooms),
 					pityCount,
 					unlockedVarieties,
@@ -1158,6 +1497,7 @@ func evaluateSproutGarden(
 					sameDayVarieties,
 					affinity,
 					slot,
+					activePool,
 				)
 				settled := apitypes.SproutDayDraw{
 					Day:     day,
@@ -1173,7 +1513,7 @@ func evaluateSproutGarden(
 			}
 		}
 
-		drawsRemaining := unlockedDraws - len(dayDraws)
+		drawsRemaining := scoreUnlockedDraws - len(dayDraws)
 		if drawsRemaining < 0 {
 			drawsRemaining = 0
 		}
@@ -1311,37 +1651,83 @@ func evaluateSproutGarden(
 	if !isKnownSproutPot(equippedPot) {
 		equippedPot = "terracotta"
 	}
+	themeUnlockedCounts := make(map[string]int, 2)
+	for _, sp := range sproutVarietySpecs {
+		if unlockedVarieties[sp.ID] {
+			themeUnlockedCounts[sp.Theme]++
+		}
+	}
 	potUnlocked := make(map[string]bool, len(sproutPotSpecs))
+	pots := make([]apitypes.SproutPotStatus, 0, len(sproutPotSpecs))
 	for _, spec := range sproutPotSpecs {
-		potUnlocked[spec.ID] = totalBlooms >= spec.RequiredBlooms
+		progress := totalBlooms
+		if spec.UnlockKind == apitypes.SproutPotUnlockThemeVarieties {
+			progress = themeUnlockedCounts[spec.Theme]
+		}
+		isUnlocked := progress >= spec.RequiredBlooms
+		potUnlocked[spec.ID] = isUnlocked
+		pots = append(pots, apitypes.SproutPotStatus{
+			ID:             spec.ID,
+			Theme:          spec.Theme,
+			UnlockKind:     spec.UnlockKind,
+			RequiredBlooms: spec.RequiredBlooms,
+			Progress:       minInt(progress, spec.RequiredBlooms),
+			Target:         spec.RequiredBlooms,
+			Unlocked:       isUnlocked,
+			Equipped:       false,
+		})
 	}
 	if !potUnlocked[equippedPot] {
 		equippedPot = "terracotta"
 	}
-	pots := make([]apitypes.SproutPotStatus, 0, len(sproutPotSpecs))
-	for _, spec := range sproutPotSpecs {
-		pots = append(pots, apitypes.SproutPotStatus{
-			ID:             spec.ID,
-			RequiredBlooms: spec.RequiredBlooms,
-			Unlocked:       potUnlocked[spec.ID],
-			Equipped:       spec.ID == equippedPot,
-		})
+	for i := range pots {
+		pots[i].Equipped = pots[i].ID == equippedPot
 	}
+
+	evalVarietySetBadge := func(reqIDs []string) (int, int, string) {
+		target := len(reqIDs)
+		prog := 0
+		latestDay := ""
+		for _, id := range reqIDs {
+			if entry := almanacMap[id]; entry != nil && entry.Unlocked {
+				prog++
+				if entry.FirstDay > latestDay {
+					latestDay = entry.FirstDay
+				}
+			}
+		}
+		if prog < target {
+			return prog, target, ""
+		}
+		return prog, target, latestDay
+	}
+
+	cnGentProg, cnGentTarget, cnGentDay := evalVarietySetBadge(cnGentlemenVarieties)
+	cnYutangProg, cnYutangTarget, cnYutangDay := evalVarietySetBadge(cnYutangVarieties)
+	cnTopTenProg, cnTopTenTarget, cnTopTenDay := evalVarietySetBadge(cnTopTenVarieties)
+	cnTwelveProg, cnTwelveTarget, cnTwelveDay := evalVarietySetBadge(cnTwelveGodsVarieties)
+	cnFullProg, cnFullTarget, cnFullDay := evalVarietySetBadge(cnTraditionalAllVarieties)
 
 	badgeDefs := []struct {
 		id       string
+		theme    string
 		progress int
 		target   int
 		day      string
 	}{
-		{"first_bloom", minInt(totalBlooms, 1), 1, firstBloomDay},
-		{"streak_7", minInt(longestStreak, 7), 7, streak7Day},
-		{"garden_30", minInt(totalBlooms, 30), 30, garden30Day},
-		{"forest_100", minInt(totalBlooms, 100), 100, forest100Day},
-		{"cache_master", boolToInt(cacheMasterDay != ""), 1, cacheMasterDay},
-		{"multi_device", boolToInt(multiDeviceDay != ""), 1, multiDeviceDay},
-		{"multi_agent", boolToInt(multiAgentDay != ""), 1, multiAgentDay},
-		{"record_breaker", boolToInt(goldenBloomDay != ""), 1, goldenBloomDay},
+		{"first_bloom", apitypes.SproutThemeClassic, minInt(totalBlooms, 1), 1, firstBloomDay},
+		{"streak_7", apitypes.SproutThemeClassic, minInt(longestStreak, 7), 7, streak7Day},
+		{"garden_30", apitypes.SproutThemeClassic, minInt(totalBlooms, 30), 30, garden30Day},
+		{"forest_100", apitypes.SproutThemeClassic, minInt(totalBlooms, 100), 100, forest100Day},
+		{"cache_master", apitypes.SproutThemeClassic, boolToInt(cacheMasterDay != ""), 1, cacheMasterDay},
+		{"multi_device", apitypes.SproutThemeClassic, boolToInt(multiDeviceDay != ""), 1, multiDeviceDay},
+		{"multi_agent", apitypes.SproutThemeClassic, boolToInt(multiAgentDay != ""), 1, multiAgentDay},
+		{"record_breaker", apitypes.SproutThemeClassic, boolToInt(goldenBloomDay != ""), 1, goldenBloomDay},
+		{"cn_gentlemen", apitypes.SproutThemeCNTraditional, cnGentProg, cnGentTarget, cnGentDay},
+		{"cn_yutang", apitypes.SproutThemeCNTraditional, cnYutangProg, cnYutangTarget, cnYutangDay},
+		{"cn_top_ten", apitypes.SproutThemeCNTraditional, cnTopTenProg, cnTopTenTarget, cnTopTenDay},
+		{"cn_twelve_gods", apitypes.SproutThemeCNTraditional, cnTwelveProg, cnTwelveTarget, cnTwelveDay},
+		{"cn_full_almanac", apitypes.SproutThemeCNTraditional, cnFullProg, cnFullTarget, cnFullDay},
 	}
 	featuredBadge := strings.TrimSpace(profile.FeaturedBadge)
 	badges := make([]apitypes.SproutBadgeStatus, 0, len(badgeDefs))
@@ -1353,6 +1739,7 @@ func evaluateSproutGarden(
 		}
 		badges = append(badges, apitypes.SproutBadgeStatus{
 			ID:          bd.id,
+			Theme:       bd.theme,
 			Unlocked:    unlocked,
 			Progress:    bd.progress,
 			Target:      bd.target,
@@ -1390,6 +1777,22 @@ func evaluateSproutGarden(
 		almanac = append(almanac, *almanacMap[id])
 	}
 
+	ticketBalance := profile.TicketBalance
+	if ticketBalance < 0 {
+		ticketBalance = 0
+	}
+	todayNoteText := notesByDay[todayStr].Note
+	dailyQuests, claimableQuests := buildDailySproutQuests(
+		todayScore,
+		todayMetricsRef.EventCount,
+		todayNoteText,
+		claimedQuestsToday,
+	)
+	availableDraws := todayDrawsRemaining + ticketBalance
+	if availableDraws > 0 {
+		canDrawToday = true
+	}
+
 	remToPity := apitypes.SproutLotteryPityTarget - pityCount
 	if remToPity < 1 {
 		remToPity = 1
@@ -1397,6 +1800,7 @@ func evaluateSproutGarden(
 	lottery := apitypes.SproutLotteryStatus{
 		Version:             3,
 		SinceDay:            sinceDay,
+		ActivePool:          activePool,
 		PityCount:           pityCount,
 		PityTarget:          apitypes.SproutLotteryPityTarget,
 		RemainingToPity:     remToPity,
@@ -1405,6 +1809,9 @@ func evaluateSproutGarden(
 		TodayDrawsUnlocked:  todayDrawsUnlocked,
 		TodayDrawsUsed:      todayDrawsUsed,
 		TodayDrawsRemaining: todayDrawsRemaining,
+		TicketBalance:       ticketBalance,
+		AvailableDraws:      availableDraws,
+		ClaimableQuestCount: claimableQuests,
 		NextDrawScore:       sproutNextDrawThreshold(todayScore),
 		TodayDraws:          todayDraws,
 		CanDrawToday:        canDrawToday,
@@ -1414,8 +1821,8 @@ func evaluateSproutGarden(
 	}
 
 	todaySpec := specimensByDay[todayStr]
-	todayTraits := buildTodayTraitProgress(todayRawRef, todayMetricsRef, todayMachineCount, todayAgentCount, currentStreak)
-	forecast := buildLotteryTodayForecast(todaySpec, lottery, unlockedBeforeNext, todayAffinity, todayTraits)
+	todayTraits := buildTodayTraitProgress(todayRawRef, todayMetricsRef, todayMachineCount, todayAgentCount, currentStreak, activePool)
+	forecast := buildLotteryTodayForecast(todaySpec, lottery, unlockedBeforeNext, todayAffinity, todayTraits, activePool)
 	sanitizedShowcase := sanitizeShowcaseSlots(profile.ShowcaseSlots, potUnlocked, sinceDay)
 
 	resp := apitypes.SproutGardenResponse{
@@ -1436,11 +1843,14 @@ func evaluateSproutGarden(
 		Profile: apitypes.SproutProfile{
 			EquippedPot:   equippedPot,
 			FeaturedBadge: featuredBadge,
+			DrawPool:      activePool,
 			ShowcaseSlots: sanitizedShowcase,
+			TicketBalance: ticketBalance,
 			SinceDay:      sinceDay,
 			UpdatedAt:     profile.UpdatedAt,
 		},
 		Lottery:       lottery,
+		DailyQuests:   dailyQuests,
 		TodayForecast: forecast,
 		Days:          windowList,
 		Almanac:       almanac,
@@ -1466,8 +1876,9 @@ func buildLotteryTodayForecast(
 	unlocked map[string]bool,
 	affinity []string,
 	traits []apitypes.SproutTraitProgress,
+	activePool string,
 ) apitypes.SproutTodayForecast {
-	qualifying := append([]string(nil), affinity...)
+	qualifying := qualifyingVarietiesForAffinity(affinity, activePool)
 	nextSlot := lottery.TodayDrawsUsed + 1
 	bonus := sproutDrawBonusMultiplier(nextSlot)
 	bonusSuffix := ""
@@ -1477,34 +1888,26 @@ func buildLotteryTodayForecast(
 
 	if lottery.CanDrawToday {
 		if lottery.RemainingToPity <= 1 {
-			if !unlocked["golden"] && unlocked["aurora"] {
-				return apitypes.SproutTodayForecast{
-					CandidateVariety:    "golden",
-					QualifyingVarieties: qualifying,
-					HintZh:              "今日养分已达标，本次触发典藏保底，必出传说「鎏金繁花」",
-					Traits:              traits,
+			poolLegendaries := sproutLegendariesInPool(activePool)
+			for _, id := range poolLegendaries {
+				if !unlocked[id] {
+					label := sproutVarietyLabels[id]
+					return apitypes.SproutTodayForecast{
+						CandidateVariety:    id,
+						QualifyingVarieties: qualifying,
+						HintZh:              fmt.Sprintf("今日养分已达标，本次触发典藏保底，必出传说「%s」", label),
+						Traits:              traits,
+					}
 				}
 			}
-			if unlocked["golden"] && !unlocked["aurora"] {
-				return apitypes.SproutTodayForecast{
-					CandidateVariety:    "aurora",
-					QualifyingVarieties: qualifying,
-					HintZh:              "今日养分已达标，本次触发典藏保底，必出传说「极光星兰」",
-					Traits:              traits,
-				}
-			}
-			if !unlocked["golden"] && !unlocked["aurora"] {
-				return apitypes.SproutTodayForecast{
-					CandidateVariety:    "golden",
-					QualifyingVarieties: qualifying,
-					HintZh:              "今日养分已达标，本次触发典藏保底，必出传说「鎏金繁花」",
-					Traits:              traits,
-				}
+			fallbackCand := "aurora"
+			if len(poolLegendaries) > 0 {
+				fallbackCand = poolLegendaries[len(poolLegendaries)-1]
 			}
 			return apitypes.SproutTodayForecast{
-				CandidateVariety:    "aurora",
+				CandidateVariety:    fallbackCand,
 				QualifyingVarieties: qualifying,
-				HintZh:              "今日养分已达标，本次触发典藏保底，必出传说典藏品种（鎏金繁花 / 极光星兰）",
+				HintZh:              "今日养分已达标，本次触发典藏保底，必出当前池传说典藏品种",
 				Traits:              traits,
 			}
 		}

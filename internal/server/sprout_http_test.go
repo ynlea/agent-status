@@ -80,7 +80,23 @@ func TestSproutHTTPFlow(t *testing.T) {
 			garden.Lottery, garden.Summary.TotalBlooms)
 	}
 
-	// 3. 连续抽取今日第 1、2 朵花
+	// 3. 切换抽花主题池至中国传统花，校验非法池拦截与抽花命中传统花品种
+	respBadPool := doReq(http.MethodPut, "/api/v1/sprout/profile?tz_offset_min=480", map[string]any{
+		"draw_pool": "unknown_pool",
+	})
+	respBadPool.Body.Close()
+	if respBadPool.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid draw_pool, got %d", respBadPool.StatusCode)
+	}
+	respPool := doReq(http.MethodPut, "/api/v1/sprout/profile?tz_offset_min=480", map[string]any{
+		"draw_pool": apitypes.SproutPoolCNTraditional,
+	})
+	defer respPool.Body.Close()
+	if respPool.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 switching draw_pool, got %d", respPool.StatusCode)
+	}
+
+	// 连续抽取今日第 1、2 朵花（均来自中国传统花池，2 朵后同步解锁宜兴紫砂盆）
 	drawResp := doReq(http.MethodPost, "/api/v1/sprout/draw?tz_offset_min=480", nil)
 	defer drawResp.Body.Close()
 	if drawResp.StatusCode != http.StatusOK {
@@ -92,6 +108,9 @@ func TestSproutHTTPFlow(t *testing.T) {
 	}
 	if drawRes.Variety == "" || drawRes.DrawSlot != 1 || drawRes.Garden.Summary.TotalBlooms != 1 {
 		t.Fatalf("expected slot 1 and 1 bloom after first draw, got %+v", drawRes)
+	}
+	if len(drawRes.Variety) < 3 || drawRes.Variety[:3] != "cn_" {
+		t.Fatalf("expected cn_traditional variety from cn_traditional pool, got %q", drawRes.Variety)
 	}
 
 	drawResp2 := doReq(http.MethodPost, "/api/v1/sprout/draw?tz_offset_min=480", nil)

@@ -7,12 +7,17 @@ import '../../../domain/sprout_growth.dart';
 import '../../../theme/qingya_motion.dart';
 import '../../../theme/qingya_theme.dart';
 import '../common/dashboard_card.dart';
-import '../common/glass_surface.dart';
 import '../common/sprout_art.dart';
 import '../common/sprout_living_stage.dart';
 import 'sprout_theme_tokens.dart';
 
-/// 轻芽温室主舞台：左沉浸活物拱形景窗与窗台照料三件套，右今日花朵、三抽成长仪式轨、保底与花缘感应。
+/// 轻芽温室主舞台。
+///
+/// 版面只保留三层信息，避免同一件事反复出现：
+/// 1. 今日花朵：名称、稀有度、状态与一句低语；
+/// 2. 成长花茎：一条贯穿三档阈值的花茎，节点本身就是三次抽花的状态；
+/// 3. 附注：典藏保底与今日花缘，用安静的文字行呈现。
+/// 颜色约定：琥珀色只表示「现在可以抽」或传说相关，绿色只表示成长进度，其余一律中性。
 class SproutConservatoryHero extends StatelessWidget {
   const SproutConservatoryHero({
     super.key,
@@ -30,6 +35,7 @@ class SproutConservatoryHero extends StatelessWidget {
     required this.onTriggerBreeze,
     required this.onTapCritter,
     required this.onSkyPhaseChanged,
+    required this.onDrawPoolChanged,
     required this.onDrawToday,
     required this.onHarvestToday,
     required this.onOpenTodayNote,
@@ -50,21 +56,11 @@ class SproutConservatoryHero extends StatelessWidget {
   final VoidCallback onTriggerBreeze;
   final VoidCallback onTapCritter;
   final ValueChanged<GreenhouseSkyPhase?> onSkyPhaseChanged;
+  final ValueChanged<SproutDrawPool> onDrawPoolChanged;
   final VoidCallback onDrawToday;
   final VoidCallback? onHarvestToday;
   final VoidCallback? onOpenTodayNote;
   final ValueChanged<SproutVariety> onTapTraitVariety;
-
-  double _tierBarProgress(int score, List<int> thresholds) {
-    final t1 = thresholds.isNotEmpty ? thresholds[0] : 150;
-    final t2 = thresholds.length > 1 ? thresholds[1] : 500;
-    final t3 = thresholds.length > 2 ? thresholds[2] : 1200;
-    if (score <= 0) return 0.0;
-    if (score <= t1) return (score / t1) / 3.0;
-    if (score <= t2) return (1.0 / 3.0) + ((score - t1) / (t2 - t1)) / 3.0;
-    if (score <= t3) return (2.0 / 3.0) + ((score - t2) / (t3 - t2)) / 3.0;
-    return 1.0;
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -90,28 +86,29 @@ class SproutConservatoryHero extends StatelessWidget {
     final drawsRemaining = math.max(0, drawsUnlocked - drawsUsed);
     final canDrawNow = drawsRemaining > 0;
     final nextSlot = (drawsUsed + 1).clamp(1, maxDraws);
-    final nextBonus = sproutDrawBonusMultiplier(nextSlot);
     final isPityToday = lottery.todayIsPity || (todaySpec?.isPity == true);
 
     final heroTitle = (drawnToday && drawnVariety != null)
         ? drawnVariety.labelZh
         : (canDrawNow ? '今日花朵待抽取' : live.displayTitle);
 
-    final accent = live.mood == SproutMood.confirm
+    final moodAccent = live.mood == SproutMood.confirm
         ? c.confirm
-        : ((canDrawNow || drawnToday) ? c.working : c.done);
+        : (canDrawNow ? c.working : c.done);
 
+    final activePool = garden.profile.drawPool;
     final unlockedLegendaries = {
       for (final a in garden.almanac)
         if (a.unlocked && a.variety.isLegendary) a.variety,
     };
+    final poolLegendaries = sproutLegendariesForPool(activePool);
     final missingLegendaries = [
-      for (final leg in kSproutLegendaryPool)
+      for (final leg in poolLegendaries)
         if (!unlockedLegendaries.contains(leg)) leg,
     ];
     final nextPityLabel = missingLegendaries.isNotEmpty
         ? '「${missingLegendaries.first.labelZh}」'
-        : '传说典藏品种';
+        : '当前池传说典藏';
 
     final thresholds = lottery.drawThresholds.length == kSproutMaxDailyDraws
         ? lottery.drawThresholds
@@ -119,38 +116,36 @@ class SproutConservatoryHero extends StatelessWidget {
     final drawsBySlot = {
       for (final d in lottery.todayDraws) d.slot: d,
     };
-    final nextUnlockScore = sproutNextDrawThreshold(effectiveScore);
-    final tierProgress = _tierBarProgress(effectiveScore, thresholds);
-    final String tierRightText;
-    if (drawsUnlocked >= maxDraws) {
-      tierRightText = drawsRemaining > 0
-          ? '3 抽已全部解锁 · 剩 $drawsRemaining 次'
-          : '今日 3 抽已全部完成';
+
+    // 花茎右上角只说一件事：现在能不能抽，或者还差多少分。
+    final String trackStatus;
+    if (canDrawNow) {
+      trackStatus =
+          drawsRemaining > 1 ? '可抽 $drawsRemaining 朵' : '第 $nextSlot 朵可以抽了';
+    } else if (drawsUnlocked >= maxDraws) {
+      trackStatus = '今日 $maxDraws 抽已完成';
     } else {
-      final nextTierIdx = drawsUnlocked + 1;
-      final remain = (nextUnlockScore - effectiveScore).clamp(1, nextUnlockScore);
-      final nextTierBonus = sproutDrawBonusMultiplier(nextTierIdx);
-      tierRightText = nextTierBonus > 1.0
-          ? '再添 $remain 分解锁第 $nextTierIdx 抽（${nextTierBonus.toStringAsFixed(1)}×）'
-          : '还差 $remain 分解锁第 1 抽';
+      final nextUnlockScore = sproutNextDrawThreshold(effectiveScore);
+      final remain =
+          (nextUnlockScore - effectiveScore).clamp(1, nextUnlockScore);
+      trackStatus = '再得 $remain 分解锁第 ${drawsUnlocked + 1} 抽';
     }
 
     final pityTarget =
         lottery.pityTarget > 0 ? lottery.pityTarget : kSproutLotteryPityTarget;
     final pityCount = lottery.pityCount.clamp(0, pityTarget);
     final remToPity = (pityTarget - pityCount).clamp(1, pityTarget);
-    final pityHint = canDrawNow && remToPity <= 1
+    final pityHot = remToPity <= 1;
+    final pityHint = canDrawNow && pityHot
         ? '本次必出传说$nextPityLabel'
-        : (remToPity <= 1
-            ? '下次必出传说$nextPityLabel'
-            : '再抽 $remToPity 次必出传说典藏');
+        : (pityHot ? '下次必出传说$nextPityLabel' : '再抽 $remToPity 次必出传说');
 
     final activeSkyPhase =
         skyPhaseOverride ?? GreenhouseSkyPhase.fromHour(DateTime.now().hour);
 
     Widget buildConservatoryColumn(double winW, double winH) {
-      final canCare = !(canDrawNow && !drawnToday) &&
-          live.mood != SproutMood.offline;
+      final canCare =
+          !(canDrawNow && !drawnToday) && live.mood != SproutMood.offline;
       return Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -200,43 +195,31 @@ class SproutConservatoryHero extends StatelessWidget {
     }
 
     Widget buildHeaderBlock({required bool compact}) {
+      final metaStyle = TextStyle(fontSize: 12.5, color: c.textTertiary);
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Wrap(
-            spacing: 8,
+            spacing: 10,
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Text(
                 heroTitle,
                 style: TextStyle(
-                  fontSize: compact ? 18 : 21,
+                  fontSize: compact ? 20 : 24,
                   fontWeight: FontWeight.w700,
                   color: c.textPrimary,
-                  letterSpacing: -0.35,
+                  letterSpacing: -0.4,
                   height: 1.2,
                 ),
               ),
               if (drawnToday && drawnVariety != null)
-                SproutRarityBadge(rarity: drawnVariety.rarity)
-              else if (canDrawNow)
-                SproutTagPill(
-                  text: drawsRemaining > 1 ? '可抽 $drawsRemaining 朵' : '待抽取',
-                  icon: Icons.auto_awesome_rounded,
-                  color: c.working,
-                  softColor: c.workingSoft,
-                ),
+                SproutRarityBadge(rarity: drawnVariety.rarity),
               if (drawnToday && isHarvestedToday)
                 SproutHarvestSealBadge(
                   animation: sealAnimation,
                   compact: compact,
-                )
-              else if (drawsUsed > 0)
-                SproutTagPill(
-                  text: '今日 $drawsUsed/$maxDraws 抽',
-                  color: c.done,
-                  softColor: c.doneSoft,
                 ),
               if (drawnToday && isPityToday)
                 SproutTagPill(
@@ -247,9 +230,9 @@ class SproutConservatoryHero extends StatelessWidget {
                 ),
             ],
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 8),
           Wrap(
-            spacing: 10,
+            spacing: 14,
             runSpacing: 4,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
@@ -257,7 +240,7 @@ class SproutConservatoryHero extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   QingyaBreathingDot(
-                    color: accent,
+                    color: moodAccent,
                     size: 6.5,
                     breathing: live.mood.shouldAnimate || canDrawNow,
                   ),
@@ -272,32 +255,13 @@ class SproutConservatoryHero extends StatelessWidget {
                   ),
                 ],
               ),
-              Text(
-                garden.profile.equippedPot.labelZh,
-                style: TextStyle(fontSize: 12, color: c.textSecondary),
-              ),
-              Text(
-                activeSkyPhase.labelZh,
-                style: TextStyle(fontSize: 12, color: c.textTertiary),
-              ),
-              if (effectiveScore > 0)
-                Text(
-                  '今日 $effectiveScore 分',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: c.textSecondary,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
+              Text(garden.profile.equippedPot.labelZh, style: metaStyle),
+              Text(activeSkyPhase.labelZh, style: metaStyle),
               if (todaySpec != null && todaySpec.topProject.isNotEmpty)
-                Text(
-                  todaySpec.topProject,
-                  style: TextStyle(fontSize: 12, color: c.textTertiary),
-                ),
+                Text(todaySpec.topProject, style: metaStyle),
             ],
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           MouseRegion(
             cursor: SystemMouseCursors.click,
             child: GestureDetector(
@@ -305,25 +269,16 @@ class SproutConservatoryHero extends StatelessWidget {
               behavior: HitTestBehavior.opaque,
               child: AnimatedSwitcher(
                 duration: QingyaMotion.duration(context, QingyaMotion.standard),
-                child: Container(
+                child: Align(
                   key: ValueKey(whisper),
-                  padding: const EdgeInsets.only(left: 10, top: 2, bottom: 2),
-                  decoration: BoxDecoration(
-                    border: Border(
-                      left: BorderSide(
-                        color: accent.withValues(alpha: c.isDark ? 0.56 : 0.46),
-                        width: 2,
-                      ),
-                    ),
-                  ),
                   alignment: Alignment.centerLeft,
                   child: Text(
                     whisper,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: 12.5,
-                      height: 1.48,
+                      fontSize: 13,
+                      height: 1.55,
                       color: c.textSecondary,
                     ),
                   ),
@@ -335,14 +290,78 @@ class SproutConservatoryHero extends StatelessWidget {
       );
     }
 
+    Widget buildGrowthStem() {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Text(
+                '今日成长',
+                style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '$effectiveScore',
+                style: TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w700,
+                  color: c.textPrimary,
+                  height: 1.0,
+                  letterSpacing: -0.4,
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+              const SizedBox(width: 3),
+              Text(
+                '分',
+                style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  trackStatus,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.end,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: canDrawNow ? c.working : c.textTertiary,
+                    fontWeight: canDrawNow ? FontWeight.w600 : FontWeight.w400,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (var slot = 1; slot <= maxDraws; slot++)
+                Expanded(
+                  child: _StemDrawStep(
+                    slot: slot,
+                    threshold: thresholds[slot - 1],
+                    fill: _segmentFill(effectiveScore, thresholds, slot),
+                    draw: drawsBySlot[slot],
+                    unlocked: slot <= drawsUnlocked,
+                    onTapReady:
+                        canDrawNow && !drawingToday ? onDrawToday : null,
+                  ),
+                ),
+            ],
+          ),
+        ],
+      );
+    }
+
     Widget buildActionRow() {
       final drawBtnLabel = drawingToday
           ? '抽取中…'
-          : (drawsUsed == 0
-              ? '抽取今日花朵'
-              : (nextBonus > 1.0
-                  ? '再抽第 $nextSlot 朵 · ${nextBonus.toStringAsFixed(1)}×'
-                  : '再抽第 $nextSlot 朵'));
+          : (drawsUsed == 0 ? '抽取今日花朵' : '再抽第 $nextSlot 朵');
+      const btnText = TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600);
       return Wrap(
         spacing: 8,
         runSpacing: 8,
@@ -354,14 +373,14 @@ class SproutConservatoryHero extends StatelessWidget {
               label: Text(drawBtnLabel),
               style: FilledButton.styleFrom(
                 minimumSize: const Size(0, 36),
-                padding: const EdgeInsets.symmetric(horizontal: 15),
-                textStyle: const TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                ),
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                textStyle: btnText,
               ),
             ),
-          if (todaySpec != null && drawnToday && !isHarvestedToday && onHarvestToday != null)
+          if (todaySpec != null &&
+              drawnToday &&
+              !isHarvestedToday &&
+              onHarvestToday != null)
             FilledButton.tonalIcon(
               onPressed: onHarvestToday,
               icon: const QingyaPropArt(
@@ -372,10 +391,7 @@ class SproutConservatoryHero extends StatelessWidget {
               style: FilledButton.styleFrom(
                 minimumSize: const Size(0, 36),
                 padding: const EdgeInsets.symmetric(horizontal: 12),
-                textStyle: const TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                ),
+                textStyle: btnText,
               ),
             ),
           if (onOpenTodayNote != null)
@@ -389,213 +405,146 @@ class SproutConservatoryHero extends StatelessWidget {
                 minimumSize: const Size(0, 36),
                 padding: const EdgeInsets.symmetric(horizontal: 12),
                 side: BorderSide(color: c.hairline),
-                textStyle: const TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                ),
+                textStyle: btnText,
               ),
             ),
         ],
       );
     }
 
-    Widget buildGrowthAndPity() {
+    // 附注行：左侧固定宽度的小标题，右侧内容，保证两行左缘对齐。
+    Widget buildNoteRow({
+      required String label,
+      required Widget child,
+      String? tooltip,
+    }) {
+      final labelText = Text(
+        label,
+        style: TextStyle(fontSize: 12, color: c.textTertiary),
+      );
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 3),
+            child: SizedBox(
+              width: 64,
+              child: tooltip == null
+                  ? labelText
+                  : Tooltip(message: tooltip, child: labelText),
+            ),
+          ),
+          Expanded(child: child),
+        ],
+      );
+    }
+
+    Widget buildNotes() {
+      final traits = garden.todayForecast.traits.take(3).toList();
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
-            runSpacing: 4,
-            children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    '今日成长 $effectiveScore 分',
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      color: c.textPrimary,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  SproutTagPill(
-                    text: '今日 $drawsUsed/$maxDraws 抽',
-                    color: drawsUsed > 0 ? c.done : c.textSecondary,
-                    softColor: drawsUsed > 0 ? c.doneSoft : c.surfaceSubtle,
-                  ),
-                ],
-              ),
-              Text(
-                tierRightText,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: canDrawNow ? c.working : c.textSecondary,
-                  fontWeight: canDrawNow ? FontWeight.w600 : FontWeight.w400,
-                  fontFeatures: kTabularFigures,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          QingyaProgressBar(
-            value: tierProgress,
-            color: canDrawNow ? c.working : c.done,
-            height: 6,
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              for (var slot = 1; slot <= maxDraws; slot++) ...[
-                if (slot > 1) const SizedBox(width: 8),
-                Expanded(
-                  child: _DailyDrawMilestoneNode(
-                    slot: slot,
-                    threshold: thresholds[slot - 1],
-                    draw: drawsBySlot[slot],
-                    unlocked: slot <= drawsUnlocked,
-                    onTapReady: canDrawNow && !drawingToday ? onDrawToday : null,
-                  ),
-                ),
-              ],
-            ],
-          ),
-          const SizedBox(height: 14),
-          Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
-            runSpacing: 4,
-            children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.workspace_premium_outlined,
-                    size: 14,
-                    color: c.working,
-                  ),
-                  const SizedBox(width: 5),
-                  Text(
-                    '典藏保底 $pityCount / $pityTarget',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: c.textPrimary,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                ],
-              ),
-              Text(
-                pityHint,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: remToPity <= 1 ? c.working : c.textSecondary,
-                  fontWeight: remToPity <= 1 ? FontWeight.w600 : FontWeight.w400,
-                  fontFeatures: kTabularFigures,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 7),
-          SizedBox(
-            height: 6,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+          buildNoteRow(
+            label: '抽花主题',
+            tooltip: '可随时切换抽花池，典藏保底共用进度并优先补齐当前池未解锁传说',
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
               children: [
-                for (var step = 0; step < pityTarget; step++) ...[
-                  if (step > 0) const SizedBox(width: 3),
-                  Expanded(
-                    child: AnimatedContainer(
-                      duration: QingyaMotion.duration(
-                        context,
-                        QingyaMotion.standard,
-                      ),
-                      decoration: BoxDecoration(
-                        color: step < pityCount
-                            ? Color.lerp(
-                                c.working.withValues(alpha: 0.72),
-                                c.working,
-                                (step + 1) / pityTarget,
-                              )
-                            : (step == pityTarget - 1
-                                ? c.workingSoft
-                                : c.surfaceSubtle),
-                        borderRadius: BorderRadius.circular(QingyaRadius.pill),
-                        border: step == pityTarget - 1 && step >= pityCount
-                            ? Border.all(
-                                color: c.working.withValues(alpha: 0.45),
-                                width: 0.8,
-                              )
-                            : null,
-                      ),
-                    ),
+                for (final pool in SproutDrawPool.values)
+                  FilterPill(
+                    label: pool.labelZh,
+                    selected: activePool == pool,
+                    onTap: drawingToday ? () {} : () => onDrawPoolChanged(pool),
                   ),
-                ],
               ],
             ),
           ),
+          const SizedBox(height: 10),
+          buildNoteRow(
+            label: '典藏保底',
+            child: SizedBox(
+              height: 22,
+              child: Row(
+                children: [
+                  Text(
+                    '$pityCount / $pityTarget',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: c.textSecondary,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    flex: 2,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 220),
+                      child: _PityPips(count: pityCount, target: pityTarget),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Flexible(
+                    flex: 3,
+                    child: Text(
+                      pityHint,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: pityHot ? c.working : c.textTertiary,
+                        fontWeight: pityHot ? FontWeight.w600 : FontWeight.w400,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (traits.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            buildNoteRow(
+              label: '今日花缘',
+              tooltip: '编码习惯达标后，会轻微抬升对应品种的抽花权重',
+              child: Wrap(
+                spacing: 14,
+                runSpacing: 4,
+                children: [
+                  for (final tr in traits)
+                    _TraitAffinityLink(
+                      trait: tr,
+                      onTap: () => onTapTraitVariety(tr.variety),
+                    ),
+                ],
+              ),
+            ),
+          ],
         ],
       );
     }
 
-    final traits = garden.todayForecast.traits.take(3).toList();
-    Widget buildAffinityRow() {
-      if (traits.isEmpty) return const SizedBox.shrink();
+    Widget buildDetailColumn({required bool compact}) {
       return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          const SizedBox(height: 14),
+          buildHeaderBlock(compact: compact),
+          SizedBox(height: compact ? 18 : 22),
+          buildGrowthStem(),
+          const SizedBox(height: 18),
+          buildActionRow(),
+          const SizedBox(height: 18),
           const QingyaDashedDivider(),
-          const SizedBox(height: 11),
-          Row(
-            children: [
-              Icon(Icons.spa_outlined, size: 14, color: c.textSecondary),
-              const SizedBox(width: 5),
-              Text(
-                '今日花缘感应',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: c.textSecondary,
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  '达标特征将轻微抬升对应品种的抽花权重',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11.5, color: c.textTertiary),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final tr in traits)
-                _TraitAffinityChip(
-                  trait: tr,
-                  onTap: () => onTapTraitVariety(tr.variety),
-                ),
-            ],
-          ),
+          const SizedBox(height: 14),
+          buildNotes(),
         ],
       );
     }
 
     return DashboardCard(
       padding: EdgeInsets.zero,
-      borderColor: canDrawNow
-          ? c.working.withValues(alpha: c.isDark ? 0.36 : 0.28)
-          : null,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final availW = constraints.maxWidth;
@@ -608,25 +557,18 @@ class SproutConservatoryHero extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Center(child: buildConservatoryColumn(172, 200)),
-                  const SizedBox(height: 16),
-                  buildHeaderBlock(compact: true),
-                  const SizedBox(height: 12),
-                  buildActionRow(),
-                  const SizedBox(height: 14),
-                  const QingyaDashedDivider(),
-                  const SizedBox(height: 14),
-                  buildGrowthAndPity(),
-                  buildAffinityRow(),
+                  Center(child: buildConservatoryColumn(184, 214)),
+                  const SizedBox(height: 18),
+                  buildDetailColumn(compact: true),
                 ],
               ),
             );
           }
 
-          final winW = spacious ? 236.0 : 204.0;
-          final winH = spacious ? 274.0 : 238.0;
+          final winW = spacious ? 248.0 : 212.0;
+          final winH = spacious ? 288.0 : 246.0;
           return Padding(
-            padding: EdgeInsets.all(spacious ? 22 : 18),
+            padding: EdgeInsets.all(spacious ? 24 : 18),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
@@ -634,23 +576,8 @@ class SproutConservatoryHero extends StatelessWidget {
                   width: winW + 16,
                   child: Center(child: buildConservatoryColumn(winW, winH)),
                 ),
-                SizedBox(width: spacious ? 24 : 18),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      buildHeaderBlock(compact: false),
-                      const SizedBox(height: 14),
-                      buildActionRow(),
-                      const SizedBox(height: 16),
-                      const QingyaDashedDivider(),
-                      const SizedBox(height: 14),
-                      buildGrowthAndPity(),
-                      buildAffinityRow(),
-                    ],
-                  ),
-                ),
+                SizedBox(width: spacious ? 32 : 22),
+                Expanded(child: buildDetailColumn(compact: false)),
               ],
             ),
           );
@@ -660,11 +587,21 @@ class SproutConservatoryHero extends StatelessWidget {
   }
 }
 
-/// 每日三档抽花仪式节点（休眠种 -> 发光待抽花苞 -> 已绽放品种标）。
-class _DailyDrawMilestoneNode extends StatelessWidget {
-  const _DailyDrawMilestoneNode({
+/// 第 [slot] 段花茎的填充比例：从上一档阈值长到本档阈值。
+double _segmentFill(int score, List<int> thresholds, int slot) {
+  final start = slot <= 1 ? 0 : thresholds[slot - 2];
+  final end = thresholds[slot - 1];
+  if (end <= start) return score >= end ? 1.0 : 0.0;
+  return ((score - start) / (end - start)).clamp(0.0, 1.0);
+}
+
+/// 成长花茎上的一段：左侧茎段 + 右端节点，节点下方是这一抽的说明。
+/// 节点三种状态：已抽（显示花朵）、可抽（琥珀色呼吸）、未解锁（锁）。
+class _StemDrawStep extends StatelessWidget {
+  const _StemDrawStep({
     required this.slot,
     required this.threshold,
+    required this.fill,
     required this.draw,
     required this.unlocked,
     this.onTapReady,
@@ -672,127 +609,197 @@ class _DailyDrawMilestoneNode extends StatelessWidget {
 
   final int slot;
   final int threshold;
+  final double fill;
   final SproutDayDraw? draw;
   final bool unlocked;
   final VoidCallback? onTapReady;
 
+  static const double _nodeSize = 30;
+
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    final drawn = draw;
+    final isReady = drawn == null && unlocked;
     final mult = sproutDrawBonusMultiplier(slot);
-    final isReady = draw == null && unlocked;
-    final title = draw != null
-        ? draw!.variety.labelZh
-        : (isReady ? '第 $slot 朵可抽' : '$threshold 分');
-    final sub = draw != null
-        ? '第 $slot 抽 · ${draw!.variety.rarity.labelZh}'
-        : (mult > 1.0 ? '稀有 ${mult.toStringAsFixed(1)}×' : '首抽标准池');
 
-    final borderColor = draw != null
-        ? c.done.withValues(alpha: c.isDark ? 0.34 : 0.24)
-        : (isReady
-            ? c.working.withValues(alpha: c.isDark ? 0.54 : 0.44)
-            : c.hairline);
-    final bgColor = draw != null
-        ? c.doneSoft.withValues(alpha: c.isDark ? 0.36 : 0.56)
-        : (isReady
-            ? c.workingSoft.withValues(alpha: c.isDark ? 0.42 : 0.62)
-            : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.55 : 0.72));
+    final title = drawn != null
+        ? drawn.variety.labelZh
+        : (isReady ? '可以抽了' : '$threshold 分');
+    final sub = drawn != null
+        ? '第 $slot 抽 ${drawn.variety.rarity.labelZh}'
+        : (mult > 1.0 ? '稀有 ${mult.toStringAsFixed(1)}×' : '标准花池');
 
-    final card = AnimatedContainer(
-      duration: QingyaMotion.duration(context, QingyaMotion.standard),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        color: bgColor,
-        borderRadius: BorderRadius.circular(QingyaRadius.sm),
-        border: Border.all(color: borderColor, width: isReady ? 1.1 : 0.8),
-      ),
-      child: Row(
-        children: [
-          if (draw != null)
-            QingyaPlantArt(
-              stage: SproutStage.bloom,
-              variety: draw!.variety,
-              mood: SproutMood.done,
-              size: 24,
-              glowStrength: 0.25,
-            )
-          else if (isReady)
-            Stack(
-              alignment: Alignment.center,
-              children: [
-                QingyaBreathingDot(color: c.working, size: 12, breathing: true),
-                const QingyaPropArt(
-                  prop: SproutPropKind.mysterySeed,
-                  size: 22,
-                ),
-              ],
-            )
-          else
-            Icon(
-              Icons.lock_outline_rounded,
-              size: 16,
-              color: c.textTertiary,
-            ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: draw != null || isReady
-                        ? FontWeight.w600
-                        : FontWeight.w500,
-                    color: draw != null
-                        ? c.textPrimary
-                        : (isReady ? c.working : c.textSecondary),
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
-                const SizedBox(height: 1),
-                Text(
-                  sub,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: isReady ? c.working : c.textTertiary,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
-              ],
-            ),
+    final Widget node;
+    if (drawn != null) {
+      final rarityColor =
+          SproutThemeTokens.rarityColor(c, drawn.variety.rarity);
+      node = Container(
+        width: _nodeSize,
+        height: _nodeSize,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: c.cardElevated,
+          shape: BoxShape.circle,
+          border: Border.all(
+            color: rarityColor.withValues(alpha: 0.6),
+            width: 1.2,
           ),
-        ],
-      ),
+        ),
+        child: QingyaPlantArt(
+          stage: SproutStage.bloom,
+          variety: drawn.variety,
+          mood: SproutMood.done,
+          size: 22,
+          glowStrength: 0.2,
+        ),
+      );
+    } else if (isReady) {
+      node = Container(
+        width: _nodeSize,
+        height: _nodeSize,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: c.workingSoft,
+          shape: BoxShape.circle,
+          border: Border.all(color: c.working, width: 1.4),
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            QingyaBreathingDot(color: c.working, size: 12, breathing: true),
+            const QingyaPropArt(prop: SproutPropKind.mysterySeed, size: 20),
+          ],
+        ),
+      );
+    } else {
+      node = Container(
+        width: _nodeSize,
+        height: _nodeSize,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: c.card,
+          shape: BoxShape.circle,
+          border: Border.all(color: c.hairline, width: 1),
+        ),
+        child:
+            Icon(Icons.lock_outline_rounded, size: 13, color: c.textTertiary),
+      );
+    }
+
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(
+          height: _nodeSize,
+          child: Row(
+            children: [
+              Expanded(
+                child: Padding(
+                  padding: EdgeInsets.only(left: slot == 1 ? 0 : 4, right: 4),
+                  child: QingyaProgressBar(
+                    value: fill,
+                    color: c.done,
+                    trackColor: c.hairline,
+                    height: 3,
+                  ),
+                ),
+              ),
+              node,
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.end,
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight:
+                drawn != null || isReady ? FontWeight.w600 : FontWeight.w500,
+            color: drawn != null
+                ? c.textPrimary
+                : (isReady ? c.working : c.textSecondary),
+            fontFeatures: kTabularFigures,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          sub,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.end,
+          style: TextStyle(
+            fontSize: 11,
+            color: c.textTertiary,
+            fontFeatures: kTabularFigures,
+          ),
+        ),
+      ],
     );
 
-    if (!isReady || onTapReady == null) return card;
-    return QingyaTapScale(
-      onTap: onTapReady,
-      pressedScale: 0.96,
-      child: Material(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(QingyaRadius.sm),
-        child: InkWell(
+    if (!isReady || onTapReady == null) return body;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: Tooltip(
+        message: '抽取第 $slot 朵',
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
           onTap: onTapReady,
-          borderRadius: BorderRadius.circular(QingyaRadius.sm),
-          child: card,
+          child: body,
         ),
       ),
     );
   }
 }
 
-/// 今日花缘微气候感应芯片（展示编码习惯对品种抽花权重的实时加成）。
-class _TraitAffinityChip extends StatelessWidget {
-  const _TraitAffinityChip({
+/// 典藏保底刻度：每抽一次点亮一格，最后一格描边表示保底位。
+class _PityPips extends StatelessWidget {
+  const _PityPips({required this.count, required this.target});
+
+  final int count;
+  final int target;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    return SizedBox(
+      height: 4,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var step = 0; step < target; step++) ...[
+            if (step > 0) const SizedBox(width: 2),
+            Expanded(
+              child: AnimatedContainer(
+                duration: QingyaMotion.duration(context, QingyaMotion.standard),
+                decoration: BoxDecoration(
+                  color: step < count
+                      ? c.working.withValues(alpha: 0.78)
+                      : c.hairline,
+                  borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                  border: step == target - 1 && step >= count
+                      ? Border.all(
+                          color: c.working.withValues(alpha: 0.5),
+                          width: 0.8,
+                        )
+                      : null,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 今日花缘：品种名 + 对应的编码习惯，达标时带一个绿色上箭头。
+class _TraitAffinityLink extends StatelessWidget {
+  const _TraitAffinityLink({
     required this.trait,
     required this.onTap,
   });
@@ -803,59 +810,43 @@ class _TraitAffinityChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
-    final accent = trait.qualified ? c.done : c.primary;
-    return QingyaTapScale(
-      onTap: onTap,
-      pressedScale: 0.96,
-      child: Material(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(QingyaRadius.sm),
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(QingyaRadius.sm),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: trait.qualified
-                  ? c.doneSoft.withValues(alpha: c.isDark ? 0.42 : 0.65)
-                  : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.65 : 0.84),
-              borderRadius: BorderRadius.circular(QingyaRadius.sm),
-              border: Border.all(
-                color: trait.qualified
-                    ? c.done.withValues(alpha: 0.34)
-                    : c.hairline,
-                width: 0.85,
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(QingyaRadius.xs),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(QingyaRadius.xs),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 3),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                trait.variety.labelZh,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: trait.qualified ? c.textPrimary : c.textSecondary,
+                ),
               ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                QingyaBreathingDot(
-                  color: accent,
-                  size: 6,
-                  breathing: trait.qualified,
-                ),
-                const SizedBox(width: 6),
+              const SizedBox(width: 5),
+              Text(
+                trait.labelZh,
+                style: TextStyle(fontSize: 12, color: c.textTertiary),
+              ),
+              const SizedBox(width: 3),
+              if (trait.qualified)
+                Icon(Icons.arrow_upward_rounded, size: 13, color: c.done)
+              else
                 Text(
-                  '${trait.labelZh} · ${trait.variety.labelZh}',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: trait.qualified ? c.textPrimary : c.textSecondary,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  trait.qualified ? 'UP' : trait.currentText,
+                  trait.currentText,
                   style: TextStyle(
                     fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    color: trait.qualified ? c.done : c.textTertiary,
+                    color: c.textTertiary,
                     fontFeatures: kTabularFigures,
                   ),
                 ),
-              ],
-            ),
+            ],
           ),
         ),
       ),

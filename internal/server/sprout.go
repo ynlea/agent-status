@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -51,14 +52,58 @@ func (s *Server) handleSproutDraw(w http.ResponseWriter, r *http.Request) {
 		}
 		tzOffsetMin = n
 	}
-	res, err := s.Store.DrawTodaySprout(tzOffsetMin)
+	var req apitypes.SproutDrawRequest
+	if r.Body != nil {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
+			return
+		}
+	}
+	count := req.Count
+	if count == 0 {
+		count = 1
+	}
+	res, err := s.Store.DrawSproutBatch(tzOffsetMin, count, req.Pool)
 	if err != nil {
 		if errors.Is(err, store.ErrSproutInvalidInput) {
 			writeErr(w, http.StatusBadRequest, "cannot_draw_sprout", err.Error())
 			return
 		}
-		s.log().Error("抽取今日轻芽花朵失败", "err", err)
+		s.log().Error("抽取轻芽花朵失败", "count", count, "pool", req.Pool, "err", err)
 		writeErr(w, http.StatusInternalServerError, "store_error", "failed to draw sprout")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSproutQuestClaim(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+		return
+	}
+	tzOffsetMin := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("tz_offset_min")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_query", "invalid tz_offset_min")
+			return
+		}
+		tzOffsetMin = n
+	}
+	var req apitypes.SproutClaimQuestRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
+		return
+	}
+	res, err := s.Store.ClaimSproutQuest(req.QuestID, tzOffsetMin)
+	if err != nil {
+		if errors.Is(err, store.ErrSproutInvalidInput) {
+			writeErr(w, http.StatusBadRequest, "cannot_claim_quest", err.Error())
+			return
+		}
+		s.log().Error("领取轻芽每日任务奖励失败", "quest_id", req.QuestID, "err", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "failed to claim quest")
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

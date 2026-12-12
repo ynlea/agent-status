@@ -172,6 +172,51 @@ enum SproutStage {
   }
 }
 
+/// 轻芽温室主题分组（支持后续持续扩展主题花系列）。
+enum SproutTheme {
+  classic('classic', '轻芽经典'),
+  cnTraditional('cn_traditional', '中国传统花');
+
+  const SproutTheme(this.slug, this.labelZh);
+  final String slug;
+  final String labelZh;
+
+  static SproutTheme fromSlug(String? raw) {
+    return switch ((raw ?? '').trim().toLowerCase()) {
+      'cn_traditional' => SproutTheme.cnTraditional,
+      _ => SproutTheme.classic,
+    };
+  }
+}
+
+/// 每日抽花主题池选择（双端同步）。
+enum SproutDrawPool {
+  all('all', '全部主题', '全部'),
+  classic('classic', '轻芽经典', '经典'),
+  cnTraditional('cn_traditional', '中国传统花', '传统花');
+
+  const SproutDrawPool(this.slug, this.labelZh, this.shortLabelZh);
+  final String slug;
+  final String labelZh;
+  final String shortLabelZh;
+
+  bool containsTheme(SproutTheme theme) => switch (this) {
+        SproutDrawPool.all => true,
+        SproutDrawPool.classic => theme == SproutTheme.classic,
+        SproutDrawPool.cnTraditional => theme == SproutTheme.cnTraditional,
+      };
+
+  bool containsVariety(SproutVariety variety) => containsTheme(variety.theme);
+
+  static SproutDrawPool fromSlug(String? raw) {
+    return switch ((raw ?? '').trim().toLowerCase()) {
+      'classic' => SproutDrawPool.classic,
+      'cn_traditional' => SproutDrawPool.cnTraditional,
+      _ => SproutDrawPool.all,
+    };
+  }
+}
+
 /// 品种稀有度分档。
 enum SproutRarity {
   common,
@@ -187,8 +232,9 @@ enum SproutRarity {
       };
 }
 
-/// 12 种满级开花品种（覆盖常规、进阶、稀有与双传说典藏）。
+/// 32 种满级开花品种（轻芽经典 12 种 + 中国传统花 20 种）。
 enum SproutVariety {
+  // ── 轻芽经典（12 种）──
   sunny,
   dew,
   moonlight,
@@ -200,13 +246,100 @@ enum SproutVariety {
   lotus,
   wisteria,
   golden,
-  aurora;
+  aurora,
 
-  String get slug => name;
+  // ── 中国传统花（20 种）──
+  cnYingchun,
+  cnPeach,
+  cnGardenia,
+  cnChinarose,
+  cnApricot,
+  cnBegonia,
+  cnAzalea,
+  cnPomegranate,
+  cnOsmanthus,
+  cnNarcissus,
+  cnOrchid,
+  cnChrysanthemum,
+  cnRedLotus,
+  cnCamellia,
+  cnMagnolia,
+  cnHibiscus,
+  cnWintersweet,
+  cnPlum,
+  cnPeony,
+  cnQionghua;
 
-  String get assetFileName => 'bloom_$name.png';
+  String get slug => switch (this) {
+        SproutVariety.cnYingchun => 'cn_yingchun',
+        SproutVariety.cnPeach => 'cn_peach',
+        SproutVariety.cnGardenia => 'cn_gardenia',
+        SproutVariety.cnChinarose => 'cn_chinarose',
+        SproutVariety.cnApricot => 'cn_apricot',
+        SproutVariety.cnBegonia => 'cn_begonia',
+        SproutVariety.cnAzalea => 'cn_azalea',
+        SproutVariety.cnPomegranate => 'cn_pomegranate',
+        SproutVariety.cnOsmanthus => 'cn_osmanthus',
+        SproutVariety.cnNarcissus => 'cn_narcissus',
+        SproutVariety.cnOrchid => 'cn_orchid',
+        SproutVariety.cnChrysanthemum => 'cn_chrysanthemum',
+        SproutVariety.cnRedLotus => 'cn_red_lotus',
+        SproutVariety.cnCamellia => 'cn_camellia',
+        SproutVariety.cnMagnolia => 'cn_magnolia',
+        SproutVariety.cnHibiscus => 'cn_hibiscus',
+        SproutVariety.cnWintersweet => 'cn_wintersweet',
+        SproutVariety.cnPlum => 'cn_plum',
+        SproutVariety.cnPeony => 'cn_peony',
+        SproutVariety.cnQionghua => 'cn_qionghua',
+        _ => name,
+      };
+
+  SproutTheme get theme => switch (this) {
+        SproutVariety.sunny ||
+        SproutVariety.dew ||
+        SproutVariety.moonlight ||
+        SproutVariety.sakura ||
+        SproutVariety.twin ||
+        SproutVariety.cloud ||
+        SproutVariety.frost ||
+        SproutVariety.amber ||
+        SproutVariety.lotus ||
+        SproutVariety.wisteria ||
+        SproutVariety.golden ||
+        SproutVariety.aurora =>
+          SproutTheme.classic,
+        _ => SproutTheme.cnTraditional,
+      };
+
+  String get assetFileName => 'bloom_$slug.png';
 
   bool get isLegendary => rarity == SproutRarity.legendary;
+
+  /// 对应的习惯亲和键（与后端 qualifyDayAffinity 输出的 9 项特征键一一对齐）。
+  String? get affinityTraitKey => switch (this) {
+        SproutVariety.dew ||
+        SproutVariety.cnApricot ||
+        SproutVariety.cnMagnolia =>
+          'dew',
+        SproutVariety.moonlight || SproutVariety.cnWintersweet => 'moonlight',
+        SproutVariety.sakura || SproutVariety.cnAzalea => 'sakura',
+        SproutVariety.twin || SproutVariety.cnPomegranate => 'twin',
+        SproutVariety.cloud || SproutVariety.cnHibiscus => 'cloud',
+        SproutVariety.frost ||
+        SproutVariety.cnNarcissus ||
+        SproutVariety.cnCamellia =>
+          'frost',
+        SproutVariety.amber || SproutVariety.cnChrysanthemum => 'amber',
+        SproutVariety.lotus ||
+        SproutVariety.cnOrchid ||
+        SproutVariety.cnRedLotus =>
+          'lotus',
+        SproutVariety.wisteria ||
+        SproutVariety.cnBegonia ||
+        SproutVariety.cnOsmanthus =>
+          'wisteria',
+        _ => null,
+      };
 
   String get labelZh => switch (this) {
         SproutVariety.sunny => '晴日青芽',
@@ -221,25 +354,110 @@ enum SproutVariety {
         SproutVariety.wisteria => '紫藤垂芽',
         SproutVariety.golden => '鎏金繁花',
         SproutVariety.aurora => '极光星兰',
+        SproutVariety.cnYingchun => '金腰迎春',
+        SproutVariety.cnPeach => '灼灼桃花',
+        SproutVariety.cnGardenia => '清夏栀子',
+        SproutVariety.cnChinarose => '四季月季',
+        SproutVariety.cnApricot => '春晓杏花',
+        SproutVariety.cnBegonia => '西府海棠',
+        SproutVariety.cnAzalea => '映山杜鹃',
+        SproutVariety.cnPomegranate => '绛火石榴',
+        SproutVariety.cnOsmanthus => '十里丹桂',
+        SproutVariety.cnNarcissus => '凌波水仙',
+        SproutVariety.cnOrchid => '空谷春兰',
+        SproutVariety.cnChrysanthemum => '东篱秋菊',
+        SproutVariety.cnRedLotus => '映日芙蕖',
+        SproutVariety.cnCamellia => '醉雪山茶',
+        SproutVariety.cnMagnolia => '望春玉兰',
+        SproutVariety.cnHibiscus => '三醉芙蓉',
+        SproutVariety.cnWintersweet => '踏雪蜡梅',
+        SproutVariety.cnPlum => '暗香朱梅',
+        SproutVariety.cnPeony => '国色牡丹',
+        SproutVariety.cnQionghua => '广陵琼花',
       };
 
   SproutRarity get rarity => switch (this) {
-        SproutVariety.sunny => SproutRarity.common,
-        SproutVariety.dew => SproutRarity.uncommon,
-        SproutVariety.moonlight => SproutRarity.uncommon,
-        SproutVariety.sakura => SproutRarity.uncommon,
-        SproutVariety.twin => SproutRarity.rare,
-        SproutVariety.cloud => SproutRarity.rare,
-        SproutVariety.frost => SproutRarity.rare,
-        SproutVariety.amber => SproutRarity.rare,
-        SproutVariety.lotus => SproutRarity.rare,
-        SproutVariety.wisteria => SproutRarity.rare,
-        SproutVariety.golden => SproutRarity.legendary,
-        SproutVariety.aurora => SproutRarity.legendary,
+        SproutVariety.sunny ||
+        SproutVariety.cnYingchun ||
+        SproutVariety.cnPeach ||
+        SproutVariety.cnGardenia ||
+        SproutVariety.cnChinarose =>
+          SproutRarity.common,
+        SproutVariety.dew ||
+        SproutVariety.moonlight ||
+        SproutVariety.sakura ||
+        SproutVariety.cnApricot ||
+        SproutVariety.cnBegonia ||
+        SproutVariety.cnAzalea ||
+        SproutVariety.cnPomegranate ||
+        SproutVariety.cnOsmanthus ||
+        SproutVariety.cnNarcissus =>
+          SproutRarity.uncommon,
+        SproutVariety.twin ||
+        SproutVariety.cloud ||
+        SproutVariety.frost ||
+        SproutVariety.amber ||
+        SproutVariety.lotus ||
+        SproutVariety.wisteria ||
+        SproutVariety.cnOrchid ||
+        SproutVariety.cnChrysanthemum ||
+        SproutVariety.cnRedLotus ||
+        SproutVariety.cnCamellia ||
+        SproutVariety.cnMagnolia ||
+        SproutVariety.cnHibiscus ||
+        SproutVariety.cnWintersweet =>
+          SproutRarity.rare,
+        SproutVariety.golden ||
+        SproutVariety.aurora ||
+        SproutVariety.cnPlum ||
+        SproutVariety.cnPeony ||
+        SproutVariety.cnQionghua =>
+          SproutRarity.legendary,
+      };
+
+  String get shortCueZh => switch (this) {
+        SproutVariety.sunny ||
+        SproutVariety.cnYingchun ||
+        SproutVariety.cnPeach ||
+        SproutVariety.cnGardenia ||
+        SproutVariety.cnChinarose =>
+          '满 150 分抽花可出',
+        SproutVariety.dew ||
+        SproutVariety.cnApricot ||
+        SproutVariety.cnMagnolia =>
+          '清晨活跃概率微升',
+        SproutVariety.moonlight || SproutVariety.cnWintersweet => '深夜专注概率微升',
+        SproutVariety.sakura || SproutVariety.cnAzalea => '多轮完结概率微升',
+        SproutVariety.twin || SproutVariety.cnPomegranate => '多工具协同概率微升',
+        SproutVariety.cloud || SproutVariety.cnHibiscus => '多设备接力概率微升',
+        SproutVariety.frost ||
+        SproutVariety.cnNarcissus ||
+        SproutVariety.cnCamellia =>
+          '高缓存命中概率微升',
+        SproutVariety.amber || SproutVariety.cnChrysanthemum => '深度推理概率微升',
+        SproutVariety.lotus ||
+        SproutVariety.cnOrchid ||
+        SproutVariety.cnRedLotus =>
+          '单项目深耕概率微升',
+        SproutVariety.wisteria ||
+        SproutVariety.cnBegonia ||
+        SproutVariety.cnOsmanthus =>
+          '连续活跃概率微升',
+        SproutVariety.golden ||
+        SproutVariety.aurora ||
+        SproutVariety.cnPlum ||
+        SproutVariety.cnPeony ||
+        SproutVariety.cnQionghua =>
+          '传说 · 15 抽保底补齐',
       };
 
   String get conditionZh => switch (this) {
         SproutVariety.sunny => '每日满 150 分抽花可出 · 常规品种',
+        SproutVariety.cnYingchun ||
+        SproutVariety.cnPeach ||
+        SproutVariety.cnGardenia ||
+        SproutVariety.cnChinarose =>
+          '中国传统花池 / 全池抽花可出 · 常规品种',
         SproutVariety.dew => '每日抽花可出 · 清晨活跃概率微升',
         SproutVariety.moonlight => '每日抽花可出 · 深夜专注概率微升',
         SproutVariety.sakura => '每日抽花可出 · 多轮顺滑完结概率微升',
@@ -249,8 +467,25 @@ enum SproutVariety {
         SproutVariety.amber => '每日抽花可出 · 深度推理概率微升',
         SproutVariety.lotus => '每日抽花可出 · 单项目深耕概率微升',
         SproutVariety.wisteria => '每日抽花可出 · 连续活跃概率微升',
-        SproutVariety.golden => '每日抽花传说掉落 · 15 抽典藏保底优先补齐未解锁传说',
-        SproutVariety.aurora => '每日抽花传说掉落 · 15 抽典藏保底优先补齐未解锁传说',
+        SproutVariety.cnApricot || SproutVariety.cnMagnolia =>
+          '中国传统花池 / 全池可出 · 清晨活跃概率微升',
+        SproutVariety.cnWintersweet => '中国传统花池 / 全池可出 · 深夜专注概率微升',
+        SproutVariety.cnAzalea => '中国传统花池 / 全池可出 · 多轮顺滑完结概率微升',
+        SproutVariety.cnPomegranate => '中国传统花池 / 全池可出 · 多工具协作概率微升',
+        SproutVariety.cnHibiscus => '中国传统花池 / 全池可出 · 多设备接力概率微升',
+        SproutVariety.cnNarcissus || SproutVariety.cnCamellia =>
+          '中国传统花池 / 全池可出 · 高缓存命中概率微升',
+        SproutVariety.cnChrysanthemum => '中国传统花池 / 全池可出 · 深度推理概率微升',
+        SproutVariety.cnOrchid || SproutVariety.cnRedLotus =>
+          '中国传统花池 / 全池可出 · 单项目深耕概率微升',
+        SproutVariety.cnBegonia || SproutVariety.cnOsmanthus =>
+          '中国传统花池 / 全池可出 · 连续活跃概率微升',
+        SproutVariety.golden || SproutVariety.aurora =>
+          '每日抽花传说掉落 · 15 抽典藏保底优先补齐未解锁传说',
+        SproutVariety.cnPlum ||
+        SproutVariety.cnPeony ||
+        SproutVariety.cnQionghua =>
+          '中国传统花传说掉落 · 15 抽典藏保底优先补齐未解锁传说',
       };
 
   String get poemZh => switch (this) {
@@ -266,18 +501,38 @@ enum SproutVariety {
         SproutVariety.wisteria => '连日不断档的节奏，像淡紫藤穗垂落窗前，步步生香。',
         SproutVariety.golden => '破纪录的高能一日，重瓣暖金冠花为你的全力冲刺加冕。',
         SproutVariety.aurora => '极光凝作蝶兰双翼，幻彩蓝紫与珠光金脉在玻璃窗下静静流转。',
+        SproutVariety.cnYingchun => '像一天里最先亮起的轻快节奏，金腰迎春趁清早微凉拉开新篇章。',
+        SproutVariety.cnPeach => '思路顺滑铺开，灼灼桃花在春风里一朵接一朵亮起。',
+        SproutVariety.cnGardenia => '把浮躁滤净，只留下象牙栀子般清透利落的一段实现。',
+        SproutVariety.cnChinarose => '不挑晴雨的稳健产出，月季重瓣日复一日开出四时不歇的好状态。',
+        SproutVariety.cnApricot => '晨间破开第一道卡点，红萼白瓣如春风拂过杏园般轻盈登榜。',
+        SproutVariety.cnBegonia => '几处零星想法串珠成穗，西府海棠经反复打磨渐成明霞。',
+        SproutVariety.cnAzalea => '多轮对话集中推进，映山杜鹃把漫山灵感燃成一片明亮春色。',
+        SproutVariety.cnPomegranate => '高能时段火力全开，绛火石榴把蓄力已久的改动收成饱满硕果。',
+        SproutVariety.cnOsmanthus => '不张扬却满室留香，十里丹桂稳稳折下阶段里的关键一枝。',
+        SproutVariety.cnNarcissus => '上下文清澈省力，金盏银台把复杂协作走出凌波般的轻盈感。',
+        SproutVariety.cnOrchid => '静守一处核心难题深耕到底，空谷春兰无人催促也自有清芳。',
+        SproutVariety.cnChrysanthemum => '漫长推演中沉住气息，东篱秋菊在尾声立起从容不迫的晚节金辉。',
+        SproutVariety.cnRedLotus => '在庞杂上下文里守住清晰边界，映日芙蕖一枝独秀却洁净通透。',
+        SproutVariety.cnCamellia => '长周期推进稳扎稳打，醉雪山茶越到攻坚时刻越显端庄定力。',
+        SproutVariety.cnMagnolia => '在新里程碑伊始率先破题，望春玉兰落笔如白玉盏承接晨光。',
+        SproutVariety.cnHibiscus => '从早到晚随想法层层润色，三醉芙蓉越改越见温润神采。',
+        SproutVariety.cnWintersweet => '深夜静谧攻坚时独放微光，踏雪蜡梅把冷门难关熬出透亮回甘。',
+        SproutVariety.cnPlum => '直面最硬的难关率先破局，暗香朱梅于凛冬深处独开一枝天下春。',
+        SproutVariety.cnPeony => '集大成的高能一日，国色牡丹把万千细节汇聚成总领群芳的盛放时刻。',
+        SproutVariety.cnQionghua => '可遇不可求的灵感奇遇，广陵琼花八瓣拱珠成章，四海独此一株。',
       };
 
   static SproutVariety? fromSlug(String? raw) {
     final key = (raw ?? '').trim().toLowerCase();
     for (final v in SproutVariety.values) {
-      if (v.name == key) return v;
+      if (v.slug == key || v.name.toLowerCase() == key) return v;
     }
     return null;
   }
 }
 
-/// 8 款由长期开花数逐步解锁的雅致花盆外观（均配三层真栽种前盆沿遮挡层）。
+/// 13 款雅致花盆外观（轻芽经典 8 款按累计开花数解锁 + 中国传统花 5 款按本主题图鉴收录数解锁）。
 enum SproutPot {
   terracotta,
   wicker,
@@ -286,9 +541,34 @@ enum SproutPot {
   celadon,
   glass,
   astral,
-  mossStone;
+  mossStone,
+  cnZisha,
+  cnGeyao,
+  cnJunyao,
+  cnTihong,
+  cnCloisonne;
 
-  String get slug => this == SproutPot.mossStone ? 'moss_stone' : name;
+  String get slug => switch (this) {
+        SproutPot.mossStone => 'moss_stone',
+        SproutPot.cnZisha => 'cn_zisha',
+        SproutPot.cnGeyao => 'cn_geyao',
+        SproutPot.cnJunyao => 'cn_junyao',
+        SproutPot.cnTihong => 'cn_tihong',
+        SproutPot.cnCloisonne => 'cn_cloisonne',
+        _ => name,
+      };
+
+  SproutTheme get theme => switch (this) {
+        SproutPot.cnZisha ||
+        SproutPot.cnGeyao ||
+        SproutPot.cnJunyao ||
+        SproutPot.cnTihong ||
+        SproutPot.cnCloisonne =>
+          SproutTheme.cnTraditional,
+        _ => SproutTheme.classic,
+      };
+
+  bool get isThemeVarietyUnlock => theme == SproutTheme.cnTraditional;
 
   String get assetFileName => 'pot_$slug.png';
 
@@ -303,6 +583,11 @@ enum SproutPot {
         SproutPot.glass => '澄明琉璃',
         SproutPot.astral => '星穹浮台',
         SproutPot.mossStone => '苔石微景',
+        SproutPot.cnZisha => '宜兴紫砂盆',
+        SproutPot.cnGeyao => '哥窑海棠盆',
+        SproutPot.cnJunyao => '钧窑玫瑰紫盆',
+        SproutPot.cnTihong => '剔红雕漆盆',
+        SproutPot.cnCloisonne => '景泰蓝珐琅盆',
       };
 
   String get descriptionZh => switch (this) {
@@ -314,6 +599,11 @@ enum SproutPot {
         SproutPot.glass => '手工吹制淡碧水晶玻璃钵配细铜沿，能看清花茎探入底土',
         SproutPot.astral => '星蓝珐琅圣杯配古金星轨环，资深园丁典藏花器',
         SproutPot.mossStone => '山溪青石细凿成钵，盆沿覆着绒润山苔与圆石，静谧生趣',
+        SproutPot.cnZisha => '清式宜兴四方紫砂盆，栗褐砂泥素朴透气，壁绘清雅兰竹',
+        SproutPot.cnGeyao => '宋代哥窑四瓣海棠式花盆，如意云头足配金丝铁线双色开片',
+        SproutPot.cnJunyao => '北宋官钧菱花式花盆，天蓝乳光自然窑变为霞彩玫瑰紫红',
+        SproutPot.cnTihong => '明清剔红朱砂雕漆六方盆，满雕缠枝回纹配暗金铜边',
+        SproutPot.cnCloisonne => '清宫铜胎掐丝珐琅莲口大盆，宝石蓝地鎏金宝相花典藏华器',
       };
 
   int get requiredBlooms => switch (this) {
@@ -325,6 +615,11 @@ enum SproutPot {
         SproutPot.glass => 22,
         SproutPot.astral => 30,
         SproutPot.mossStone => 45,
+        SproutPot.cnZisha => 2,
+        SproutPot.cnGeyao => 6,
+        SproutPot.cnJunyao => 10,
+        SproutPot.cnTihong => 15,
+        SproutPot.cnCloisonne => 20,
       };
 
   static SproutPot fromSlug(String? raw) {
@@ -336,33 +631,40 @@ enum SproutPot {
   }
 }
 
-/// 8 枚长期里程碑徽章。
+/// 13 枚长期里程碑与主题雅集徽章（轻芽经典 8 枚 + 中国传统花 5 枚）。
 enum SproutBadgeKind {
-  firstBloom('first_bloom', 'badge_first_bloom.png', '初次破土', '首次收获 1 株满级开花标本'),
-  streak7('streak_7', 'badge_streak_7.png', '七日花期', '连续 7 天保持活跃开发节奏'),
-  garden30('garden_30', 'badge_garden_30.png', '繁花满园', '温室累计收获 30 株开花标本'),
-  forest100('forest_100', 'badge_forest_100.png', '常青之森', '温室累计收获 100 株开花标本'),
-  cacheMaster('cache_master', 'badge_cache_master.png', '缓存大师', '单日达成高缓存命中高效协作'),
-  multiDevice('multi_device', 'badge_multi_device.png', '多端交响', '单日多台设备接力完成开发'),
-  multiAgent('multi_agent', 'badge_multi_agent.png', '百工齐鸣', '单日协同使用 2 种以上工具'),
-  recordBreaker('record_breaker', 'badge_record_breaker.png', '破界超频', '开出传说典藏花卉刷新高光日');
+  firstBloom('first_bloom', 'badge_first_bloom.png', '初次破土', '首次收获 1 株满级开花标本', SproutTheme.classic),
+  streak7('streak_7', 'badge_streak_7.png', '七日花期', '连续 7 天保持活跃开发节奏', SproutTheme.classic),
+  garden30('garden_30', 'badge_garden_30.png', '繁花满园', '温室累计收获 30 株开花标本', SproutTheme.classic),
+  forest100('forest_100', 'badge_forest_100.png', '常青之森', '温室累计收获 100 株开花标本', SproutTheme.classic),
+  cacheMaster('cache_master', 'badge_cache_master.png', '缓存大师', '单日达成高缓存命中高效协作', SproutTheme.classic),
+  multiDevice('multi_device', 'badge_multi_device.png', '多端交响', '单日多台设备接力完成开发', SproutTheme.classic),
+  multiAgent('multi_agent', 'badge_multi_agent.png', '百工齐鸣', '单日协同使用 2 种以上工具', SproutTheme.classic),
+  recordBreaker('record_breaker', 'badge_record_breaker.png', '破界超频', '开出传说典藏花卉刷新高光日', SproutTheme.classic),
+  cnGentlemen('cn_gentlemen', 'badge_cn_gentlemen.png', '岁寒君子风', '集齐朱梅、春兰、秋菊、蜡梅 4 种凌寒清友', SproutTheme.cnTraditional),
+  cnYutang('cn_yutang', 'badge_cn_yutang.png', '玉堂春富贵', '集齐迎春、海棠、玉兰、丹桂、牡丹 5 种古典吉花', SproutTheme.cnTraditional),
+  cnTopTen('cn_top_ten', 'badge_cn_top_ten.png', '十大名花谱', '集齐中国十大传统名花全套 10 种花卉', SproutTheme.cnTraditional),
+  cnTwelveGods('cn_twelve_gods', 'badge_cn_twelve_gods.png', '十二花神令', '集齐康熙十二月花神杯对应 12 种时令名花', SproutTheme.cnTraditional),
+  cnFullAlmanac('cn_full_almanac', 'badge_cn_full_almanac.png', '锦绣花朝主', '集齐《中国传统花》全套 20 种主题花卉', SproutTheme.cnTraditional);
 
   const SproutBadgeKind(
     this.slug,
     this.assetFileName,
     this.labelZh,
     this.conditionZh,
+    this.theme,
   );
 
   final String slug;
   final String assetFileName;
   final String labelZh;
   final String conditionZh;
+  final SproutTheme theme;
 
   static SproutBadgeKind? fromSlug(String? raw) {
     final key = (raw ?? '').trim().toLowerCase();
     for (final b in SproutBadgeKind.values) {
-      if (b.slug == key) return b;
+      if (b.slug == key || b.name.toLowerCase() == key) return b;
     }
     return null;
   }

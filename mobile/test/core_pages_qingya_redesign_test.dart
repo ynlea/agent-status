@@ -650,17 +650,17 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      expect(find.text('温室'), findsOneWidget);
+      expect(find.text('轻芽温室'), findsOneWidget);
       expect(find.text('图鉴'), findsOneWidget);
       expect(find.text('装扮'), findsOneWidget);
       expect(find.text('日历'), findsOneWidget);
-      expect(find.text('精选花架'), findsOneWidget);
-      expect(find.byType(QingyaDashedDivider), findsWidgets);
+      expect(find.text('任务'), findsOneWidget);
+      expect(find.text('祈愿抽花'), findsOneWidget);
 
       await tester.tap(find.text('图鉴'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      expect(find.text('品种图鉴'), findsOneWidget);
+      expect(find.text('温室品种图鉴'), findsOneWidget);
     },
   );
 }

@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS sprout_profile (
   id             TEXT PRIMARY KEY,
   equipped_pot   TEXT NOT NULL DEFAULT 'terracotta',
   featured_badge TEXT NOT NULL DEFAULT '',
+  draw_pool      TEXT NOT NULL DEFAULT 'all',
   showcase_slots TEXT NOT NULL DEFAULT '[]',
   since_day      TEXT NOT NULL DEFAULT '',
   updated_at     TEXT NOT NULL
@@ -36,6 +37,13 @@ CREATE TABLE IF NOT EXISTS sprout_daily_draws (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (day, slot)
 );
+CREATE TABLE IF NOT EXISTS sprout_daily_quests (
+  day            TEXT NOT NULL,
+  quest_id       TEXT NOT NULL,
+  reward_tickets INTEGER NOT NULL DEFAULT 1,
+  claimed_at     TEXT NOT NULL,
+  PRIMARY KEY (day, quest_id)
+);
 `)
 	if err != nil {
 		return err
@@ -47,6 +55,12 @@ CREATE TABLE IF NOT EXISTS sprout_daily_draws (
 		return err
 	}
 	if _, err := s.execAddColumn("sprout_profile", "showcase_slots TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+	if _, err := s.execAddColumn("sprout_profile", "draw_pool TEXT NOT NULL DEFAULT 'all'"); err != nil {
+		return err
+	}
+	if _, err := s.execAddColumn("sprout_profile", "ticket_balance INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if _, err := s.execAddColumn("sprout_daily_notes", "pinned INTEGER NOT NULL DEFAULT 0"); err != nil {
@@ -82,11 +96,14 @@ ON CONFLICT(id) DO UPDATE SET
 }
 
 func (s *SQLiteStore) loadSproutProfileSQL() apitypes.SproutProfile {
-	p := apitypes.SproutProfile{EquippedPot: "terracotta"}
+	p := apitypes.SproutProfile{
+		EquippedPot: "terracotta",
+		DrawPool:    apitypes.SproutPoolAll,
+	}
 	var updated, rawSlots string
 	err := s.rdb().QueryRow(`
-SELECT equipped_pot, featured_badge, showcase_slots, since_day, updated_at
-FROM sprout_profile WHERE id = 'default'`).Scan(&p.EquippedPot, &p.FeaturedBadge, &rawSlots, &p.SinceDay, &updated)
+SELECT equipped_pot, featured_badge, draw_pool, showcase_slots, ticket_balance, since_day, updated_at
+FROM sprout_profile WHERE id = 'default'`).Scan(&p.EquippedPot, &p.FeaturedBadge, &p.DrawPool, &rawSlots, &p.TicketBalance, &p.SinceDay, &updated)
 	if err != nil {
 		return p
 	}
@@ -96,6 +113,7 @@ FROM sprout_profile WHERE id = 'default'`).Scan(&p.EquippedPot, &p.FeaturedBadge
 	if strings.TrimSpace(p.EquippedPot) == "" {
 		p.EquippedPot = "terracotta"
 	}
+	p.DrawPool = normalizeSproutDrawPool(p.DrawPool)
 	if strings.TrimSpace(rawSlots) != "" {
 		var decoded []apitypes.SproutShowcaseSlot
 		if jerr := json.Unmarshal([]byte(rawSlots), &decoded); jerr == nil && len(decoded) > 0 {
@@ -318,32 +336,102 @@ WHERE rollup_kind = 1 AND last_at != ''`)
 	return rawByDay
 }
 
+func (s *SQLiteStore) loadSproutClaimedQuestsSQL(day string) map[string]string {
+	out := make(map[string]string)
+	rows, err := s.rdb().Query(`SELECT quest_id, claimed_at FROM sprout_daily_quests WHERE day = ?`, day)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var qid, ts string
+		if err := rows.Scan(&qid, &ts); err == nil {
+			out[qid] = ts
+		}
+	}
+	return out
+}
+
+func (s *SQLiteStore) persistSproutTicketBalanceSQL(balance int, pool string) error {
+	if balance < 0 {
+		balance = 0
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	cur := s.loadSproutProfileSQL()
+	if strings.TrimSpace(pool) != "" && isValidSproutDrawPool(pool) {
+		cur.DrawPool = normalizeSproutDrawPool(pool)
+	}
+	rawSlots := "[]"
+	if len(cur.ShowcaseSlots) > 0 {
+		if b, err := json.Marshal(cur.ShowcaseSlots); err == nil {
+			rawSlots = string(b)
+		}
+	}
+	_, err := s.db.Exec(`
+INSERT INTO sprout_profile(id, equipped_pot, featured_badge, draw_pool, showcase_slots, ticket_balance, since_day, updated_at)
+VALUES('default', ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+  draw_pool = excluded.draw_pool,
+  ticket_balance = excluded.ticket_balance,
+  updated_at = excluded.updated_at`,
+		cur.EquippedPot, cur.FeaturedBadge, normalizeSproutDrawPool(cur.DrawPool), rawSlots, balance, cur.SinceDay, nowStr,
+	)
+	return err
+}
+
 // SproutGarden 计算轻芽温室全貌（历史花圃、每日抽花与保底状态、品种图鉴、花盆装扮与里程碑徽章）。
 func (s *SQLiteStore) SproutGarden(q apitypes.SproutGardenQuery) apitypes.SproutGardenResponse {
+	now := time.Now().UTC()
+	todayStr, _ := localTodayStr(now, q.TZOffsetMin)
 	profile := s.loadSproutProfileSQL()
 	rawByDay := s.loadSproutDailyRawSQL(q.TZOffsetMin, profile.SinceDay)
 	notes := s.loadSproutNotesSQL()
 	draws := s.loadSproutDrawsSQL()
-	ev := evaluateSproutGarden(time.Now().UTC(), q, rawByDay, profile, notes, draws)
+	claimed := s.loadSproutClaimedQuestsSQL(todayStr)
+	ev := evaluateSproutGardenWithQuests(now, q, rawByDay, profile, notes, draws, claimed)
+	for _, settled := range ev.AutoSettledDraws {
+		_ = s.persistSproutDrawSQL(settled)
+	}
 	return ev.Garden
 }
 
-// DrawTodaySprout 在当日成长分达到下一档（150 / 500 / 1200，每日最多 3 抽）后执行一次抽花并落库。
+// DrawTodaySprout 兼容单抽入口（委托给 DrawSproutBatch(tz, 1, "")）。
 func (s *SQLiteStore) DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResult, error) {
+	return s.DrawSproutBatch(tzOffsetMin, 1, "")
+}
+
+// DrawSproutBatch 支持单抽（1）与五连抽（5），优先消耗今日免费成长抽次，不足部分消耗已攒花种券。
+func (s *SQLiteStore) DrawSproutBatch(tzOffsetMin int, count int, pool string) (apitypes.SproutDrawResult, error) {
+	if count <= 0 {
+		count = 1
+	}
+	if count > 10 {
+		return apitypes.SproutDrawResult{}, fmt.Errorf("%w: draw count %d exceeds max 10", ErrSproutInvalidInput, count)
+	}
 	now := time.Now().UTC()
 	todayStr, _ := localTodayStr(now, tzOffsetMin)
 	profile := s.loadSproutProfileSQL()
+	activePool := normalizeSproutDrawPool(profile.DrawPool)
+	if strings.TrimSpace(pool) != "" {
+		if !isValidSproutDrawPool(pool) {
+			return apitypes.SproutDrawResult{}, fmt.Errorf("%w: unknown draw_pool %q", ErrSproutInvalidInput, pool)
+		}
+		activePool = normalizeSproutDrawPool(pool)
+		profile.DrawPool = activePool
+	}
+
 	rawByDay := s.loadSproutDailyRawSQL(tzOffsetMin, profile.SinceDay)
 	notes := s.loadSproutNotesSQL()
 	draws := s.loadSproutDrawsSQL()
-
-	ev := evaluateSproutGarden(
+	claimed := s.loadSproutClaimedQuestsSQL(todayStr)
+	ev := evaluateSproutGardenWithQuests(
 		now,
 		apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin},
 		rawByDay,
 		profile,
 		notes,
 		draws,
+		claimed,
 	)
 	for _, settled := range ev.AutoSettledDraws {
 		if err := s.persistSproutDrawSQL(settled); err == nil {
@@ -351,70 +439,196 @@ func (s *SQLiteStore) DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResul
 		}
 	}
 
-	if ev.Garden.Lottery.TodayDrawsRemaining <= 0 {
-		if ev.Garden.Lottery.TodayDrawsUsed >= apitypes.SproutMaxDailyDraws {
+	avail := ev.Garden.Lottery.AvailableDraws
+	if avail < count {
+		if count == 1 && ev.Garden.Lottery.TicketBalance == 0 {
+			if ev.Garden.Lottery.TodayDrawsUsed >= apitypes.SproutMaxDailyDraws {
+				return apitypes.SproutDrawResult{}, fmt.Errorf(
+					"%w: today's daily draw limit (%d) has been reached and ticket balance is 0",
+					ErrSproutInvalidInput,
+					apitypes.SproutMaxDailyDraws,
+				)
+			}
+			nextSlot := ev.Garden.Lottery.TodayDrawsUsed + 1
+			needScore := sproutThresholdForSlot(nextSlot)
 			return apitypes.SproutDrawResult{}, fmt.Errorf(
-				"%w: today's daily draw limit (%d) has been reached",
+				"%w: today's growth score (%d) has not reached %d for draw #%d yet",
 				ErrSproutInvalidInput,
-				apitypes.SproutMaxDailyDraws,
+				ev.TodayScore,
+				needScore,
+				nextSlot,
 			)
 		}
-		nextSlot := ev.Garden.Lottery.TodayDrawsUsed + 1
-		needScore := sproutThresholdForSlot(nextSlot)
 		return apitypes.SproutDrawResult{}, fmt.Errorf(
-			"%w: today's growth score (%d) has not reached %d for draw #%d yet",
+			"%w: need %d draws but only %d available",
 			ErrSproutInvalidInput,
-			ev.TodayScore,
-			needScore,
-			nextSlot,
+			count,
+			avail,
 		)
 	}
 
-	nextSlot := ev.Garden.Lottery.TodayDrawsUsed + 1
-	variety, isPity := drawSproutVariety(
-		cryptoRandSeed(),
-		ev.PityBeforeNext,
-		ev.UnlockedBeforeNext,
-		ev.RecentBeforeNext,
-		ev.SameDayBeforeNext,
-		ev.TodayAffinity,
-		nextSlot,
-	)
-	isNew := !ev.UnlockedBeforeNext[variety]
-	newDraw := apitypes.SproutDayDraw{
-		Day:       todayStr,
-		Slot:      nextSlot,
-		Variety:   variety,
-		IsPity:    isPity,
-		DrawnAt:   now.Format(time.RFC3339),
-		UpdatedAt: now,
+	freeUsed := minInt(count, ev.Garden.Lottery.TodayDrawsRemaining)
+	ticketsToSpend := count - freeUsed
+	newBalance := profile.TicketBalance - ticketsToSpend
+	if newBalance < 0 {
+		newBalance = 0
 	}
-	if err := s.persistSproutDrawSQL(newDraw); err != nil {
+
+	pityCur := ev.PityBeforeNext
+	unlockedCur := make(map[string]bool, len(ev.UnlockedBeforeNext))
+	for k, v := range ev.UnlockedBeforeNext {
+		unlockedCur[k] = v
+	}
+	recentCur := append([]string(nil), ev.RecentBeforeNext...)
+	sameDayCur := append([]string(nil), ev.SameDayBeforeNext...)
+	maxSlotToday := 0
+	for _, d := range draws[todayStr] {
+		if d.Slot > maxSlotToday {
+			maxSlotToday = d.Slot
+		}
+	}
+
+	batchItems := make([]apitypes.SproutDrawItem, 0, count)
+	allCommonSoFar := true
+	for i := 0; i < count; i++ {
+		slot := maxSlotToday + i + 1
+		seed := cryptoRandSeed()
+		variety, isPity := drawSproutVarietyInPool(
+			seed,
+			pityCur,
+			unlockedCur,
+			recentCur,
+			sameDayCur,
+			ev.TodayAffinity,
+			slot,
+			activePool,
+		)
+		if count >= 5 && i == count-1 && allCommonSoFar && sproutVarietyRarityRank(variety) == 0 {
+			variety = upgradeGuaranteedUncommonOrRare(seed, activePool)
+		}
+		if sproutVarietyRarityRank(variety) > 0 {
+			allCommonSoFar = false
+		}
+		isNew := !unlockedCur[variety]
+		unlockedCur[variety] = true
+		if isLegendarySproutVariety(variety) {
+			pityCur = 0
+		} else {
+			pityCur++
+		}
+		recentCur = append(recentCur, variety)
+		if len(recentCur) > 2 {
+			recentCur = recentCur[len(recentCur)-2:]
+		}
+		sameDayCur = append(sameDayCur, variety)
+
+		newDraw := apitypes.SproutDayDraw{
+			Day:       todayStr,
+			Slot:      slot,
+			Variety:   variety,
+			IsPity:    isPity,
+			DrawnAt:   now.Add(time.Duration(i) * time.Millisecond).Format(time.RFC3339),
+			UpdatedAt: now,
+		}
+		if err := s.persistSproutDrawSQL(newDraw); err != nil {
+			return apitypes.SproutDrawResult{}, err
+		}
+		draws[todayStr] = append(draws[todayStr], newDraw)
+		batchItems = append(batchItems, apitypes.SproutDrawItem{
+			Day:             todayStr,
+			DrawSlot:        slot,
+			BonusMultiplier: sproutDrawBonusMultiplier(slot),
+			Variety:         variety,
+			IsNewVariety:    isNew,
+			IsPity:          isPity,
+		})
+	}
+
+	profile.TicketBalance = newBalance
+	if err := s.persistSproutTicketBalanceSQL(newBalance, activePool); err != nil {
 		return apitypes.SproutDrawResult{}, err
 	}
-	draws[todayStr] = append(draws[todayStr], newDraw)
 
-	finalEv := evaluateSproutGarden(
+	finalEv := evaluateSproutGardenWithQuests(
 		now,
 		apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin},
 		rawByDay,
 		profile,
 		notes,
 		draws,
+		claimed,
 	)
+
+	headline := batchItems[0]
+	for _, it := range batchItems[1:] {
+		if sproutVarietyRarityRank(it.Variety) > sproutVarietyRarityRank(headline.Variety) ||
+			(it.IsPity && !headline.IsPity) {
+			headline = it
+		}
+	}
+
 	return apitypes.SproutDrawResult{
 		Day:                todayStr,
-		DrawSlot:           nextSlot,
-		BonusMultiplier:    sproutDrawBonusMultiplier(nextSlot),
+		Count:              count,
+		DrawSlot:           headline.DrawSlot,
+		BonusMultiplier:    headline.BonusMultiplier,
 		DrawsUsedToday:     finalEv.Garden.Lottery.TodayDrawsUsed,
 		DrawsUnlockedToday: finalEv.Garden.Lottery.TodayDrawsUnlocked,
 		MaxDrawsPerDay:     apitypes.SproutMaxDailyDraws,
-		Variety:            variety,
-		IsNewVariety:       isNew,
-		IsPity:             isPity,
+		TicketBalance:      newBalance,
+		Variety:            headline.Variety,
+		IsNewVariety:       headline.IsNewVariety,
+		IsPity:             headline.IsPity,
 		PityCount:          finalEv.Garden.Lottery.PityCount,
 		PityTarget:         finalEv.Garden.Lottery.PityTarget,
+		Draws:              batchItems,
 		Garden:             finalEv.Garden,
+	}, nil
+}
+
+// ClaimSproutQuest 领取已达成的每日任务花种券并累加至持久券包。
+func (s *SQLiteStore) ClaimSproutQuest(questID string, tzOffsetMin int) (apitypes.SproutClaimQuestResult, error) {
+	qid := strings.TrimSpace(questID)
+	if qid == "" {
+		return apitypes.SproutClaimQuestResult{}, fmt.Errorf("%w: quest_id is required", ErrSproutInvalidInput)
+	}
+	now := time.Now().UTC()
+	todayStr, _ := localTodayStr(now, tzOffsetMin)
+	garden := s.SproutGarden(apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin})
+
+	var target *apitypes.SproutDailyQuest
+	for i := range garden.DailyQuests {
+		if garden.DailyQuests[i].ID == qid {
+			target = &garden.DailyQuests[i]
+			break
+		}
+	}
+	if target == nil {
+		return apitypes.SproutClaimQuestResult{}, fmt.Errorf("%w: unknown quest_id %q", ErrSproutInvalidInput, qid)
+	}
+	if !target.Completed {
+		return apitypes.SproutClaimQuestResult{}, fmt.Errorf("%w: quest %q is not completed yet", ErrSproutInvalidInput, qid)
+	}
+	if target.Claimed {
+		return apitypes.SproutClaimQuestResult{}, fmt.Errorf("%w: quest %q has already been claimed today", ErrSproutInvalidInput, qid)
+	}
+
+	claimedAt := now.Format(time.RFC3339)
+	if _, err := s.db.Exec(`
+INSERT INTO sprout_daily_quests(day, quest_id, reward_tickets, claimed_at)
+VALUES(?, ?, ?, ?)`, todayStr, qid, target.RewardTickets, claimedAt); err != nil {
+		return apitypes.SproutClaimQuestResult{}, err
+	}
+	newBalance := garden.Profile.TicketBalance + target.RewardTickets
+	if err := s.persistSproutTicketBalanceSQL(newBalance, ""); err != nil {
+		return apitypes.SproutClaimQuestResult{}, err
+	}
+	updatedGarden := s.SproutGarden(apitypes.SproutGardenQuery{Days: 90, TZOffsetMin: tzOffsetMin})
+	return apitypes.SproutClaimQuestResult{
+		QuestID:       qid,
+		RewardTickets: target.RewardTickets,
+		TicketBalance: newBalance,
+		Garden:        updatedGarden,
 	}, nil
 }
 
@@ -422,16 +636,18 @@ func (s *SQLiteStore) DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResul
 func (s *SQLiteStore) ResetSproutGarden(tzOffsetMin int) (apitypes.SproutGardenResponse, error) {
 	now := time.Now().UTC()
 	todayStr, _ := localTodayStr(now, tzOffsetMin)
-	if _, err := s.db.Exec(`DELETE FROM sprout_daily_notes; DELETE FROM sprout_daily_draws;`); err != nil {
+	if _, err := s.db.Exec(`DELETE FROM sprout_daily_notes; DELETE FROM sprout_daily_draws; DELETE FROM sprout_daily_quests;`); err != nil {
 		return apitypes.SproutGardenResponse{}, err
 	}
 	_, err := s.db.Exec(`
-INSERT INTO sprout_profile(id, equipped_pot, featured_badge, showcase_slots, since_day, updated_at)
-VALUES('default', 'terracotta', '', '[]', ?, ?)
+INSERT INTO sprout_profile(id, equipped_pot, featured_badge, draw_pool, showcase_slots, ticket_balance, since_day, updated_at)
+VALUES('default', 'terracotta', '', 'all', '[]', 0, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   equipped_pot = 'terracotta',
   featured_badge = '',
+  draw_pool = 'all',
   showcase_slots = '[]',
+  ticket_balance = 0,
   since_day = excluded.since_day,
   updated_at = excluded.updated_at`,
 		todayStr, now.Format(time.RFC3339Nano),
@@ -485,6 +701,15 @@ func (s *SQLiteStore) UpdateSproutProfile(req apitypes.SproutProfileUpdateReques
 		next.FeaturedBadge = badgeID
 	}
 
+	if req.DrawPool != nil {
+		pool := strings.TrimSpace(strings.ToLower(*req.DrawPool))
+		if !isValidSproutDrawPool(pool) {
+			return apitypes.SproutProfile{}, fmt.Errorf("%w: unknown draw_pool %q", ErrSproutInvalidInput, *req.DrawPool)
+		}
+		next.DrawPool = pool
+	}
+	next.DrawPool = normalizeSproutDrawPool(next.DrawPool)
+
 	if req.ShowcaseSlots != nil {
 		validated, err := validateAndNormalizeShowcaseSlots(*req.ShowcaseSlots, garden.Pots, next.SinceDay)
 		if err != nil {
@@ -503,15 +728,16 @@ func (s *SQLiteStore) UpdateSproutProfile(req apitypes.SproutProfileUpdateReques
 	now := time.Now().UTC()
 	next.UpdatedAt = now
 	_, err := s.db.Exec(`
-INSERT INTO sprout_profile(id, equipped_pot, featured_badge, showcase_slots, since_day, updated_at)
-VALUES('default', ?, ?, ?, ?, ?)
+INSERT INTO sprout_profile(id, equipped_pot, featured_badge, draw_pool, showcase_slots, ticket_balance, since_day, updated_at)
+VALUES('default', ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   equipped_pot = excluded.equipped_pot,
   featured_badge = excluded.featured_badge,
+  draw_pool = excluded.draw_pool,
   showcase_slots = excluded.showcase_slots,
   since_day = excluded.since_day,
   updated_at = excluded.updated_at`,
-		next.EquippedPot, next.FeaturedBadge, rawSlotsJSON, next.SinceDay, now.Format(time.RFC3339Nano),
+		next.EquippedPot, next.FeaturedBadge, next.DrawPool, rawSlotsJSON, next.TicketBalance, next.SinceDay, now.Format(time.RFC3339Nano),
 	)
 	if err != nil {
 		return apitypes.SproutProfile{}, err

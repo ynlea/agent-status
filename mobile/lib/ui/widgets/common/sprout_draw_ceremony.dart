@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../../../domain/sprout_garden.dart';
 import '../../../domain/sprout_growth.dart';
 import '../../../theme/qingya_theme.dart';
+import '../sprout/sprout_game_chrome.dart';
 import 'glass_surface.dart';
 import 'sprout_art.dart';
 
@@ -20,11 +21,13 @@ class SproutDrawCeremonyDialog extends StatefulWidget {
     required this.initialResult,
     required this.pot,
     this.onDrawNext,
+    this.onDrawBatch,
   });
 
   final SproutDrawResult initialResult;
   final SproutPot pot;
   final Future<SproutDrawResult> Function()? onDrawNext;
+  final Future<SproutDrawResult> Function(int count)? onDrawBatch;
 
   @override
   State<SproutDrawCeremonyDialog> createState() =>
@@ -103,13 +106,19 @@ class _SproutDrawCeremonyDialogState extends State<SproutDrawCeremonyDialog>
     }
   }
 
-  Future<void> _handleDrawNext() async {
-    final cb = widget.onDrawNext;
-    if (cb == null || _drawingNext) return;
+  Future<void> _handleDrawNext([int count = 1]) async {
+    if (_drawingNext) return;
+    Future<SproutDrawResult> Function()? action;
+    if (widget.onDrawBatch != null) {
+      action = () => widget.onDrawBatch!(count);
+    } else if (count == 1 && widget.onDrawNext != null) {
+      action = widget.onDrawNext;
+    }
+    if (action == null) return;
     setState(() => _drawingNext = true);
     try {
       qingyaHapticLight();
-      final nextRes = await cb();
+      final nextRes = await action();
       if (!mounted) return;
       setState(() {
         _result = nextRes;
@@ -288,6 +297,153 @@ class _SproutDrawCeremonyDialogState extends State<SproutDrawCeremonyDialog>
           petalCount: 16,
           hasStars: false,
         ),
+      SproutVariety.cnPeony => const _CeremonyPalette(
+          accent: Color(0xFFE85D75),
+          secondary: Color(0xFFFCD34D),
+          petalColors: [
+            Color(0xFFE85D75),
+            Color(0xFFFCA5A5),
+            Color(0xFFFCD34D),
+            Color(0xFFFFF7ED),
+          ],
+          bgColors: [
+            Color(0xFF331820),
+            Color(0xFF1D1116),
+            Color(0xFF110B0E),
+          ],
+          petalCount: 32,
+          hasStars: true,
+        ),
+      SproutVariety.cnPlum => const _CeremonyPalette(
+          accent: Color(0xFFE05263),
+          secondary: Color(0xFFFDE68A),
+          petalColors: [
+            Color(0xFFE05263),
+            Color(0xFFFDA4AF),
+            Color(0xFFFDF8F0),
+            Color(0xFFFCD34D),
+          ],
+          bgColors: [
+            Color(0xFF2B181E),
+            Color(0xFF181219),
+            Color(0xFF0E0B10),
+          ],
+          petalCount: 30,
+          hasStars: true,
+        ),
+      SproutVariety.cnQionghua => const _CeremonyPalette(
+          accent: Color(0xFFFAF0D7),
+          secondary: Color(0xFFF6D277),
+          petalColors: [
+            Color(0xFFFAF5EA),
+            Color(0xFFF6D277),
+            Color(0xFF9ED5C5),
+            Color(0xFFFFFFFF),
+          ],
+          bgColors: [
+            Color(0xFF1B2729),
+            Color(0xFF121A1F),
+            Color(0xFF0B1014),
+          ],
+          petalCount: 30,
+          hasStars: true,
+        ),
+      SproutVariety.cnYingchun ||
+      SproutVariety.cnOsmanthus ||
+      SproutVariety.cnChrysanthemum ||
+      SproutVariety.cnWintersweet =>
+        const _CeremonyPalette(
+          accent: Color(0xFFF5BD4F),
+          secondary: Color(0xFFFDE68A),
+          petalColors: [
+            Color(0xFFF5BD4F),
+            Color(0xFFFDE68A),
+            Color(0xFFF97316),
+          ],
+          bgColors: [
+            Color(0xFF292012),
+            Color(0xFF17130D),
+            Color(0xFF0E0C09),
+          ],
+          petalCount: 22,
+          hasStars: true,
+        ),
+      SproutVariety.cnPeach ||
+      SproutVariety.cnBegonia ||
+      SproutVariety.cnHibiscus ||
+      SproutVariety.cnRedLotus =>
+        const _CeremonyPalette(
+          accent: Color(0xFFF48FB1),
+          secondary: Color(0xFFFCE7F3),
+          petalColors: [
+            Color(0xFFF48FB1),
+            Color(0xFFFBCFE8),
+            Color(0xFFFDE68A),
+          ],
+          bgColors: [
+            Color(0xFF281822),
+            Color(0xFF16121A),
+            Color(0xFF0D0B11),
+          ],
+          petalCount: 22,
+          hasStars: false,
+        ),
+      SproutVariety.cnChinarose ||
+      SproutVariety.cnAzalea ||
+      SproutVariety.cnPomegranate ||
+      SproutVariety.cnCamellia =>
+        const _CeremonyPalette(
+          accent: Color(0xFFEA646A),
+          secondary: Color(0xFFFDBA74),
+          petalColors: [
+            Color(0xFFEA646A),
+            Color(0xFFFCA5A5),
+            Color(0xFFFDBA74),
+          ],
+          bgColors: [
+            Color(0xFF2B1719),
+            Color(0xFF181113),
+            Color(0xFF0F0B0D),
+          ],
+          petalCount: 22,
+          hasStars: false,
+        ),
+      SproutVariety.cnGardenia ||
+      SproutVariety.cnApricot ||
+      SproutVariety.cnNarcissus ||
+      SproutVariety.cnMagnolia =>
+        const _CeremonyPalette(
+          accent: Color(0xFFF5E6C8),
+          secondary: Color(0xFFA7D3C2),
+          petalColors: [
+            Color(0xFFFAF5EA),
+            Color(0xFFF5E6C8),
+            Color(0xFFFDE68A),
+          ],
+          bgColors: [
+            Color(0xFF1C2522),
+            Color(0xFF121718),
+            Color(0xFF0C1011),
+          ],
+          petalCount: 20,
+          hasStars: false,
+        ),
+      SproutVariety.cnOrchid => const _CeremonyPalette(
+          accent: Color(0xFF8FD3B6),
+          secondary: Color(0xFFF2D7B6),
+          petalColors: [
+            Color(0xFF8FD3B6),
+            Color(0xFFD6EFE3),
+            Color(0xFFE58A9B),
+          ],
+          bgColors: [
+            Color(0xFF162622),
+            Color(0xFF0F1818),
+            Color(0xFF0A1011),
+          ],
+          petalCount: 22,
+          hasStars: true,
+        ),
     };
   }
 
@@ -309,14 +465,21 @@ class _SproutDrawCeremonyDialogState extends State<SproutDrawCeremonyDialog>
 
   @override
   Widget build(BuildContext context) {
+    if (_result.isMultiDraw) {
+      return _buildMultiDrawDialog(context);
+    }
     final v = _result.variety;
     final palette = _paletteFor(v);
     final isLegendary = v.isLegendary;
     final lottery = _result.garden.lottery;
-    final remainingDraws = _result.drawsRemainingToday;
+    final availableAfter = math.max(
+      _result.drawsRemainingToday,
+      _result.availableDrawsAfter,
+    );
     final nextSlot = (_result.drawsUsedToday + 1).clamp(1, _result.maxDrawsPerDay);
     final nextBonus = sproutDrawBonusMultiplier(nextSlot);
-    final canDrawAgain = remainingDraws > 0 && widget.onDrawNext != null;
+    final canDrawAgain = availableAfter > 0 &&
+        (widget.onDrawNext != null || widget.onDrawBatch != null);
 
     return Dialog(
       elevation: 0,
@@ -454,13 +617,43 @@ class _SproutDrawCeremonyDialogState extends State<SproutDrawCeremonyDialog>
                                 ),
                                 const SizedBox(height: 10),
 
-                                // 中央仪式舞台：星轨蓄光 -> 破壳花瓣飞散 -> 盆栽优雅现身
+                                // 中央仪式舞台：星盘绒布垫 + 星轨蓄光 -> 破壳花瓣飞散 -> 盆栽优雅现身
                                 SizedBox(
-                                  width: 196,
-                                  height: 176,
+                                  width: 204,
+                                  height: 184,
                                   child: Stack(
                                     alignment: Alignment.center,
                                     children: [
+                                      // 手绘丝绒金线刺绣仪式星盘垫（蓄光期缓旋，绽放期庄重承托花姿）
+                                      Opacity(
+                                        opacity: (0.42 + 0.54 * _interval(t, 0.08, 0.52))
+                                            .clamp(0.0, 0.96),
+                                        child: Transform.rotate(
+                                          angle: t < 0.98
+                                              ? t * math.pi * 0.45
+                                              : math.pi * 0.45 +
+                                                  math.sin(amb * 2 * math.pi) * 0.04,
+                                          child: Transform.scale(
+                                            scale: 0.78 +
+                                                0.22 *
+                                                    _interval(
+                                                      t,
+                                                      0.05,
+                                                      0.58,
+                                                      Curves.easeOutCubic,
+                                                    ),
+                                            child: Image.asset(
+                                              SproutGameUiSkin.ceremonyAltar.assetPath,
+                                              width: 184,
+                                              height: 184,
+                                              fit: BoxFit.contain,
+                                              filterQuality: FilterQuality.medium,
+                                              errorBuilder: (_, __, ___) =>
+                                                  const SizedBox.shrink(),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
                                       // 径向呼吸光晕
                                       Container(
                                         width: 164,
@@ -621,71 +814,44 @@ class _SproutDrawCeremonyDialogState extends State<SproutDrawCeremonyDialog>
                                           Row(
                                             children: [
                                               Expanded(
-                                                child: OutlinedButton(
-                                                  onPressed: _drawingNext
+                                                child: SproutGameButton(
+                                                  label: '收入温室',
+                                                  tone: SproutGameButtonTone.wood,
+                                                  expand: true,
+                                                  onTap: _drawingNext
                                                       ? null
                                                       : () => Navigator.of(context).pop(),
-                                                  style: OutlinedButton.styleFrom(
-                                                    minimumSize: const Size(0, 40),
-                                                    foregroundColor: const Color(0xFFE5E7EB),
-                                                    side: BorderSide(
-                                                      color: Colors.white.withValues(alpha: 0.20),
-                                                    ),
-                                                    textStyle: const TextStyle(
-                                                      fontSize: 12.5,
-                                                      fontWeight: FontWeight.w600,
-                                                    ),
-                                                  ),
-                                                  child: const Text('收入温室'),
                                                 ),
                                               ),
                                               const SizedBox(width: 10),
                                               Expanded(
                                                 flex: 2,
-                                                child: FilledButton.icon(
-                                                  onPressed: _drawingNext
+                                                child: SproutGameButton(
+                                                  label: _drawingNext
+                                                      ? '凝露中…'
+                                                      : (_result.drawsRemainingToday > 0 &&
+                                                              nextBonus > 1.0
+                                                          ? '再抽第 $nextSlot 朵 · ${nextBonus.toStringAsFixed(1)}×'
+                                                          : (_result.drawsRemainingToday > 0
+                                                              ? '再抽第 $nextSlot 朵'
+                                                              : '再抽 1 朵（余 $availableAfter 抽）')),
+                                                  prop: SproutPropKind.wishTicket,
+                                                  tone: SproutGameButtonTone.gold,
+                                                  expand: true,
+                                                  loading: _drawingNext,
+                                                  onTap: _drawingNext
                                                       ? null
-                                                      : _handleDrawNext,
-                                                  icon: const Icon(
-                                                    Icons.auto_awesome_rounded,
-                                                    size: 15,
-                                                  ),
-                                                  label: Text(
-                                                    _drawingNext
-                                                        ? '凝露中…'
-                                                        : (nextBonus > 1.0
-                                                            ? '再抽第 $nextSlot 朵 · ${nextBonus.toStringAsFixed(1)}×'
-                                                            : '再抽第 $nextSlot 朵'),
-                                                  ),
-                                                  style: FilledButton.styleFrom(
-                                                    minimumSize: const Size(0, 40),
-                                                    backgroundColor: palette.accent,
-                                                    foregroundColor: const Color(0xFF0E1512),
-                                                    textStyle: const TextStyle(
-                                                      fontSize: 12.5,
-                                                      fontWeight: FontWeight.w700,
-                                                    ),
-                                                  ),
+                                                      : () => _handleDrawNext(1),
                                                 ),
                                               ),
                                             ],
                                           )
                                         else
-                                          SizedBox(
-                                            width: double.infinity,
-                                            child: FilledButton(
-                                              onPressed: () => Navigator.of(context).pop(),
-                                              style: FilledButton.styleFrom(
-                                                minimumSize: const Size(0, 40),
-                                                backgroundColor: palette.accent,
-                                                foregroundColor: const Color(0xFF0E1512),
-                                                textStyle: const TextStyle(
-                                                  fontSize: 13,
-                                                  fontWeight: FontWeight.w700,
-                                                ),
-                                              ),
-                                              child: const Text('收入温室'),
-                                            ),
+                                          SproutGameButton(
+                                            label: '收入温室',
+                                            tone: SproutGameButtonTone.gold,
+                                            expand: true,
+                                            onTap: () => Navigator.of(context).pop(),
                                           ),
                                       ],
                                     ),
@@ -702,6 +868,363 @@ class _SproutDrawCeremonyDialogState extends State<SproutDrawCeremonyDialog>
               ),
             );
           },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMultiDrawDialog(BuildContext context) {
+    final items = _result.effectiveDraws;
+    final heroVariety = _result.variety;
+    final palette = _paletteFor(heroVariety);
+    final hasLegendary = items.any((e) => e.variety.isLegendary);
+    final newCount = items.where((e) => e.isNewVariety).length;
+    final availableAfter = _result.availableDrawsAfter;
+    final canDraw5Again = availableAfter >= items.length &&
+        widget.onDrawBatch != null;
+    final compact = MediaQuery.sizeOf(context).width < 680;
+
+    return Dialog(
+      elevation: 0,
+      backgroundColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
+      shape: const RoundedRectangleBorder(side: BorderSide.none),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: compact ? 420 : 760),
+        child: AnimatedBuilder(
+          animation: Listenable.merge([_ceremonyCtrl, _ambientCtrl]),
+          builder: (context, _) {
+            final t = _ceremonyCtrl.value;
+            final amb = _ambientCtrl.value;
+            final cardIntro = _interval(t, 0.0, 0.14, Curves.easeOutCubic);
+            final revealed = t >= 0.40;
+            final footerOpacity = _interval(t, 0.72, 0.94);
+
+            return GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: t < 0.72 ? _skipToReveal : null,
+              child: Transform.scale(
+                scale: 0.94 + 0.06 * cardIntro,
+                child: Opacity(
+                  opacity: cardIntro.clamp(0.0, 1.0),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(24),
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: palette.bgColors,
+                      ),
+                      border: Border.all(
+                        color: palette.accent.withValues(
+                          alpha: hasLegendary ? 0.65 : 0.42,
+                        ),
+                        width: 1.8,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.58),
+                          blurRadius: 34,
+                          offset: const Offset(0, 16),
+                        ),
+                      ],
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(22),
+                      child: Stack(
+                        children: [
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: CustomPaint(
+                                painter: _CardAtmospherePainter(
+                                  accent: palette.accent,
+                                  secondary: palette.secondary,
+                                  ceremonyT: t,
+                                  ambientT: amb,
+                                  isLegendary: hasLegendary,
+                                  isRare: true,
+                                ),
+                              ),
+                            ),
+                          ),
+                          SingleChildScrollView(
+                            padding: EdgeInsets.fromLTRB(
+                              compact ? 14 : 24,
+                              20,
+                              compact ? 14 : 24,
+                              20,
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  alignment: WrapAlignment.center,
+                                  children: [
+                                    _CeremonyPill(
+                                      text: '${items.length} 连祈愿收获',
+                                      fg: const Color(0xFFFFF5DC),
+                                      bg: palette.accent.withValues(alpha: 0.25),
+                                    ),
+                                    if (newCount > 0)
+                                      _CeremonyPill(
+                                        text: '新解锁 $newCount 种',
+                                        fg: const Color(0xFFA7F3D0),
+                                        bg: const Color(0x2E34D399),
+                                      ),
+                                    if (hasLegendary)
+                                      const _CeremonyPill(
+                                        text: '传说典藏降临',
+                                        fg: Color(0xFFFDE68A),
+                                        bg: Color(0x36FBBF24),
+                                      ),
+                                  ],
+                                ),
+                                const SizedBox(height: 14),
+                                if (!revealed)
+                                  SizedBox(
+                                    height: 210,
+                                    child: Stack(
+                                      alignment: Alignment.center,
+                                      children: [
+                                        Opacity(
+                                          opacity: 0.78,
+                                          child: Transform.rotate(
+                                            angle: t * math.pi * 0.9,
+                                            child: Image.asset(
+                                              SproutGameUiSkin
+                                                  .ceremonyAltar.assetPath,
+                                              width: 184,
+                                              height: 184,
+                                              fit: BoxFit.contain,
+                                              errorBuilder: (_, __, ___) =>
+                                                  const SizedBox.shrink(),
+                                            ),
+                                          ),
+                                        ),
+                                        _buildGatheringSeed(t),
+                                        const Positioned(
+                                          bottom: 6,
+                                          child: Column(
+                                            children: [
+                                              Text(
+                                                '五连祈愿 · 五株花露共鸣中…',
+                                                style: TextStyle(
+                                                  fontSize: 13.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: Color(0xFFFDE68A),
+                                                ),
+                                              ),
+                                              SizedBox(height: 4),
+                                              Text(
+                                                '轻点跳过',
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  color: Color(0x77FFFFFF),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  )
+                                else
+                                  Wrap(
+                                    spacing: compact ? 8 : 10,
+                                    runSpacing: compact ? 8 : 10,
+                                    alignment: WrapAlignment.center,
+                                    children: [
+                                      for (var i = 0; i < items.length; i++)
+                                        _buildMultiDrawCard(
+                                          item: items[i],
+                                          index: i,
+                                          t: t,
+                                          compact: compact,
+                                        ),
+                                    ],
+                                  ),
+                                const SizedBox(height: 16),
+                                Opacity(
+                                  opacity: footerOpacity,
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        '典藏保底 ${_result.pityCount} / ${_result.pityTarget} · 剩余可用 $availableAfter 抽',
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          color: Color(0xFFD5C3A8),
+                                          fontFeatures: kTabularFigures,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 14),
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: SproutGameButton(
+                                              label: '全部收入温室',
+                                              tone: canDraw5Again
+                                                  ? SproutGameButtonTone.wood
+                                                  : SproutGameButtonTone.gold,
+                                              expand: true,
+                                              onTap: _drawingNext
+                                                  ? null
+                                                  : () =>
+                                                      Navigator.of(context).pop(),
+                                            ),
+                                          ),
+                                          if (canDraw5Again) ...[
+                                            const SizedBox(width: 12),
+                                            Expanded(
+                                              child: SproutGameButton(
+                                                label: _drawingNext
+                                                    ? '祈愿中…'
+                                                    : '再抽五连 ×5',
+                                                prop: SproutPropKind.seedJar,
+                                                tone: SproutGameButtonTone.gold,
+                                                expand: true,
+                                                loading: _drawingNext,
+                                                onTap: _drawingNext
+                                                    ? null
+                                                    : () => _handleDrawNext(5),
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMultiDrawCard({
+    required SproutDrawItem item,
+    required int index,
+    required double t,
+    required bool compact,
+  }) {
+    final v = item.variety;
+    final p = _paletteFor(v);
+    final start = 0.40 + index * 0.06;
+    final prog = _interval(t, start, math.min(0.96, start + 0.24), Curves.easeOutBack);
+    final cardW = compact ? 114.0 : 132.0;
+
+    return Opacity(
+      opacity: prog.clamp(0.0, 1.0),
+      child: Transform.translate(
+        offset: Offset(0, 14 * (1.0 - prog)),
+        child: Transform.scale(
+          scale: (0.82 + 0.18 * prog).clamp(0.75, 1.06),
+          child: Container(
+            width: cardW,
+            padding: const EdgeInsets.fromLTRB(8, 10, 8, 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  p.accent.withValues(alpha: v.isLegendary ? 0.28 : 0.15),
+                  const Color(0xD91A130D),
+                ],
+              ),
+              border: Border.all(
+                color: p.accent.withValues(alpha: v.isLegendary ? 0.85 : 0.45),
+                width: v.isLegendary ? 1.6 : 1.1,
+              ),
+              boxShadow: v.isLegendary
+                  ? [
+                      BoxShadow(
+                        color: p.accent.withValues(alpha: 0.32),
+                        blurRadius: 16,
+                      ),
+                    ]
+                  : null,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5.5,
+                        vertical: 1.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: p.accent.withValues(alpha: 0.22),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        v.rarity.labelZh,
+                        style: TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w800,
+                          color: p.accent,
+                        ),
+                      ),
+                    ),
+                    if (item.isPity)
+                      const Text(
+                        '保底',
+                        style: TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFFFDE68A),
+                        ),
+                      )
+                    else if (item.isNewVariety)
+                      const Text(
+                        'NEW',
+                        style: TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFFA7F3D0),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                QingyaPottedSprout(
+                  stage: SproutStage.bloom,
+                  variety: v,
+                  pot: widget.pot,
+                  mood: SproutMood.done,
+                  size: compact ? 82 : 96,
+                  animate: false,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  v.labelZh,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.white,
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

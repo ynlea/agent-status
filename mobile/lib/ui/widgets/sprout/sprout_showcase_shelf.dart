@@ -10,7 +10,6 @@ import '../../../theme/qingya_theme.dart';
 import '../common/dashboard_card.dart';
 import '../common/glass_surface.dart';
 import '../common/sprout_art.dart';
-import '../common/sprout_living_stage.dart';
 import 'sprout_theme_tokens.dart';
 
 /// 玻璃花房立体陈列展示架：
@@ -21,27 +20,33 @@ class SproutShowcaseShelf extends StatefulWidget {
   const SproutShowcaseShelf({
     super.key,
     required this.garden,
-    required this.skyPhase,
     required this.breezeTick,
     required this.onSaveSlots,
     required this.onInspectSpecimen,
+    this.initialManageMode = false,
   });
 
   final SproutGardenSnapshot garden;
-  final GreenhouseSkyPhase skyPhase;
   final int breezeTick;
   final Future<void> Function(List<SproutShowcaseSlot> slots) onSaveSlots;
   final void Function(SproutDaySpecimen specimen, SproutPot pot)
       onInspectSpecimen;
+  final bool initialManageMode;
 
   @override
   State<SproutShowcaseShelf> createState() => _SproutShowcaseShelfState();
 }
 
 class _SproutShowcaseShelfState extends State<SproutShowcaseShelf> {
-  bool _manageMode = false;
+  late bool _manageMode;
   bool _saving = false;
   int _localBreezeTick = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _manageMode = widget.initialManageMode;
+  }
 
   @override
   void didUpdateWidget(covariant SproutShowcaseShelf oldWidget) {
@@ -184,18 +189,20 @@ class _SproutShowcaseShelfState extends State<SproutShowcaseShelf> {
                       letterSpacing: -0.15,
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  SproutTagPill(
-                    text: '${entries.length} / $kSproutMaxShowcaseSlots 陈列位',
-                    color: entries.isNotEmpty ? c.done : c.textTertiary,
-                    softColor: entries.isNotEmpty ? c.doneSoft : c.surfaceSubtle,
+                  const SizedBox(width: 10),
+                  Text(
+                    '${entries.length} / $kSproutMaxShowcaseSlots',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: c.textTertiary,
+                      fontFeatures: kTabularFigures,
+                    ),
                   ),
                   if (isCustomized) ...[
-                    const SizedBox(width: 6),
-                    SproutTagPill(
-                      text: '已自定义',
-                      color: c.primary,
-                      softColor: c.primarySoft,
+                    const SizedBox(width: 10),
+                    Text(
+                      '已自定义',
+                      style: TextStyle(fontSize: 12, color: c.textTertiary),
                     ),
                   ],
                 ],
@@ -258,27 +265,20 @@ class _SproutShowcaseShelfState extends State<SproutShowcaseShelf> {
               Widget buildShelfStructure() {
                 return Container(
                   width: fitFive ? null : rowW,
+                  // 花房壁龛：只用一层从上到下渐淡的底色托住盆栽，不再叠加窗格与斜光。
                   decoration: BoxDecoration(
-                    color: tokens.alcoveBg,
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [tokens.alcoveBg, c.card.withValues(alpha: 0.0)],
+                    ),
                     borderRadius: BorderRadius.circular(QingyaRadius.md),
-                    border: Border.all(color: tokens.alcoveBorder, width: 0.85),
                   ),
                   clipBehavior: Clip.antiAlias,
                   child: Stack(
                     children: [
-                      Positioned.fill(
-                        child: IgnorePointer(
-                          child: CustomPaint(
-                            painter: _BotanicalShelfBackdropPainter(
-                              tokens: tokens,
-                              skyPhase: widget.skyPhase,
-                              isDark: c.isDark,
-                            ),
-                          ),
-                        ),
-                      ),
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
+                        padding: const EdgeInsets.fromLTRB(12, 14, 12, 4),
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
@@ -435,27 +435,8 @@ class _SproutShowcaseShelfState extends State<SproutShowcaseShelf> {
   }) {
     final c = context.qingya;
     if (entry == null) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-          decoration: BoxDecoration(
-            color: tokens.plaqueBg.withValues(alpha: 0.45),
-            borderRadius: BorderRadius.circular(QingyaRadius.xs),
-            border: Border.all(
-              color: tokens.plaqueBorder.withValues(alpha: 0.55),
-              width: 0.7,
-            ),
-          ),
-          child: Text(
-            hasAnyBlooms ? '空位 · 可入架' : '待绽放',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 11, color: c.textTertiary),
-          ),
-        ),
-      );
+      // 空位的玻璃罩已经写了「入架 / 空位」，铭牌不再重复。
+      return const SizedBox.shrink();
     }
 
     final shortDay = entry.specimen.day.length >= 10
@@ -532,18 +513,9 @@ class _SproutShowcaseShelfState extends State<SproutShowcaseShelf> {
         child: InkWell(
           onTap: () => widget.onInspectSpecimen(entry.specimen, entry.pot),
           borderRadius: BorderRadius.circular(QingyaRadius.sm),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 6),
-            decoration: BoxDecoration(
-              color: tokens.plaqueBg,
-              borderRadius: BorderRadius.circular(QingyaRadius.sm),
-              border: Border.all(
-                color: entry.variety.isLegendary
-                    ? c.working.withValues(alpha: 0.36)
-                    : tokens.plaqueBorder,
-                width: 0.8,
-              ),
-            ),
+          // 普通模式下铭牌只是两行文字，不再每盆套一个框。
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -558,14 +530,14 @@ class _SproutShowcaseShelfState extends State<SproutShowcaseShelf> {
                         shape: BoxShape.circle,
                       ),
                     ),
-                    const SizedBox(width: 4),
+                    const SizedBox(width: 5),
                     Flexible(
                       child: Text(
                         entry.variety.labelZh,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          fontSize: 11.5,
+                          fontSize: 12.5,
                           fontWeight: FontWeight.w600,
                           color: c.textPrimary,
                         ),
@@ -579,9 +551,10 @@ class _SproutShowcaseShelfState extends State<SproutShowcaseShelf> {
                   children: [
                     Text(
                       shortDay,
-                      style: qingyaMonoStyle(
-                        size: 10.5,
+                      style: TextStyle(
+                        fontSize: 11,
                         color: c.textTertiary,
+                        fontFeatures: kTabularFigures,
                       ),
                     ),
                     if (entry.customPot != null) ...[
@@ -683,7 +656,7 @@ class _ShelfSpecimenTileState extends State<_ShelfSpecimenTile> {
           behavior: HitTestBehavior.opaque,
           onTap: widget.onTap,
           child: SizedBox(
-            height: 110,
+            height: 124,
             child: Stack(
               alignment: Alignment.bottomCenter,
               clipBehavior: Clip.none,
@@ -762,7 +735,7 @@ class _ShelfSpecimenTileState extends State<_ShelfSpecimenTile> {
                       variety: entry.variety,
                       pot: entry.pot,
                       mood: SproutMood.done,
-                      size: 90,
+                      size: 102,
                       glowStrength: entry.variety.isLegendary ? 0.50 : 0.28,
                       swayPhaseOffset: widget.index * 1.15,
                       animatePotSwap: true,
@@ -832,7 +805,7 @@ class _EmptyShelfCloche extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.qingya;
     final body = SizedBox(
-      height: 110,
+      height: 124,
       child: Center(
         child: Padding(
           padding: const EdgeInsets.only(top: 18, bottom: 6),
@@ -895,7 +868,7 @@ class _EmptyShelfCloche extends StatelessWidget {
   }
 }
 
-/// 三段式建筑木艺搁板 + 左右极简托架。
+/// 手绘木艺黄铜托架搁板（优先渲染 scene_display_shelf.png，异常时回退程序化木板）。
 class _ArchitecturalWoodenLedge extends StatelessWidget {
   const _ArchitecturalWoodenLedge({required this.tokens});
 
@@ -904,10 +877,19 @@ class _ArchitecturalWoodenLedge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      height: 26,
-      child: CustomPaint(
-        painter: _WoodenLedgePainter(tokens: tokens),
-        size: const Size(double.infinity, 26),
+      height: 44,
+      width: double.infinity,
+      child: Image.asset(
+        SproutSceneFurniture.displayShelf.assetPath,
+        fit: BoxFit.fill,
+        filterQuality: FilterQuality.medium,
+        errorBuilder: (_, __, ___) => SizedBox(
+          height: 26,
+          child: CustomPaint(
+            painter: _WoodenLedgePainter(tokens: tokens),
+            size: const Size(double.infinity, 26),
+          ),
+        ),
       ),
     );
   }
@@ -1010,67 +992,6 @@ class _WoodenLedgePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _WoodenLedgePainter oldDelegate) =>
       oldDelegate.tokens != tokens;
-}
-
-class _BotanicalShelfBackdropPainter extends CustomPainter {
-  const _BotanicalShelfBackdropPainter({
-    required this.tokens,
-    required this.skyPhase,
-    required this.isDark,
-  });
-
-  final SproutThemeTokens tokens;
-  final GreenhouseSkyPhase skyPhase;
-  final bool isDark;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final w = size.width;
-    final h = size.height;
-
-    final washColor = switch (skyPhase) {
-      GreenhouseSkyPhase.morning =>
-        isDark ? const Color(0x16FFE7B8) : const Color(0x28FFF3D1),
-      GreenhouseSkyPhase.day =>
-        isDark ? const Color(0x14CCF7DC) : const Color(0x24E2F8E9),
-      GreenhouseSkyPhase.dusk =>
-        isDark ? const Color(0x18FBC193) : const Color(0x28FDE0C8),
-      GreenhouseSkyPhase.night =>
-        isDark ? const Color(0x188EC8FF) : const Color(0x20D6E9FF),
-    };
-
-    // 斜射柔光带
-    final beam = Path()
-      ..moveTo(w * 0.06, 0)
-      ..lineTo(w * 0.44, 0)
-      ..lineTo(w * 0.62, h * 0.72)
-      ..lineTo(w * 0.22, h * 0.72)
-      ..close();
-    canvas.drawPath(
-      beam,
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [washColor, Colors.transparent],
-        ).createShader(Rect.fromLTWH(0, 0, w, h * 0.75)),
-    );
-
-    // 极细花房竖向玻璃窗格
-    final mullionPaint = Paint()
-      ..color = tokens.mullionColor
-      ..strokeWidth = 0.9;
-    const cols = 5;
-    for (var i = 1; i < cols; i++) {
-      final x = w * (i / cols);
-      canvas.drawLine(Offset(x, 0), Offset(x, h * 0.70), mullionPaint);
-    }
-    canvas.drawLine(Offset(0, h * 0.34), Offset(w, h * 0.34), mullionPaint);
-  }
-
-  @override
-  bool shouldRepaint(covariant _BotanicalShelfBackdropPainter old) =>
-      old.skyPhase != skyPhase || old.isDark != isDark || old.tokens != tokens;
 }
 
 class _MiniSlotIconBtn extends StatelessWidget {

@@ -13,7 +13,7 @@ import 'package:qingya/ui/widgets/common/sprout_living_stage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
-  test('All 48 watercolor sprout V3 PNG assets (incl. front rims & critters) are bundled and valid PNGs', () async {
+  test('All 124 watercolor sprout V7 game-space PNG assets (incl. 6-frame alternating walking cat, ornate table, side multi-tier shelves, gacha banners, quest/ticket props & UI skins) are bundled and valid PNGs', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     final files = <String>{
       for (final s in SproutStage.values) s.assetFileName,
@@ -23,8 +23,13 @@ void main() {
       for (final b in SproutBadgeKind.values) b.assetFileName,
       for (final prop in SproutPropKind.values) prop.fileName,
       for (final cr in SproutCritterKind.values) cr.fileName,
+      for (final bg in SproutSceneBackdrop.values) bg.fileName,
+      for (final f in SproutSceneFurniture.values) f.fileName,
+      for (final d in SproutSceneDecor.values) d.fileName,
+      for (final ui in SproutGameUiSkin.values) ui.fileName,
+      for (final ban in SproutGachaBanner.values) ban.fileName,
     };
-    expect(files.length, 48);
+    expect(files.length, 124);
     for (final name in files) {
       final data = await rootBundle.load('assets/sprout/$name');
       final bytes = data.buffer.asUint8List();
@@ -221,15 +226,115 @@ void main() {
       expect(pick.variety, isNot(SproutVariety.dew));
     }
 
-    // 验证 3 档门槛与 8 款花盆 slug
+    // 验证 3 档门槛与 13 款花盆 / 32 种花卉 / 13 枚徽章
     expect(sproutUnlockedDrawsFromScore(149), 0);
     expect(sproutUnlockedDrawsFromScore(150), 1);
     expect(sproutUnlockedDrawsFromScore(500), 2);
     expect(sproutUnlockedDrawsFromScore(1200), 3);
-    expect(SproutPot.values.length, 8);
-    expect(SproutVariety.values.length, 12);
+    expect(SproutPot.values.length, 13);
+    expect(SproutVariety.values.length, 32);
+    expect(SproutBadgeKind.values.length, 13);
     expect(SproutPot.fromSlug('moss_stone'), SproutPot.mossStone);
     expect(SproutPot.mossStone.frontAssetFileName, 'pot_moss_stone_front.png');
+    expect(SproutPot.fromSlug('cn_zisha'), SproutPot.cnZisha);
+    expect(SproutPot.cnCloisonne.frontAssetFileName, 'pot_cn_cloisonne_front.png');
+    expect(SproutVariety.fromSlug('cn_peony'), SproutVariety.cnPeony);
+    expect(SproutBadgeKind.fromSlug('cn_top_ten'), SproutBadgeKind.cnTopTen);
+
+    // 验证中国传统花独立主题池抽花与保底顺序（朱梅 -> 牡丹 -> 琼花）
+    for (var i = 0; i < 40; i++) {
+      final cnPick = drawLotteryVariety(
+        pityCount: 2,
+        unlocked: const {},
+        recentVarieties: const [],
+        affinityTraits: const [],
+        drawSlot: 1,
+        pool: SproutDrawPool.cnTraditional,
+        nextUnitRandom: () => (i * 0.023) % 0.99,
+      );
+      expect(cnPick.variety.theme, SproutTheme.cnTraditional);
+    }
+    final cnPity1 = drawLotteryVariety(
+      pityCount: 14,
+      unlocked: const {},
+      recentVarieties: const [],
+      affinityTraits: const [],
+      pool: SproutDrawPool.cnTraditional,
+      nextUnitRandom: () => 0.1,
+    );
+    expect(cnPity1.variety, SproutVariety.cnPlum);
+    expect(cnPity1.isPity, isTrue);
+    final cnPity2 = drawLotteryVariety(
+      pityCount: 14,
+      unlocked: const {SproutVariety.cnPlum},
+      recentVarieties: const [],
+      affinityTraits: const [],
+      pool: SproutDrawPool.cnTraditional,
+      nextUnitRandom: () => 0.1,
+    );
+    expect(cnPity2.variety, SproutVariety.cnPeony);
+    final cnPity3 = drawLotteryVariety(
+      pityCount: 14,
+      unlocked: const {SproutVariety.cnPlum, SproutVariety.cnPeony},
+      recentVarieties: const [],
+      affinityTraits: const [],
+      pool: SproutDrawPool.cnTraditional,
+      nextUnitRandom: () => 0.1,
+    );
+    expect(cnPity3.variety, SproutVariety.cnQionghua);
+
+    // 验证 5 款传统花盆按本主题收录种数（2/6/10/15/20）解锁与 5 枚传统雅集徽章
+    final cnDays = <Map<String, dynamic>>[];
+    final cnDraws = <String, List<SproutDayDraw>>{};
+    for (var i = 0; i < kCnTraditionalAllVarieties.length; i++) {
+      final day = '2026-11-${(i + 1).toString().padLeft(2, '0')}';
+      cnDays.add({'day': day, 'score': 200, 'stage': 'bloom'});
+      cnDraws[day] = [
+        SproutDayDraw(
+          day: day,
+          slot: 1,
+          variety: kCnTraditionalAllVarieties[i],
+          drawnAt: '${day}T10:00:00Z',
+        ),
+      ];
+    }
+    final cnSeed = SproutGardenSnapshot.fromJson({
+      'today': '2026-11-20',
+      'window_days': 30,
+      'summary': <String, dynamic>{},
+      'profile': {'equipped_pot': 'cn_cloisonne', 'draw_pool': 'cn_traditional'},
+      'today_forecast': <String, dynamic>{},
+      'days': cnDays,
+      'almanac': const [],
+      'pots': const [],
+      'badges': const [],
+    });
+    final cnEval = evaluateLocalLotteryEpoch(
+      cnSeed,
+      sinceDay: '2026-11-01',
+      existingDraws: cnDraws,
+    ).garden;
+    for (final p in [
+      SproutPot.cnZisha,
+      SproutPot.cnGeyao,
+      SproutPot.cnJunyao,
+      SproutPot.cnTihong,
+      SproutPot.cnCloisonne,
+    ]) {
+      final st = cnEval.pots.firstWhere((e) => e.pot == p);
+      expect(st.unlocked, isTrue, reason: '${p.slug} should unlock at 20 CN varieties');
+      expect(st.isThemeVarietyUnlock, isTrue);
+    }
+    for (final b in [
+      SproutBadgeKind.cnGentlemen,
+      SproutBadgeKind.cnYutang,
+      SproutBadgeKind.cnTopTen,
+      SproutBadgeKind.cnTwelveGods,
+      SproutBadgeKind.cnFullAlmanac,
+    ]) {
+      final bs = cnEval.badges.firstWhere((e) => e.badge == b);
+      expect(bs.unlocked, isTrue, reason: '${b.slug} should unlock at 20 CN varieties');
+    }
 
     // 起算日之前的旧历史花朵会被清理为空白种子，仅保留起算日及之后记录
     final raw = SproutGardenSnapshot.fromJson({
@@ -274,7 +379,7 @@ void main() {
   });
 
   testWidgets(
-      'SproutGardenPage renders 3-draw tiers & 15-pity, chains ceremony draws and scrolls cleanly on 360px mobile with 1.25x text scale',
+      'SproutGardenPage V5 daily quests, ticket saving, gacha poster hall (1-pull & 5-pull), walking cat and 360px 1.25x mobile layout work with zero overflow',
       (tester) async {
     tester.view.physicalSize = const Size(360, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -294,6 +399,7 @@ void main() {
           theme: QingyaTheme.light(),
           builder: (context, child) => MediaQuery(
             data: MediaQuery.of(context).copyWith(
+              padding: const EdgeInsets.only(top: 44, bottom: 34),
               textScaler: const TextScaler.linear(1.25),
               disableAnimations: true,
             ),
@@ -306,104 +412,78 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
 
-    // 演示模式今日 620 分直接解锁 2/3 抽，呈现待抽取主舞台与 15 抽典藏保底进度
+    // 演示模式手机竖屏全屏温室（零溢出、含刘海与底部安全区）：顶栏、挂墙花架、桌牌、底部操作坞
     expect(find.text('轻芽温室'), findsOneWidget);
-    expect(find.text('今日花朵待抽取'), findsOneWidget);
-    expect(find.text('典藏保底 0 / 15'), findsOneWidget);
+    expect(find.text('保底 0 / 15'), findsOneWidget);
+    expect(find.text('管理花架'), findsOneWidget);
+    expect(find.text('祈愿抽花'), findsOneWidget);
+    expect(find.text('任务'), findsOneWidget);
 
-    // 点击「抽取今日花朵」，弹出仪式揭晓卡，可直接连抽第 2 朵（1.2× 加成）
-    final drawBtn = find.text('抽取今日花朵');
-    expect(drawBtn, findsOneWidget);
-    await tester.ensureVisible(drawBtn);
-    await tester.pumpAndSettle();
-    await tester.tap(drawBtn);
+    // 手机端点击挂墙花架「管理花架」弹出独立换花换盆窗（5 槽竖排不截断）
+    await tester.tap(find.text('管理花架'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('第 1 / 3 朵'), findsOneWidget);
-    expect(find.text('再抽第 2 朵 · 1.2×'), findsOneWidget);
-
-    // 在仪式弹窗内直接连抽第 2 朵
-    await tester.tap(find.text('再抽第 2 朵 · 1.2×'));
+    expect(find.text('精选花架摆位'), findsOneWidget);
+    expect(find.text('左·上'), findsOneWidget);
+    expect(find.text('右·中'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭花架摆位'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('第 2 / 3 朵'), findsOneWidget);
-    expect(find.text('稀有 1.2×'), findsOneWidget);
+
+    // 点击右下角熟睡橘猫：跳出藤篮（留下空篮）并在花房醒来
+    await tester.tap(find.byTooltip('轻点唤醒温室橘猫在花房散步'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('橘猫'), findsOneWidget);
+    expect(find.byTooltip('轻拍藤篮唤橘猫回来休息'), findsOneWidget);
+
+    // 打开「任务」手账页，领取「温室晨间巡礼」(+1 券) 与「晨露浇灌」(+1 券)
+    await tester.tap(find.text('任务'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('每日任务 · 攒券抽花'), findsOneWidget);
+    expect(find.text('温室晨间巡礼'), findsOneWidget);
+    await tester.tap(find.text('领取 +1').first);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('已领取'), findsWidgets);
+
+    // 从任务页直接点「去抽卡」进入祈愿花亭海报大厅
+    await tester.tap(find.text('去抽卡'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('轻芽祈愿花亭'), findsOneWidget);
+    expect(find.text('中国传统名花'), findsWidgets);
+    expect(find.text('轻芽经典花房'), findsWidgets);
+
+    // 切到中国传统名花池并先来一次单抽，再做一次五连抽！
+    await tester.tap(find.text('中国传统名花').first);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.text('单抽 ×1'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
     expect(find.text('收入温室'), findsOneWidget);
-
     await tester.tap(find.text('收入温室'));
     await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    expect(find.text('抽取今日花朵'), findsNothing);
-    expect(find.text('今日 2/3 抽'), findsOneWidget);
-    expect(find.text('已收录'), findsOneWidget);
 
-    final mainScrollable = find
-        .descendant(
-          of: find.byType(ListView).first,
-          matching: find.byType(Scrollable),
-        )
-        .first;
-
-    // 向下滚动校验精选花架与今日花缘感应在 360px + 1.25x 字号下零溢出
-    await tester.scrollUntilVisible(
-      find.text('精选花架'),
-      200,
-      scrollable: mainScrollable,
-    );
+    // 剩余 5 抽（demo 初始 2 免费 + 3 券 + 任务 1 券 - 1 单抽 = 5 抽），直接五连抽！
+    await tester.tap(find.text('五连抽 ×5'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('精选花架'), findsOneWidget);
+    expect(find.text('5 连祈愿收获'), findsOneWidget);
+    await tester.tap(find.text('全部收入温室'));
+    await tester.pumpAndSettle();
 
-    // 切到「图鉴」顶栏页签：免滚直达全部 12 品种，支持点击查看标本详情
-    await tester.tap(find.text('图鉴'));
+    // 关闭祈愿花亭回到温室主舞台
+    await tester.tap(find.byTooltip('离开祈愿花亭'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('品种图鉴'), findsOneWidget);
-    expect(find.text('晴日青芽'), findsOneWidget);
-
-    // 切到「装扮」顶栏页签：实时试穿预览 + 全部 8 款花器 + 里程碑徽章
-    await tester.tap(find.text('装扮'));
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    expect(find.text('实时试穿预览'), findsOneWidget);
-    final dressingScroll = find
-        .descendant(
-          of: find.byType(ListView).first,
-          matching: find.byType(Scrollable),
-        )
-        .first;
-    await tester.scrollUntilVisible(
-      find.text('苔石微景'),
-      200,
-      scrollable: dressingScroll,
-    );
-    expect(find.text('素陶小盆'), findsOneWidget);
-    expect(find.text('藤编花篮'), findsOneWidget);
-    expect(find.text('黑曜石钵'), findsOneWidget);
-    expect(find.text('月白瓷盏'), findsOneWidget);
-    expect(find.text('青瓷茶盏'), findsOneWidget);
-    expect(find.text('澄明琉璃'), findsOneWidget);
-    expect(find.text('星穹浮台'), findsOneWidget);
-    expect(find.text('苔石微景'), findsOneWidget);
-
-    // 在装扮页内切到里程碑徽章
-    final badgeTab = find.textContaining('里程碑徽章');
-    await tester.ensureVisible(badgeTab);
-    await tester.tap(badgeTab);
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    expect(find.text('初次破土'), findsOneWidget);
-    expect(find.text('七日花期'), findsOneWidget);
-
-    // 切到「日历」顶栏页签
-    await tester.tap(find.text('日历'));
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    expect(find.text('花圃日历'), findsOneWidget);
+    expect(find.text('轻芽祈愿花亭'), findsNothing);
   });
 
   testWidgets(
-      'SproutGardenPage desktop 4-tab workspace, custom shelf pot/order, almanac drawer and share card render with zero overflow',
+      'SproutGardenPage V5 desktop botanical book directory, bookmark tabs, paginated almanac, side shelves and share card render cleanly',
       (tester) async {
     addTearDown(tester.view.reset);
     SharedPreferences.setMockInitialValues({
@@ -411,33 +491,6 @@ void main() {
     });
     final prefs = await SharedPreferences.getInstance();
 
-    // 1. 中宽窗口（780x820）：四页签顶栏直达，零溢出
-    tester.view.physicalSize = const Size(780, 820);
-    tester.view.devicePixelRatio = 1.0;
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          sharedPrefsProvider.overrideWithValue(prefs),
-        ],
-        child: MaterialApp(
-          theme: QingyaTheme.dark(),
-          builder: (context, child) => MediaQuery(
-            data: MediaQuery.of(context).copyWith(disableAnimations: true),
-            child: child!,
-          ),
-          home: const SproutGardenPage(),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    expect(find.text('精选花架'), findsOneWidget);
-    await tester.tap(find.text('日历'));
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    expect(find.text('花圃日历'), findsOneWidget);
-
-    // 2. 桌面宽屏（1280x860）：主屏免滚呈现主花窗、三抽轨、花缘感应、五槽展示架与指标带
     tester.view.physicalSize = const Size(1280, 860);
     tester.view.devicePixelRatio = 1.0;
     await tester.pumpWidget(
@@ -458,81 +511,74 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('精选花架'), findsOneWidget);
-    expect(find.text('今日花缘感应'), findsOneWidget);
-    expect(find.text('天光·实时'), findsOneWidget);
+    expect(find.text('管理花架'), findsOneWidget);
+    expect(find.text('天光'), findsOneWidget);
 
-    // 体验天光切换与微风互动
-    await tester.tap(find.text('天光·实时'));
+    // 顶栏右移黄铜圆章天光切换、风铃微风、喷壶喷雾与唤醒橘猫
+    await tester.tap(find.text('天光'));
     await tester.pumpAndSettle();
     expect(find.text('晨光'), findsOneWidget);
     await tester.tap(find.text('微风'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+    await tester.tap(find.text('喷雾'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byTooltip('轻点唤醒温室橘猫在花房散步'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('轻拍藤篮唤橘猫回来休息'), findsOneWidget);
 
-    // 连抽今日 2 朵花（同时解锁第 2 款花器「藤编花篮」）
-    await tester.tap(find.text('抽取今日花朵'));
+    // 点击顶栏丝带打开皮革手账「目录」双页书
+    await tester.tap(find.text('轻芽温室'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('再抽第 2 朵 · 1.2×'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('收入温室'));
-    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('手账章节目录'), findsOneWidget);
+    expect(find.text('贰 · 温室品种图鉴'), findsOneWidget);
 
-    // 进入「管理陈列」并单独为第 1 个展示架槽位换上「藤编花篮」
-    await tester.tap(find.text('管理陈列'));
-    await tester.pumpAndSettle();
-    expect(find.text('完成整理'), findsOneWidget);
-    final potBtn = find.byIcon(Icons.palette_outlined).first;
-    await tester.tap(potBtn);
+    // 从目录点进「品种图鉴」并验证双页翻页（上一页 / 下一页）
+    await tester.tap(find.text('贰 · 温室品种图鉴'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    await tester.tap(find.text('藤编花篮'));
+    expect(find.text('温室品种图鉴'), findsOneWidget);
+    expect(find.text('下一页 ›'), findsOneWidget);
+    await tester.tap(find.text('下一页 ›'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('保存花器'));
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    await tester.tap(find.text('完成整理'));
-    await tester.pumpAndSettle();
-    expect(find.text('已自定义'), findsOneWidget);
+    expect(find.textContaining('第 2 /'), findsOneWidget);
 
-    // 打开今日标本手记弹层并切换置顶
-    await tester.tap(find.text('写手记'));
+    // 点击书缘实体书签切到「装扮」章
+    await tester.tap(find.text('装扮').last);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('置顶花架'), findsOneWidget);
-    await tester.tap(find.text('置顶花架'));
-    await tester.pumpAndSettle();
-    expect(find.text('取消置顶'), findsOneWidget);
-    await tester.tap(find.text('关闭'));
-    await tester.pumpAndSettle();
+    expect(find.text('器物实时试穿窗'), findsOneWidget);
 
-    // 切到「图鉴」页签，点击品种卡打开桌面右侧毛玻璃标本档案抽屉
-    await tester.tap(find.text('图鉴'));
+    // 切到「日历」章校验左页月历 + 右页手记区
+    await tester.tap(find.text('日历').last);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('品种图鉴'), findsOneWidget);
-    await tester.tap(find.text('极光星兰'));
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    // 点空白遮罩关闭抽屉
-    await tester.tapAt(const Offset(100, 100));
-    await tester.pumpAndSettle();
-
-    // 切到「装扮」页签校验桌面双栏实时试穿间
-    await tester.tap(find.text('装扮'));
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    expect(find.text('温室试穿预览'), findsOneWidget);
-
-    // 切到「日历」页签校验桌面双栏月历与右侧手记区
-    await tester.tap(find.text('日历'));
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    expect(find.text('花圃日历'), findsOneWidget);
+    expect(find.text('花圃手账日历'), findsOneWidget);
     expect(find.text('保存手记'), findsOneWidget);
 
+    // 点击右上角火漆印章合上手账（花架管理已独立移至外部实景花架弹窗）
+    await tester.tap(find.byTooltip('合上温室手账'));
+    await tester.pumpAndSettle();
+    expect(find.text('花圃手账日历'), findsNothing);
+
+    // 直接点击温室外部花架上的「管理花架」弹出独立换花换盆窗，并校验选花卉与换花盆切换
+    await tester.tap(find.text('管理花架'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('精选花架摆位'), findsOneWidget);
+    expect(find.textContaining('选花卉 ('), findsOneWidget);
+    expect(find.textContaining('换花盆 ('), findsOneWidget);
+    await tester.tap(find.textContaining('换花盆 ('));
+    await tester.pumpAndSettle();
+    expect(find.text('跟随主花器'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭花架摆位'));
+    await tester.pumpAndSettle();
+    expect(find.text('精选花架摆位'), findsNothing);
+
     // 打开温室标本分享卡弹窗校验
-    await tester.tap(find.byTooltip('生成温室标本卡'));
+    await tester.tap(find.bySemanticsLabel('生成温室标本卡'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.text('轻芽温室 · 标本典藏卡'), findsOneWidget);
@@ -632,5 +678,82 @@ void main() {
     expect(find.text('稀有 1.2×'), findsOneWidget);
     expect(find.text('典藏保底达成'), findsOneWidget);
     expect(find.text('收入温室'), findsOneWidget);
+  });
+
+  testWidgets(
+      'Traditional Chinese Flowers pool switching, almanac theme filter, and dressing pot/badge filter work cleanly',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    SharedPreferences.setMockInitialValues({'demo_mode': true});
+    final prefs = await SharedPreferences.getInstance();
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+        child: MaterialApp(
+          theme: QingyaTheme.dark(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(disableAnimations: true),
+            child: child!,
+          ),
+          home: const SproutGardenPage(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    // 1. 打开「祈愿抽花」大厅并切换抽花池到「中国传统名花」，校验风格化卡池花单
+    await tester.tap(find.text('祈愿抽花'));
+    await tester.pumpAndSettle();
+    expect(find.text('轻芽祈愿花亭'), findsOneWidget);
+    await tester.tap(find.text('中国传统名花').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('卡池花单'));
+    await tester.pumpAndSettle();
+    expect(find.text('中国传统名花 · 花谱'), findsOneWidget);
+    await tester.tap(find.text('返回海报'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byTooltip('离开祈愿花亭'));
+    await tester.pumpAndSettle();
+
+    // 2. 翻开图鉴并筛选「中国传统花」，校验分页展示与品种收录
+    await tester.tap(find.text('图鉴'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.text('中国传统花'));
+    await tester.pumpAndSettle();
+    expect(find.text('金腰迎春'), findsOneWidget);
+    await tester.tap(find.text('下一页 ›'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('下一页 ›'));
+    await tester.pumpAndSettle();
+    expect(find.text('国色牡丹'), findsOneWidget);
+    expect(find.text('广陵琼花'), findsOneWidget);
+
+    // 3. 点右侧书签切到「装扮」并筛选「中国传统器物」，校验 5 款传统花盆与 5 枚传统雅集徽章
+    await tester.tap(find.text('装扮').last);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.text('中国传统器物'));
+    await tester.pumpAndSettle();
+    expect(find.text('宜兴紫砂盆'), findsOneWidget);
+    expect(find.text('哥窑海棠盆'), findsOneWidget);
+    expect(find.text('钧窑玫瑰紫盆'), findsOneWidget);
+    expect(find.text('剔红雕漆盆'), findsOneWidget);
+    expect(find.text('景泰蓝珐琅盆'), findsOneWidget);
+
+    await tester.tap(find.textContaining('荣誉徽章'));
+    await tester.pumpAndSettle();
+    expect(find.text('岁寒君子风'), findsOneWidget);
+    expect(find.text('玉堂春富贵'), findsOneWidget);
+    expect(find.text('十大名花谱'), findsOneWidget);
+    expect(find.text('十二花神令'), findsOneWidget);
+    expect(find.text('锦绣花朝主'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

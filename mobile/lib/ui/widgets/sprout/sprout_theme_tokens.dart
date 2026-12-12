@@ -14,8 +14,6 @@ import '../common/sprout_living_stage.dart';
 class SproutThemeTokens {
   const SproutThemeTokens({
     required this.alcoveBg,
-    required this.alcoveBorder,
-    required this.mullionColor,
     required this.ledgeTopStart,
     required this.ledgeTopEnd,
     required this.fasciaTop,
@@ -28,8 +26,6 @@ class SproutThemeTokens {
   });
 
   final Color alcoveBg;
-  final Color alcoveBorder;
-  final Color mullionColor;
   final Color ledgeTopStart;
   final Color ledgeTopEnd;
   final Color fasciaTop;
@@ -44,10 +40,6 @@ class SproutThemeTokens {
     final dark = c.isDark;
     return SproutThemeTokens(
       alcoveBg: Color.lerp(c.card, c.surfaceSubtle, dark ? 0.56 : 0.70)!,
-      alcoveBorder: c.hairline.withValues(alpha: dark ? 0.85 : 0.90),
-      mullionColor: dark
-          ? Colors.white.withValues(alpha: 0.06)
-          : c.textPrimary.withValues(alpha: 0.065),
       ledgeTopStart: dark
           ? Color.lerp(c.cardElevated, const Color(0xFF5D4C3C), 0.42)!
           : Color.lerp(c.card, const Color(0xFFE6D5BB), 0.62)!,
