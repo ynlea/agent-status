@@ -1,7 +1,7 @@
 name: qingya
 description: 轻芽 — Agent 状态监控客户端
 publish_to: "none"
-version: 0.9.11+69
+version: 0.9.12+70
 
 environment:
   sdk: ^3.5.0
