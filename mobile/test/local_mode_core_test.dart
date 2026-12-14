@@ -11,14 +11,12 @@ import 'package:qingya/data/prefs/settings_store.dart';
 import 'package:qingya/data/repo/mcp_repository.dart';
 import 'package:qingya/data/repo/release_provider.dart';
 import 'package:qingya/data/repo/session_history_repository.dart';
-import 'package:qingya/data/repo/sprout_repository.dart';
 import 'package:qingya/data/repo/status_repository.dart';
 import 'package:qingya/data/repo/upgrade_repository.dart';
 import 'package:qingya/data/repo/usage_cache.dart';
 import 'package:qingya/data/repo/usage_repository.dart';
 import 'package:qingya/domain/mcp_models.dart';
 import 'package:qingya/domain/models.dart';
-import 'package:qingya/domain/sprout_garden.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _RecordingUpgradeClient extends RestClient {
@@ -105,20 +103,6 @@ class _ControlledSessionHistoryClient extends RestClient {
       onFetch(baseUrl);
 }
 
-class _ControlledSproutClient extends RestClient {
-  _ControlledSproutClient({
-    required super.baseUrl,
-    required super.apiKey,
-    required this.onFetch,
-  });
-
-  final Future<SproutGardenSnapshot> Function(String baseUrl) onFetch;
-
-  @override
-  Future<SproutGardenSnapshot> fetchSproutGarden({int days = 90}) =>
-      onFetch(baseUrl);
-}
-
 class _ControlledUsageClient extends RestClient {
   _ControlledUsageClient({
     required super.baseUrl,
@@ -148,38 +132,6 @@ class _ControlledUsageClient extends RestClient {
     String? model,
   }) async =>
       UsageBreakdown(from: from, to: to, groupBy: groupBy, groups: const []);
-}
-
-SproutGardenSnapshot _sampleSproutGarden(String today, int totalBlooms) {
-  return SproutGardenSnapshot.fromJson({
-    'today': today,
-    'window_days': 90,
-    'summary': {
-      'total_blooms': totalBlooms,
-      'total_active_days': totalBlooms,
-      'total_score': totalBlooms * 300,
-      'current_streak': 1,
-      'longest_streak': 1,
-      'best_day_score': 300,
-      'best_day': today,
-      'tree_level': 1,
-      'tree_title': '新芽',
-      'next_level_blooms': 10,
-    },
-    'profile': {
-      'equipped_pot': 'terracotta',
-      'since_day': today,
-      'updated_at': '${today}T00:00:00Z',
-    },
-    'lottery': {
-      'version': 2,
-      'pity_threshold': 10,
-      'pity_progress': 0,
-      'today_draw_available': false,
-      'today_drawn': false,
-    },
-    'days': const [],
-  });
 }
 
 void main() {
@@ -1054,7 +1006,7 @@ void main() {
       expect(readyState.items.single.machineId, 'local-pc');
     });
 
-    test('in-flight online SproutGardenNotifier and UsageRepository responses cannot bleed into local mode', () async {
+    test('in-flight online UsageRepository responses cannot bleed into local mode', () async {
       SharedPreferences.setMockInitialValues({
         'base_url': 'https://online.example.com',
         'api_key': 'online-key',
@@ -1063,7 +1015,6 @@ void main() {
       final monitorStream = StreamController<DesktopMonitorState>.broadcast();
       addTearDown(monitorStream.close);
 
-      final onlineSproutCompleter = Completer<SproutGardenSnapshot>();
       final onlineUsageCompleter = Completer<UsageSummary>();
 
       final container = ProviderContainer(
@@ -1086,28 +1037,6 @@ void main() {
           statusRepositoryProvider.overrideWith(
             (ref) => _NoopStatusRepository(ref),
           ),
-          sproutGardenProvider.overrideWith((ref) {
-            final notifier = SproutGardenNotifier(
-              ref,
-              clientFactory: (baseUrl, apiKey) => _ControlledSproutClient(
-                baseUrl: baseUrl,
-                apiKey: apiKey,
-                onFetch: (url) {
-                  if (url.contains('online.example.com')) {
-                    return onlineSproutCompleter.future;
-                  }
-                  return Future.value(_sampleSproutGarden('2026-12-09', 3));
-                },
-              ),
-            );
-            ref.listen<ActiveConnection>(activeConnectionProvider, (prev, next) {
-              if (prev?.endpointKey != next.endpointKey) {
-                notifier.onConnectionChanged();
-                unawaited(notifier.refresh(silent: false));
-              }
-            });
-            return notifier;
-          }),
           usageRepositoryProvider.overrideWith(
             (ref) => UsageRepository(
               ref,
@@ -1134,7 +1063,6 @@ void main() {
       addTearDown(container.dispose);
 
       // 发起在线请求（挂起在 Completer 上）
-      container.read(sproutGardenProvider);
       final usageRepo = container.read(usageRepositoryProvider.notifier);
       usageRepo.setPageVisible(true);
       await Future<void>.delayed(Duration.zero);
@@ -1155,7 +1083,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(container.read(usageRepositoryProvider).summary, isNull);
 
-      // 本地服务就绪：温室与用量都必须正常发起本地拉取且不被旧在线请求阻塞或覆盖
+      // 本地服务就绪：用量必须正常发起本地拉取且不被旧在线请求阻塞或覆盖
       monitorStream.add(
         const DesktopMonitorState(
           supported: true,
@@ -1171,20 +1099,8 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
 
       expect(
-        container.read(sproutGardenProvider).valueOrNull?.summary.totalBlooms,
-        3,
-      );
-      expect(
         container.read(usageRepositoryProvider).summary?.metrics.realUsage,
         999,
-      );
-
-      // 旧在线温室响应此刻才返回，绝不能把本地 3 朵花覆盖成在线 99 朵花
-      onlineSproutCompleter.complete(_sampleSproutGarden('2026-12-09', 99));
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(
-        container.read(sproutGardenProvider).valueOrNull?.summary.totalBlooms,
-        3,
       );
     });
   });

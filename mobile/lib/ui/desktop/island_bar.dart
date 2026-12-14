@@ -1023,10 +1023,7 @@ class _CommandPanelState extends State<_CommandPanel> {
                                       ),
                                     ),
                                     child: Text(
-                                      growth.isMaxStage &&
-                                              growth.variety != null
-                                          ? 'Lv.${growth.stage.level} ${growth.variety!.labelZh}'
-                                          : growth.stage.shortTag,
+                                      growth.stage.shortTag,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(

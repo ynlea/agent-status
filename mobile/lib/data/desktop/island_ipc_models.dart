@@ -1,5 +1,4 @@
 import '../../domain/models.dart';
-import '../../domain/sprout_growth.dart';
 import 'island_models.dart';
 
 /// 独立灵动岛子进程启动参数。
@@ -56,8 +55,6 @@ class IslandRemoteSnapshot {
     this.todayEvents = 0,
     this.todayGrowthScore,
     this.sproutEnabled = true,
-    this.sproutVariety,
-    this.sproutPot = SproutPot.terracotta,
     this.announcementId,
     this.announcement,
     this.sessions = const [],
@@ -76,8 +73,6 @@ class IslandRemoteSnapshot {
   final int todayEvents;
   final int? todayGrowthScore;
   final bool sproutEnabled;
-  final SproutVariety? sproutVariety;
-  final SproutPot sproutPot;
   final String? announcementId;
   final IslandAnnouncement? announcement;
   final List<Session> sessions;
@@ -96,8 +91,6 @@ class IslandRemoteSnapshot {
     int? todayEvents,
     int? todayGrowthScore,
     bool? sproutEnabled,
-    SproutVariety? sproutVariety,
-    SproutPot? sproutPot,
     String? announcementId,
     IslandAnnouncement? announcement,
     List<Session>? sessions,
@@ -117,8 +110,6 @@ class IslandRemoteSnapshot {
       todayEvents: todayEvents ?? this.todayEvents,
       todayGrowthScore: todayGrowthScore ?? this.todayGrowthScore,
       sproutEnabled: sproutEnabled ?? this.sproutEnabled,
-      sproutVariety: sproutVariety ?? this.sproutVariety,
-      sproutPot: sproutPot ?? this.sproutPot,
       announcementId:
           clearAnnouncement ? null : (announcementId ?? this.announcementId),
       announcement:
@@ -149,8 +140,6 @@ class IslandRemoteSnapshot {
       todayEvents: todayEvents,
       todayGrowthScore: todayGrowthScore,
       sproutEnabled: sproutEnabled,
-      sproutVariety: sproutVariety,
-      sproutPot: sproutPot,
     );
   }
 
@@ -169,8 +158,6 @@ class IslandRemoteSnapshot {
       'todayEvents': todayEvents,
       if (todayGrowthScore != null) 'todayGrowthScore': todayGrowthScore,
       'sproutEnabled': sproutEnabled,
-      if (sproutVariety != null) 'sproutVariety': sproutVariety!.slug,
-      'sproutPot': sproutPot.slug,
       if (announcementId != null && announcementId!.isNotEmpty)
         'announcementId': announcementId,
       if (announcement != null) 'announcement': announcement!.toJson(),
@@ -207,8 +194,6 @@ class IslandRemoteSnapshot {
       todayEvents: _asInt(json['todayEvents']) ?? 0,
       todayGrowthScore: _asInt(json['todayGrowthScore']),
       sproutEnabled: json['sproutEnabled'] != false,
-      sproutVariety: SproutVariety.fromSlug(json['sproutVariety']?.toString()),
-      sproutPot: SproutPot.fromSlug(json['sproutPot']?.toString()),
       announcementId: json['announcementId']?.toString(),
       announcement: rawAnn is Map
           ? IslandAnnouncement.fromJson(rawAnn.cast<String, dynamic>())

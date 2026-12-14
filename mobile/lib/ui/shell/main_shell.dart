@@ -16,7 +16,6 @@ import '../../data/repo/mcp_repository.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
 import '../../data/repo/skill_repository.dart';
-import '../../data/repo/sprout_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_events_repository.dart';
 import '../../data/repo/usage_repository.dart';
@@ -89,11 +88,6 @@ const _secondaryDestinations = <_NavDestination>[
     icon: Icons.tune_outlined,
     activeIcon: Icons.tune_rounded,
   ),
-  _NavDestination(
-    label: '轻芽温室',
-    icon: Icons.yard_outlined,
-    activeIcon: Icons.yard_rounded,
-  ),
 ];
 
 enum _WorkspaceNavKind { branch, gateway, skill }
@@ -107,7 +101,7 @@ const _workspaceDestinations = <(_NavDestination, _WorkspaceNavKind, int)>[
       activeIcon: Icons.cable_rounded,
     ),
     _WorkspaceNavKind.branch,
-    10,
+    9,
   ),
   (
     _NavDestination(
@@ -143,7 +137,7 @@ const _workspaceDestinations = <(_NavDestination, _WorkspaceNavKind, int)>[
       activeIcon: Icons.folder_rounded,
     ),
     _WorkspaceNavKind.branch,
-    11,
+    10,
   ),
 ];
 
@@ -194,7 +188,6 @@ class _MainShellState extends ConsumerState<MainShell>
   TodayOverviewRepository? _overviewRepo;
   UsageRepository? _usageRepo;
   UsageEventsRepository? _recordsRepo;
-  SproutGardenNotifier? _sproutRepo;
   AppUpdateController? _updateCtrl;
   bool _wasSettingsTab = false;
 
@@ -205,8 +198,7 @@ class _MainShellState extends ConsumerState<MainShell>
     final usageVisible = idx == 3;
     final recordsVisible = idx == 5;
     final settingsVisible = idx == 6;
-    final sproutVisible = idx == 7;
-    final gatewayVisible = idx == 8;
+    final gatewayVisible = idx == 7;
     if (ref.read(mcpGatewayShellVisibleProvider) != gatewayVisible) {
       ref.read(mcpGatewayShellVisibleProvider.notifier).state = gatewayVisible;
     }
@@ -222,10 +214,6 @@ class _MainShellState extends ConsumerState<MainShell>
       _recordsRepo ??= ref.read(usageEventsRepositoryProvider.notifier);
       _recordsRepo!.setPageVisible(recordsVisible);
     }
-    if (sproutVisible || _sproutRepo != null) {
-      _sproutRepo ??= ref.read(sproutGardenProvider.notifier);
-      _sproutRepo!.setPageVisible(sproutVisible);
-    }
     if (settingsVisible != _wasSettingsTab) {
       _wasSettingsTab = settingsVisible;
       _updateCtrl ??= ref.read(appUpdateControllerProvider.notifier);
@@ -237,7 +225,7 @@ class _MainShellState extends ConsumerState<MainShell>
     if (index == 6) {
       ref.read(settingsHubResetTickProvider.notifier).state++;
     }
-    if (index == 10 || index == 11) {
+    if (index == 9 || index == 10) {
       final mcpCur = ref.read(mcpGatewayRepositoryProvider);
       if (!mcpCur.initialized && !mcpCur.loading) {
         unawaited(
@@ -257,17 +245,17 @@ class _MainShellState extends ConsumerState<MainShell>
 
   void _onSelectGatewayTab(int tab) {
     if (tab == kMcpTabClients) {
-      _onTap(10);
+      _onTap(9);
       return;
     }
     if (tab == kMcpTabProjects) {
-      _onTap(11);
+      _onTap(10);
       return;
     }
     final targetTab = tab.clamp(kMcpTabRouting, kMcpTabCalls);
     ref.read(mcpGatewayTabProvider.notifier).state = targetTab;
-    if (widget.navigationShell.currentIndex != 8) {
-      _onTap(8);
+    if (widget.navigationShell.currentIndex != 7) {
+      _onTap(7);
     }
     if (targetTab == kMcpTabCalls) {
       final cur = ref.read(mcpGatewayRepositoryProvider);
@@ -283,13 +271,13 @@ class _MainShellState extends ConsumerState<MainShell>
 
   void _onSelectSkillTab(int tab) {
     if (tab == kSkillTabAgents) {
-      _onTap(10);
+      _onTap(9);
       return;
     }
     final targetTab = tab.clamp(kSkillTabLibrary, kSkillTabDiscover);
     ref.read(skillTabProvider.notifier).state = targetTab;
-    if (widget.navigationShell.currentIndex != 9) {
-      _onTap(9);
+    if (widget.navigationShell.currentIndex != 8) {
+      _onTap(8);
     }
     final cur = ref.read(skillRepositoryProvider);
     if (!cur.initialized && !cur.loading) {
@@ -318,7 +306,6 @@ class _MainShellState extends ConsumerState<MainShell>
     _overviewRepo?.setPageVisible(false);
     _usageRepo?.setPageVisible(false);
     _recordsRepo?.setPageVisible(false);
-    _sproutRepo?.setPageVisible(false);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -598,9 +585,6 @@ class _MainShellState extends ConsumerState<MainShell>
       ),
     );
     final appUpdate = ref.watch(appUpdateControllerProvider);
-    final sproutEnabled = ref.watch(
-      settingsProvider.select((s) => s.islandSproutEnabled),
-    );
 
     final confirmCount = shellStats.confirmCount;
     final activeCount = shellStats.activeCount;
@@ -631,7 +615,6 @@ class _MainShellState extends ConsumerState<MainShell>
             mcpActiveSessionsCount: shellStats.mcpActiveSessionsCount,
             skillConflictCount: skillBadges.conflicts,
             skillPendingCount: skillBadges.pending,
-            showSprout: sproutEnabled,
             activeConnection: activeConn,
             desktopMonitor: desktopMonitor,
             appUpdate: appUpdate,
@@ -1075,7 +1058,6 @@ class _CollapsibleSidebar extends StatefulWidget {
     required this.mcpActiveSessionsCount,
     required this.skillConflictCount,
     required this.skillPendingCount,
-    required this.showSprout,
     required this.activeConnection,
     required this.desktopMonitor,
     required this.appUpdate,
@@ -1103,7 +1085,6 @@ class _CollapsibleSidebar extends StatefulWidget {
   final int mcpActiveSessionsCount;
   final int skillConflictCount;
   final int skillPendingCount;
-  final bool showSprout;
   final ActiveConnection activeConnection;
   final DesktopMonitorState desktopMonitor;
   final AppUpdateState appUpdate;
@@ -1132,9 +1113,8 @@ class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
   String? get _activeScrollNavId {
     final idx = widget.index;
     if (idx == 6) return null;
-    if (idx == 8) return 'gateway_${widget.gatewayTab}';
-    if (idx == 9) return 'skill_${widget.skillTab}';
-    if (idx == 7 && !widget.showSprout) return null;
+    if (idx == 7) return 'gateway_${widget.gatewayTab}';
+    if (idx == 8) return 'skill_${widget.skillTab}';
     return 'branch_$idx';
   }
 
@@ -1150,7 +1130,6 @@ class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
     if (oldWidget.index != widget.index ||
         oldWidget.gatewayTab != widget.gatewayTab ||
         oldWidget.skillTab != widget.skillTab ||
-        oldWidget.showSprout != widget.showSprout ||
         oldWidget.collapsed != widget.collapsed) {
       _scheduleMeasure();
     }
@@ -1217,7 +1196,6 @@ class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
     final mcpActiveSessionsCount = widget.mcpActiveSessionsCount;
     final skillConflictCount = widget.skillConflictCount;
     final skillPendingCount = widget.skillPendingCount;
-    final showSprout = widget.showSprout;
     final activeConnection = widget.activeConnection;
     final desktopMonitor = widget.desktopMonitor;
     final appUpdate = widget.appUpdate;
@@ -1483,17 +1461,6 @@ class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
                       badgeCount: 0,
                       onTap: () => onTap(5),
                     ),
-                    if (showSprout)
-                      _SidebarTile(
-                        key: _keyFor('branch_7'),
-                        destination: _secondaryDestinations[3],
-                        selected: index == 7,
-                        useSharedIndicator: showScrollPill,
-                        collapsed: collapsed,
-                        labelOpacity: labelOpacity,
-                        badgeCount: 0,
-                        onTap: () => onTap(7),
-                      ),
 
                     // 分组 3：工作区（Agent代理 / MCP管理 / SKILL管理 / SKILL市场 / 项目覆写）
                     const SizedBox(height: 8),
@@ -1516,7 +1483,7 @@ class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
                         _WorkspaceNavKind.gateway => _SidebarTile(
                             key: _keyFor('gateway_$target'),
                             destination: dest,
-                            selected: index == 8 && gatewayTab == target,
+                            selected: index == 7 && gatewayTab == target,
                             useSharedIndicator: showScrollPill,
                             collapsed: collapsed,
                             labelOpacity: labelOpacity,
@@ -1526,7 +1493,7 @@ class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
                         _WorkspaceNavKind.skill => _SidebarTile(
                             key: _keyFor('skill_$target'),
                             destination: dest,
-                            selected: index == 9 && skillTab == target,
+                            selected: index == 8 && skillTab == target,
                             useSharedIndicator: showScrollPill,
                             collapsed: collapsed,
                             labelOpacity: labelOpacity,
@@ -1563,7 +1530,7 @@ class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
                       _SidebarTile(
                         key: _keyFor('gateway_$gTab'),
                         destination: dest,
-                        selected: index == 8 && gatewayTab == gTab,
+                        selected: index == 7 && gatewayTab == gTab,
                         useSharedIndicator: showScrollPill,
                         collapsed: collapsed,
                         labelOpacity: labelOpacity,

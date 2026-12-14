@@ -6,11 +6,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:qingya/data/api/rest_client.dart';
 import 'package:qingya/data/prefs/settings_store.dart';
 import 'package:qingya/data/repo/live_refresh_coordinator.dart';
-import 'package:qingya/data/repo/sprout_repository.dart';
 import 'package:qingya/data/repo/status_repository.dart';
 import 'package:qingya/data/repo/usage_repository.dart';
 import 'package:qingya/domain/models.dart';
-import 'package:qingya/domain/sprout_garden.dart';
 import 'package:qingya/theme/qingya_theme.dart';
 import 'package:qingya/ui/shell/responsive_layout.dart';
 import 'package:qingya/ui/widgets/charts/activity_heatmap_card.dart';
@@ -25,7 +23,6 @@ class _ControlledUsageClient extends RestClient {
   int realUsage = 1000000;
   int summaryCalls = 0;
   int breakdownCalls = 0;
-  int gardenCalls = 0;
   Completer<void>? summaryGate;
 
   UsageMetrics _metrics() => UsageMetrics(
@@ -86,12 +83,6 @@ class _ControlledUsageClient extends RestClient {
     int offset = 0,
   }) async {
     return const SessionHistoryPage();
-  }
-
-  @override
-  Future<SproutGardenSnapshot> fetchSproutGarden({int days = 90}) async {
-    gardenCalls++;
-    return buildDemoSproutGarden();
   }
 }
 
@@ -332,55 +323,6 @@ void main() {
 
     gate.complete();
     await firstFlight;
-  });
-
-  test('SproutGardenNotifier throttles burst usage_updated signals', () async {
-    SharedPreferences.setMockInitialValues({
-      'base_url': 'https://example.test',
-      'api_key': 'secret',
-      'demo_mode': false,
-      'island_sprout_enabled': true,
-    });
-    final prefs = await SharedPreferences.getInstance();
-    final fakeClient = _ControlledUsageClient();
-
-    final container = ProviderContainer(
-      overrides: [
-        sharedPrefsProvider.overrideWithValue(prefs),
-        statusRepositoryProvider.overrideWith(
-          (ref) => _TestStatusRepository(
-            ref,
-            const StatusSnapshot(connected: true),
-          ),
-        ),
-        sproutGardenProvider.overrideWith(
-          (ref) => SproutGardenNotifier(
-            ref,
-            clientFactory: (_, __) => fakeClient,
-            liveDebounce: const Duration(milliseconds: 25),
-            visibleMinInterval: const Duration(milliseconds: 120),
-            hiddenMinInterval: const Duration(milliseconds: 240),
-          ),
-        ),
-      ],
-    );
-    addTearDown(container.dispose);
-
-    final notifier = container.read(sproutGardenProvider.notifier);
-    await Future<void>.delayed(const Duration(milliseconds: 30));
-    expect(fakeClient.gardenCalls, 1);
-
-    // 连续推送 6 次用量更新，隐藏态应合并受冷却约束，不会立刻连续请求 6 次。
-    for (var i = 0; i < 6; i++) {
-      notifier.onUsageUpdated();
-    }
-    await Future<void>.delayed(const Duration(milliseconds: 80));
-    expect(fakeClient.gardenCalls, 1);
-
-    // 切入温室可见态时立刻补齐一次。
-    notifier.setPageVisible(true);
-    await Future<void>.delayed(const Duration(milliseconds: 40));
-    expect(fakeClient.gardenCalls, 2);
   });
 
   testWidgets(

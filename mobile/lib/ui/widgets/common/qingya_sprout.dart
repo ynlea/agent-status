@@ -5,8 +5,8 @@ import 'package:flutter/material.dart';
 import '../../../domain/sprout_growth.dart';
 import 'sprout_art.dart';
 
-/// 轻芽灵动岛与总览动态生长嫩芽徽标：
-/// - 5 档基础每日成长形态 + 8 种满级分化稀有品种，自动优先手绘水彩透明位图
+/// 轻芽灵动岛与总览纯矢量状态小芽徽标：
+/// - 5 档基础每日成长形态，纯矢量绘制（零位图资源）
 /// - 5 种实时情绪响应：离线灰阶、空闲静置、运行舒展发光、待确认轻晃变色、完成亮起
 /// - 空闲与离线态不启动动画循环，保持零额外开销；遵循系统减弱动态效果设置。
 class QingyaSproutBadge extends StatefulWidget {
@@ -90,83 +90,11 @@ class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
     super.dispose();
   }
 
-  Color _backdropTopForPot(SproutPot pot) => switch (pot) {
-        SproutPot.terracotta => const Color(0xFF23252C),
-        SproutPot.wicker => const Color(0xFF28231D),
-        SproutPot.obsidian => const Color(0xFF181B22),
-        SproutPot.porcelain => const Color(0xFF25282E),
-        SproutPot.celadon => const Color(0xFF1B2B2A),
-        SproutPot.glass => const Color(0xFF1B2A30),
-        SproutPot.astral => const Color(0xFF1F2238),
-        SproutPot.mossStone => const Color(0xFF212622),
-        SproutPot.cnZisha => const Color(0xFF29201E),
-        SproutPot.cnGeyao => const Color(0xFF262520),
-        SproutPot.cnJunyao => const Color(0xFF281F2D),
-        SproutPot.cnTihong => const Color(0xFF2D1B1A),
-        SproutPot.cnCloisonne => const Color(0xFF192438),
-      };
-
-  Color _backdropBottomForPot(SproutPot pot) => switch (pot) {
-        SproutPot.terracotta => const Color(0xFF121419),
-        SproutPot.wicker => const Color(0xFF16130F),
-        SproutPot.obsidian => const Color(0xFF0A0B0F),
-        SproutPot.porcelain => const Color(0xFF14161A),
-        SproutPot.celadon => const Color(0xFF101919),
-        SproutPot.glass => const Color(0xFF0F181C),
-        SproutPot.astral => const Color(0xFF101220),
-        SproutPot.mossStone => const Color(0xFF121513),
-        SproutPot.cnZisha => const Color(0xFF161110),
-        SproutPot.cnGeyao => const Color(0xFF151411),
-        SproutPot.cnJunyao => const Color(0xFF15111A),
-        SproutPot.cnTihong => const Color(0xFF180E0E),
-        SproutPot.cnCloisonne => const Color(0xFF0D1420),
-      };
-
   @override
   Widget build(BuildContext context) {
     final mood = widget.growth.mood;
     final stage = widget.growth.stage;
-    final variety = widget.growth.variety;
-    final pot = widget.growth.equippedPot;
-
-    final Color bloomAccent = switch (variety) {
-      SproutVariety.moonlight => const Color(0xFF93C5FD),
-      SproutVariety.sakura => const Color(0xFFFBCFE8),
-      SproutVariety.frost => const Color(0xFF7DD3FC),
-      SproutVariety.twin => const Color(0xFFF9A8D4),
-      SproutVariety.cloud => const Color(0xFFBAE6FD),
-      SproutVariety.amber => const Color(0xFFF59E0B),
-      SproutVariety.lotus => const Color(0xFFFCE7F3),
-      SproutVariety.wisteria => const Color(0xFFD8B4FE),
-      SproutVariety.golden => const Color(0xFFFBBF24),
-      SproutVariety.aurora => const Color(0xFFC4B5FD),
-      SproutVariety.dew => const Color(0xFFFED7AA),
-      SproutVariety.cnYingchun ||
-      SproutVariety.cnOsmanthus ||
-      SproutVariety.cnChrysanthemum ||
-      SproutVariety.cnWintersweet =>
-        const Color(0xFFF5C451),
-      SproutVariety.cnPeach ||
-      SproutVariety.cnBegonia ||
-      SproutVariety.cnHibiscus ||
-      SproutVariety.cnRedLotus =>
-        const Color(0xFFF5A3B7),
-      SproutVariety.cnChinarose ||
-      SproutVariety.cnAzalea ||
-      SproutVariety.cnPomegranate ||
-      SproutVariety.cnCamellia ||
-      SproutVariety.cnPlum ||
-      SproutVariety.cnPeony =>
-        const Color(0xFFE86F7A),
-      SproutVariety.cnGardenia ||
-      SproutVariety.cnApricot ||
-      SproutVariety.cnNarcissus ||
-      SproutVariety.cnMagnolia ||
-      SproutVariety.cnQionghua =>
-        const Color(0xFFFAF1DC),
-      SproutVariety.cnOrchid => const Color(0xFF9CD4BE),
-      _ => const Color(0xFFFDE68A),
-    };
+    const bloomAccent = Color(0xFFFDE68A);
 
     final borderAccent = switch (mood) {
       SproutMood.confirm => const Color(0xFFEF5F6B),
@@ -175,9 +103,7 @@ class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
         stage == SproutStage.bloom ? bloomAccent : const Color(0xFF22BE8A),
       SproutMood.idle => stage == SproutStage.bloom
           ? bloomAccent.withValues(alpha: 0.60)
-          : pot == SproutPot.astral
-              ? const Color(0xFFFDE68A).withValues(alpha: 0.34)
-              : Colors.white.withValues(alpha: 0.16),
+          : Colors.white.withValues(alpha: 0.16),
       SproutMood.offline => Colors.white.withValues(alpha: 0.12),
     };
 
@@ -195,7 +121,6 @@ class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
           glow = 0.45 + 0.35 * (0.5 + 0.5 * math.cos(phase * 2 * math.pi));
           scale = 1.0 + 0.025 * (0.5 + 0.5 * wave);
         } else if (mood == SproutMood.confirm) {
-          // 前 45% 周期做两次轻快摇晃，后半段短停，提醒醒目又不杂乱。
           if (phase < 0.45) {
             final local = phase / 0.45;
             final env = math.sin(local * math.pi);
@@ -215,10 +140,10 @@ class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
             angle: tilt,
             alignment: const Alignment(0, 0.55),
             child: Padding(
-              padding: EdgeInsets.all(widget.showBackdrop ? widget.size * 0.08 : 0),
+              padding:
+                  EdgeInsets.all(widget.showBackdrop ? widget.size * 0.08 : 0),
               child: QingyaPlantArt(
                 stage: stage,
-                variety: variety,
                 mood: mood,
                 size: widget.size,
                 glowStrength: glow,
@@ -235,13 +160,10 @@ class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
             height: widget.size,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              gradient: LinearGradient(
+              gradient: const LinearGradient(
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
-                colors: [
-                  _backdropTopForPot(pot),
-                  _backdropBottomForPot(pot),
-                ],
+                colors: [Color(0xFF23252C), Color(0xFF121419)],
               ),
               border: Border.all(
                 color: borderAccent.withValues(

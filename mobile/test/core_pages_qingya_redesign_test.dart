@@ -16,7 +16,6 @@ import 'package:qingya/ui/pages/home_page.dart';
 import 'package:qingya/ui/pages/quotas_page.dart';
 import 'package:qingya/ui/pages/request_records_page.dart';
 import 'package:qingya/ui/pages/sessions_page.dart';
-import 'package:qingya/ui/pages/sprout_garden_page.dart';
 import 'package:qingya/ui/widgets/charts/device_activity_strip.dart';
 import 'package:qingya/ui/widgets/common/dashboard_card.dart';
 import 'package:qingya/ui/widgets/quota_section.dart';
@@ -613,7 +612,7 @@ void main() {
   );
 
   testWidgets(
-    'Desktop RequestRecordsPage and SproutGardenPage render Qingya styling cleanly without overflow',
+    'Desktop RequestRecordsPage renders Qingya styling cleanly without overflow',
     (tester) async {
       tester.view.physicalSize = const Size(1440, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -634,33 +633,6 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
       expect(tester.takeException(), isNull);
       expect(find.byType(QingyaDashedDivider), findsWidgets);
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
-          child: MaterialApp(
-            theme: QingyaTheme.light(),
-            builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context).copyWith(disableAnimations: true),
-              child: child!,
-            ),
-            home: const SproutGardenPage(),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(tester.takeException(), isNull);
-      expect(find.text('轻芽温室'), findsOneWidget);
-      expect(find.text('图鉴'), findsOneWidget);
-      expect(find.text('装扮'), findsOneWidget);
-      expect(find.text('日历'), findsOneWidget);
-      expect(find.text('任务'), findsOneWidget);
-      expect(find.text('祈愿抽花'), findsOneWidget);
-
-      await tester.tap(find.text('图鉴'));
-      await tester.pumpAndSettle();
-      expect(tester.takeException(), isNull);
-      expect(find.text('温室品种图鉴'), findsOneWidget);
     },
   );
 }

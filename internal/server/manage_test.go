@@ -321,3 +321,98 @@ func TestReleaseProxyLocalDirAndChecksum(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseProxyGitHubModeDirectRedirectAndDigest(t *testing.T) {
+	wantBin := []byte("MOCK-GH-MONITOR-BINARY-v1.2.3\n")
+	sumArr := sha256.Sum256(wantBin)
+	wantSHA := hex.EncodeToString(sumArr[:])
+	wantAssetURL := "https://github.com/ynlea/agent-status/releases/download/v1.2.3/agent-status-monitor-linux-amd64"
+
+	fakeGHAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/ynlea/agent-status/releases/latest" {
+			t.Errorf("unexpected github api path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name":     "v1.2.3",
+			"body":         "## v1.2.3",
+			"published_at": time.Now().UTC(),
+			"assets": []map[string]any{
+				{
+					"name":                 "agent-status-monitor-linux-amd64",
+					"size":                 len(wantBin),
+					"digest":               "sha256:" + wantSHA,
+					"browser_download_url": wantAssetURL,
+				},
+				{
+					"name":                 "sha256sums.txt",
+					"size":                 128,
+					"browser_download_url": "http://127.0.0.1:1/should-not-be-fetched",
+				},
+			},
+		})
+	}))
+	defer fakeGHAPI.Close()
+
+	srv := &Server{
+		Key:             "rel-gh-key",
+		Store:           store.NewMemory(20),
+		Hub:             NewHub(),
+		ReleaseCacheDir: t.TempDir(),
+	}
+	srv.getReleaseProxy().githubAPIBase = fakeGHAPI.URL
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// 1. /api/v1/releases/latest 应直接解析 GitHub API 的 digest 字段并输出 download_url，无需再拉取 sha256sums.txt。
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/releases/latest", nil)
+	req.Header.Set("Authorization", "Bearer rel-gh-key")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info apitypes.ReleaseInfoResponse
+	if err := json.NewDecoder(res.Body).Decode(&info); err != nil {
+		res.Body.Close()
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || info.Tag != "v1.2.3" || len(info.Assets) != 1 {
+		t.Fatalf("unexpected latest response: status=%d info=%+v", res.StatusCode, info)
+	}
+	if info.Assets[0].SHA256 != wantSHA || info.Assets[0].DownloadURL != wantAssetURL {
+		t.Fatalf("expected sha=%s url=%s, got %+v", wantSHA, wantAssetURL, info.Assets[0])
+	}
+
+	// 2. GitHub 模式下 /api/v1/releases/download 必须直接返回 302 跳转至 GitHub 直链，不经服务端下载文件。
+	noFollow := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	for _, query := range []string{
+		"/api/v1/releases/download?version=v1.2.3&os=linux&arch=amd64",
+		"/api/v1/releases/download?version=latest&os=linux&arch=amd64",
+	} {
+		dlReq, _ := http.NewRequest(http.MethodGet, ts.URL+query, nil)
+		dlReq.Header.Set("Authorization", "Bearer rel-gh-key")
+		dlRes, err := noFollow.Do(dlReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dlRes.Body.Close()
+		if dlRes.StatusCode != http.StatusFound {
+			t.Fatalf("%s expected 302 Found, got %d", query, dlRes.StatusCode)
+		}
+		if loc := dlRes.Header.Get("Location"); loc != wantAssetURL {
+			t.Fatalf("%s expected Location=%q, got %q", query, wantAssetURL, loc)
+		}
+		if ver := dlRes.Header.Get("X-Release-Version"); ver != "v1.2.3" {
+			t.Fatalf("%s expected X-Release-Version=v1.2.3, got %q", query, ver)
+		}
+		if sha := dlRes.Header.Get("X-Content-SHA256"); sha != wantSHA {
+			t.Fatalf("%s expected X-Content-SHA256=%q, got %q", query, wantSHA, sha)
+		}
+	}
+}

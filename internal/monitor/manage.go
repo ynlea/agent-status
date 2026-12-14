@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,13 +17,30 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/ynlea/agent-status/internal/mcp"
 	"github.com/ynlea/agent-status/pkg/apitypes"
 	"github.com/ynlea/agent-status/pkg/buildinfo"
 )
 
-const maxSelfUpdateBytes = 128 << 20 // 128 MiB
+const (
+	maxSelfUpdateBytes           = 128 << 20 // 128 MiB
+	defaultSelfUpdateReleaseRepo = "ynlea/agent-status"
+	selfUpdateConnectTimeout     = 10 * time.Second
+	selfUpdateHeaderTimeout      = 15 * time.Second
+	selfUpdateServerProbeTimeout = 12 * time.Second
+	selfUpdateStallTimeout       = 25 * time.Second
+	selfUpdateTotalTimeout       = 180 * time.Second
+)
+
+// 与发版工作流及客户端更新服务保持一致的默认 GitHub 公共加速源列表。
+var defaultSelfUpdateGHProxies = []string{
+	"https://ghfast.top/",
+	"https://gh-proxy.com/",
+}
 
 func (p *CommandController) runMonitorCommand(cmd apitypes.MachineCommand) (string, error) {
 	switch cmd.Type {
@@ -510,6 +528,417 @@ func (p *CommandController) reportProgressBestEffort(cmdID, stage, msg string, p
 	}
 }
 
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func parseGitHubAssetDigestHex(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if !strings.HasPrefix(s, "sha256:") {
+		return ""
+	}
+	sum := strings.TrimSpace(strings.TrimPrefix(s, "sha256:"))
+	if !isValidSHA256Hex(sum) {
+		return ""
+	}
+	return sum
+}
+
+func selfUpdateMonitorAssetName(goos, goarch string) string {
+	ext := ""
+	if goos == "windows" {
+		ext = ".exe"
+	}
+	return fmt.Sprintf("agent-status-monitor-%s-%s%s", goos, goarch, ext)
+}
+
+func isValidSelfUpdateTag(tag string) bool {
+	if tag == "" || len(tag) > 64 || strings.Contains(tag, "..") || strings.ContainsAny(tag, `/\`) {
+		return false
+	}
+	for i := 0; i < len(tag); i++ {
+		c := tag[i]
+		ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+		if i == 0 && (c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (p *CommandController) effectiveReleaseRepo() string {
+	if p != nil && strings.TrimSpace(p.SelfUpdateReleaseRepo) != "" {
+		return strings.TrimSpace(p.SelfUpdateReleaseRepo)
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STATUS_RELEASE_REPO")); v != "" {
+		return v
+	}
+	return defaultSelfUpdateReleaseRepo
+}
+
+func (p *CommandController) effectiveGitHubWebBase() string {
+	if p != nil && strings.TrimSpace(p.SelfUpdateGitHubBaseForTest) != "" {
+		return strings.TrimRight(strings.TrimSpace(p.SelfUpdateGitHubBaseForTest), "/")
+	}
+	return "https://github.com"
+}
+
+func (p *CommandController) effectiveGitHubAPIBase() string {
+	if p != nil && strings.TrimSpace(p.SelfUpdateGitHubAPIBaseForTest) != "" {
+		return strings.TrimRight(strings.TrimSpace(p.SelfUpdateGitHubAPIBaseForTest), "/")
+	}
+	return "https://api.github.com"
+}
+
+func (p *CommandController) resolveSelfUpdateProxy() mcp.ResolvedProxy {
+	var proxyCfg *apitypes.MCPProxyConfig
+	if p != nil && p.MCP != nil {
+		if gw := p.MCP.Gateway(); gw != nil {
+			if eff := gw.EffectiveConfig(); eff != nil {
+				proxyCfg = eff.Proxy
+			}
+		}
+	}
+	return mcp.ResolveEffectiveProxy(proxyCfg)
+}
+
+func (p *CommandController) effectiveSelfUpdateGHProxies() []string {
+	var rawList []string
+	if p != nil && p.SelfUpdateGHProxiesForTest != nil {
+		rawList = *p.SelfUpdateGHProxiesForTest
+	} else if envVal, ok := os.LookupEnv("AGENT_STATUS_GH_PROXY"); ok {
+		trimmed := strings.TrimSpace(envVal)
+		switch strings.ToLower(trimmed) {
+		case "", "off", "none", "direct", "0", "false":
+			return nil
+		default:
+			rawList = strings.Split(trimmed, ",")
+		}
+	} else {
+		rawList = defaultSelfUpdateGHProxies
+	}
+	out := make([]string, 0, len(rawList))
+	seen := make(map[string]struct{}, len(rawList))
+	for _, item := range rawList {
+		px := strings.TrimSpace(item)
+		if px == "" {
+			continue
+		}
+		u, err := url.Parse(px)
+		if err != nil {
+			continue
+		}
+		scheme, _, _, ok := normalizedURLOrigin(u)
+		if !ok || scheme != "https" {
+			continue
+		}
+		if !strings.HasSuffix(px, "/") {
+			px += "/"
+		}
+		if _, dup := seen[px]; dup {
+			continue
+		}
+		seen[px] = struct{}{}
+		out = append(out, px)
+	}
+	return out
+}
+
+type selfUpdateCandidate struct {
+	label         string
+	url           string
+	useLocalProxy bool
+}
+
+func selfUpdateProxyLabel(prefix string) string {
+	if u, err := url.Parse(prefix); err == nil && u.Hostname() != "" {
+		return u.Hostname()
+	}
+	return "加速源"
+}
+
+func (p *CommandController) buildExternalDownloadCandidates(targetURL string) []selfUpdateCandidate {
+	ghBase := p.effectiveGitHubWebBase()
+	isGitHub := strings.HasPrefix(targetURL, ghBase+"/")
+	firstLabel := "外部直连"
+	if isGitHub {
+		firstLabel = "GitHub 直连"
+	}
+	cands := []selfUpdateCandidate{{
+		label:         firstLabel,
+		url:           targetURL,
+		useLocalProxy: true,
+	}}
+	if !isGitHub {
+		return cands
+	}
+	for _, px := range p.effectiveSelfUpdateGHProxies() {
+		cands = append(cands, selfUpdateCandidate{
+			label:         selfUpdateProxyLabel(px),
+			url:           px + targetURL,
+			useLocalProxy: false,
+		})
+	}
+	return cands
+}
+
+func parseGitHubReleaseAssetURL(rawURL, ghBase string) (ownerRepo, tag, assetName string, ok bool) {
+	prefix := strings.TrimRight(strings.TrimSpace(ghBase), "/") + "/"
+	if !strings.HasPrefix(rawURL, prefix) {
+		return "", "", "", false
+	}
+	rest := strings.TrimPrefix(rawURL, prefix)
+	if idx := strings.IndexAny(rest, "?#"); idx >= 0 {
+		rest = rest[:idx]
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) != 6 || parts[2] != "releases" || parts[3] != "download" {
+		return "", "", "", false
+	}
+	owner, repo := parts[0], parts[1]
+	tag, err1 := url.PathUnescape(parts[4])
+	assetName, err2 := url.PathUnescape(parts[5])
+	if err1 != nil || err2 != nil || owner == "" || repo == "" || !isValidSelfUpdateTag(tag) || assetName == "" {
+		return "", "", "", false
+	}
+	return owner + "/" + repo, tag, assetName, true
+}
+
+func (p *CommandController) newSelfUpdateClient(
+	proxyFn func(*http.Request) (*url.URL, error),
+	headerTimeout time.Duration,
+	checkRedirect func(*http.Request, []*http.Request) error,
+) *http.Client {
+	client := &http.Client{
+		CheckRedirect: checkRedirect,
+	}
+	if p != nil && p.Rep != nil && p.Rep.Client != nil && p.Rep.Client.Transport != nil {
+		if baseTr, ok := p.Rep.Client.Transport.(*http.Transport); ok {
+			tr := baseTr.Clone()
+			if headerTimeout > 0 {
+				tr.ResponseHeaderTimeout = headerTimeout
+			}
+			if proxyFn != nil {
+				tr.Proxy = proxyFn
+			}
+			client.Transport = tr
+		} else {
+			client.Transport = p.Rep.Client.Transport
+		}
+		return client
+	}
+	tr := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: selfUpdateConnectTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   selfUpdateConnectTimeout,
+		ResponseHeaderTimeout: headerTimeout,
+		ForceAttemptHTTP2:     true,
+		Proxy:                 proxyFn,
+	}
+	client.Transport = tr
+	return client
+}
+
+// stallWatchReader 监控流式下载停滞：若连续 timeout 无任何字节到达，立即取消上下文以切换候选源。
+type stallWatchReader struct {
+	r       io.Reader
+	timeout time.Duration
+	timer   *time.Timer
+}
+
+func newStallWatchReader(r io.Reader, timeout time.Duration, cancel context.CancelFunc) *stallWatchReader {
+	sw := &stallWatchReader{r: r, timeout: timeout}
+	if timeout > 0 && cancel != nil {
+		sw.timer = time.AfterFunc(timeout, cancel)
+	}
+	return sw
+}
+
+func (s *stallWatchReader) Read(b []byte) (int, error) {
+	n, err := s.r.Read(b)
+	if n > 0 && s.timer != nil {
+		s.timer.Reset(s.timeout)
+	}
+	return n, err
+}
+
+func (s *stallWatchReader) Stop() {
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+}
+
+func (p *CommandController) fetchGitHubReleaseAssetMeta(
+	ctx context.Context,
+	ownerRepo, tag, assetName string,
+	rp mcp.ResolvedProxy,
+) (resolvedTag, assetURL, sha256Hex string, err error) {
+	apiBase := p.effectiveGitHubAPIBase()
+	var apiURL string
+	if tag == "" || strings.EqualFold(tag, "latest") {
+		apiURL = fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, ownerRepo)
+	} else {
+		apiURL = fmt.Sprintf("%s/repos/%s/releases/tags/%s", apiBase, ownerRepo, url.PathEscape(tag))
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, selfUpdateHeaderTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return "", "", "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "agent-status-monitor/"+buildinfo.Version)
+	client := p.newSelfUpdateClient(mcp.BuildHTTPProxyFunc(rp), selfUpdateHeaderTimeout, nil)
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", "", fmt.Errorf("github release api status %d", resp.StatusCode)
+	}
+	var gh struct {
+		TagName string `json:"tag_name"`
+		Assets  []struct {
+			Name               string `json:"name"`
+			Digest             string `json:"digest"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+		} `json:"assets"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&gh); err != nil {
+		return "", "", "", err
+	}
+	resolvedTag = strings.TrimSpace(gh.TagName)
+	for _, a := range gh.Assets {
+		if a.Name == assetName {
+			assetURL = strings.TrimSpace(a.BrowserDownloadURL)
+			sha256Hex = parseGitHubAssetDigestHex(a.Digest)
+			break
+		}
+	}
+	if assetURL == "" && isValidSelfUpdateTag(resolvedTag) {
+		assetURL = fmt.Sprintf("%s/%s/releases/download/%s/%s",
+			p.effectiveGitHubWebBase(), ownerRepo, url.PathEscape(resolvedTag), url.PathEscape(assetName))
+	}
+	return resolvedTag, assetURL, sha256Hex, nil
+}
+
+func (p *CommandController) streamBinaryToStaged(
+	body io.Reader,
+	contentLength int64,
+	newPath string,
+	cancelReq context.CancelFunc,
+	onProgress func(pct int, written, total int64),
+) (written int64, gotSHA string, err error) {
+	_ = os.Remove(newPath)
+	outFile, err := os.OpenFile(newPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return 0, "", fmt.Errorf("create staged binary: %w", err)
+	}
+	hasher := sha256.New()
+	progWriter := &downloadProgressWriter{
+		total:    contentLength,
+		lastSent: time.Now(),
+		onReport: onProgress,
+	}
+	watch := newStallWatchReader(io.LimitReader(body, maxSelfUpdateBytes+1), selfUpdateStallTimeout, cancelReq)
+	written, copyErr := io.Copy(io.MultiWriter(outFile, hasher, progWriter), watch)
+	watch.Stop()
+	syncErr := outFile.Sync()
+	closeErr := outFile.Close()
+	if copyErr != nil {
+		_ = os.Remove(newPath)
+		return 0, "", fmt.Errorf("write staged binary: %w", copyErr)
+	}
+	if syncErr != nil || closeErr != nil {
+		_ = os.Remove(newPath)
+		return 0, "", fmt.Errorf("flush staged binary: %v / %v", syncErr, closeErr)
+	}
+	if written == 0 || written > maxSelfUpdateBytes {
+		_ = os.Remove(newPath)
+		return 0, "", fmt.Errorf("invalid binary size: %d bytes", written)
+	}
+	return written, hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func (p *CommandController) downloadFromExternalCandidate(
+	cand selfUpdateCandidate,
+	rp mcp.ResolvedProxy,
+	newPath string,
+	expectedSHA string,
+	onProgress func(pct int, written, total int64),
+) (written int64, gotSHA string, failedStage string, err error) {
+	reqCtx, cancel := context.WithTimeout(context.Background(), selfUpdateTotalTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cand.url, nil)
+	if err != nil {
+		return 0, "", apitypes.CommandStageDownloading, err
+	}
+	req.Header.Set("User-Agent", "agent-status-monitor/"+buildinfo.Version)
+
+	var proxyFn func(*http.Request) (*url.URL, error)
+	if cand.useLocalProxy {
+		proxyFn = mcp.BuildHTTPProxyFunc(rp)
+	}
+	client := p.newSelfUpdateClient(proxyFn, selfUpdateHeaderTimeout, func(redirReq *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		scheme, _, _, ok := normalizedURLOrigin(redirReq.URL)
+		if !ok {
+			return fmt.Errorf("invalid redirect target")
+		}
+		redirReq.Header.Del("Authorization")
+		if scheme != "https" {
+			return fmt.Errorf("refusing redirect to non-https external url")
+		}
+		return nil
+	})
+
+	defer client.CloseIdleConnections()
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, "", apitypes.CommandStageDownloading, fmt.Errorf("download update (%s): %w", cand.label, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return 0, "", apitypes.CommandStageDownloading, fmt.Errorf("download update (%s) status %d: %s", cand.label, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	written, gotSHA, err = p.streamBinaryToStaged(resp.Body, resp.ContentLength, newPath, cancel, onProgress)
+	if err != nil {
+		return 0, "", apitypes.CommandStageDownloading, fmt.Errorf("%s: %w", cand.label, err)
+	}
+	if gotSHA != expectedSHA {
+		_ = os.Remove(newPath)
+		return 0, "", apitypes.CommandStageVerifying, fmt.Errorf("sha256 mismatch: expected %s got %s", expectedSHA, gotSHA)
+	}
+	return written, gotSHA, "", nil
+}
+
 func (p *CommandController) executeSelfUpdate(cmd apitypes.MachineCommand) (string, string, bool, error) {
 	payload := cmd.Payload
 	exePath := strings.TrimSpace(p.SelfUpdateExecPath)
@@ -530,120 +959,289 @@ func (p *CommandController) executeSelfUpdate(cmd apitypes.MachineCommand) (stri
 	}
 
 	payloadSHA := strings.ToLower(strings.TrimSpace(payload.SHA256))
-	if !trustedServer {
-		if len(payloadSHA) != 64 {
-			return "", apitypes.CommandStageVerifying, false, fmt.Errorf("external download_url requires explicit sha256 checksum")
-		}
-		if _, err := hex.DecodeString(payloadSHA); err != nil {
-			return "", apitypes.CommandStageVerifying, false, fmt.Errorf("invalid sha256 checksum format")
-		}
+	if payloadSHA != "" && !isValidSHA256Hex(payloadSHA) {
+		return "", apitypes.CommandStageVerifying, false, fmt.Errorf("invalid sha256 checksum format")
+	}
+	if !trustedServer && payloadSHA == "" {
+		return "", apitypes.CommandStageVerifying, false, fmt.Errorf("external download_url requires explicit sha256 checksum")
 	}
 
-	// 步骤 2：下载新版本安装包（节流上报进度并续期租约）
-	p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageDownloading, "正在连接服务端下载新版本", 0, 120, "")
-
-	req, err := http.NewRequest(http.MethodGet, dlURL, nil)
-	if err != nil {
-		return "", apitypes.CommandStageDownloading, false, err
+	// 步骤 2：下载新版本安装包（节流上报进度并定时续期租约，避免等响应头或切源期间租约提前过期）
+	hbCtx, cancelHB := context.WithCancel(context.Background())
+	var lastReportUnix atomic.Int64
+	var lastMsgMu sync.Mutex
+	lastMsg := "正在准备下载新版本"
+	reportDL := func(msg string, pct int) {
+		lastReportUnix.Store(time.Now().Unix())
+		lastMsgMu.Lock()
+		lastMsg = msg
+		lastMsgMu.Unlock()
+		p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageDownloading, msg, pct, 120, "")
 	}
-	if trustedServer {
-		req.Header.Set("Authorization", "Bearer "+p.Cfg.Key)
-	}
-	req.Header.Set("User-Agent", "agent-status-monitor/"+buildinfo.Version)
+	reportDL("正在准备下载新版本", 0)
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				if time.Now().Unix()-lastReportUnix.Load() >= 25 {
+					lastMsgMu.Lock()
+					msg := lastMsg
+					lastMsgMu.Unlock()
+					p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageDownloading, msg, 0, 120, "")
+					lastReportUnix.Store(time.Now().Unix())
+				}
+			}
+		}
+	}()
+	defer cancelHB()
 
 	baseStr, _ := p.Rep.baseURL()
 	baseU, _ := url.Parse(baseStr)
-	stayedTrusted := trustedServer
-	client := &http.Client{
-		Timeout: 180 * time.Second,
-		CheckRedirect: func(redirReq *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("stopped after 10 redirects")
-			}
-			scheme, _, _, ok := normalizedURLOrigin(redirReq.URL)
-			if !ok {
-				return fmt.Errorf("invalid redirect target")
-			}
-			if stayedTrusted && isTrustedServerReleaseURL(baseU, redirReq.URL) {
-				return nil
-			}
-			stayedTrusted = false
-			redirReq.Header.Del("Authorization")
-			if scheme != "https" {
-				return fmt.Errorf("refusing redirect to non-https external url")
-			}
-			return nil
-		},
-	}
-	if p.Rep != nil && p.Rep.Client != nil && p.Rep.Client.Transport != nil {
-		client.Transport = p.Rep.Client.Transport
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("download update: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("download update status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	expectedSHA := payloadSHA
-	if stayedTrusted {
-		hdrSHA := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Content-SHA256")))
-		if payloadSHA != "" && hdrSHA != "" && payloadSHA != hdrSHA {
-			return "", apitypes.CommandStageVerifying, false, fmt.Errorf("checksum mismatch between command payload and server header")
-		}
-		if expectedSHA == "" {
-			expectedSHA = hdrSHA
-		}
-	}
-	if len(expectedSHA) != 64 {
-		return "", apitypes.CommandStageVerifying, false, fmt.Errorf("missing valid sha256 checksum for self_update")
-	}
-	if _, err := hex.DecodeString(expectedSHA); err != nil {
-		return "", apitypes.CommandStageVerifying, false, fmt.Errorf("invalid sha256 checksum format")
-	}
-
 	newPath := exePath + ".new"
-	_ = os.Remove(newPath)
-	outFile, err := os.OpenFile(newPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-	if err != nil {
-		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("create staged binary: %w", err)
-	}
-	hasher := sha256.New()
-	progWriter := &downloadProgressWriter{
-		total:    resp.ContentLength,
-		lastSent: time.Now(),
-		onReport: func(pct int, written, total int64) {
-			var msg string
-			if total > 0 {
-				msg = fmt.Sprintf("正在下载安装包（%s / %s）", formatDownloadSize(written), formatDownloadSize(total))
-			} else {
-				msg = fmt.Sprintf("正在下载安装包（已下载 %s）", formatDownloadSize(written))
+	rp := p.resolveSelfUpdateProxy()
+
+	var (
+		externalURL string
+		expectedSHA = payloadSHA
+		toVer       = strings.TrimSpace(payload.TargetVersion)
+		written     int64
+		gotSHA      string
+		downloaded  bool
+	)
+
+	if trustedServer {
+		// 优先请求服务端发布入口（不自动跟随外部跳转）：
+		// - GitHub 模式下服务端立即返回 302 直链，由监测端自行多源直连下载；
+		// - 本地镜像 / 私有镜像模式下服务端返回 200 直接下发。
+		curURL := dlURL
+		probeClient := p.newSelfUpdateClient(http.ProxyFromEnvironment, selfUpdateServerProbeTimeout, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		})
+		defer probeClient.CloseIdleConnections()
+		var serverErr error
+		serverFallbackEligible := false
+
+		for hop := 0; hop < 5; hop++ {
+			reqCtx, cancelReq := context.WithTimeout(context.Background(), selfUpdateTotalTimeout)
+			req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, curURL, nil)
+			if rerr != nil {
+				cancelReq()
+				return "", apitypes.CommandStageDownloading, false, rerr
 			}
-			p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageDownloading, msg, pct, 120, "")
-		},
+			req.Header.Set("Authorization", "Bearer "+p.Cfg.Key)
+			req.Header.Set("User-Agent", "agent-status-monitor/"+buildinfo.Version)
+
+			resp, derr := probeClient.Do(req)
+			if derr != nil {
+				cancelReq()
+				serverErr = fmt.Errorf("download update: %w", derr)
+				serverFallbackEligible = true
+				break
+			}
+
+			if resp.StatusCode == http.StatusMovedPermanently ||
+				resp.StatusCode == http.StatusFound ||
+				resp.StatusCode == http.StatusSeeOther ||
+				resp.StatusCode == http.StatusTemporaryRedirect ||
+				resp.StatusCode == http.StatusPermanentRedirect {
+				loc := strings.TrimSpace(resp.Header.Get("Location"))
+				hdrSHA := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Content-SHA256")))
+				hdrVer := strings.TrimSpace(resp.Header.Get("X-Release-Version"))
+				_ = resp.Body.Close()
+				cancelReq()
+
+				if loc == "" {
+					return "", apitypes.CommandStageDownloading, false, fmt.Errorf("empty redirect location from server")
+				}
+				curU, _ := url.Parse(curURL)
+				nextU, perr := curU.Parse(loc)
+				if perr != nil {
+					return "", apitypes.CommandStageDownloading, false, fmt.Errorf("invalid redirect target: %w", perr)
+				}
+				scheme, _, _, ok := normalizedURLOrigin(nextU)
+				if !ok {
+					return "", apitypes.CommandStageDownloading, false, fmt.Errorf("invalid redirect target")
+				}
+				if isTrustedServerReleaseURL(baseU, nextU) {
+					curURL = nextU.String()
+					continue
+				}
+				if scheme != "https" {
+					return "", apitypes.CommandStageDownloading, false, fmt.Errorf("refusing redirect to non-https external url")
+				}
+				// 来自同源受信任服务端 302 响应的校验头可信，但必须与命令载荷中的 SHA256 一致。
+				if hdrSHA != "" {
+					if !isValidSHA256Hex(hdrSHA) {
+						return "", apitypes.CommandStageVerifying, false, fmt.Errorf("invalid sha256 checksum format")
+					}
+					if payloadSHA != "" && payloadSHA != hdrSHA {
+						return "", apitypes.CommandStageVerifying, false, fmt.Errorf("checksum mismatch between command payload and server header")
+					}
+					if expectedSHA == "" {
+						expectedSHA = hdrSHA
+					}
+				}
+				if hdrVer != "" {
+					toVer = hdrVer
+				}
+				externalURL = nextU.String()
+				break
+			}
+
+			if resp.StatusCode == http.StatusOK {
+				hdrSHA := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Content-SHA256")))
+				hdrVer := strings.TrimSpace(resp.Header.Get("X-Release-Version"))
+				if payloadSHA != "" && hdrSHA != "" && payloadSHA != hdrSHA {
+					_ = resp.Body.Close()
+					cancelReq()
+					return "", apitypes.CommandStageVerifying, false, fmt.Errorf("checksum mismatch between command payload and server header")
+				}
+				if expectedSHA == "" {
+					expectedSHA = hdrSHA
+				}
+				if !isValidSHA256Hex(expectedSHA) {
+					_ = resp.Body.Close()
+					cancelReq()
+					return "", apitypes.CommandStageVerifying, false, fmt.Errorf("missing valid sha256 checksum for self_update")
+				}
+				if hdrVer != "" {
+					toVer = hdrVer
+				}
+				reportDL("正在从服务端下载安装包", 0)
+				written, gotSHA, err = p.streamBinaryToStaged(resp.Body, resp.ContentLength, newPath, cancelReq, func(pct int, wBytes, total int64) {
+					var msg string
+					if total > 0 {
+						msg = fmt.Sprintf("正在下载安装包（%s / %s）", formatDownloadSize(wBytes), formatDownloadSize(total))
+					} else {
+						msg = fmt.Sprintf("正在下载安装包（已下载 %s）", formatDownloadSize(wBytes))
+					}
+					reportDL(msg, pct)
+				})
+				_ = resp.Body.Close()
+				cancelReq()
+				if err != nil {
+					return "", apitypes.CommandStageDownloading, false, err
+				}
+				downloaded = true
+				break
+			}
+
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			status := resp.StatusCode
+			_ = resp.Body.Close()
+			cancelReq()
+			serverErr = fmt.Errorf("download update status %d: %s", status, strings.TrimSpace(string(body)))
+			if status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout {
+				serverFallbackEligible = true
+			}
+			break
+		}
+
+		// 若旧版服务端尚未切为直链重定向并发生超时/502，且未强制锁定下载路径，则直接回退到监测端直连 GitHub Releases。
+		if !downloaded && externalURL == "" {
+			allowDirectFallback := serverFallbackEligible &&
+				strings.TrimSpace(payload.DownloadURL) == "" &&
+				(!isLoopbackURL(baseStr) || strings.TrimSpace(p.SelfUpdateGitHubBaseForTest) != "")
+			if allowDirectFallback {
+				repo := p.effectiveReleaseRepo()
+				assetName := selfUpdateMonitorAssetName(runtime.GOOS, runtime.GOARCH)
+				ver := strings.TrimSpace(payload.TargetVersion)
+				if ver == "" || strings.EqualFold(ver, "latest") {
+					if rTag, rURL, rSHA, metaErr := p.fetchGitHubReleaseAssetMeta(context.Background(), repo, "latest", assetName, rp); metaErr == nil && rURL != "" {
+						externalURL = rURL
+						if rTag != "" {
+							toVer = rTag
+						}
+						if rSHA != "" {
+							if payloadSHA != "" && payloadSHA != rSHA {
+								return "", apitypes.CommandStageVerifying, false, fmt.Errorf("checksum mismatch between command payload and github release digest")
+							}
+							if expectedSHA == "" {
+								expectedSHA = rSHA
+							}
+						}
+					}
+				} else if isValidSelfUpdateTag(ver) {
+					externalURL = fmt.Sprintf("%s/%s/releases/download/%s/%s",
+						p.effectiveGitHubWebBase(), repo, url.PathEscape(ver), url.PathEscape(assetName))
+					toVer = ver
+				}
+				if externalURL != "" {
+					p.log().Warn("服务端转发下载异常，切换为监测端直接下载", "错误", serverErr, "目标", externalURL)
+				}
+			}
+			if externalURL == "" {
+				if serverErr == nil {
+					serverErr = fmt.Errorf("stopped after too many server redirects")
+				}
+				return "", apitypes.CommandStageDownloading, false, serverErr
+			}
+		}
+	} else {
+		externalURL = dlURL
 	}
-	written, copyErr := io.Copy(io.MultiWriter(outFile, hasher, progWriter), io.LimitReader(resp.Body, maxSelfUpdateBytes+1))
-	syncErr := outFile.Sync()
-	closeErr := outFile.Close()
-	if copyErr != nil {
-		_ = os.Remove(newPath)
-		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("write staged binary: %w", copyErr)
+
+	if !downloaded {
+		// 外部直链若缺失 SHA256，仅允许对官方 GitHub Release 资产查询 GitHub API digest 补全，绝不信任外部下载响应头。
+		if expectedSHA == "" {
+			if ownerRepo, tag, assetName, ok := parseGitHubReleaseAssetURL(externalURL, p.effectiveGitHubWebBase()); ok {
+				if rTag, _, apiSHA, metaErr := p.fetchGitHubReleaseAssetMeta(context.Background(), ownerRepo, tag, assetName, rp); metaErr == nil && apiSHA != "" {
+					expectedSHA = apiSHA
+					if toVer == "" && rTag != "" {
+						toVer = rTag
+					}
+				}
+			}
+		}
+		if !isValidSHA256Hex(expectedSHA) {
+			return "", apitypes.CommandStageVerifying, false, fmt.Errorf("missing valid sha256 checksum for self_update")
+		}
+
+		cands := p.buildExternalDownloadCandidates(externalURL)
+		var lastErr error
+		lastStage := apitypes.CommandStageDownloading
+		for idx, cand := range cands {
+			if idx == 0 {
+				reportDL(fmt.Sprintf("正在直接下载安装包（%s）", cand.label), 0)
+			} else {
+				reportDL(fmt.Sprintf("切换下载源重试（%s）", cand.label), 0)
+			}
+			wBytes, shaHex, failStage, cerr := p.downloadFromExternalCandidate(cand, rp, newPath, expectedSHA, func(pct int, cur, total int64) {
+				var msg string
+				if total > 0 {
+					msg = fmt.Sprintf("正在下载安装包（%s · %s / %s）", cand.label, formatDownloadSize(cur), formatDownloadSize(total))
+				} else {
+					msg = fmt.Sprintf("正在下载安装包（%s · 已下载 %s）", cand.label, formatDownloadSize(cur))
+				}
+				reportDL(msg, pct)
+			})
+			if cerr == nil {
+				written = wBytes
+				gotSHA = shaHex
+				downloaded = true
+				break
+			}
+			lastErr = cerr
+			if failStage != "" {
+				lastStage = failStage
+			}
+			if idx+1 < len(cands) {
+				p.log().Warn("监测端直接下载候选源失败，将尝试下一个源", "来源", cand.label, "错误", cerr)
+			}
+		}
+		if !downloaded {
+			return "", lastStage, false, lastErr
+		}
 	}
-	if syncErr != nil || closeErr != nil {
-		_ = os.Remove(newPath)
-		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("flush staged binary: %v / %v", syncErr, closeErr)
-	}
-	if written == 0 || written > maxSelfUpdateBytes {
-		_ = os.Remove(newPath)
-		return "", apitypes.CommandStageDownloading, false, fmt.Errorf("invalid binary size: %d bytes", written)
-	}
+
+	cancelHB()
 
 	// 步骤 3：校验 SHA256 完整性并试跑新程序自检（失败绝不替换正在运行的旧版）
 	p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageVerifying, "正在校验文件完整性", 100, 90, "")
-	gotSHA := hex.EncodeToString(hasher.Sum(nil))
 	if gotSHA != expectedSHA {
 		_ = os.Remove(newPath)
 		return "", apitypes.CommandStageVerifying, false, fmt.Errorf("sha256 mismatch: expected %s got %s", expectedSHA, gotSHA)
@@ -672,10 +1270,6 @@ func (p *CommandController) executeSelfUpdate(cmd apitypes.MachineCommand) (stri
 	// 步骤 4：写入升级事务标记，保留旧版备份并原子替换
 	p.reportProgressBestEffort(cmd.ID, apitypes.CommandStageRestarting, "预检通过，正在备份旧版并替换程序", 100, 90, "")
 
-	toVer := ""
-	if stayedTrusted {
-		toVer = strings.TrimSpace(resp.Header.Get("X-Release-Version"))
-	}
 	if toVer == "" {
 		toVer = strings.TrimSpace(payload.TargetVersion)
 	}

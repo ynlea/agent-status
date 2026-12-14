@@ -375,19 +375,6 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
           navigateToSkillSettings(navCtx);
         }),
       ),
-      if (settings.islandSproutEnabled)
-        _PaletteItem(
-          kind: _PaletteItemKind.action,
-          title: '打开轻芽温室',
-          icon: Icons.yard_outlined,
-          onSelect: () => closeAnd(() {
-            if (wide) {
-              navCtx.go('/sprout');
-            } else {
-              navCtx.push('/mobile-sprout');
-            }
-          }),
-        ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
         title: Theme.of(context).brightness == Brightness.dark

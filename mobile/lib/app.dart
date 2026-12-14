@@ -31,7 +31,6 @@ import 'ui/pages/session_detail_page.dart';
 import 'ui/pages/sessions_page.dart';
 import 'ui/pages/settings_page.dart';
 import 'ui/pages/skills_page.dart';
-import 'ui/pages/sprout_garden_page.dart';
 import 'ui/pages/usage_page.dart';
 import 'ui/pages/welcome_page.dart';
 import 'ui/shell/main_shell.dart';
@@ -53,10 +52,6 @@ final routerProvider = Provider<GoRouter>((ref) {
       final loggingIn = loc == '/welcome' || loc == '/setup';
       if (!configured && !loggingIn) return '/welcome';
       if (configured && loc == '/welcome') return '/home';
-      final sproutEnabled = ref.read(settingsProvider).islandSproutEnabled;
-      if (!sproutEnabled && (loc == '/sprout' || loc == '/mobile-sprout')) {
-        return '/home';
-      }
       return null;
     },
     routes: [
@@ -98,10 +93,6 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/mobile-records',
         builder: (_, __) => const RequestRecordsPage(),
-      ),
-      GoRoute(
-        path: '/mobile-sprout',
-        builder: (_, __) => const SproutGardenPage(),
       ),
       GoRoute(
         path: '/mobile-agents',
@@ -241,17 +232,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 7: 轻芽温室（桌面侧栏直达 / 手机由总览顶栏嫩芽弹层进入）
-          StatefulShellBranch(
-            routes: [
-              GoRoute(
-                path: '/sprout',
-                builder: (_, __) =>
-                    const SproutGardenPage(managedByShell: true),
-              ),
-            ],
-          ),
-          // 8: MCP 网关（桌面侧栏分组直达，支持 ?machine=<id>&tab=<name> 深链）
+          // 7: MCP 网关（桌面侧栏分组直达，支持 ?machine=<id>&tab=<name> 深链）
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -265,7 +246,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 9: 技能管理（桌面侧栏分组直达，支持 ?machine=<id>&tab=<library|discover> 深链）
+          // 8: 技能管理（桌面侧栏分组直达，支持 ?machine=<id>&tab=<library|discover> 深链）
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -279,7 +260,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 10: 共用「代理」页（合并 MCP 客户端接入与技能代理接管）
+          // 9: 共用「代理」页（合并 MCP 客户端接入与技能代理接管）
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -291,7 +272,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          // 11: 共用「项目」页（合并 MCP 专属工具服务与项目级技能）
+          // 10: 共用「项目」页（合并 MCP 专属工具服务与项目级技能）
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -313,10 +294,6 @@ class _SettingsRefresh extends ChangeNotifier {
   _SettingsRefresh(this.ref) {
     ref.listen<bool>(
       settingsProvider.select((s) => s.isConfigured),
-      (_, __) => notifyListeners(),
-    );
-    ref.listen<bool>(
-      settingsProvider.select((s) => s.islandSproutEnabled),
       (_, __) => notifyListeners(),
     );
   }

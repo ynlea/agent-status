@@ -46,11 +46,7 @@ type Memory struct {
 	quotas           map[quotaStoreKey]apitypes.AgentQuotaSnapshot
 	quotaDiags       map[string][]apitypes.QuotaDiagnostic
 	contextSnapshots map[sessionKey]apitypes.SessionContextBreakdown
-	sproutProfile       apitypes.SproutProfile
-	sproutNotes         map[string]apitypes.SproutDayNote
-	sproutDraws         map[string][]apitypes.SproutDayDraw
-	sproutClaimedQuests map[string]map[string]string
-	mcp                 *memoryMCPState
+	mcp              *memoryMCPState
 }
 
 func NewMemory(maxHistory int) *Memory {
@@ -71,11 +67,7 @@ func NewMemory(maxHistory int) *Memory {
 		quotas:           make(map[quotaStoreKey]apitypes.AgentQuotaSnapshot),
 		quotaDiags:       make(map[string][]apitypes.QuotaDiagnostic),
 		contextSnapshots: make(map[sessionKey]apitypes.SessionContextBreakdown),
-		sproutProfile:       apitypes.SproutProfile{EquippedPot: "terracotta"},
-		sproutNotes:         make(map[string]apitypes.SproutDayNote),
-		sproutDraws:         make(map[string][]apitypes.SproutDayDraw),
-		sproutClaimedQuests: make(map[string]map[string]string),
-		mcp:                 newMemoryMCPState(),
+		mcp:              newMemoryMCPState(),
 	}
 	for _, p := range bundledPublicPrices {
 		m.prices.upsert(p, SourceBundled)

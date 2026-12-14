@@ -117,6 +117,14 @@ type CommandController struct {
 	SelfUpdateExecPath string
 	// SelfUpdatePrecheckForTest 仅测试用：覆盖新二进制试跑预检逻辑。
 	SelfUpdatePrecheckForTest func(stagedPath string) error
+	// SelfUpdateReleaseRepo 可选覆盖默认发行版仓库（默认读取 AGENT_STATUS_RELEASE_REPO 或 ynlea/agent-status）。
+	SelfUpdateReleaseRepo string
+	// SelfUpdateGHProxiesForTest 仅测试用：覆盖 GitHub 加速代理列表（非 nil 时不读取环境变量与默认列表）。
+	SelfUpdateGHProxiesForTest *[]string
+	// SelfUpdateGitHubBaseForTest 仅测试用：覆盖 GitHub 下载根地址，便于离线验证直连与加速回退。
+	SelfUpdateGitHubBaseForTest string
+	// SelfUpdateGitHubAPIBaseForTest 仅测试用：覆盖 GitHub API 根地址，便于离线验证 digest 查询。
+	SelfUpdateGitHubAPIBaseForTest string
 	// SetupOptsForTest 仅测试用：覆盖 setup/detect 的主目录与二进制路径。
 	SetupOptsForTest *SetupOptions
 	// SyncRescanForTest 仅测试用：让 rescan_usage / update_usage_config 同步完成扫描再返回结果。

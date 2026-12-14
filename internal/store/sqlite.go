@@ -319,9 +319,6 @@ ON CONFLICT(machine_id, agent, session_id) DO UPDATE SET
 	if err := s.initQuotaSchema(); err != nil {
 		return err
 	}
-	if err := s.initSproutSchema(); err != nil {
-		return err
-	}
 	if err := s.migrateMCP(); err != nil {
 		return err
 	}

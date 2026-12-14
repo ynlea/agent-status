@@ -92,20 +92,6 @@ type Store interface {
 	// ConsumePairingToken atomically validates and marks a pairing token as used.
 	ConsumePairingToken(rawToken, machineID string) (ok bool, err error)
 
-	// SproutGarden returns long-term greenhouse history, variety almanac, pot cosmetics, and milestone badges.
-	SproutGarden(q apitypes.SproutGardenQuery) apitypes.SproutGardenResponse
-	// DrawTodaySprout performs today's single flower lottery draw (compat wrapper over DrawSproutBatch).
-	DrawTodaySprout(tzOffsetMin int) (apitypes.SproutDrawResult, error)
-	// DrawSproutBatch performs 1-pull or multi-pull (e.g. 5-pull) lottery draws consuming daily free unlocks + saved tickets.
-	DrawSproutBatch(tzOffsetMin int, count int, pool string) (apitypes.SproutDrawResult, error)
-	// ClaimSproutQuest claims one completed daily quest reward into the persistent ticket balance.
-	ClaimSproutQuest(questID string, tzOffsetMin int) (apitypes.SproutClaimQuestResult, error)
-	// ResetSproutGarden clears greenhouse notes/draws/cosmetics and restarts greenhouse accumulation from local today (leaving usage history intact).
-	ResetSproutGarden(tzOffsetMin int) (apitypes.SproutGardenResponse, error)
-	// UpdateSproutProfile validates and persists synced pot / featured badge preferences.
-	UpdateSproutProfile(req apitypes.SproutProfileUpdateRequest, tzOffsetMin int) (apitypes.SproutProfile, error)
-	// UpsertSproutDayNote saves a short daily journal note or harvest timestamp for one local day.
-	UpsertSproutDayNote(day string, req apitypes.SproutDayNoteUpdateRequest) (apitypes.SproutDayNote, error)
 
 	// MCP 网关控制面配置、AES-256-GCM 密钥库、多设备运行态与调用可观测性接口。
 	SetMCPSecretKey(ikm string)

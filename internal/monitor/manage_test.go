@@ -558,3 +558,263 @@ func TestSelfUpdateDownloadURLSecurity(t *testing.T) {
 		}
 	})
 }
+
+func TestSelfUpdateDirectDownloadRedirectAndFallback(t *testing.T) {
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	assetName := "agent-status-monitor-" + runtime.GOOS + "-" + runtime.GOARCH + ext
+	goodBin := []byte("DIRECT-DOWNLOAD-VALID-MONITOR-v2.1.0\n")
+	goodSumArr := sha256.Sum256(goodBin)
+	goodSHA := hex.EncodeToString(goodSumArr[:])
+	badSHA := strings.Repeat("b", 64)
+
+	var (
+		ghMode      atomic.Int32 // 0=ok, 1=500, 2=corrupt
+		ghHits      atomic.Int32
+		proxyHits   atomic.Int32
+		authLeakErr atomic.Value
+	)
+	recordAuthCheck := func(r *http.Request) {
+		if h := r.Header.Get("Authorization"); h != "" {
+			authLeakErr.Store("leaked Authorization: " + h)
+		}
+	}
+
+	fakeGH := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recordAuthCheck(r)
+		ghHits.Add(1)
+		switch ghMode.Load() {
+		case 1:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("upstream github error"))
+			return
+		case 2:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("CORRUPTED-BINARY-CONTENT"))
+			return
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(goodBin)
+		}
+	}))
+	defer fakeGH.Close()
+
+	fakeProxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recordAuthCheck(r)
+		proxyHits.Add(1)
+		wantSuffix := "/" + fakeGH.URL + "/ynlea/agent-status/releases/download/v2.1.0/" + assetName
+		if r.URL.Path != wantSuffix {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(goodBin)
+	}))
+	defer fakeProxy.Close()
+
+	fakeGHAPI := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recordAuthCheck(r)
+		if r.URL.Path != "/repos/ynlea/agent-status/releases/tags/v2.1.0" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v2.1.0",
+			"assets": []map[string]any{
+				{
+					"name":                 assetName,
+					"digest":               "sha256:" + goodSHA,
+					"browser_download_url": fakeGH.URL + "/ynlea/agent-status/releases/download/v2.1.0/" + assetName,
+				},
+			},
+		})
+	}))
+	defer fakeGHAPI.Close()
+
+	// 合并多个 httptest TLS 服务的证书到单一 Transport（同一测试包内它们共享 Go 默认测试根证书，但显式合并更稳妥）。
+	sharedTransport := fakeGH.Client().Transport.(*http.Transport).Clone()
+	sharedTransport.TLSClientConfig.InsecureSkipVerify = true
+
+	runCase := func(t *testing.T, dlHandler http.Handler, payload apitypes.CommandPayload, proxies []string) (apitypes.CommandResultRequest, []byte) {
+		t.Helper()
+		var (
+			resDone = make(chan apitypes.CommandResultRequest, 1)
+			pulled  atomic.Bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/api/v1/commands/pull":
+				if pulled.Swap(true) {
+					_ = json.NewEncoder(w).Encode(apitypes.CommandsPullResponse{Commands: []apitypes.MachineCommand{}})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(apitypes.CommandsPullResponse{
+					Commands: []apitypes.MachineCommand{{
+						ID:        "cmd-direct-1",
+						MachineID: "m-direct",
+						App:       apitypes.CommandAppMonitor,
+						Type:      apitypes.CommandTypeSelfUpdate,
+						Payload:   payload,
+					}},
+				})
+				return
+			case strings.HasSuffix(r.URL.Path, "/progress"):
+				w.WriteHeader(http.StatusOK)
+				return
+			case strings.HasSuffix(r.URL.Path, "/result"):
+				var req apitypes.CommandResultRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				select {
+				case resDone <- req:
+				default:
+				}
+				w.WriteHeader(http.StatusOK)
+				return
+			case r.URL.Path == "/api/v1/releases/download":
+				dlHandler.ServeHTTP(w, r)
+				return
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		workDir := t.TempDir()
+		fakeExe := filepath.Join(workDir, "agent-status-monitor"+ext)
+		if err := os.WriteFile(fakeExe, []byte("OLD-BIN\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := &monitor.Config{
+			ServerURL:      srv.URL,
+			Key:            "direct-test-key",
+			MachineID:      "m-direct",
+			MachineName:    "DirectBox",
+			CommandPollSec: 1,
+		}
+		rep := monitor.NewReporter(cfg)
+		rep.Client = &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: sharedTransport,
+		}
+		pList := append([]string(nil), proxies...)
+		cc := &monitor.CommandController{
+			Cfg:                            cfg,
+			Rep:                            rep,
+			SelfUpdateExecPath:             fakeExe,
+			SelfUpdatePrecheckForTest:      func(string) error { return nil },
+			SelfUpdateGitHubBaseForTest:    fakeGH.URL,
+			SelfUpdateGitHubAPIBaseForTest: fakeGHAPI.URL,
+			SelfUpdateGHProxiesForTest:     &pList,
+		}
+		stop := make(chan struct{})
+		go cc.RunLoop(stop)
+		defer close(stop)
+
+		select {
+		case res := <-resDone:
+			finalBytes, _ := os.ReadFile(fakeExe)
+			return res, finalBytes
+		case <-time.After(8 * time.Second):
+			t.Fatalf("timeout waiting for command result")
+			return apitypes.CommandResultRequest{}, nil
+		}
+	}
+
+	targetGHAssetURL := fakeGH.URL + "/ynlea/agent-status/releases/download/v2.1.0/" + assetName
+
+	t.Run("server_302_with_trusted_sha_downloads_directly", func(t *testing.T) {
+		ghMode.Store(0)
+		ghHits.Store(0)
+		proxyHits.Store(0)
+
+		dlHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Release-Version", "v2.1.0")
+			w.Header().Set("X-Content-SHA256", goodSHA)
+			http.Redirect(w, r, targetGHAssetURL, http.StatusFound)
+		})
+		res, bin := runCase(t, dlHandler, apitypes.CommandPayload{TargetVersion: "v2.1.0"}, []string{fakeProxy.URL + "/"})
+		if res.Status != apitypes.CommandStatusSucceeded {
+			t.Fatalf("expected succeeded, got %+v", res)
+		}
+		if string(bin) != string(goodBin) {
+			t.Fatalf("binary not replaced")
+		}
+		if ghHits.Load() != 1 || proxyHits.Load() != 0 {
+			t.Fatalf("expected direct github hit=1 proxy=0, got gh=%d proxy=%d", ghHits.Load(), proxyHits.Load())
+		}
+	})
+
+	t.Run("direct_github_corrupt_or_error_falls_back_to_proxy", func(t *testing.T) {
+		for _, mode := range []int32{1, 2} {
+			ghMode.Store(mode)
+			ghHits.Store(0)
+			proxyHits.Store(0)
+
+			dlHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Release-Version", "v2.1.0")
+				http.Redirect(w, r, targetGHAssetURL, http.StatusFound)
+			})
+			res, bin := runCase(t, dlHandler, apitypes.CommandPayload{
+				TargetVersion: "v2.1.0",
+				SHA256:        goodSHA,
+			}, []string{fakeProxy.URL + "/"})
+			if res.Status != apitypes.CommandStatusSucceeded {
+				t.Fatalf("mode=%d expected proxy fallback succeeded, got %+v", mode, res)
+			}
+			if string(bin) != string(goodBin) {
+				t.Fatalf("mode=%d binary not replaced", mode)
+			}
+			if ghHits.Load() < 1 || proxyHits.Load() != 1 {
+				t.Fatalf("mode=%d expected gh>=1 proxy=1, got gh=%d proxy=%d", mode, ghHits.Load(), proxyHits.Load())
+			}
+		}
+	})
+
+	t.Run("legacy_server_502_falls_back_to_direct_github_and_api_digest", func(t *testing.T) {
+		ghMode.Store(0)
+		ghHits.Store(0)
+		proxyHits.Store(0)
+
+		dlHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("upstream timeout"))
+		})
+		res, bin := runCase(t, dlHandler, apitypes.CommandPayload{
+			TargetVersion: "v2.1.0",
+		}, []string{fakeProxy.URL + "/"})
+		if res.Status != apitypes.CommandStatusSucceeded {
+			t.Fatalf("expected legacy 502 fallback succeeded, got %+v", res)
+		}
+		if string(bin) != string(goodBin) {
+			t.Fatalf("binary not replaced")
+		}
+		if ghHits.Load() != 1 {
+			t.Fatalf("expected direct github download hit=1, got %d", ghHits.Load())
+		}
+	})
+
+	t.Run("rejects_conflicting_server_302_sha_header", func(t *testing.T) {
+		ghMode.Store(0)
+		dlHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Release-Version", "v2.1.0")
+			w.Header().Set("X-Content-SHA256", badSHA)
+			http.Redirect(w, r, targetGHAssetURL, http.StatusFound)
+		})
+		res, bin := runCase(t, dlHandler, apitypes.CommandPayload{
+			TargetVersion: "v2.1.0",
+			SHA256:        goodSHA,
+		}, []string{fakeProxy.URL + "/"})
+		if res.Status != apitypes.CommandStatusFailed || res.Stage != apitypes.CommandStageVerifying {
+			t.Fatalf("expected verifying failure on sha conflict, got %+v", res)
+		}
+		if string(bin) != "OLD-BIN\n" {
+			t.Fatalf("binary must remain unchanged")
+		}
+	})
+
+	if leaked := authLeakErr.Load(); leaked != nil {
+		t.Fatalf("%v", leaked)
+	}
+}

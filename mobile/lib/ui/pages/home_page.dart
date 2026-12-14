@@ -9,7 +9,6 @@ import '../../data/prefs/settings_store.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
 import '../../data/repo/session_history_repository.dart';
-import '../../data/repo/sprout_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/usage_repository.dart';
 import '../../domain/formatters.dart';
@@ -179,10 +178,6 @@ class _HomePageState extends ConsumerState<HomePage> {
     final sproutEnabled = ref.watch(
       settingsProvider.select((s) => s.islandSproutEnabled),
     );
-    final gardenSnap =
-        sproutEnabled ? ref.watch(sproutGardenProvider).valueOrNull : null;
-    final celebration =
-        sproutEnabled ? ref.watch(sproutCelebrationProvider) : null;
 
     final machines = status.machines;
     final onlineMachines = machines.where((m) => m.online).length;
@@ -217,17 +212,6 @@ class _HomePageState extends ConsumerState<HomePage> {
     // 与桌面灵动岛共用同一成长公式：优先采用今日明细指标，缺失时回退活跃会话用量。
     final sproutTokens = todayMetrics?.realUsage ??
         status.sessions.fold<int>(0, (sum, s) => sum + (s.realUsage ?? 0));
-    final todaySpecimen = gardenSnap?.todaySpecimen;
-    final liveComputedScore = computeSproutWeightedScore(
-      metrics: todayMetrics,
-      fallbackTotalTokens: sproutTokens,
-      fallbackEvents: todayMetrics?.eventCount ?? 0,
-      sessionCount: doneCount,
-      hasActiveActivity: workingCount > 0 || confirmCount > 0 || doneCount > 0,
-    );
-    final mergedSproutScore = todaySpecimen != null && todaySpecimen.score > liveComputedScore
-        ? todaySpecimen.score
-        : liveComputedScore;
     final sproutGrowth = SproutGrowthState.compute(
       connected: status.connected,
       confirmCount: confirmCount,
@@ -236,9 +220,6 @@ class _HomePageState extends ConsumerState<HomePage> {
       todayTokens: sproutTokens,
       todayEvents: todayMetrics?.eventCount ?? 0,
       todayMetrics: todayMetrics,
-      scoreOverride: mergedSproutScore,
-      variety: todaySpecimen?.variety,
-      equippedPot: gardenSnap?.profile.equippedPot ?? SproutPot.terracotta,
     );
     const todayQuery = UsageQueryState(preset: UsageRangePreset.today);
     final trendPoints = buildUsageTrendPoints(
@@ -937,14 +918,12 @@ class _HomePageState extends ConsumerState<HomePage> {
             titleTrailing: !wide && sproutEnabled
                 ? HomeSproutHeaderBadge(
                     growth: sproutGrowth,
-                    streakDays: gardenSnap?.summary.currentStreak ?? 0,
                     onTap: () => unawaited(
                       showSproutGrowthSheet(
                         context,
                         growth: sproutGrowth,
                         doneCount: doneCount,
                         confirmCount: confirmCount,
-                        garden: gardenSnap,
                         liveConsumer: (buildBody) => Consumer(
                           builder: (_, sheetRef, __) {
                             final st = sheetRef.watch(statusRepositoryProvider);
@@ -953,8 +932,6 @@ class _HomePageState extends ConsumerState<HomePage> {
                                 .valueOrNull
                                 ?.summary
                                 .metrics;
-                            final gd =
-                                sheetRef.watch(sproutGardenProvider).valueOrNull;
                             final act = st.activeSessions;
                             final cCnt = act
                                 .where((s) => s.state == SessionState.confirm)
@@ -970,14 +947,6 @@ class _HomePageState extends ConsumerState<HomePage> {
                                   0,
                                   (sum, s) => sum + (s.realUsage ?? 0),
                                 );
-                            final liveRaw = computeSproutWeightedScore(
-                              metrics: td,
-                              fallbackTotalTokens: tok,
-                              fallbackEvents: td?.eventCount ?? 0,
-                              sessionCount: dCnt,
-                              hasActiveActivity: wCnt > 0 || cCnt > 0 || dCnt > 0,
-                            );
-                            final specScore = gd?.todaySpecimen?.score ?? 0;
                             final liveG = SproutGrowthState.compute(
                               connected: st.connected,
                               confirmCount: cCnt,
@@ -986,19 +955,11 @@ class _HomePageState extends ConsumerState<HomePage> {
                               todayTokens: tok,
                               todayEvents: td?.eventCount ?? 0,
                               todayMetrics: td,
-                              scoreOverride:
-                                  specScore > liveRaw ? specScore : liveRaw,
-                              variety: gd?.todaySpecimen?.variety,
-                              equippedPot:
-                                  gd?.profile.equippedPot ?? SproutPot.terracotta,
                             );
-                            return buildBody(liveG, dCnt, cCnt, gd);
+                            return buildBody(liveG, dCnt, cCnt);
                           },
                         ),
                         onOpenSessions: () => context.go('/sessions'),
-                        onOpenGarden: () => wide
-                            ? context.go('/sprout')
-                            : context.push('/mobile-sprout'),
                       ),
                     ),
                   )
@@ -1023,15 +984,6 @@ class _HomePageState extends ConsumerState<HomePage> {
                 ),
             ],
           ),
-          if (sproutEnabled && celebration != null)
-            SproutCelebrationBanner(
-              event: celebration,
-              onDismiss: () =>
-                  ref.read(sproutCelebrationProvider.notifier).state = null,
-              onOpenGarden: () => wide
-                  ? context.go('/sprout')
-                  : context.push('/mobile-sprout'),
-            ),
           Expanded(child: scrollBody),
         ],
       ),

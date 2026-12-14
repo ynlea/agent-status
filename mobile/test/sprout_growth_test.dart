@@ -144,7 +144,6 @@ void main() {
         ),
       );
       expect(heavyWeighted.score, 2200);
-      expect(sproutUnlockedDrawsFromScore(heavyWeighted.score), 3);
     });
 
     test('IslandViewModel derives sproutGrowth and respects sproutOverride', () {

@@ -9,7 +9,6 @@ import 'package:qingya/data/desktop/island_ipc_models.dart';
 import 'package:qingya/data/desktop/island_models.dart';
 import 'package:qingya/data/desktop/island_process_host_io.dart';
 import 'package:qingya/domain/models.dart';
-import 'package:qingya/domain/sprout_growth.dart';
 import 'package:qingya/ui/desktop/island_bar.dart';
 import 'package:qingya/ui/desktop/island_process_app.dart';
 import 'package:qingya/ui/widgets/common/agent_icon.dart';
@@ -211,8 +210,6 @@ void main() {
         todayCostUsd: 4.56,
         todayEvents: 42,
         sproutEnabled: true,
-        sproutVariety: SproutVariety.aurora,
-        sproutPot: SproutPot.mossStone,
         announcementId: 'ann-7',
         announcement: ann,
         sessions: [session],
@@ -230,8 +227,7 @@ void main() {
       expect(restored.todayTokens, 9800000);
       expect(restored.todayCostUsd, 4.56);
       expect(restored.todayEvents, 42);
-      expect(restored.sproutVariety, SproutVariety.aurora);
-      expect(restored.sproutPot, SproutPot.mossStone);
+      expect(restored.sproutEnabled, isTrue);
       expect(restored.announcementId, 'ann-7');
       expect(restored.announcement?.sessionKey, ann.sessionKey);
       expect(restored.sessions, hasLength(1));

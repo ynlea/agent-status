@@ -35,14 +35,15 @@ type ExchangePairingTokenResponse struct {
 	MachineName string `json:"machine_name,omitempty"`
 }
 
-// ReleaseAsset describes one platform binary cached/proxied by the central server.
+// ReleaseAsset describes one platform binary advertised by the central server.
 type ReleaseAsset struct {
-	Name      string `json:"name"`
-	OS        string `json:"os"`
-	Arch      string `json:"arch"`
-	Size      int64  `json:"size,omitempty"`
-	SHA256    string `json:"sha256,omitempty"`
-	ProxyPath string `json:"proxy_path"`
+	Name        string `json:"name"`
+	OS          string `json:"os"`
+	Arch        string `json:"arch"`
+	Size        int64  `json:"size,omitempty"`
+	SHA256      string `json:"sha256,omitempty"`
+	ProxyPath   string `json:"proxy_path"`
+	DownloadURL string `json:"download_url,omitempty"`
 }
 
 // ReleaseInfoResponse is returned by GET /api/v1/releases/latest.

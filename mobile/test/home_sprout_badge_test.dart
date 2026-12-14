@@ -151,7 +151,7 @@ void main() {
   );
 
   testWidgets(
-    'Desktop HomePage does not duplicate sprout badge in header and hides sidebar entry when toggled off while keeping Dynamic Island enabled',
+    'Desktop HomePage does not duplicate sprout badge in header and toggles status sprout off while keeping Dynamic Island enabled',
     (tester) async {
       await pumpApp(tester, size: const Size(1280, 800));
 
@@ -163,10 +163,10 @@ void main() {
         tester.widget<QingyaGlassHeader>(homeHeader).titleTrailing,
         isNull,
       );
-      // 默认开启时桌面侧栏展示「轻芽温室」入口
-      expect(find.text('轻芽温室'), findsOneWidget);
+      // 温室玩法已移除，侧栏不再展示「轻芽温室」入口
+      expect(find.text('轻芽温室'), findsNothing);
 
-      // 进入设置页 -> 「外观与显示」二级子页关闭「轻芽温室」开关
+      // 进入设置页 -> 「外观与显示」二级子页关闭「状态小芽」开关
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('外观与显示'));
@@ -174,7 +174,7 @@ void main() {
 
       final sproutSwitchLabel = find.descendant(
         of: find.byType(SettingsPage),
-        matching: find.text('轻芽温室'),
+        matching: find.text('状态小芽'),
       );
       await tester.ensureVisible(sproutSwitchLabel);
       await tester.pumpAndSettle();
@@ -190,8 +190,6 @@ void main() {
       await tester.tap(toggle);
       await tester.pumpAndSettle();
 
-      // 侧栏「轻芽温室」入口应立即隐藏（仅剩设置页开关自身文案），且顶栏灵动岛保持开启
-      expect(find.text('轻芽温室'), findsOneWidget);
       final container = ProviderScope.containerOf(
         tester.element(find.byType(QingyaApp)),
       );

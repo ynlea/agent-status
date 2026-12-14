@@ -1623,10 +1623,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
         ),
         const QingyaDashedDivider(horizontalIndent: 16),
         _SettingsSwitchRow(
-          label: '轻芽温室',
+          label: '状态小芽',
           subtitle: isQingyaDesktop
-              ? '展示侧栏轻芽温室入口与嫩芽生长态；关闭后仍正常保留顶栏灵动岛'
-              : '在总览顶栏展示每日嫩芽与轻芽温室入口',
+              ? '在灵动岛展示每日状态小芽；关闭后仍正常保留顶栏灵动岛'
+              : '在总览顶栏展示每日状态小芽',
           value: settings.islandSproutEnabled,
           onChanged: (value) =>
               saveLocal(settings.copyWith(islandSproutEnabled: value)),
@@ -1863,7 +1863,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
       colorPresetLabel,
       if (settings.reducedMotion) '精简动效',
       if (isQingyaDesktop && !settings.islandEnabled) '灵动岛已关',
-      if (!settings.islandSproutEnabled) '温室已关',
+      if (!settings.islandSproutEnabled) '状态小芽已关',
     ].join(' · ');
     final aboutBrief = update.isDownloading
         ? (update.progressPercent != null

@@ -30,10 +30,12 @@ const (
 var releaseTagPattern = regexp.MustCompile(`^[vV]?[0-9A-Za-z][0-9A-Za-z._-]{0,63}$`)
 
 type releaseProxy struct {
-	repo       string
-	cacheDir   string
-	baseURL    string
-	httpClient *http.Client
+	repo          string
+	cacheDir      string
+	baseURL       string
+	githubAPIBase string
+	githubWebBase string
+	httpClient    *http.Client
 
 	metaMu     sync.Mutex
 	cachedMeta *apitypes.ReleaseInfoResponse
@@ -56,12 +58,14 @@ func newReleaseProxy(repo, cacheDir, baseURL string) *releaseProxy {
 		cacheDir = filepath.Join(os.TempDir(), "agent-status-release-cache")
 	}
 	return &releaseProxy{
-		repo:       repo,
-		cacheDir:   cacheDir,
-		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		httpClient: &http.Client{Timeout: 180 * time.Second},
-		assetURLs:  make(map[string]map[string]string),
-		checksums:  make(map[string]map[string]string),
+		repo:          repo,
+		cacheDir:      cacheDir,
+		baseURL:       strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		githubAPIBase: "https://api.github.com",
+		githubWebBase: "https://github.com",
+		httpClient:    &http.Client{Timeout: 180 * time.Second},
+		assetURLs:     make(map[string]map[string]string),
+		checksums:     make(map[string]map[string]string),
 	}
 }
 
@@ -402,8 +406,27 @@ func (p *releaseProxy) fetchLatestCustomHTTP(ctx context.Context, base string) (
 	return info, urls, sums, nil
 }
 
+func parseGitHubAssetSHA256Digest(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if !strings.HasPrefix(s, "sha256:") {
+		return ""
+	}
+	sum := strings.TrimSpace(strings.TrimPrefix(s, "sha256:"))
+	if len(sum) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(sum); err != nil {
+		return ""
+	}
+	return sum
+}
+
 func (p *releaseProxy) fetchLatestGitHub(ctx context.Context) (apitypes.ReleaseInfoResponse, map[string]string, map[string]string, error) {
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", p.repo)
+	apiBase := strings.TrimRight(strings.TrimSpace(p.githubAPIBase), "/")
+	if apiBase == "" {
+		apiBase = "https://api.github.com"
+	}
+	apiURL := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, p.repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return apitypes.ReleaseInfoResponse{}, nil, nil, err
@@ -428,6 +451,7 @@ func (p *releaseProxy) fetchLatestGitHub(ctx context.Context) (apitypes.ReleaseI
 		Assets      []struct {
 			Name               string `json:"name"`
 			Size               int64  `json:"size"`
+			Digest             string `json:"digest"`
 			BrowserDownloadURL string `json:"browser_download_url"`
 		} `json:"assets"`
 	}
@@ -440,39 +464,60 @@ func (p *releaseProxy) fetchLatestGitHub(ctx context.Context) (apitypes.ReleaseI
 	}
 
 	urls := make(map[string]string, len(gh.Assets))
+	sums := make(map[string]string, len(gh.Assets))
 	var sumsURL string
+	missingDigest := false
 	for _, a := range gh.Assets {
 		urls[a.Name] = a.BrowserDownloadURL
 		if a.Name == "sha256sums.txt" {
 			sumsURL = a.BrowserDownloadURL
+			continue
+		}
+		if d := parseGitHubAssetSHA256Digest(a.Digest); d != "" {
+			sums[a.Name] = d
+		} else {
+			_, _, isMon := parseMonitorAssetName(a.Name)
+			_, _, isApp := parseAppAssetName(a.Name)
+			if isMon || isApp {
+				missingDigest = true
+			}
 		}
 	}
-	var sums map[string]string
-	if sumsURL != "" {
-		sums, _ = p.fetchSHA256URL(ctx, sumsURL)
+	// 仅在 GitHub API 资产元数据缺少 digest 时，才尝试以短超时回退拉取 sha256sums.txt，避免阻塞版本查询。
+	if missingDigest && sumsURL != "" {
+		sumCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		fallbackSums, _ := p.fetchSHA256URL(sumCtx, sumsURL)
+		cancel()
+		for k, v := range fallbackSums {
+			if sums[k] == "" {
+				sums[k] = v
+			}
+		}
 	}
 	assets := make([]apitypes.ReleaseAsset, 0)
 	appAssets := make([]apitypes.ReleaseAsset, 0)
 	for _, a := range gh.Assets {
 		if osName, arch, ok := parseMonitorAssetName(a.Name); ok {
 			assets = append(assets, apitypes.ReleaseAsset{
-				Name:      a.Name,
-				OS:        osName,
-				Arch:      arch,
-				Size:      a.Size,
-				SHA256:    sums[a.Name],
-				ProxyPath: fmt.Sprintf("/api/v1/releases/download?version=%s&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
+				Name:        a.Name,
+				OS:          osName,
+				Arch:        arch,
+				Size:        a.Size,
+				SHA256:      sums[a.Name],
+				ProxyPath:   fmt.Sprintf("/api/v1/releases/download?version=%s&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
+				DownloadURL: a.BrowserDownloadURL,
 			})
 			continue
 		}
 		if osName, arch, ok := parseAppAssetName(a.Name); ok {
 			appAssets = append(appAssets, apitypes.ReleaseAsset{
-				Name:      a.Name,
-				OS:        osName,
-				Arch:      arch,
-				Size:      a.Size,
-				SHA256:    sums[a.Name],
-				ProxyPath: fmt.Sprintf("/api/v1/releases/download?version=%s&component=app&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
+				Name:        a.Name,
+				OS:          osName,
+				Arch:        arch,
+				Size:        a.Size,
+				SHA256:      sums[a.Name],
+				ProxyPath:   fmt.Sprintf("/api/v1/releases/download?version=%s&component=app&os=%s&arch=%s", url.QueryEscape(tag), osName, arch),
+				DownloadURL: a.BrowserDownloadURL,
 			})
 		}
 	}
@@ -533,7 +578,11 @@ func (p *releaseProxy) expectedSHA256(ctx context.Context, tag, filename string)
 		if p.baseURL != "" {
 			sumURL = fmt.Sprintf("%s/%s/sha256sums.txt", p.baseURL, url.PathEscape(tag))
 		} else {
-			sumURL = fmt.Sprintf("https://github.com/%s/releases/download/%s/sha256sums.txt", p.repo, url.PathEscape(tag))
+			webBase := strings.TrimRight(strings.TrimSpace(p.githubWebBase), "/")
+			if webBase == "" {
+				webBase = "https://github.com"
+			}
+			sumURL = fmt.Sprintf("%s/%s/releases/download/%s/sha256sums.txt", webBase, p.repo, url.PathEscape(tag))
 		}
 		sums, err = p.fetchSHA256URL(ctx, sumURL)
 		if err != nil {
@@ -560,6 +609,54 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ResolveDirectDownload 在 GitHub Releases 模式下直接解析上游直链（不经服务端拉取和缓存二进制），
+// 让监测端/客户端自行下载；若服务端配置了本地目录或自定义镜像源，则返回 isDirect=false 走原有转发逻辑。
+func (p *releaseProxy) ResolveDirectDownload(ctx context.Context, version, component, goos, goarch string) (directURL, resolvedTag, sum string, isDirect bool, err error) {
+	if p.baseURL != "" {
+		return "", "", "", false, nil
+	}
+	component = strings.ToLower(strings.TrimSpace(component))
+	if component == "" {
+		component = "monitor"
+	}
+	goos = strings.ToLower(strings.TrimSpace(goos))
+	goarch = strings.ToLower(strings.TrimSpace(goarch))
+	if !validReleaseTarget(component, goos, goarch) {
+		return "", "", "", false, fmt.Errorf("invalid component/os/arch")
+	}
+
+	tag := strings.TrimSpace(version)
+	if tag == "" || strings.EqualFold(tag, "latest") {
+		info, lerr := p.Latest(ctx, false)
+		if lerr != nil {
+			return "", "", "", false, fmt.Errorf("resolve latest release: %w", lerr)
+		}
+		tag = info.Tag
+	}
+	if !validReleaseTag(tag) {
+		return "", "", "", false, fmt.Errorf("invalid version tag")
+	}
+
+	filename := releaseAssetName(component, goos, goarch)
+	p.metaMu.Lock()
+	if m, ok := p.assetURLs[tag]; ok {
+		directURL = strings.TrimSpace(m[filename])
+	}
+	if m, ok := p.checksums[tag]; ok {
+		sum = strings.TrimSpace(m[filename])
+	}
+	p.metaMu.Unlock()
+
+	if directURL == "" {
+		webBase := strings.TrimRight(strings.TrimSpace(p.githubWebBase), "/")
+		if webBase == "" {
+			webBase = "https://github.com"
+		}
+		directURL = fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, p.repo, url.PathEscape(tag), url.PathEscape(filename))
+	}
+	return directURL, tag, sum, true, nil
 }
 
 // EnsureAsset downloads (if not yet cached) and SHA256-verifies a release binary,
@@ -631,7 +728,11 @@ func (p *releaseProxy) EnsureAsset(ctx context.Context, version, component, goos
 			if p.baseURL != "" {
 				dlURL = fmt.Sprintf("%s/%s/%s", p.baseURL, url.PathEscape(tag), url.PathEscape(filename))
 			} else {
-				dlURL = fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", p.repo, url.PathEscape(tag), url.PathEscape(filename))
+				webBase := strings.TrimRight(strings.TrimSpace(p.githubWebBase), "/")
+				if webBase == "" {
+					webBase = "https://github.com"
+				}
+				dlURL = fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, p.repo, url.PathEscape(tag), url.PathEscape(filename))
 			}
 		}
 		gotHash, err = p.downloadAndHash(ctx, dlURL, tmpPath)
@@ -749,7 +850,24 @@ func (s *Server) handleReleaseDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cachePath, resolvedTag, filename, sum, err := s.getReleaseProxy().EnsureAsset(r.Context(), version, component, goos, goarch)
+	proxy := s.getReleaseProxy()
+	directURL, directTag, directSum, isDirect, err := proxy.ResolveDirectDownload(r.Context(), version, component, goos, goarch)
+	if err != nil {
+		s.log().Warn("解析版本直链失败", "版本", version, "平台", goos+"/"+goarch, "错误", err)
+		writeErr(w, http.StatusBadGateway, "release_download_error", err.Error())
+		return
+	}
+	if isDirect {
+		w.Header().Set("X-Release-Version", directTag)
+		if directSum != "" {
+			w.Header().Set("X-Content-SHA256", directSum)
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, directURL, http.StatusFound)
+		return
+	}
+
+	cachePath, resolvedTag, filename, sum, err := proxy.EnsureAsset(r.Context(), version, component, goos, goarch)
 	if err != nil {
 		s.log().Warn("拉取或校验版本二进制失败", "版本", version, "平台", goos+"/"+goarch, "错误", err)
 		writeErr(w, http.StatusBadGateway, "release_download_error", err.Error())

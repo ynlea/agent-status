@@ -59,15 +59,6 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-
-        await tester.pumpWidget(
-          wrapApp(
-            const Scaffold(body: QingyaSproutGardenSkeleton()),
-            disableAnimations: true,
-          ),
-        );
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
       }
     },
   );

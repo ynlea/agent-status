@@ -5,13 +5,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models.dart';
-import '../../domain/sprout_garden.dart';
 import '../../domain/sprout_growth.dart';
 import '../api/rest_client.dart';
 import '../prefs/active_connection.dart';
 import '../prefs/settings_store.dart';
 import '../repo/live_refresh_coordinator.dart';
-import '../repo/sprout_repository.dart';
 import '../repo/status_repository.dart';
 import 'desktop_platform.dart';
 import 'island_ipc_models.dart';
@@ -67,7 +65,6 @@ class IslandController extends StateNotifier<IslandViewModel> {
         _todayCostUsd = null;
         _todayEvents = 0;
         _todayMetrics = null;
-        _gardenTodayScore = null;
         _suppressAnnouncements(seedBaseline: true);
         _recompute(previousSessions: const [], nudge: false);
         unawaited(_refreshTodayTokens());
@@ -105,48 +102,6 @@ class IslandController extends StateNotifier<IslandViewModel> {
       }
       if (islandToggledOn) {
         unawaited(_refreshTodayTokens());
-      }
-    });
-    _ref.listen<AsyncValue<SproutGardenSnapshot>>(sproutGardenProvider,
-        (_, next) {
-      if (_disposed) return;
-      final garden = next.valueOrNull;
-      if (garden == null) return;
-      final nextPot = garden.profile.equippedPot;
-      final nextVariety = garden.todaySpecimen?.variety;
-      final nextScore = garden.todaySpecimen?.score;
-      if (_sproutPot != nextPot ||
-          _sproutVariety != nextVariety ||
-          (nextScore != null && nextScore != _gardenTodayScore)) {
-        _sproutPot = nextPot;
-        _sproutVariety = nextVariety;
-        _gardenTodayScore = nextScore;
-        _recompute(previousSessions: _lastAllSessions, nudge: false);
-      }
-    });
-    _ref.listen<SproutCelebrationEvent?>(sproutCelebrationProvider, (_, next) {
-      if (_disposed || next == null) return;
-      final settings = _ref.read(settingsProvider);
-      if (!settings.islandEnabled ||
-          !settings.islandSproutEnabled ||
-          settings.desktopNotifyChannel != DesktopNotifyChannel.island) {
-        return;
-      }
-      if (!QingyaWindowController.instance.isBackground) return;
-      _announceQueue.add(
-        IslandAnnouncement(
-          sessionKey: 'sprout:${next.id}',
-          state: SessionState.done,
-          machineName: '轻芽温室',
-          agentLabel: '成长里程碑',
-          projectLabel: next.title,
-          prompt: next.subtitle,
-          line: '${next.title} · ${next.subtitle}',
-        ),
-      );
-      if (!_playingAnnouncement) {
-        final snap = _ref.read(statusRepositoryProvider);
-        _playNextAnnouncement(_filteredNow(), snap.connected);
       }
     });
     _modeSub = QingyaWindowController.instance.modeStream.listen((mode) {
@@ -208,9 +163,6 @@ class IslandController extends StateNotifier<IslandViewModel> {
   double? _todayCostUsd;
   int _todayEvents = 0;
   UsageMetrics? _todayMetrics;
-  int? _gardenTodayScore;
-  SproutVariety? _sproutVariety;
-  SproutPot _sproutPot = SproutPot.terracotta;
   StreamSubscription<DesktopWindowMode>? _modeSub;
   StreamSubscription<IslandRemoteEvent>? _eventSub;
   bool _disposed = false;
@@ -298,19 +250,14 @@ class IslandController extends StateNotifier<IslandViewModel> {
           s.state == SessionState.done,
     );
     int? resolvedGrowthScore;
-    if (_todayMetrics != null || _gardenTodayScore != null) {
-      final liveScore = _todayMetrics != null
-          ? computeSproutWeightedScore(
-              metrics: _todayMetrics,
-              fallbackTotalTokens: stats.$3,
-              fallbackEvents: _todayEvents,
-              sessionCount: doneCnt,
-              hasActiveActivity: hasAct,
-            )
-          : 0;
-      final gardenScore = _gardenTodayScore ?? 0;
-      resolvedGrowthScore =
-          gardenScore > liveScore ? gardenScore : liveScore;
+    if (_todayMetrics != null) {
+      resolvedGrowthScore = computeSproutWeightedScore(
+        metrics: _todayMetrics,
+        fallbackTotalTokens: stats.$3,
+        fallbackEvents: _todayEvents,
+        sessionCount: doneCnt,
+        hasActiveActivity: hasAct,
+      );
     }
     return IslandViewModel.fromSessions(
       filtered,
@@ -326,8 +273,6 @@ class IslandController extends StateNotifier<IslandViewModel> {
       todayEvents: _todayEvents,
       todayGrowthScore: resolvedGrowthScore,
       sproutEnabled: settings.islandSproutEnabled,
-      sproutVariety: _sproutVariety,
-      sproutPot: _sproutPot,
     );
   }
 
@@ -740,8 +685,6 @@ class IslandController extends StateNotifier<IslandViewModel> {
       todayEvents: vm.todayEvents,
       todayGrowthScore: vm.todayGrowthScore,
       sproutEnabled: vm.sproutEnabled,
-      sproutVariety: vm.sproutVariety,
-      sproutPot: vm.sproutPot,
       announcementId: hasAnn
           ? (_activeAnnouncementId ?? '${ann.sessionKey}|${ann.state.name}')
           : null,

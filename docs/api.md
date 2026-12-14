@@ -294,10 +294,10 @@ Pricing sync on server (`cmd/server`):
 - `POST /api/v1/pairing/exchange` (no master key; authenticates via single-use token) — atomically consumes the token and returns `{ server_url, key, machine_id, machine_name }`. Reusing or using an expired token returns `401`.
 - `GET /api/v1/install.sh` / `GET /api/v1/install.ps1` — serves embedded install scripts directly from the central server for intranet / no-GitHub environments.
 
-### Server-Cached Release Proxy
+### Release Metadata & Direct Download
 
-- `GET /api/v1/releases/latest` (auth required; optional `?refresh=1`) — fetches & caches latest release metadata and `sha256sums.txt` (15-min TTL; supports GitHub Releases default, HTTP mirror, or local directory via `--release-base-url` / `AGENT_STATUS_RELEASE_BASE_URL`).
-- `GET /api/v1/releases/download?version=latest|<tag>&os=linux|windows&arch=amd64|arm64[&component=monitor|server]` (auth required) — validates strict OS/arch/tag allowlist, verifies SHA-256 against `sha256sums.txt`, caches on disk (`--release-cache-dir`), and streams with `X-Content-SHA256` and `X-Release-Version` headers.
+- `GET /api/v1/releases/latest` (auth required; optional `?refresh=1`) — fetches & caches latest release metadata (15-min TTL; supports GitHub Releases default with API asset `digest` parsing and `download_url`, HTTP mirror, or local directory via `--release-base-url` / `AGENT_STATUS_RELEASE_BASE_URL`).
+- `GET /api/v1/releases/download?version=latest|<tag>&os=linux|windows&arch=amd64|arm64[&component=monitor|server|app]` (auth required) — validates strict OS/arch/tag allowlist. In default GitHub Releases mode (`--release-base-url` unset), immediately responds with `302 Found` to the upstream GitHub Release asset URL along with `X-Release-Version` and cached `X-Content-SHA256` so monitors/clients download directly without server relay; in local-directory or custom-mirror mode, verifies SHA-256, caches on disk (`--release-cache-dir`), and streams directly.
 
 ### Monitor Remote Management Commands (`app: "monitor"`)
 
@@ -308,7 +308,7 @@ Uses `/api/v1/machines/{id}/commands`, `/api/v1/monitor/ws`, `/api/v1/commands/p
 - `rescan_usage` — clears local usage cursors & baselines and triggers full historical backfill (server deduplicates idempotently).
 - `get_status_config` — returns local `markers_dir`, decoupled `status_disabled_agents` / `status_modes`, and the full 26-agent probe matrix (`installed`, `hook_installed`, `paradigm`, `capabilities`, `config_path`).
 - `setup_status_hooks` — updates `status_disabled_agents` / `status_modes` (persisted atomically to `monitor.json`) and runs safe idempotent hook/plugin install (`install_all`, `install_agents`) or uninstall (`uninstall_agents`) with automatic timestamped backups, reloading `StateEngine`.
-- `self_update` — downloads target OS/arch binary from central server proxy (`/api/v1/releases/download`), verifies `SHA-256`, atomically swaps executable with `.bak` auto-rollback on error, reports `succeeded`, and exits cleanly for supervisor/systemd restart.
+- `self_update` — resolves target OS/arch release (following server `302` direct URL in GitHub mode or streaming in local-mirror mode, with automatic fallback to direct GitHub Releases and acceleration mirrors using local proxy settings), verifies `SHA-256`, runs `-self-check` preflight, atomically swaps executable with `.bak` auto-rollback on error, enters `awaiting_online`, and restarts cleanly until confirmed by the new version's heartbeat.
 
 ### Session Status Extensions (`Session` & `NotificationPayload`)
 
