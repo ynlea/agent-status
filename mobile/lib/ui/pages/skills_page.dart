@@ -229,7 +229,9 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
     final machines = collectKnownSkillMachines(
       skillState,
       statusMachines,
-      restrictToStatusMachines: statusSnap.authoritativeMachineIds != null,
+      restrictToStatusMachines:
+          !conn.demoMode && statusSnap.authoritativeMachineIds != null,
+      filterByStatusMachines: !conn.demoMode,
     );
     final selectedMachine = _resolveSelectedMachine(machines, selectedId, conn);
     final busy = skillState.busyHint != null;

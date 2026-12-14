@@ -1,0 +1,1620 @@
+//! 本机技能中央受管库（`~/.qingya/skills/`）与 30 代理 Fail-Closed 投影协调引擎。
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
+
+use core_types::skill::{
+    is_valid_skill_slug, SkillApplyAction, SkillApplyActionKind, SkillAssignment, SkillClientEnv,
+    SkillClientStatus, SkillConfigSyncEnvelope, SkillConflict, SkillConflictAction,
+    SkillConflictKind, SkillDeployMode, SkillDeployedItem, SkillListSnapshotsResult,
+    SkillPreviewApplyResult, SkillReadFileResult, SkillRecord, SkillResolveConflictResult,
+    SkillRestoreSnapshotResult, SkillScanCandidate, SkillScanDuplicateGroup, SkillScanResult,
+    SkillScope, SkillSettings, SkillSnapshotKind, SkillSnapshotMeta, SkillTargetState,
+    SKILL_READ_FILE_MAX_BYTES,
+};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use sha2::{Digest, Sha256};
+
+use crate::audit::{audit_dir, enforce_high_risk_policy};
+use crate::bundle::{pack_tar_gz_bytes, unpack_archive_bytes, BundleOptions};
+use crate::clients::discovery::{
+    discover_targets, scan_skills_in_root, DiscoverOptions, SKILL_MARKDOWN_FILENAME,
+};
+use crate::clients::env::{
+    central_ownership_path, central_snapshots_dir, central_store_dir, resolve_central_skills_dir,
+    SkillEnv,
+};
+use crate::clients::path_safety::{
+    acquire_path_lock, resolve_whitelisted_skill_path, validate_contained_path,
+    validate_target_root,
+};
+use crate::clients::presets::{
+    effective_deploy_mode, lookup_spec, resolve_client_id, ProjectBinding, SkillClientSpec,
+    SkillTargetRoot, TargetScope,
+};
+use crate::clients::snapshots::{
+    create_snapshot, list_snapshots as list_stored_snapshots, restore_snapshot as restore_stored,
+    snapshot_matches_disk, RestoreSnapshotOptions, SnapshotRequest,
+};
+use crate::deploy::{
+    apply_deploy, apply_remove, canonical_target_key, inspect_target, plan_deploy, plan_remove,
+    replace_dir_atomically, resolve_conflict as execute_resolve_conflict, DeployRequest,
+    OwnershipLedger, RemoveRequest, ResolveConflictRequest,
+};
+use crate::frontmatter::{parse_skill_file, resolve_unpacked_skill_root};
+use crate::hash::{compute_tree_sha256, now_epoch_ms, sha256_hex, slugify_skill_name};
+use crate::market::bundle_options_from_settings;
+use crate::{SkillError, SkillProjectionEngine};
+
+const SKILL_READ_FILE_MAX_HASH_BYTES: u64 = 16 << 20;
+
+/// 本机 30 代理多环境技能投影引擎（实现 `SkillProjectionEngine` 契约）。
+pub struct LocalSkillProjectionEngine {
+    machine_id: String,
+    env: SkillEnv,
+    data_dir: PathBuf,
+    store_dir: PathBuf,
+    ownership_path: PathBuf,
+    snapshot_dir: PathBuf,
+    envelope: RwLock<SkillConfigSyncEnvelope>,
+    last_conflicts: RwLock<Vec<SkillConflict>>,
+    project_write_allowlist: RwLock<HashSet<String>>,
+    op_mu: Mutex<()>,
+}
+
+impl LocalSkillProjectionEngine {
+    /// 基于指定设备 ID 与运行环境创建投影引擎（默认管理 `~/.qingya/skills/`）。
+    pub fn new(machine_id: impl Into<String>, env: SkillEnv) -> Self {
+        let machine_id = machine_id.into();
+        let nenv = env.normalized();
+        let data_dir_str = resolve_central_skills_dir(&nenv, None);
+        let store_dir = PathBuf::from(central_store_dir(&data_dir_str));
+        let ownership_path = PathBuf::from(central_ownership_path(&data_dir_str));
+        let snapshot_dir = PathBuf::from(central_snapshots_dir(&data_dir_str));
+        let data_dir = PathBuf::from(data_dir_str);
+
+        let default_env = SkillConfigSyncEnvelope {
+            version: 0,
+            config_hash: String::new(),
+            machine_id: machine_id.clone(),
+            generated_at_ms: now_epoch_ms(),
+            settings: SkillSettings::default(),
+            skills: Vec::new(),
+            assignments: Vec::new(),
+            sources: Vec::new(),
+            project_roots: BTreeMap::new(),
+            resolved_secrets: BTreeMap::new(),
+        };
+
+        Self {
+            machine_id,
+            env: nenv,
+            data_dir,
+            store_dir,
+            ownership_path,
+            snapshot_dir,
+            envelope: RwLock::new(default_env),
+            last_conflicts: RwLock::new(Vec::new()),
+            project_write_allowlist: RwLock::new(HashSet::new()),
+            op_mu: Mutex::new(()),
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn store_dir(&self) -> &Path {
+        &self.store_dir
+    }
+
+    pub fn ownership_path(&self) -> &Path {
+        &self.ownership_path
+    }
+
+    pub fn snapshot_dir(&self) -> &Path {
+        &self.snapshot_dir
+    }
+
+    /// 注入期望同步配置信封（含 `SkillSettings`、`SkillRecord`、`SkillAssignment` 与 `project_roots`）。
+    pub fn set_envelope(&self, envelope: SkillConfigSyncEnvelope) {
+        if let Ok(mut guard) = self.envelope.write() {
+            *guard = envelope;
+        }
+    }
+
+    /// 显式授予指定 `project_id` 项目目录写入授权（未授权项目默认仅只读发现）。
+    pub fn set_project_write_enabled(&self, project_id: &str, enabled: bool) {
+        if let Ok(mut guard) = self.project_write_allowlist.write() {
+            if enabled {
+                guard.insert(project_id.trim().to_owned());
+            } else {
+                let _ = guard.remove(project_id.trim());
+            }
+        }
+    }
+
+    /// 将本地技能目录经静态安全审计与高危阻断校验后原子写入中央受管库 `<data_dir>/store/<slug>/`。
+    pub fn install_skill_dir_to_central(
+        &self,
+        slug: &str,
+        src_dir: &Path,
+        acknowledge_high_risk: bool,
+    ) -> Result<(String, core_types::skill::SkillAuditSummary), SkillError> {
+        if !is_valid_skill_slug(slug) {
+            return Err(SkillError::InvalidSpec(format!("非法技能 slug: {slug:?}")));
+        }
+        let audit = audit_dir(src_dir)?;
+        enforce_high_risk_policy(&audit, acknowledge_high_risk)?;
+        let tree = compute_tree_sha256(src_dir)?;
+        fs::create_dir_all(&self.store_dir)?;
+        let dst_dir = self.store_dir.join(slug);
+        replace_dir_atomically(src_dir, &dst_dir, None)?;
+        Ok((tree.tree_sha256, audit))
+    }
+
+    /// 将 `.tar.gz` / `.zip` 归档安全解包、审计、校验高危放行后原子写入中央受管库 `<data_dir>/store/<slug>/`。
+    pub fn install_archive_to_central(
+        &self,
+        slug: &str,
+        archive_bytes: &[u8],
+        opts: &BundleOptions,
+        acknowledge_high_risk: bool,
+    ) -> Result<(String, core_types::skill::SkillAuditSummary), SkillError> {
+        if !is_valid_skill_slug(slug) {
+            return Err(SkillError::InvalidSpec(format!("非法技能 slug: {slug:?}")));
+        }
+        let tmp = tempfile::tempdir()?;
+        let _ = unpack_archive_bytes(archive_bytes, tmp.path(), opts)?;
+        let skill_dir = resolve_unpacked_skill_root(tmp.path())
+            .map(|(dir, _)| dir)
+            .unwrap_or_else(|| tmp.path().to_path_buf());
+        self.install_skill_dir_to_central(slug, &skill_dir, acknowledge_high_risk)
+    }
+
+    /// 返回最近一次扫描或投影记录的冲突列表。
+    pub fn current_conflicts(&self) -> Vec<SkillConflict> {
+        self.last_conflicts
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn current_envelope(&self) -> SkillConfigSyncEnvelope {
+        self.envelope
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|p| p.into_inner().clone())
+    }
+
+    fn effective_env(&self, envelope: &SkillConfigSyncEnvelope) -> SkillEnv {
+        let mut env = self.env.clone();
+        if !envelope.settings.custom_clients.is_empty() {
+            env.custom_clients = envelope.settings.custom_clients.clone();
+        }
+        env.normalized()
+    }
+
+    fn project_bindings(&self, envelope: &SkillConfigSyncEnvelope) -> Vec<ProjectBinding> {
+        let writable = self
+            .project_write_allowlist
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        envelope
+            .project_roots
+            .iter()
+            .map(|(pid, root)| ProjectBinding {
+                project_id: pid.clone(),
+                name: pid.clone(),
+                root_path: root.clone(),
+                write_enabled: writable.contains(pid),
+            })
+            .collect()
+    }
+
+    fn inspect_client_target_status(
+        &self,
+        client_env: &SkillEnv,
+        tgt: &SkillTargetRoot,
+        envelope: &SkillConfigSyncEnvelope,
+        ledger: &OwnershipLedger,
+        conflict_count: usize,
+    ) -> SkillClientStatus {
+        let spec = lookup_spec(client_env, &tgt.client_id);
+        let tk = skill_target_key(tgt);
+        let ref_id = skill_target_ref_id(tgt);
+
+        let mut eff_mode = tgt.effective_mode;
+        if let (Some(ref sp), Some(&ov)) = (&spec, envelope.settings.agent_deploy_modes.get(&tgt.client_id)) {
+            eff_mode = effective_deploy_mode(sp, tgt.scope, tgt.cross_boundary, Some(ov));
+        }
+
+        let mut cs = SkillClientStatus {
+            client_id: tgt.client_id.clone(),
+            display_name: Some(tgt.display_name.clone()),
+            target_key: (!tk.is_empty()).then_some(tk),
+            environment: tgt.origin,
+            account_label: target_account_label(tgt),
+            installed: tgt.installed,
+            managed: false,
+            universal: tgt.universal,
+            cross_boundary: tgt.cross_boundary,
+            skills_dir: tgt.path.clone(),
+            canonical_dir: Some(tgt.canonical_path.clone()),
+            shared_with_clients: tgt.shared_with_clients.clone(),
+            default_deploy_mode: spec.as_ref().map(|s| s.default_deploy_mode),
+            effective_deploy_mode: Some(eff_mode),
+            managed_count: 0,
+            unmanaged_count: 0,
+            conflict_count,
+            reload_hint: spec
+                .as_ref()
+                .map(|s| s.reload_hint.clone())
+                .filter(|s| !s.is_empty()),
+            notes: spec
+                .as_ref()
+                .map(|s| s.notes.clone())
+                .filter(|s| !s.is_empty()),
+            project_id: tgt.project_id.clone(),
+            deployed_skills: Vec::new(),
+        };
+
+        let Ok(discovered) = scan_skills_in_root(tgt, &self.store_dir.to_string_lossy()) else {
+            return cs;
+        };
+
+        for d in discovered {
+            let slug = skill_slug_from_discovered_name(&d.name);
+            let central_dir = self.store_dir.join(&slug);
+            let insp = inspect_target(Path::new(&d.path), &central_dir, ledger, &ref_id).ok();
+
+            let (state, deploy_mode, tree_hash, skill_id) = match insp {
+                Some(i) => {
+                    let sid = i
+                        .manifest
+                        .as_ref()
+                        .map(|m| m.skill_id.clone())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            d.manifest
+                                .as_ref()
+                                .map(|m| m.skill_id.clone())
+                                .filter(|s| !s.is_empty())
+                        });
+                    (i.state, i.deploy_mode, i.current_tree_sha256, sid)
+                }
+                None if d.managed => {
+                    let dm = if d.is_symlink {
+                        SkillDeployMode::Symlink
+                    } else if d.is_junction {
+                        SkillDeployMode::Junction
+                    } else {
+                        SkillDeployMode::Copy
+                    };
+                    (
+                        SkillTargetState::ManagedClean,
+                        Some(dm),
+                        None,
+                        d.manifest.as_ref().map(|m| m.skill_id.clone()),
+                    )
+                }
+                None => (
+                    SkillTargetState::UnmanagedExternal,
+                    Some(SkillDeployMode::External),
+                    None,
+                    None,
+                ),
+            };
+
+            if matches!(
+                state,
+                SkillTargetState::ManagedClean
+                    | SkillTargetState::ManagedDirty
+                    | SkillTargetState::SharedByOtherAgent
+            ) {
+                cs.managed_count += 1;
+            } else {
+                cs.unmanaged_count += 1;
+            }
+
+            cs.deployed_skills.push(SkillDeployedItem {
+                skill_id,
+                slug: d.name,
+                name: None,
+                path: d.path,
+                state,
+                deploy_mode,
+                tree_sha256: tree_hash,
+                read_only: d.read_only,
+                updated_at_ms: None,
+            });
+        }
+        cs
+    }
+}
+
+impl SkillProjectionEngine for LocalSkillProjectionEngine {
+    fn scan_targets(
+        &self,
+        include_orca: bool,
+        include_wsl: bool,
+        include_projects: bool,
+    ) -> Result<SkillScanResult, SkillError> {
+        let envelope = self.current_envelope();
+        let client_env = self.effective_env(&envelope);
+        let projects = if include_projects {
+            self.project_bindings(&envelope)
+        } else {
+            Vec::new()
+        };
+
+        let report = discover_targets(
+            &client_env,
+            &DiscoverOptions {
+                client_ids: Vec::new(),
+                projects,
+                include_orca,
+                include_wsl,
+                include_universal: true,
+            },
+        );
+
+        let ledger = OwnershipLedger::load(&self.ownership_path).unwrap_or_default();
+        let managed_set = managed_clients_for_machine(&envelope, &self.machine_id);
+        let relevant_peers = collect_relevant_peer_clients(&report.all_targets, &managed_set);
+
+        let mut hub_slugs: HashSet<String> = HashSet::new();
+        for rec in &envelope.skills {
+            hub_slugs.insert(rec.slug.clone());
+        }
+        if let Ok(rd) = fs::read_dir(&self.store_dir) {
+            for ent in rd.flatten() {
+                if ent.path().is_dir() {
+                    hub_slugs.insert(ent.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+
+        let mut clients_out = Vec::new();
+        let mut candidates = Vec::new();
+        let mut conflicts = Vec::new();
+        let mut seen_cand: HashSet<String> = HashSet::new();
+
+        let store_dir_str = self.store_dir.to_string_lossy().into_owned();
+
+        let mut scan_target_cands = |tgt: &SkillTargetRoot,
+                                     cs: &mut SkillClientStatus,
+                                     client_id_override: Option<&str>| {
+            let Ok(discovered) = scan_skills_in_root(tgt, &store_dir_str) else {
+                return;
+            };
+            let cid = client_id_override.unwrap_or(&tgt.client_id);
+            let tk = if client_id_override == Some("universal") {
+                "universal".to_owned()
+            } else {
+                skill_target_key(tgt)
+            };
+            let ref_id = if client_id_override == Some("universal") {
+                "universal".to_owned()
+            } else {
+                skill_target_ref_id(tgt)
+            };
+
+            for d in discovered {
+                let dedupe_key = format!("{cid}\0{tk}\0{}", d.path);
+                if !seen_cand.insert(dedupe_key) {
+                    continue;
+                }
+                let slug = skill_slug_from_discovered_name(&d.name);
+                let central_dir = self.store_dir.join(&slug);
+                let insp = inspect_target(Path::new(&d.path), &central_dir, &ledger, &ref_id).ok();
+                let state = insp.as_ref().map_or_else(
+                    || {
+                        if d.managed {
+                            SkillTargetState::ManagedClean
+                        } else {
+                            SkillTargetState::UnmanagedExternal
+                        }
+                    },
+                    |i| i.state,
+                );
+
+                let mut name = Some(slug.clone());
+                let mut description = None;
+                let mut warnings = Vec::new();
+                if let Ok(parsed) = parse_skill_file(Path::new(&d.skill_md_path)) {
+                    if !parsed.frontmatter.name.trim().is_empty() {
+                        name = Some(parsed.frontmatter.name.clone());
+                    }
+                    if !parsed.frontmatter.description.is_empty() {
+                        description = Some(parsed.frontmatter.description.clone());
+                    }
+                    warnings.extend(parsed.warnings);
+                }
+
+                let (tree_hash, file_count, total_bytes) =
+                    match compute_tree_sha256(Path::new(&d.path)) {
+                        Ok(h) => (Some(h.tree_sha256), h.file_count, h.total_bytes),
+                        Err(_) => (None, 0, 0),
+                    };
+                let audit_sum = audit_dir(Path::new(&d.path)).unwrap_or_default();
+
+                let cand_id = make_stable_candidate_id(cid, &tk, &d.path);
+                candidates.push(SkillScanCandidate {
+                    id: cand_id.clone(),
+                    slug: slug.clone(),
+                    name,
+                    description,
+                    client_id: cid.to_owned(),
+                    target_key: (!tk.is_empty()).then_some(tk.clone()),
+                    environment: tgt.origin,
+                    source_path: d.path.clone(),
+                    canonical_path: Some(d.canonical_path),
+                    state,
+                    tree_sha256: tree_hash.clone(),
+                    file_count,
+                    total_bytes,
+                    read_only: d.read_only,
+                    project_id: tgt.project_id.clone(),
+                    already_in_hub: hub_slugs.contains(&slug),
+                    audit: audit_sum,
+                    warnings,
+                });
+
+                if state == SkillTargetState::ManagedDirty {
+                    cs.conflict_count += 1;
+                    conflicts.push(SkillConflict {
+                        id: cand_id,
+                        skill_id: None,
+                        skill_slug: slug,
+                        machine_id: Some(self.machine_id.clone()),
+                        client_id: cid.to_owned(),
+                        target_key: (!tk.is_empty()).then_some(tk.clone()),
+                        target_path: d.path,
+                        kind: SkillConflictKind::ManagedDirty,
+                        state,
+                        expected_tree_sha256: None,
+                        deployed_tree_sha256: insp.and_then(|i| i.deployed_tree_sha256),
+                        local_tree_sha256: tree_hash,
+                        message: Some("检测到受管副本在本地被修改".to_owned()),
+                        detected_at_ms: now_epoch_ms(),
+                    });
+                }
+            }
+        };
+
+        let universal_target = report
+            .all_targets
+            .iter()
+            .find(|t| {
+                t.universal
+                    && t.scope == TargetScope::Global
+                    && t.origin == SkillClientEnv::Native
+            })
+            .cloned();
+
+        for tgt in &report.all_targets {
+            if tgt.universal && !tgt.primary {
+                continue;
+            }
+            let is_managed = is_client_managed(&tgt.client_id, &managed_set, &envelope.settings);
+            if !is_managed && !tgt.installed && tgt.origin != SkillClientEnv::Custom {
+                continue;
+            }
+            if !tgt.primary && !tgt.installed && !tgt.exists {
+                continue;
+            }
+            let mut cs = self.inspect_client_target_status(&client_env, tgt, &envelope, &ledger, 0);
+            cs.managed = is_managed;
+            cs.universal = tgt.universal;
+            cs.shared_with_clients =
+                filter_peer_clients(&cs.shared_with_clients, &tgt.client_id, &relevant_peers);
+            scan_target_cands(tgt, &mut cs, None);
+            clients_out.push(cs);
+        }
+
+        let universal_dir = universal_target.and_then(|ut| {
+            if !(ut.exists || envelope.settings.sync_universal_global_dir) {
+                return None;
+            }
+            let mut u_tgt = ut.clone();
+            u_tgt.client_id = "universal".to_owned();
+            u_tgt.display_name = "通用共享技能目录".to_owned();
+            let mut u_cs =
+                self.inspect_client_target_status(&client_env, &u_tgt, &envelope, &ledger, 0);
+            u_cs.client_id = "universal".to_owned();
+            u_cs.display_name = Some("通用共享技能目录".to_owned());
+            u_cs.target_key = Some("universal".to_owned());
+            u_cs.environment = SkillClientEnv::Native;
+            u_cs.installed = ut.exists;
+            u_cs.managed = envelope.settings.sync_universal_global_dir;
+            u_cs.universal = true;
+            let mut all_peers = vec![ut.client_id.clone()];
+            all_peers.extend(ut.shared_with_clients.clone());
+            u_cs.shared_with_clients =
+                filter_peer_clients(&all_peers, "universal", &relevant_peers);
+            if envelope.settings.sync_universal_global_dir && ut.exists {
+                scan_target_cands(&ut, &mut u_cs, Some("universal"));
+            }
+            Some(u_cs)
+        });
+
+        // 按 slug 聚合重复副本分组
+        let mut by_slug: BTreeMap<String, Vec<SkillScanCandidate>> = BTreeMap::new();
+        for cand in &candidates {
+            by_slug
+                .entry(cand.slug.clone())
+                .or_default()
+                .push(cand.clone());
+        }
+        let mut duplicate_groups = Vec::new();
+        for (slug, group) in by_slug {
+            if group.len() < 2 {
+                continue;
+            }
+            let mut hashes: HashSet<String> = HashSet::with_capacity(group.len());
+            for item in &group {
+                hashes.insert(item.tree_sha256.clone().unwrap_or_default());
+            }
+            duplicate_groups.push(SkillScanDuplicateGroup {
+                slug,
+                identical_content: hashes.len() <= 1,
+                distinct_hash_count: hashes.len(),
+                candidates: group,
+            });
+        }
+
+        if !conflicts.is_empty() {
+            if let Ok(mut guard) = self.last_conflicts.write() {
+                *guard = conflicts.clone();
+            }
+        }
+
+        Ok(SkillScanResult {
+            machine_id: self.machine_id.clone(),
+            central_store_dir: Some(store_dir_str),
+            clients: clients_out,
+            universal_dir,
+            candidates,
+            duplicate_groups,
+            conflicts,
+            scanned_at_ms: now_epoch_ms(),
+        })
+    }
+
+    fn preview_or_apply(&self, apply: bool) -> Result<SkillPreviewApplyResult, SkillError> {
+        let _op_guard = match self.op_mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let dry_run = !apply;
+        let envelope = self.current_envelope();
+        if !dry_run {
+            fs::create_dir_all(&self.store_dir)?;
+        }
+
+        let client_env = self.effective_env(&envelope);
+        let projects = self.project_bindings(&envelope);
+        let report = discover_targets(
+            &client_env,
+            &DiscoverOptions {
+                client_ids: Vec::new(),
+                projects: projects.clone(),
+                include_orca: true,
+                include_wsl: true,
+                include_universal: true,
+            },
+        );
+
+        let mut ledger = OwnershipLedger::load(&self.ownership_path).unwrap_or_default();
+
+        let mut skills_by_id: HashMap<String, SkillRecord> =
+            HashMap::with_capacity(envelope.skills.len());
+        for rec in &envelope.skills {
+            if !is_valid_skill_slug(&rec.slug) {
+                continue;
+            }
+            if rec.scope == SkillScope::DeviceLocal
+                && rec
+                    .machine_id
+                    .as_deref()
+                    .is_some_and(|mid| !mid.trim().is_empty() && mid.trim() != self.machine_id)
+            {
+                continue;
+            }
+            skills_by_id.insert(rec.id.clone(), rec.clone());
+        }
+
+        let effective_assignments = resolve_machine_assignments(&envelope.assignments, &self.machine_id);
+        let managed_set = managed_clients_for_machine(&envelope, &self.machine_id);
+
+        let mut actions: Vec<SkillApplyAction> = Vec::new();
+        let mut conflicts: Vec<SkillConflict> = Vec::new();
+        let mut desired_refs: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut applied_count: usize = 0;
+        let mut skipped_count: usize = 0;
+
+        for a in &effective_assignments {
+            if !a.enabled {
+                continue;
+            }
+            if !is_client_managed(&a.client_id, &managed_set, &envelope.settings) {
+                skipped_count += 1;
+                continue;
+            }
+            let Some(rec) = skills_by_id.get(&a.skill_id) else {
+                continue;
+            };
+            if !rec.enabled {
+                continue;
+            }
+            let central_dir = self.store_dir.join(&rec.slug);
+            if !central_dir.is_dir() {
+                skipped_count += 1;
+                continue;
+            }
+
+            let matched_targets =
+                match_assignment_targets(a, &report.all_targets, &envelope.settings, &client_env);
+            if matched_targets.is_empty() {
+                skipped_count += 1;
+                continue;
+            }
+
+            for tgt in matched_targets {
+                let Some(spec) = lookup_spec(&client_env, &tgt.client_id) else {
+                    skipped_count += 1;
+                    continue;
+                };
+                if tgt.origin == SkillClientEnv::Project
+                    && validate_target_root(&client_env, &tgt.client_id, &tgt.path, true, &projects)
+                        .is_err()
+                {
+                    skipped_count += 1;
+                    continue;
+                }
+
+                let desired_mode =
+                    resolve_effective_deploy_mode(&spec, &tgt, rec, a, &envelope.settings);
+                let tk = skill_target_key(&tgt);
+                let ref_id = skill_target_ref_id(&tgt);
+                let parent_path = PathBuf::from(&tgt.path);
+                let target_path = parent_path.join(&rec.slug);
+                let canon_key = canonical_target_key(&parent_path, &rec.slug);
+                desired_refs
+                    .entry(canon_key.clone())
+                    .or_default()
+                    .insert(ref_id.clone());
+
+                let deploy_req = DeployRequest {
+                    skill_id: rec.id.clone(),
+                    skill_slug: rec.slug.clone(),
+                    client_id: tgt.client_id.clone(),
+                    target_key: (!tk.is_empty()).then_some(tk.clone()),
+                    ref_id: Some(ref_id.clone()),
+                    skills_parent_dir: parent_path,
+                    central_skill_dir: central_dir.clone(),
+                    deploy_mode: desired_mode,
+                    cross_boundary: tgt.cross_boundary,
+                    bundle_sha256: rec.bundle_sha256.clone(),
+                    source_version: rec.version.clone(),
+                    force_overwrite: false,
+                };
+
+                let _path_guard =
+                    acquire_path_lock(&target_path.to_string_lossy(), &client_env.effective_os());
+                if dry_run {
+                    let Ok(plan) = plan_deploy(&deploy_req, &ledger) else {
+                        skipped_count += 1;
+                        continue;
+                    };
+                    if let Some(mut cf) = plan.conflict {
+                        cf.machine_id = Some(self.machine_id.clone());
+                        conflicts.push(cf);
+                    }
+                    actions.push(SkillApplyAction {
+                        skill_id: rec.id.clone(),
+                        skill_slug: rec.slug.clone(),
+                        client_id: tgt.client_id.clone(),
+                        target_key: (!tk.is_empty()).then_some(tk),
+                        target_path: plan.target_path.to_string_lossy().into_owned(),
+                        action: plan.action,
+                        deploy_mode: Some(plan.desired_deploy_mode),
+                        previous_state: Some(plan.previous_state),
+                        result_state: None,
+                        shared_ref_count: ledger.active_ref_count(&plan.canonical_key),
+                        snapshot_id: None,
+                        reason: Some(plan.reason),
+                    });
+                    continue;
+                }
+
+                let res = match apply_deploy(&deploy_req, &mut ledger) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        tracing::warn!(
+                            skill = %rec.slug,
+                            client = %tgt.client_id,
+                            error = %err,
+                            "部署技能至代理目录失败"
+                        );
+                        skipped_count += 1;
+                        continue;
+                    }
+                };
+                if res.applied {
+                    applied_count += 1;
+                }
+                if let Some(mut cf) = res.conflict {
+                    cf.machine_id = Some(self.machine_id.clone());
+                    conflicts.push(cf);
+                }
+                actions.push(SkillApplyAction {
+                    skill_id: rec.id.clone(),
+                    skill_slug: rec.slug.clone(),
+                    client_id: tgt.client_id.clone(),
+                    target_key: (!tk.is_empty()).then_some(tk),
+                    target_path: res.target_path.to_string_lossy().into_owned(),
+                    action: res.action,
+                    deploy_mode: res.effective_mode,
+                    previous_state: Some(res.previous_state),
+                    result_state: Some(res.result_state),
+                    shared_ref_count: res.shared_ref_count,
+                    snapshot_id: None,
+                    reason: res.reason,
+                });
+            }
+        }
+
+        // 清理已停用或取消分配的历史受管引用（共享物理目录走引用计数扣减，绝不误删其他代理仍在使用的技能）。
+        let mut stale_refs: Vec<(String, crate::deploy::OwnershipEntry, String)> = Vec::new();
+        for (canon_key, ent) in &ledger.entries {
+            for ref_id in &ent.refs {
+                let still_desired = desired_refs
+                    .get(canon_key)
+                    .is_some_and(|set| set.contains(ref_id));
+                if !still_desired {
+                    stale_refs.push((canon_key.clone(), ent.clone(), ref_id.clone()));
+                }
+            }
+        }
+
+        for (_canon_key, ent, ref_id) in stale_refs {
+            if !is_valid_skill_slug(&ent.skill_slug) || ent.target_path.trim().is_empty() {
+                continue;
+            }
+            let (client_id, tk) = split_skill_ref_id(&ref_id);
+            let target_p = PathBuf::from(&ent.target_path);
+            let parent_dir = target_p
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let central_dir = ent
+                .central_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.store_dir.join(&ent.skill_slug));
+
+            if validate_target_root(
+                &client_env,
+                &client_id,
+                &parent_dir.to_string_lossy(),
+                false,
+                &projects,
+            )
+            .is_err()
+            {
+                skipped_count += 1;
+                continue;
+            }
+
+            let rm_req = RemoveRequest {
+                skill_id: ent.skill_id.clone(),
+                skill_slug: ent.skill_slug.clone(),
+                client_id: client_id.clone(),
+                target_key: (!tk.is_empty()).then_some(tk.clone()),
+                ref_id: Some(ref_id.clone()),
+                skills_parent_dir: parent_dir.clone(),
+                central_skill_dir: central_dir,
+                force_remove: false,
+            };
+
+            if dry_run {
+                let _path_guard = acquire_path_lock(&ent.target_path, &client_env.effective_os());
+                let Ok(plan) = plan_remove(&rm_req, &ledger) else {
+                    skipped_count += 1;
+                    continue;
+                };
+                if let Some(mut cf) = plan.conflict {
+                    cf.machine_id = Some(self.machine_id.clone());
+                    conflicts.push(cf);
+                }
+                actions.push(SkillApplyAction {
+                    skill_id: ent.skill_id,
+                    skill_slug: ent.skill_slug,
+                    client_id,
+                    target_key: (!tk.is_empty()).then_some(tk),
+                    target_path: plan.target_path.to_string_lossy().into_owned(),
+                    action: plan.action,
+                    deploy_mode: None,
+                    previous_state: Some(plan.previous_state),
+                    result_state: None,
+                    shared_ref_count: plan.other_refs.len(),
+                    snapshot_id: None,
+                    reason: Some(plan.reason),
+                });
+                continue;
+            }
+
+            // 即将删除最后一个受管引用且真正移除磁盘对象前，先保留一条 Remove 滚动快照。
+            let before_remove_snap_id = {
+                let will_remove_fs = {
+                    let _pg = acquire_path_lock(&ent.target_path, &client_env.effective_os());
+                    plan_remove(&rm_req, &ledger)
+                        .ok()
+                        .is_some_and(|p| p.action == SkillApplyActionKind::Remove)
+                };
+                if will_remove_fs {
+                    create_snapshot(
+                        &client_env,
+                        Some(&self.snapshot_dir),
+                        &SnapshotRequest {
+                            client_id: client_id.clone(),
+                            root_path: parent_dir.to_string_lossy().into_owned(),
+                            skill_name: ent.skill_slug.clone(),
+                            reason: format!("before_remove:{}", ent.skill_id),
+                            kind: SkillSnapshotKind::Remove,
+                            projects: projects.clone(),
+                        },
+                    )
+                    .ok()
+                    .map(|s| s.id)
+                } else {
+                    None
+                }
+            };
+
+            let _path_guard = acquire_path_lock(&ent.target_path, &client_env.effective_os());
+            let res = match apply_remove(&rm_req, &mut ledger) {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::warn!(skill = %ent.skill_slug, error = %err, "移除已停用技能失败");
+                    skipped_count += 1;
+                    continue;
+                }
+            };
+            if res.removed_from_fs || res.action == SkillApplyActionKind::DecrementRef {
+                applied_count += 1;
+            }
+            if let Some(mut cf) = res.conflict {
+                cf.machine_id = Some(self.machine_id.clone());
+                conflicts.push(cf);
+            }
+            actions.push(SkillApplyAction {
+                skill_id: ent.skill_id,
+                skill_slug: ent.skill_slug,
+                client_id,
+                target_key: (!tk.is_empty()).then_some(tk),
+                target_path: res.target_path.to_string_lossy().into_owned(),
+                action: res.action,
+                deploy_mode: None,
+                previous_state: Some(res.previous_state),
+                result_state: Some(res.result_state),
+                shared_ref_count: res.shared_ref_count,
+                snapshot_id: if res.removed_from_fs {
+                    before_remove_snap_id
+                } else {
+                    None
+                },
+                reason: res.reason,
+            });
+        }
+
+        if !dry_run {
+            ledger.save(&self.ownership_path)?;
+            if let Ok(mut guard) = self.last_conflicts.write() {
+                *guard = conflicts.clone();
+            }
+        }
+
+        let conflict_count = conflicts.len();
+        Ok(SkillPreviewApplyResult {
+            ok: true,
+            dry_run,
+            config_version: envelope.version,
+            actions,
+            conflicts,
+            applied_count,
+            conflict_count,
+            skipped_count,
+            error: None,
+        })
+    }
+
+    fn read_skill_file(
+        &self,
+        skill_slug: &str,
+        relative_path: &str,
+        max_bytes: usize,
+    ) -> Result<SkillReadFileResult, SkillError> {
+        let slug = skill_slug.trim();
+        if !is_valid_skill_slug(slug) {
+            return Err(SkillError::InvalidSpec(format!("非法技能 slug: {slug:?}")));
+        }
+        let skill_dir = self.store_dir.join(slug);
+        let _ = validate_contained_path(&self.store_dir, &skill_dir)?;
+
+        let rel_trimmed = relative_path.trim();
+        let rel_path = if rel_trimmed.is_empty() {
+            SKILL_MARKDOWN_FILENAME
+        } else {
+            rel_trimmed
+        };
+        if rel_path.contains('\0')
+            || Path::new(rel_path).is_absolute()
+            || rel_path.starts_with('/')
+            || rel_path.starts_with('\\')
+        {
+            return Err(SkillError::ArchiveUnsafe(format!(
+                "非法相对文件路径: {rel_path:?}"
+            )));
+        }
+        let norm_rel = rel_path.replace('\\', "/");
+        if norm_rel.split('/').any(|seg| seg == "..") {
+            return Err(SkillError::ArchiveUnsafe(format!(
+                "相对文件路径包含越界穿越: {rel_path:?}"
+            )));
+        }
+
+        let full_path = skill_dir.join(&norm_rel);
+        let _ = validate_contained_path(&skill_dir, &full_path)?;
+
+        let eff_max = if max_bytes == 0 || max_bytes > SKILL_READ_FILE_MAX_BYTES {
+            SKILL_READ_FILE_MAX_BYTES
+        } else {
+            max_bytes
+        };
+
+        let mut file = File::open(&full_path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                SkillError::NotFound(format!("技能文件不存在: {slug}/{norm_rel}"))
+            } else {
+                SkillError::Io(err)
+            }
+        })?;
+        let st = file.metadata()?;
+        if st.is_dir() {
+            return Err(SkillError::InvalidSpec(format!("{norm_rel:?} 是目录")));
+        }
+
+        let limit_u64 = u64::try_from(eff_max).unwrap_or(u64::MAX);
+        let mut buf = Vec::new();
+        (&mut file)
+            .take(limit_u64.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        let truncated = buf.len() > eff_max;
+        if truncated {
+            buf.truncate(eff_max);
+        }
+
+        let file_sha = if st.len() <= SKILL_READ_FILE_MAX_HASH_BYTES {
+            let mut hasher = Sha256::new();
+            hasher.update(&buf);
+            if truncated {
+                let mut rest = Vec::new();
+                if (&mut file)
+                    .take(SKILL_READ_FILE_MAX_HASH_BYTES)
+                    .read_to_end(&mut rest)
+                    .is_ok()
+                {
+                    hasher.update(&rest);
+                }
+            }
+            Some(hex::encode(hasher.finalize()))
+        } else {
+            None
+        };
+
+        let mut is_binary = buf.contains(&0_u8);
+        if !is_binary && truncated {
+            for _ in 0..3 {
+                if std::str::from_utf8(&buf).is_ok() || buf.is_empty() {
+                    break;
+                }
+                let _ = buf.pop();
+            }
+        }
+        if !is_binary && std::str::from_utf8(&buf).is_err() {
+            is_binary = true;
+        }
+
+        let (content, read_bytes) = if !is_binary {
+            let s = String::from_utf8_lossy(&buf).into_owned();
+            let len = s.len();
+            (Some(s), len)
+        } else {
+            (None, 0)
+        };
+
+        Ok(SkillReadFileResult {
+            ok: true,
+            skill_id: None,
+            skill_slug: Some(slug.to_owned()),
+            relative_path: norm_rel,
+            content,
+            total_bytes: i64::try_from(st.len()).unwrap_or(i64::MAX),
+            read_bytes,
+            truncated,
+            binary: is_binary,
+            sha256: file_sha,
+            error: None,
+        })
+    }
+
+    fn resolve_conflict(
+        &self,
+        conflict_id: &str,
+        action: SkillConflictAction,
+    ) -> Result<SkillResolveConflictResult, SkillError> {
+        let _op_guard = match self.op_mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let cid = conflict_id.trim();
+        let conflict = self
+            .last_conflicts
+            .read()
+            .ok()
+            .and_then(|g| g.iter().find(|c| c.id == cid).cloned())
+            .ok_or_else(|| SkillError::NotFound(format!("未找到待解决冲突: {cid}")))?;
+
+        let envelope = self.current_envelope();
+        let client_env = self.effective_env(&envelope);
+        let projects = self.project_bindings(&envelope);
+
+        let root_path = Path::new(&conflict.target_path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let (target_root, resolved_target) = resolve_whitelisted_skill_path(
+            &client_env,
+            &conflict.client_id,
+            &root_path,
+            &conflict.skill_slug,
+            true,
+            &projects,
+        )?;
+        let spec = lookup_spec(&client_env, &target_root.client_id).ok_or_else(|| {
+            SkillError::InvalidSpec(format!("未知技能代理: {:?}", target_root.client_id))
+        })?;
+
+        fs::create_dir_all(&self.store_dir)?;
+        let central_dir = self.store_dir.join(&conflict.skill_slug);
+
+        let rec_opt = envelope.skills.iter().find(|r| {
+            conflict
+                .skill_id
+                .as_deref()
+                .is_some_and(|sid| r.id == sid)
+                || r.slug == conflict.skill_slug
+        });
+        let skill_id = conflict
+            .skill_id
+            .clone()
+            .or_else(|| rec_opt.map(|r| r.id.clone()))
+            .unwrap_or_else(|| conflict.skill_slug.clone());
+
+        let tk = conflict
+            .target_key
+            .clone()
+            .unwrap_or_else(|| skill_target_key(&target_root));
+        let ref_id = skill_target_ref_id(&target_root);
+        let desired_mode = match rec_opt {
+            Some(rec) => resolve_effective_deploy_mode(
+                &spec,
+                &target_root,
+                rec,
+                &SkillAssignment {
+                    id: None,
+                    skill_id: skill_id.clone(),
+                    machine_id: Some(self.machine_id.clone()),
+                    client_id: target_root.client_id.clone(),
+                    target_key: (!tk.is_empty()).then_some(tk.clone()),
+                    scope: SkillScope::Global,
+                    project_id: target_root.project_id.clone(),
+                    enabled: true,
+                    deploy_mode: None,
+                    clear_machine_overrides: false,
+                    updated_at_ms: None,
+                },
+                &envelope.settings,
+            ),
+            None => effective_deploy_mode(&spec, target_root.scope, target_root.cross_boundary, None),
+        };
+
+        let mut ledger = OwnershipLedger::load(&self.ownership_path).unwrap_or_default();
+        let mut snap_fn = |_p: &Path| -> Result<String, SkillError> {
+            let snap = create_snapshot(
+                &client_env,
+                Some(&self.snapshot_dir),
+                &SnapshotRequest {
+                    client_id: target_root.client_id.clone(),
+                    root_path: target_root.path.clone(),
+                    skill_name: conflict.skill_slug.clone(),
+                    reason: format!("conflict_overwrite:{cid}"),
+                    kind: SkillSnapshotKind::Overwrite,
+                    projects: projects.clone(),
+                },
+            )?;
+            Ok(snap.id)
+        };
+
+        let outcome = execute_resolve_conflict(
+            ResolveConflictRequest {
+                action,
+                skill_id: skill_id.clone(),
+                skill_slug: conflict.skill_slug.clone(),
+                client_id: target_root.client_id.clone(),
+                target_key: (!tk.is_empty()).then_some(tk),
+                ref_id: Some(ref_id),
+                skills_parent_dir: PathBuf::from(&target_root.path),
+                central_skill_dir: central_dir.clone(),
+                deploy_mode: desired_mode,
+                cross_boundary: target_root.cross_boundary,
+                bundle_sha256: rec_opt.and_then(|r| r.bundle_sha256.clone()),
+                source_version: rec_opt.and_then(|r| r.version.clone()),
+                snapshot_fn: Some(&mut snap_fn),
+            },
+            &mut ledger,
+        )?;
+
+        ledger.save(&self.ownership_path)?;
+
+        let adopted_bundle_sha256 = if action == SkillConflictAction::AdoptToHub {
+            let bopts = bundle_options_from_settings(&envelope.settings);
+            pack_tar_gz_bytes(&central_dir, &bopts)
+                .ok()
+                .map(|(_, meta)| meta.sha256)
+        } else {
+            None
+        };
+
+        if let Ok(mut guard) = self.last_conflicts.write() {
+            guard.retain(|c| c.id != cid);
+        }
+
+        Ok(SkillResolveConflictResult {
+            ok: true,
+            conflict_id: cid.to_owned(),
+            action: outcome.action,
+            skill_id: Some(skill_id),
+            skill_slug: conflict.skill_slug,
+            target_path: resolved_target,
+            result_state: Some(outcome.result_state),
+            snapshot_id: outcome.snapshot_id,
+            adopted_tree_sha256: outcome.adopted_tree_sha256,
+            adopted_bundle_sha256,
+            audit: outcome.audit,
+            config_version: envelope.version,
+            error: None,
+        })
+    }
+
+    fn list_snapshots(&self) -> Result<SkillListSnapshotsResult, SkillError> {
+        let snaps = list_stored_snapshots(&self.snapshot_dir, None)?;
+        let items = snaps
+            .into_iter()
+            .map(|s| {
+                let matches = snapshot_matches_disk(&self.snapshot_dir, &s);
+                SkillSnapshotMeta {
+                    id: s.id,
+                    skill_id: None,
+                    skill_slug: s.skill_name,
+                    client_id: Some(s.client_id),
+                    target_key: None,
+                    target_path: s.target_path,
+                    kind: s.kind,
+                    tree_sha256: s.tree_sha256,
+                    file_count: s.file_count,
+                    total_bytes: s.total_bytes,
+                    existed_before: s.existed_before,
+                    matches_current: matches,
+                    created_at_ms: s.created_at_ms,
+                }
+            })
+            .collect();
+        Ok(SkillListSnapshotsResult {
+            machine_id: Some(self.machine_id.clone()),
+            items,
+        })
+    }
+
+    fn restore_snapshot(
+        &self,
+        snapshot_id: &str,
+        expected_tree_sha256: Option<&str>,
+    ) -> Result<SkillRestoreSnapshotResult, SkillError> {
+        let _op_guard = match self.op_mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let envelope = self.current_envelope();
+        let client_env = self.effective_env(&envelope);
+        let projects = self.project_bindings(&envelope);
+        let out = restore_stored(
+            &client_env,
+            Some(&self.snapshot_dir),
+            snapshot_id,
+            &RestoreSnapshotOptions {
+                skip_pre_restore_backup: false,
+                expected_tree_sha256: expected_tree_sha256.map(str::to_owned),
+                projects,
+            },
+        )?;
+        Ok(SkillRestoreSnapshotResult {
+            ok: true,
+            restored_id: out.restored_id,
+            skill_slug: Some(out.skill_name),
+            target_path: out.target_path,
+            pre_restore_snapshot_id: out.pre_restore_snapshot_id,
+            removed_target: out.removed_target,
+            already_matched: out.already_matched,
+            restored_tree_sha256: out.restored_tree_sha256,
+            error: None,
+        })
+    }
+}
+
+// ---- 分配矩阵解析与通用共享目录合并优化 ----
+
+fn resolve_machine_assignments(
+    all: &[SkillAssignment],
+    machine_id: &str,
+) -> Vec<SkillAssignment> {
+    struct Keyed {
+        assignment: SkillAssignment,
+        specific: bool,
+    }
+    let mut merged: BTreeMap<String, Keyed> = BTreeMap::new();
+    for a in all {
+        let mid = a.machine_id.as_deref().unwrap_or("").trim();
+        let is_wildcard = mid.is_empty() || mid == "*";
+        if !is_wildcard && mid != machine_id {
+            continue;
+        }
+        let cid = resolve_client_id(&a.client_id)
+            .unwrap_or_else(|| a.client_id.trim().to_ascii_lowercase());
+        let tk = a.target_key.as_deref().unwrap_or("").trim().to_owned();
+        let pid = a.project_id.as_deref().unwrap_or("").trim().to_owned();
+        let mut cloned = a.clone();
+        cloned.client_id = cid.clone();
+        cloned.target_key = (!tk.is_empty()).then_some(tk.clone());
+        cloned.project_id = (!pid.is_empty()).then_some(pid.clone());
+
+        let scope_key = match a.scope {
+            SkillScope::Global => "global",
+            SkillScope::DeviceLocal => "device_local",
+            SkillScope::Project => "project",
+        };
+        let key = format!("{}\0{cid}\0{tk}\0{scope_key}\0{pid}", a.skill_id);
+        let replace = match merged.get(&key) {
+            None => true,
+            Some(prev) => {
+                (!prev.specific && !is_wildcard)
+                    || (prev.specific == !is_wildcard
+                        && a.updated_at_ms.unwrap_or(0) >= prev.assignment.updated_at_ms.unwrap_or(0))
+            }
+        };
+        if replace {
+            merged.insert(
+                key,
+                Keyed {
+                    assignment: cloned,
+                    specific: !is_wildcard,
+                },
+            );
+        }
+    }
+    merged.into_values().map(|k| k.assignment).collect()
+}
+
+fn match_assignment_targets(
+    a: &SkillAssignment,
+    all: &[SkillTargetRoot],
+    settings: &SkillSettings,
+    client_env: &SkillEnv,
+) -> Vec<SkillTargetRoot> {
+    if a.client_id == "universal" {
+        if !settings.sync_universal_global_dir || a.scope == SkillScope::Project {
+            return Vec::new();
+        }
+        return all
+            .iter()
+            .find(|t| {
+                t.universal
+                    && t.scope == TargetScope::Global
+                    && t.origin == SkillClientEnv::Native
+            })
+            .cloned()
+            .into_iter()
+            .collect();
+    }
+
+    let want_tk = a.target_key.as_deref().unwrap_or("").trim();
+
+    // 通用共享目录合并优化：当开启 sync_universal_global_dir 且代理读取 ~/.agents/skills 且非强制 copy 时，
+    // 合并投影至单份 ~/.agents/skills/<slug> 并按各代理 ref_id 记账，避免多处重复软链。
+    if a.scope != SkillScope::Project && want_tk.is_empty() && settings.sync_universal_global_dir {
+        if let Some(spec) = lookup_spec(client_env, &a.client_id) {
+            if spec.reads_universal_global && spec.default_deploy_mode != SkillDeployMode::Copy {
+                if let Some(uni) = all.iter().find(|t| {
+                    t.client_id == a.client_id
+                        && t.universal
+                        && t.scope == TargetScope::Global
+                        && t.origin == SkillClientEnv::Native
+                }) {
+                    return vec![uni.clone()];
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for t in all {
+        if t.client_id != a.client_id {
+            continue;
+        }
+        if a.scope == SkillScope::Project {
+            if t.scope != TargetScope::Project || t.project_id != a.project_id {
+                continue;
+            }
+            if !want_tk.is_empty() {
+                if skill_target_key(t) == want_tk {
+                    out.push(t.clone());
+                }
+            } else if t.primary {
+                out.push(t.clone());
+            }
+            continue;
+        }
+
+        if t.scope != TargetScope::Global {
+            continue;
+        }
+        let tk = skill_target_key(t);
+        if !want_tk.is_empty() {
+            if tk == want_tk {
+                out.push(t.clone());
+            }
+            continue;
+        }
+        if t.primary && matches!(t.origin, SkillClientEnv::Native | SkillClientEnv::Custom) {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+fn managed_clients_for_machine(
+    envelope: &SkillConfigSyncEnvelope,
+    machine_id: &str,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut add_list = |list: &[String]| {
+        for raw in list {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cid = resolve_client_id(trimmed).unwrap_or_else(|| trimmed.to_ascii_lowercase());
+            out.insert(cid);
+        }
+    };
+    if let Some(list) = envelope.settings.managed_clients.get(machine_id.trim()) {
+        add_list(list);
+    }
+    if let Some(list) = envelope.settings.managed_clients.get("*") {
+        add_list(list);
+    }
+    out
+}
+
+fn is_client_managed(
+    client_id: &str,
+    managed_set: &HashSet<String>,
+    settings: &SkillSettings,
+) -> bool {
+    let trimmed = client_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("universal") {
+        return settings.sync_universal_global_dir;
+    }
+    let cid = resolve_client_id(trimmed).unwrap_or_else(|| trimmed.to_ascii_lowercase());
+    managed_set.contains(&cid)
+}
+
+fn collect_relevant_peer_clients(
+    targets: &[SkillTargetRoot],
+    managed_set: &HashSet<String>,
+) -> HashSet<String> {
+    let mut out = managed_set.clone();
+    for t in targets {
+        if t.installed {
+            out.insert(t.client_id.clone());
+        }
+    }
+    out
+}
+
+fn filter_peer_clients(
+    peers: &[String],
+    self_client_id: &str,
+    relevant: &HashSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for p in peers {
+        if p.is_empty() || p == self_client_id || !seen.insert(p.as_str()) {
+            continue;
+        }
+        if !relevant.is_empty() && !relevant.contains(p.as_str()) {
+            continue;
+        }
+        out.push(p.clone());
+    }
+    out.sort();
+    out
+}
+
+fn resolve_effective_deploy_mode(
+    spec: &SkillClientSpec,
+    tgt: &SkillTargetRoot,
+    rec: &SkillRecord,
+    a: &SkillAssignment,
+    settings: &SkillSettings,
+) -> SkillDeployMode {
+    if tgt.cross_boundary {
+        return SkillDeployMode::Copy;
+    }
+    let override_mode = a
+        .deploy_mode
+        .filter(|&m| m != SkillDeployMode::Auto && m != SkillDeployMode::External)
+        .or_else(|| {
+            rec.deploy_mode
+                .filter(|&m| m != SkillDeployMode::Auto && m != SkillDeployMode::External)
+        })
+        .or_else(|| {
+            settings
+                .agent_deploy_modes
+                .get(&tgt.client_id)
+                .copied()
+                .filter(|&m| m != SkillDeployMode::Auto && m != SkillDeployMode::External)
+        });
+    let eff = effective_deploy_mode(spec, tgt.scope, tgt.cross_boundary, override_mode);
+    if eff == SkillDeployMode::Auto
+        && settings.default_deploy_mode != SkillDeployMode::Auto
+        && settings.default_deploy_mode != SkillDeployMode::External
+    {
+        return settings.default_deploy_mode;
+    }
+    eff
+}
+
+pub fn skill_target_key(t: &SkillTargetRoot) -> String {
+    match t.origin {
+        SkillClientEnv::Orca => format!("orca:{}", t.account_id.as_deref().unwrap_or("")),
+        SkillClientEnv::Wsl => {
+            let base = format!(
+                "wsl:{}/{}",
+                t.wsl_distro.as_deref().unwrap_or(""),
+                t.wsl_user.as_deref().unwrap_or("")
+            );
+            if let Some(ref acct) = t.account_id {
+                if !acct.is_empty() {
+                    return format!("{base}:orca:{acct}");
+                }
+            }
+            if t.universal && !t.primary {
+                format!("{base}:universal")
+            } else {
+                base
+            }
+        }
+        SkillClientEnv::Project => {
+            let pid = t.project_id.as_deref().unwrap_or("");
+            if t.universal && !t.primary {
+                format!("project:{pid}:universal")
+            } else {
+                format!("project:{pid}")
+            }
+        }
+        SkillClientEnv::Native | SkillClientEnv::Custom => {
+            if t.primary {
+                String::new()
+            } else if t.universal {
+                "universal".to_owned()
+            } else {
+                format!("variant:{}", sanitize_key_segment(&t.label))
+            }
+        }
+    }
+}
+
+pub fn skill_target_ref_id(t: &SkillTargetRoot) -> String {
+    let tk = skill_target_key(t);
+    if tk.is_empty() {
+        t.client_id.clone()
+    } else {
+        format!("{}:{tk}", t.client_id)
+    }
+}
+
+fn split_skill_ref_id(ref_id: &str) -> (String, String) {
+    match ref_id.split_once(':') {
+        Some((cid, tk)) => (cid.to_owned(), tk.to_owned()),
+        None => (ref_id.to_owned(), String::new()),
+    }
+}
+
+fn sanitize_key_segment(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+fn target_account_label(t: &SkillTargetRoot) -> Option<String> {
+    match t.origin {
+        SkillClientEnv::Orca => t.account_id.clone(),
+        SkillClientEnv::Wsl => {
+            let d = t.wsl_distro.as_deref().unwrap_or("");
+            let u = t.wsl_user.as_deref().unwrap_or("");
+            match t.account_id.as_deref().filter(|s| !s.is_empty()) {
+                Some(acct) => Some(format!("{d}/{u} ({acct})")),
+                None => Some(format!("{d}/{u}")),
+            }
+        }
+        SkillClientEnv::Project => t.project_id.clone(),
+        SkillClientEnv::Native | SkillClientEnv::Custom => {
+            if !t.primary && !t.label.is_empty() && t.label != t.display_name {
+                Some(t.label.clone())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn skill_slug_from_discovered_name(name: &str) -> String {
+    let norm = name.trim().replace('\\', "/");
+    let trimmed = norm.trim_matches('/');
+    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let slug = slugify_skill_name(base);
+    if !slug.is_empty() {
+        slug
+    } else {
+        "skill".to_owned()
+    }
+}
+
+fn make_stable_candidate_id(client_id: &str, target_key: &str, source_path: &str) -> String {
+    let hash = sha256_hex(format!("{client_id}\0{target_key}\0{source_path}").as_bytes());
+    let short = hash.get(..16).unwrap_or(&hash);
+    format!("cand_{short}")
+}

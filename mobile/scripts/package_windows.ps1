@@ -1,4 +1,4 @@
-# Build Flutter Windows release and optionally package with Inno Setup.
+﻿# Build Flutter Windows release and optionally package with Inno Setup.
 # Run on Windows with Flutter in PATH.
 # Output:
 #   build\windows\x64\runner\Release\          — app folder
@@ -6,7 +6,8 @@
 
 param(
   [string]$InnoScript = "$PSScriptRoot\qingya_windows.iss",
-  [string]$OutDir = "$PSScriptRoot\..\..\dist\flutter"
+  [string]$OutDir = "$PSScriptRoot\..\..\dist\flutter",
+  [string]$BundledBinary = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +26,31 @@ flutter build windows --release
 $releaseDir = "build\windows\x64\runner\Release"
 if (-not (Test-Path $releaseDir)) {
   throw "Release dir not found: $releaseDir"
+}
+
+# 将单二进制后端 qingya.exe 放入 Release\bin\qingya.exe（避免与 GUI 主程序 Release\qingya.exe 同名冲突）
+$binaryCandidates = @()
+if ($BundledBinary -and $BundledBinary.Trim().Length -gt 0) {
+  $binaryCandidates += $BundledBinary
+}
+$binaryCandidates += @(
+  "$PSScriptRoot\..\..\dist\qingya-windows-amd64.exe",
+  "$PSScriptRoot\..\..\backend\target\release\qingya.exe"
+)
+$stagedBin = $null
+foreach ($cand in $binaryCandidates) {
+  if (Test-Path $cand) {
+    $binDir = Join-Path $releaseDir "bin"
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    $dest = Join-Path $binDir "qingya.exe"
+    Copy-Item -Force $cand $dest
+    $stagedBin = $dest
+    Write-Host "Staged bundled backend binary: $cand -> $dest"
+    break
+  }
+}
+if ($null -eq $stagedBin) {
+  Write-Warning "Bundled qingya.exe not found (checked dist\qingya-windows-amd64.exe and backend\target\release\qingya.exe); local/bundled monitor mode will require qingya.exe in bin\."
 }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

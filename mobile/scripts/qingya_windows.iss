@@ -52,7 +52,7 @@ procedure KillRunningQingyaProcesses;
 var
   ResultCode: Integer;
 begin
-  // 安装或卸载前主动结束托盘常驻主程序与内置采集端，避免文件锁阻塞覆盖写入。
+  // 安装或卸载前主动结束托盘常驻主程序（qingya.exe）、内置单二进制子进程（bin\qingya.exe）与旧版独立采集端，避免文件锁阻塞覆盖写入。
   // 故意不加 /T，避免在父进程尚未完全退出时误伤由其启动的安装程序自身。
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM agent-status-monitor.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

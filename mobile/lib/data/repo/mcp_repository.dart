@@ -3784,6 +3784,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }
 
   String _friendlyError(Object e) {
+    if (e is RestException) return e.toString();
     final raw = '$e';
     if (raw.contains('SocketException') || raw.contains('Failed host lookup')) {
       return _conn.isLocalMode

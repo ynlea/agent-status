@@ -1,0 +1,33 @@
+[package]
+name = "store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
+chrono.workspace = true
+core-types.workspace = true
+foldhash.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sys.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

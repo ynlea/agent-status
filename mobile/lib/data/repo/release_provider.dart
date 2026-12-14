@@ -196,17 +196,17 @@ final latestReleaseProvider = FutureProvider<ReleaseInfo?>((ref) async {
       publishedAt: DateTime.now().subtract(const Duration(days: 1)),
       assets: const [
         ReleaseAssetInfo(
-          name: 'agent-status-monitor-linux-amd64',
+          name: 'qingya-linux-amd64',
           os: 'linux',
           arch: 'amd64',
-          proxyPath: '/api/v1/releases/download?version=v0.5.0&os=linux&arch=amd64',
+          proxyPath: '/api/v2/releases/download?version=v0.5.0&os=linux&arch=amd64',
         ),
         ReleaseAssetInfo(
-          name: 'agent-status-monitor-windows-amd64.exe',
+          name: 'qingya-windows-amd64.exe',
           os: 'windows',
           arch: 'amd64',
           proxyPath:
-              '/api/v1/releases/download?version=v0.5.0&os=windows&arch=amd64',
+              '/api/v2/releases/download?version=v0.5.0&os=windows&arch=amd64',
         ),
       ],
     );

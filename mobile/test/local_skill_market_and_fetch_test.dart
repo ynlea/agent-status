@@ -406,7 +406,7 @@ void main() {
     test('searchMarkets uses local results first without hitting server, and falls back to server when local fails', () async {
       var serverDiscoverCalls = 0;
       final mockHttp = MockClient((req) async {
-        if (req.url.path == '/api/v1/skills/discover') {
+        if (req.url.path == '/api/v2/skills/discover') {
           serverDiscoverCalls++;
           return http.Response(
             jsonEncode({
@@ -494,7 +494,7 @@ void main() {
       var uploadCalls = 0;
       var serverFetchCalls = 0;
       final mockHttp = MockClient((req) async {
-        if (req.url.path == '/api/v1/skills/bundles' && req.method == 'POST') {
+        if (req.url.path == '/api/v2/skills/bundles' && req.method == 'POST') {
           uploadCalls++;
           return http.Response(
             jsonEncode({
@@ -518,7 +518,7 @@ void main() {
             headers: const {'content-type': 'application/json; charset=utf-8'},
           );
         }
-        if (req.url.path == '/api/v1/skills/fetch' && req.method == 'POST') {
+        if (req.url.path == '/api/v2/skills/fetch' && req.method == 'POST') {
           serverFetchCalls++;
           return http.Response(
             jsonEncode({
@@ -534,7 +534,7 @@ void main() {
         return http.Response('{}', 404);
       });
 
-      // 1. 本机拉取成功 -> 上传 /api/v1/skills/bundles，不调用 /api/v1/skills/fetch
+      // 1. 本机拉取成功 -> 上传 /api/v2/skills/bundles，不调用 /api/v2/skills/fetch
       final c1 = await _makeOnlineContainer(
         httpClient: mockHttp,
         mockLocalFetch: (req) async => LocalSkillFetchOutcome(
@@ -572,7 +572,7 @@ void main() {
       expect(preview.origin.marketName, kSkillMarketSkillsSh);
       expect(preview.origin.marketSlug, 'qu-ai-wei');
 
-      // 2. 本机网络/git 失败（fallbackToServer=true）-> 自动回退 /api/v1/skills/fetch
+      // 2. 本机网络/git 失败（fallbackToServer=true）-> 自动回退 /api/v2/skills/fetch
       final c2 = await _makeOnlineContainer(
         httpClient: mockHttp,
         mockLocalFetch: (_) async => throw const LocalSkillFetchException(

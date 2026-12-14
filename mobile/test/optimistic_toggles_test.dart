@@ -476,7 +476,7 @@ void main() {
 
       await batchFuture;
       expect(requests.length, 1);
-      expect(requests.first.url.path, '/api/v1/mcp/agents/visibility/batch');
+      expect(requests.first.url.path, '/api/v2/mcp/agents/visibility/batch');
       expect(repo.state.config!.version, 8);
 
       // 模拟再次批量开启失败 -> 精确回滚到关闭态。
@@ -519,7 +519,7 @@ void main() {
             return http.Response('{"error":"server error"}', 500);
           }
           expect(req.method, 'POST');
-          expect(req.url.path, '/api/v1/mcp/agents/visibility/batch');
+          expect(req.url.path, '/api/v2/mcp/agents/visibility/batch');
           final body = jsonDecode(req.body) as Map<String, dynamic>;
           final clientId = body['client_id'] as String;
           final items = (body['items'] as List).cast<Map<String, dynamic>>();
@@ -693,11 +693,11 @@ void main() {
         baseUrl: _kTestLiveConn.baseUrl,
         apiKey: _kTestLiveConn.apiKey,
         httpClient: MockClient((req) async {
-          if (req.url.path == '/api/v1/skills/s-a') {
+          if (req.url.path == '/api/v2/skills/s-a') {
             await gateA.future;
             return http.Response('{"error":"db locked"}', 500);
           }
-          if (req.url.path == '/api/v1/skills/s-b') {
+          if (req.url.path == '/api/v2/skills/s-b') {
             return http.Response(
               jsonEncode({
                 'ok': true,
@@ -712,7 +712,7 @@ void main() {
               200,
             );
           }
-          if (req.url.path == '/api/v1/skills/assignments') {
+          if (req.url.path == '/api/v2/skills/assignments') {
             return http.Response(
               jsonEncode({
                 'ok': true,
@@ -805,7 +805,7 @@ void main() {
         apiKey: _kTestLiveConn.apiKey,
         httpClient: MockClient((req) async {
           calls.add('${req.method} ${req.url.path}');
-          if (req.method == 'PUT' && req.url.path == '/api/v1/skills/assignments') {
+          if (req.method == 'PUT' && req.url.path == '/api/v2/skills/assignments') {
             if (failPut) {
               return http.Response('{"error":"boom"}', 500);
             }
@@ -828,7 +828,7 @@ void main() {
             );
           }
           if (req.method == 'POST' &&
-              req.url.path == '/api/v1/skills/assignments/batch') {
+              req.url.path == '/api/v2/skills/assignments/batch') {
             final body = jsonDecode(req.body) as Map<String, dynamic>;
             expect(body['clear_machine_overrides'], isTrue);
             return http.Response(
@@ -841,7 +841,7 @@ void main() {
             );
           }
           if (req.method == 'DELETE' &&
-              req.url.path.startsWith('/api/v1/skills/assignments/')) {
+              req.url.path.startsWith('/api/v2/skills/assignments/')) {
             return http.Response('{"ok":true,"version":12}', 200);
           }
           return http.Response('{"ok":true,"version":13}', 200);
@@ -921,7 +921,7 @@ void main() {
         repo.state.isAssignedEnabled('s1', 'antigravity', machineId: 'laptop-1'),
         isFalse,
       );
-      expect(calls, ['PUT /api/v1/skills/assignments']);
+      expect(calls, ['PUT /api/v2/skills/assignments']);
 
       // 3. 旧版服务端兼容（未返回 overrides_cleared）：批量关停自动补发 DELETE 清理旧单机记录。
       simulateOldServer = true;
@@ -943,8 +943,8 @@ void main() {
       expect(
         calls,
         [
-          'POST /api/v1/skills/assignments/batch',
-          'DELETE /api/v1/skills/assignments/legacy-m1-s2',
+          'POST /api/v2/skills/assignments/batch',
+          'DELETE /api/v2/skills/assignments/legacy-m1-s2',
         ],
       );
     });

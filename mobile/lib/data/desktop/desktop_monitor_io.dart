@@ -11,8 +11,8 @@ import 'desktop_monitor_state.dart';
 
 export 'desktop_monitor_state.dart';
 
-/// 负责在 Windows / Linux 桌面端自动托管内置 agent-status-monitor 进程，
-/// 支持「在线模式监测托管」与「本地模式单进程内置服务端」双态切换与数据隔离，
+/// 负责在 Windows / Linux 桌面端自动托管内置 `qingya` 单二进制子进程，
+/// 支持「在线模式监测托管（`qingya monitor`）」与「本地模式单进程内置服务端（`qingya local`）」双态切换与数据隔离，
 /// 并在首次启用时自动停用旧的独立采集器服务。
 class DesktopMonitorController {
   DesktopMonitorController._() {
@@ -31,7 +31,7 @@ class DesktopMonitorController {
   static final DesktopMonitorController instance = DesktopMonitorController._();
 
   static const String defaultLocalListenAddr = '127.0.0.1:29135';
-  static const String _localDbFileName = 'agent-status-local.db';
+  static const String _localDbFileName = 'qingya-local.db';
   static const String _localReadyFileName = 'local-server.ready.json';
   static const String _localMonitorConfigFileName = 'local-monitor.json';
   static const String _localSecretFileName = 'local-secret.key';
@@ -306,7 +306,7 @@ class DesktopMonitorController {
           localBaseUrl: '',
           localApiKey: '',
           statusLabel: '未找到内置监测端二进制',
-          lastError: '安装包目录中未包含 agent-status-monitor 可执行文件',
+          lastError: '安装包目录中未包含 bin/qingya 可执行文件',
         ),
       );
       return;
@@ -332,9 +332,10 @@ class DesktopMonitorController {
     try {
       final proc = await Process.start(
         binPath,
-        ['-config', cfgPath],
+        buildOnlineMonitorArgs(configPath: cfgPath),
         workingDirectory: File(binPath).parent.path,
         environment: const {
+          'QINGYA_SUPERVISED': '1',
           'AGENT_STATUS_SUPERVISED': '1',
         },
         runInShell: false,
@@ -421,7 +422,7 @@ class DesktopMonitorController {
     }
   }
 
-  /// 本地模式启动流程：完全隔离数据目录、生成稳定本地密钥、拉起 `-local-server` 并轮询就绪文件。
+  /// 本地模式启动流程：完全隔离数据目录、生成稳定本地密钥、拉起 `qingya local` 并轮询就绪文件。
   Future<void> _startOrReloadLocal({
     required String localDir,
     required String signature,
@@ -454,7 +455,7 @@ class DesktopMonitorController {
           localDataDir: localDir,
           localDbPath: defaultDbPath,
           statusLabel: '未找到内置本地服务组件',
-          lastError: '安装包目录中未包含 agent-status-monitor 可执行文件',
+          lastError: '安装包目录中未包含 bin/qingya 可执行文件',
         ),
       );
       return;
@@ -528,6 +529,7 @@ class DesktopMonitorController {
         args,
         workingDirectory: File(binPath).parent.path,
         environment: const {
+          'QINGYA_SUPERVISED': '1',
           'AGENT_STATUS_SUPERVISED': '1',
         },
         runInShell: false,
@@ -1027,22 +1029,31 @@ class DesktopMonitorController {
   }
 
   Future<String?> _resolveBundledBinary() async {
-    final envOverride = Platform.environment['AGENT_STATUS_BUNDLED_MONITOR'];
-    if (envOverride != null && envOverride.trim().isNotEmpty) {
-      final f = File(envOverride.trim());
-      if (await f.exists()) return f.path;
+    final selfPath = File(Platform.resolvedExecutable).absolute.path;
+    for (final envKey in const [
+      'QINGYA_BUNDLED_BINARY',
+      'AGENT_STATUS_BUNDLED_MONITOR',
+    ]) {
+      final envOverride = Platform.environment[envKey];
+      if (envOverride != null && envOverride.trim().isNotEmpty) {
+        final f = File(envOverride.trim());
+        if (await f.exists() && f.absolute.path != selfPath) {
+          return f.path;
+        }
+      }
     }
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     final sep = Platform.pathSeparator;
-    final binName = Platform.isWindows
-        ? 'agent-status-monitor.exe'
-        : 'agent-status-monitor';
+    final binName = Platform.isWindows ? 'qingya.exe' : 'qingya';
+    // 注意：Windows/Linux GUI 主程序本身也名为 qingya[.exe]，内置后端仅位于 bin/ 子目录，严禁匹配到自身可执行文件。
     final candidates = <String>[
       '$exeDir${sep}bin$sep$binName',
-      '$exeDir$sep$binName',
     ];
     for (final p in candidates) {
-      if (await File(p).exists()) return p;
+      final f = File(p);
+      if (f.absolute.path != selfPath && await f.exists()) {
+        return f.path;
+      }
     }
     return null;
   }
@@ -1054,9 +1065,7 @@ class DesktopMonitorController {
   ///    若新版本预检失败则先执行备份回滚。
   Future<String?> _prepareRunnableBinary(String? bundledPath) async {
     final sep = Platform.pathSeparator;
-    final binName = Platform.isWindows
-        ? 'agent-status-monitor.exe'
-        : 'agent-status-monitor';
+    final binName = Platform.isWindows ? 'qingya.exe' : 'qingya';
     final stagedDir = _userMonitorBinDir();
     final stagedPath = '$stagedDir$sep$binName';
     return prepareRunnableBinaryAt(
@@ -1089,7 +1098,7 @@ class DesktopMonitorController {
         // 新版本待验证期间绝不用安装包内置旧版覆盖，直接启动以完成上线确认。
         return stagedPath;
       }
-      // 预检失败（缺失或 -version 异常）时优先回滚备份，而不是被安装包旧版静默覆盖。
+      // 预检失败（缺失或 --version 异常）时优先回滚备份，而不是被安装包旧版静默覆盖。
       final rolledBack = await doRollback(
         stagedPath,
         '新版本预检失败，已自动回滚旧版',
@@ -1284,7 +1293,7 @@ class DesktopMonitorController {
       } catch (_) {}
     }
 
-    // server_url 留空，由 Go 端 `-local-server` 绑定回环监听端口后在内存中回填。
+    // server_url 留空，由 `qingya local` 绑定回环监听端口后在内存中回填。
     doc['server_url'] = '';
     doc['key'] = localSecret.trim();
     if ((doc['machine_name'] ?? '').toString().trim().isEmpty) {
@@ -1320,7 +1329,19 @@ class DesktopMonitorController {
     );
   }
 
-  /// 构造本地模式单进程命令行参数（与 Go `cmd/monitor` 约定严格一致）。
+  /// 构造在线模式常驻采集端命令行参数（与 Rust `qingya monitor` clap 子命令一致）。
+  @visibleForTesting
+  static List<String> buildOnlineMonitorArgs({
+    required String configPath,
+  }) {
+    return <String>[
+      'monitor',
+      '--config',
+      configPath,
+    ];
+  }
+
+  /// 构造本地模式单进程命令行参数（与 Rust `qingya local` clap 子命令一致）。
   @visibleForTesting
   static List<String> buildLocalServerArgs({
     required String dbPath,
@@ -1329,14 +1350,14 @@ class DesktopMonitorController {
     String listenAddr = defaultLocalListenAddr,
   }) {
     return <String>[
-      '-local-server',
-      '-local-addr',
+      'local',
+      '--addr',
       listenAddr,
-      '-local-db',
+      '--db',
       dbPath,
-      '-local-ready-file',
+      '--ready-file',
       readyFilePath,
-      '-config',
+      '--config',
       configPath,
     ];
   }
@@ -1371,6 +1392,11 @@ class DesktopMonitorController {
           host == '127.0.0.1' || host == 'localhost' || host == '::1';
       if (!isLoopback) return null;
 
+      final rawStartedAtMs = map['started_at_ms'];
+      final startedAtMs = rawStartedAtMs is num
+          ? rawStartedAtMs.toInt()
+          : (int.tryParse('$rawStartedAtMs') ?? 0);
+
       return LocalServerReadyInfo(
         pid: pid,
         baseUrl: baseUrl,
@@ -1379,6 +1405,7 @@ class DesktopMonitorController {
         machineId: '${map['machine_id'] ?? ''}'.trim(),
         version: '${map['version'] ?? ''}'.trim(),
         startedAt: '${map['started_at'] ?? ''}'.trim(),
+        startedAtMs: startedAtMs,
       );
     } catch (_) {
       return null;
@@ -1425,8 +1452,8 @@ class DesktopMonitorController {
       // 存在待验证升级事务时禁止用安装包内置版本覆盖。
       return false;
     }
-    final bundledVer = await probe(bundledPath);
-    final stagedVer = await probe(stagedPath);
+    final bundledVer = parseProbedVersionOutput(await probe(bundledPath));
+    final stagedVer = parseProbedVersionOutput(await probe(stagedPath));
     final semverRe = RegExp(r'^\d+(\.\d+)*$');
     final bNorm = AppUpdateService.normalizeVersion(bundledVer);
     final sNorm = AppUpdateService.normalizeVersion(stagedVer);
@@ -1451,6 +1478,22 @@ class DesktopMonitorController {
     }
   }
 
+  /// 解析 `qingya --version` 输出（`clap` 格式如 `qingya 2.0.0`，兼容裸版本号 `2.0.0` / `v2.0.0`）。
+  @visibleForTesting
+  static String parseProbedVersionOutput(String raw) {
+    final firstLine = raw
+        .split(RegExp(r'\r?\n'))
+        .map((line) => line.trim())
+        .firstWhere((line) => line.isNotEmpty, orElse: () => '');
+    if (firstLine.isEmpty) return '';
+    final parts = firstLine.split(RegExp(r'\s+'));
+    if (parts.length >= 2 &&
+        parts.first.toLowerCase().startsWith('qingya')) {
+      return parts.sublist(1).join(' ').trim();
+    }
+    return firstLine;
+  }
+
   Future<String> _probeBinaryVersion(String path) =>
       _probeBinaryVersionStatic(path);
 
@@ -1458,11 +1501,11 @@ class DesktopMonitorController {
     try {
       final res = await Process.run(
         path,
-        const ['-version'],
+        const ['--version'],
         runInShell: false,
       ).timeout(const Duration(seconds: 3));
       if (res.exitCode != 0) return '';
-      return '${res.stdout}'.trim();
+      return parseProbedVersionOutput('${res.stdout}');
     } catch (_) {
       return '';
     }

@@ -55,6 +55,7 @@ class Machine {
     required this.machineName,
     required this.platform,
     required this.online,
+    this.nameLocked = false,
     this.lastSeenAt,
     this.version = '',
     this.arch = '',
@@ -66,8 +67,9 @@ class Machine {
   final String machineName;
   final String platform;
   final bool online;
+  final bool nameLocked;
   final DateTime? lastSeenAt;
-  /// 监测端二进制版本（如 v0.1.4），服务端从上报里带回
+  /// 监测端二进制版本（如 v2.0.0），服务端从上报里带回
   final String version;
   /// 监测端运行架构（如 amd64 / arm64）
   final String arch;
@@ -83,7 +85,8 @@ class Machine {
       machineName: '${json['machine_name'] ?? json['machine_id'] ?? ''}',
       platform: '${json['platform'] ?? ''}',
       online: json['online'] == true,
-      lastSeenAt: _parseTime(json['last_seen_at']),
+      nameLocked: json['name_locked'] == true,
+      lastSeenAt: _parseTime(json['last_seen_at_ms'] ?? json['last_seen_at']),
       version: '${json['version'] ?? ''}'.trim(),
       arch: '${json['arch'] ?? ''}'.trim().toLowerCase(),
       binarySha256: '${json['binary_sha256'] ?? ''}'.trim().toLowerCase(),
@@ -95,6 +98,7 @@ class Machine {
 
   Machine copyWith({
     bool? online,
+    bool? nameLocked,
     String? version,
     String? arch,
     String? binarySha256,
@@ -107,6 +111,7 @@ class Machine {
         machineName: machineName ?? this.machineName,
         platform: platform,
         online: online ?? this.online,
+        nameLocked: nameLocked ?? this.nameLocked,
         lastSeenAt: lastSeenAt,
         version: version ?? this.version,
         arch: arch ?? this.arch,
@@ -194,8 +199,8 @@ class Session {
       message: '${json['message'] ?? ''}',
       confidence: '${json['confidence'] ?? ''}'.trim(),
       attentionReason: '${json['attention_reason'] ?? ''}'.trim(),
-      updatedAt: _parseTime(json['updated_at']),
-      startedAt: _parseTime(json['started_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
+      startedAt: _parseTime(json['started_at_ms'] ?? json['started_at']),
       realUsage: json.containsKey('real_usage') ? _asInt(json['real_usage']) : null,
       machineName:
           json['machine_name'] == null ? null : '${json['machine_name']}',
@@ -614,7 +619,23 @@ class AppSettings {
 
 DateTime? _parseTime(dynamic v) {
   if (v == null) return null;
-  return DateTime.tryParse('$v');
+  if (v is DateTime) return v;
+  if (v is num) {
+    final n = v.toInt();
+    if (n <= 0) return null;
+    // 大于 1e12 视为 UTC 毫秒时间戳，否则按秒换算并过滤 1972 年以前的哨兵零值。
+    final ms = n > 1000000000000 ? n : (n > 63072000 ? n * 1000 : 0);
+    if (ms <= 63072000000) return null;
+    return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
+  }
+  final s = '$v'.trim();
+  if (s.isEmpty || s.startsWith('0001-01-01')) return null;
+  final numeric = int.tryParse(s);
+  if (numeric != null && numeric > 63072000) {
+    final ms = numeric > 1000000000000 ? numeric : numeric * 1000;
+    return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
+  }
+  return DateTime.tryParse(s);
 }
 
 class UsageMetrics {
@@ -623,6 +644,7 @@ class UsageMetrics {
     this.outputTokens = 0,
     this.reasoningTokens = 0,
     this.cacheWriteTokens = 0,
+    this.cacheWrite1hTokens = 0,
     this.cacheHitTokens = 0,
     this.realUsage = 0,
     this.cacheHitRate,
@@ -645,6 +667,7 @@ class UsageMetrics {
   final int outputTokens;
   final int reasoningTokens;
   final int cacheWriteTokens;
+  final int cacheWrite1hTokens;
   final int cacheHitTokens;
   final int realUsage;
   final double? cacheHitRate;
@@ -685,7 +708,9 @@ class UsageMetrics {
       outputTokens: _asInt(json['output_tokens']),
       reasoningTokens: _asInt(json['reasoning_tokens']),
       cacheWriteTokens: _asInt(json['cache_write_tokens']),
-      cacheHitTokens: _asInt(json['cache_hit_tokens']),
+      cacheWrite1hTokens: _asInt(json['cache_write_1h_tokens']),
+      cacheHitTokens:
+          _asInt(json['cache_read_tokens'] ?? json['cache_hit_tokens']),
       realUsage: _asInt(json['real_usage']),
       cacheHitRate: _asDouble(json['cache_hit_rate']),
       estimatedCostUsd: _asDouble(json['estimated_cost_usd']),
@@ -710,17 +735,23 @@ class UsageSummary {
     required this.from,
     required this.to,
     required this.metrics,
+    this.previousMetrics,
   });
 
   final DateTime? from;
   final DateTime? to;
   final UsageMetrics metrics;
+  final UsageMetrics? previousMetrics;
 
   factory UsageSummary.fromJson(Map<String, dynamic> json) {
+    final prevRaw = json['previous_metrics'];
     return UsageSummary(
-      from: _parseTime(json['from']),
-      to: _parseTime(json['to']),
+      from: _parseTime(json['from_ms'] ?? json['from']),
+      to: _parseTime(json['to_ms'] ?? json['to']),
       metrics: UsageMetrics.fromJson(json),
+      previousMetrics: prevRaw is Map
+          ? UsageMetrics.fromJson(prevRaw.cast<String, dynamic>())
+          : null,
     );
   }
 }
@@ -771,8 +802,8 @@ class UsageSessionMeta {
       title: '${json['title'] ?? ''}',
       cwd: '${json['cwd'] ?? ''}',
       models: models,
-      firstAt: _parseTime(json['first_at']),
-      lastAt: _parseTime(json['last_at']),
+      firstAt: _parseTime(json['first_at_ms'] ?? json['first_at']),
+      lastAt: _parseTime(json['last_at_ms'] ?? json['last_at']),
       durationSec: _asInt(json['duration_sec']),
       turnCount: _asInt(json['turn_count']),
       subagentCount: _asInt(json['subagent_count']),
@@ -788,8 +819,8 @@ class UsageSessionMeta {
         if (title.isNotEmpty) 'title': title,
         if (cwd.isNotEmpty) 'cwd': cwd,
         if (models.isNotEmpty) 'models': models,
-        if (firstAt != null) 'first_at': firstAt!.toIso8601String(),
-        if (lastAt != null) 'last_at': lastAt!.toIso8601String(),
+        if (firstAt != null) 'first_at_ms': firstAt!.toUtc().millisecondsSinceEpoch,
+        if (lastAt != null) 'last_at_ms': lastAt!.toUtc().millisecondsSinceEpoch,
         if (durationSec > 0) 'duration_sec': durationSec,
         if (turnCount > 0) 'turn_count': turnCount,
         if (subagentCount > 0) 'subagent_count': subagentCount,
@@ -836,10 +867,257 @@ class UsageBreakdown {
     final list =
         (json['groups'] as List? ?? const []).cast<Map<String, dynamic>>();
     return UsageBreakdown(
-      from: _parseTime(json['from']),
-      to: _parseTime(json['to']),
+      from: _parseTime(json['from_ms'] ?? json['from']),
+      to: _parseTime(json['to_ms'] ?? json['to']),
       groupBy: '${json['group_by'] ?? 'model'}',
       groups: list.map(UsageBreakdownGroup.fromJson).toList(),
+    );
+  }
+}
+
+/// 多周期趋势序列点（GET /api/v2/usage/trends）。
+class UsageTrendBucket {
+  const UsageTrendBucket({
+    required this.bucket,
+    this.bucketStart,
+    this.dimensionKey = '',
+    this.metrics = const UsageMetrics(),
+  });
+
+  final String bucket;
+  final DateTime? bucketStart;
+  final String dimensionKey;
+  final UsageMetrics metrics;
+
+  factory UsageTrendBucket.fromJson(Map<String, dynamic> json) {
+    return UsageTrendBucket(
+      bucket: '${json['bucket'] ?? ''}',
+      bucketStart: _parseTime(json['bucket_start_ms'] ?? json['bucket_start']),
+      dimensionKey: '${json['dimension_key'] ?? ''}',
+      metrics: UsageMetrics.fromJson(json),
+    );
+  }
+}
+
+/// 多周期趋势响应（GET /api/v2/usage/trends）。
+class UsageTrendsData {
+  const UsageTrendsData({
+    this.period = 'days7',
+    this.from,
+    this.to,
+    this.groupBy = 'day',
+    this.series = const [],
+    this.previousSeries = const [],
+  });
+
+  final String period;
+  final DateTime? from;
+  final DateTime? to;
+  final String groupBy;
+  final List<UsageTrendBucket> series;
+  final List<UsageTrendBucket> previousSeries;
+
+  factory UsageTrendsData.fromJson(Map<String, dynamic> json) {
+    return UsageTrendsData(
+      period: '${json['period'] ?? 'days7'}',
+      from: _parseTime(json['from_ms'] ?? json['from']),
+      to: _parseTime(json['to_ms'] ?? json['to']),
+      groupBy: '${json['group_by'] ?? 'day'}',
+      series: (json['series'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => UsageTrendBucket.fromJson(e.cast<String, dynamic>()))
+          .toList(),
+      previousSeries: (json['previous_series'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => UsageTrendBucket.fromJson(e.cast<String, dynamic>()))
+          .toList(),
+    );
+  }
+}
+
+/// 24 周热力图单日单元格（GET /api/v2/usage/heatmap）。
+class UsageHeatmapCell {
+  const UsageHeatmapCell({
+    required this.date,
+    this.dayStart,
+    this.weekday = 0,
+    this.weekIndex = 0,
+    this.realUsage = 0,
+    this.estimatedCostUsd,
+    this.eventCount = 0,
+    this.intensityLevel = 0,
+  });
+
+  final String date;
+  final DateTime? dayStart;
+  final int weekday;
+  final int weekIndex;
+  final int realUsage;
+  final double? estimatedCostUsd;
+  final int eventCount;
+  final int intensityLevel;
+
+  factory UsageHeatmapCell.fromJson(Map<String, dynamic> json) {
+    return UsageHeatmapCell(
+      date: '${json['date'] ?? ''}',
+      dayStart: _parseTime(json['day_start_ms'] ?? json['day_start']),
+      weekday: _asInt(json['weekday']),
+      weekIndex: _asInt(json['week_index']),
+      realUsage: _asInt(json['real_usage']),
+      estimatedCostUsd: _asDouble(json['estimated_cost_usd']),
+      eventCount: _asInt(json['event_count']),
+      intensityLevel: _asInt(json['intensity_level']),
+    );
+  }
+}
+
+/// 24 周活动热力图响应（GET /api/v2/usage/heatmap）。
+class UsageHeatmapData {
+  const UsageHeatmapData({
+    this.from,
+    this.to,
+    this.weeks = 24,
+    this.activeDays = 0,
+    this.maxDailyUsage = 0,
+    this.cells = const [],
+  });
+
+  final DateTime? from;
+  final DateTime? to;
+  final int weeks;
+  final int activeDays;
+  final int maxDailyUsage;
+  final List<UsageHeatmapCell> cells;
+
+  factory UsageHeatmapData.fromJson(Map<String, dynamic> json) {
+    return UsageHeatmapData(
+      from: _parseTime(json['from_ms'] ?? json['from']),
+      to: _parseTime(json['to_ms'] ?? json['to']),
+      weeks: _asInt(json['weeks']),
+      activeDays: _asInt(json['active_days']),
+      maxDailyUsage: _asInt(json['max_daily_usage']),
+      cells: (json['cells'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => UsageHeatmapCell.fromJson(e.cast<String, dynamic>()))
+          .toList(),
+    );
+  }
+}
+
+/// 7x24 作息节律矩阵单元格（GET /api/v2/usage/rhythm）。
+class UsageRhythmCell {
+  const UsageRhythmCell({
+    this.weekday = 0,
+    this.hour = 0,
+    this.realUsage = 0,
+    this.estimatedCostUsd,
+    this.eventCount = 0,
+  });
+
+  final int weekday;
+  final int hour;
+  final int realUsage;
+  final double? estimatedCostUsd;
+  final int eventCount;
+
+  factory UsageRhythmCell.fromJson(Map<String, dynamic> json) {
+    return UsageRhythmCell(
+      weekday: _asInt(json['weekday']),
+      hour: _asInt(json['hour']),
+      realUsage: _asInt(json['real_usage']),
+      estimatedCostUsd: _asDouble(json['estimated_cost_usd']),
+      eventCount: _asInt(json['event_count']),
+    );
+  }
+}
+
+/// 7x24 作息节律响应（GET /api/v2/usage/rhythm）。
+class UsageRhythmData {
+  const UsageRhythmData({
+    this.from,
+    this.to,
+    this.peakWeekday,
+    this.peakHour,
+    this.cells = const [],
+  });
+
+  final DateTime? from;
+  final DateTime? to;
+  final int? peakWeekday;
+  final int? peakHour;
+  final List<UsageRhythmCell> cells;
+
+  factory UsageRhythmData.fromJson(Map<String, dynamic> json) {
+    return UsageRhythmData(
+      from: _parseTime(json['from_ms'] ?? json['from']),
+      to: _parseTime(json['to_ms'] ?? json['to']),
+      peakWeekday:
+          json['peak_weekday'] == null ? null : _asInt(json['peak_weekday']),
+      peakHour: json['peak_hour'] == null ? null : _asInt(json['peak_hour']),
+      cells: (json['cells'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => UsageRhythmCell.fromJson(e.cast<String, dynamic>()))
+          .toList(),
+    );
+  }
+}
+
+/// 多维交叉过滤排行榜单项（GET /api/v2/usage/rankings）。
+class UsageRankingItem {
+  const UsageRankingItem({
+    this.rank = 0,
+    required this.key,
+    this.label = '',
+    this.sharePct = 0,
+    this.sessionMeta,
+    this.metrics = const UsageMetrics(),
+  });
+
+  final int rank;
+  final String key;
+  final String label;
+  final double sharePct;
+  final UsageSessionMeta? sessionMeta;
+  final UsageMetrics metrics;
+
+  factory UsageRankingItem.fromJson(Map<String, dynamic> json) {
+    final rawMeta = json['session_meta'];
+    return UsageRankingItem(
+      rank: _asInt(json['rank']),
+      key: '${json['key'] ?? ''}',
+      label: '${json['label'] ?? ''}',
+      sharePct: _asDouble(json['share_pct']) ?? 0,
+      sessionMeta: rawMeta is Map
+          ? UsageSessionMeta.fromJson(rawMeta.cast<String, dynamic>())
+          : null,
+      metrics: UsageMetrics.fromJson(json),
+    );
+  }
+}
+
+/// 多维交叉过滤排行榜响应（GET /api/v2/usage/rankings）。
+class UsageRankingsData {
+  const UsageRankingsData({
+    this.from,
+    this.to,
+    this.dimension = 'model',
+    this.items = const [],
+  });
+
+  final DateTime? from;
+  final DateTime? to;
+  final String dimension;
+  final List<UsageRankingItem> items;
+
+  factory UsageRankingsData.fromJson(Map<String, dynamic> json) {
+    return UsageRankingsData(
+      from: _parseTime(json['from_ms'] ?? json['from']),
+      to: _parseTime(json['to_ms'] ?? json['to']),
+      dimension: '${json['dimension'] ?? 'model'}',
+      items: (json['items'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => UsageRankingItem.fromJson(e.cast<String, dynamic>()))
+          .toList(),
     );
   }
 }
@@ -905,7 +1183,9 @@ class MachineCommand {
     this.resultJson = '',
     this.createdAt,
     this.updatedAt,
+    this.startedAt,
     this.finishedAt,
+    this.leaseUntil,
   });
 
   final String id;
@@ -921,7 +1201,9 @@ class MachineCommand {
   final String resultJson;
   final DateTime? createdAt;
   final DateTime? updatedAt;
+  final DateTime? startedAt;
   final DateTime? finishedAt;
+  final DateTime? leaseUntil;
 
   bool get isTerminal =>
       status == 'succeeded' ||
@@ -1039,14 +1321,16 @@ class MachineCommand {
       targetVersion: targetVer,
       errorMessage: '${json['error_message'] ?? ''}',
       resultJson: '${json['result_json'] ?? ''}',
-      createdAt: _parseTime(json['created_at']),
-      updatedAt: _parseTime(json['updated_at']),
-      finishedAt: _parseTime(json['finished_at']),
+      createdAt: _parseTime(json['created_at_ms'] ?? json['created_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
+      startedAt: _parseTime(json['started_at_ms'] ?? json['started_at']),
+      finishedAt: _parseTime(json['finished_at_ms'] ?? json['finished_at']),
+      leaseUntil: _parseTime(json['lease_until_ms'] ?? json['lease_until']),
     );
   }
 }
 
-/// 后端托管批量升级接口返回结果（POST /api/v1/upgrades/batch）。
+/// 后端托管批量升级接口返回结果（POST /api/v2/upgrades/batch）。
 class BatchUpgradeResult {
   const BatchUpgradeResult({
     this.commands = const [],
@@ -1126,7 +1410,7 @@ class BatchUpgradeResult {
   }
 }
 
-/// 一次性设备配对令牌及复制即用的安装命令（POST /api/v1/pairing-tokens）。
+/// 一次性设备配对令牌及复制即用的安装命令（POST /api/v2/pairing/tokens）。
 class PairingTokenInfo {
   const PairingTokenInfo({
     required this.token,
@@ -1150,7 +1434,7 @@ class PairingTokenInfo {
     return PairingTokenInfo(
       token: '${json['token'] ?? ''}',
       label: '${json['label'] ?? ''}',
-      expiresAt: _parseTime(json['expires_at']),
+      expiresAt: _parseTime(json['expires_at_ms'] ?? json['expires_at']),
       ttlSeconds: _asInt(json['ttl_seconds']),
       serverUrl: '${json['server_url'] ?? ''}',
       linuxCmd: '${json['linux_cmd'] ?? ''}',
@@ -1168,6 +1452,7 @@ class ReleaseAssetInfo {
     this.size = 0,
     this.sha256 = '',
     this.proxyPath = '',
+    this.downloadUrl = '',
   });
 
   final String name;
@@ -1176,6 +1461,7 @@ class ReleaseAssetInfo {
   final int size;
   final String sha256;
   final String proxyPath;
+  final String downloadUrl;
 
   factory ReleaseAssetInfo.fromJson(Map<String, dynamic> json) {
     return ReleaseAssetInfo(
@@ -1185,41 +1471,69 @@ class ReleaseAssetInfo {
       size: _asInt(json['size']),
       sha256: '${json['sha256'] ?? ''}',
       proxyPath: '${json['proxy_path'] ?? ''}',
+      downloadUrl: '${json['download_url'] ?? ''}',
     );
   }
 }
 
-/// 服务端最新监测端版本信息（GET /api/v1/releases/latest）。
+/// 服务端最新监测端版本信息（GET /api/v2/releases/latest）。
 class ReleaseInfo {
   const ReleaseInfo({
     required this.version,
     required this.tag,
     this.publishedAt,
+    this.notes = '',
     this.assets = const [],
+    this.appAssets = const [],
   });
 
   final String version;
   final String tag;
   final DateTime? publishedAt;
+  final String notes;
   final List<ReleaseAssetInfo> assets;
+  final List<ReleaseAssetInfo> appAssets;
 
-  /// 按设备系统与架构匹配对应发行包资产；仅在架构明确匹配或该系统唯一资产时返回。
+  /// 按设备系统与架构匹配对应发行包资产；支持 v2 `qingya-{os}-{arch}[.exe]` 与旧版命名。
   ReleaseAssetInfo? assetFor(String platform, String arch) {
     final normOs = _normalizeAssetOs(platform);
     if (normOs.isEmpty) return null;
     final normArch = _normalizeAssetArch(arch);
     final osMatches = assets
-        .where((a) => _normalizeAssetOs(a.os) == normOs)
+        .where((a) => _effectiveAssetOs(a) == normOs)
         .toList(growable: false);
     if (osMatches.isEmpty) return null;
     if (normArch.isNotEmpty) {
       for (final a in osMatches) {
-        if (_normalizeAssetArch(a.arch) == normArch) return a;
+        if (_effectiveAssetArch(a) == normArch) return a;
       }
       return null;
     }
     if (osMatches.length == 1) return osMatches.first;
     return null;
+  }
+
+  static String _effectiveAssetOs(ReleaseAssetInfo asset) {
+    final explicit = _normalizeAssetOs(asset.os);
+    if (explicit.isNotEmpty) return explicit;
+    final lower = asset.name.trim().toLowerCase();
+    if (lower.contains('windows') || lower.endsWith('.exe')) return 'windows';
+    if (lower.contains('linux')) return 'linux';
+    if (lower.contains('darwin') || lower.contains('macos')) return 'darwin';
+    return '';
+  }
+
+  static String _effectiveAssetArch(ReleaseAssetInfo asset) {
+    final explicit = _normalizeAssetArch(asset.arch);
+    if (explicit.isNotEmpty) return explicit;
+    final lower = asset.name.trim().toLowerCase();
+    if (lower.contains('arm64') || lower.contains('aarch64')) return 'arm64';
+    if (lower.contains('amd64') ||
+        lower.contains('x86_64') ||
+        lower.contains('x64')) {
+      return 'amd64';
+    }
+    return '';
   }
 
   static String _normalizeAssetOs(String raw) {
@@ -1240,11 +1554,15 @@ class ReleaseInfo {
   factory ReleaseInfo.fromJson(Map<String, dynamic> json) {
     final list =
         (json['assets'] as List? ?? const []).cast<Map<String, dynamic>>();
+    final appList =
+        (json['app_assets'] as List? ?? const []).cast<Map<String, dynamic>>();
     return ReleaseInfo(
       version: '${json['version'] ?? ''}',
       tag: '${json['tag'] ?? ''}',
-      publishedAt: _parseTime(json['published_at']),
+      publishedAt: _parseTime(json['published_at_ms'] ?? json['published_at']),
+      notes: '${json['notes'] ?? ''}',
       assets: list.map(ReleaseAssetInfo.fromJson).toList(),
+      appAssets: appList.map(ReleaseAssetInfo.fromJson).toList(),
     );
   }
 }
@@ -1296,7 +1614,7 @@ class MonitorUsageConfig {
   }
 }
 
-/// 状态流转历史记录（GET /api/v1/history）。
+/// 状态流转历史记录（GET /api/v2/history）。
 class HistoryEntry {
   const HistoryEntry({
     required this.machineId,
@@ -1336,7 +1654,7 @@ class HistoryEntry {
   }
 
   factory HistoryEntry.fromJson(Map<String, dynamic> json) {
-    final rawFrom = '${json['from_state'] ?? ''}'.trim();
+    final rawFrom = '${json['from_state'] ?? json['prev_state'] ?? ''}'.trim();
     return HistoryEntry(
       machineId: '${json['machine_id'] ?? ''}',
       machineName: '${json['machine_name'] ?? ''}',
@@ -1344,11 +1662,11 @@ class HistoryEntry {
       sessionId: '${json['session_id'] ?? ''}',
       displayName: '${json['display_name'] ?? ''}',
       fromState: rawFrom.isEmpty ? null : sessionStateFrom(rawFrom),
-      toState: sessionStateFrom('${json['to_state'] ?? ''}'),
+      toState: sessionStateFrom('${json['to_state'] ?? json['state'] ?? ''}'),
       message: '${json['message'] ?? ''}',
       detail: '${json['detail'] ?? ''}',
       durationSec: _asInt(json['duration_sec']),
-      at: _parseTime(json['at']),
+      at: _parseTime(json['at_ms'] ?? json['at']),
     );
   }
 }
@@ -1368,13 +1686,13 @@ class SessionUsagePoint {
   factory SessionUsagePoint.fromJson(Map<String, dynamic> json) {
     return SessionUsagePoint(
       bucket: '${json['bucket'] ?? ''}',
-      at: _parseTime(json['at']),
+      at: _parseTime(json['at_ms'] ?? json['at']),
       metrics: UsageMetrics.fromJson(json),
     );
   }
 }
 
-/// 全量历史会话条目（GET /api/v1/sessions/history）。
+/// 全量历史会话条目（GET /api/v2/sessions/history）。
 class SessionHistoryItem {
   const SessionHistoryItem({
     required this.machineId,
@@ -1422,8 +1740,8 @@ class SessionHistoryItem {
       title: '${json['title'] ?? ''}',
       cwd: '${json['cwd'] ?? ''}',
       models: models,
-      firstAt: _parseTime(json['first_at']),
-      lastAt: _parseTime(json['last_at']),
+      firstAt: _parseTime(json['first_at_ms'] ?? json['first_at']),
+      lastAt: _parseTime(json['last_at_ms'] ?? json['last_at']),
       durationSec: _asInt(json['duration_sec']),
       turnCount: _asInt(json['turn_count']),
       subagentCount: _asInt(json['subagent_count']),
@@ -1432,7 +1750,7 @@ class SessionHistoryItem {
   }
 }
 
-/// 分页历史会话响应（GET /api/v1/sessions/history）。
+/// 分页历史会话响应（GET /api/v2/sessions/history）。
 class SessionHistoryPage {
   const SessionHistoryPage({
     this.items = const [],
@@ -1440,6 +1758,7 @@ class SessionHistoryPage {
     this.limit = 30,
     this.offset = 0,
     this.hasMore = false,
+    this.nextCursor = '',
   });
 
   final List<SessionHistoryItem> items;
@@ -1447,6 +1766,7 @@ class SessionHistoryPage {
   final int limit;
   final int offset;
   final bool hasMore;
+  final String nextCursor;
 
   factory SessionHistoryPage.fromJson(Map<String, dynamic> json) {
     final raw =
@@ -1457,6 +1777,7 @@ class SessionHistoryPage {
       limit: _asInt(json['limit']),
       offset: _asInt(json['offset']),
       hasMore: json['has_more'] == true,
+      nextCursor: '${json['next_cursor'] ?? ''}',
     );
   }
 }
@@ -1492,8 +1813,8 @@ class SessionSubagentUsage {
       sessionId: '${json['session_id'] ?? ''}',
       title: '${json['title'] ?? ''}',
       models: models,
-      firstAt: _parseTime(json['first_at']),
-      lastAt: _parseTime(json['last_at']),
+      firstAt: _parseTime(json['first_at_ms'] ?? json['first_at']),
+      lastAt: _parseTime(json['last_at_ms'] ?? json['last_at']),
       durationSec: _asInt(json['duration_sec']),
       turnCount: _asInt(json['turn_count']),
       metrics: UsageMetrics.fromJson(json),
@@ -1535,11 +1856,12 @@ class SessionContextPoint {
 
   factory SessionContextPoint.fromJson(Map<String, dynamic> json) {
     return SessionContextPoint(
-      at: _parseTime(json['at']),
+      at: _parseTime(json['at_ms'] ?? json['at']),
       model: '${json['model'] ?? ''}',
       contextTokens: _asInt(json['context_tokens']),
       inputTokens: _asInt(json['input_tokens']),
-      cacheHitTokens: _asInt(json['cache_hit_tokens']),
+      cacheHitTokens:
+          _asInt(json['cache_read_tokens'] ?? json['cache_hit_tokens']),
       cacheHitRate: _asDouble(json['cache_hit_rate']),
       promptTier: _asInt(json['prompt_tier']),
       cacheAnomaly: json['cache_anomaly'] == true,
@@ -1644,7 +1966,7 @@ class SessionContextBreakdown {
       contextLimit: _asInt(json['context_limit']),
       requestBudget: _asInt(json['request_budget']),
       source: '${json['source'] ?? 'estimated'}',
-      updatedAt: _parseTime(json['updated_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
       toolResults: _asInt(json['tool_results']),
       assistantReplies: _asInt(json['assistant_replies']),
       subagentNotices: _asInt(json['subagent_notices']),
@@ -1660,7 +1982,7 @@ class SessionContextBreakdown {
   }
 }
 
-/// 单会话用量汇总、元信息、模型与子代理拆解及趋势曲线（GET /api/v1/usage/session）。
+/// 单会话用量汇总、元信息、模型与子代理拆解及趋势曲线（GET /api/v2/usage/session）。
 class SessionUsageData {
   const SessionUsageData({
     required this.machineId,
@@ -1727,7 +2049,7 @@ class SessionUsageData {
   }
 }
 
-/// 单次模型调用明细记录（GET /api/v1/usage/events）。
+/// 单次模型调用明细记录（GET /api/v2/usage/events）。
 class UsageEventItem {
   const UsageEventItem({
     required this.dedupeKey,
@@ -1851,7 +2173,7 @@ class UsageEventItem {
     final outTok = _asInt(json['output_tokens']);
     final reasonTok = _asInt(json['reasoning_tokens']);
     final cwTok = _asInt(json['cache_write_tokens']);
-    final chTok = _asInt(json['cache_hit_tokens']);
+    final chTok = _asInt(json['cache_read_tokens'] ?? json['cache_hit_tokens']);
     final ctxTok = _asInt(json['context_tokens']);
     final effOut = _asInt(json['effective_output']);
     return UsageEventItem(
@@ -1865,7 +2187,7 @@ class UsageEventItem {
       parentSessionId: '${json['parent_session_id'] ?? ''}',
       sessionTitle: '${json['session_title'] ?? ''}',
       cwd: '${json['cwd'] ?? ''}',
-      occurredAt: _parseTime(json['occurred_at']),
+      occurredAt: _parseTime(json['occurred_at_ms'] ?? json['occurred_at']),
       inputTokens: inTok,
       outputTokens: outTok,
       reasoningTokens: reasonTok,
@@ -1892,7 +2214,7 @@ class UsageEventItem {
   }
 }
 
-/// 单次调用明细游标分页响应（GET /api/v1/usage/events）。
+/// 单次调用明细游标分页响应（GET /api/v2/usage/events）。
 class UsageEventsPage {
   const UsageEventsPage({
     this.items = const [],
@@ -2071,6 +2393,60 @@ class MonitorStatusConfig {
   }
 }
 
+/// 15 渠道订阅额度快照与本地诊断 10 态枚举（与 Rust `core_types::quota::QuotaStatus` 一一对齐）。
+enum QuotaStatus {
+  ok,
+  stale,
+  authExpired,
+  rateLimited,
+  unauthenticated,
+  notInstalled,
+  notLoggedIn,
+  disabled,
+  unavailable,
+  error,
+}
+
+QuotaStatus quotaStatusFrom(String? raw) {
+  switch ((raw ?? '').trim().toLowerCase()) {
+    case 'ok':
+      return QuotaStatus.ok;
+    case 'stale':
+      return QuotaStatus.stale;
+    case 'auth_expired':
+      return QuotaStatus.authExpired;
+    case 'rate_limited':
+      return QuotaStatus.rateLimited;
+    case 'unauthenticated':
+      return QuotaStatus.unauthenticated;
+    case 'not_installed':
+      return QuotaStatus.notInstalled;
+    case 'not_logged_in':
+      return QuotaStatus.notLoggedIn;
+    case 'disabled':
+      return QuotaStatus.disabled;
+    case 'unavailable':
+      return QuotaStatus.unavailable;
+    default:
+      return QuotaStatus.error;
+  }
+}
+
+extension QuotaStatusX on QuotaStatus {
+  String get apiValue => switch (this) {
+        QuotaStatus.ok => 'ok',
+        QuotaStatus.stale => 'stale',
+        QuotaStatus.authExpired => 'auth_expired',
+        QuotaStatus.rateLimited => 'rate_limited',
+        QuotaStatus.unauthenticated => 'unauthenticated',
+        QuotaStatus.notInstalled => 'not_installed',
+        QuotaStatus.notLoggedIn => 'not_logged_in',
+        QuotaStatus.disabled => 'disabled',
+        QuotaStatus.unavailable => 'unavailable',
+        QuotaStatus.error => 'error',
+      };
+}
+
 /// 单个订阅限额窗口（5小时/周/月/点数）。
 class QuotaBucket {
   const QuotaBucket({
@@ -2155,7 +2531,7 @@ class QuotaBucket {
       usedValue: _asDouble(json['used_value']),
       limitValue: _asDouble(json['limit_value']),
       unit: '${json['unit'] ?? ''}'.trim(),
-      resetsAt: _parseTime(json['resets_at']),
+      resetsAt: _parseTime(json['resets_at_ms'] ?? json['resets_at']),
       resetText: '${json['reset_text'] ?? ''}'.trim(),
       idle: json['idle'] == true,
     );
@@ -2193,6 +2569,8 @@ class AgentQuotaSnapshot {
   final List<QuotaBucket> buckets;
   final DateTime? capturedAt;
   final DateTime? updatedAt;
+
+  QuotaStatus get quotaStatus => quotaStatusFrom(status);
 
   bool get isHealthy => status == 'ok';
   bool get isAuthExpired => status == 'auth_expired';
@@ -2237,10 +2615,11 @@ class AgentQuotaSnapshot {
       planTier: '${json['plan_tier'] ?? ''}'.trim(),
       source: '${json['source'] ?? ''}'.trim(),
       status: '${json['status'] ?? 'ok'}'.trim().toLowerCase(),
-      errorReason: '${json['error_reason'] ?? ''}'.trim(),
+      errorReason:
+          '${json['error_reason'] ?? json['error_message'] ?? ''}'.trim(),
       buckets: rawBuckets.map(QuotaBucket.fromJson).toList(),
-      capturedAt: _parseTime(json['captured_at']),
-      updatedAt: _parseTime(json['updated_at']),
+      capturedAt: _parseTime(json['captured_at_ms'] ?? json['captured_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 }
@@ -2265,6 +2644,8 @@ class QuotaDiagnostic {
   final String status;
   final String message;
 
+  QuotaStatus get quotaStatus => quotaStatusFrom(status);
+
   factory QuotaDiagnostic.fromJson(Map<String, dynamic> json) {
     return QuotaDiagnostic(
       agent: '${json['agent'] ?? ''}'.trim().toLowerCase(),
@@ -2278,7 +2659,7 @@ class QuotaDiagnostic {
   }
 }
 
-/// GET /api/v1/quotas 响应模型。
+/// GET /api/v2/quotas 响应模型。
 class QuotaListData {
   const QuotaListData({
     this.quotas = const [],
@@ -2372,7 +2753,7 @@ class MergedAgentQuota {
   }
 }
 
-/// 单个订阅限额桶在当前周期内对应的本地监测用量与估算费用（来自 POST /api/v1/quotas/window-usage）。
+/// 单个订阅限额桶在当前周期内对应的本地监测用量与估算费用（来自 POST /api/v2/quotas/window-usage）。
 class QuotaWindowBucketUsage {
   const QuotaWindowBucketUsage({
     required this.bucketId,
@@ -2409,11 +2790,6 @@ class QuotaWindowBucketUsage {
   final bool fallbackMatched;
 
   factory QuotaWindowBucketUsage.fromJson(Map<String, dynamic> json) {
-    DateTime? parseTime(dynamic v) {
-      if (v is! String || v.trim().isEmpty) return null;
-      return DateTime.tryParse(v)?.toLocal();
-    }
-
     int parseInt(dynamic v) {
       if (v is num) return v.toInt();
       if (v is String) return int.tryParse(v.trim()) ?? 0;
@@ -2428,15 +2804,18 @@ class QuotaWindowBucketUsage {
 
     return QuotaWindowBucketUsage(
       bucketId: '${json['bucket_id'] ?? ''}'.trim(),
-      windowStart: parseTime(json['window_start']),
-      windowEnd: parseTime(json['window_end']),
+      windowStart:
+          _parseTime(json['window_start_ms'] ?? json['window_start'])?.toLocal(),
+      windowEnd:
+          _parseTime(json['window_end_ms'] ?? json['window_end'])?.toLocal(),
       supported: json['supported'] == true,
       realUsage: parseInt(json['real_usage']),
       inputTokens: parseInt(json['input_tokens']),
       outputTokens: parseInt(json['output_tokens']),
       reasoningTokens: parseInt(json['reasoning_tokens']),
       cacheWriteTokens: parseInt(json['cache_write_tokens']),
-      cacheHitTokens: parseInt(json['cache_hit_tokens']),
+      cacheHitTokens:
+          parseInt(json['cache_read_tokens'] ?? json['cache_hit_tokens']),
       estimatedCostUsd: parseOptDouble(json['estimated_cost_usd']),
       priced: json['priced'] == true,
       eventCount: parseInt(json['event_count']),
@@ -2477,7 +2856,7 @@ List<MergedAgentQuota> mergeQuotasForDisplay(List<AgentQuotaSnapshot> raw) {
   return out;
 }
 
-/// 单条模型定价与目录元数据（来自 GET /api/v1/usage/pricing 或洞察响应）。
+/// 单条模型定价与目录元数据（来自 GET /api/v2/usage/pricing 或洞察响应）。
 class ModelPriceInfo {
   const ModelPriceInfo({
     required this.modelId,
@@ -2598,27 +2977,55 @@ class ModelPriceInfo {
         .map((e) => '$e'.trim())
         .where((e) => e.isNotEmpty)
         .toList();
+    final updatedAtMs = _parseTime(json['updated_at_ms']);
+    final updatedAtText = '${json['updated_at'] ?? ''}'.trim().isNotEmpty
+        ? '${json['updated_at']}'.trim()
+        : (updatedAtMs?.toUtc().toIso8601String() ?? '');
     return ModelPriceInfo(
       modelId: '${json['model_id'] ?? ''}'.trim(),
       displayName: '${json['display_name'] ?? ''}'.trim(),
-      provider: '${json['provider'] ?? ''}'.trim(),
-      inputPerM: _asDouble(json['input_per_mtok']) ?? 0,
-      outputPerM: _asDouble(json['output_per_mtok']) ?? 0,
-      cacheReadPerM: _asDouble(json['cache_read_per_mtok']) ?? 0,
-      cacheWritePerM: _asDouble(json['cache_write_per_mtok']) ?? 0,
-      cacheWrite1hPerM: _asDouble(json['cache_write_1h_per_mtok']) ?? 0,
-      longContextThreshold: _asInt(json['long_ctx_threshold']),
-      inputAbovePerM: _asDouble(json['input_above_per_mtok']) ?? 0,
-      outputAbovePerM: _asDouble(json['output_above_per_mtok']) ?? 0,
-      cacheReadAbovePerM: _asDouble(json['cache_read_above_per_mtok']) ?? 0,
-      cacheWriteAbovePerM: _asDouble(json['cache_write_above_per_mtok']) ?? 0,
+      provider: '${json['provider'] ?? json['vendor'] ?? ''}'.trim(),
+      inputPerM: _asDouble(json['input_per_mtok'] ?? json['input_per_m']) ?? 0,
+      outputPerM:
+          _asDouble(json['output_per_mtok'] ?? json['output_per_m']) ?? 0,
+      cacheReadPerM:
+          _asDouble(json['cache_read_per_mtok'] ?? json['cache_read_per_m']) ??
+              0,
+      cacheWritePerM: _asDouble(
+            json['cache_write_per_mtok'] ?? json['cache_write_per_m'],
+          ) ??
+          0,
+      cacheWrite1hPerM: _asDouble(
+            json['cache_write_1h_per_mtok'] ?? json['cache_write_1h_per_m'],
+          ) ??
+          0,
+      longContextThreshold: _asInt(
+        json['long_ctx_threshold'] ?? json['above_threshold_tokens'],
+      ),
+      inputAbovePerM: _asDouble(
+            json['input_above_per_mtok'] ?? json['input_above_per_m'],
+          ) ??
+          0,
+      outputAbovePerM: _asDouble(
+            json['output_above_per_mtok'] ?? json['output_above_per_m'],
+          ) ??
+          0,
+      cacheReadAbovePerM: _asDouble(
+            json['cache_read_above_per_mtok'] ?? json['cache_read_above_per_m'],
+          ) ??
+          0,
+      cacheWriteAbovePerM: _asDouble(
+            json['cache_write_above_per_mtok'] ??
+                json['cache_write_above_per_m'],
+          ) ??
+          0,
       contextWindow: _asInt(json['context_window']),
       maxOutputTokens: _asInt(json['max_output_tokens']),
       releasedAt: '${json['released_at'] ?? ''}'.trim(),
       deprecationDate: '${json['deprecation_date'] ?? ''}'.trim(),
       capabilities: rawCaps,
       source: '${json['source'] ?? ''}'.trim(),
-      updatedAt: '${json['updated_at'] ?? ''}'.trim(),
+      updatedAt: updatedAtText,
     );
   }
 }
@@ -2662,7 +3069,8 @@ class UsagePromptTierStat {
       reasoningTokens: _asInt(json['reasoning_tokens']),
       cacheWriteTokens: _asInt(json['cache_write_tokens']),
       cacheWrite1hTokens: _asInt(json['cache_write_1h_tokens']),
-      cacheHitTokens: _asInt(json['cache_hit_tokens']),
+      cacheHitTokens:
+          _asInt(json['cache_read_tokens'] ?? json['cache_hit_tokens']),
       estimatedCostUsd: _asDouble(json['estimated_cost_usd']),
     );
   }
@@ -2779,7 +3187,7 @@ class UsageInsightExtra {
       arch: '${json['arch'] ?? ''}'.trim(),
       version: '${json['version'] ?? ''}'.trim(),
       online: json['online'] is bool ? json['online'] as bool : null,
-      lastSeen: _parseTime(json['last_seen']),
+      lastSeen: _parseTime(json['last_seen_ms'] ?? json['last_seen']),
       projectPath: '${json['project_path'] ?? ''}'.trim(),
       sessionCount: _asInt(json['session_count']),
       activeDays: _asInt(json['active_days']),
@@ -2800,7 +3208,7 @@ class UsageInsightExtra {
   }
 }
 
-/// GET /api/v1/usage/insight 统一响应模型。
+/// GET /api/v2/usage/insight 统一响应模型。
 class UsageInsightData {
   const UsageInsightData({
     required this.kind,
@@ -2868,8 +3276,8 @@ class UsageInsightData {
       key: '${json['key'] ?? ''}'.trim(),
       title: '${json['title'] ?? ''}'.trim(),
       subtitle: '${json['subtitle'] ?? ''}'.trim(),
-      from: _parseTime(json['from']),
-      to: _parseTime(json['to']),
+      from: _parseTime(json['from_ms'] ?? json['from']),
+      to: _parseTime(json['to_ms'] ?? json['to']),
       summary: rawSummary is Map
           ? UsageMetrics.fromJson(rawSummary.cast<String, dynamic>())
           : const UsageMetrics(),

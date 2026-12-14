@@ -345,7 +345,7 @@ class MCPGatewaySettings {
           : true,
       drainTimeoutSec:
           _int(json['drain_timeout_sec'], kMCPDefaultDrainTimeoutSec),
-      updatedAt: _parseTime(json['updated_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -361,7 +361,8 @@ class MCPGatewaySettings {
         'record_call_payloads': recordCallPayloads,
         'freeze_session_tools': freezeSessionTools,
         'drain_timeout_sec': drainTimeoutSec,
-        if (updatedAt != null) 'updated_at': updatedAt!.toUtc().toIso8601String(),
+        if (updatedAt != null)
+          'updated_at_ms': updatedAt!.toUtc().millisecondsSinceEpoch,
       };
 
   MCPGatewaySettings copyWith({
@@ -735,7 +736,7 @@ class MCPUpstreamTemplate {
       managed: rawManaged is Map
           ? MCPManagedProcessConfig.fromJson(rawManaged.cast<String, dynamic>())
           : null,
-      updatedAt: _parseTime(json['updated_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -761,7 +762,8 @@ class MCPUpstreamTemplate {
         if (sleepPolicy.isNotEmpty) 'sleep_policy': sleepPolicy,
         if (idleSleepSec != null) 'idle_sleep_sec': idleSleepSec,
         if (managed != null && managed!.enabled) 'managed': managed!.toJson(),
-        if (updatedAt != null) 'updated_at': updatedAt!.toUtc().toIso8601String(),
+        if (updatedAt != null)
+          'updated_at_ms': updatedAt!.toUtc().millisecondsSinceEpoch,
       };
 
   MCPUpstreamTemplate copyWith({
@@ -853,7 +855,7 @@ class MCPProject {
                   MCPUpstreamTemplate.fromJson(item.cast<String, dynamic>()),
             ]
           : const [],
-      updatedAt: _parseTime(json['updated_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -866,7 +868,8 @@ class MCPProject {
         if (disabledTools.isNotEmpty) 'disabled_tools': disabledTools,
         if (upstreams.isNotEmpty)
           'upstreams': [for (final u in upstreams) u.toJson()],
-        if (updatedAt != null) 'updated_at': updatedAt!.toUtc().toIso8601String(),
+        if (updatedAt != null)
+          'updated_at_ms': updatedAt!.toUtc().millisecondsSinceEpoch,
       };
 
   MCPProject copyWith({
@@ -1177,7 +1180,7 @@ class MCPProxyTestResult {
       proxySource: _str(json['proxy_source']),
       statusCode: _int(json['status_code']),
       latencyMs: _int(json['latency_ms']),
-      error: _str(json['error']),
+      error: _err(json['error']),
       systemProxy: rawSys is Map
           ? MCPDetectedProxyInfo.fromJson(rawSys.cast<String, dynamic>())
           : const MCPDetectedProxyInfo(),
@@ -1241,7 +1244,7 @@ class MCPDeviceOverride {
                   MCPUpstreamTemplate.fromJson(item.cast<String, dynamic>()),
             ]
           : const [],
-      updatedAt: _parseTime(json['updated_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -1259,7 +1262,8 @@ class MCPDeviceOverride {
           },
         if (localUpstreams.isNotEmpty)
           'local_upstreams': [for (final u in localUpstreams) u.toJson()],
-        if (updatedAt != null) 'updated_at': updatedAt!.toUtc().toIso8601String(),
+        if (updatedAt != null)
+          'updated_at_ms': updatedAt!.toUtc().millisecondsSinceEpoch,
       };
 
   MCPDeviceOverride copyWith({
@@ -1317,7 +1321,7 @@ class MCPSecretMeta {
       description: _str(json['description']),
       maskedHint: _str(json['masked_hint'], '····'),
       hasValue: json['has_value'] is bool ? json['has_value'] as bool : true,
-      updatedAt: _parseTime(json['updated_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -1327,7 +1331,8 @@ class MCPSecretMeta {
         if (description.isNotEmpty) 'description': description,
         'masked_hint': maskedHint,
         'has_value': hasValue,
-        if (updatedAt != null) 'updated_at': updatedAt!.toUtc().toIso8601String(),
+        if (updatedAt != null)
+          'updated_at_ms': updatedAt!.toUtc().millisecondsSinceEpoch,
       };
 }
 
@@ -1387,8 +1392,8 @@ class MCPEntryToken {
       color: _str(json['color']),
       machineId: _str(json['machine_id']),
       isDefault: json['is_default'] == true,
-      createdAt: _parseTime(json['created_at']),
-      updatedAt: _parseTime(json['updated_at']),
+      createdAt: _parseTime(json['created_at_ms'] ?? json['created_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -1402,8 +1407,10 @@ class MCPEntryToken {
         if (color.isNotEmpty) 'color': color,
         if (machineId.isNotEmpty) 'machine_id': machineId,
         if (isDefault) 'is_default': isDefault,
-        if (createdAt != null) 'created_at': createdAt!.toUtc().toIso8601String(),
-        if (updatedAt != null) 'updated_at': updatedAt!.toUtc().toIso8601String(),
+        if (createdAt != null)
+          'created_at_ms': createdAt!.toUtc().millisecondsSinceEpoch,
+        if (updatedAt != null)
+          'updated_at_ms': updatedAt!.toUtc().millisecondsSinceEpoch,
       };
 }
 
@@ -1458,7 +1465,7 @@ class MCPToolOverride {
       scopeId: _str(json['scope_id']),
       aliasSuffix: _str(json['alias_suffix']),
       description: _str(json['description']),
-      updatedAt: _parseTime(json['updated_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -1469,7 +1476,8 @@ class MCPToolOverride {
         if (scopeId.isNotEmpty) 'scope_id': scopeId,
         if (aliasSuffix.isNotEmpty) 'alias_suffix': aliasSuffix,
         if (description.isNotEmpty) 'description': description,
-        if (updatedAt != null) 'updated_at': updatedAt!.toUtc().toIso8601String(),
+        if (updatedAt != null)
+          'updated_at_ms': updatedAt!.toUtc().millisecondsSinceEpoch,
       };
 }
 
@@ -1510,7 +1518,7 @@ class MCPConfigSnapshot {
       entryTokens: _listMap(json['entry_tokens'], MCPEntryToken.fromJson),
       toolOverrides: _listMap(json['tool_overrides'], MCPToolOverride.fromJson),
       secrets: _listMap(json['secrets'], MCPSecretMeta.fromJson),
-      updatedAt: _parseTime(json['updated_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -1621,7 +1629,7 @@ class MCPMachineSummary {
       estimatedTokens: _int(json['estimated_tokens']),
       totalMemoryBytes: _int(json['total_memory_bytes']),
       lastError: _str(json['last_error']),
-      updatedAt: _parseTime(json['updated_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -1646,7 +1654,8 @@ class MCPMachineSummary {
         if (estimatedTokens > 0) 'estimated_tokens': estimatedTokens,
         if (totalMemoryBytes > 0) 'total_memory_bytes': totalMemoryBytes,
         if (lastError.isNotEmpty) 'last_error': lastError,
-        if (updatedAt != null) 'updated_at': updatedAt!.toUtc().toIso8601String(),
+        if (updatedAt != null)
+          'updated_at_ms': updatedAt!.toUtc().millisecondsSinceEpoch,
       };
 
   MCPMachineSummary copyWith({
@@ -1777,8 +1786,9 @@ class MCPManagedServiceStatus {
       idleSleepSec: _int(json['idle_sleep_sec']),
       pid: _int(json['pid']),
       memoryBytes: _int(json['memory_bytes']),
-      lastActiveAt: _parseTime(json['last_active_at']),
-      startedAt: _parseTime(json['started_at']),
+      lastActiveAt:
+          _parseTime(json['last_active_at_ms'] ?? json['last_active_at']),
+      startedAt: _parseTime(json['started_at_ms'] ?? json['started_at']),
       restartCount: _int(json['restart_count']),
       lastError: _str(json['last_error']),
     );
@@ -1820,8 +1830,9 @@ class MCPUpstreamInstanceInfo {
       pid: _int(json['pid']),
       memoryBytes: _int(json['memory_bytes']),
       inFlightCalls: _int(json['in_flight_calls']),
-      startedAt: _parseTime(json['started_at']),
-      lastActiveAt: _parseTime(json['last_active_at']),
+      startedAt: _parseTime(json['started_at_ms'] ?? json['started_at']),
+      lastActiveAt:
+          _parseTime(json['last_active_at_ms'] ?? json['last_active_at']),
     );
   }
 }
@@ -1969,7 +1980,9 @@ class MCPUpstreamRuntime {
       originalEstimatedTokens: _int(json['original_estimated_tokens']),
       runningInstances: _int(json['running_instances']),
       memoryBytes: _int(json['memory_bytes']),
-      catalogFetchedAt: _parseTime(json['catalog_fetched_at']),
+      catalogFetchedAt: _parseTime(
+        json['catalog_fetched_at_ms'] ?? json['catalog_fetched_at'],
+      ),
       instructions: _str(json['instructions']),
       lastError: _str(json['last_error']),
       instances: _listMap(json['instances'], MCPUpstreamInstanceInfo.fromJson),
@@ -2042,8 +2055,10 @@ class MCPActiveSession {
       configVersion: _int(json['config_version']),
       inFlightCalls: _int(json['in_flight_calls']),
       toolCount: _int(json['tool_count']),
-      connectedAt: _parseTime(json['connected_at']),
-      lastActiveAt: _parseTime(json['last_active_at']),
+      connectedAt:
+          _parseTime(json['connected_at_ms'] ?? json['connected_at']),
+      lastActiveAt:
+          _parseTime(json['last_active_at_ms'] ?? json['last_active_at']),
       agentSessionId: _str(json['agent_session_id']),
       agentSessionName: _str(json['agent_session_name']),
       agentSessionState: _str(json['agent_session_state']),
@@ -2143,7 +2158,7 @@ class MCPMachineDetailResponse {
   factory MCPMachineDetailResponse.fromJson(Map<String, dynamic> json) {
     final mid = _str(json['machine_id']);
     final rawSum = json['summary'];
-    final rawOv = json['override'];
+    final rawOv = json['device_override'] ?? json['override'];
     return MCPMachineDetailResponse(
       machineId: mid,
       machineName: _str(json['machine_name'], mid),
@@ -2161,7 +2176,7 @@ class MCPMachineDetailResponse {
           _listMap(json['active_sessions'], MCPActiveSession.fromJson),
       clientStatuses:
           _listMap(json['client_statuses'], MCPClientSetupStatus.fromJson),
-      updatedAt: _parseTime(json['updated_at']),
+      updatedAt: _parseTime(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -2258,7 +2273,7 @@ class MCPCallSummary {
       hasDetail: json['has_detail'] == true,
       requestBytes: _int(json['request_bytes']),
       responseBytes: _int(json['response_bytes']),
-      occurredAt: _parseTime(json['occurred_at']),
+      occurredAt: _parseTime(json['occurred_at_ms'] ?? json['occurred_at']),
     );
   }
 }
@@ -2331,6 +2346,7 @@ class MCPCallsListResponse {
     this.limit = 50,
     this.offset = 0,
     this.hasMore = false,
+    this.nextCursor = '',
     this.counts = const MCPCallStatusCounts(),
   });
 
@@ -2339,6 +2355,7 @@ class MCPCallsListResponse {
   final int limit;
   final int offset;
   final bool hasMore;
+  final String nextCursor;
   final MCPCallStatusCounts counts;
 
   factory MCPCallsListResponse.fromJson(Map<String, dynamic> json) {
@@ -2349,6 +2366,7 @@ class MCPCallsListResponse {
       limit: _int(json['limit'], 50),
       offset: _int(json['offset']),
       hasMore: json['has_more'] == true,
+      nextCursor: _str(json['next_cursor']),
       counts: rawCounts is Map
           ? MCPCallStatusCounts.fromJson(rawCounts.cast<String, dynamic>())
           : const MCPCallStatusCounts(),
@@ -2422,8 +2440,8 @@ class MCPAnalyticsResponse {
   factory MCPAnalyticsResponse.fromJson(Map<String, dynamic> json) {
     final rawCounts = json['counts'];
     return MCPAnalyticsResponse(
-      from: _parseTime(json['from']),
-      to: _parseTime(json['to']),
+      from: _parseTime(json['from_ms'] ?? json['from']),
+      to: _parseTime(json['to_ms'] ?? json['to']),
       groupBy: _str(json['group_by'], 'tool'),
       counts: rawCounts is Map
           ? MCPCallStatusCounts.fromJson(rawCounts.cast<String, dynamic>())
@@ -2514,7 +2532,7 @@ class MCPToolTestResult {
       redactedRequest: _str(json['redacted_request']),
       redactedResponse: _str(json['redacted_response']),
       truncated: json['truncated'] == true,
-      error: _str(json['error']),
+      error: _err(json['error']),
     );
   }
 }
@@ -2558,7 +2576,7 @@ class MCPUpstreamTestResult {
       toolCount: _int(json['tool_count']),
       estimatedTokens: _int(json['estimated_tokens']),
       tools: _listMap(json['tools'], MCPCatalogToolItem.fromJson),
-      error: _str(json['error']),
+      error: _err(json['error']),
     );
   }
 }
@@ -2576,7 +2594,7 @@ class MCPServiceLogEntry {
 
   factory MCPServiceLogEntry.fromJson(Map<String, dynamic> json) {
     return MCPServiceLogEntry(
-      timestamp: _parseTime(json['timestamp']),
+      timestamp: _parseTime(json['timestamp_ms'] ?? json['timestamp']),
       stream: _str(json['stream'], 'stdout'),
       line: _str(json['line']),
     );
@@ -2642,7 +2660,7 @@ class MCPLifecycleActionResult {
           ? MCPManagedServiceStatus.fromJson(rawLc.cast<String, dynamic>())
           : null,
       sleptCount: _int(json['slept_count']),
-      error: _str(json['error']),
+      error: _err(json['error']),
     );
   }
 }
@@ -2802,7 +2820,7 @@ class MCPClientSnapshot {
       backupFile: _str(json['backup_file']),
       existedBefore: json['existed_before'] == true,
       sha256Before: _str(json['sha256_before']),
-      createdAt: _parseTime(json['created_at']),
+      createdAt: _parseTime(json['created_at_ms'] ?? json['created_at']),
       archivedUpstreams: _strList(json['archived_upstreams']),
       serverKey: _str(json['server_key']),
       kind: _str(json['kind'], kMCPSnapshotKindApply),
@@ -3082,7 +3100,7 @@ class MCPClientScanResult {
       mcpBaseUrl: _str(json['mcp_base_url']),
       clients: _listMap(json['clients'], MCPClientSetupStatus.fromJson),
       candidates: _listMap(json['candidates'], MCPImportCandidate.fromJson),
-      scannedAt: _parseTime(json['scanned_at']),
+      scannedAt: _parseTime(json['scanned_at_ms'] ?? json['scanned_at']),
     );
   }
 
@@ -3217,9 +3235,10 @@ class MCPMutationResponse {
               (json['project'] as Map).cast<String, dynamic>(),
             )
           : null,
-      override: json['override'] is Map
+      override: (json['device_override'] ?? json['override']) is Map
           ? MCPDeviceOverride.fromJson(
-              (json['override'] as Map).cast<String, dynamic>(),
+              ((json['device_override'] ?? json['override']) as Map)
+                  .cast<String, dynamic>(),
             )
           : null,
       secret: json['secret'] is Map
@@ -3413,8 +3432,8 @@ class MCPLiveCallEvent {
       status: _str(json['status']),
       durationMs: _int(json['duration_ms']),
       errorSummary: _str(json['error_summary']),
-      startedAt: _parseTime(json['started_at']),
-      at: _parseTime(json['at']),
+      startedAt: _parseTime(json['started_at_ms'] ?? json['started_at']),
+      at: _parseTime(json['at_ms'] ?? json['at']),
     );
   }
 
@@ -3472,10 +3491,34 @@ double _double(dynamic v, [double fallback = 0.0]) {
   return double.tryParse('$v') ?? fallback;
 }
 
+String _err(dynamic v) {
+  if (v == null) return '';
+  if (v is Map) {
+    final msg = '${v['message'] ?? ''}'.trim();
+    if (msg.isNotEmpty) return msg;
+    final code = '${v['code'] ?? ''}'.trim();
+    if (code.isNotEmpty) return code;
+  }
+  return _str(v);
+}
+
 DateTime? _parseTime(dynamic v) {
   if (v == null) return null;
+  if (v is DateTime) return v;
+  if (v is num) {
+    final n = v.toInt();
+    if (n <= 0) return null;
+    final ms = n > 1000000000000 ? n : (n > 63072000 ? n * 1000 : 0);
+    if (ms <= 63072000000) return null;
+    return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
+  }
   final s = '$v'.trim();
   if (s.isEmpty || s.startsWith('0001-01-01')) return null;
+  final numeric = int.tryParse(s);
+  if (numeric != null && numeric > 63072000) {
+    final ms = numeric > 1000000000000 ? numeric : numeric * 1000;
+    return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
+  }
   return DateTime.tryParse(s);
 }
 

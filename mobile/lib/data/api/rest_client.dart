@@ -64,8 +64,10 @@ class RestClient {
     while (root.endsWith('/')) {
       root = root.substring(0, root.length - 1);
     }
-    // 用户若填了 https://host/api 或 /api/v1，收到根域名
-    if (root.endsWith('/api/v1')) {
+    // 用户若填了 https://host/api、/api/v1 或 /api/v2，归一到根域名
+    if (root.endsWith('/api/v2')) {
+      root = root.substring(0, root.length - '/api/v2'.length);
+    } else if (root.endsWith('/api/v1')) {
       root = root.substring(0, root.length - '/api/v1'.length);
     } else if (root.endsWith('/api')) {
       root = root.substring(0, root.length - '/api'.length);
@@ -84,7 +86,7 @@ class RestClient {
 
   Map<String, String> get _headers => {
         'Authorization': 'Bearer ${apiKey.trim()}',
-        'X-Agent-Status-Key': apiKey.trim(),
+        'X-Qingya-Key': apiKey.trim(),
         'Accept': 'application/json',
       };
 
@@ -96,7 +98,7 @@ class RestClient {
 
   Future<List<Machine>> fetchMachines() async {
     final res = await _client
-        .get(_u('/api/v1/machines'), headers: _headers)
+        .get(_u('/api/v2/machines'), headers: _headers)
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
     final body = await _decodeJsonObject(res.body);
@@ -108,7 +110,7 @@ class RestClient {
   Future<List<Session>> fetchSessions(String machineId) async {
     final res = await _client
         .get(
-          _u('/api/v1/machines/${Uri.encodeComponent(machineId)}/sessions'),
+          _u('/api/v2/machines/${Uri.encodeComponent(machineId)}/sessions'),
           headers: _headers,
         )
         .timeout(const Duration(seconds: 20));
@@ -125,7 +127,7 @@ class RestClient {
   Future<Machine> renameMachine(String machineId, String name) async {
     final res = await _client
         .patch(
-          _u('/api/v1/machines/${Uri.encodeComponent(machineId)}'),
+          _u('/api/v2/machines/${Uri.encodeComponent(machineId)}'),
           headers: {
             ..._headers,
             'Content-Type': 'application/json',
@@ -149,7 +151,7 @@ class RestClient {
   Future<void> deleteMachine(String machineId) async {
     final res = await _client
         .delete(
-          _u('/api/v1/machines/${Uri.encodeComponent(machineId)}'),
+          _u('/api/v2/machines/${Uri.encodeComponent(machineId)}'),
           headers: _headers,
         )
         .timeout(const Duration(seconds: 30));
@@ -165,7 +167,7 @@ class RestClient {
   }) async {
     final res = await _client
         .get(
-          _usageUri('/api/v1/usage/summary', from, to,
+          _usageUri('/api/v2/usage/summary', from, to,
               machineId: machineId, agent: agent, model: model),
           headers: _headers,
         )
@@ -174,6 +176,98 @@ class RestClient {
     return UsageSummary.fromJson(
       await _decodeJsonObject(res.body),
     );
+  }
+
+  Future<UsageTrendsData> fetchUsageTrends({
+    required DateTime from,
+    required DateTime to,
+    String? granularity,
+    String? machineId,
+    String? agent,
+    String? model,
+  }) async {
+    final uri = _usageUri(
+      '/api/v2/usage/trends',
+      from,
+      to,
+      machineId: machineId,
+      agent: agent,
+      model: model,
+      extra: granularity != null && granularity.isNotEmpty
+          ? {'granularity': granularity}
+          : null,
+    );
+    final res = await _client
+        .get(uri, headers: _headers)
+        .timeout(const Duration(seconds: 30));
+    _ensureOk(res);
+    return UsageTrendsData.fromJson(await _decodeJsonObject(res.body));
+  }
+
+  Future<UsageHeatmapData> fetchUsageHeatmap({
+    required DateTime from,
+    required DateTime to,
+    String? machineId,
+    String? agent,
+    String? model,
+  }) async {
+    final res = await _client
+        .get(
+          _usageUri('/api/v2/usage/heatmap', from, to,
+              machineId: machineId, agent: agent, model: model),
+          headers: _headers,
+        )
+        .timeout(const Duration(seconds: 30));
+    _ensureOk(res);
+    return UsageHeatmapData.fromJson(await _decodeJsonObject(res.body));
+  }
+
+  Future<UsageRhythmData> fetchUsageRhythm({
+    required DateTime from,
+    required DateTime to,
+    String? machineId,
+    String? agent,
+    String? model,
+  }) async {
+    final res = await _client
+        .get(
+          _usageUri('/api/v2/usage/rhythm', from, to,
+              machineId: machineId, agent: agent, model: model),
+          headers: _headers,
+        )
+        .timeout(const Duration(seconds: 30));
+    _ensureOk(res);
+    return UsageRhythmData.fromJson(await _decodeJsonObject(res.body));
+  }
+
+  Future<UsageRankingsData> fetchUsageRankings({
+    required DateTime from,
+    required DateTime to,
+    String dimension = 'model',
+    int limit = 20,
+    String? machineId,
+    String? agent,
+    String? model,
+  }) async {
+    final res = await _client
+        .get(
+          _usageUri(
+            '/api/v2/usage/rankings',
+            from,
+            to,
+            machineId: machineId,
+            agent: agent,
+            model: model,
+            extra: {
+              'dimension': dimension,
+              'limit': '$limit',
+            },
+          ),
+          headers: _headers,
+        )
+        .timeout(const Duration(seconds: 30));
+    _ensureOk(res);
+    return UsageRankingsData.fromJson(await _decodeJsonObject(res.body));
   }
 
   Future<UsageBreakdown> fetchUsageBreakdown({
@@ -187,7 +281,7 @@ class RestClient {
     final res = await _client
         .get(
           _usageUri(
-            '/api/v1/usage/breakdown',
+            '/api/v2/usage/breakdown',
             from,
             to,
             machineId: machineId,
@@ -211,8 +305,8 @@ class RestClient {
       q['model'] = model.trim();
     }
     final uri = q.isEmpty
-        ? _u('/api/v1/usage/pricing')
-        : _u('/api/v1/usage/pricing').replace(queryParameters: q);
+        ? _u('/api/v2/usage/pricing')
+        : _u('/api/v2/usage/pricing').replace(queryParameters: q);
     final res = await _client
         .get(uri, headers: _headers)
         .timeout(const Duration(seconds: 20));
@@ -248,16 +342,24 @@ class RestClient {
     if (moverDim != null && moverDim.isNotEmpty) q['mover_dim'] = moverDim;
     if (weekday != null) q['weekday'] = '$weekday';
     if (hour != null) q['hour'] = '$hour';
-    if (from != null) q['from'] = from.toUtc().toIso8601String();
-    if (to != null) q['to'] = to.toUtc().toIso8601String();
-    if (prevFrom != null) q['prev_from'] = prevFrom.toUtc().toIso8601String();
-    if (prevTo != null) q['prev_to'] = prevTo.toUtc().toIso8601String();
+    if (from != null) {
+      q['from_ms'] = '${from.toUtc().millisecondsSinceEpoch}';
+    }
+    if (to != null) {
+      q['to_ms'] = '${to.toUtc().millisecondsSinceEpoch}';
+    }
+    if (prevFrom != null) {
+      q['prev_from_ms'] = '${prevFrom.toUtc().millisecondsSinceEpoch}';
+    }
+    if (prevTo != null) {
+      q['prev_to_ms'] = '${prevTo.toUtc().millisecondsSinceEpoch}';
+    }
     if (machineId != null && machineId.isNotEmpty) q['machine_id'] = machineId;
     if (agent != null && agent.isNotEmpty) q['agent'] = agent;
 
     final res = await _client
         .get(
-          _u('/api/v1/usage/insight').replace(queryParameters: q),
+          _u('/api/v2/usage/insight').replace(queryParameters: q),
           headers: _headers,
         )
         .timeout(const Duration(seconds: 25));
@@ -275,11 +377,12 @@ class RestClient {
     String? agent,
     String? model,
     String? groupBy,
+    Map<String, String>? extra,
   }) {
     final tzOffsetMin = DateTime.now().timeZoneOffset.inMinutes;
     final q = <String, String>{
-      'from': from.toUtc().toIso8601String(),
-      'to': to.toUtc().toIso8601String(),
+      'from_ms': '${from.toUtc().millisecondsSinceEpoch}',
+      'to_ms': '${to.toUtc().millisecondsSinceEpoch}',
       'tz_offset_min': '$tzOffsetMin',
     };
     if (machineId != null && machineId.isNotEmpty) {
@@ -293,6 +396,9 @@ class RestClient {
     }
     if (groupBy != null && groupBy.isNotEmpty) {
       q['group_by'] = groupBy;
+    }
+    if (extra != null && extra.isNotEmpty) {
+      q.addAll(extra);
     }
     return _u(path).replace(queryParameters: q);
   }
@@ -309,12 +415,12 @@ class RestClient {
     if (agent != null && agent.isNotEmpty) q['agent'] = agent;
     if (sessionId != null && sessionId.isNotEmpty) q['session_id'] = sessionId;
     final res = await _client
-        .get(_u('/api/v1/history').replace(queryParameters: q), headers: _headers)
+        .get(_u('/api/v2/history').replace(queryParameters: q), headers: _headers)
         .timeout(const Duration(seconds: 20));
     _ensureOk(res);
     final body = await _decodeJsonObject(res.body);
-    final list =
-        (body['history'] as List? ?? const []).cast<Map<String, dynamic>>();
+    final list = ((body['items'] ?? body['history']) as List? ?? const [])
+        .cast<Map<String, dynamic>>();
     return list.map(HistoryEntry.fromJson).toList();
   }
 
@@ -339,11 +445,15 @@ class RestClient {
     if (query != null && query.trim().isNotEmpty) q['q'] = query.trim();
     if (machineId != null && machineId.isNotEmpty) q['machine_id'] = machineId;
     if (agent != null && agent.isNotEmpty) q['agent'] = agent;
-    if (from != null) q['from'] = from.toUtc().toIso8601String();
-    if (to != null) q['to'] = to.toUtc().toIso8601String();
+    if (from != null) {
+      q['from_ms'] = '${from.toUtc().millisecondsSinceEpoch}';
+    }
+    if (to != null) {
+      q['to_ms'] = '${to.toUtc().millisecondsSinceEpoch}';
+    }
     final res = await _client
         .get(
-          _u('/api/v1/sessions/history').replace(queryParameters: q),
+          _u('/api/v2/sessions/history').replace(queryParameters: q),
           headers: _headers,
         )
         .timeout(const Duration(seconds: 25));
@@ -368,7 +478,7 @@ class RestClient {
     if (agent != null && agent.isNotEmpty) q['agent'] = agent;
     final res = await _client
         .get(
-          _u('/api/v1/usage/session').replace(queryParameters: q),
+          _u('/api/v2/usage/session').replace(queryParameters: q),
           headers: _headers,
         )
         .timeout(const Duration(seconds: 20));
@@ -393,8 +503,12 @@ class RestClient {
     final q = <String, String>{
       'limit': '$limit',
     };
-    if (from != null) q['from'] = from.toUtc().toIso8601String();
-    if (to != null) q['to'] = to.toUtc().toIso8601String();
+    if (from != null) {
+      q['from_ms'] = '${from.toUtc().millisecondsSinceEpoch}';
+    }
+    if (to != null) {
+      q['to_ms'] = '${to.toUtc().millisecondsSinceEpoch}';
+    }
     if (machineId != null && machineId.isNotEmpty) q['machine_id'] = machineId;
     if (agent != null && agent.isNotEmpty) q['agent'] = agent;
     if (model != null && model.isNotEmpty) q['model'] = model;
@@ -403,7 +517,7 @@ class RestClient {
     if (cursor != null && cursor.isNotEmpty) q['cursor'] = cursor;
     final res = await _client
         .get(
-          _u('/api/v1/usage/events').replace(queryParameters: q),
+          _u('/api/v2/usage/events').replace(queryParameters: q),
           headers: _headers,
         )
         .timeout(const Duration(seconds: 25));
@@ -437,7 +551,7 @@ class RestClient {
   }) async {
     final res = await _client
         .post(
-          _u('/api/v1/machines/${Uri.encodeComponent(machineId)}/commands'),
+          _u('/api/v2/machines/${Uri.encodeComponent(machineId)}/commands'),
           headers: {
             ..._headers,
             'Content-Type': 'application/json',
@@ -484,7 +598,7 @@ class RestClient {
     };
     final res = await _client
         .get(
-          _u('/api/v1/commands').replace(queryParameters: q),
+          _u('/api/v2/commands').replace(queryParameters: q),
           headers: _headers,
         )
         .timeout(const Duration(seconds: 20));
@@ -505,7 +619,7 @@ class RestClient {
   }) async {
     final res = await _client
         .post(
-          _u('/api/v1/upgrades/batch'),
+          _u('/api/v2/upgrades/batch'),
           headers: {
             ..._headers,
             'Content-Type': 'application/json',
@@ -526,7 +640,7 @@ class RestClient {
   Future<MachineCommand> fetchCommand(String commandId) async {
     final res = await _client
         .get(
-          _u('/api/v1/commands/${Uri.encodeComponent(commandId)}'),
+          _u('/api/v2/commands/${Uri.encodeComponent(commandId)}'),
           headers: _headers,
         )
         .timeout(const Duration(seconds: 20));
@@ -617,19 +731,30 @@ class RestClient {
     String label = '',
     int ttlSeconds = 600,
   }) async {
-    final res = await _client
+    final reqHeaders = {
+      ..._headers,
+      'Content-Type': 'application/json',
+    };
+    final payload = jsonEncode({
+      if (label.trim().isNotEmpty) 'label': label.trim(),
+      'ttl_seconds': ttlSeconds,
+    });
+    var res = await _client
         .post(
-          _u('/api/v1/pairing-tokens'),
-          headers: {
-            ..._headers,
-            'Content-Type': 'application/json',
-          },
-          body: jsonEncode({
-            if (label.trim().isNotEmpty) 'label': label.trim(),
-            'ttl_seconds': ttlSeconds,
-          }),
+          _u('/api/v2/pairing/tokens'),
+          headers: reqHeaders,
+          body: payload,
         )
         .timeout(const Duration(seconds: 20));
+    if (res.statusCode == 404) {
+      res = await _client
+          .post(
+            _u('/api/v2/pairing-tokens'),
+            headers: reqHeaders,
+            body: payload,
+          )
+          .timeout(const Duration(seconds: 20));
+    }
     _ensureOk(res);
     return PairingTokenInfo.fromJson(
       await _decodeJsonObject(res.body),
@@ -638,7 +763,7 @@ class RestClient {
 
   /// 查询服务端缓存转发的最新监测端版本信息。
   Future<ReleaseInfo> fetchLatestRelease({bool refresh = false}) async {
-    final uri = _u('/api/v1/releases/latest').replace(
+    final uri = _u('/api/v2/releases/latest').replace(
       queryParameters: refresh ? {'refresh': '1'} : null,
     );
     final res = await _client
@@ -658,7 +783,7 @@ class RestClient {
     final q = <String, String>{};
     if (machineId != null && machineId.isNotEmpty) q['machine_id'] = machineId;
     if (agent != null && agent.isNotEmpty) q['agent'] = agent;
-    final uri = _u('/api/v1/quotas').replace(
+    final uri = _u('/api/v2/quotas').replace(
       queryParameters: q.isEmpty ? null : q,
     );
     final res = await _client
@@ -678,7 +803,7 @@ class RestClient {
     required List<QuotaBucket> buckets,
   }) async {
     if (buckets.isEmpty) return const {};
-    final uri = _u('/api/v1/quotas/window-usage');
+    final uri = _u('/api/v2/quotas/window-usage');
     final body = jsonEncode({
       'agent': agent,
       'account_key': accountKey,
@@ -692,13 +817,13 @@ class RestClient {
             'window': b.window,
             if (b.windowMinutes > 0) 'window_minutes': b.windowMinutes,
             if (b.resetsAt != null)
-              'resets_at': b.resetsAt!.toUtc().toIso8601String(),
+              'resets_at_ms': b.resetsAt!.toUtc().millisecondsSinceEpoch,
             if (b.idle) 'idle': true,
           },
       ],
     });
     final res = await _client
-        .post(uri, headers: _headers, body: body)
+        .post(uri, headers: apiHeaders(json: true), body: body)
         .timeout(const Duration(seconds: 15));
     _ensureOk(res);
     final doc = await _decodeJsonObject(res.body);
@@ -752,21 +877,60 @@ class RestClient {
 
   void _ensureOk(http.Response res) {
     if (res.statusCode >= 200 && res.statusCode < 300) return;
-    if (res.statusCode == 401) {
-      throw RestException(
-        res.statusCode,
-        '密钥无效或未填写（401）。请确认与服务端 AGENT_STATUS_KEY 一致',
-      );
+    var code = '';
+    var message = '';
+    try {
+      final decoded = jsonDecode(res.body);
+      if (decoded is Map) {
+        final err = decoded['error'];
+        if (err is Map) {
+          code = '${err['code'] ?? ''}'.trim();
+          message = '${err['message'] ?? ''}'.trim();
+        } else if (err is String && err.trim().isNotEmpty) {
+          message = err.trim();
+        }
+        if (message.isEmpty && decoded['message'] is String) {
+          message = '${decoded['message']}'.trim();
+        }
+        if (code.isEmpty && decoded['code'] is String) {
+          code = '${decoded['code']}'.trim();
+        }
+      }
+    } catch (_) {}
+    if (res.statusCode == 401 && message.isEmpty) {
+      message = '密钥无效或未填写（401）。请确认与服务端 QINGYA_KEY 一致';
     }
-    throw RestException(res.statusCode, res.body);
+    throw RestException(
+      res.statusCode,
+      res.body,
+      code: code,
+      message: message,
+    );
   }
 }
 
 class RestException implements Exception {
-  RestException(this.statusCode, this.body);
+  RestException(
+    this.statusCode,
+    this.body, {
+    this.code = '',
+    this.message = '',
+  });
   final int statusCode;
   final String body;
+  final String code;
+  final String message;
+
+  bool get isUnauthorized => statusCode == 401 || code == 'unauthorized';
+  bool get isNotFound => statusCode == 404 || code == 'not_found';
+  bool get isHighRiskBlocked =>
+      statusCode == 422 || code == 'high_risk_blocked';
+  bool get isUpgradeInProgress =>
+      statusCode == 409 && code == 'upgrade_in_progress';
 
   @override
-  String toString() => body.isNotEmpty ? body : 'HTTP $statusCode';
+  String toString() {
+    if (message.isNotEmpty) return message;
+    return body.isNotEmpty ? body : 'HTTP $statusCode';
+  }
 }

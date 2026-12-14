@@ -3458,9 +3458,9 @@ class _AddDevicePairingSheetState
           ttlSeconds: 600,
           serverUrl: 'https://status.example.com',
           linuxCmd:
-              "curl -fsSL 'https://status.example.com/api/v1/install.sh' | bash -s -- --server 'https://status.example.com' --pair-token 'pt_demo_preview_token' --from-server",
+              "curl -fsSL 'https://status.example.com/api/v2/install.sh' | bash -s -- --server 'https://status.example.com' --pair-token 'pt_demo_preview_token' --from-server",
           windowsCmd:
-              "\$s='https://status.example.com'; irm \"\$s/api/v1/install.ps1\" -OutFile \"\$env:TEMP\\as-install.ps1\"; & \"\$env:TEMP\\as-install.ps1\" -Server \$s -PairToken 'pt_demo_preview_token' -FromServer",
+              "\$s='https://status.example.com'; irm \"\$s/api/v2/install.ps1\" -OutFile \"\$env:TEMP\\qy-install.ps1\"; & \"\$env:TEMP\\qy-install.ps1\" -Server \$s -PairToken 'pt_demo_preview_token' -FromServer",
         );
         _remainingSec = 600;
       });

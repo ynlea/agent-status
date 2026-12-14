@@ -171,7 +171,7 @@ final sessionUsageProvider =
         sessionId: key.sessionId,
       );
     } catch (_) {
-      // 兼容旧服务端尚未部署 /api/v1/usage/session 时降级为空数据，不影响详情正文阅读。
+      // 兼容旧服务端尚未部署 /api/v2/usage/session 时降级为空数据，不影响详情正文阅读。
       return SessionUsageData(
         machineId: key.machineId,
         agent: key.agent,

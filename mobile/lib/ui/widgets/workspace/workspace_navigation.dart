@@ -123,8 +123,10 @@ List<WorkspaceMachineItem> collectWorkspaceMachines({
   required McpGatewayState mcpState,
   required SkillState skillState,
   bool restrictToStatusMachines = false,
+  bool filterByStatusMachines = true,
 }) {
-  final allowedIds = (restrictToStatusMachines || statusMachines.isNotEmpty)
+  final allowedIds = (filterByStatusMachines &&
+          (restrictToStatusMachines || statusMachines.isNotEmpty))
       ? {for (final m in statusMachines) m.machineId}
       : null;
   final mcpList = collectKnownMcpMachines(
@@ -135,6 +137,7 @@ List<WorkspaceMachineItem> collectWorkspaceMachines({
     skillState,
     statusMachines,
     restrictToStatusMachines: allowedIds != null,
+    filterByStatusMachines: filterByStatusMachines,
   );
 
   final mcpById = <String, MCPMachineOverviewItem>{

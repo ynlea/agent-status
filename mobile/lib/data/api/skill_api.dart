@@ -4,13 +4,13 @@ import 'dart:typed_data';
 import '../models/skill_models.dart';
 import 'rest_client.dart';
 
-/// 封装全部 `/api/v1/skills/*` 控制面、归档中转、市场搜索接口与 9 条 `skill_*` 远程监测端命令。
+/// 封装全部 `/api/v2/skills/*` 控制面、归档中转、市场搜索接口与 9 条 `skill_*` 远程监测端命令。
 extension SkillRestApi on RestClient {
   // ---- 1. 配置、设置、记录、分配与私有源 ----
 
   Future<SkillConfigSnapshot> fetchSkillConfig() async {
     final res = await httpClient
-        .get(apiUri('/api/v1/skills/config'), headers: apiHeaders())
+        .get(apiUri('/api/v2/skills/config'), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return SkillConfigSnapshot.fromJson(await decodeJsonObject(res.body));
@@ -18,7 +18,7 @@ extension SkillRestApi on RestClient {
 
   Future<SkillSettings> fetchSkillSettings() async {
     final res = await httpClient
-        .get(apiUri('/api/v1/skills/settings'), headers: apiHeaders())
+        .get(apiUri('/api/v2/skills/settings'), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return SkillSettings.fromJson(await decodeJsonObject(res.body));
@@ -29,7 +29,7 @@ extension SkillRestApi on RestClient {
   ) async {
     final res = await httpClient
         .put(
-          apiUri('/api/v1/skills/settings'),
+          apiUri('/api/v2/skills/settings'),
           headers: apiHeaders(json: true),
           body: jsonEncode(settings.toJson()),
         )
@@ -53,7 +53,7 @@ extension SkillRestApi on RestClient {
       if (query != null && query.trim().isNotEmpty) 'q': query.trim(),
     };
     final res = await httpClient
-        .get(apiUri('/api/v1/skills', q), headers: apiHeaders())
+        .get(apiUri('/api/v2/skills', q), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     final body = await decodeJsonObject(res.body);
@@ -67,7 +67,7 @@ extension SkillRestApi on RestClient {
   Future<SkillMutationResponse> createSkillRecord(SkillRecord record) async {
     final res = await httpClient
         .post(
-          apiUri('/api/v1/skills'),
+          apiUri('/api/v2/skills'),
           headers: apiHeaders(json: true),
           body: jsonEncode(record.toJson()),
         )
@@ -79,7 +79,7 @@ extension SkillRestApi on RestClient {
   Future<SkillMutationResponse> updateSkillRecord(SkillRecord record) async {
     final res = await httpClient
         .put(
-          apiUri('/api/v1/skills/${Uri.encodeComponent(record.id)}'),
+          apiUri('/api/v2/skills/${Uri.encodeComponent(record.id)}'),
           headers: apiHeaders(json: true),
           body: jsonEncode(record.toJson()),
         )
@@ -91,7 +91,7 @@ extension SkillRestApi on RestClient {
   Future<SkillMutationResponse> deleteSkillRecord(String id) async {
     final res = await httpClient
         .delete(
-          apiUri('/api/v1/skills/${Uri.encodeComponent(id)}'),
+          apiUri('/api/v2/skills/${Uri.encodeComponent(id)}'),
           headers: apiHeaders(),
         )
         .timeout(const Duration(seconds: 20));
@@ -113,7 +113,7 @@ extension SkillRestApi on RestClient {
         'client_id': clientId.trim(),
     };
     final res = await httpClient
-        .get(apiUri('/api/v1/skills/assignments', q), headers: apiHeaders())
+        .get(apiUri('/api/v2/skills/assignments', q), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     final body = await decodeJsonObject(res.body);
@@ -131,7 +131,7 @@ extension SkillRestApi on RestClient {
   }) async {
     final res = await httpClient
         .put(
-          apiUri('/api/v1/skills/assignments'),
+          apiUri('/api/v2/skills/assignments'),
           headers: apiHeaders(json: true),
           body: jsonEncode(
             assignment.toJson(clearMachineOverrides: clearMachineOverrides),
@@ -148,7 +148,7 @@ extension SkillRestApi on RestClient {
   }) async {
     final res = await httpClient
         .post(
-          apiUri('/api/v1/skills/assignments/batch'),
+          apiUri('/api/v2/skills/assignments/batch'),
           headers: apiHeaders(json: true),
           body: jsonEncode({
             'items': [
@@ -170,7 +170,7 @@ extension SkillRestApi on RestClient {
     final aid = assignment.id.trim();
     final Uri uri;
     if (aid.isNotEmpty) {
-      uri = apiUri('/api/v1/skills/assignments/${Uri.encodeComponent(aid)}');
+      uri = apiUri('/api/v2/skills/assignments/${Uri.encodeComponent(aid)}');
     } else {
       final sc = normalizeSkillAssignmentScope(assignment.scope);
       final q = <String, String>{
@@ -184,7 +184,7 @@ extension SkillRestApi on RestClient {
         if (sc == kSkillScopeProject && assignment.projectId.trim().isNotEmpty)
           'project_id': assignment.projectId.trim(),
       };
-      uri = apiUri('/api/v1/skills/assignments', q);
+      uri = apiUri('/api/v2/skills/assignments', q);
     }
     final res = await httpClient
         .delete(uri, headers: apiHeaders())
@@ -198,7 +198,7 @@ extension SkillRestApi on RestClient {
 
   Future<List<SkillSource>> fetchSkillSources() async {
     final res = await httpClient
-        .get(apiUri('/api/v1/skills/sources'), headers: apiHeaders())
+        .get(apiUri('/api/v2/skills/sources'), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     final body = await decodeJsonObject(res.body);
@@ -215,8 +215,8 @@ extension SkillRestApi on RestClient {
   }) async {
     final isCreate = source.id.trim().isEmpty;
     final uri = isCreate
-        ? apiUri('/api/v1/skills/sources')
-        : apiUri('/api/v1/skills/sources/${Uri.encodeComponent(source.id)}');
+        ? apiUri('/api/v2/skills/sources')
+        : apiUri('/api/v2/skills/sources/${Uri.encodeComponent(source.id)}');
     final body = jsonEncode(source.toJson(writeOnlyToken: writeOnlyToken));
     final res = await (isCreate
             ? httpClient.post(uri, headers: apiHeaders(json: true), body: body)
@@ -229,7 +229,7 @@ extension SkillRestApi on RestClient {
   Future<SkillMutationResponse> deleteSkillSource(String id) async {
     final res = await httpClient
         .delete(
-          apiUri('/api/v1/skills/sources/${Uri.encodeComponent(id)}'),
+          apiUri('/api/v2/skills/sources/${Uri.encodeComponent(id)}'),
           headers: apiHeaders(),
         )
         .timeout(const Duration(seconds: 20));
@@ -246,8 +246,8 @@ extension SkillRestApi on RestClient {
   }) async {
     final trimmedSha = (sha256 ?? '').trim();
     final path = trimmedSha.isNotEmpty
-        ? '/api/v1/skills/bundles/${Uri.encodeComponent(trimmedSha)}'
-        : '/api/v1/skills/bundles';
+        ? '/api/v2/skills/bundles/${Uri.encodeComponent(trimmedSha)}'
+        : '/api/v2/skills/bundles';
     final res = await httpClient
         .post(
           apiUri(path),
@@ -264,7 +264,7 @@ extension SkillRestApi on RestClient {
 
   Future<SkillMachinesOverviewResponse> fetchSkillMachines() async {
     final res = await httpClient
-        .get(apiUri('/api/v1/skills/machines'), headers: apiHeaders())
+        .get(apiUri('/api/v2/skills/machines'), headers: apiHeaders())
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
     return SkillMachinesOverviewResponse.fromJson(
@@ -275,7 +275,7 @@ extension SkillRestApi on RestClient {
   Future<SkillMachineStatus> fetchSkillMachineStatus(String machineId) async {
     final res = await httpClient
         .get(
-          apiUri('/api/v1/skills/machines/${Uri.encodeComponent(machineId)}'),
+          apiUri('/api/v2/skills/machines/${Uri.encodeComponent(machineId)}'),
           headers: apiHeaders(),
         )
         .timeout(const Duration(seconds: 20));
@@ -291,7 +291,7 @@ extension SkillRestApi on RestClient {
     if (trimmed.isNotEmpty) {
       final res = await httpClient
           .post(
-            apiUri('/api/v1/skills/machines/${Uri.encodeComponent(trimmed)}/sync'),
+            apiUri('/api/v2/skills/machines/${Uri.encodeComponent(trimmed)}/sync'),
             headers: apiHeaders(json: true),
             body: jsonEncode({
               if (reason.isNotEmpty) 'reason': reason,
@@ -303,7 +303,7 @@ extension SkillRestApi on RestClient {
     }
     final res = await httpClient
         .post(
-          apiUri('/api/v1/skills/sync/trigger'),
+          apiUri('/api/v2/skills/sync/trigger'),
           headers: apiHeaders(json: true),
           body: jsonEncode({
             if (reason.isNotEmpty) 'reason': reason,
@@ -321,7 +321,7 @@ extension SkillRestApi on RestClient {
   }) async {
     final res = await httpClient
         .get(
-          apiUri('/api/v1/skills/discover', {
+          apiUri('/api/v2/skills/discover', {
             'q': query.trim(),
             if (source.trim().isNotEmpty) 'source': source.trim(),
             'limit': '$limit',
@@ -345,7 +345,7 @@ extension SkillRestApi on RestClient {
   ) async {
     final res = await httpClient
         .post(
-          apiUri('/api/v1/skills/fetch'),
+          apiUri('/api/v2/skills/fetch'),
           headers: apiHeaders(json: true),
           body: jsonEncode(req.toJson()),
         )
@@ -359,7 +359,7 @@ extension SkillRestApi on RestClient {
   Future<SkillMutationResponse> installSkill(SkillInstallRequest req) async {
     final res = await httpClient
         .post(
-          apiUri('/api/v1/skills/install'),
+          apiUri('/api/v2/skills/install'),
           headers: apiHeaders(json: true),
           body: jsonEncode(req.toJson()),
         )
@@ -373,7 +373,7 @@ extension SkillRestApi on RestClient {
   }) async {
     final res = await httpClient
         .post(
-          apiUri('/api/v1/skills/check-updates'),
+          apiUri('/api/v2/skills/check-updates'),
           headers: apiHeaders(json: true),
           body: jsonEncode({
             if (skillIds.isNotEmpty) 'skill_ids': skillIds,

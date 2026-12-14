@@ -1668,7 +1668,7 @@ NODE_ENV = "production"
               headers: jsonHeaders,
             );
           }
-          if (req.method == 'PUT' && req.url.path == '/api/v1/mcp/upstreams/ctx7') {
+          if (req.method == 'PUT' && req.url.path == '/api/v2/mcp/upstreams/ctx7') {
             final parsed = jsonDecode(req.body) as Map<String, dynamic>;
             return http.Response(
               jsonEncode({
@@ -1680,7 +1680,7 @@ NODE_ENV = "production"
               headers: jsonHeaders,
             );
           }
-          if (req.method == 'PUT' && req.url.path == '/api/v1/mcp/projects/qinya') {
+          if (req.method == 'PUT' && req.url.path == '/api/v2/mcp/projects/qinya') {
             final parsed = jsonDecode(req.body) as Map<String, dynamic>;
             return http.Response(
               jsonEncode({
@@ -1692,7 +1692,7 @@ NODE_ENV = "production"
               headers: jsonHeaders,
             );
           }
-          if (req.method == 'GET' && req.url.path == '/api/v1/mcp/config') {
+          if (req.method == 'GET' && req.url.path == '/api/v2/mcp/config') {
             return http.Response(
               jsonEncode({
                 'version': 8,
@@ -1761,7 +1761,7 @@ NODE_ENV = "production"
         await repo.upsertGlobalUpstream(ctx7);
         expect(requests.length, 1);
         expect(requests.single.method, 'PUT');
-        expect(requests.single.path, '/api/v1/mcp/upstreams/ctx7');
+        expect(requests.single.path, '/api/v2/mcp/upstreams/ctx7');
         expect(container.read(mcpGatewayRepositoryProvider).config?.version, 6);
         expect(
           container.read(mcpGatewayRepositoryProvider).config?.upstreams.map((e) => e.id),
@@ -1774,7 +1774,7 @@ NODE_ENV = "production"
         await Future<void>.delayed(const Duration(milliseconds: 520));
         expect(requests, isEmpty);
 
-        // 3. 项目一次添加 3 个服务：合并为单次 PUT /api/v1/mcp/projects/qinya，而非 3 次串行 PUT + 全量刷新。
+        // 3. 项目一次添加 3 个服务：合并为单次 PUT /api/v2/mcp/projects/qinya，而非 3 次串行 PUT + 全量刷新。
         const s1 = MCPUpstreamTemplate(
           id: 'svc-a',
           transport: kMCPTransportStdio,
@@ -1794,7 +1794,7 @@ NODE_ENV = "production"
         expect(container.read(mcpGatewayRepositoryProvider).error, isNull);
         expect(requests.length, 1);
         expect(requests.single.method, 'PUT');
-        expect(requests.single.path, '/api/v1/mcp/projects/qinya');
+        expect(requests.single.path, '/api/v2/mcp/projects/qinya');
         final updatedProj = container
             .read(mcpGatewayRepositoryProvider)
             .config!
@@ -1806,13 +1806,13 @@ NODE_ENV = "production"
         );
         expect(container.read(mcpGatewayRepositoryProvider).config?.version, 7);
 
-        // 4. 收到其他端的新版本（v8）WS 推送：仅按需拉取 /api/v1/mcp/config，不触碰 /calls 与 /analytics。
+        // 4. 收到其他端的新版本（v8）WS 推送：仅按需拉取 /api/v2/mcp/config，不触碰 /calls 与 /analytics。
         requests.clear();
         repo.onConfigUpdated(version: 8);
         await Future<void>.delayed(const Duration(milliseconds: 520));
         expect(requests.length, 1);
         expect(requests.single.method, 'GET');
-        expect(requests.single.path, '/api/v1/mcp/config');
+        expect(requests.single.path, '/api/v2/mcp/config');
         expect(container.read(mcpGatewayRepositoryProvider).config?.version, 8);
 
         // 5. 乐观开关失败时自动回滚并记录错误。
@@ -1833,13 +1833,13 @@ NODE_ENV = "production"
       () async {
         var pollCount = 0;
         final mockHttp = MockClient((req) async {
-          if (req.method == 'POST' && req.url.path == '/api/v1/machines/m-ws/commands') {
+          if (req.method == 'POST' && req.url.path == '/api/v2/machines/m-ws/commands') {
             return http.Response(
               jsonEncode({'command_id': 'cmd-ws-fast', 'status': 'queued'}),
               200,
             );
           }
-          if (req.method == 'GET' && req.url.path == '/api/v1/commands/cmd-ws-fast') {
+          if (req.method == 'GET' && req.url.path == '/api/v2/commands/cmd-ws-fast') {
             pollCount++;
             return http.Response(
               jsonEncode({
@@ -2066,7 +2066,7 @@ NODE_ENV = "production"
         final putOverrideBodies = <Map<String, dynamic>>[];
         final mockHttp = MockClient((req) async {
           if (req.method == 'PUT' &&
-              req.url.path == '/api/v1/mcp/machines/m-linux/override') {
+              req.url.path == '/api/v2/mcp/machines/m-linux/override') {
             final body = jsonDecode(req.body) as Map<String, dynamic>;
             putOverrideBodies.add(body);
             return http.Response.bytes(

@@ -2527,7 +2527,12 @@ class SkillRepository extends StateNotifier<SkillState> {
   }
 
   String _friendlyError(Object e) {
-    if (e is RestException) return e.toString();
+    if (e is RestException) {
+      if (e.isHighRiskBlocked && e.message.isEmpty) {
+        return '该技能包含高风险静态审计项，默认已拦截；确认风险后可勾选允许高风险安装';
+      }
+      return e.toString();
+    }
     return '$e'.replaceFirst('Exception: ', '').replaceFirst('Bad state: ', '');
   }
 }

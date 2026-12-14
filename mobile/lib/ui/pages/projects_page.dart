@@ -126,7 +126,9 @@ class _ProjectsPageState extends ConsumerState<ProjectsPage> {
       statusMachines: statusMachines,
       mcpState: mcpState,
       skillState: skillState,
-      restrictToStatusMachines: statusSnap.authoritativeMachineIds != null,
+      restrictToStatusMachines:
+          !conn.demoMode && statusSnap.authoritativeMachineIds != null,
+      filterByStatusMachines: !conn.demoMode,
     );
     final selected = resolveWorkspaceMachine(
       machines,

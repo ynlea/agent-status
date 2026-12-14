@@ -6,7 +6,7 @@ import '../../../theme/qingya_theme.dart';
 import '../common/agent_icon.dart';
 import '../common/dashboard_card.dart';
 
-/// 状态流转时间线（接入 GET /api/v1/history）：
+/// 状态流转时间线（接入 GET /api/v2/history）：
 /// - 默认过滤无意义的空闲切换与纯重复状态跳动，聚焦确认原因、完成摘要与耗时；
 /// - 在单会话详情模式（singleSession=true）下隐藏重复的会话名/设备/项目行。
 class ActivityTimelineCard extends StatelessWidget {

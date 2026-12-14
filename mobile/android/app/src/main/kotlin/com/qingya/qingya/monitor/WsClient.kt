@@ -10,6 +10,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -90,13 +91,20 @@ class WsClient(
             old.cancel()
         }
 
-        val wsUrl = url.trimEnd('/')
-            .replace("https://", "wss://")
-            .replace("http://", "ws://") + "/api/v1/ws"
+        var rootUrl = url.trim().trimEnd('/')
+        when {
+            rootUrl.endsWith("/api/v2") -> rootUrl = rootUrl.removeSuffix("/api/v2")
+            rootUrl.endsWith("/api/v1") -> rootUrl = rootUrl.removeSuffix("/api/v1")
+            rootUrl.endsWith("/api") -> rootUrl = rootUrl.removeSuffix("/api")
+        }
+        val wsUrl = rootUrl
+            .replaceFirst("https://", "wss://")
+            .replaceFirst("http://", "ws://") + "/api/v2/ws"
         Log.i(TAG, "open ($reason) $wsUrl")
         val req = Request.Builder()
             .url(wsUrl)
             .header("Authorization", "Bearer $secret")
+            .header("X-Qingya-Key", secret)
             .build()
 
         val ws = client.newWebSocket(req, object : WebSocketListener() {
@@ -119,6 +127,13 @@ class WsClient(
                             if (payload.optString("parent_session_id").isNotBlank()) {
                                 return@runCatching
                             }
+                            val atStr = payload.optString("at").ifBlank {
+                                val ms = payload.optLong(
+                                    "at_ms",
+                                    payload.optLong("ts_ms", root.optLong("at_ms", 0L)),
+                                )
+                                if (ms > 0L) Instant.ofEpochMilli(ms).toString() else ""
+                            }
                             val n = NotificationPayload(
                                 machineId = payload.optString("machine_id"),
                                 machineName = payload.optString("machine_name"),
@@ -129,7 +144,7 @@ class WsClient(
                                 attentionReason = payload.optString("attention_reason"),
                                 color = payload.optString("color", "empty"),
                                 message = payload.optString("message"),
-                                at = payload.optString("at"),
+                                at = atStr,
                             )
                             _events.tryEmit(WsEvent.Notification(n))
                         }

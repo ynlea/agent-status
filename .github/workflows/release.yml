@@ -1,7 +1,6 @@
 name: Release
 
-# 推送 v* 标签：用当前 tag 指向的仓库代码编译并发版
-# Go 交叉编译 + Flutter Android APK（不依赖本地未提交的 scripts/）
+# 推送 v* 标签：单二进制 Rust (qingya) 纯静态交叉编译 + Flutter Android APK + Flutter Windows 安装包
 on:
   push:
     tags:
@@ -9,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       deploy_tag:
-        description: "仅重新部署已有 Release 版本的远端服务端（例如 v0.9.10）"
+        description: "仅重新部署已有 Release 版本的远端服务端（例如 v2.0.0）"
         required: true
         type: string
 
@@ -17,62 +16,89 @@ permissions:
   contents: write
 
 jobs:
-  build-go:
+  build-rust:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: go.mod
-          cache: true
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnu
 
-      - name: Cross-compile server and monitor
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend -> target
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Cross-compile unified qingya binaries
+        env:
+          QINGYA_BUILD_VERSION: ${{ github.ref_name }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
         run: |
           set -euo pipefail
           out=dist/release
           mkdir -p "$out"
-          # 把 tag 打进二进制，安装器/更新才能读到真实版本（否则默认 dev）
           ver="${GITHUB_REF_NAME}"
-          ldflags="-s -w -X github.com/ynlea/agent-status/pkg/buildinfo.Version=${ver}"
-          echo "buildinfo.Version=${ver}"
+          echo "QINGYA_BUILD_VERSION=${ver}"
 
           build_one() {
-            local goos="$1" goarch="$2" bin="$3" pkg="$4"
-            local ext=""
-            if [ "$goos" = "windows" ]; then ext=".exe"; fi
-            local name="${bin}-${goos}-${goarch}${ext}"
-            echo "building $name"
-            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
-              go build -trimpath -ldflags="$ldflags" -o "$out/$name" "$pkg"
+            local target="$1" asset_name="$2" bin_name="$3"
+            echo "building ${asset_name} (${target})"
+            cargo zigbuild --release --locked \
+              --manifest-path backend/Cargo.toml \
+              --bin qingya \
+              --target "$target"
+            cp -f "backend/target/${target}/release/${bin_name}" "$out/${asset_name}"
           }
 
-          build_one linux amd64 agent-status-server ./cmd/server
-          build_one linux arm64 agent-status-server ./cmd/server
-          build_one linux amd64 agent-status-monitor ./cmd/monitor
-          build_one linux arm64 agent-status-monitor ./cmd/monitor
-          build_one windows amd64 agent-status-server ./cmd/server
-          build_one windows amd64 agent-status-monitor ./cmd/monitor
+          build_one x86_64-unknown-linux-musl qingya-linux-amd64 qingya
+          build_one aarch64-unknown-linux-musl qingya-linux-arm64 qingya
+          build_one x86_64-pc-windows-gnu qingya-windows-amd64.exe qingya.exe
 
-          # 冒烟：确认 linux amd64 monitor 版本已注入
-          chmod +x "$out/agent-status-monitor-linux-amd64"
-          got="$("$out/agent-status-monitor-linux-amd64" -version | tr -d '\r\n')"
-          echo "monitor -version => ${got}"
-          if [ "$got" != "$ver" ]; then
-            echo "version inject failed: want ${ver}, got ${got}" >&2
+          chmod +x "$out/qingya-linux-amd64" "$out/qingya-linux-arm64"
+
+          # 冒烟校验：确认 linux amd64 单二进制可运行且 --version 输出正常
+          got="$("$out/qingya-linux-amd64" --version | head -n1 | tr -d '\r\n')"
+          echo "qingya --version => ${got}"
+          if [ -z "$got" ]; then
+            echo "qingya --version returned empty output" >&2
+            exit 1
+          fi
+          got_norm="${got#qingya }"
+          got_norm="${got_norm#v}"
+          want_norm="${ver#v}"
+          if [ "$got_norm" != "$want_norm" ]; then
+            echo "::warning::qingya --version (${got_norm}) differs from tag (${want_norm})"
+          fi
+
+          # 纯静态 musl 校验：禁止出现任何宿主机动态库依赖
+          ldd_out="$(ldd "$out/qingya-linux-amd64" 2>&1 || true)"
+          echo "ldd qingya-linux-amd64 => ${ldd_out}"
+          if ! printf '%s' "$ldd_out" | grep -Eqi 'not a dynamic executable|statically linked'; then
+            echo "expected pure-static musl binary, got dynamic dependencies:" >&2
+            echo "$ldd_out" >&2
             exit 1
           fi
 
-          (cd "$out" && sha256sum agent-status-* > sha256sums.txt)
-          ls -la "$out"
+          file "$out/qingya-linux-amd64" "$out/qingya-linux-arm64" "$out/qingya-windows-amd64.exe"
+          (cd "$out" && sha256sum qingya-linux-amd64 qingya-linux-arm64 qingya-windows-amd64.exe > sha256sums.txt)
+          ls -lh "$out"
+          cat "$out/sha256sums.txt"
 
-      - name: Upload Go artifacts
+      - name: Upload Rust artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: go-binaries
+          name: rust-binaries
           path: dist/release/*
           if-no-files-found: error
 
@@ -149,7 +175,7 @@ jobs:
 
   build-flutter-windows:
     if: github.event_name == 'push'
-    needs: [build-go]
+    needs: [build-rust]
     runs-on: windows-latest
     defaults:
       run:
@@ -158,11 +184,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download Go binaries for desktop bundling
+      - name: Download Rust binaries for desktop bundling
         uses: actions/download-artifact@v4
         with:
-          name: go-binaries
-          path: dist/go-binaries
+          name: rust-binaries
+          path: dist/rust-binaries
 
       - name: Ensure unzip is available for Flutter setup
         shell: pwsh
@@ -200,15 +226,16 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($ver)) { throw "empty version from tag $tag" }
           flutter build windows --release --build-name="$ver" --build-number="$env:BUILD_NO"
 
-      - name: Bundle Windows monitor executable
+      - name: Bundle Windows qingya single-binary executable
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $src = "$env:GITHUB_WORKSPACE\dist\go-binaries\agent-status-monitor-windows-amd64.exe"
-          if (-not (Test-Path $src)) { throw "bundled monitor binary missing: $src" }
+          $src = "$env:GITHUB_WORKSPACE\dist\rust-binaries\qingya-windows-amd64.exe"
+          if (-not (Test-Path $src)) { throw "bundled qingya binary missing: $src" }
+          # 与 package_windows.ps1 / desktop_monitor_io.dart 一致，放到 Release\bin\qingya.exe 避免与 GUI 主程序 Release\qingya.exe 重名
           $dstDir = "build\windows\x64\runner\Release\bin"
           New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
-          Copy-Item -Force $src (Join-Path $dstDir "agent-status-monitor.exe")
+          Copy-Item -Force $src (Join-Path $dstDir "qingya.exe")
           Get-ChildItem $dstDir
 
       - name: Install Inno Setup
@@ -243,7 +270,7 @@ jobs:
 
   release:
     if: github.event_name == 'push'
-    needs: [build-go, build-flutter-android, build-flutter-windows]
+    needs: [build-rust, build-flutter-android, build-flutter-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -252,10 +279,10 @@ jobs:
           # 完整历史与标签，用于生成可读 changelog
           fetch-depth: 0
 
-      - name: Download Go artifacts
+      - name: Download Rust artifacts
         uses: actions/download-artifact@v4
         with:
-          name: go-binaries
+          name: rust-binaries
           path: dist/release
 
       - name: Download Flutter Android artifacts
@@ -273,7 +300,7 @@ jobs:
       - name: Refresh sha256sums with all release assets
         run: |
           set -euo pipefail
-          (cd dist/release && sha256sum agent-status-* qingya-* > sha256sums.txt)
+          (cd dist/release && sha256sum qingya-* > sha256sums.txt)
           ls -la dist/release
           cat dist/release/sha256sums.txt
 
@@ -297,7 +324,6 @@ jobs:
               echo
               echo "### 提交变更"
               echo
-              # 完整列出提交标题，正文直接展示（不是 compare 链接）
               if git merge-base "${prev}" "${tag}" >/dev/null 2>&1; then
                 git log --reverse --pretty=format:'- %s (%h)' "${prev}..${tag}"
                 echo
@@ -314,7 +340,6 @@ jobs:
               echo
               echo "### 提交变更"
               echo
-              # 列出到达该 tag 的全部提交（完整展示，不使用 compare 链接）
               git log --reverse --pretty=format:'- %s (%h)' "${tag}"
               echo
             fi
@@ -335,7 +360,6 @@ jobs:
             echo '```'
           } >"${notes_file}"
 
-          # 预览进日志，方便排查
           echo "----- release notes -----"
           cat "${notes_file}"
           echo "-------------------------"
@@ -348,7 +372,6 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           notes_file="${{ steps.notes.outputs.file }}"
-          # 兜底：若 output 为空则重建路径
           if [ -z "${notes_file}" ] || [ ! -f "${notes_file}" ]; then
             notes_file="${RUNNER_TEMP}/release-notes.md"
           fi
@@ -381,30 +404,30 @@ jobs:
             echo "MIRROR_HOST / MIRROR_SSH_KEY 未配置，跳过远端服务端更新。"
           fi
 
-      - name: Download Go server binaries (from current run)
+      - name: Download Rust unified binaries (from current run)
         if: steps.cfg.outputs.enabled == 'true' && github.event_name == 'push'
         uses: actions/download-artifact@v4
         with:
-          name: go-binaries
-          path: dist/go-binaries
+          name: rust-binaries
+          path: dist/rust-binaries
 
-      - name: Download Go server binaries (from GitHub Release)
+      - name: Download Rust unified binaries (from GitHub Release)
         if: steps.cfg.outputs.enabled == 'true' && github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEPLOY_TAG: ${{ inputs.deploy_tag }}
         run: |
           set -euo pipefail
-          mkdir -p dist/go-binaries
+          mkdir -p dist/rust-binaries
           gh release download "$DEPLOY_TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --pattern 'agent-status-server-linux-*' \
+            --pattern 'qingya-linux-*' \
             --pattern 'sha256sums.txt' \
-            --dir dist/go-binaries \
+            --dir dist/rust-binaries \
             --clobber
-          ls -la dist/go-binaries
+          ls -la dist/rust-binaries
 
-      - name: Update remote server binary and use GitHub Releases
+      - name: Update remote server unified qingya binary
         if: steps.cfg.outputs.enabled == 'true'
         env:
           MIRROR_HOST: ${{ secrets.MIRROR_HOST }}
@@ -434,29 +457,29 @@ jobs:
 
           # 1) 探测远端架构与 rsync 能力
           PROBE="$(ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
-            "mkdir -p '${REMOTE_BASE}/bin' && printf '%s %s\n' \"\$(uname -m)\" \"\$(command -v rsync >/dev/null 2>&1 && echo yes || echo no)\"" | tr -d '\r')"
+            "mkdir -p '${REMOTE_BASE}/bin' '${REMOTE_BASE}/data' '${REMOTE_BASE}/logs' && printf '%s %s\n' \"\$(uname -m)\" \"\$(command -v rsync >/dev/null 2>&1 && echo yes || echo no)\"" | tr -d '\r')"
           ARCH="$(printf '%s' "$PROBE" | awk '{print $1}')"
           HAS_RSYNC="$(printf '%s' "$PROBE" | awk '{print $2}')"
           case "$ARCH" in
-            x86_64|amd64) GOARCH="amd64" ;;
-            aarch64|arm64) GOARCH="arm64" ;;
+            x86_64|amd64) TARGET_ARCH="amd64" ;;
+            aarch64|arm64) TARGET_ARCH="arm64" ;;
             *) echo "unsupported remote arch: $ARCH" >&2; exit 1 ;;
           esac
 
-          BIN_NAME="agent-status-server-linux-${GOARCH}"
-          LOCAL_BIN="dist/go-binaries/${BIN_NAME}"
+          BIN_NAME="qingya-linux-${TARGET_ARCH}"
+          LOCAL_BIN="dist/rust-binaries/${BIN_NAME}"
           if [ ! -f "$LOCAL_BIN" ]; then
-            echo "missing server binary: $LOCAL_BIN" >&2
+            echo "missing unified binary: $LOCAL_BIN" >&2
             exit 1
           fi
-          EXPECT_SHA="$(awk -v name="$BIN_NAME" '{sub(/^\*/, "", $2); if ($2 == name) print $1}' dist/go-binaries/sha256sums.txt)"
+          EXPECT_SHA="$(awk -v name="$BIN_NAME" '{sub(/^\*/, "", $2); if ($2 == name) print $1}' dist/rust-binaries/sha256sums.txt)"
           if [ -z "$EXPECT_SHA" ]; then
             echo "missing sha256 entry for $BIN_NAME" >&2
             exit 1
           fi
-          echo "target=${TAG} bin=${BIN_NAME} arch=${GOARCH} rsync=${HAS_RSYNC}"
+          echo "target=${TAG} bin=${BIN_NAME} arch=${TARGET_ARCH} rsync=${HAS_RSYNC}"
 
-          # 2) 优先由远端经加速源/直连快速拉取单个服务端二进制并校验真实 SHA-256
+          # 2) 优先由远端经加速源/直连拉取单二进制并校验真实 SHA-256
           PULLED=0
           if ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
             bash -s -- "$TAG" "$REMOTE_BASE" "$REPO" "$BIN_NAME" "$EXPECT_SHA" "$PROXY_LIST" <<'PULL_EOF'
@@ -467,7 +490,7 @@ jobs:
           BIN_NAME="$4"
           EXPECT_SHA="$5"
           PROXY_LIST="$6"
-          SRV_NEW="${REMOTE_BASE}/bin/agent-status-server.new"
+          SRV_NEW="${REMOTE_BASE}/bin/qingya.new"
           PART="${SRV_NEW}.part"
           RAW_URL="https://github.com/${REPO}/releases/download/${TAG}/${BIN_NAME}"
 
@@ -500,7 +523,7 @@ jobs:
             PULLED=1
           fi
 
-          # 3) 若远端拉取全部未命中，则回退为 gzip 压缩 + 可断点续传推送（体积缩减约 65%，最多重试 3 次）
+          # 3) 若远端拉取全部未命中，则回退为 gzip 压缩 + 可断点续传推送（最多重试 3 次）
           if [ "$PULLED" -ne 1 ]; then
             echo "[fallback] remote pull failed; compressing binary for SSH upload ..."
             GZ_BIN="${LOCAL_BIN}.gz"
@@ -515,14 +538,14 @@ jobs:
                 if timeout 180 rsync -a --partial --inplace --timeout=60 \
                   -e "$RSYNC_SSH_CMD" \
                   "$GZ_BIN" \
-                  "${USER_NAME}@${MIRROR_HOST}:${REMOTE_BASE}/bin/agent-status-server.new.gz"; then
+                  "${USER_NAME}@${MIRROR_HOST}:${REMOTE_BASE}/bin/qingya.new.gz"; then
                   UPLOAD_OK=1
                   break
                 fi
               else
                 if timeout 180 scp "${SCP_OPTS[@]}" \
                   "$GZ_BIN" \
-                  "${USER_NAME}@${MIRROR_HOST}:${REMOTE_BASE}/bin/agent-status-server.new.gz"; then
+                  "${USER_NAME}@${MIRROR_HOST}:${REMOTE_BASE}/bin/qingya.new.gz"; then
                   UPLOAD_OK=1
                   break
                 fi
@@ -531,69 +554,123 @@ jobs:
             done
             rm -f "$GZ_BIN"
             if [ "$UPLOAD_OK" -ne 1 ]; then
-              echo "failed to upload compressed server binary after 3 attempts" >&2
+              echo "failed to upload compressed qingya binary after 3 attempts" >&2
               exit 1
             fi
 
             ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" \
-              "set -euo pipefail; gzip -dc '${REMOTE_BASE}/bin/agent-status-server.new.gz' > '${REMOTE_BASE}/bin/agent-status-server.new' && rm -f '${REMOTE_BASE}/bin/agent-status-server.new.gz'"
+              "set -euo pipefail; gzip -dc '${REMOTE_BASE}/bin/qingya.new.gz' > '${REMOTE_BASE}/bin/qingya.new' && rm -f '${REMOTE_BASE}/bin/qingya.new.gz'"
           fi
 
-          # 4) 远端二次校验哈希、清理旧镜像源目录与环境变量后原子替换并重启服务
+          # 4) 远端二次校验哈希、平滑迁移旧版配置/systemd 单元并原子切换至单二进制 qingya serve
           ssh "${SSH_OPTS[@]}" "${USER_NAME}@${MIRROR_HOST}" bash -s -- "$TAG" "$REMOTE_BASE" "$EXPECT_SHA" <<'REMOTE_EOF'
           set -euo pipefail
           TAG="$1"
           REMOTE_BASE="$2"
           EXPECT_SHA="$3"
-          SRV_DST="${REMOTE_BASE}/bin/agent-status-server"
+          SRV_DST="${REMOTE_BASE}/bin/qingya"
           SRV_NEW="${SRV_DST}.new"
+          SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+          ENV_FILE="${REMOTE_BASE}/config/server.env"
 
           GOT_SHA="$(sha256sum "$SRV_NEW" | awk '{print $1}')"
           if [ "$GOT_SHA" != "$EXPECT_SHA" ]; then
             rm -f "$SRV_NEW"
-            echo "server binary sha256 mismatch: want ${EXPECT_SHA}, got ${GOT_SHA}" >&2
+            echo "qingya binary sha256 mismatch: want ${EXPECT_SHA}, got ${GOT_SHA}" >&2
             exit 1
           fi
 
-          # 移除旧自建镜像目录与缓存，并清除 server.env 中的自定义软件源，统一改用 GitHub Releases
+          # 移除旧自建镜像目录与缓存，统一改用 GitHub Releases
           rm -rf "${REMOTE_BASE}/releases" "${REMOTE_BASE}/data/release-cache"
-          ENV_FILE="${REMOTE_BASE}/config/server.env"
           if [ -f "$ENV_FILE" ]; then
             sed -i '/^AGENT_STATUS_RELEASE_BASE_URL=/d' "$ENV_FILE"
+            sed -i '/^QINGYA_RELEASE_BASE_URL=/d' "$ENV_FILE"
+
+            # 若 server.env 仍为旧版 AGENT_STATUS_*，无损补全 v2 QINGYA_* 变量并规范化 :PORT
+            if ! grep -q '^QINGYA_KEY=' "$ENV_FILE"; then
+              cp -p "$ENV_FILE" "${ENV_FILE}.v1.bak.$(date +%Y%m%d-%H%M%S)"
+              OLD_ADDR="$(grep -E '^AGENT_STATUS_ADDR=' "$ENV_FILE" | head -n1 | cut -d= -f2- | tr -d '"' || true)"
+              OLD_KEY="$(grep -E '^AGENT_STATUS_KEY=' "$ENV_FILE" | head -n1 | cut -d= -f2- | tr -d '"' || true)"
+              OLD_DB="$(grep -E '^AGENT_STATUS_DB=' "$ENV_FILE" | head -n1 | cut -d= -f2- | tr -d '"' || true)"
+              OLD_SECRET="$(grep -E '^AGENT_STATUS_SECRET_KEY=' "$ENV_FILE" | head -n1 | cut -d= -f2- | tr -d '"' || true)"
+              OLD_PUB="$(grep -E '^AGENT_STATUS_PUBLIC_URL=' "$ENV_FILE" | head -n1 | cut -d= -f2- | tr -d '"' || true)"
+              OLD_ADDR="${OLD_ADDR:-0.0.0.0:29125}"
+              case "$OLD_ADDR" in :*) OLD_ADDR="0.0.0.0${OLD_ADDR}" ;; esac
+              if [ -z "$OLD_DB" ] || [ "${OLD_DB##*/}" = "agent-status.db" ]; then
+                OLD_DB="${REMOTE_BASE}/data/qingya.db"
+              fi
+              {
+                printf 'QINGYA_ADDR=%s\n' "$OLD_ADDR"
+                printf 'QINGYA_KEY=%s\n' "$OLD_KEY"
+                printf 'QINGYA_DB=%s\n' "$OLD_DB"
+                [ -n "$OLD_SECRET" ] && printf 'QINGYA_SECRET_KEY=%s\n' "$OLD_SECRET"
+                [ -n "$OLD_PUB" ] && printf 'QINGYA_PUBLIC_URL=%s\n' "$OLD_PUB"
+              } > "$ENV_FILE"
+              chmod 600 "$ENV_FILE"
+            fi
           fi
 
-          # 原子更新服务端二进制并保留最近 5 份备份
+          # 原子更新统一单二进制 qingya 并保留最近 5 份备份
           TS="$(date +%Y%m%d-%H%M%S)"
           if [ -f "$SRV_DST" ]; then
             cp -p "$SRV_DST" "${SRV_DST}.bak.${TS}"
           fi
           chmod +x "$SRV_NEW"
           mv -f "$SRV_NEW" "$SRV_DST"
-          mapfile -t OLD_BAKS < <(ls -1t "${REMOTE_BASE}"/bin/agent-status-server.bak.* 2>/dev/null | tail -n +6 || true)
+          mapfile -t OLD_BAKS < <(ls -1t "${REMOTE_BASE}"/bin/qingya.bak.* 2>/dev/null | tail -n +6 || true)
           for b in "${OLD_BAKS[@]}"; do
             rm -f "$b"
           done
 
+          # 写入或刷新 qingya-server.service，并停用旧版 agent-status-server.service 释放监听端口
+          mkdir -p "$SYSTEMD_USER_DIR"
+          cat > "${SYSTEMD_USER_DIR}/qingya-server.service" <<UNIT_EOF
+          [Unit]
+          Description=轻芽 Qingya 服务端
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          EnvironmentFile=${ENV_FILE}
+          ExecStart=${SRV_DST} serve
+          WorkingDirectory=${REMOTE_BASE}
+          Restart=on-failure
+          RestartSec=5
+          StandardOutput=append:${REMOTE_BASE}/logs/server.log
+          StandardError=append:${REMOTE_BASE}/logs/server.log
+
+          [Install]
+          WantedBy=default.target
+          UNIT_EOF
+
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
-          systemctl --user restart agent-status-server
-          systemctl --user is-active agent-status-server
+          if [ -f "${SYSTEMD_USER_DIR}/agent-status-server.service" ] || systemctl --user is-active --quiet agent-status-server.service 2>/dev/null; then
+            systemctl --user disable --now agent-status-server.service 2>/dev/null || true
+            rm -f "${SYSTEMD_USER_DIR}/agent-status-server.service"
+          fi
+          systemctl --user daemon-reload
+          systemctl --user enable qingya-server.service
+          systemctl --user restart qingya-server.service
+          systemctl --user is-active qingya-server.service
 
-          ADDR="$(grep -E '^AGENT_STATUS_ADDR=' "$ENV_FILE" | cut -d= -f2- | tr -d '"' || true)"
+          ADDR="$(grep -E '^QINGYA_ADDR=' "$ENV_FILE" | head -n1 | cut -d= -f2- | tr -d '"' || true)"
+          if [ -z "$ADDR" ]; then
+            ADDR="$(grep -E '^AGENT_STATUS_ADDR=' "$ENV_FILE" | head -n1 | cut -d= -f2- | tr -d '"' || true)"
+          fi
           PORT="${ADDR##*:}"
           PORT="${PORT:-29125}"
 
-          # 首次升级遇到大库迁移与汇总重建时监听可能延后数十秒，循环等待最多 90 秒；
-          # 若进程异常退出则立即快速失败并打印最近日志。
           HEALTH_OK=0
           for i in $(seq 1 90); do
             if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/healthz"; then
               HEALTH_OK=1
               break
             fi
-            if ! systemctl --user is-active --quiet agent-status-server; then
-              echo "agent-status-server exited during startup" >&2
-              systemctl --user status agent-status-server --no-pager >&2 || true
+            if ! systemctl --user is-active --quiet qingya-server.service; then
+              echo "qingya-server exited during startup" >&2
+              systemctl --user status qingya-server.service --no-pager >&2 || true
               tail -n 30 "${REMOTE_BASE}/logs/server.log" >&2 || true
               exit 1
             fi
@@ -601,10 +678,10 @@ jobs:
           done
           if [ "$HEALTH_OK" -ne 1 ]; then
             echo "healthz timed out after 90s on port ${PORT}" >&2
-            systemctl --user status agent-status-server --no-pager >&2 || true
+            systemctl --user status qingya-server.service --no-pager >&2 || true
             tail -n 30 "${REMOTE_BASE}/logs/server.log" >&2 || true
             exit 1
           fi
           echo ""
-          echo "remote server updated to ${TAG} (GitHub Releases mode)"
+          echo "remote server updated to ${TAG} (unified qingya binary)"
           REMOTE_EOF

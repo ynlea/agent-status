@@ -772,7 +772,15 @@ void main() {
               statusRepositoryProvider.overrideWith(
                 (ref) => _SeededStatusRepository(
                   ref,
-                  const StatusSnapshot(connected: true),
+                  StatusSnapshot(
+                    connected: true,
+                    machines: [
+                      _sampleLocalMachine(
+                        id: 'local-win-1',
+                        name: 'Local-Workstation',
+                      ),
+                    ],
+                  ),
                 ),
               ),
               mcpLiveWsClientFactoryProvider.overrideWithValue(({
@@ -970,7 +978,15 @@ void main() {
               statusRepositoryProvider.overrideWith(
                 (ref) => _SeededStatusRepository(
                   ref,
-                  const StatusSnapshot(connected: true),
+                  StatusSnapshot(
+                    connected: true,
+                    machines: [
+                      _sampleLocalMachine(
+                        id: 'local-win-1',
+                        name: 'Local-Workstation',
+                      ),
+                    ],
+                  ),
                 ),
               ),
               mcpGatewayRepositoryProvider
@@ -1063,7 +1079,15 @@ void main() {
               statusRepositoryProvider.overrideWith(
                 (ref) => _SeededStatusRepository(
                   ref,
-                  const StatusSnapshot(connected: true),
+                  StatusSnapshot(
+                    connected: true,
+                    machines: [
+                      _sampleLocalMachine(
+                        id: 'local-win-1',
+                        name: 'Local-Workstation',
+                      ),
+                    ],
+                  ),
                 ),
               ),
               mcpGatewayRepositoryProvider.overrideWith(
@@ -1169,7 +1193,15 @@ void main() {
               statusRepositoryProvider.overrideWith(
                 (ref) => _SeededStatusRepository(
                   ref,
-                  const StatusSnapshot(connected: true),
+                  StatusSnapshot(
+                    connected: true,
+                    machines: [
+                      _sampleLocalMachine(
+                        id: 'local-win-1',
+                        name: 'Local-Workstation',
+                      ),
+                    ],
+                  ),
                 ),
               ),
               mcpGatewayRepositoryProvider
@@ -1218,7 +1250,15 @@ void main() {
               statusRepositoryProvider.overrideWith(
                 (ref) => _SeededStatusRepository(
                   ref,
-                  const StatusSnapshot(connected: true),
+                  StatusSnapshot(
+                    connected: true,
+                    machines: [
+                      _sampleLocalMachine(
+                        id: 'local-win-1',
+                        name: 'Local-Workstation',
+                      ),
+                    ],
+                  ),
                 ),
               ),
               mcpGatewayRepositoryProvider
@@ -1281,7 +1321,15 @@ void main() {
               statusRepositoryProvider.overrideWith(
                 (ref) => _SeededStatusRepository(
                   ref,
-                  const StatusSnapshot(connected: true),
+                  StatusSnapshot(
+                    connected: true,
+                    machines: [
+                      _sampleLocalMachine(
+                        id: 'local-win-1',
+                        name: 'Local-Workstation',
+                      ),
+                    ],
+                  ),
                 ),
               ),
               mcpGatewayRepositoryProvider.overrideWith((ref) {

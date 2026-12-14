@@ -9,7 +9,6 @@ import java.net.URLEncoder
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToLong
 
@@ -69,8 +68,13 @@ class LiveStatsFetcher(
     fun fetch(baseUrl: String, key: String): LiveStats? {
         if (baseUrl.isBlank() || key.isBlank()) return null
         return runCatching {
-            val root = baseUrl.trimEnd('/')
-            val machines = getJson(root, "/api/v1/machines", key) ?: return@runCatching null
+            var root = baseUrl.trim().trimEnd('/')
+            when {
+                root.endsWith("/api/v2") -> root = root.removeSuffix("/api/v2")
+                root.endsWith("/api/v1") -> root = root.removeSuffix("/api/v1")
+                root.endsWith("/api") -> root = root.removeSuffix("/api")
+            }
+            val machines = getJson(root, "/api/v2/machines", key) ?: return@runCatching null
             val list = machines.optJSONArray("machines") ?: return@runCatching LiveStats()
             var online = 0
             var working = 0
@@ -79,7 +83,7 @@ class LiveStatsFetcher(
                 if (m.optBoolean("online", false)) online++
                 val mid = m.optString("machine_id").trim()
                 if (mid.isEmpty()) continue
-                val path = "/api/v1/machines/${URLEncoder.encode(mid, "UTF-8")}/sessions"
+                val path = "/api/v2/machines/${URLEncoder.encode(mid, "UTF-8")}/sessions"
                 val sessRoot = getJson(root, path, key) ?: continue
                 val sessions = sessRoot.optJSONArray("sessions") ?: continue
                 for (j in 0 until sessions.length()) {
@@ -104,13 +108,11 @@ class LiveStatsFetcher(
         val zone = ZoneId.systemDefault()
         val start = LocalDate.now(zone).atStartOfDay(zone).toInstant()
         val end = Instant.now()
-        val from = DateTimeFormatter.ISO_INSTANT.format(start)
-        val to = DateTimeFormatter.ISO_INSTANT.format(end)
-        // ISO_INSTANT is like 2026-07-21T00:00:00Z — server accepts RFC3339
-        val path = "/api/v1/usage/summary?from=${URLEncoder.encode(from, "UTF-8")}" +
-            "&to=${URLEncoder.encode(to, "UTF-8")}"
+        val tzOffsetMin = zone.rules.getOffset(end).totalSeconds / 60
+        val path = "/api/v2/usage/summary?from_ms=${start.toEpochMilli()}" +
+            "&to_ms=${end.toEpochMilli()}&tz_offset_min=$tzOffsetMin"
         val json = getJson(root, path, key) ?: return null
-        // UsageMetrics embedded: real_usage
+        // UsageMetrics flattened at top-level: real_usage
         return when {
             json.has("real_usage") && !json.isNull("real_usage") -> json.optLong("real_usage", 0L)
             else -> 0L
@@ -124,6 +126,7 @@ class LiveStatsFetcher(
         val req = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $key")
+            .header("X-Qingya-Key", key)
             .header("Accept", "application/json")
             .get()
             .build()

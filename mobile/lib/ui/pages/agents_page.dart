@@ -288,7 +288,9 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
       statusMachines: statusMachines,
       mcpState: mcpState,
       skillState: skillState,
-      restrictToStatusMachines: statusSnap.authoritativeMachineIds != null,
+      restrictToStatusMachines:
+          !conn.demoMode && statusSnap.authoritativeMachineIds != null,
+      filterByStatusMachines: !conn.demoMode,
     );
     final selected = resolveWorkspaceMachine(
       machines,

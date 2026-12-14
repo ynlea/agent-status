@@ -648,7 +648,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
         _stateMutationSeq++;
         state = state.copyWith(connected: true);
       }
-    } else if (type == 'quota_updated') {
+    } else if (type == 'quota_updated' || type == kWsEventQuotaAlert) {
       _ref.read(quotaRepositoryProvider.notifier).onQuotaUpdated();
       if (!state.connected) {
         _stateMutationSeq++;
@@ -738,9 +738,25 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       final agent = '${payload['agent'] ?? 'unknown'}';
       if (machineId.isNotEmpty && sessionId.isNotEmpty) {
         DateTime? at;
-        final rawAt = payload['at'];
-        if (rawAt is String && rawAt.isNotEmpty) {
-          at = DateTime.tryParse(rawAt);
+        final rawAt = payload['at_ms'] ?? payload['ts_ms'] ?? payload['at'];
+        if (rawAt is num) {
+          final v = rawAt.toInt();
+          if (v > 0) {
+            at = DateTime.fromMillisecondsSinceEpoch(
+              v > 1000000000000 ? v : v * 1000,
+              isUtc: true,
+            ).toLocal();
+          }
+        } else if (rawAt is String && rawAt.isNotEmpty) {
+          final asInt = int.tryParse(rawAt.trim());
+          if (asInt != null && asInt > 0) {
+            at = DateTime.fromMillisecondsSinceEpoch(
+              asInt > 1000000000000 ? asInt : asInt * 1000,
+              isUtc: true,
+            ).toLocal();
+          } else {
+            at = DateTime.tryParse(rawAt)?.toLocal();
+          }
         }
         Session? existing;
         for (final e in state.sessions) {

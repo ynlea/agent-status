@@ -191,11 +191,11 @@ void main() {
       'tag': 'v0.2.0',
       'assets': [
         {
-          'name': 'agent-status-monitor-linux-amd64',
+          'name': 'qingya-linux-amd64',
           'os': 'linux',
           'arch': 'amd64',
           'sha256': 'abcd',
-          'proxy_path': '/api/v1/releases/download?version=v0.2.0&os=linux&arch=amd64',
+          'proxy_path': '/api/v2/releases/download?version=v0.2.0&os=linux&arch=amd64',
         },
       ],
     });

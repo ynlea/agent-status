@@ -1,22 +1,24 @@
-﻿# agent-status 安装与本机管理（Windows PowerShell）
+﻿# 轻芽 Qingya (v2) 安装与本机管理（Windows PowerShell，单二进制 qingya.exe）
 # 交互：irm https://raw.githubusercontent.com/ynlea/agent-status/main/scripts/install.ps1 | iex
 # 非交互：
 #   .\install.ps1 install -Role monitor -ServerUrl http://127.0.0.1:29125 -Key KEY -Yes
-#   .\install.ps1 update  -Role all -Version v0.1.1 -Yes
+#   .\install.ps1 install -Role monitor -ServerUrl http://127.0.0.1:29125 -PairToken TOKEN -FromServer -Yes
+#   .\install.ps1 update  -Role all -Version v2.0.0 -Yes
 #   .\install.ps1 status  -Role all
+#   .\install.ps1 doctor
 #   .\install.ps1 uninstall -Purge -Yes
 #   .\install.ps1 rebuild-usage -Role all -Yes -ConfirmRebuildUsage
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('install', 'update', 'status', 'start', 'stop', 'restart', 'enable', 'disable', 'config', 'init-agents', 'uninstall', 'rebuild-usage', '')]
+    [ValidateSet('install', 'update', 'status', 'doctor', 'start', 'stop', 'restart', 'enable', 'disable', 'config', 'init-agents', 'uninstall', 'rebuild-usage', '')]
     [string]$Command = 'install',
 
     [Parameter(Position = 1)]
     [ValidateSet('get', 'set', '')]
     [string]$ConfigAction = '',
 
-    [ValidateSet('server', 'monitor', 'all', '')]
+    [ValidateSet('serve', 'server', 'monitor', 'all', '')]
     [string]$Role = '',
 
     [switch]$Yes,
@@ -26,11 +28,12 @@ param(
     [string]$Key = '',
     [string]$PairToken = '',
     [switch]$FromServer,
-    [string]$Addr = ':29125',
+    [string]$Addr = '0.0.0.0:29125',
     [switch]$NoInitAgents,
     [switch]$NoEnable,
     [string]$LocalBin = '',
     [switch]$ForceConfig,
+    [switch]$Force,
     [switch]$Purge,
     [switch]$ConfirmRebuildUsage,
     [string[]]$Set = @()
@@ -38,9 +41,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
-$Repo = if ($env:AGENT_STATUS_REPO) { $env:AGENT_STATUS_REPO } else { 'ynlea/agent-status' }
-$InstallRoot = if ($env:AGENT_STATUS_HOME) { $env:AGENT_STATUS_HOME } else { Join-Path $env:LOCALAPPDATA 'agent-status' }
+$Repo = if ($env:QINGYA_REPO) { $env:QINGYA_REPO } elseif ($env:AGENT_STATUS_REPO) { $env:AGENT_STATUS_REPO } else { 'ynlea/agent-status' }
+$InstallRoot = if ($env:QINGYA_HOME) { $env:QINGYA_HOME } elseif ($env:AGENT_STATUS_HOME) { $env:AGENT_STATUS_HOME } else { Join-Path $env:LOCALAPPDATA 'agent-status' }
 $BinDir = Join-Path $InstallRoot 'bin'
+$QingyaBin = Join-Path $BinDir 'qingya.exe'
 $ConfigDir = Join-Path $InstallRoot 'config'
 $DataDir = Join-Path $InstallRoot 'data'
 $LogDir = Join-Path $InstallRoot 'logs'
@@ -52,7 +56,7 @@ function Write-Ok([string]$Message) { Write-Host "  ✓  $Message" -ForegroundCo
 function Write-Warn([string]$Message) { Write-Host "  !  $Message" -ForegroundColor Yellow }
 
 # Windows PowerShell 5.1 的 Set-Content -Encoding UTF8 会写 BOM（EF BB BF），
-# Go 的 encoding/json 不接受 BOM，导致 monitor 启动即退出。统一无 BOM 写入。
+# 配置文件（monitor.json / server.env）统一使用无 BOM UTF-8 写入。
 function Write-Utf8NoBom([string]$Path, [string]$Content) {
     $dir = Split-Path -Parent $Path
     if ($dir -and -not (Test-Path $dir)) {
@@ -61,10 +65,12 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     $utf8 = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($Path, $Content, $utf8)
 }
+
 function Write-Hr([string]$Char = '─') {
     $line = ($Char * 54)
     Write-Host "  $line" -ForegroundColor DarkGray
 }
+
 function Write-Step([string]$Message) {
     $script:UiStepCur = [int]$script:UiStepCur + 1
     Write-Host ""
@@ -76,33 +82,37 @@ function Write-Step([string]$Message) {
     }
     Write-Hr
 }
+
 function Write-Banner([string]$Title = '安装向导') {
     Write-Host ""
     Write-Host '  ╭──────────────────────────────────────────────────────╮' -ForegroundColor DarkCyan
     Write-Host '  │                                                      │' -ForegroundColor DarkCyan
-    Write-Host '  │    █████╗  ███████╗                                 │' -ForegroundColor Cyan
-    Write-Host '  │   ██╔══██╗ ██╔════╝                                 │' -ForegroundColor Cyan
-    Write-Host '  │   ███████║ ███████╗  agent-status                   │' -ForegroundColor Blue
-    Write-Host '  │   ██╔══██║ ╚════██║  会话监测 · 用量统计 · 安装器     │' -ForegroundColor DarkBlue
-    Write-Host '  │   ██║  ██║ ███████║                                 │' -ForegroundColor Magenta
-    Write-Host '  │   ╚═╝  ╚═╝ ╚══════╝                                 │' -ForegroundColor DarkMagenta
+    Write-Host '  │    ██████╗  ██╗   ██╗                                │' -ForegroundColor Cyan
+    Write-Host '  │   ██╔═══██╗ ╚██╗ ██╔╝                                │' -ForegroundColor Cyan
+    Write-Host '  │   ██║   ██║  ╚████╔╝   轻芽 Qingya (v2)              │' -ForegroundColor Blue
+    Write-Host '  │   ██║▄▄ ██║   ╚██╔╝    会话监测 · 用量额度 · 单二进制 │' -ForegroundColor DarkBlue
+    Write-Host '  │   ╚██████╔╝    ██║                                   │' -ForegroundColor Magenta
+    Write-Host '  │    ╚══▀▀═╝     ╚═╝                                   │' -ForegroundColor DarkMagenta
     Write-Host '  │                                                      │' -ForegroundColor DarkCyan
     Write-Host ("  │   ▸ {0,-48} │" -f $Title) -ForegroundColor DarkCyan
     Write-Host '  ╰──────────────────────────────────────────────────────╯' -ForegroundColor DarkCyan
     Write-Host ""
 }
+
 function Write-Done([string]$Message = '完成', [string]$Dir = '') {
     Write-Host ""
     Write-Host '  ╭──────────────────────────────────────────────────────╮' -ForegroundColor Green
     Write-Host "  │  ✦  $Message" -ForegroundColor Green
     if ($Dir) { Write-Host "  │  目录  $Dir" -ForegroundColor DarkGray }
-    Write-Host '  │  提示  agent-status status | update | restart | uninstall' -ForegroundColor DarkGray
+    Write-Host '  │  提示  agent-status status | update | doctor | uninstall' -ForegroundColor DarkGray
     Write-Host '  ╰──────────────────────────────────────────────────────╯' -ForegroundColor Green
     Write-Host ""
 }
-function Write-Kv([string]$Key, [string]$Value) {
-    Write-Host ("  {0,-10} {1}" -f $Key, $Value) -ForegroundColor Gray
+
+function Write-Kv([string]$KeyLabel, [string]$Value) {
+    Write-Host ("  {0,-10} {1}" -f $KeyLabel, $Value) -ForegroundColor Gray
 }
+
 function Format-PrettyPath([string]$P) {
     if ($env:USERPROFILE -and $P.StartsWith($env:USERPROFILE, [System.StringComparison]::OrdinalIgnoreCase)) {
         return '~' + $P.Substring($env:USERPROFILE.Length)
@@ -112,16 +122,19 @@ function Format-PrettyPath([string]$P) {
     }
     return $P
 }
-function Write-PathLine([string]$Key, [string]$P) {
-    Write-Host ("  {0,-10} " -f $Key) -NoNewline -ForegroundColor DarkGray
+
+function Write-PathLine([string]$KeyLabel, [string]$P) {
+    Write-Host ("  {0,-10} " -f $KeyLabel) -NoNewline -ForegroundColor DarkGray
     Write-Host (Format-PrettyPath $P) -ForegroundColor Cyan
 }
+
 function Format-HumanSize([long]$Bytes) {
     if ($Bytes -ge 1GB) { return ('{0:N1} GB' -f ($Bytes / 1GB)) }
     if ($Bytes -ge 1MB) { return ('{0:N1} MB' -f ($Bytes / 1MB)) }
     if ($Bytes -ge 1KB) { return ('{0:N1} KB' -f ($Bytes / 1KB)) }
     return "$Bytes B"
 }
+
 function Write-ProgressBar([long]$Current, [long]$Total) {
     $w = 36
     $pct = 0
@@ -132,9 +145,28 @@ function Write-ProgressBar([long]$Current, [long]$Total) {
     $totS = if ($Total -gt 0) { Format-HumanSize $Total } else { '?' }
     Write-Host ("`r  [{0}] {1,3}%  {2} / {3}   " -f $bar, $pct, $curS, $totS) -NoNewline -ForegroundColor Cyan
 }
+
 function Die([string]$Message) {
     Write-Host "  ✗  $Message" -ForegroundColor Red
     throw $Message
+}
+
+function Normalize-Role([string]$R) {
+    switch ($R) {
+        ''        { return '' }
+        'serve'   { return 'server' }
+        'server'  { return 'server' }
+        'monitor' { return 'monitor' }
+        'all'     { return 'all' }
+        default   { Die "-Role 只能是 serve|server|monitor|all（收到: $R）" }
+    }
+}
+
+function Normalize-ListenAddr([string]$A) {
+    if ([string]::IsNullOrWhiteSpace($A)) { return '0.0.0.0:29125' }
+    $t = $A.Trim()
+    if ($t.StartsWith(':')) { return "0.0.0.0$t" }
+    return $t
 }
 
 function Ensure-Dirs {
@@ -162,60 +194,90 @@ function Read-Prompt([string]$Message, [string]$Default = '') {
     return Read-Host $Message
 }
 
-
 function Normalize-Version([string]$V) {
     if ([string]::IsNullOrWhiteSpace($V)) { return '' }
     $v = $V.Trim()
+    if ($v.StartsWith('qingya ', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $v = $v.Substring(7).Trim()
+    }
     if ($v.StartsWith('v') -or $v.StartsWith('V')) { $v = $v.Substring(1) }
     return $v
 }
 
-function Get-LocalBinaryVersion([string]$RoleName) {
-    $exe = Join-Path $BinDir ("agent-status-{0}.exe" -f $RoleName)
-    if (-not (Test-Path $exe)) { return '' }
+function Get-LocalBinaryVersion {
+    if (-not (Test-Path $QingyaBin)) { return '' }
     try {
-        $out = & $exe -version 2>$null
+        $out = & $QingyaBin --version 2>$null
         if ($out -is [array]) { $out = $out | Select-Object -First 1 }
         $s = [string]$out
         if ([string]::IsNullOrWhiteSpace($s)) { return '' }
-        if ($s -match 'flag|Usage|error') { return '' }
-        return $s.Trim()
+        if ($s -match 'error:|Usage:') { return '' }
+        $s = $s.Trim()
+        if ($s.StartsWith('qingya ', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $s = $s.Substring(7).Trim()
+        }
+        return $s
     } catch {
         return ''
     }
 }
 
-function Test-ShouldSkipUpdate([string]$RoleName, [string]$Target) {
+function Test-ShouldSkipUpdate([string]$Target) {
     if ($Force) { return $false }
-    $local = Get-LocalBinaryVersion $RoleName
+    $local = Get-LocalBinaryVersion
     if ([string]::IsNullOrWhiteSpace($local) -or $local -eq 'dev') { return $false }
     $ln = Normalize-Version $local
     $tn = Normalize-Version $Target
     return ($ln -ne '' -and $tn -ne '' -and $ln -eq $tn)
 }
 
-
 function Get-ReleaseTag {
     if ($Version -ne 'latest') { return $Version }
-    $headers = @{ 'User-Agent' = 'agent-status-installer' }
+    $headers = @{ 'User-Agent' = 'qingya-installer/2.0' }
     if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN" }
     elseif ($env:GH_TOKEN) { $headers['Authorization'] = "Bearer $env:GH_TOKEN" }
     try {
         $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
-        if (-not $rel.tag_name) { throw "empty tag" }
+        if (-not $rel.tag_name) { throw 'empty tag' }
         return $rel.tag_name
     } catch {
         if ("$_" -match 'rate limit') {
-            Die "GitHub API 限流。请用 -Version v0.1.1 指定版本，或设置 GITHUB_TOKEN / GH_TOKEN 环境变量。"
+            Die 'GitHub API 限流。请用 -Version v2.0.0 指定版本，或设置 GITHUB_TOKEN / GH_TOKEN 环境变量。'
         }
         Die "无法获取 $Repo 的最新 Release（请确认仓库已公开且已发版）"
     }
 }
 
+function Get-PidPath([string]$RoleName) {
+    Join-Path $StateDir ("$RoleName.pid")
+}
+
+function Get-TaskName([string]$RoleName) {
+    if ($RoleName -eq 'server') { return 'QingyaServer' }
+    return 'QingyaMonitor'
+}
+
+function Get-LegacyTaskName([string]$RoleName) {
+    if ($RoleName -eq 'server') { return 'AgentStatusServer' }
+    return 'AgentStatusMonitor'
+}
+
+function Test-RoleRunning([string]$RoleName) {
+    $pidPath = Get-PidPath $RoleName
+    if (Test-Path $pidPath) {
+        $old = Get-Content $pidPath -ErrorAction SilentlyContinue
+        if ($old) {
+            $p = Get-Process -Id ([int]$old) -ErrorAction SilentlyContinue
+            if ($p) { return $true }
+        }
+    }
+    return $false
+}
+
 function Stop-RoleProcesses([string]$RoleName) {
-    # 覆盖 exe 前必须释放文件锁（Windows 不允许替换正在运行的二进制）
-    $procName = if ($RoleName -eq 'server') { 'agent-status-server' } else { 'agent-status-monitor' }
-    $dest = Join-Path $BinDir ($procName + '.exe')
+    $subcmd = if ($RoleName -eq 'server') { 'serve' } else { 'monitor' }
+    $legacyProcName = if ($RoleName -eq 'server') { 'agent-status-server' } else { 'agent-status-monitor' }
+    $legacyExe = Join-Path $BinDir ($legacyProcName + '.exe')
     $stopped = $false
 
     $pidPath = Get-PidPath $RoleName
@@ -231,22 +293,89 @@ function Stop-RoleProcesses([string]$RoleName) {
         Remove-Item $pidPath -Force -ErrorAction SilentlyContinue
     }
 
-    Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
-        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-        $stopped = $true
-    }
-
-    # 按完整路径再扫一遍（进程名被改过时）
+    # 仅按完整路径 + 子命令停止本安装目录下的 qingya.exe，绝不误杀桌面 GUI 主程序 Qingya\qingya.exe
     Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $dest) } |
+        Where-Object {
+            ($_.ExecutablePath -and ($_.ExecutablePath -ieq $QingyaBin) -and ($_.CommandLine -match "\b$subcmd\b")) -or
+            ($_.ExecutablePath -and ($_.ExecutablePath -ieq $legacyExe))
+        } |
         ForEach-Object {
             Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
             $stopped = $true
         }
 
+    Get-Process -Name $legacyProcName -ErrorAction SilentlyContinue | ForEach-Object {
+        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        $stopped = $true
+    }
+
     if ($stopped) {
-        Write-Info "已停止运行中的 $RoleName，以便替换二进制"
+        Write-Info "已停止运行中的 $RoleName"
+        Start-Sleep -Milliseconds 400
+    }
+}
+
+function Stop-AllManagedQingyaProcesses {
+    # Windows 不允许覆盖正在运行的 exe，替换单二进制 qingya.exe 前需先停止本目录下的全部受管进程
+    $stopped = $false
+    foreach ($r in @('server', 'monitor')) {
+        $pidPath = Get-PidPath $r
+        if (Test-Path $pidPath) {
+            $old = Get-Content $pidPath -ErrorAction SilentlyContinue
+            if ($old) {
+                $p = Get-Process -Id ([int]$old) -ErrorAction SilentlyContinue
+                if ($p) {
+                    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                    $stopped = $true
+                }
+            }
+            Remove-Item $pidPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.ExecutablePath -and (
+                ($_.ExecutablePath -ieq $QingyaBin) -or
+                ($_.ExecutablePath -ieq (Join-Path $BinDir 'agent-status-server.exe')) -or
+                ($_.ExecutablePath -ieq (Join-Path $BinDir 'agent-status-monitor.exe'))
+            )
+        } |
+        ForEach-Object {
+            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+            $stopped = $true
+        }
+    if ($stopped) {
+        Write-Info '已释放受管 qingya.exe 文件锁'
         Start-Sleep -Milliseconds 500
+    }
+}
+
+function Remove-LegacyServices([string]$RoleName) {
+    $legacyTask = Get-LegacyTaskName $RoleName
+    $legacyName = if ($RoleName -eq 'server') { 'agent-status-server' } else { 'agent-status-monitor' }
+    $legacyExe = Join-Path $BinDir ($legacyName + '.exe')
+    $cleaned = $false
+
+    try {
+        $existingTask = Get-ScheduledTask -TaskName $legacyTask -ErrorAction SilentlyContinue
+        if ($existingTask) {
+            Unregister-ScheduledTask -TaskName $legacyTask -Confirm:$false -ErrorAction SilentlyContinue
+            $cleaned = $true
+        }
+    } catch {}
+
+    Get-Process -Name $legacyName -ErrorAction SilentlyContinue | ForEach-Object {
+        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        $cleaned = $true
+    }
+    foreach ($f in @($legacyExe, "$legacyExe.bak")) {
+        if (Test-Path $f) {
+            Remove-Item $f -Force -ErrorAction SilentlyContinue
+            $cleaned = $true
+        }
+    }
+    if ($cleaned) {
+        Write-Ok "已清理旧版 Go 计划任务与二进制 ($legacyTask)"
     }
 }
 
@@ -261,49 +390,50 @@ function Copy-BinaryWithRetry([string]$Src, [string]$Dest, [int]$Retries = 5) {
             Start-Sleep -Milliseconds (300 * $i)
         }
     }
-    throw "无法写入 $Dest（文件仍被占用）。请先关闭 agent-status 进程后重试。`n$last"
+    throw "无法写入 $Dest（文件仍被占用）。请先关闭该目录下的 qingya.exe 进程后重试。`n$last"
 }
 
-function Install-Binary([string]$RoleName) {
-    $destName = if ($RoleName -eq 'server') { 'agent-status-server.exe' } else { 'agent-status-monitor.exe' }
-    $dest = Join-Path $BinDir $destName
+function Install-Binary {
+    $dest = $QingyaBin
 
-    # 先停进程，避免 Windows 文件锁
     if (Test-Path $dest) {
-        Stop-RoleProcesses $RoleName
+        Stop-AllManagedQingyaProcesses
     }
 
     if ($LocalBin) {
-        $src = Join-Path $LocalBin $destName
+        $src = Join-Path $LocalBin 'qingya.exe'
         if (-not (Test-Path $src)) {
-            $src = Join-Path $LocalBin ("agent-status-{0}-windows-amd64.exe" -f $RoleName)
+            $src = Join-Path $LocalBin 'qingya-windows-amd64.exe'
         }
-        if (-not (Test-Path $src)) { Die "本地二进制不存在于: $LocalBin" }
+        if (-not (Test-Path $src)) { Die "本地二进制不存在于: $LocalBin（需 qingya.exe 或 qingya-windows-amd64.exe）" }
         if (Test-Path $dest) {
             Copy-Item $dest "$dest.bak" -Force -ErrorAction SilentlyContinue
             Write-Info "已备份 $(Format-PrettyPath "$dest.bak")"
         }
         Copy-BinaryWithRetry $src $dest
         Write-PathLine '安装到' $dest
-        Write-Ok '二进制就绪（本地文件）'
+        Write-Ok '单二进制 qingya.exe 就绪（本地文件）'
         return
     }
 
     if ($FromServer) {
         if (-not $ServerUrl) { Die '-FromServer 需要指定 -ServerUrl（或 -Server）' }
-        if (-not $Key) { Die '-FromServer 需要密钥或 -PairToken' }
-        $archRaw = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-        $arch = if ($archRaw -match 'ARM64') { 'arm64' } else { 'amd64' }
-        $asset = "agent-status-$RoleName-windows-$arch.exe"
-        $url = "$($ServerUrl.TrimEnd('/'))/api/v1/releases/download?version=$Version&os=windows&arch=$arch&component=$RoleName"
+        $arch = 'amd64'
+        $asset = "qingya-windows-$arch.exe"
+        $url = "$($ServerUrl.TrimEnd('/'))/api/v2/releases/download?version=$Version&os=windows&arch=$arch&proxy=1"
         $tmp = Join-Path $env:TEMP $asset
         Write-Host ("  {0,-10} {1}  " -f '资源', $asset) -NoNewline -ForegroundColor DarkGray
         Write-Host "(server:$Version)" -ForegroundColor Magenta
-        $headers = @{ 'Authorization' = "Bearer $Key"; 'User-Agent' = 'agent-status-installer' }
+        $headers = @{ 'User-Agent' = 'qingya-installer/2.0' }
+        if ($Key) { $headers['Authorization'] = "Bearer $Key" }
         $resp = Invoke-WebRequest -Uri $url -Headers $headers -OutFile $tmp -PassThru -UseBasicParsing
         $expectedSha = ''
-        if ($resp -and $resp.Headers -and $resp.Headers['X-Content-SHA256']) {
-            $expectedSha = ([string]$resp.Headers['X-Content-SHA256']).Trim().ToLower()
+        if ($resp -and $resp.Headers) {
+            if ($resp.Headers['X-Checksum-SHA256']) {
+                $expectedSha = ([string]$resp.Headers['X-Checksum-SHA256']).Trim().ToLower()
+            } elseif ($resp.Headers['X-Content-SHA256']) {
+                $expectedSha = ([string]$resp.Headers['X-Content-SHA256']).Trim().ToLower()
+            }
         }
         if ($expectedSha) {
             $actualSha = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLower()
@@ -317,20 +447,16 @@ function Install-Binary([string]$RoleName) {
             Copy-Item $dest "$dest.bak" -Force -ErrorAction SilentlyContinue
             Write-Info "已备份 $(Format-PrettyPath "$dest.bak")"
         }
-        Stop-RoleProcesses $RoleName
+        Stop-AllManagedQingyaProcesses
         Copy-BinaryWithRetry $tmp $dest
         Remove-Item $tmp -Force -ErrorAction SilentlyContinue
         Write-PathLine '安装到' $dest
-        Write-Ok '二进制就绪（服务端转发）'
+        Write-Ok '单二进制 qingya.exe 就绪（服务端转发）'
         return
     }
 
     $tag = Get-ReleaseTag
-    $asset = if ($RoleName -eq 'server') {
-        'agent-status-server-windows-amd64.exe'
-    } else {
-        'agent-status-monitor-windows-amd64.exe'
-    }
+    $asset = 'qingya-windows-amd64.exe'
     $url = "https://github.com/$Repo/releases/download/$tag/$asset"
     $tmp = Join-Path $env:TEMP $asset
     Write-Host ("  {0,-10} {1}  " -f '资源', $asset) -NoNewline -ForegroundColor DarkGray
@@ -341,7 +467,7 @@ function Install-Binary([string]$RoleName) {
 
     try {
         $req = [System.Net.HttpWebRequest]::Create($url)
-        $req.UserAgent = 'agent-status-installer'
+        $req.UserAgent = 'qingya-installer/2.0'
         $req.Method = 'GET'
         $resp = $req.GetResponse()
         $total = $resp.ContentLength
@@ -372,31 +498,86 @@ function Install-Binary([string]$RoleName) {
         Copy-Item $dest "$dest.bak" -Force -ErrorAction SilentlyContinue
         Write-Info "已备份 $(Format-PrettyPath "$dest.bak")"
     }
-    # 再次确保无锁（下载期间可能被计划任务拉起）
-    Stop-RoleProcesses $RoleName
+    Stop-AllManagedQingyaProcesses
     Copy-BinaryWithRetry $tmp $dest
     Remove-Item $tmp -Force -ErrorAction SilentlyContinue
     Write-PathLine '安装到' $dest
-    Write-Ok '二进制就绪'
+    Write-Ok '单二进制 qingya.exe 就绪'
+}
+
+function Read-ServerEnvValue([string]$Suffix) {
+    $envPath = Join-Path $ConfigDir 'server.env'
+    if (-not (Test-Path $envPath)) { return '' }
+    $lines = Get-Content $envPath
+    foreach ($prefix in @("QINGYA_$Suffix=", "AGENT_STATUS_$Suffix=")) {
+        $line = $lines | Where-Object { $_.StartsWith($prefix) } | Select-Object -First 1
+        if ($line) { return $line.Substring($prefix.Length).Trim() }
+    }
+    return ''
+}
+
+function Migrate-ServerEnvIfNeeded {
+    $path = Join-Path $ConfigDir 'server.env'
+    if (-not (Test-Path $path)) { return }
+    $rawLines = Get-Content $path
+    if ($rawLines | Where-Object { $_ -match '^QINGYA_KEY=' }) {
+        $curAddr = Read-ServerEnvValue 'ADDR'
+        $normAddr = Normalize-ListenAddr $curAddr
+        if ($curAddr -and ($curAddr -ne $normAddr)) {
+            $updated = $rawLines | ForEach-Object {
+                if ($_ -match '^QINGYA_ADDR=') { "QINGYA_ADDR=$normAddr" } else { $_ }
+            }
+            Write-Utf8NoBom $path (($updated -join [Environment]::NewLine) + [Environment]::NewLine)
+        }
+        return
+    }
+    if (-not ($rawLines | Where-Object { $_ -match '^AGENT_STATUS_' })) { return }
+
+    Copy-Item $path ("$path.v1.bak-{0:yyyyMMddHHmmss}" -f (Get-Date)) -Force
+    $oldAddr = Normalize-ListenAddr (Read-ServerEnvValue 'ADDR')
+    $oldKey = Read-ServerEnvValue 'KEY'
+    $oldDb = Read-ServerEnvValue 'DB'
+    $oldSecret = Read-ServerEnvValue 'SECRET_KEY'
+    $oldPub = Read-ServerEnvValue 'PUBLIC_URL'
+    $oldRepo = Read-ServerEnvValue 'RELEASE_REPO'
+    $oldCache = Read-ServerEnvValue 'RELEASE_CACHE_DIR'
+    if ([string]::IsNullOrWhiteSpace($oldDb) -or $oldDb.EndsWith('agent-status.db', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $oldDb = Join-Path $DataDir 'qingya.db'
+    }
+
+    $out = @(
+        "QINGYA_ADDR=$oldAddr"
+        "QINGYA_KEY=$oldKey"
+        "QINGYA_DB=$oldDb"
+    )
+    if ($oldSecret) { $out += "QINGYA_SECRET_KEY=$oldSecret" }
+    if ($oldPub) { $out += "QINGYA_PUBLIC_URL=$oldPub" }
+    if ($oldRepo) { $out += "QINGYA_RELEASE_REPO=$oldRepo" }
+    if ($oldCache) { $out += "QINGYA_RELEASE_CACHE_DIR=$oldCache" }
+    Write-Utf8NoBom $path (($out -join [Environment]::NewLine) + [Environment]::NewLine)
+    Write-Ok '已将旧版 server.env 迁移至 v2 QINGYA_* 环境变量（原文件已备份）'
 }
 
 function Write-ServerEnv([string]$KeyValue, [string]$AddrValue) {
     $path = Join-Path $ConfigDir 'server.env'
+    $normAddr = Normalize-ListenAddr $AddrValue
     if ((Test-Path $path) -and -not $ForceConfig) {
+        Migrate-ServerEnvIfNeeded
         Write-PathLine '保留配置' $path
         return
     }
     if (Test-Path $path) {
         Copy-Item $path ("$path.bak-{0:yyyyMMddHHmmss}" -f (Get-Date)) -Force
     }
-    $db = Join-Path $DataDir 'agent-status.db'
+    $db = Join-Path $DataDir 'qingya.db'
     $content = @"
-AGENT_STATUS_ADDR=$AddrValue
-AGENT_STATUS_KEY=$KeyValue
-AGENT_STATUS_DB=$db
+QINGYA_ADDR=$normAddr
+QINGYA_KEY=$KeyValue
+QINGYA_DB=$db
 "@
     Write-Utf8NoBom $path $content
-    Write-PathLine '写入' $path; Write-Ok '配置已就绪'
+    Write-PathLine '写入' $path
+    Write-Ok '配置已就绪'
 }
 
 function Write-MonitorJson([string]$Url, [string]$KeyValue) {
@@ -418,40 +599,38 @@ function Write-MonitorJson([string]$Url, [string]$KeyValue) {
         report_interval_sec  = 60
         codex_file_watch     = $true
         codex_sessions_dir   = ''
-        state_file           = ''
     }
     Write-Utf8NoBom $path ($obj | ConvertTo-Json)
     Write-PathLine '写入' $path
     Write-Ok '配置已就绪'
 }
 
-function Get-PidPath([string]$RoleName) {
-    Join-Path $StateDir ("$RoleName.pid")
-}
-
-function Get-TaskName([string]$RoleName) {
-    if ($RoleName -eq 'server') { return 'AgentStatusServer' }
-    return 'AgentStatusMonitor'
-}
-
 function Get-StartInfo([string]$RoleName) {
     if ($RoleName -eq 'server') {
-        $exe = Join-Path $BinDir 'agent-status-server.exe'
         $envFile = Join-Path $ConfigDir 'server.env'
         if (-not (Test-Path $envFile)) { Die "缺少文件 $envFile" }
+        Migrate-ServerEnvIfNeeded
         Get-Content $envFile | ForEach-Object {
             if ($_ -match '^\s*#' -or $_ -match '^\s*$') { return }
             $k, $v = $_ -split '=', 2
+            $k = $k.Trim()
+            $v = $v.Trim()
+            if ($k -eq 'QINGYA_ADDR' -or $k -eq 'AGENT_STATUS_ADDR') {
+                $v = Normalize-ListenAddr $v
+            }
             Set-Item -Path "Env:$k" -Value $v
         }
-        return @{ FilePath = $exe; ArgumentList = @(); Log = (Join-Path $LogDir 'server.log') }
+        if (-not $env:QINGYA_ADDR -and $env:AGENT_STATUS_ADDR) { $env:QINGYA_ADDR = Normalize-ListenAddr $env:AGENT_STATUS_ADDR }
+        if (-not $env:QINGYA_KEY -and $env:AGENT_STATUS_KEY) { $env:QINGYA_KEY = $env:AGENT_STATUS_KEY }
+        if (-not $env:QINGYA_DB -and $env:AGENT_STATUS_DB) { $env:QINGYA_DB = $env:AGENT_STATUS_DB }
+        return @{ FilePath = $QingyaBin; ArgumentList = @('serve'); Log = (Join-Path $LogDir 'server.log') }
     }
-    $exe = Join-Path $BinDir 'agent-status-monitor.exe'
     $cfg = Join-Path $ConfigDir 'monitor.json'
-    return @{ FilePath = $exe; ArgumentList = @('-config', $cfg); Log = (Join-Path $LogDir 'monitor.log') }
+    return @{ FilePath = $QingyaBin; ArgumentList = @('monitor', '--config', $cfg); Log = (Join-Path $LogDir 'monitor.log') }
 }
 
 function Start-Role([string]$RoleName) {
+    if (-not (Test-Path $QingyaBin)) { Die "单二进制不存在: $QingyaBin" }
     $pidPath = Get-PidPath $RoleName
     if (Test-Path $pidPath) {
         $old = Get-Content $pidPath -ErrorAction SilentlyContinue
@@ -464,39 +643,27 @@ function Start-Role([string]$RoleName) {
         }
     }
     $info = Get-StartInfo $RoleName
-    # PowerShell 不允许 stdout/stderr 重定向到同一文件，因此拆成 .log / .err.log
     $logOut = $info.Log
     $logErr = [System.IO.Path]::ChangeExtension($logOut, '.err.log')
     if ($logOut -eq $logErr) { $logErr = "$logOut.err" }
     New-Item -ItemType Directory -Force -Path (Split-Path $logOut) | Out-Null
-    $prevPidEnv = $env:AGENT_STATUS_PID_FILE
+    $prevQyPid = $env:QINGYA_PID_FILE
+    $prevLegacyPid = $env:AGENT_STATUS_PID_FILE
+    $env:QINGYA_PID_FILE = $pidPath
     $env:AGENT_STATUS_PID_FILE = $pidPath
     try {
         $p = Start-Process -FilePath $info.FilePath -ArgumentList $info.ArgumentList -WorkingDirectory $InstallRoot `
             -WindowStyle Hidden -PassThru -RedirectStandardOutput $logOut -RedirectStandardError $logErr
     } finally {
-        if ($null -eq $prevPidEnv) {
-            Remove-Item Env:AGENT_STATUS_PID_FILE -ErrorAction SilentlyContinue
-        } else {
-            $env:AGENT_STATUS_PID_FILE = $prevPidEnv
-        }
+        if ($null -eq $prevQyPid) { Remove-Item Env:QINGYA_PID_FILE -ErrorAction SilentlyContinue } else { $env:QINGYA_PID_FILE = $prevQyPid }
+        if ($null -eq $prevLegacyPid) { Remove-Item Env:AGENT_STATUS_PID_FILE -ErrorAction SilentlyContinue } else { $env:AGENT_STATUS_PID_FILE = $prevLegacyPid }
     }
     Set-Content -Path $pidPath -Value $p.Id -Encoding ascii
     Write-Log "已启动 $RoleName pid=$($p.Id)"
 }
 
 function Stop-Role([string]$RoleName) {
-    $pidPath = Get-PidPath $RoleName
-    if (Test-Path $pidPath) {
-        $old = Get-Content $pidPath -ErrorAction SilentlyContinue
-        if ($old) {
-            Stop-Process -Id ([int]$old) -Force -ErrorAction SilentlyContinue
-        }
-        Remove-Item $pidPath -Force -ErrorAction SilentlyContinue
-    }
-    # fallback by name
-    $name = if ($RoleName -eq 'server') { 'agent-status-server' } else { 'agent-status-monitor' }
-    Get-Process -Name $name -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Stop-RoleProcesses $RoleName
     Write-Log "已停止 $RoleName"
 }
 
@@ -519,6 +686,12 @@ $StateDir = Join-Path $InstallRoot 'state'
 New-Item -ItemType Directory -Force -Path $LogDir, $StateDir | Out-Null
 
 function Get-PidPath([string]$RoleName) { Join-Path $StateDir ("$RoleName.pid") }
+function Normalize-Addr([string]$A) {
+    if ([string]::IsNullOrWhiteSpace($A)) { return '0.0.0.0:29125' }
+    $t = $A.Trim()
+    if ($t.StartsWith(':')) { return "0.0.0.0$t" }
+    return $t
+}
 
 $pidPath = Get-PidPath $Role
 if (Test-Path $pidPath) {
@@ -529,27 +702,35 @@ if (Test-Path $pidPath) {
     }
 }
 
+$exe = Join-Path $BinDir 'qingya.exe'
+if (-not (Test-Path $exe)) { exit 1 }
+
 if ($Role -eq 'server') {
-    $exe = Join-Path $BinDir 'agent-status-server.exe'
     $envFile = Join-Path $ConfigDir 'server.env'
     if (Test-Path $envFile) {
         Get-Content $envFile | ForEach-Object {
             if ($_ -match '^\s*#' -or $_ -match '^\s*$') { return }
             $k, $v = $_ -split '=', 2
+            $k = $k.Trim()
+            $v = $v.Trim()
+            if ($k -eq 'QINGYA_ADDR' -or $k -eq 'AGENT_STATUS_ADDR') { $v = Normalize-Addr $v }
             Set-Item -Path "Env:$k" -Value $v
         }
     }
-    $argsList = @()
+    if (-not $env:QINGYA_ADDR -and $env:AGENT_STATUS_ADDR) { $env:QINGYA_ADDR = Normalize-Addr $env:AGENT_STATUS_ADDR }
+    if (-not $env:QINGYA_KEY -and $env:AGENT_STATUS_KEY) { $env:QINGYA_KEY = $env:AGENT_STATUS_KEY }
+    if (-not $env:QINGYA_DB -and $env:AGENT_STATUS_DB) { $env:QINGYA_DB = $env:AGENT_STATUS_DB }
+    $argsList = @('serve')
     $logOut = Join-Path $LogDir 'server.log'
 } else {
-    $exe = Join-Path $BinDir 'agent-status-monitor.exe'
     $cfg = Join-Path $ConfigDir 'monitor.json'
-    $argsList = @('-config', $cfg)
+    $argsList = @('monitor', '--config', $cfg)
     $logOut = Join-Path $LogDir 'monitor.log'
 }
-if (-not (Test-Path $exe)) { exit 1 }
+
 $logErr = [System.IO.Path]::ChangeExtension($logOut, '.err.log')
 if ($logOut -eq $logErr) { $logErr = "$logOut.err" }
+$env:QINGYA_PID_FILE = $pidPath
 $env:AGENT_STATUS_PID_FILE = $pidPath
 $p = Start-Process -FilePath $exe -ArgumentList $argsList -WorkingDirectory $InstallRoot `
     -WindowStyle Hidden -PassThru -RedirectStandardOutput $logOut -RedirectStandardError $logErr
@@ -577,7 +758,9 @@ function Enable-Role([string]$RoleName) {
 
 function Disable-Role([string]$RoleName) {
     $task = Get-TaskName $RoleName
+    $legacy = Get-LegacyTaskName $RoleName
     Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $legacy -Confirm:$false -ErrorAction SilentlyContinue
     Write-Log "已关闭开机任务 $task"
 }
 
@@ -604,14 +787,15 @@ function Install-CliShim {
         if (-not $exists) {
             $newUserPath = if ($parts.Count -gt 0) { ($parts + $normTarget) -join ';' } else { $normTarget }
             [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
-            Write-Ok "已将命令目录写入用户 PATH（新开终端可直接运行 agent-status）"
+            Write-Ok '已将命令目录写入用户 PATH（新开终端可直接运行 qingya 与 agent-status）'
         }
         if (-not (($env:Path -split ';') | Where-Object { $_.Trim().TrimEnd('\').Equals($normTarget, [System.StringComparison]::OrdinalIgnoreCase) })) {
             $env:Path = "$env:Path;$normTarget"
         }
-        Write-PathLine '命令入口' $shimPath
+        Write-PathLine '管理入口' $shimPath
+        if (Test-Path $QingyaBin) { Write-PathLine 'CLI 入口' $QingyaBin }
     } catch {
-        Write-Warn "写入 agent-status 全局命令失败: $_"
+        Write-Warn "写入全局命令失败: $_"
     }
 }
 
@@ -631,14 +815,20 @@ function Uninstall-CliShim {
 }
 
 function Expand-Roles([string]$R) {
-    if ([string]::IsNullOrWhiteSpace($R) -or $R -eq 'all') {
+    $norm = Normalize-Role $R
+    if ([string]::IsNullOrWhiteSpace($norm) -or $norm -eq 'all') {
         $list = @()
-        if (Test-Path (Join-Path $BinDir 'agent-status-server.exe')) { $list += 'server' }
-        if (Test-Path (Join-Path $BinDir 'agent-status-monitor.exe')) { $list += 'monitor' }
-        if ($list.Count -eq 0) { Die '尚未安装，请指定 -Role server|monitor' }
+        $hasServerTask = $false
+        $hasMonitorTask = $false
+        try { $hasServerTask = [bool](Get-ScheduledTask -TaskName 'QingyaServer' -ErrorAction SilentlyContinue) -or [bool](Get-ScheduledTask -TaskName 'AgentStatusServer' -ErrorAction SilentlyContinue) } catch {}
+        try { $hasMonitorTask = [bool](Get-ScheduledTask -TaskName 'QingyaMonitor' -ErrorAction SilentlyContinue) -or [bool](Get-ScheduledTask -TaskName 'AgentStatusMonitor' -ErrorAction SilentlyContinue) } catch {}
+
+        if ((Test-Path (Join-Path $ConfigDir 'server.env')) -or $hasServerTask -or (Test-Path (Join-Path $BinDir 'agent-status-server.exe'))) { $list += 'server' }
+        if ((Test-Path (Join-Path $ConfigDir 'monitor.json')) -or $hasMonitorTask -or (Test-Path (Join-Path $BinDir 'agent-status-monitor.exe'))) { $list += 'monitor' }
+        if ($list.Count -eq 0) { Die '尚未安装，请指定 -Role serve|monitor|all' }
         return $list
     }
-    return @($R)
+    return @($norm)
 }
 
 function Detect-Claude {
@@ -654,9 +844,8 @@ function Detect-Codex {
 }
 
 function Init-Agents {
-    $mon = Join-Path $BinDir 'agent-status-monitor.exe'
     $cfg = Join-Path $ConfigDir 'monitor.json'
-    if (-not (Test-Path $mon)) { Die '监测端二进制不存在' }
+    if (-not (Test-Path $QingyaBin)) { Die '单二进制 qingya.exe 不存在' }
     if (-not (Test-Path $cfg)) { Die "监测端配置不存在: $cfg" }
 
     $claudeOk = Detect-Claude
@@ -680,21 +869,26 @@ function Init-Agents {
     }
     Write-Host '  ╰──────────────────────────────────────────────────────╯' -ForegroundColor Magenta
 
-    if ($claudeOk) {
-        Write-Info '初始化已探测代理的状态监控 hooks/插件...'
-        try {
-            $out = & $mon setup --all --config $cfg 2>&1 | Out-String
-            if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw $out }
-            Write-Ok '多代理状态接入已完成（可用 agent-status-monitor setup --detect 查看详情）'
-        } catch {
-            Write-Warn "多代理状态接入初始化失败: $_"
-        }
-    } else {
-        try { & $mon setup --all --config $cfg 2>&1 | Out-Null } catch {}
-        Write-Info '已完成多代理自动探测与状态接入'
+    Write-Info '初始化已探测代理的状态监控 hooks/插件...'
+    try {
+        $out = & $QingyaBin setup --all --config $cfg 2>&1 | Out-String
+        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw $out }
+        Write-Ok '多代理状态接入已完成（可用 qingya setup --detect 或 qingya doctor 查看详情）'
+    } catch {
+        Write-Warn "多代理状态接入初始化失败: $_"
     }
     if ($codexOk) {
         Write-Info 'Codex 走文件监听，无需额外 hooks'
+    }
+}
+
+function Invoke-Doctor {
+    if (-not (Test-Path $QingyaBin)) { Die '单二进制 qingya.exe 不存在，请先执行 install' }
+    $cfg = Join-Path $ConfigDir 'monitor.json'
+    if (Test-Path $cfg) {
+        & $QingyaBin doctor --config $cfg
+    } else {
+        & $QingyaBin doctor
     }
 }
 
@@ -703,19 +897,14 @@ function Show-Status {
     Write-Host '  ╭──────────────────────────────────────────────────────╮' -ForegroundColor DarkCyan
     Write-Host '  │  系统状态                                             │' -ForegroundColor DarkCyan
     Write-Host '  ╰──────────────────────────────────────────────────────╯' -ForegroundColor DarkCyan
+    $ver = Get-LocalBinaryVersion
     foreach ($r in Expand-Roles $Role) {
         Write-Host ""
         Write-Host "  ◆ $r" -ForegroundColor Magenta
         Write-Hr '·'
-        $exe = Join-Path $BinDir ("agent-status-{0}.exe" -f $r)
-        if (Test-Path $exe) {
-            Write-Kv '二进制' $exe
-            if ($r -eq 'monitor') {
-                try {
-                    $ver = & $exe -version 2>$null
-                    if ($ver) { Write-Kv '版本' "$ver" }
-                } catch {}
-            }
+        if (Test-Path $QingyaBin) {
+            Write-Kv '二进制' $QingyaBin
+            if ($ver) { Write-Kv '版本' $ver }
         } else {
             Write-Kv '二进制' '缺失'
         }
@@ -728,11 +917,17 @@ function Show-Status {
         } else {
             Write-Kv '进程' '○ stopped'
         }
+        $taskName = Get-TaskName $r
+        try {
+            $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($t) { Write-Kv '计划任务' "$taskName ($($t.State))" }
+        } catch {}
         if ($r -eq 'server' -and (Test-Path (Join-Path $ConfigDir 'server.env'))) {
             Get-Content (Join-Path $ConfigDir 'server.env') | ForEach-Object {
-                if ($_ -match '^AGENT_STATUS_KEY=') { Write-Kv 'KEY' '****' }
-                elseif ($_ -match '^AGENT_STATUS_ADDR=(.*)$') { Write-Kv 'ADDR' $Matches[1] }
-                elseif ($_ -match '^AGENT_STATUS_DB=(.*)$') { Write-Kv 'DB' $Matches[1] }
+                if ($_ -match '^(QINGYA|AGENT_STATUS)_KEY=') { Write-Kv 'KEY' '****' }
+                elseif ($_ -match '^(QINGYA|AGENT_STATUS)_SECRET_KEY=') { Write-Kv 'SECRET' '****' }
+                elseif ($_ -match '^(QINGYA|AGENT_STATUS)_ADDR=(.*)$') { Write-Kv 'ADDR' $Matches[2] }
+                elseif ($_ -match '^(QINGYA|AGENT_STATUS)_DB=(.*)$') { Write-Kv 'DB' $Matches[2] }
             }
         }
         if ($r -eq 'monitor' -and (Test-Path (Join-Path $ConfigDir 'monitor.json'))) {
@@ -754,11 +949,7 @@ function Get-ExistingMonitorConfig {
 }
 
 function Get-ExistingServerKey {
-    $envPath = Join-Path $ConfigDir 'server.env'
-    if (-not (Test-Path $envPath)) { return '' }
-    $line = Get-Content $envPath | Where-Object { $_ -match '^AGENT_STATUS_KEY=' } | Select-Object -First 1
-    if ($line) { return $line.Substring('AGENT_STATUS_KEY='.Length) }
-    return ''
+    return (Read-ServerEnvValue 'KEY')
 }
 
 function Invoke-PairingExchange {
@@ -767,11 +958,12 @@ function Invoke-PairingExchange {
     if ([string]::IsNullOrWhiteSpace($Role)) { $script:Role = 'monitor' }
     $script:Yes = $true
     $script:ForceConfig = $true
-    $uri = "$($ServerUrl.TrimEnd('/'))/api/v1/pairing/exchange"
+    $uri = "$($ServerUrl.TrimEnd('/'))/api/v2/pairing/exchange"
     $body = @{
         token        = $PairToken.Trim()
         machine_name = $env:COMPUTERNAME
         platform     = 'windows'
+        arch         = 'amd64'
     } | ConvertTo-Json -Compress
     try {
         $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
@@ -788,13 +980,14 @@ function Invoke-PairingExchange {
 
 function Fill-Interactive {
     Invoke-PairingExchange
+    $script:Role = Normalize-Role $Role
     if ([string]::IsNullOrWhiteSpace($Role)) {
         if (-not (Test-Interactive)) { Die '非交互安装请指定 -Role 与 -Yes' }
         Write-Host '  选择要安装的角色' -ForegroundColor White
         Write-Host '  ┌────────────────────────────────────────────────────┐' -ForegroundColor DarkGray
-        Write-Host '  │  1  服务端 server     接收上报、WebSocket、API      │' -ForegroundColor DarkGray
-        Write-Host '  │  2  监测端 monitor    扫描会话 / 用量并上报         │' -ForegroundColor DarkGray
-        Write-Host '  │  3  两者都装 all      本机完整部署                  │' -ForegroundColor DarkGray
+        Write-Host '  │  1  服务端 serve      接收上报 / WebSocket / API v2 │' -ForegroundColor DarkGray
+        Write-Host '  │  2  监测端 monitor    扫描会话 / 用量 / 额度并上报  │' -ForegroundColor DarkGray
+        Write-Host '  │  3  两者都装 all      本机完整部署（共用单二进制）  │' -ForegroundColor DarkGray
         Write-Host '  └────────────────────────────────────────────────────┘' -ForegroundColor DarkGray
         $c = Read-Prompt '请输入序号' '2'
         switch ($c) {
@@ -814,7 +1007,7 @@ function Fill-Interactive {
 
     if ($wantServer) {
         if ($keepServerCfg) {
-            Write-Log "复用已有服务端配置"
+            Write-Log '复用已有服务端配置'
             if (-not $Key -and $existingKey) { $script:Key = $existingKey }
         } else {
             if (-not $Key) {
@@ -832,6 +1025,7 @@ function Fill-Interactive {
             if (Test-Interactive -and -not $Yes) {
                 $script:Addr = Read-Prompt '监听地址' $Addr
             }
+            $script:Addr = Normalize-ListenAddr $Addr
         }
     }
 
@@ -877,21 +1071,28 @@ function Invoke-Install {
     $wantServer = $Role -eq 'server' -or $Role -eq 'all'
     $wantMonitor = $Role -eq 'monitor' -or $Role -eq 'all'
 
+    # 若另一角色此前已在运行，替换单二进制 qingya.exe 后需自动拉回
+    $restartOtherServer = (-not $wantServer) -and (Test-RoleRunning 'server')
+    $restartOtherMonitor = (-not $wantMonitor) -and (Test-RoleRunning 'monitor')
+
     $script:UiStepCur = 0
-    $script:UiStepTotal = 1
+    $script:UiStepTotal = 2
     if ($wantServer) { $script:UiStepTotal++ }
     if ($wantMonitor) { $script:UiStepTotal++ }
     if ($wantMonitor -and -not $NoInitAgents) { $script:UiStepTotal++ }
 
+    Write-Step '安装单二进制 qingya.exe'
+    if ($wantServer) { Remove-LegacyServices 'server' }
+    if ($wantMonitor) { Remove-LegacyServices 'monitor' }
+    Install-Binary
+
     if ($wantServer) {
-        Write-Step '安装服务端'
-        Install-Binary server
+        Write-Step '配置服务端 (qingya serve)'
         Write-ServerEnv $Key $Addr
         Write-Ok '服务端就绪'
     }
     if ($wantMonitor) {
-        Write-Step '安装监测端'
-        Install-Binary monitor
+        Write-Step '配置监测端 (qingya monitor)'
         Write-MonitorJson $ServerUrl $Key
         Write-Ok '监测端就绪'
     }
@@ -904,6 +1105,8 @@ function Invoke-Install {
         if ($wantServer) { Start-Role server }
         if ($wantMonitor) { Start-Role monitor }
     }
+    if ($restartOtherServer) { Start-Role server }
+    if ($restartOtherMonitor) { Start-Role monitor }
     Write-Ok '服务已启动'
 
     if ($wantMonitor -and -not $NoInitAgents) {
@@ -911,13 +1114,12 @@ function Invoke-Install {
         try { Init-Agents } catch { Write-Warn "init-agents: $_" }
     }
 
-    # Persist manager script for later status/start/stop
     try {
         $dest = Join-Path $InstallRoot 'install.ps1'
         if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
             Copy-Item $PSCommandPath $dest -Force
         } else {
-            $url = if ($FromServer -and $ServerUrl) { "$($ServerUrl.TrimEnd('/'))/api/v1/install.ps1" } else { "https://raw.githubusercontent.com/$Repo/main/scripts/install.ps1" }
+            $url = if ($FromServer -and $ServerUrl) { "$($ServerUrl.TrimEnd('/'))/api/v2/install.ps1" } else { "https://raw.githubusercontent.com/$Repo/main/scripts/install.ps1" }
             Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
         }
         Write-Ok "管理脚本: $dest"
@@ -938,7 +1140,7 @@ function Invoke-Config {
                 $p = Join-Path $ConfigDir 'server.env'
                 if (Test-Path $p) {
                     Get-Content $p | ForEach-Object {
-                        if ($_ -match '^AGENT_STATUS_KEY=') { 'AGENT_STATUS_KEY=****' } else { $_ }
+                        if ($_ -match '^((QINGYA|AGENT_STATUS)_(SECRET_)?KEY=)') { "$($Matches[1])****" } else { $_ }
                     }
                 }
             } else {
@@ -953,19 +1155,23 @@ function Invoke-Config {
         return
     }
 
-    if (-not $Role -or $Role -eq 'all') { Die 'config set 需要 -Role server|monitor' }
+    $normRole = Normalize-Role $Role
+    if (-not $normRole -or $normRole -eq 'all') { Die 'config set 需要 -Role serve|monitor' }
     if (-not $Set -or $Set.Count -eq 0) { Die 'config set 需要 -Set KEY=VALUE' }
     foreach ($pair in $Set) {
         $k, $v = $pair -split '=', 2
         if (-not $v -and $pair -notmatch '=') { Die "参数格式错误: $pair" }
-        if ($Role -eq 'server') {
+        if ($normRole -eq 'server') {
             $p = Join-Path $ConfigDir 'server.env'
             if (-not (Test-Path $p)) { Die "缺少文件 $p" }
+            Migrate-ServerEnvIfNeeded
             Copy-Item $p ("$p.bak-{0:yyyyMMddHHmmss}" -f (Get-Date)) -Force
             switch ($k) {
-                'key' { $k = 'AGENT_STATUS_KEY' }
-                'addr' { $k = 'AGENT_STATUS_ADDR' }
-                'db' { $k = 'AGENT_STATUS_DB' }
+                { $_ -in @('key', 'QINGYA_KEY', 'AGENT_STATUS_KEY') } { $k = 'QINGYA_KEY' }
+                { $_ -in @('secret-key', 'secret_key', 'QINGYA_SECRET_KEY', 'AGENT_STATUS_SECRET_KEY') } { $k = 'QINGYA_SECRET_KEY' }
+                { $_ -in @('addr', 'QINGYA_ADDR', 'AGENT_STATUS_ADDR') } { $k = 'QINGYA_ADDR'; $v = Normalize-ListenAddr $v }
+                { $_ -in @('db', 'QINGYA_DB', 'AGENT_STATUS_DB') } { $k = 'QINGYA_DB' }
+                { $_ -in @('public-url', 'public_url', 'QINGYA_PUBLIC_URL', 'AGENT_STATUS_PUBLIC_URL') } { $k = 'QINGYA_PUBLIC_URL' }
             }
             $lines = Get-Content $p
             $found = $false
@@ -1020,7 +1226,9 @@ function Remove-ClaudeHooks {
             $kept = @()
             foreach ($h in @($g.hooks)) {
                 $cmd = [string]$h.command
-                if ($cmd -match 'agent-status-monitor' -and ($cmd -match ' hook --agent ' -or $cmd -match 'claude-hook')) {
+                $isV2 = ($cmd -match 'qingya') -and ($cmd -match ' hook --agent ' -or $cmd -match ' statusline')
+                $isV1 = ($cmd -match 'agent-status-monitor') -and ($cmd -match ' hook --agent ' -or $cmd -match 'claude-hook')
+                if ($isV2 -or $isV1) {
                     $changed++
                     continue
                 }
@@ -1038,26 +1246,22 @@ function Remove-ClaudeHooks {
         }
     }
     if ($changed -eq 0) {
-        Write-Info 'Claude settings 中无 agent-status hooks'
+        Write-Info 'Claude settings 中无 qingya / agent-status hooks'
         return
     }
-    $bak = "$settings.agent-status.uninstall.bak"
+    $bak = "$settings.qingya.uninstall.bak"
     Copy-Item $settings $bak -Force
     $doc.hooks = $hookObj
     Write-Utf8NoBom $settings ($doc | ConvertTo-Json -Depth 20)
     Write-PathLine '设置文件' $settings
     Write-PathLine '备份' $bak
-    Write-Ok "已移除 $changed 条 agent-status hooks"
+    Write-Ok "已移除 $changed 条 qingya / agent-status hooks"
 }
 
-
 function Resolve-ServerDbPath {
-    $envFile = Join-Path $ConfigDir 'server.env'
-    $db = Join-Path $DataDir 'agent-status.db'
-    if (Test-Path $envFile) {
-        Get-Content $envFile | ForEach-Object {
-            if ($_ -match '^AGENT_STATUS_DB=(.*)$') { $db = $Matches[1].Trim() }
-        }
+    $db = Read-ServerEnvValue 'DB'
+    if ([string]::IsNullOrWhiteSpace($db)) {
+        $db = Join-Path $DataDir 'qingya.db'
     }
     return $db
 }
@@ -1084,17 +1288,30 @@ function Clear-UsageEventsDb([string]$DbPath) {
     if (-not $sqlite) { $sqlite = Get-Command sqlite3 -ErrorAction SilentlyContinue }
     if ($sqlite) {
         & $sqlite.Source $DbPath 'DELETE FROM usage_events;'
-        if ($LASTEXITCODE -ne 0) { Die "sqlite3 清理 usage_events 失败" }
-        Write-Ok '已清空 usage_events（sqlite3）'
+        if ($LASTEXITCODE -ne 0) { Die 'sqlite3 清理 usage_events 失败' }
+        & $sqlite.Source $DbPath 'DELETE FROM usage_hourly_rollups;' 2>$null | Out-Null
+        Write-Ok '已清空 usage_events 与预聚合表（sqlite3）'
         return
     }
     $py = Get-Command python -ErrorAction SilentlyContinue
     if (-not $py) { $py = Get-Command python3 -ErrorAction SilentlyContinue }
     if ($py) {
-        $code = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('DELETE FROM usage_events'); c.commit(); c.close()"
+        $code = @'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+try:
+    for t in ("usage_events", "usage_hourly_rollups"):
+        try:
+            c.execute(f"DELETE FROM {t}")
+        except sqlite3.OperationalError:
+            pass
+    c.commit()
+finally:
+    c.close()
+'@
         & $py.Source -c $code $DbPath
-        if ($LASTEXITCODE -ne 0) { Die "python 清理 usage_events 失败" }
-        Write-Ok '已清空 usage_events（python）'
+        if ($LASTEXITCODE -ne 0) { Die 'python 清理 usage_events 失败' }
+        Write-Ok '已清空 usage_events 与预聚合表（python）'
         return
     }
     Die '清理服务端用量需要 sqlite3 或 python'
@@ -1104,15 +1321,16 @@ function Invoke-RebuildUsage {
     Write-Banner '重建用量'
     $wantServer = $false
     $wantMonitor = $false
-    if ([string]::IsNullOrWhiteSpace($Role) -or $Role -eq 'all') {
-        if ((Test-Path (Join-Path $BinDir 'agent-status-server.exe')) -or (Test-Path (Join-Path $ConfigDir 'server.env'))) { $wantServer = $true }
-        if ((Test-Path (Join-Path $BinDir 'agent-status-monitor.exe')) -or (Test-Path (Join-Path $ConfigDir 'monitor.json'))) { $wantMonitor = $true }
-    } elseif ($Role -eq 'server') {
+    $normRole = Normalize-Role $Role
+    if ([string]::IsNullOrWhiteSpace($normRole) -or $normRole -eq 'all') {
+        if (Test-Path (Join-Path $ConfigDir 'server.env')) { $wantServer = $true }
+        if (Test-Path (Join-Path $ConfigDir 'monitor.json')) { $wantMonitor = $true }
+    } elseif ($normRole -eq 'server') {
         $wantServer = $true
-    } elseif ($Role -eq 'monitor') {
+    } elseif ($normRole -eq 'monitor') {
         $wantMonitor = $true
     } else {
-        Die 'rebuild-usage 的 -Role 只能是 server|monitor|all'
+        Die 'rebuild-usage 的 -Role 只能是 serve|server|monitor|all'
     }
     if (-not $wantServer -and -not $wantMonitor) {
         Die '本机未检测到 server/monitor，无法重建用量'
@@ -1124,7 +1342,7 @@ function Invoke-RebuildUsage {
     Write-Host '  ╭──────────────────────────────────────────────────────╮' -ForegroundColor Yellow
     Write-Host '  │  将执行（不可恢复）：                                 │' -ForegroundColor Yellow
     if ($wantServer) {
-        Write-Host '  │  · 服务端 DELETE usage_events                        │' -ForegroundColor Yellow
+        Write-Host '  │  · 服务端清空 usage_events 与预聚合表                 │' -ForegroundColor Yellow
         Write-Host ("  │    DB  {0}" -f (Format-PrettyPath $db)) -ForegroundColor Yellow
     }
     if ($wantMonitor) {
@@ -1158,7 +1376,6 @@ function Invoke-RebuildUsage {
 
     if ($wantMonitor) {
         Write-Step '停止监测端'
-        Stop-RoleProcesses 'monitor'
         Stop-Role 'monitor'
         Write-Ok '监测端已停止'
     }
@@ -1180,11 +1397,11 @@ function Invoke-RebuildUsage {
             Remove-Item -Force $legacy -ErrorAction SilentlyContinue
         }
         Write-Step '重启监测端以全盘重扫'
-        if (Test-Path (Join-Path $BinDir 'agent-status-monitor.exe')) {
+        if (Test-Path $QingyaBin) {
             Start-Role 'monitor'
             Write-Ok '监测端已启动'
         } else {
-            Write-Warn '监测端二进制不存在，跳过启动'
+            Write-Warn '单二进制 qingya.exe 不存在，跳过启动'
         }
     }
     Write-Done '用量重建完成'
@@ -1193,22 +1410,18 @@ function Invoke-RebuildUsage {
 
 function Invoke-Uninstall {
     Write-Banner '卸载'
+    $normRole = Normalize-Role $Role
     $roles = @()
-    if ([string]::IsNullOrWhiteSpace($Role) -or $Role -eq 'all') {
-        if (Test-Path (Join-Path $BinDir 'agent-status-server.exe')) { $roles += 'server' }
-        if (Test-Path (Join-Path $BinDir 'agent-status-monitor.exe')) { $roles += 'monitor' }
-        # 计划任务也可能还在
-        if (-not $roles) {
-            $roles = @('server', 'monitor')
-        }
+    if ([string]::IsNullOrWhiteSpace($normRole) -or $normRole -eq 'all') {
+        $roles = @('server', 'monitor')
     } else {
-        $roles = @($Role)
+        $roles = @($normRole)
     }
 
     if ($Purge) {
         Write-Host '  ╭──────────────────────────────────────────────────────╮' -ForegroundColor Yellow
         Write-Host '  │  将彻底删除：服务进程 / 计划任务 / 安装目录           │' -ForegroundColor Yellow
-        Write-Host '  │  以及用量游标与 Claude hooks                          │' -ForegroundColor Yellow
+        Write-Host '  │  以及用量游标与编码代理 hooks                         │' -ForegroundColor Yellow
         Write-Host '  ╰──────────────────────────────────────────────────────╯' -ForegroundColor Yellow
         if (-not $Yes) {
             $ans = Read-Host '  确认彻底卸载并清理全部数据? [y/N]'
@@ -1227,7 +1440,6 @@ function Invoke-Uninstall {
 
     Write-Step '停止进程'
     foreach ($r in $roles) {
-        Stop-RoleProcesses $r
         Stop-Role $r
         Write-Ok "已停止 $r"
     }
@@ -1239,10 +1451,15 @@ function Invoke-Uninstall {
     }
 
     if ($Purge) {
+        Write-Step '清理编码代理 hooks'
+        if (Test-Path $QingyaBin) {
+            try { & $QingyaBin setup --uninstall --all --config (Join-Path $ConfigDir 'monitor.json') 2>&1 | Out-Null } catch {}
+        }
+        Remove-ClaudeHooks
+
         Write-Step '删除安装目录'
         if (Test-Path $InstallRoot) {
-            # 再确保无残留锁
-            foreach ($r in $roles) { Stop-RoleProcesses $r }
+            Stop-AllManagedQingyaProcesses
             Start-Sleep -Milliseconds 300
             Remove-Item -Recurse -Force $InstallRoot -ErrorAction SilentlyContinue
             if (Test-Path $InstallRoot) {
@@ -1254,6 +1471,7 @@ function Invoke-Uninstall {
         } else {
             Write-Info '安装目录不存在，跳过'
         }
+        Uninstall-CliShim
 
         Write-Step '清理用量游标'
         $asHome = Join-Path $env:USERPROFILE '.agent-status'
@@ -1264,10 +1482,6 @@ function Invoke-Uninstall {
         } else {
             Write-Info '无 ~/.agent-status，跳过'
         }
-
-        Write-Step '清理 Claude Code hooks'
-        Remove-ClaudeHooks
-        Uninstall-CliShim
     } else {
         Write-Info "已保留安装目录：$(Format-PrettyPath $InstallRoot)"
     }
@@ -1276,41 +1490,54 @@ function Invoke-Uninstall {
 }
 
 function Invoke-Update {
-    Write-Banner '更新二进制'
+    Write-Banner '更新单二进制 qingya.exe'
     $roles = Expand-Roles $(if ($Role) { $Role } else { 'all' })
-    $target = Get-ReleaseTag
+
+    if ($FromServer) {
+        $existingMon = Get-ExistingMonitorConfig
+        if (-not $ServerUrl -and $existingMon -and $existingMon.server_url) { $script:ServerUrl = [string]$existingMon.server_url }
+        if (-not $Key -and $existingMon -and $existingMon.key) { $script:Key = [string]$existingMon.key }
+        $target = $Version
+    } else {
+        $target = Get-ReleaseTag
+    }
+
     Write-Info "目标版本  $target"
     $script:UiStepCur = 0
-    $script:UiStepTotal = @($roles).Count
-    $updated = 0
-    $skipped = 0
-    $prevVersion = $Version
-    foreach ($r in $roles) {
-        Write-Step "检查 $r"
-        $local = Get-LocalBinaryVersion $r
-        if ($local) { Write-Kv '本地' $local } else { Write-Kv '本地' '未知（旧版或未注入版本）' }
-        Write-Kv '目标' $target
-        if (Test-ShouldSkipUpdate $r $target) {
-            Write-Ok "$r 已是最新（$local），跳过"
-            $skipped++
-            continue
-        }
-        Write-Info '需要更新，开始下载...'
-        # 固定为同一 tag，避免 latest 二次解析
-        $script:Version = $target
-        Stop-Role $r
-        Install-Binary $r
-        Start-Role $r
-        $script:Version = $prevVersion
-        $local2 = Get-LocalBinaryVersion $r
-        if ($local2) { Write-Ok "已更新 $r → $local2" } else { Write-Ok "已更新 $r → $target" }
-        $updated++
-    }
-    if ($updated -eq 0 -and $skipped -gt 0) {
+    $script:UiStepTotal = 3
+
+    Write-Step '检查本地版本'
+    $local = Get-LocalBinaryVersion
+    if ($local) { Write-Kv '本地' $local } else { Write-Kv '本地' '未知（未安装或旧版 Go 二进制）' }
+    Write-Kv '目标' $target
+    if (-not $FromServer -and (Test-ShouldSkipUpdate $target)) {
+        Write-Ok "qingya.exe 已是最新（$local），无需更新"
         Write-Done '已是最新，无需更新'
-    } else {
-        Write-Done ("更新完成（更新 {0} · 跳过 {1}）" -f $updated, $skipped) $InstallRoot
+        Show-Status
+        return
     }
+
+    Write-Step '停服并下载单二进制 qingya.exe'
+    $allInstalled = Expand-Roles 'all'
+    Stop-AllManagedQingyaProcesses
+    foreach ($r in $roles) {
+        Remove-LegacyServices $r
+    }
+    $prevVersion = $Version
+    $script:Version = $target
+    Install-Binary
+    $script:Version = $prevVersion
+
+    Write-Step '刷新任务并重启服务'
+    foreach ($r in $allInstalled) {
+        if ($r -eq 'server') { Migrate-ServerEnvIfNeeded }
+        if (-not $NoEnable) { Enable-Role $r }
+        Start-Role $r
+    }
+    Install-CliShim
+    $local2 = Get-LocalBinaryVersion
+    if ($local2) { Write-Ok "已更新 qingya.exe → $local2" } else { Write-Ok "已更新 qingya.exe → $target" }
+    Write-Done '更新完成' $InstallRoot
     Show-Status
 }
 
@@ -1318,36 +1545,35 @@ function Read-ActionMenu {
     Write-Banner '管理面板'
     Write-Host '  请选择操作' -ForegroundColor White
     Write-Host '  ╭──────────────────────────────────────────────────────╮' -ForegroundColor DarkGray
-    Write-Host '  │  1  安装 / 重装 install                               │' -ForegroundColor DarkGray
+    Write-Host '  │  1  安装 / 升级  install                              │' -ForegroundColor DarkGray
     Write-Host '  │  2  更新二进制   update                               │' -ForegroundColor DarkGray
     Write-Host '  │  3  查看状态     status                               │' -ForegroundColor DarkGray
-    Write-Host '  │  4  启动服务     start                                │' -ForegroundColor DarkGray
-    Write-Host '  │  5  停止服务     stop                                 │' -ForegroundColor DarkGray
-    Write-Host '  │  6  重启服务     restart                              │' -ForegroundColor DarkGray
-    Write-Host '  │  7  卸载         uninstall                            │' -ForegroundColor DarkGray
-    Write-Host '  │  8  彻底清理     uninstall -Purge                     │' -ForegroundColor DarkGray
-    Write-Host '  │  9  重建用量     rebuild-usage                        │' -ForegroundColor DarkGray
+    Write-Host '  │  4  健康诊断     doctor                               │' -ForegroundColor DarkGray
+    Write-Host '  │  5  启动服务     start                                │' -ForegroundColor DarkGray
+    Write-Host '  │  6  停止服务     stop                                 │' -ForegroundColor DarkGray
+    Write-Host '  │  7  重启服务     restart                              │' -ForegroundColor DarkGray
+    Write-Host '  │  8  卸载         uninstall                            │' -ForegroundColor DarkGray
+    Write-Host '  │  9  彻底清理     uninstall -Purge                     │' -ForegroundColor DarkGray
+    Write-Host '  │  10 重建用量     rebuild-usage                        │' -ForegroundColor DarkGray
     Write-Host '  ╰──────────────────────────────────────────────────────╯' -ForegroundColor DarkGray
     $c = Read-Prompt '请输入序号' '1'
     switch ($c) {
-        '1' { return @{ Command = 'install'; Purge = $false } }
-        '2' { return @{ Command = 'update'; Purge = $false } }
-        '3' { return @{ Command = 'status'; Purge = $false } }
-        '4' { return @{ Command = 'start'; Purge = $false } }
-        '5' { return @{ Command = 'stop'; Purge = $false } }
-        '6' { return @{ Command = 'restart'; Purge = $false } }
-        '7' { return @{ Command = 'uninstall'; Purge = $false } }
-        '8' { return @{ Command = 'uninstall'; Purge = $true } }
-        '9' { return @{ Command = 'rebuild-usage'; Purge = $false } }
+        '1'  { return @{ Command = 'install'; Purge = $false } }
+        '2'  { return @{ Command = 'update'; Purge = $false } }
+        '3'  { return @{ Command = 'status'; Purge = $false } }
+        '4'  { return @{ Command = 'doctor'; Purge = $false } }
+        '5'  { return @{ Command = 'start'; Purge = $false } }
+        '6'  { return @{ Command = 'stop'; Purge = $false } }
+        '7'  { return @{ Command = 'restart'; Purge = $false } }
+        '8'  { return @{ Command = 'uninstall'; Purge = $false } }
+        '9'  { return @{ Command = 'uninstall'; Purge = $true } }
+        '10' { return @{ Command = 'rebuild-usage'; Purge = $false } }
         default { Die "无效选项: $c" }
     }
 }
 
-
-# When piped via irm | iex, $PSCommandPath may be empty; still allow running as function-like
 if ([string]::IsNullOrWhiteSpace($Command)) { $Command = 'install' }
 
-# 无参数 + 交互终端：弹出操作菜单（含卸载）
 $noArgs = ($PSBoundParameters.Count -eq 0)
 if ((Test-Interactive) -and $noArgs -and -not $Yes) {
     $pick = Read-ActionMenu
@@ -1359,17 +1585,18 @@ if ((Test-Interactive) -and $noArgs -and -not $Yes) {
 }
 
 switch ($Command) {
-    'install' { Invoke-Install }
-    'update'   { Invoke-Update }
-    'status'   { Show-Status }
-    'start' { foreach ($r in Expand-Roles $Role) { Start-Role $r } }
-    'stop' { foreach ($r in Expand-Roles $Role) { Stop-Role $r } }
-    'restart' { foreach ($r in Expand-Roles $Role) { Stop-Role $r; Start-Role $r } }
-    'enable' { foreach ($r in Expand-Roles $Role) { Enable-Role $r } }
-    'disable' { foreach ($r in Expand-Roles $Role) { Disable-Role $r } }
-    'config' { Invoke-Config }
-    'init-agents' { Init-Agents }
-    'uninstall' { Invoke-Uninstall }
+    'install'       { Invoke-Install }
+    'update'        { Invoke-Update }
+    'status'        { Show-Status }
+    'doctor'        { Invoke-Doctor }
+    'start'         { foreach ($r in Expand-Roles $Role) { Start-Role $r } }
+    'stop'          { foreach ($r in Expand-Roles $Role) { Stop-Role $r } }
+    'restart'       { foreach ($r in Expand-Roles $Role) { Stop-Role $r; Start-Role $r } }
+    'enable'        { foreach ($r in Expand-Roles $Role) { Enable-Role $r } }
+    'disable'       { foreach ($r in Expand-Roles $Role) { Disable-Role $r } }
+    'config'        { Invoke-Config }
+    'init-agents'   { Init-Agents }
+    'uninstall'     { Invoke-Uninstall }
     'rebuild-usage' { Invoke-RebuildUsage }
-    default { Die "未知命令: $Command" }
+    default         { Die "未知命令: $Command" }
 }

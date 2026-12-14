@@ -30,7 +30,7 @@ final mcpLiveWsClientFactoryProvider = Provider<McpLiveWsClientFactory>(
 );
 
 /// 仅归属「实时路由」页面的按需 WebSocket 客户端：
-/// 仅在用户停留在实时路由页时建立 `/api/v1/mcp/live/ws?machine_id=...` 连接，
+/// 仅在用户停留在实时路由页时建立 `/api/v2/mcp/live/ws?machine_id=...` 连接，
 /// 离开页面、切换子页或退入后台时立刻关闭释放，服务端同步通知监测端停推。
 class McpLiveRoutingWsClient {
   McpLiveRoutingWsClient({
@@ -78,6 +78,13 @@ class McpLiveRoutingWsClient {
     while (root.endsWith('/')) {
       root = root.substring(0, root.length - 1);
     }
+    if (root.endsWith('/api/v2')) {
+      root = root.substring(0, root.length - '/api/v2'.length);
+    } else if (root.endsWith('/api/v1')) {
+      root = root.substring(0, root.length - '/api/v1'.length);
+    } else if (root.endsWith('/api')) {
+      root = root.substring(0, root.length - '/api'.length);
+    }
     if (root.startsWith('https://')) {
       root = 'wss://${root.substring('https://'.length)}';
     } else if (root.startsWith('http://')) {
@@ -86,7 +93,7 @@ class McpLiveRoutingWsClient {
     if (root.isEmpty || machineId.trim().isEmpty) return;
 
     final uri = Uri.parse(
-      '$root/api/v1/mcp/live/ws'
+      '$root/api/v2/mcp/live/ws'
       '?machine_id=${Uri.encodeQueryComponent(machineId.trim())}'
       '&key=${Uri.encodeQueryComponent(apiKey.trim())}',
     );

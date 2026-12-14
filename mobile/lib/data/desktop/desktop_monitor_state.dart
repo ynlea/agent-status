@@ -10,6 +10,7 @@ class LocalServerReadyInfo {
     this.dbPath = '',
     this.machineId = '',
     this.version = '',
+    this.startedAtMs = 0,
     this.startedAt = '',
   });
 
@@ -19,6 +20,7 @@ class LocalServerReadyInfo {
   final String dbPath;
   final String machineId;
   final String version;
+  final int startedAtMs;
   final String startedAt;
 }
 

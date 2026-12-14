@@ -71,7 +71,7 @@ class ParsedLocalSkillSource {
   }
 }
 
-/// 本机拉取并打包后的产出（要么是可直接上传 `/api/v1/skills/bundles` 的归档字节，要么是多技能仓库候选路径清单）。
+/// 本机拉取并打包后的产出（要么是可直接上传 `/api/v2/skills/bundles` 的归档字节，要么是多技能仓库候选路径清单）。
 class LocalSkillFetchOutcome {
   const LocalSkillFetchOutcome({
     required this.origin,

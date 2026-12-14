@@ -77,8 +77,10 @@ List<SkillMachineStatus> collectKnownSkillMachines(
   SkillState skillState,
   List<Machine> statusMachines, {
   bool restrictToStatusMachines = false,
+  bool filterByStatusMachines = true,
 }) {
-  final allowedIds = (restrictToStatusMachines || statusMachines.isNotEmpty)
+  final allowedIds = (filterByStatusMachines &&
+          (restrictToStatusMachines || statusMachines.isNotEmpty))
       ? {for (final sm in statusMachines) sm.machineId}
       : null;
   final map = <String, SkillMachineStatus>{};

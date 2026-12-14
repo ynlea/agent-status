@@ -13,7 +13,6 @@ import 'package:qingya/ui/pages/devices_page.dart';
 import 'package:qingya/ui/pages/projects_page.dart';
 import 'package:qingya/ui/pages/settings_page.dart';
 import 'package:qingya/ui/pages/skills_page.dart';
-import 'package:qingya/ui/widgets/common/dashboard_card.dart';
 import 'package:qingya/ui/widgets/common/desktop_only_hint_card.dart';
 import 'package:qingya/ui/widgets/common/header_device_menu.dart';
 import 'package:qingya/ui/widgets/common/liquid_nav_bar.dart';
@@ -701,21 +700,17 @@ void main() {
               .isClientManagedOn('m-mac', 'cursor'),
           isTrue,
         );
-        expect(find.text('Cursor'), findsOneWidget);
+        final cursorRail = find.byKey(const ValueKey('agent-rail-cursor'));
+        expect(cursorRail, findsOneWidget);
 
-        // 回归校验：卡片存在性与能力开关解耦！一键关闭 Cursor 的网关与技能双开关后，卡片必须继续常驻，直到在详情抽屉执行「移除代理」
-        final cursorCard = find.ancestor(
-          of: find.text('Cursor'),
-          matching: find.byType(DashboardCard),
-        );
-        final cursorSwitches = find.descendant(
-          of: cursorCard,
-          matching: find.byType(Switch),
-        );
-        // 第一个开关为网关，第二个开关为技能
-        await tester.tap(cursorSwitches.at(0));
+        // 回归校验：工作区成员存在性与能力开关解耦！选中 Cursor 后一键关闭网关与技能双开关，左栏条目必须继续常驻，直到在右侧详情点击「移除代理」
+        await tester.tap(cursorRail);
         await tester.pumpAndSettle();
-        await tester.tap(cursorSwitches.at(1));
+        final detailSwitches = find.byType(Switch);
+        // 基础信息页签顶部两个开关依次为网关与技能
+        await tester.tap(detailSwitches.at(0));
+        await tester.pumpAndSettle();
+        await tester.tap(detailSwitches.at(1));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(
@@ -725,18 +720,17 @@ void main() {
               .isClientManagedOn('m-mac', 'cursor'),
           isFalse,
         );
-        // 双开关全关后卡片依然常驻！
-        expect(find.text('Cursor'), findsOneWidget);
+        // 双开关全关后条目依然常驻！
+        expect(cursorRail, findsOneWidget);
 
-        // 点击卡片进入右侧详情抽屉，点击「移除代理」确认后才从工作区彻底移除
-        await tester.tap(find.text('Cursor'));
-        await tester.pumpAndSettle();
+        // 在右侧详情点击「移除代理」确认后才从工作区彻底移除
+        await tester.ensureVisible(find.text('移除代理'));
         await tester.tap(find.text('移除代理'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('确认移除'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(find.text('Cursor'), findsNothing);
+        expect(cursorRail, findsNothing);
 
         // 回归校验：旧版监测端上报的未接管代理（Windsurf）以及项目级目录绝不混入代理页卡片
         final currentMac = container
@@ -851,11 +845,14 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(find.text('Qingya 轻芽'), findsOneWidget);
+        expect(find.text('Qingya 轻芽'), findsWidgets);
 
-        await tester.tap(find.text('Qingya 轻芽'));
+        await tester.tap(find.text('Qingya 轻芽').first);
         await tester.pumpAndSettle();
         expect(find.textContaining('项目级技能'), findsWidgets);
+        // 切至项目详情的「SKILL管理」页签，查看已绑定项目级技能并从技能库添加新技能
+        await tester.tap(find.text('项目级技能').first);
+        await tester.pumpAndSettle();
         expect(find.text('内网灰度发布清单'), findsOneWidget);
 
         await tester.tap(find.text('添加技能').first);

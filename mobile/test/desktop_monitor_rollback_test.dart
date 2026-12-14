@@ -44,7 +44,7 @@ void main() {
         bundledPath: bundled.path,
         probeVersion: (path) async {
           if (path == bundled.path) return '0.1.0';
-          // 模拟损坏的新版本无法通过 -version 自检
+          // 模拟损坏的新版本无法通过 --version 自检
           return '';
         },
       );

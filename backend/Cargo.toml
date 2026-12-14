@@ -1,0 +1,118 @@
+[workspace]
+resolver = "2"
+members = [
+    "bins/qingya",
+    "crates/core-types",
+    "crates/sys",
+    "crates/store",
+    "crates/providers",
+    "crates/skills",
+    "crates/mcp-gateway",
+    "crates/server",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "warn"
+let_underscore_must_use = "deny"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+# Internal workspace crates
+core-types = { path = "crates/core-types" }
+sys = { path = "crates/sys" }
+store = { path = "crates/store" }
+providers = { path = "crates/providers" }
+skills = { path = "crates/skills" }
+mcp-gateway = { path = "crates/mcp-gateway" }
+server = { path = "crates/server" }
+
+# Async runtime & HTTP/WebSocket stack
+tokio = { version = "1.43", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "sync",
+    "time",
+    "fs",
+    "io-util",
+    "process",
+    "signal",
+] }
+axum = { version = "0.8", features = ["ws", "json", "macros", "query"] }
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "limit", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+    "json",
+    "stream",
+    "gzip",
+    "socks",
+] }
+
+# CLI, serialization & OpenAPI v2 code-first spec export
+clap = { version = "4.5", features = ["derive", "env"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+toml = "0.8"
+utoipa = { version = "5.3" }
+
+# Embedded storage & pure-Rust static cryptography (zero dynamic OpenSSL/libsqlite)
+rusqlite = { version = "0.32", features = ["bundled"] }
+aes-gcm = "0.10"
+sha2 = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+
+# Archives, filesystem watch & time
+tar = "0.4"
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+ruzstd = "0.8"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+notify = { version = "7.0", default-features = false, features = ["macos_fsevent"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+
+# Error handling, diagnostics, allocator & fast hashing
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+foldhash = "0.1"
+bytes = "1.9"
+futures-util = "0.3"
+regex = "1.11"
+url = "2.5"
+
+# Minimal OS FFI bindings (restricted exclusively to crates/sys)
+libc = "0.2"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
+
+# Test helpers
+tempfile = "3.15"
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

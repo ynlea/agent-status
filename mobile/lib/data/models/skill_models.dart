@@ -502,11 +502,34 @@ bool _b(dynamic v, [bool fallback = false]) {
   return fallback;
 }
 
+String _err(dynamic v) {
+  if (v == null) return '';
+  if (v is Map) {
+    final msg = '${v['message'] ?? ''}'.trim();
+    if (msg.isNotEmpty) return msg;
+    final code = '${v['code'] ?? ''}'.trim();
+    if (code.isNotEmpty) return code;
+  }
+  return _s(v);
+}
+
 DateTime? _t(dynamic v) {
   if (v == null) return null;
   if (v is DateTime) return v;
+  if (v is num) {
+    final n = v.toInt();
+    if (n <= 0) return null;
+    final ms = n > 1000000000000 ? n : (n > 63072000 ? n * 1000 : 0);
+    if (ms <= 63072000000) return null;
+    return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
+  }
   final s = '$v'.trim();
   if (s.isEmpty || s.startsWith('0001-01-01')) return null;
+  final numeric = int.tryParse(s);
+  if (numeric != null && numeric > 63072000) {
+    final ms = numeric > 1000000000000 ? numeric : numeric * 1000;
+    return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
+  }
   return DateTime.tryParse(s)?.toLocal();
 }
 
@@ -746,7 +769,7 @@ class SkillSettings {
                   ),
             ]
           : const [],
-      updatedAt: _t(json['updated_at']),
+      updatedAt: _t(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -768,6 +791,8 @@ class SkillSettings {
         if (workspaceAgents.isNotEmpty) 'workspace_agents': workspaceAgents,
         'agent_deploy_modes': agentDeployModes,
         'custom_clients': [for (final c in customClients) c.toJson()],
+        if (updatedAt != null)
+          'updated_at_ms': updatedAt!.toUtc().millisecondsSinceEpoch,
       };
 
   SkillSettings copyWith({
@@ -906,7 +931,8 @@ class SkillAuditSummary {
       riskLevel: _s(json['risk_level'], kSkillAuditSeverityNone),
       blockedByDefault: _b(json['blocked_by_default']),
       acknowledged: _b(json['acknowledged']),
-      acknowledgedAt: _t(json['acknowledged_at']),
+      acknowledgedAt:
+          _t(json['acknowledged_at_ms'] ?? json['acknowledged_at']),
       highCount: _i(json['high_count']),
       mediumCount: _i(json['medium_count']),
       lowCount: _i(json['low_count']),
@@ -917,7 +943,7 @@ class SkillAuditSummary {
                   SkillAuditFinding.fromJson(item.cast<String, dynamic>()),
             ]
           : const [],
-      auditedAt: _t(json['audited_at']),
+      auditedAt: _t(json['audited_at_ms'] ?? json['audited_at']),
     );
   }
 
@@ -1005,7 +1031,7 @@ class SkillBundleMeta {
                   SkillFileEntry.fromJson(item.cast<String, dynamic>()),
             ]
           : const [],
-      createdAt: _t(json['created_at']),
+      createdAt: _t(json['created_at_ms'] ?? json['created_at']),
     );
   }
 
@@ -1016,6 +1042,8 @@ class SkillBundleMeta {
         'uncompressed_bytes': uncompressedBytes,
         'file_count': fileCount,
         if (files.isNotEmpty) 'files': [for (final f in files) f.toJson()],
+        if (createdAt != null)
+          'created_at_ms': createdAt!.toUtc().millisecondsSinceEpoch,
       };
 }
 
@@ -1068,7 +1096,7 @@ class SkillOrigin {
       repoUrl: _s(json['repo_url']),
       owner: _s(json['owner']),
       repo: _s(json['repo']),
-      ref: _s(json['ref']),
+      ref: _s(json['git_ref'] ?? json['ref']),
       commitSha: _s(json['commit_sha']),
       subpath: _s(json['subpath']),
       marketName: _s(json['market_name']),
@@ -1084,7 +1112,7 @@ class SkillOrigin {
         if (repoUrl.isNotEmpty) 'repo_url': repoUrl,
         if (owner.isNotEmpty) 'owner': owner,
         if (repo.isNotEmpty) 'repo': repo,
-        if (ref.isNotEmpty) 'ref': ref,
+        if (ref.isNotEmpty) 'git_ref': ref,
         if (commitSha.isNotEmpty) 'commit_sha': commitSha,
         if (subpath.isNotEmpty) 'subpath': subpath,
         if (marketName.isNotEmpty) 'market_name': marketName,
@@ -1211,9 +1239,9 @@ class SkillRecord {
       updateAvailable: _b(json['update_available']),
       latestRemoteRef: _s(json['latest_remote_ref']),
       latestRemoteCommit: _s(json['latest_remote_commit']),
-      lastCheckedAt: _t(json['last_checked_at']),
-      createdAt: _t(json['created_at']),
-      updatedAt: _t(json['updated_at']),
+      lastCheckedAt: _t(json['last_checked_at_ms'] ?? json['last_checked_at']),
+      createdAt: _t(json['created_at_ms'] ?? json['created_at']),
+      updatedAt: _t(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -1348,10 +1376,10 @@ class SkillSource {
       fetcherMachineId: _s(json['fetcher_machine_id']),
       enabled: _b(json['enabled'], true),
       description: _s(json['description']),
-      lastSyncedAt: _t(json['last_synced_at']),
+      lastSyncedAt: _t(json['last_synced_at_ms'] ?? json['last_synced_at']),
       lastError: _s(json['last_error']),
-      createdAt: _t(json['created_at']),
-      updatedAt: _t(json['updated_at']),
+      createdAt: _t(json['created_at_ms'] ?? json['created_at']),
+      updatedAt: _t(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -1411,7 +1439,7 @@ class SkillAssignment {
       projectId: _s(json['project_id']),
       enabled: _b(json['enabled']),
       deployMode: _s(json['deploy_mode']),
-      updatedAt: _t(json['updated_at']),
+      updatedAt: _t(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -1501,7 +1529,7 @@ class SkillConflict {
       deployedTreeSha256: _s(json['deployed_tree_sha256']),
       localTreeSha256: _s(json['local_tree_sha256']),
       message: _s(json['message']),
-      detectedAt: _t(json['detected_at']),
+      detectedAt: _t(json['detected_at_ms'] ?? json['detected_at']),
     );
   }
 }
@@ -1539,7 +1567,7 @@ class SkillDeployedItem {
       deployMode: _s(json['deploy_mode']),
       treeSha256: _s(json['tree_sha256']),
       readOnly: _b(json['read_only']),
-      updatedAt: _t(json['updated_at']),
+      updatedAt: _t(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 }
@@ -1717,8 +1745,8 @@ class SkillMachineStatus {
             ]
           : const [],
       lastError: _s(json['last_error']),
-      lastSyncedAt: _t(json['last_synced_at']),
-      updatedAt: _t(json['updated_at']),
+      lastSyncedAt: _t(json['last_synced_at_ms'] ?? json['last_synced_at']),
+      updatedAt: _t(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -1813,7 +1841,7 @@ class SkillSearchResult {
       stars: _i(json['stars']),
       installs: _i(json['installs']),
       tags: _sList(json['tags']),
-      updatedAt: _t(json['updated_at']),
+      updatedAt: _t(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 }
@@ -1910,7 +1938,7 @@ class SkillConfigSnapshot {
                   SkillMachineStatus.fromJson(item.cast<String, dynamic>()),
             ]
           : const [],
-      updatedAt: _t(json['updated_at']),
+      updatedAt: _t(json['updated_at_ms'] ?? json['updated_at']),
     );
   }
 
@@ -2130,7 +2158,7 @@ class SkillFetchRequest {
   Map<String, dynamic> toJson() => {
         'source_input': sourceInput,
         if (sourceId.isNotEmpty) 'source_id': sourceId,
-        if (ref.isNotEmpty) 'ref': ref,
+        if (ref.isNotEmpty) 'git_ref': ref,
         if (subpath.isNotEmpty) 'subpath': subpath,
         if (fetcherMachineId.isNotEmpty) 'fetcher_machine_id': fetcherMachineId,
       };
@@ -2204,7 +2232,7 @@ class SkillFetchPreviewResponse {
           : const SkillAuditSummary(),
       warnings: _sList(json['warnings']),
       availablePaths: _sList(json['available_paths']),
-      error: _s(json['error']),
+      error: _err(json['error']),
     );
   }
 }
@@ -2392,7 +2420,7 @@ class SkillCommandPayload {
           'imports': [for (final item in imports) item.toJson()],
         if (sourceInput.isNotEmpty) 'source_input': sourceInput,
         if (sourceId.isNotEmpty) 'source_id': sourceId,
-        if (ref.isNotEmpty) 'ref': ref,
+        if (ref.isNotEmpty) 'git_ref': ref,
         if (subpath.isNotEmpty) 'subpath': subpath,
         if (uploadBundle) 'upload_bundle': true,
         if (allowHighRisk) 'allow_high_risk': true,
@@ -2573,7 +2601,7 @@ class SkillScanResult {
                   SkillConflict.fromJson(item.cast<String, dynamic>()),
             ]
           : const [],
-      scannedAt: _t(json['scanned_at']),
+      scannedAt: _t(json['scanned_at_ms'] ?? json['scanned_at']),
     );
   }
 }
@@ -2672,7 +2700,7 @@ class SkillImportCommitResult {
             ]
           : const [],
       warnings: _sList(json['warnings']),
-      error: _s(json['error']),
+      error: _err(json['error']),
     );
   }
 }
@@ -2771,7 +2799,7 @@ class SkillPreviewApplyResult {
       appliedCount: _i(json['applied_count']),
       conflictCount: _i(json['conflict_count']),
       skippedCount: _i(json['skipped_count']),
-      error: _s(json['error']),
+      error: _err(json['error']),
     );
   }
 }
@@ -2802,7 +2830,7 @@ class SkillFetchSourceResult {
               rawPreview.cast<String, dynamic>(),
             )
           : const SkillFetchPreviewResponse(),
-      error: _s(json['error']),
+      error: _err(json['error']),
     );
   }
 }
@@ -2846,7 +2874,7 @@ class SkillReadFileResult {
       truncated: _b(json['truncated']),
       binary: _b(json['binary']),
       sha256: _s(json['sha256']),
-      error: _s(json['error']),
+      error: _err(json['error']),
     );
   }
 }
@@ -2899,7 +2927,7 @@ class SkillResolveConflictResult {
           ? SkillAuditSummary.fromJson(rawAudit.cast<String, dynamic>())
           : null,
       configVersion: _i(json['config_version']),
-      error: _s(json['error']),
+      error: _err(json['error']),
     );
   }
 }
@@ -2934,7 +2962,7 @@ class SkillUpdateCheckItem {
       currentTreeHash: _s(json['current_tree_hash']),
       latestTreeHash: _s(json['latest_tree_hash']),
       updateAvailable: _b(json['update_available']),
-      error: _s(json['error']),
+      error: _err(json['error']),
     );
   }
 }
@@ -2967,7 +2995,7 @@ class SkillCheckUpdatesResponse {
                   SkillUpdateCheckItem.fromJson(item.cast<String, dynamic>()),
             ]
           : const [],
-      checkedAt: _t(json['checked_at']),
+      checkedAt: _t(json['checked_at_ms'] ?? json['checked_at']),
     );
   }
 }
@@ -3017,7 +3045,7 @@ class SkillSnapshotMeta {
       totalBytes: _i(json['total_bytes']),
       existedBefore: _b(json['existed_before'], true),
       matchesCurrent: _b(json['matches_current']),
-      createdAt: _t(json['created_at']),
+      createdAt: _t(json['created_at_ms'] ?? json['created_at']),
     );
   }
 }
@@ -3079,7 +3107,7 @@ class SkillRestoreSnapshotResult {
       removedTarget: _b(json['removed_target']),
       alreadyMatched: _b(json['already_matched']),
       restoredTreeSha256: _s(json['restored_tree_sha256']),
-      error: _s(json['error']),
+      error: _err(json['error']),
     );
   }
 }

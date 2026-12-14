@@ -372,7 +372,7 @@ void main() {
       );
 
       expect(synced.path, '$localDir/local-monitor.json');
-      expect(synced.dbPath, '$localDir/agent-status-local.db');
+      expect(synced.dbPath, '$localDir/qingya-local.db');
       expect(synced.readyFilePath, '$localDir/local-server.ready.json');
       expect(synced.machineId, 'dev-workstation');
 
@@ -394,14 +394,23 @@ void main() {
         configPath: synced.path,
       );
       expect(args, [
-        '-local-server',
-        '-local-addr',
+        'local',
+        '--addr',
         '127.0.0.1:29135',
-        '-local-db',
+        '--db',
         synced.dbPath,
-        '-local-ready-file',
+        '--ready-file',
         synced.readyFilePath,
-        '-config',
+        '--config',
+        synced.path,
+      ]);
+
+      final onlineArgs = DesktopMonitorController.buildOnlineMonitorArgs(
+        configPath: synced.path,
+      );
+      expect(onlineArgs, [
+        'monitor',
+        '--config',
         synced.path,
       ]);
     });
@@ -412,9 +421,10 @@ void main() {
           'pid': 4242,
           'base_url': 'http://127.0.0.1:29135/',
           'listen_addr': '127.0.0.1:29135',
-          'db_path': '/tmp/agent-status-local.db',
+          'db_path': '/tmp/qingya-local.db',
           'machine_id': 'workstation-1',
-          'version': '0.9.0',
+          'version': '2.0.0',
+          'started_at_ms': 1765281600000,
           'started_at': '2026-12-09T12:00:00Z',
         }),
         expectedPid: 4242,
@@ -423,6 +433,7 @@ void main() {
       expect(ok!.pid, 4242);
       expect(ok.baseUrl, 'http://127.0.0.1:29135');
       expect(ok.machineId, 'workstation-1');
+      expect(ok.startedAtMs, 1765281600000);
 
       // PID 不匹配必须拒绝
       expect(
@@ -460,7 +471,7 @@ void main() {
             jsonEncode({
               'pid': 7777,
               'base_url': 'http://127.0.0.1:39123',
-              'db_path': '${tempDir.path}/agent-status-local.db',
+              'db_path': '${tempDir.path}/qingya-local.db',
             }),
           );
         }),
@@ -560,7 +571,7 @@ void main() {
               initial: const DesktopMonitorState(
                 supported: true,
                 localDataDir: '/data/qingya/local',
-                localDbPath: '/data/qingya/local/agent-status-local.db',
+                localDbPath: '/data/qingya/local/qingya-local.db',
               ),
               stream: monitorStream.stream,
             ),
@@ -595,7 +606,7 @@ void main() {
           localServerMode: true,
           localServerReady: false,
           localDataDir: '/data/qingya/local',
-          localDbPath: '/data/qingya/local/agent-status-local.db',
+          localDbPath: '/data/qingya/local/qingya-local.db',
           lastError: '未找到内置本地服务组件',
         ),
       );
@@ -618,7 +629,7 @@ void main() {
           localBaseUrl: 'http://127.0.0.1:29135',
           localApiKey: '0123456789abcdef0123456789abcdef0123456789abcdef',
           localDataDir: '/data/qingya/local',
-          localDbPath: '/data/qingya/local/agent-status-local.db',
+          localDbPath: '/data/qingya/local/qingya-local.db',
         ),
       );
       await Future<void>.delayed(Duration.zero);

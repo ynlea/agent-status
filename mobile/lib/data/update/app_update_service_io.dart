@@ -161,7 +161,14 @@ class AppUpdateService {
     String? serverBaseUrl,
     String? apiKey,
   }) async {
-    final base = (serverBaseUrl ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    var base = (serverBaseUrl ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    if (base.endsWith('/api/v2')) {
+      base = base.substring(0, base.length - '/api/v2'.length);
+    } else if (base.endsWith('/api/v1')) {
+      base = base.substring(0, base.length - '/api/v1'.length);
+    } else if (base.endsWith('/api')) {
+      base = base.substring(0, base.length - '/api'.length);
+    }
     final key = (apiKey ?? '').trim();
     if (base.isNotEmpty && key.isNotEmpty) {
       final fromServer = await _tryCheckFromServer(
@@ -180,12 +187,13 @@ class AppUpdateService {
     required String apiKey,
   }) async {
     try {
-      final uri = Uri.parse('$baseUrl/api/v1/releases/latest?refresh=1');
+      final uri = Uri.parse('$baseUrl/api/v2/releases/latest?refresh=1');
       final res = await _client
           .get(
             uri,
             headers: {
               'Authorization': 'Bearer $apiKey',
+              'X-Qingya-Key': apiKey,
               'Accept': 'application/json',
               'User-Agent': _userAgent,
             },
@@ -215,11 +223,13 @@ class AppUpdateService {
           if (os == wantOs || name == platformAssetName) {
             matchedAssetName = name.isNotEmpty ? name : platformAssetName;
             final proxyPath = '${a['proxy_path'] ?? ''}'.trim();
-            if (proxyPath.isNotEmpty) {
-              assetUrl = proxyPath.startsWith('http://') ||
-                      proxyPath.startsWith('https://')
-                  ? proxyPath
-                  : '$baseUrl$proxyPath';
+            final dlUrl = '${a['download_url'] ?? ''}'.trim();
+            final rawUrl = proxyPath.isNotEmpty ? proxyPath : dlUrl;
+            if (rawUrl.isNotEmpty) {
+              assetUrl = rawUrl.startsWith('http://') ||
+                      rawUrl.startsWith('https://')
+                  ? rawUrl
+                  : '$baseUrl$rawUrl';
             }
             final rawSize = a['size'];
             if (rawSize is num && rawSize > 0) {
@@ -523,6 +533,7 @@ class AppUpdateService {
     final tok = (source.authToken ?? '').trim();
     if (tok.isNotEmpty) {
       req.headers['Authorization'] = 'Bearer $tok';
+      req.headers['X-Qingya-Key'] = tok;
     }
     return req;
   }

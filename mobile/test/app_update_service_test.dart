@@ -120,7 +120,7 @@ void main() {
       const ghUrl =
           'https://github.com/ynlea/agent-status/releases/download/v0.8.0/qingya-android-release.apk';
       final sources = AppUpdateService.buildDownloadSources(
-        serverUrl: 'https://srv.example.com/api/v1/releases/download?version=v0.8.0',
+        serverUrl: 'https://srv.example.com/api/v2/releases/download?version=v0.8.0',
         authToken: 'secret-token',
         githubAssetUrl: ghUrl,
       );
@@ -143,8 +143,9 @@ void main() {
         () async {
       final sha = List.filled(64, 'a').join();
       final client = MockClient((req) async {
-        expect(req.url.path, '/api/v1/releases/latest');
+        expect(req.url.path, '/api/v2/releases/latest');
         expect(req.headers['Authorization'], 'Bearer demo-key');
+        expect(req.headers['X-Qingya-Key'], 'demo-key');
         return http.Response(
           jsonEncode({
             'tag': 'v0.8.1',
@@ -156,7 +157,7 @@ void main() {
                 'size': 123456,
                 'sha256': sha,
                 'proxy_path':
-                    '/api/v1/releases/download?version=v0.8.1&component=app&os=android&arch=universal',
+                    '/api/v2/releases/download?version=v0.8.1&component=app&os=android&arch=universal',
               },
               {
                 'name': 'qingya-windows-setup.exe',
@@ -164,7 +165,7 @@ void main() {
                 'size': 234567,
                 'sha256': sha,
                 'proxy_path':
-                    '/api/v1/releases/download?version=v0.8.1&component=app&os=windows&arch=amd64',
+                    '/api/v2/releases/download?version=v0.8.1&component=app&os=windows&arch=amd64',
               },
             ],
           }),

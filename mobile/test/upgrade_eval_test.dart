@@ -13,13 +13,13 @@ void main() {
     tag: 'v0.7.0',
     assets: [
       ReleaseAssetInfo(
-        name: 'agent-status-monitor-linux-amd64',
+        name: 'qingya-linux-amd64',
         os: 'linux',
         arch: 'amd64',
         sha256: officialSha,
       ),
       ReleaseAssetInfo(
-        name: 'agent-status-monitor-linux-arm64',
+        name: 'qingya-linux-arm64',
         os: 'linux',
         arch: 'arm64',
         sha256: otherSha,

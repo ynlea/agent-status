@@ -1,0 +1,401 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use core_types::common::{now_timestamp_ms, HealthResponse};
+use core_types::session::{
+    CreatePairingTokenRequest, DeleteMachineResponse, ExchangePairingTokenRequest,
+    ExchangePairingTokenResponse, HistoryListResponse, HistoryQuery, MachineListResponse,
+    MachineSessionsResponse, PairingTokenResponse, RenameMachineRequest, RenameMachineResponse,
+    ReportRequest, ReportResponse, SessionHistoryQuery, SessionHistoryResponse, SessionHistorySort,
+    SessionState, DEFAULT_PAIRING_TTL_SEC,
+};
+use core_types::ws::{
+    MachineDeletedPayload, NotificationPayload, SessionRemovedPayload, WsEvent,
+    WsMcpStatusUpdatedPayload,
+};
+use serde::Deserialize;
+
+use crate::error::ApiError;
+use crate::handlers::{
+    parse_bool_flag, parse_query_timestamp_ms, ApiJson, ApiOptionalJson, ApiQuery,
+};
+use crate::openapi::render_openapi_json;
+use crate::scripts::{build_pairing_commands, install_ps1_with_bom, install_sh_bytes};
+use crate::state::AppState;
+use crate::RealtimeHub;
+
+pub const SERVER_VERSION: &str = env!("QINGYA_BUILD_VERSION");
+
+/// `GET /healthz` 存活探针（匿名可访问）。
+pub async fn healthz() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: String::from("ok"),
+        version: String::from(SERVER_VERSION),
+        timestamp_ms: now_timestamp_ms(),
+    })
+}
+
+/// `GET /api/v2/openapi.json` 导出当前运行时完整 OpenAPI v2 JSON 规范（匿名可访问）。
+pub async fn openapi_json() -> Result<Response, ApiError> {
+    let raw = render_openapi_json(false)
+        .map_err(|e| ApiError::internal(format!("render openapi json failed: {e}")))?;
+    Ok((
+        StatusCode::OK,
+        [(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"))],
+        raw,
+    )
+        .into_response())
+}
+
+/// `GET /api/v2/install.sh` Linux 一键安装与配对脚本（匿名可访问）。
+pub async fn install_sh() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/x-shellscript; charset=utf-8"),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        install_sh_bytes(),
+    )
+        .into_response()
+}
+
+/// `GET /api/v2/install.ps1` Windows PowerShell 安装脚本，强制带 UTF-8 BOM（`\xEF\xBB\xBF`）。
+pub async fn install_ps1() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        install_ps1_with_bom(),
+    )
+        .into_response()
+}
+
+/// `POST /api/v2/pairing/tokens`（含别名 `/api/v2/pairing-tokens`）生成 10 分钟一次性配对令牌。
+pub async fn create_pairing_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiOptionalJson(req): ApiOptionalJson<CreatePairingTokenRequest>,
+) -> Result<Json<PairingTokenResponse>, ApiError> {
+    let ttl_sec = req
+        .ttl_seconds
+        .unwrap_or(DEFAULT_PAIRING_TTL_SEC)
+        .clamp(60, 3600);
+    let label = req
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (token, expires_at_ms) = state.store.create_pairing_token(ttl_sec, label)?;
+    let server_url = state.resolve_public_base_url(&headers);
+    let (linux_cmd, windows_cmd) = build_pairing_commands(&server_url, &token);
+
+    Ok(Json(PairingTokenResponse {
+        token,
+        label: label.map(str::to_owned),
+        expires_at_ms,
+        ttl_seconds: ttl_sec,
+        server_url,
+        linux_cmd,
+        windows_cmd,
+    }))
+}
+
+fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next().map(str::trim) {
+            if !first.is_empty() {
+                return first.to_owned();
+            }
+        }
+    }
+    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = xri.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    peer.map_or_else(|| String::from("unknown"), |addr| addr.ip().to_string())
+}
+
+/// `POST /api/v2/pairing/exchange`（含别名 `/api/v2/pair`）匿名一次性配对兑换，按源 IP 限流。
+pub async fn exchange_pairing_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    ApiJson(req): ApiJson<ExchangePairingTokenRequest>,
+) -> Result<Json<ExchangePairingTokenResponse>, ApiError> {
+    let peer = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr);
+    let client_ip = extract_client_ip(&headers, peer);
+    if !state.pairing_limiter.allow(&client_ip) {
+        return Err(ApiError::rate_limited(
+            "too many pairing exchange attempts, please retry later",
+        ));
+    }
+
+    let raw_token = req.token.trim();
+    if raw_token.is_empty() {
+        return Err(ApiError::unauthorized("missing pairing token"));
+    }
+
+    let exchanged = state.store.exchange_pairing_token(
+        raw_token,
+        req.machine_id.as_deref(),
+        req.machine_name.as_deref(),
+        req.platform.as_deref(),
+        req.arch.as_deref(),
+    )?;
+
+    let Some((machine_id, machine_name)) = exchanged else {
+        return Err(ApiError::unauthorized(
+            "pairing token is invalid, expired, or already used",
+        ));
+    };
+
+    let server_url = state.resolve_public_base_url(&headers);
+    Ok(Json(ExchangePairingTokenResponse {
+        server_url,
+        key: state.config.auth_key.clone(),
+        machine_id,
+        machine_name,
+    }))
+}
+
+/// `POST /api/v2/report` 采集端心跳与活跃会话快照上报。
+pub async fn report_heartbeat(
+    State(state): State<Arc<AppState>>,
+    ApiJson(mut req): ApiJson<ReportRequest>,
+) -> Result<Json<ReportResponse>, ApiError> {
+    let machine_id = req.machine_id.trim().to_owned();
+    if machine_id.is_empty() {
+        return Err(ApiError::invalid_request("machine_id is required"));
+    }
+    req.machine_id = machine_id.clone();
+    let now_ms = now_timestamp_ms();
+    if req.reported_at_ms <= 0 {
+        req.reported_at_ms = now_ms;
+    }
+
+    let outcome = state.store.apply_report_detailed(&req)?;
+
+    // 若设备处于自更新 awaiting_online 阶段，心跳版本号/二进制哈希校验通过即自动确认升级成功。
+    if let Some(confirmed_cmd) = state.store.confirm_self_update_online(
+        &machine_id,
+        req.version.as_deref(),
+        req.binary_sha256.as_deref(),
+        now_ms,
+    )? {
+        state.broadcast_command(&confirmed_cmd);
+    }
+
+    let machine = state.store.get_machine(&machine_id)?;
+    let display_machine_name = machine
+        .as_ref()
+        .map(|m| m.machine_name.clone())
+        .or_else(|| {
+            let trimmed = req.machine_name.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+
+    if !outcome.was_online {
+        if let Some(m) = machine {
+            state.broadcast_event(WsEvent::MachineOnline(m));
+        }
+    }
+
+    if let Some(summary) = req.mcp_gateway {
+        state.broadcast_event(WsEvent::McpStatusUpdated(WsMcpStatusUpdatedPayload {
+            machine_id: machine_id.clone(),
+            summary,
+            at_ms: now_ms,
+        }));
+    }
+
+    for session in &outcome.changed {
+        state.broadcast_event(WsEvent::SessionUpsert(session.clone()));
+
+        // 子代理会话（parent_session_id 非空）只更新状态列表，绝不触发顶部提醒通知。
+        let is_root = session
+            .parent_session_id
+            .as_deref()
+            .map_or(true, |p| p.trim().is_empty());
+        if is_root && matches!(session.state, SessionState::Confirm | SessionState::Done) {
+            state.broadcast_event(WsEvent::Notification(NotificationPayload {
+                machine_id: session.machine_id.clone(),
+                machine_name: session
+                    .machine_name
+                    .clone()
+                    .or_else(|| display_machine_name.clone()),
+                agent: session.agent.clone(),
+                session_id: session.session_id.clone(),
+                display_name: Some(session.display_name.clone()),
+                parent_session_id: None,
+                state: session.state,
+                confidence: session.confidence,
+                attention_reason: session.attention_reason.clone(),
+                color: String::from(session.state.color()),
+                message: session.message.clone(),
+                at_ms: now_ms,
+            }));
+        }
+    }
+
+    for (agent, session_id) in outcome.removed_sessions {
+        state.broadcast_event(WsEvent::SessionRemove(SessionRemovedPayload {
+            machine_id: machine_id.clone(),
+            agent,
+            session_id,
+            at_ms: now_ms,
+        }));
+    }
+
+    let pending_commands = state.store.count_pending_commands(&machine_id).unwrap_or(0);
+    let mcp_config_version = state.store.get_mcp_config_version().unwrap_or(0);
+    let skill_config_version = state.store.get_skill_config_version().unwrap_or(0);
+
+    Ok(Json(ReportResponse {
+        ok: true,
+        changed: outcome.changed.len(),
+        server_time_ms: now_ms,
+        pending_commands,
+        mcp_config_version,
+        skill_config_version,
+    }))
+}
+
+/// `GET /api/v2/machines` 列出全部已注册设备。
+pub async fn list_machines(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<MachineListResponse>, ApiError> {
+    let machines = state.store.list_machines()?;
+    Ok(Json(MachineListResponse { machines }))
+}
+
+/// `PATCH /api/v2/machines/{id}` 重命名设备并锁定自定义名称（`name_locked = true`）。
+pub async fn rename_machine(
+    State(state): State<Arc<AppState>>,
+    Path(machine_id): Path<String>,
+    ApiJson(req): ApiJson<RenameMachineRequest>,
+) -> Result<Json<RenameMachineResponse>, ApiError> {
+    let trimmed = req.machine_name.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::invalid_request("machine_name is required"));
+    }
+    let machine = state.store.rename_machine(&machine_id, trimmed)?;
+    state.broadcast_event(WsEvent::MachineOnline(machine.clone()));
+    Ok(Json(RenameMachineResponse { machine }))
+}
+
+/// `DELETE /api/v2/machines/{id}` 级联删除设备并断开其常驻采集端长连接。
+pub async fn delete_machine(
+    State(state): State<Arc<AppState>>,
+    Path(machine_id): Path<String>,
+) -> Result<Json<DeleteMachineResponse>, ApiError> {
+    state.store.delete_machine(&machine_id)?;
+    state.hub.disconnect_monitor(&machine_id);
+    state.broadcast_event(WsEvent::MachineDeleted(MachineDeletedPayload {
+        machine_id: machine_id.clone(),
+        at_ms: now_timestamp_ms(),
+    }));
+    Ok(Json(DeleteMachineResponse {
+        ok: true,
+        machine_id,
+    }))
+}
+
+/// `GET /api/v2/machines/{id}/sessions` 查询指定设备的当前活跃会话列表。
+pub async fn list_machine_sessions(
+    State(state): State<Arc<AppState>>,
+    Path(machine_id): Path<String>,
+) -> Result<Json<MachineSessionsResponse>, ApiError> {
+    let sessions = state.store.list_sessions(&machine_id)?;
+    Ok(Json(MachineSessionsResponse {
+        machine_id,
+        sessions,
+    }))
+}
+
+/// `GET /api/v2/history` 游标分页查询状态流转历史。
+pub async fn list_history(
+    State(state): State<Arc<AppState>>,
+    ApiQuery(query): ApiQuery<HistoryQuery>,
+) -> Result<Json<HistoryListResponse>, ApiError> {
+    let resp = state.store.list_history(&query)?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SessionHistoryQueryParams {
+    #[serde(default, alias = "q")]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub machine_id: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub from_ms: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to_ms: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub sort: Option<SessionHistorySort>,
+    #[serde(default)]
+    pub rollup_subagents: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+/// `GET /api/v2/sessions/history` 合并子代理归档会话历史查询（支持 FTS5 trigram 搜索与游标分页）。
+pub async fn list_session_history(
+    State(state): State<Arc<AppState>>,
+    ApiQuery(raw): ApiQuery<SessionHistoryQueryParams>,
+) -> Result<Json<SessionHistoryResponse>, ApiError> {
+    let from_ms = parse_query_timestamp_ms(raw.from_ms.as_deref().or(raw.from.as_deref()))?;
+    let to_ms = parse_query_timestamp_ms(raw.to_ms.as_deref().or(raw.to.as_deref()))?;
+    let rollup_subagents = raw
+        .rollup_subagents
+        .as_deref()
+        .map_or(true, |v| parse_bool_flag(Some(v)));
+
+    let query = SessionHistoryQuery {
+        query: raw.query,
+        machine_id: raw.machine_id,
+        agent: raw.agent,
+        from_ms,
+        to_ms,
+        sort: raw.sort.unwrap_or_default(),
+        rollup_subagents,
+        limit: raw.limit,
+        cursor: raw.cursor,
+        offset: raw.offset,
+    };
+    let resp = state.store.list_session_history(&query)?;
+    Ok(Json(resp))
+}

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../data/models/skill_models.dart';
+import '../../../data/prefs/active_connection.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../data/repo/skill_repository.dart';
 import '../../../data/repo/status_repository.dart';
@@ -346,6 +347,7 @@ class _SkillDetailDrawerState extends ConsumerState<SkillDetailDrawer> {
     ref.watch(
       statusRepositoryProvider.select((s) => s.machinesWorkspaceSignature),
     );
+    final conn = ref.watch(activeConnectionProvider);
     final statusSnap = ref.read(statusRepositoryProvider);
     final statusMachines = statusSnap.machines;
     final skill = _resolveSkill(state);
@@ -354,7 +356,9 @@ class _SkillDetailDrawerState extends ConsumerState<SkillDetailDrawer> {
     final machines = collectKnownSkillMachines(
       state,
       statusMachines,
-      restrictToStatusMachines: statusSnap.authoritativeMachineIds != null,
+      restrictToStatusMachines:
+          !conn.demoMode && statusSnap.authoritativeMachineIds != null,
+      filterByStatusMachines: !conn.demoMode,
     );
     final activeMachine = state.statusFor(widget.machineId) ??
         machines.where((m) => m.machineId == widget.machineId).firstOrNull ??
