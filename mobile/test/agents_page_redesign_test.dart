@@ -35,6 +35,21 @@ void main() {
     expect(disabledOnly.deny, ['antigravity']);
     expect(disabledOnly.isVisibleTo('antigravity'), isFalse);
     expect(disabledOnly.isVisibleTo('codex'), isFalse);
+
+    // 回归：MCPUpstreamTemplate.toJson() 在 only 为空、仅 deny 非空时必须保留 agents 字段。
+    final tplWithDeny = MCPUpstreamTemplate(
+      id: 'codegraph',
+      scope: kMCPScopeGlobal,
+      transport: kMCPTransportStdio,
+      command: 'npx',
+      agents: denied,
+    );
+    final rawJson = tplWithDeny.toJson();
+    expect(rawJson['agents'], isA<Map<String, dynamic>>());
+    final roundTripped = MCPUpstreamTemplate.fromJson(rawJson);
+    expect(roundTripped.agents.deny, ['antigravity']);
+    expect(roundTripped.agents.isVisibleTo('antigravity'), isFalse);
+    expect(roundTripped.agents.isVisibleTo('codex'), isTrue);
   });
 
   testWidgets(

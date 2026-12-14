@@ -346,7 +346,7 @@ class _McpUpstreamEditorState extends State<_McpUpstreamEditor> {
         init.managed?.enabled == true ||
         init.tools.allow.isNotEmpty ||
         init.tools.deny.isNotEmpty ||
-        init.agents.only.isNotEmpty;
+        !init.agents.isEmpty;
   }
 
   @override

@@ -419,9 +419,10 @@ type SkillAssignment struct {
 	TargetKey  string    `json:"target_key,omitempty"` // 可选实例键（区分 Orca 多账号或特定 WSL 发行版）
 	Scope      string    `json:"scope,omitempty"`      // global | project
 	ProjectID  string    `json:"project_id,omitempty"` // scope=project 时必填逻辑项目 ID
-	Enabled    bool      `json:"enabled"`
-	DeployMode string    `json:"deploy_mode,omitempty"` // 空表示跟随代理默认，或 auto | symlink | copy
-	UpdatedAt  time.Time `json:"updated_at,omitempty"`
+	Enabled               bool      `json:"enabled"`
+	DeployMode            string    `json:"deploy_mode,omitempty"`            // 空表示跟随代理默认，或 auto | symlink | copy
+	ClearMachineOverrides bool      `json:"clear_machine_overrides,omitempty"` // 写通配规则时是否原子清理同维度的旧单机覆写（仅请求指令，不落库）
+	UpdatedAt             time.Time `json:"updated_at,omitempty"`
 }
 
 // ---- 同步信封、单机状态、冲突模型与上报结构 ----
@@ -607,7 +608,8 @@ type SkillBundleUploadResponse struct {
 
 // SkillBatchAssignmentsRequest 是 POST /api/v1/skills/assignments/batch 的批量启停请求。
 type SkillBatchAssignmentsRequest struct {
-	Items []SkillAssignment `json:"items"`
+	Items                 []SkillAssignment `json:"items"`
+	ClearMachineOverrides bool              `json:"clear_machine_overrides,omitempty"` // 对批次中的通配规则统一原子清理旧单机覆写
 }
 
 // SkillSyncTriggerRequest 是 POST /api/v1/skills/sync/trigger 的手动触发同步请求。
@@ -618,12 +620,13 @@ type SkillSyncTriggerRequest struct {
 
 // SkillMutationResponse 是技能写操作控制面接口的统一响应体。
 type SkillMutationResponse struct {
-	OK         bool             `json:"ok"`
-	Version    int64            `json:"version"`
-	Settings   *SkillSettings   `json:"settings,omitempty"`
-	Skill      *SkillRecord     `json:"skill,omitempty"`
-	Assignment *SkillAssignment `json:"assignment,omitempty"`
-	Source     *SkillSource     `json:"source,omitempty"`
+	OK               bool             `json:"ok"`
+	Version          int64            `json:"version"`
+	Settings         *SkillSettings   `json:"settings,omitempty"`
+	Skill            *SkillRecord     `json:"skill,omitempty"`
+	Assignment       *SkillAssignment `json:"assignment,omitempty"`
+	Source           *SkillSource     `json:"source,omitempty"`
+	OverridesCleared bool             `json:"overrides_cleared,omitempty"`
 }
 
 // SkillFetchRequest 是 POST /api/v1/skills/fetch 的服务端预拉取与审计预览请求。

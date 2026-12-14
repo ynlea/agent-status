@@ -507,6 +507,183 @@ void main() {
         isFalse,
       );
     });
+
+    test('setGlobalUpstreamAgentVisibility and setDeviceLocalUpstreamAgentVisibility use partial batch endpoint, stay off without bounce-back, and preserve concurrent toggles', () async {
+      final requests = <http.Request>[];
+      var shouldFail = false;
+
+      final stubClient = _StubMcpRestClient(
+        client: MockClient((req) async {
+          requests.add(req);
+          if (shouldFail) {
+            return http.Response('{"error":"server error"}', 500);
+          }
+          expect(req.method, 'POST');
+          expect(req.url.path, '/api/v1/mcp/agents/visibility/batch');
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          final clientId = body['client_id'] as String;
+          final items = (body['items'] as List).cast<Map<String, dynamic>>();
+          final item = items.single;
+          final enabled = item['enabled'] as bool;
+          final rules = enabled ? <String, dynamic>{} : {'deny': [clientId]};
+          if (item['scope'] == 'device_local') {
+            return http.Response(
+              jsonEncode({
+                'ok': true,
+                'version': 10,
+                'updated_overrides': [
+                  {
+                    'machine_id': 'm1',
+                    'local_upstreams': [
+                      {
+                        'id': 'local-fs',
+                        'scope': 'global',
+                        'transport': 'stdio',
+                        'command': 'npx',
+                        'enabled': true,
+                        if (rules.isNotEmpty) 'agents': rules,
+                      },
+                    ],
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode({
+              'ok': true,
+              'version': 9,
+              'updated_upstreams': [
+                {
+                  'id': item['upstream_id'],
+                  'scope': 'global',
+                  'transport': 'stdio',
+                  'command': 'npx',
+                  'enabled': true,
+                  if (rules.isNotEmpty) 'agents': rules,
+                },
+              ],
+            }),
+            200,
+          );
+        }),
+      );
+
+      final initialState = McpGatewayState(
+        initialized: true,
+        config: const MCPConfigSnapshot(
+          version: 8,
+          upstreams: [
+            MCPUpstreamTemplate(
+              id: 'codegraph',
+              scope: kMCPScopeGlobal,
+              transport: kMCPTransportStdio,
+              command: 'npx',
+              enabled: true,
+            ),
+            MCPUpstreamTemplate(
+              id: 'context7',
+              scope: kMCPScopeGlobal,
+              transport: kMCPTransportStdio,
+              command: 'npx',
+              enabled: true,
+            ),
+          ],
+          deviceOverrides: [
+            MCPDeviceOverride(
+              machineId: 'm1',
+              localUpstreams: [
+                MCPUpstreamTemplate(
+                  id: 'local-fs',
+                  scope: kMCPScopeGlobal,
+                  transport: kMCPTransportStdio,
+                  command: 'npx',
+                  enabled: true,
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      late _TestMcpRepo repo;
+      final container = ProviderContainer(
+        overrides: [
+          activeConnectionProvider.overrideWithValue(_kTestLiveConn),
+          mcpGatewayRepositoryProvider.overrideWith((ref) {
+            repo = _TestMcpRepo(ref, stubClient, initialState: initialState);
+            return repo;
+          }),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(mcpGatewayRepositoryProvider);
+
+      // 同时关闭同一代理下的两项全局服务和一项本机服务，互不干扰且服务端返回后不会弹回。
+      final f1 = repo.setGlobalUpstreamAgentVisibility(
+        repo.state.config!.upstreams[0],
+        'antigravity',
+        false,
+      );
+      final f2 = repo.setGlobalUpstreamAgentVisibility(
+        repo.state.config!.upstreams[1],
+        'antigravity',
+        false,
+      );
+      final f3 = repo.setDeviceLocalUpstreamAgentVisibility(
+        'm1',
+        repo.state.config!.deviceOverrides.first.localUpstreams.first,
+        'antigravity',
+        false,
+      );
+
+      expect(
+        repo.state.config!.upstreams[0].agents.isVisibleTo('antigravity'),
+        isFalse,
+      );
+      expect(
+        repo.state.config!.upstreams[1].agents.isVisibleTo('antigravity'),
+        isFalse,
+      );
+      expect(
+        repo.state.config!.deviceOverrides.first.localUpstreams.first.agents
+            .isVisibleTo('antigravity'),
+        isFalse,
+      );
+
+      await Future.wait([f1, f2, f3]);
+      expect(requests.length, 3);
+      expect(
+        repo.state.config!.upstreams[0].agents.isVisibleTo('antigravity'),
+        isFalse,
+      );
+      expect(
+        repo.state.config!.upstreams[1].agents.isVisibleTo('antigravity'),
+        isFalse,
+      );
+      expect(
+        repo.state.config!.deviceOverrides.first.localUpstreams.first.agents
+            .isVisibleTo('antigravity'),
+        isFalse,
+      );
+
+      // 再次开启其中一项失败时仅回滚该项，其他项保持关闭。
+      shouldFail = true;
+      await repo.setGlobalUpstreamAgentVisibility(
+        repo.state.config!.upstreams[0],
+        'antigravity',
+        true,
+      );
+      expect(
+        repo.state.config!.upstreams[0].agents.isVisibleTo('antigravity'),
+        isFalse,
+      );
+      expect(
+        repo.state.config!.upstreams[1].agents.isVisibleTo('antigravity'),
+        isFalse,
+      );
+    });
   });
 
   group('SkillRepository optimistic toggles', () {
@@ -616,6 +793,160 @@ void main() {
       expect(repo.state.skills[0].enabled, isTrue);
       expect(repo.state.skills[1].enabled, isFalse);
       expect(repo.state.isAssignedEnabled('s-b', 'claude-code'), isTrue);
+    });
+
+    test('toggleAssignment and batchUpsertAssignments clear legacy machine-specific overrides immediately and support old-server fallback plus rollback', () async {
+      final calls = <String>[];
+      var simulateOldServer = false;
+      var failPut = false;
+
+      final client = RestClient(
+        baseUrl: _kTestLiveConn.baseUrl,
+        apiKey: _kTestLiveConn.apiKey,
+        httpClient: MockClient((req) async {
+          calls.add('${req.method} ${req.url.path}');
+          if (req.method == 'PUT' && req.url.path == '/api/v1/skills/assignments') {
+            if (failPut) {
+              return http.Response('{"error":"boom"}', 500);
+            }
+            final body = jsonDecode(req.body) as Map<String, dynamic>;
+            expect(body['clear_machine_overrides'], isTrue);
+            return http.Response(
+              jsonEncode({
+                'ok': true,
+                'version': 10,
+                if (!simulateOldServer) 'overrides_cleared': true,
+                'assignment': {
+                  'id': 'asg-wildcard-1',
+                  'skill_id': body['skill_id'],
+                  'client_id': body['client_id'],
+                  'scope': body['scope'],
+                  'enabled': body['enabled'],
+                },
+              }),
+              200,
+            );
+          }
+          if (req.method == 'POST' &&
+              req.url.path == '/api/v1/skills/assignments/batch') {
+            final body = jsonDecode(req.body) as Map<String, dynamic>;
+            expect(body['clear_machine_overrides'], isTrue);
+            return http.Response(
+              jsonEncode({
+                'ok': true,
+                'version': 11,
+                if (!simulateOldServer) 'overrides_cleared': true,
+              }),
+              200,
+            );
+          }
+          if (req.method == 'DELETE' &&
+              req.url.path.startsWith('/api/v1/skills/assignments/')) {
+            return http.Response('{"ok":true,"version":12}', 200);
+          }
+          return http.Response('{"ok":true,"version":13}', 200);
+        }),
+      );
+
+      final initialState = SkillState(
+        initialized: true,
+        config: const SkillConfigSnapshot(
+          version: 9,
+          skills: [
+            SkillRecord(id: 's1', slug: 'skill-one', name: 'Skill One', enabled: true),
+            SkillRecord(id: 's2', slug: 'skill-two', name: 'Skill Two', enabled: true),
+          ],
+          assignments: [
+            // 模拟历史扫描导入产生的单机绑定记录（machineId='laptop-1'）
+            SkillAssignment(
+              id: 'legacy-m1-s1',
+              skillId: 's1',
+              machineId: 'laptop-1',
+              clientId: 'antigravity',
+              scope: kSkillScopeGlobal,
+              enabled: true,
+            ),
+            SkillAssignment(
+              id: 'legacy-m1-s2',
+              skillId: 's2',
+              machineId: 'laptop-1',
+              clientId: 'antigravity',
+              scope: kSkillScopeGlobal,
+              enabled: true,
+            ),
+          ],
+        ),
+      );
+
+      late _TestSkillRepo repo;
+      final container = ProviderContainer(
+        overrides: [
+          activeConnectionProvider.overrideWithValue(_kTestLiveConn),
+          skillRepositoryProvider.overrideWith((ref) {
+            repo = _TestSkillRepo(ref, client, initialState: initialState);
+            return repo;
+          }),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(skillRepositoryProvider);
+
+      // 1. 失败场景：点关后当帧立即变关，服务端返回 500 后必须完整回滚并恢复单机覆写。
+      failPut = true;
+      final fFail = repo.toggleAssignment(
+        skillId: 's1',
+        clientId: 'antigravity',
+        enabled: false,
+      );
+      expect(
+        repo.state.isAssignedEnabled('s1', 'antigravity', machineId: 'laptop-1'),
+        isFalse,
+      );
+      expect(await fFail, isFalse);
+      expect(
+        repo.state.isAssignedEnabled('s1', 'antigravity', machineId: 'laptop-1'),
+        isTrue,
+      );
+
+      // 2. 新版服务端：单次 PUT 原子清理，不再发额外 DELETE。
+      failPut = false;
+      calls.clear();
+      final okNew = await repo.toggleAssignment(
+        skillId: 's1',
+        clientId: 'antigravity',
+        enabled: false,
+      );
+      expect(okNew, isTrue);
+      expect(
+        repo.state.isAssignedEnabled('s1', 'antigravity', machineId: 'laptop-1'),
+        isFalse,
+      );
+      expect(calls, ['PUT /api/v1/skills/assignments']);
+
+      // 3. 旧版服务端兼容（未返回 overrides_cleared）：批量关停自动补发 DELETE 清理旧单机记录。
+      simulateOldServer = true;
+      calls.clear();
+      final okBatch = await repo.batchUpsertAssignments(const [
+        SkillAssignment(
+          skillId: 's2',
+          machineId: '',
+          clientId: 'antigravity',
+          scope: kSkillScopeGlobal,
+          enabled: false,
+        ),
+      ]);
+      expect(okBatch, isTrue);
+      expect(
+        repo.state.isAssignedEnabled('s2', 'antigravity', machineId: 'laptop-1'),
+        isFalse,
+      );
+      expect(
+        calls,
+        [
+          'POST /api/v1/skills/assignments/batch',
+          'DELETE /api/v1/skills/assignments/legacy-m1-s2',
+        ],
+      );
     });
   });
 }

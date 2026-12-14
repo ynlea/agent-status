@@ -992,15 +992,16 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   Map<String, MCPMachineDetailResponse> _mergeDeviceOverrideIntoDetails(
     MCPDeviceOverride saved, {
     int version = 0,
+    Map<String, MCPMachineDetailResponse>? baseDetails,
   }) {
-    final detail = state.machineDetails[saved.machineId];
-    if (detail == null) return state.machineDetails;
+    final source = baseDetails ?? state.machineDetails;
+    final detail = source[saved.machineId];
+    if (detail == null) return source;
     final localIds = {for (final u in saved.localUpstreams) u.id};
     final nextRuntimes = detail.upstreams
         .where((r) => !r.localOnly || localIds.contains(r.upstreamId))
         .toList();
-    final nextDetails =
-        Map<String, MCPMachineDetailResponse>.from(state.machineDetails);
+    final nextDetails = Map<String, MCPMachineDetailResponse>.from(source);
     nextDetails[saved.machineId] = detail.copyWith(
       configVersion: version > 0 ? version : detail.configVersion,
       override: saved,
@@ -1223,69 +1224,28 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     );
   }
 
-  /// 快捷更新某个全局 MCP 服务对指定代理的可见性（乐观更新 + 连点终态合并，失败单条回滚）。
+  /// 快捷更新某个全局 MCP 服务对指定代理的可见性（走专用局部更新接口原子合并，避免全量 PUT 覆盖并发修改）。
   Future<void> setGlobalUpstreamAgentVisibility(
     MCPUpstreamTemplate upstream,
     String clientId,
     bool enabled,
   ) async {
     final base = _resolveLatestGlobalUpstream(upstream);
-    final nextAgents = base.agents.withAgentEnabled(clientId, enabled);
-    final updated = base.copyWith(
+    final item = MCPAgentVisibilityBatchItem(
       scope: kMCPScopeGlobal,
-      agents: nextAgents,
-      updatedAt: DateTime.now(),
+      upstreamId: base.id,
+      enabled: enabled,
     );
-    if (_conn.demoMode) {
-      await upsertGlobalUpstream(updated);
-      return;
-    }
-    final client = _client();
-    if (client == null) return;
-    await _optimisticQueue.submit(
-      key: 'global_upstream:${base.id}',
-      currentConfirmed: base,
-      desired: updated,
-      equals: (a, b) => _sameUpstreamToggleState(
-        a as MCPUpstreamTemplate,
-        b as MCPUpstreamTemplate,
-      ),
-      applyLocal: (raw) {
-        if (!mounted || state.config == null) return;
-        final val = raw as MCPUpstreamTemplate;
-        state = state.copyWith(
-          config: state.config!.copyWith(
-            upstreams: _upsertList(
-              state.config!.upstreams,
-              val,
-              (u) => u.id == val.id,
-            ),
-          ),
-          clearError: true,
-        );
-      },
-      execute: (raw) async {
-        final target = raw as MCPUpstreamTemplate;
-        final resp = await client.upsertMcpUpstream(target);
-        if (!mounted) return;
-        final saved = resp.upstream ?? target;
-        _applyConfigPatch(
-          (cur) => cur.copyWith(
-            upstreams: _upsertList(
-              cur.upstreams,
-              saved,
-              (u) => u.id == saved.id,
-            ),
-          ),
-          version: resp.version,
-        );
-      },
-      onError: (e, _) =>
-          _reportOptimisticError('更新 ${base.displayTitle} 可见性', e),
+    final normClient = normalizeMcpVisibilityAgentId(clientId);
+    await _submitAgentVisibilityMutation(
+      clientId: clientId,
+      items: [item],
+      queueKey: 'agent_vis:$normClient:${item.targetKey}',
+      actionLabel: '更新 ${base.displayTitle} 可见性',
     );
   }
 
-  /// 快捷更新某台设备的本机 MCP 服务对指定代理的可见性（乐观更新 + 单机串行合并，失败自动回滚）。
+  /// 快捷更新某台设备的本机 MCP 服务对指定代理的可见性（走专用局部更新接口原子合并，不覆盖同机其他配置）。
   Future<void> setDeviceLocalUpstreamAgentVisibility(
     String machineId,
     MCPUpstreamTemplate localUpstream,
@@ -1299,19 +1259,17 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
       (u) => u.id == localUpstream.id && u.scope == localUpstream.scope,
       orElse: () => localUpstream,
     );
-    final nextAgents = currentLocal.agents.withAgentEnabled(clientId, enabled);
-    final updated = currentLocal.copyWith(
-      agents: nextAgents,
-      updatedAt: DateTime.now(),
+    final item = MCPAgentVisibilityBatchItem(
+      scope: 'device_local',
+      machineId: machineId.trim(),
+      upstreamId: currentLocal.id,
+      enabled: enabled,
     );
-    final nextLocals = _upsertList(
-      existing.localUpstreams,
-      updated,
-      (u) => u.id == updated.id && u.scope == updated.scope,
-    );
-    await upsertDeviceOverride(
-      existing.copyWith(localUpstreams: nextLocals),
-      optimistic: true,
+    final normClient = normalizeMcpVisibilityAgentId(clientId);
+    await _submitAgentVisibilityMutation(
+      clientId: clientId,
+      items: [item],
+      queueKey: 'agent_vis:$normClient:${item.targetKey}',
       actionLabel: '更新 ${currentLocal.displayTitle} 可见性',
     );
   }
@@ -1350,15 +1308,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         MCPDeviceOverride(machineId: machineId);
     final current = ov.upstreamOverrides[serviceId] ?? existingOverride;
     final nextMap = Map<String, MCPUpstreamOverride>.from(ov.upstreamOverrides);
-    nextMap[serviceId] = MCPUpstreamOverride(
-      enabled: enabled,
-      command: current.command,
-      args: current.args,
-      env: current.env,
-      cwd: current.cwd,
-      url: current.url,
-      headers: current.headers,
-    );
+    nextMap[serviceId] = current.copyWith(enabled: enabled);
     await upsertDeviceOverride(
       ov.copyWith(upstreamOverrides: nextMap),
       optimistic: true,
@@ -1373,9 +1323,31 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }) async {
     if (items.isEmpty) return;
     final normClient = normalizeMcpVisibilityAgentId(clientId);
-    final cfg = state.config;
+    await _submitAgentVisibilityMutation(
+      clientId: clientId,
+      items: items,
+      queueKey: 'batch_agent_vis:$normClient',
+      actionLabel: '批量更新服务可见性',
+    );
+  }
 
-    void applyTargets(Map<String, bool> targets, {
+  /// 单项与批量代理可见性统一走原子局部更新接口，支持连点终态合并与精确单条/单批回滚。
+  Future<void> _submitAgentVisibilityMutation({
+    required String clientId,
+    required List<MCPAgentVisibilityBatchItem> items,
+    required String queueKey,
+    required String actionLabel,
+  }) async {
+    if (items.isEmpty) return;
+    final cfg = state.config;
+    final touchedMachineIds = <String>{
+      for (final item in items)
+        if (item.scope == 'device_local' && item.machineId.trim().isNotEmpty)
+          item.machineId.trim(),
+    };
+
+    void applyTargets(
+      Map<String, bool> targets, {
       Map<String, MCPAgentVisibilityRules>? restoreGlobalRules,
       Map<String, MCPAgentVisibilityRules>? restoreLocalRules,
     }) {
@@ -1401,13 +1373,9 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
 
       var nextDetails = state.machineDetails;
       final nextOverrides = List<MCPDeviceOverride>.from(cur.deviceOverrides);
-      final touchedMachines = <String>{
-        for (final k in (restoreLocalRules?.keys ?? targets.keys))
-          if (k.startsWith('device_local:')) k.split(':')[1],
-      };
 
-      for (final mid in touchedMachines) {
-        final baseOv = state.detailFor(mid)?.override ??
+      for (final mid in touchedMachineIds) {
+        final baseOv = nextDetails[mid]?.override ??
             cur.overrideFor(mid) ??
             MCPDeviceOverride(machineId: mid);
         var changed = false;
@@ -1441,7 +1409,10 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         } else {
           nextOverrides.add(updatedOv);
         }
-        nextDetails = _mergeDeviceOverrideIntoDetails(updatedOv);
+        nextDetails = _mergeDeviceOverrideIntoDetails(
+          updatedOv,
+          baseDetails: nextDetails,
+        );
       }
 
       state = state.copyWith(
@@ -1465,7 +1436,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     final client = _client();
     if (client == null || cfg == null) return;
 
-    // 捕获本次批量涉及条目的原始可见性规则，用于失败时精确单批回滚而不干扰其他开关。
+    // 捕获本次涉及条目的原始可见性规则，用于失败时精确回滚而不干扰其他并发开关。
     final baselineGlobalRules = <String, MCPAgentVisibilityRules>{};
     final baselineLocalRules = <String, MCPAgentVisibilityRules>{};
     final currentMap = <String, bool>{};
@@ -1518,7 +1489,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     );
 
     await _optimisticQueue.submit(
-      key: 'batch_agent_vis:$normClient',
+      key: queueKey,
       currentConfirmed: confirmedIntent,
       desired: desiredIntent,
       equals: (a, b) => mapEquals(
@@ -1546,8 +1517,11 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
         if (!mounted) return;
         var nextDetails = state.machineDetails;
         for (final ov in resp.updatedOverrides) {
-          nextDetails =
-              _mergeDeviceOverrideIntoDetails(ov, version: resp.version);
+          nextDetails = _mergeDeviceOverrideIntoDetails(
+            ov,
+            version: resp.version,
+            baseDetails: nextDetails,
+          );
         }
         _applyConfigPatch(
           (cur) {
@@ -1572,7 +1546,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
           machineDetails: nextDetails,
         );
       },
-      onError: (e, _) => _reportOptimisticError('批量更新服务可见性', e),
+      onError: (e, _) => _reportOptimisticError(actionLabel, e),
     );
   }
 

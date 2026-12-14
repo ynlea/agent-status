@@ -1235,6 +1235,40 @@ class SkillRepository extends StateNotifier<SkillState> {
     return '${a.skillId}|$mid|${a.clientId.trim().toLowerCase()}|${a.targetKey.trim()}|$sc|${a.projectId.trim()}';
   }
 
+  /// 判断 [existing] 是否是同维度的单机覆写记录（写通配规则时若不清理会静默盖住新状态）。
+  bool _isConflictingMachineOverride(
+    SkillAssignment existing,
+    SkillAssignment target,
+  ) {
+    if (!target.isWildcardMachine || existing.isWildcardMachine) {
+      return false;
+    }
+    final targetScope = normalizeSkillAssignmentScope(target.scope);
+    final sameScope =
+        normalizeSkillAssignmentScope(existing.scope) == targetScope &&
+            existing.projectId.trim() == target.projectId.trim();
+    return existing.skillId == target.skillId &&
+        existing.clientId.trim().toLowerCase() ==
+            target.clientId.trim().toLowerCase() &&
+        existing.targetKey.trim() == target.targetKey.trim() &&
+        sameScope;
+  }
+
+  /// 兼容尚未升级的旧版服务端：当写接口未返回 overrides_cleared 时，按原有删除接口清理旧单机覆写。
+  Future<int> _deleteLegacyMachineOverridesFallback(
+    RestClient client,
+    List<SkillAssignment> staleOverrides,
+  ) async {
+    var latestVersion = 0;
+    for (final stale in staleOverrides) {
+      final delRes = await client.deleteSkillAssignment(stale);
+      if (delRes.version > latestVersion) {
+        latestVersion = delRes.version;
+      }
+    }
+    return latestVersion;
+  }
+
   Future<bool> toggleAssignment({
     required String skillId,
     required String clientId,
@@ -1243,6 +1277,7 @@ class SkillRepository extends StateNotifier<SkillState> {
     String targetKey = '',
     String scope = kSkillScopeGlobal,
     String projectId = '',
+    bool clearMachineOverrides = true,
   }) async {
     final normalizedScope = normalizeSkillAssignmentScope(scope);
     final effectiveProjectId =
@@ -1256,6 +1291,8 @@ class SkillRepository extends StateNotifier<SkillState> {
       projectId: effectiveProjectId,
       enabled: enabled,
     );
+    final shouldClearOverrides =
+        clearMachineOverrides && assignment.isWildcardMachine;
 
     void applySingle(_SkillAssignmentIntent intent) {
       if (!mounted) return;
@@ -1268,12 +1305,22 @@ class SkillRepository extends StateNotifier<SkillState> {
             nextAssign.add(intent.assignment);
           }
           replaced = true;
+        } else if (intent.clearMachineOverrides &&
+            _isConflictingMachineOverride(a, intent.assignment)) {
+          continue;
         } else {
           nextAssign.add(a);
         }
       }
       if (!replaced && intent.exists) {
         nextAssign.add(intent.assignment);
+      }
+      if (intent.restoredOverrides.isNotEmpty) {
+        for (final ov in intent.restoredOverrides) {
+          if (!nextAssign.any((a) => _matchesSkillAssignment(a, ov))) {
+            nextAssign.add(ov);
+          }
+        }
       }
       state = state.copyWith(
         config: cfg.copyWith(assignments: nextAssign),
@@ -1283,7 +1330,13 @@ class SkillRepository extends StateNotifier<SkillState> {
 
     if (_conn.demoMode) {
       final cfg = state.config ?? const SkillConfigSnapshot();
-      applySingle(_SkillAssignmentIntent(exists: true, assignment: assignment));
+      applySingle(
+        _SkillAssignmentIntent(
+          exists: true,
+          assignment: assignment,
+          clearMachineOverrides: shouldClearOverrides,
+        ),
+      );
       state = state.copyWith(
         config: state.config!.copyWith(version: cfg.version + 1),
       );
@@ -1293,19 +1346,26 @@ class SkillRepository extends StateNotifier<SkillState> {
     if (client == null) return false;
 
     SkillAssignment? prev;
+    final staleOverrides = <SkillAssignment>[];
     for (final a in state.assignments) {
-      if (_matchesSkillAssignment(a, assignment)) {
+      if (prev == null && _matchesSkillAssignment(a, assignment)) {
         prev = a;
-        break;
+      } else if (shouldClearOverrides &&
+          _isConflictingMachineOverride(a, assignment)) {
+        staleOverrides.add(a);
       }
     }
     final confirmedIntent = _SkillAssignmentIntent(
       exists: prev != null,
       assignment: prev ?? assignment.copyWith(enabled: !enabled),
+      clearMachineOverrides: false,
+      restoredOverrides: staleOverrides,
     );
     final desiredIntent = _SkillAssignmentIntent(
       exists: true,
       assignment: prev != null ? prev.copyWith(enabled: enabled) : assignment,
+      clearMachineOverrides: shouldClearOverrides,
+      staleOverridesToClean: staleOverrides,
     );
 
     return _optimisticQueue.submit(
@@ -1316,12 +1376,27 @@ class SkillRepository extends StateNotifier<SkillState> {
         final ia = a as _SkillAssignmentIntent;
         final ib = b as _SkillAssignmentIntent;
         return ia.exists == ib.exists &&
-            ia.assignment.enabled == ib.assignment.enabled;
+            ia.assignment.enabled == ib.assignment.enabled &&
+            ia.clearMachineOverrides == ib.clearMachineOverrides &&
+            ia.restoredOverrides.length == ib.restoredOverrides.length;
       },
       applyLocal: (raw) => applySingle(raw as _SkillAssignmentIntent),
       execute: (raw) async {
         final target = raw as _SkillAssignmentIntent;
-        final res = await client.upsertSkillAssignment(target.assignment);
+        final res = await client.upsertSkillAssignment(
+          target.assignment,
+          clearMachineOverrides: target.clearMachineOverrides,
+        );
+        var finalVersion = res.version;
+        if (target.clearMachineOverrides &&
+            !res.overridesCleared &&
+            target.staleOverridesToClean.isNotEmpty) {
+          final delVer = await _deleteLegacyMachineOverridesFallback(
+            client,
+            target.staleOverridesToClean,
+          );
+          if (delVer > finalVersion) finalVersion = delVer;
+        }
         if (!mounted) return;
         final cfg = state.config ?? const SkillConfigSnapshot();
         final saved = res.assignment ?? target.assignment;
@@ -1331,6 +1406,9 @@ class SkillRepository extends StateNotifier<SkillState> {
           if (_matchesSkillAssignment(a, saved)) {
             nextAssign.add(saved);
             replaced = true;
+          } else if (target.clearMachineOverrides &&
+              _isConflictingMachineOverride(a, saved)) {
+            continue;
           } else {
             nextAssign.add(a);
           }
@@ -1338,7 +1416,7 @@ class SkillRepository extends StateNotifier<SkillState> {
         if (!replaced) nextAssign.add(saved);
         state = state.copyWith(
           config: cfg.copyWith(
-            version: res.version > 0 ? res.version : cfg.version + 1,
+            version: finalVersion > 0 ? finalVersion : cfg.version + 1,
             assignments: nextAssign,
           ),
           clearError: true,
@@ -1349,7 +1427,10 @@ class SkillRepository extends StateNotifier<SkillState> {
   }
 
   /// 批量写入或更新多条技能分配规则（单帧乐观生效 + 终态合并，失败精确回滚本次批次）。
-  Future<bool> batchUpsertAssignments(List<SkillAssignment> items) async {
+  Future<bool> batchUpsertAssignments(
+    List<SkillAssignment> items, {
+    bool clearMachineOverrides = true,
+  }) async {
     if (items.isEmpty) return true;
     final normalized = [
       for (final item in items)
@@ -1368,11 +1449,15 @@ class SkillRepository extends StateNotifier<SkillState> {
           );
         }(),
     ];
+    final shouldClearOverrides = clearMachineOverrides &&
+        normalized.any((item) => item.isWildcardMachine);
 
     List<SkillAssignment> mergeInto(
       List<SkillAssignment> existing,
       List<SkillAssignment> batch, {
       Map<String, SkillAssignment?>? rollbackBaseline,
+      bool clearOverrides = false,
+      List<SkillAssignment> restoredOverrides = const [],
     }) {
       final out = List<SkillAssignment>.from(existing);
       if (rollbackBaseline != null) {
@@ -1388,9 +1473,17 @@ class SkillRepository extends StateNotifier<SkillState> {
             out.add(prev);
           }
         }
+        for (final ov in restoredOverrides) {
+          if (!out.any((a) => _matchesSkillAssignment(a, ov))) {
+            out.add(ov);
+          }
+        }
         return out;
       }
       for (final next in batch) {
+        if (clearOverrides && next.isWildcardMachine) {
+          out.removeWhere((a) => _isConflictingMachineOverride(a, next));
+        }
         final idx = out.indexWhere((a) => _matchesSkillAssignment(a, next));
         if (idx >= 0) {
           out[idx] = out[idx].copyWith(enabled: next.enabled);
@@ -1406,7 +1499,11 @@ class SkillRepository extends StateNotifier<SkillState> {
       state = state.copyWith(
         config: cfg.copyWith(
           version: cfg.version + 1,
-          assignments: mergeInto(cfg.assignments, normalized),
+          assignments: mergeInto(
+            cfg.assignments,
+            normalized,
+            clearOverrides: shouldClearOverrides,
+          ),
         ),
         clearError: true,
       );
@@ -1418,19 +1515,27 @@ class SkillRepository extends StateNotifier<SkillState> {
     final baseline = <String, SkillAssignment?>{};
     final currentMap = <String, bool>{};
     final desiredMap = <String, bool>{};
+    final staleByKey = <String, SkillAssignment>{};
     for (final next in normalized) {
       final key = _skillAssignmentKey(next);
       SkillAssignment? existing;
+      final staleForItem = <SkillAssignment>[];
       for (final a in state.assignments) {
-        if (_matchesSkillAssignment(a, next)) {
+        if (existing == null && _matchesSkillAssignment(a, next)) {
           existing = a;
-          break;
+        } else if (shouldClearOverrides &&
+            _isConflictingMachineOverride(a, next)) {
+          staleForItem.add(a);
+          staleByKey[_skillAssignmentKey(a)] = a;
         }
       }
       baseline[key] = existing;
-      currentMap[key] = existing?.enabled ?? false;
+      currentMap[key] = staleForItem.isNotEmpty
+          ? staleForItem.any((o) => o.enabled)
+          : (existing?.enabled ?? false);
       desiredMap[key] = next.enabled;
     }
+    final staleOverrides = staleByKey.values.toList();
 
     final first = normalized.first;
     final batchScopeKey = first.scope == kSkillScopeProject
@@ -1445,22 +1550,28 @@ class SkillRepository extends StateNotifier<SkillState> {
       targets: currentMap,
       isRollbackBaseline: true,
       baseline: baseline,
+      clearMachineOverrides: false,
+      restoredOverrides: staleOverrides,
     );
     final desiredIntent = _BatchSkillAssignmentsIntent(
       items: normalized,
       targets: desiredMap,
       isRollbackBaseline: false,
       baseline: baseline,
+      clearMachineOverrides: shouldClearOverrides,
+      staleOverridesToClean: staleOverrides,
     );
 
     return _optimisticQueue.submit(
       key: 'skill_assignments_batch:$batchScopeKey',
       currentConfirmed: confirmedIntent,
       desired: desiredIntent,
-      equals: (a, b) => mapEquals(
-        (a as _BatchSkillAssignmentsIntent).targets,
-        (b as _BatchSkillAssignmentsIntent).targets,
-      ),
+      equals: (a, b) {
+        final ia = a as _BatchSkillAssignmentsIntent;
+        final ib = b as _BatchSkillAssignmentsIntent;
+        return ia.isRollbackBaseline == ib.isRollbackBaseline &&
+            mapEquals(ia.targets, ib.targets);
+      },
       applyLocal: (raw) {
         if (!mounted) return;
         final intent = raw as _BatchSkillAssignmentsIntent;
@@ -1472,6 +1583,8 @@ class SkillRepository extends StateNotifier<SkillState> {
               intent.items,
               rollbackBaseline:
                   intent.isRollbackBaseline ? intent.baseline : null,
+              clearOverrides: intent.clearMachineOverrides,
+              restoredOverrides: intent.restoredOverrides,
             ),
           ),
           clearError: true,
@@ -1479,13 +1592,30 @@ class SkillRepository extends StateNotifier<SkillState> {
       },
       execute: (raw) async {
         final intent = raw as _BatchSkillAssignmentsIntent;
-        final res = await client.batchUpsertSkillAssignments(intent.items);
+        final res = await client.batchUpsertSkillAssignments(
+          intent.items,
+          clearMachineOverrides: intent.clearMachineOverrides,
+        );
+        var finalVersion = res.version;
+        if (intent.clearMachineOverrides &&
+            !res.overridesCleared &&
+            intent.staleOverridesToClean.isNotEmpty) {
+          final delVer = await _deleteLegacyMachineOverridesFallback(
+            client,
+            intent.staleOverridesToClean,
+          );
+          if (delVer > finalVersion) finalVersion = delVer;
+        }
         if (!mounted) return;
         final cfg = state.config ?? const SkillConfigSnapshot();
         state = state.copyWith(
           config: cfg.copyWith(
-            version: res.version > 0 ? res.version : cfg.version + 1,
-            assignments: mergeInto(cfg.assignments, intent.items),
+            version: finalVersion > 0 ? finalVersion : cfg.version + 1,
+            assignments: mergeInto(
+              cfg.assignments,
+              intent.items,
+              clearOverrides: intent.clearMachineOverrides,
+            ),
           ),
           clearError: true,
         );
@@ -3131,10 +3261,16 @@ class _SkillAssignmentIntent {
   const _SkillAssignmentIntent({
     required this.exists,
     required this.assignment,
+    this.clearMachineOverrides = false,
+    this.restoredOverrides = const [],
+    this.staleOverridesToClean = const [],
   });
 
   final bool exists;
   final SkillAssignment assignment;
+  final bool clearMachineOverrides;
+  final List<SkillAssignment> restoredOverrides;
+  final List<SkillAssignment> staleOverridesToClean;
 }
 
 class _BatchSkillAssignmentsIntent {
@@ -3143,10 +3279,16 @@ class _BatchSkillAssignmentsIntent {
     required this.targets,
     required this.isRollbackBaseline,
     required this.baseline,
+    this.clearMachineOverrides = false,
+    this.restoredOverrides = const [],
+    this.staleOverridesToClean = const [],
   });
 
   final List<SkillAssignment> items;
   final Map<String, bool> targets;
   final bool isRollbackBaseline;
   final Map<String, SkillAssignment?> baseline;
+  final bool clearMachineOverrides;
+  final List<SkillAssignment> restoredOverrides;
+  final List<SkillAssignment> staleOverridesToClean;
 }

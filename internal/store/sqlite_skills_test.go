@@ -461,6 +461,129 @@ func runSkillStoreSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			}
 		}
 	})
+
+	t.Run("ImportScopeNormalizationAndClearMachineOverrides", func(t *testing.T) {
+		st := newStore(t)
+		defer st.Close()
+
+		// 1. 兼容旧版监测端：全局/项目技能导入时携带导入机 machine_id 应自动归一为通配，仅本机技能保留 machine_id。
+		res, err := st.CommitSkillImport(apitypes.SkillImportCommitRequest{
+			MachineID: "m1",
+			Items: []apitypes.SkillImportCommitItem{
+				{
+					Record: apitypes.SkillRecord{
+						Slug:    "global-imported",
+						Name:    "Global Imported",
+						Scope:   apitypes.SkillScopeGlobal,
+						Enabled: true,
+					},
+					Assignments: []apitypes.SkillAssignment{
+						{MachineID: "m1", ClientID: "antigravity", Scope: apitypes.SkillScopeGlobal, Enabled: true},
+					},
+				},
+				{
+					Record: apitypes.SkillRecord{
+						Slug:      "local-imported",
+						Name:      "Local Imported",
+						Scope:     apitypes.SkillScopeDeviceLocal,
+						MachineID: "m1",
+						Enabled:   true,
+					},
+					Assignments: []apitypes.SkillAssignment{
+						{MachineID: "", ClientID: "antigravity", Scope: apitypes.SkillScopeGlobal, Enabled: true},
+					},
+				},
+			},
+		})
+		if err != nil || res.Created != 2 {
+			t.Fatalf("CommitSkillImport failed: res=%+v err=%v", res, err)
+		}
+		asgs, err := st.ListSkillAssignments()
+		if err != nil {
+			t.Fatalf("ListSkillAssignments failed: %v", err)
+		}
+		bySkill := make(map[string]apitypes.SkillAssignment, len(asgs))
+		for _, a := range asgs {
+			bySkill[a.SkillID] = a
+		}
+		if a, ok := bySkill["global-imported"]; !ok || a.MachineID != "" {
+			t.Fatalf("expected global imported assignment normalized to wildcard, got %+v", bySkill["global-imported"])
+		}
+		localID := DefaultSkillRecordID(apitypes.SkillScopeDeviceLocal, "m1", "", "local-imported")
+		if a, ok := bySkill[localID]; !ok || a.MachineID != "m1" {
+			t.Fatalf("expected device_local imported assignment bound to m1, got %+v", bySkill[localID])
+		}
+
+		// 2. 写通配规则并开启 ClearMachineOverrides 时，同维度旧单机覆写应被原子清理，其他代理/技能不受影响。
+		if _, _, err := st.UpsertSkillAssignment(apitypes.SkillAssignment{
+			SkillID:   "global-imported",
+			MachineID: "m1",
+			ClientID:  "antigravity",
+			Scope:     apitypes.SkillScopeGlobal,
+			Enabled:   true,
+		}); err != nil {
+			t.Fatalf("seed legacy m1 override failed: %v", err)
+		}
+		if _, _, err := st.UpsertSkillAssignment(apitypes.SkillAssignment{
+			SkillID:   "global-imported",
+			MachineID: "m1",
+			ClientID:  "codex",
+			Scope:     apitypes.SkillScopeGlobal,
+			Enabled:   true,
+		}); err != nil {
+			t.Fatalf("seed unrelated codex override failed: %v", err)
+		}
+		saved, _, err := st.UpsertSkillAssignment(apitypes.SkillAssignment{
+			SkillID:               "global-imported",
+			MachineID:             "",
+			ClientID:              "antigravity",
+			Scope:                 apitypes.SkillScopeGlobal,
+			Enabled:               false,
+			ClearMachineOverrides: true,
+		})
+		if err != nil || saved.Enabled || saved.ClearMachineOverrides {
+			t.Fatalf("expected wildcard saved with enabled=false, got %+v err=%v", saved, err)
+		}
+		afterSingle, err := st.ListSkillAssignments()
+		if err != nil {
+			t.Fatalf("ListSkillAssignments after single clear failed: %v", err)
+		}
+		codexKept := false
+		for _, a := range afterSingle {
+			if a.SkillID == "global-imported" && a.ClientID == "antigravity" && a.MachineID != "" {
+				t.Fatalf("expected legacy m1 antigravity override removed, still found %+v", a)
+			}
+			if a.SkillID == "global-imported" && a.ClientID == "codex" && a.MachineID == "m1" {
+				codexKept = true
+			}
+		}
+		if !codexKept {
+			t.Fatalf("expected unrelated codex m1 override preserved, got %+v", afterSingle)
+		}
+
+		// 3. 批量写入同样原子清理同维度旧单机覆写。
+		if _, err := st.BatchUpsertSkillAssignments([]apitypes.SkillAssignment{
+			{
+				SkillID:               "global-imported",
+				MachineID:             "",
+				ClientID:              "codex",
+				Scope:                 apitypes.SkillScopeGlobal,
+				Enabled:               false,
+				ClearMachineOverrides: true,
+			},
+		}); err != nil {
+			t.Fatalf("BatchUpsertSkillAssignments clear overrides failed: %v", err)
+		}
+		afterBatch, err := st.ListSkillAssignments()
+		if err != nil {
+			t.Fatalf("ListSkillAssignments after batch clear failed: %v", err)
+		}
+		for _, a := range afterBatch {
+			if a.SkillID == "global-imported" && a.ClientID == "codex" && a.MachineID != "" {
+				t.Fatalf("expected legacy m1 codex override removed by batch, still found %+v", a)
+			}
+		}
+	})
 }
 
 func TestSkillStoreSQLite(t *testing.T) {

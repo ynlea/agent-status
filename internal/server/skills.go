@@ -456,9 +456,10 @@ func (s *Server) handleSkillAssignments(w http.ResponseWriter, r *http.Request) 
 		}
 		s.notifySkillConfigUpdated(ver, saved.MachineID, "assignment_upserted")
 		writeJSON(w, http.StatusOK, apitypes.SkillMutationResponse{
-			OK:         true,
-			Version:    ver,
-			Assignment: &saved,
+			OK:               true,
+			Version:          ver,
+			Assignment:       &saved,
+			OverridesCleared: req.ClearMachineOverrides && saved.MachineID == "",
 		})
 	case http.MethodDelete:
 		qv := r.URL.Query()
@@ -551,6 +552,17 @@ func (s *Server) handleSkillAssignmentsBatch(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusBadRequest, "bad_json", "invalid JSON body")
 		return
 	}
+	overridesCleared := false
+	for i := range req.Items {
+		mid := strings.TrimSpace(req.Items[i].MachineID)
+		isWildcard := mid == "" || mid == "*"
+		if req.ClearMachineOverrides && isWildcard {
+			req.Items[i].ClearMachineOverrides = true
+		}
+		if req.Items[i].ClearMachineOverrides && isWildcard {
+			overridesCleared = true
+		}
+	}
 	ver, err := s.Store.BatchUpsertSkillAssignments(req.Items)
 	if err != nil {
 		s.writeSkillError(w, err, "批量保存技能分配失败")
@@ -574,8 +586,9 @@ func (s *Server) handleSkillAssignmentsBatch(w http.ResponseWriter, r *http.Requ
 	}
 	s.notifySkillConfigUpdated(ver, targetMachine, "assignments_batch_updated")
 	writeJSON(w, http.StatusOK, apitypes.SkillMutationResponse{
-		OK:      true,
-		Version: ver,
+		OK:               true,
+		Version:          ver,
+		OverridesCleared: overridesCleared,
 	})
 }
 

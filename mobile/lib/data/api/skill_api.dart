@@ -126,13 +126,16 @@ extension SkillRestApi on RestClient {
   }
 
   Future<SkillMutationResponse> upsertSkillAssignment(
-    SkillAssignment assignment,
-  ) async {
+    SkillAssignment assignment, {
+    bool clearMachineOverrides = false,
+  }) async {
     final res = await httpClient
         .put(
           apiUri('/api/v1/skills/assignments'),
           headers: apiHeaders(json: true),
-          body: jsonEncode(assignment.toJson()),
+          body: jsonEncode(
+            assignment.toJson(clearMachineOverrides: clearMachineOverrides),
+          ),
         )
         .timeout(const Duration(seconds: 20));
     ensureOk(res);
@@ -140,17 +143,55 @@ extension SkillRestApi on RestClient {
   }
 
   Future<SkillMutationResponse> batchUpsertSkillAssignments(
-    List<SkillAssignment> items,
-  ) async {
+    List<SkillAssignment> items, {
+    bool clearMachineOverrides = false,
+  }) async {
     final res = await httpClient
         .post(
           apiUri('/api/v1/skills/assignments/batch'),
           headers: apiHeaders(json: true),
           body: jsonEncode({
-            'items': [for (final a in items) a.toJson()],
+            'items': [
+              for (final a in items)
+                a.toJson(clearMachineOverrides: clearMachineOverrides),
+            ],
+            if (clearMachineOverrides) 'clear_machine_overrides': true,
           }),
         )
         .timeout(const Duration(seconds: 25));
+    ensureOk(res);
+    return SkillMutationResponse.fromJson(await decodeJsonObject(res.body));
+  }
+
+  /// 删除单条技能分配记录（优先按 ID 删除，否则按键字段删除；目标不存在时视为幂等成功）。
+  Future<SkillMutationResponse> deleteSkillAssignment(
+    SkillAssignment assignment,
+  ) async {
+    final aid = assignment.id.trim();
+    final Uri uri;
+    if (aid.isNotEmpty) {
+      uri = apiUri('/api/v1/skills/assignments/${Uri.encodeComponent(aid)}');
+    } else {
+      final sc = normalizeSkillAssignmentScope(assignment.scope);
+      final q = <String, String>{
+        'skill_id': assignment.skillId.trim(),
+        if (assignment.machineId.trim().isNotEmpty)
+          'machine_id': assignment.machineId.trim(),
+        'client_id': assignment.clientId.trim().toLowerCase(),
+        if (assignment.targetKey.trim().isNotEmpty)
+          'target_key': assignment.targetKey.trim(),
+        'scope': sc,
+        if (sc == kSkillScopeProject && assignment.projectId.trim().isNotEmpty)
+          'project_id': assignment.projectId.trim(),
+      };
+      uri = apiUri('/api/v1/skills/assignments', q);
+    }
+    final res = await httpClient
+        .delete(uri, headers: apiHeaders())
+        .timeout(const Duration(seconds: 20));
+    if (res.statusCode == 404) {
+      return const SkillMutationResponse(ok: true);
+    }
     ensureOk(res);
     return SkillMutationResponse.fromJson(await decodeJsonObject(res.body));
   }

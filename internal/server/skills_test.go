@@ -1365,3 +1365,73 @@ func TestSkillsShMetaDescriptionEnrichmentAndCache(t *testing.T) {
 		t.Fatalf("expected cached hit without second detail fetch, got %d hits", detailHits.Load())
 	}
 }
+
+func TestSkillAssignmentsClearMachineOverridesHTTP(t *testing.T) {
+	_, ts, _ := newSkillsTestServer(t, "test-api-key")
+
+	// 准备技能与模拟历史扫描导入产生的单机分配记录。
+	recResp := doMCPReq(t, ts, http.MethodPost, "/api/v1/skills", "test-api-key", apitypes.SkillRecord{
+		Slug:    "legacy-imported",
+		Name:    "Legacy Imported",
+		Scope:   apitypes.SkillScopeGlobal,
+		Enabled: true,
+	})
+	recResp.Body.Close()
+	if recResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST skill failed: %d", recResp.StatusCode)
+	}
+
+	seedBatch := doMCPReq(t, ts, http.MethodPost, "/api/v1/skills/assignments/batch", "test-api-key", apitypes.SkillBatchAssignmentsRequest{
+		Items: []apitypes.SkillAssignment{
+			{SkillID: "legacy-imported", MachineID: "laptop-1", ClientID: "antigravity", Scope: apitypes.SkillScopeGlobal, Enabled: true},
+			{SkillID: "legacy-imported", MachineID: "laptop-1", ClientID: "codex", Scope: apitypes.SkillScopeGlobal, Enabled: true},
+		},
+	})
+	seedBatch.Body.Close()
+	if seedBatch.StatusCode != http.StatusOK {
+		t.Fatalf("seed batch failed: %d", seedBatch.StatusCode)
+	}
+
+	// 单条 PUT 携带 clear_machine_overrides=true：应返回 overrides_cleared=true 并清理 antigravity 旧单机记录。
+	putResp := doMCPReq(t, ts, http.MethodPut, "/api/v1/skills/assignments", "test-api-key", apitypes.SkillAssignment{
+		SkillID:               "legacy-imported",
+		MachineID:             "",
+		ClientID:              "antigravity",
+		Scope:                 apitypes.SkillScopeGlobal,
+		Enabled:               false,
+		ClearMachineOverrides: true,
+	})
+	var putBody apitypes.SkillMutationResponse
+	_ = json.NewDecoder(putResp.Body).Decode(&putBody)
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK || !putBody.OK || !putBody.OverridesCleared {
+		t.Fatalf("expected PUT overrides_cleared=true, got status=%d body=%+v", putResp.StatusCode, putBody)
+	}
+
+	// 批量 POST 顶层 clear_machine_overrides=true：应返回 overrides_cleared=true 并清理 codex 旧单机记录。
+	batchResp := doMCPReq(t, ts, http.MethodPost, "/api/v1/skills/assignments/batch", "test-api-key", apitypes.SkillBatchAssignmentsRequest{
+		ClearMachineOverrides: true,
+		Items: []apitypes.SkillAssignment{
+			{SkillID: "legacy-imported", MachineID: "", ClientID: "codex", Scope: apitypes.SkillScopeGlobal, Enabled: false},
+		},
+	})
+	var batchBody apitypes.SkillMutationResponse
+	_ = json.NewDecoder(batchResp.Body).Decode(&batchBody)
+	batchResp.Body.Close()
+	if batchResp.StatusCode != http.StatusOK || !batchBody.OK || !batchBody.OverridesCleared {
+		t.Fatalf("expected batch overrides_cleared=true, got status=%d body=%+v", batchResp.StatusCode, batchBody)
+	}
+
+	listResp := doMCPReq(t, ts, http.MethodGet, "/api/v1/skills/assignments?skill_id=legacy-imported", "test-api-key", nil)
+	var listBody apitypes.SkillAssignmentsListResponse
+	_ = json.NewDecoder(listResp.Body).Decode(&listBody)
+	listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK || len(listBody.Items) != 2 {
+		t.Fatalf("expected exactly 2 wildcard assignments remaining, got status=%d items=%+v", listResp.StatusCode, listBody.Items)
+	}
+	for _, a := range listBody.Items {
+		if a.MachineID != "" || a.Enabled {
+			t.Fatalf("expected disabled wildcard assignment only, got %+v", a)
+		}
+	}
+}

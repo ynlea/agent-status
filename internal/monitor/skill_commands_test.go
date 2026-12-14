@@ -182,9 +182,17 @@ func TestSkillCommandsScanImportReadFileAndPreviewApply(t *testing.T) {
 	mu.Lock()
 	gotUploaded := uploadedCount
 	gotCommitted := len(committedReq.Items)
+	var gotAssigns []apitypes.SkillAssignment
+	if gotCommitted > 0 {
+		gotAssigns = append([]apitypes.SkillAssignment(nil), committedReq.Items[0].Assignments...)
+	}
 	mu.Unlock()
 	if gotUploaded != 1 || gotCommitted != 1 {
 		t.Fatalf("expected 1 uploaded bundle & 1 committed item, got %d / %d", gotUploaded, gotCommitted)
+	}
+	// 全局扫描导入的初始代理分配必须落通配规则（machine_id 为空），避免后续全局开关被单机记录盖住。
+	if len(gotAssigns) != 1 || gotAssigns[0].MachineID != "" || gotAssigns[0].ClientID != "claude-code" || gotAssigns[0].Scope != apitypes.SkillScopeGlobal {
+		t.Fatalf("expected global scan-import assignment with empty machine_id, got %+v", gotAssigns)
 	}
 	// 原 claude-code 目录应已收口为指向中央库的软链，且生成了回滚快照
 	if lst, err := os.Lstat(filepath.Join(home, ".claude", "skills", "dup-skill")); err != nil || lst.Mode()&os.ModeSymlink == 0 {

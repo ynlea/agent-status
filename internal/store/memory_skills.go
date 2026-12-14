@@ -303,6 +303,20 @@ func (m *Memory) ListSkillAssignments() ([]apitypes.SkillAssignment, error) {
 }
 
 func upsertSkillAssignmentMemLocked(st *memorySkillState, a apitypes.SkillAssignment, now time.Time) apitypes.SkillAssignment {
+	clearOverrides := a.MachineID == "" && a.ClearMachineOverrides
+	a.ClearMachineOverrides = false
+	if clearOverrides {
+		for existingID, existing := range st.assignments {
+			if existing.MachineID != "" &&
+				existing.SkillID == a.SkillID &&
+				existing.ClientID == a.ClientID &&
+				existing.TargetKey == a.TargetKey &&
+				existing.Scope == a.Scope &&
+				existing.ProjectID == a.ProjectID {
+				delete(st.assignments, existingID)
+			}
+		}
+	}
 	targetKey := skillAssignmentCompositeKey(a.SkillID, a.MachineID, a.ClientID, a.TargetKey, a.Scope, a.ProjectID)
 	for existingID, existing := range st.assignments {
 		if skillAssignmentCompositeKey(existing.SkillID, existing.MachineID, existing.ClientID, existing.TargetKey, existing.Scope, existing.ProjectID) == targetKey {
@@ -690,6 +704,16 @@ func (m *Memory) CommitSkillImport(req apitypes.SkillImportCommitRequest) (apity
 		for _, a := range raw.Assignments {
 			if strings.TrimSpace(a.SkillID) == "" {
 				a.SkillID = normRec.ID
+			}
+			switch normRec.Scope {
+			case apitypes.SkillScopeDeviceLocal:
+				if m := strings.TrimSpace(a.MachineID); m == "" || m == "*" {
+					a.MachineID = normRec.MachineID
+				}
+			case apitypes.SkillScopeGlobal, apitypes.SkillScopeProject:
+				if mid != "" && strings.TrimSpace(a.MachineID) == mid {
+					a.MachineID = ""
+				}
 			}
 			normA, aerr := ValidateAndNormalizeSkillAssignment(a)
 			if aerr != nil {

@@ -755,7 +755,7 @@ class MCPUpstreamTemplate {
         if (shareScope.isNotEmpty) 'share_scope': shareScope,
         if (tools.allow.isNotEmpty || tools.deny.isNotEmpty)
           'tools': tools.toJson(),
-        if (agents.only.isNotEmpty) 'agents': agents.toJson(),
+        if (!agents.isEmpty) 'agents': agents.toJson(),
         if (startupTimeoutSec > 0) 'startup_timeout_sec': startupTimeoutSec,
         'enabled': enabled,
         if (sleepPolicy.isNotEmpty) 'sleep_policy': sleepPolicy,
@@ -983,6 +983,40 @@ class MCPUpstreamOverride {
         if (managedEnv.isNotEmpty) 'managed_env': managedEnv,
         if (managedReadyUrl != null) 'managed_ready_url': managedReadyUrl,
       };
+
+  MCPUpstreamOverride copyWith({
+    bool? enabled,
+    String? command,
+    List<String>? args,
+    String? cwd,
+    String? url,
+    Map<String, String>? env,
+    List<String>? unsetEnv,
+    Map<String, String>? headers,
+    List<String>? unsetHeaders,
+    String? managedCommand,
+    List<String>? managedArgs,
+    String? managedCwd,
+    Map<String, String>? managedEnv,
+    String? managedReadyUrl,
+  }) {
+    return MCPUpstreamOverride(
+      enabled: enabled ?? this.enabled,
+      command: command ?? this.command,
+      args: args ?? this.args,
+      cwd: cwd ?? this.cwd,
+      url: url ?? this.url,
+      env: env ?? this.env,
+      unsetEnv: unsetEnv ?? this.unsetEnv,
+      headers: headers ?? this.headers,
+      unsetHeaders: unsetHeaders ?? this.unsetHeaders,
+      managedCommand: managedCommand ?? this.managedCommand,
+      managedArgs: managedArgs ?? this.managedArgs,
+      managedCwd: managedCwd ?? this.managedCwd,
+      managedEnv: managedEnv ?? this.managedEnv,
+      managedReadyUrl: managedReadyUrl ?? this.managedReadyUrl,
+    );
+  }
 }
 
 const String kMCPProxyModeSystem = 'system';

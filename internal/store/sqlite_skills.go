@@ -1233,6 +1233,17 @@ func (s *SQLiteStore) ListSkillAssignments() ([]apitypes.SkillAssignment, error)
 }
 
 func upsertSkillAssignmentConn(ctx context.Context, conn *sql.Conn, a apitypes.SkillAssignment, now time.Time) (apitypes.SkillAssignment, error) {
+	clearOverrides := a.MachineID == "" && a.ClearMachineOverrides
+	a.ClearMachineOverrides = false
+	if clearOverrides {
+		if _, err := conn.ExecContext(ctx, `
+DELETE FROM skill_assignments
+WHERE skill_id = ? AND machine_id != '' AND client_id = ? AND target_key = ? AND scope = ? AND project_id = ?`,
+			a.SkillID, a.ClientID, a.TargetKey, a.Scope, a.ProjectID,
+		); err != nil {
+			return apitypes.SkillAssignment{}, err
+		}
+	}
 	var existingID string
 	err := conn.QueryRowContext(ctx, `
 SELECT id FROM skill_assignments
@@ -1781,6 +1792,17 @@ func (s *SQLiteStore) CommitSkillImport(req apitypes.SkillImportCommitRequest) (
 		for _, a := range raw.Assignments {
 			if strings.TrimSpace(a.SkillID) == "" {
 				a.SkillID = normRec.ID
+			}
+			switch normRec.Scope {
+			case apitypes.SkillScopeDeviceLocal:
+				if m := strings.TrimSpace(a.MachineID); m == "" || m == "*" {
+					a.MachineID = normRec.MachineID
+				}
+			case apitypes.SkillScopeGlobal, apitypes.SkillScopeProject:
+				// 兼容旧版监测端扫描导入时为全局/项目技能误填导入机 machine_id，统一归一为通配规则。
+				if mid != "" && strings.TrimSpace(a.MachineID) == mid {
+					a.MachineID = ""
+				}
 			}
 			normA, aerr := ValidateAndNormalizeSkillAssignment(a)
 			if aerr != nil {

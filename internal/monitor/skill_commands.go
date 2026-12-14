@@ -696,12 +696,17 @@ func (c *SkillController) ImportCommit(ctx context.Context, cmdID string, sp api
 			seenClients[canon] = true
 			aScope := apitypes.SkillScopeGlobal
 			projID := ""
-			if scope == apitypes.SkillScopeProject {
+			assignMachineID := ""
+			switch scope {
+			case apitypes.SkillScopeDeviceLocal:
+				// 仅本机技能才绑定当前设备；全局与项目级技能默认落通配规则，便于跨设备同步与代理页开关对齐。
+				assignMachineID = c.machineID()
+			case apitypes.SkillScopeProject:
 				aScope = apitypes.SkillScopeProject
 				projID = strings.TrimSpace(sel.ProjectID)
 			}
 			assigns = append(assigns, apitypes.SkillAssignment{
-				MachineID: c.machineID(),
+				MachineID: assignMachineID,
 				ClientID:  canon,
 				Scope:     aScope,
 				ProjectID: projID,

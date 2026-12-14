@@ -1415,7 +1415,7 @@ class SkillAssignment {
     );
   }
 
-  Map<String, dynamic> toJson() {
+  Map<String, dynamic> toJson({bool clearMachineOverrides = false}) {
     final normalizedScope = normalizeSkillAssignmentScope(scope);
     return {
       if (id.isNotEmpty) 'id': id,
@@ -1428,6 +1428,8 @@ class SkillAssignment {
         'project_id': projectId,
       'enabled': enabled,
       if (deployMode.isNotEmpty) 'deploy_mode': deployMode,
+      if (clearMachineOverrides && isWildcardMachine)
+        'clear_machine_overrides': true,
     };
   }
 
@@ -2066,6 +2068,7 @@ class SkillMutationResponse {
     this.skill,
     this.assignment,
     this.source,
+    this.overridesCleared = false,
   });
 
   final bool ok;
@@ -2074,6 +2077,7 @@ class SkillMutationResponse {
   final SkillRecord? skill;
   final SkillAssignment? assignment;
   final SkillSource? source;
+  final bool overridesCleared;
 
   factory SkillMutationResponse.fromJson(Map<String, dynamic> json) {
     final rawSettings = json['settings'];
@@ -2095,6 +2099,7 @@ class SkillMutationResponse {
       source: rawSource is Map
           ? SkillSource.fromJson(rawSource.cast<String, dynamic>())
           : null,
+      overridesCleared: _b(json['overrides_cleared']),
     );
   }
 }
