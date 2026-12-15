@@ -595,6 +595,11 @@ class _IslandProcessAppState extends State<IslandProcessApp> {
     _hideLocally();
   }
 
+  void _onCloseIsland() {
+    widget.ipcClient.sendCloseIsland();
+    _hideLocally();
+  }
+
   void _onOpenSession(Session session) {
     widget.ipcClient.sendOpenSession(
       machineId: session.machineId,
@@ -651,37 +656,41 @@ class _IslandProcessAppState extends State<IslandProcessApp> {
       themeMode: ThemeMode.dark,
       home: QingyaMotionScope(
         reducedMotion: _snapshot.reducedMotion,
-        child: Scaffold(
-          backgroundColor: Colors.transparent,
-          body: !_windowVisible || !vm.isVisible
-              ? const SizedBox.shrink()
-              : OverflowBox(
-                  alignment: Alignment.topCenter,
-                  minWidth: 0,
-                  maxWidth: double.infinity,
-                  minHeight: 0,
-                  maxHeight: double.infinity,
-                  child: MouseRegion(
-                    hitTestBehavior: HitTestBehavior.translucent,
-                    onEnter: (_) => _onHoverEnter(),
-                    onExit: (_) => _onHoverExit(),
-                    child: Padding(
-                      padding: _phase == IslandPhase.strip
-                          ? const EdgeInsets.fromLTRB(6, 3, 6, 4)
-                          : const EdgeInsets.only(top: 4),
-                      child: IslandSurface(
-                        viewModel: vm,
-                        standalone: true,
-                        onOpenSession: _onOpenSession,
-                        onOpenMain: _onOpenMain,
-                        onTap: _onTap,
-                        onCollapse: _onCollapse,
-                        onAnnouncementFinished: () =>
-                            _finishAnnouncement(dismissed: false),
+        child: TickerMode(
+          enabled: _windowVisible && vm.isVisible,
+          child: Scaffold(
+            backgroundColor: Colors.transparent,
+            body: !_windowVisible || !vm.isVisible
+                ? const SizedBox.shrink()
+                : OverflowBox(
+                    alignment: Alignment.topCenter,
+                    minWidth: 0,
+                    maxWidth: double.infinity,
+                    minHeight: 0,
+                    maxHeight: double.infinity,
+                    child: MouseRegion(
+                      hitTestBehavior: HitTestBehavior.translucent,
+                      onEnter: (_) => _onHoverEnter(),
+                      onExit: (_) => _onHoverExit(),
+                      child: Padding(
+                        padding: _phase == IslandPhase.strip
+                            ? const EdgeInsets.fromLTRB(6, 3, 6, 4)
+                            : const EdgeInsets.only(top: 4),
+                        child: IslandSurface(
+                          viewModel: vm,
+                          standalone: true,
+                          onOpenSession: _onOpenSession,
+                          onOpenMain: _onOpenMain,
+                          onTap: _onTap,
+                          onCollapse: _onCollapse,
+                          onCloseIsland: _onCloseIsland,
+                          onAnnouncementFinished: () =>
+                              _finishAnnouncement(dismissed: false),
+                        ),
                       ),
                     ),
                   ),
-                ),
+          ),
         ),
       ),
     );

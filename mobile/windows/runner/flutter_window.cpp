@@ -51,6 +51,62 @@ constexpr const char kNotificationChannelName[] = "qingya/notifications";
 
 constexpr UINT kWmQingyaVisibilitySync = WM_APP + 0x44;
 constexpr UINT kWmQingyaMaximizedSync = WM_APP + 0x45;
+constexpr UINT_PTR kTrimMemoryTimerId = 0x517A;
+constexpr UINT kTrimMemoryDelayMs = 1500;
+
+// 动态切换 Windows 效率模式（EcoQoS），让后台主窗与轻量灵动岛优先调度到能效核并放宽定时器精度。
+void SetProcessEfficiencyMode(bool enable) {
+  HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
+  if (!kernel32) return;
+  using SetProcessInformationFn =
+      BOOL(WINAPI*)(HANDLE, DWORD, LPVOID, DWORD);
+  auto fn = reinterpret_cast<SetProcessInformationFn>(
+      ::GetProcAddress(kernel32, "SetProcessInformation"));
+  if (!fn) return;
+
+  struct PowerThrottlingStateLocal {
+    ULONG version;
+    ULONG control_mask;
+    ULONG state_mask;
+  };
+  constexpr DWORD kProcessPowerThrottlingClass = 4U;
+  constexpr ULONG kCurrentVersion = 1U;
+  constexpr ULONG kExecutionSpeed = 0x1U;
+  constexpr ULONG kIgnoreTimerResolution = 0x4U;
+
+  HANDLE proc = ::GetCurrentProcess();
+  PowerThrottlingStateLocal state{};
+  state.version = kCurrentVersion;
+  state.control_mask = kExecutionSpeed | kIgnoreTimerResolution;
+  state.state_mask = enable ? state.control_mask : 0U;
+  if (!fn(proc, kProcessPowerThrottlingClass, &state,
+          static_cast<DWORD>(sizeof(state)))) {
+    // Windows 10 旧版本不支持 IGNORE_TIMER_RESOLUTION，降级仅控制 EXECUTION_SPEED。
+    state.control_mask = kExecutionSpeed;
+    state.state_mask = enable ? kExecutionSpeed : 0U;
+    fn(proc, kProcessPowerThrottlingClass, &state,
+       static_cast<DWORD>(sizeof(state)));
+  }
+}
+
+// 压缩进程堆并收缩物理工作集，让隐藏到托盘或后台的窗口及时归还空闲内存页。
+void TrimProcessMemory() {
+  const DWORD count = ::GetProcessHeaps(0, nullptr);
+  if (count > 0 && count <= 256) {
+    std::vector<HANDLE> heaps(count, nullptr);
+    const DWORD got = ::GetProcessHeaps(count, heaps.data());
+    const DWORD limit = std::min(got, count);
+    for (DWORD i = 0; i < limit; ++i) {
+      if (heaps[i]) {
+        ::HeapCompact(heaps[i], 0);
+      }
+    }
+  } else if (HANDLE heap = ::GetProcessHeap()) {
+    ::HeapCompact(heap, 0);
+  }
+  ::SetProcessWorkingSetSize(::GetCurrentProcess(), static_cast<SIZE_T>(-1),
+                             static_cast<SIZE_T>(-1));
+}
 
 // Accurate Windows 11 detection (build >= 22000) without deprecated GetVersion.
 bool IsWindows11OrGreaterNative() {
@@ -291,6 +347,7 @@ bool FlutterWindow::OnCreate() {
   const int init_h = std::max<int>(1, static_cast<int>(frame.bottom - frame.top));
 
   if (island_process_mode_) {
+    SetProcessEfficiencyMode(true);
     ApplyTransparentIslandChrome(GetHandle());
 
     flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
@@ -339,6 +396,7 @@ void FlutterWindow::OnDestroy() {
     return;
   }
   destroying_ = true;
+  CancelBackgroundMemoryTrim();
   TerminateIslandProcess();
   if (island_job_) {
     ::CloseHandle(island_job_);
@@ -777,6 +835,12 @@ void FlutterWindow::HandleGeometryMethodCall(
     return;
   }
 
+  if (method == "trimMemory") {
+    TrimProcessMemory();
+    result->Success(flutter::EncodableValue(true));
+    return;
+  }
+
   result->NotImplemented();
 }
 
@@ -1047,6 +1111,8 @@ void FlutterWindow::NotifyMainBackgrounded(bool minimized) {
     return;
   }
   main_backgrounded_ = true;
+  SetProcessEfficiencyMode(true);
+  ScheduleBackgroundMemoryTrim();
   PostVisibilitySync(/*visible=*/false, minimized, /*maximized=*/false);
 }
 
@@ -1058,7 +1124,24 @@ void FlutterWindow::NotifyMainForegrounded() {
     return;
   }
   main_backgrounded_ = false;
+  CancelBackgroundMemoryTrim();
+  SetProcessEfficiencyMode(false);
   PostVisibilitySync(/*visible=*/true, /*minimized=*/false, maximized);
+}
+
+void FlutterWindow::ScheduleBackgroundMemoryTrim() {
+  HWND hwnd = GetHandle();
+  if (!hwnd || destroying_) return;
+  ::SetTimer(hwnd, kTrimMemoryTimerId, kTrimMemoryDelayMs, nullptr);
+  trim_timer_active_ = true;
+}
+
+void FlutterWindow::CancelBackgroundMemoryTrim() {
+  if (!trim_timer_active_) return;
+  trim_timer_active_ = false;
+  if (HWND hwnd = GetHandle()) {
+    ::KillTimer(hwnd, kTrimMemoryTimerId);
+  }
 }
 
 void FlutterWindow::PostVisibilitySync(bool visible, bool minimized,
@@ -1232,6 +1315,7 @@ void FlutterWindow::HideIslandWindow() {
       ::ShowWindow(hwnd, SW_HIDE);
     }
   }
+  TrimProcessMemory();
 }
 
 LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
@@ -1326,6 +1410,13 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   // ── Main window mode ─────────────────────────────────────────────────────
+  if (message == WM_TIMER && wparam == kTrimMemoryTimerId) {
+    CancelBackgroundMemoryTrim();
+    if (main_backgrounded_ && !destroying_) {
+      TrimProcessMemory();
+    }
+    return 0;
+  }
   if (message == kWmQingyaToastActivated) {
     DrainToastActivations();
     return 0;

@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../data/desktop/desktop_platform.dart';
+import '../../data/desktop/window_controller.dart';
 import '../../data/prefs/active_connection.dart';
 import '../../data/prefs/settings_store.dart';
 import '../../data/repo/quota_repository.dart';
@@ -82,12 +84,27 @@ class _SessionsPageState extends ConsumerState<SessionsPage>
   DateTime? _lastTodaySilentAt;
   bool _branchVisible = false;
   bool _appForeground = true;
+  bool _desktopBackgrounded = false;
   bool _hasLiveSessions = false;
+  StreamSubscription<DesktopWindowMode>? _desktopModeSub;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (isQingyaDesktop) {
+      _desktopBackgrounded = QingyaWindowController.instance.isBackground;
+      _desktopModeSub = QingyaWindowController.instance.modeStream.listen(
+        (mode) {
+          final nextBg = mode != DesktopWindowMode.normal;
+          if (_desktopBackgrounded == nextBg) return;
+          _desktopBackgrounded = nextBg;
+          _syncLiveTelemetryTimer(
+            forceImmediate: !nextBg && _branchVisible && _appForeground,
+          );
+        },
+      );
+    }
     _searchFocus.addListener(_handleSearchFocusChanged);
     _usageSignalSub = ref.listenManual<UsageUpdateSignal>(
       usageUpdateSignalProvider,
@@ -143,7 +160,9 @@ class _SessionsPageState extends ConsumerState<SessionsPage>
   }
 
   bool get _canRunLiveTelemetry {
-    if (!mounted || !_branchVisible || !_appForeground) return false;
+    if (!mounted || !_branchVisible || !_appForeground || _desktopBackgrounded) {
+      return false;
+    }
     return ref.read(activeConnectionProvider).canRequestApi;
   }
 
@@ -252,6 +271,7 @@ class _SessionsPageState extends ConsumerState<SessionsPage>
 
   @override
   void dispose() {
+    unawaited(_desktopModeSub?.cancel() ?? Future.value());
     _livePollTimer?.cancel();
     _livePollTimer = null;
     _usageSignalSub?.close();

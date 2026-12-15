@@ -29,7 +29,7 @@ class QingyaWindowController with WindowListener {
   DesktopWindowMode _mode = DesktopWindowMode.normal;
   DesktopWindowMode _desiredMode = DesktopWindowMode.normal;
   bool _ready = false;
-  bool _focused = false;
+  bool _focused = true;
   bool _maximized = false;
   bool _exitRequested = false;
   bool _transitioning = false;
@@ -41,6 +41,7 @@ class QingyaWindowController with WindowListener {
   int _showSeq = 0;
 
   final _modeController = StreamController<DesktopWindowMode>.broadcast();
+  final _focusController = StreamController<bool>.broadcast();
   final _maximizedController = StreamController<bool>.broadcast();
   final _closeRequested = StreamController<int>.broadcast();
 
@@ -49,9 +50,11 @@ class QingyaWindowController with WindowListener {
 
   DesktopWindowMode get mode => _mode;
   Stream<DesktopWindowMode> get modeStream => _modeController.stream;
+  Stream<bool> get focusStream => _focusController.stream;
   Stream<bool> get maximizedStream => _maximizedController.stream;
   Stream<int> get closeRequested => _closeRequested.stream;
   bool get isReady => _ready;
+  bool get isFocused => _focused;
   bool get isBackground =>
       _mode == DesktopWindowMode.hidden || _mode == DesktopWindowMode.island;
   bool get isBackgroundDesired => _desiredMode != DesktopWindowMode.normal;
@@ -117,6 +120,11 @@ class QingyaWindowController with WindowListener {
     _showSeq = 0;
   }
 
+  @visibleForTesting
+  void setFocusedForTest(bool focused) {
+    _setFocused(focused && _mode == DesktopWindowMode.normal);
+  }
+
   void _ensureGeometryCallbackBound() {
     if (_geometryHandlerBound) return;
     _geometryHandlerBound = true;
@@ -138,8 +146,9 @@ class QingyaWindowController with WindowListener {
           _showSeq++;
           _setMaximizedCached(maximized);
           _setMode(DesktopWindowMode.normal);
+          _setFocused(true);
         } else if (!_exitRequested) {
-          _focused = false;
+          _setFocused(false);
           final bgMode = _islandPreferred
               ? DesktopWindowMode.island
               : DesktopWindowMode.hidden;
@@ -264,6 +273,14 @@ class QingyaWindowController with WindowListener {
     }
   }
 
+  /// 通知 Windows 原生层压缩进程堆并收缩工作集，用于主窗隐入托盘/释放页面后归还空闲内存。
+  Future<void> trimMemory() async {
+    if (!isQingyaDesktop || !_ready) return;
+    try {
+      await _geometryChannel.invokeMethod<bool>('trimMemory');
+    } catch (_) {}
+  }
+
   // ---------------------------------------------------------------------------
   // 主窗生命周期与原生动作
   // ---------------------------------------------------------------------------
@@ -302,7 +319,7 @@ class QingyaWindowController with WindowListener {
       );
       await windowManager.show();
       await windowManager.focus();
-      _focused = true;
+      _setFocused(true);
     });
     windowManager.addListener(this);
     _ensureGeometryCallbackBound();
@@ -376,7 +393,7 @@ class QingyaWindowController with WindowListener {
         await windowManager.show();
         await windowManager.focus();
       }
-      _focused = true;
+      _setFocused(true);
       _setMode(DesktopWindowMode.normal);
     } catch (e, st) {
       debugPrint('[QingyaWindow] showMain failed: $e\n$st');
@@ -410,7 +427,7 @@ class QingyaWindowController with WindowListener {
     _transitioning = true;
     try {
       if (_showSeq != showSeq || _desiredMode != targetMode) return;
-      _focused = false;
+      _setFocused(false);
       if (keepTaskbar) {
         final ok = await _nativeMinimizeWindow();
         if (!ok) {
@@ -499,10 +516,18 @@ class QingyaWindowController with WindowListener {
     if (_mode == next) return;
     _mode = next;
     if (next != DesktopWindowMode.normal) {
-      _focused = false;
+      _setFocused(false);
     }
     if (!_modeController.isClosed) {
       _modeController.add(next);
+    }
+  }
+
+  void _setFocused(bool next) {
+    if (_focused == next) return;
+    _focused = next;
+    if (!_focusController.isClosed) {
+      _focusController.add(next);
     }
   }
 
@@ -521,13 +546,13 @@ class QingyaWindowController with WindowListener {
   @override
   void onWindowFocus() {
     if (_mode == DesktopWindowMode.normal) {
-      _focused = true;
+      _setFocused(true);
     }
   }
 
   @override
   void onWindowBlur() {
-    _focused = false;
+    _setFocused(false);
   }
 
   @override
@@ -545,7 +570,7 @@ class QingyaWindowController with WindowListener {
   @override
   void onWindowMinimize() {
     if (_exitRequested) return;
-    _focused = false;
+    _setFocused(false);
     final bgMode = _islandPreferred
         ? DesktopWindowMode.island
         : DesktopWindowMode.hidden;

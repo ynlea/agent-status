@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import 'data/desktop/desktop_platform.dart';
 import 'data/desktop/window_controller.dart';
 import 'data/monitor/monitor_bridge.dart';
 import 'data/prefs/settings_store.dart';
@@ -596,9 +597,45 @@ class _AnimatedBranchContainer extends StatefulWidget {
 
 class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
     with SingleTickerProviderStateMixin {
+  /// 前台最多保活的最近访问页签数，避免 11 个页面全部离屏常驻占用大量内存与图形缓存。
+  static const int _maxWarmBranches = 3;
+
   late final AnimationController _controller;
+  final List<int> _warmBranchOrder = <int>[];
+  StreamSubscription<DesktopWindowMode>? _desktopModeSub;
   int? _exitingIndex;
   bool _transitionBusy = false;
+
+  void _touchBranch(int index) {
+    _warmBranchOrder.remove(index);
+    _warmBranchOrder.add(index);
+    _trimWarmBranches();
+  }
+
+  void _trimWarmBranches() {
+    while (_warmBranchOrder.length > _maxWarmBranches) {
+      final candidate = _warmBranchOrder.indexWhere(
+        (i) => i != widget.currentIndex && i != _exitingIndex,
+      );
+      if (candidate < 0) break;
+      _warmBranchOrder.removeAt(candidate);
+    }
+  }
+
+  void _evictBackgroundBranches() {
+    final before = _warmBranchOrder.length;
+    _warmBranchOrder.removeWhere((i) => i != widget.currentIndex);
+    final hadExiting = _exitingIndex != null;
+    if (hadExiting) {
+      _exitingIndex = null;
+      _controller.stop();
+      _controller.value = 1.0;
+      _endTransitionGate();
+    }
+    if ((_warmBranchOrder.length != before || hadExiting) && mounted) {
+      setState(() {});
+    }
+  }
 
   void _endTransitionGate() {
     if (!_transitionBusy) return;
@@ -609,6 +646,16 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
   @override
   void initState() {
     super.initState();
+    _touchBranch(widget.currentIndex);
+    if (isQingyaDesktop) {
+      _desktopModeSub = QingyaWindowController.instance.modeStream.listen(
+        (mode) {
+          if (mode != DesktopWindowMode.normal) {
+            _evictBackgroundBranches();
+          }
+        },
+      );
+    }
     _controller = AnimationController(
       vsync: this,
       duration: QingyaMotion.standard,
@@ -618,7 +665,12 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
             status == AnimationStatus.dismissed) {
           _endTransitionGate();
           if (status == AnimationStatus.completed && _exitingIndex != null) {
-            if (mounted) setState(() => _exitingIndex = null);
+            if (mounted) {
+              setState(() {
+                _exitingIndex = null;
+                _trimWarmBranches();
+              });
+            }
           }
         }
       });
@@ -628,10 +680,12 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
   void didUpdateWidget(covariant _AnimatedBranchContainer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.currentIndex != widget.currentIndex) {
+      _touchBranch(widget.currentIndex);
       if (QingyaMotion.isReduced(context)) {
         _exitingIndex = null;
         _controller.value = 1.0;
         _endTransitionGate();
+        _trimWarmBranches();
       } else {
         _exitingIndex = oldWidget.currentIndex;
         if (!_transitionBusy) {
@@ -645,6 +699,7 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
 
   @override
   void dispose() {
+    unawaited(_desktopModeSub?.cancel() ?? Future.value());
     _endTransitionGate();
     _controller.dispose();
     super.dispose();
@@ -653,6 +708,11 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
   @override
   Widget build(BuildContext context) {
     final wide = isWideLayout(context);
+    final mountedIndices = <int>{
+      ..._warmBranchOrder,
+      widget.currentIndex,
+      if (_exitingIndex != null) _exitingIndex!,
+    };
     return AnimatedBuilder(
       animation: _controller,
       builder: (context, _) {
@@ -661,7 +721,11 @@ class _AnimatedBranchContainerState extends State<_AnimatedBranchContainer>
           fit: StackFit.expand,
           children: [
             for (var i = 0; i < widget.children.length; i++)
-              _buildBranch(i, progress: value, wide: wide),
+              if (mountedIndices.contains(i))
+                KeyedSubtree(
+                  key: ValueKey('shell-branch-$i'),
+                  child: _buildBranch(i, progress: value, wide: wide),
+                ),
           ],
         );
       },

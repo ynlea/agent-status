@@ -8,6 +8,8 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../data/api/mcp_live_ws_client.dart';
+import '../../../data/desktop/desktop_platform.dart';
+import '../../../data/desktop/window_controller.dart';
 import '../../../data/prefs/active_connection.dart';
 import '../../../data/repo/mcp_repository.dart';
 import '../../../data/repo/status_repository.dart';
@@ -123,7 +125,7 @@ class McpRoutingAnimationClock extends ChangeNotifier {
 
   /// 按帧推进连续相位与单次脉冲；返回本次是否刚刚完成单次脉冲。
   bool advance(Duration dt) {
-    final sec = (dt.inMicroseconds / 1000000.0).clamp(0.0, 0.05);
+    final sec = (dt.inMicroseconds / 1000000.0).clamp(0.0, 0.12);
     if (sec <= 0) return false;
     _breathPhase = (_breathPhase + sec / _breathPeriodSec) % 1.0;
     for (final entry in _rates.entries) {
@@ -613,6 +615,8 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
   String? _liveClientKey;
   bool _liveConnected = false;
   bool _appForeground = true;
+  bool _desktopBackgrounded = false;
+  StreamSubscription<DesktopWindowMode>? _desktopModeSub;
   final Map<String, Map<String, MCPLiveCallEvent>> _liveInFlightByMachine = {};
   final Map<String, List<MCPCallSummary>> _liveRecentCallsByMachine = {};
   final Map<String, DateTime> _lastLiveDetailRefreshByMachine = {};
@@ -622,6 +626,18 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (isQingyaDesktop) {
+      final wc = QingyaWindowController.instance;
+      _desktopBackgrounded = wc.isBackground;
+      _desktopModeSub = wc.modeStream.listen((mode) {
+        final nextBg = mode != DesktopWindowMode.normal;
+        if (_desktopBackgrounded == nextBg) return;
+        _desktopBackgrounded = nextBg;
+        if (mounted) {
+          _syncLiveConnection(ref.read(activeConnectionProvider));
+        }
+      });
+    }
     _syncLiveConnection(ref.read(activeConnectionProvider), notify: false);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _ensureDeviceDetailLoaded();
@@ -648,6 +664,7 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
 
   @override
   void dispose() {
+    unawaited(_desktopModeSub?.cancel() ?? Future.value());
     WidgetsBinding.instance.removeObserver(this);
     _disconnectLiveClient(notify: false);
     super.dispose();
@@ -697,6 +714,7 @@ class _McpLiveRoutingTabState extends ConsumerState<McpLiveRoutingTab>
     final active = _activeMachine();
     final shouldConnect = widget.liveActive &&
         _appForeground &&
+        !_desktopBackgrounded &&
         conn.canRequestApi &&
         active != null &&
         active.online;
@@ -1073,6 +1091,10 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
   late final McpRoutingAnimationClock _clock;
   late final Ticker _ticker;
   Duration? _lastTickElapsed;
+  StreamSubscription<DesktopWindowMode>? _desktopModeSub;
+  StreamSubscription<bool>? _desktopFocusSub;
+  bool _desktopBackgrounded = false;
+  bool _desktopFocused = true;
 
   final QingyaScrollController _leftScrollCtrl = QingyaScrollController();
   final QingyaScrollController _rightScrollCtrl = QingyaScrollController();
@@ -1120,6 +1142,22 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
     ]);
     _leftScrollCtrl.addListener(_syncScrollFades);
     _rightScrollCtrl.addListener(_syncScrollFades);
+    if (isQingyaDesktop) {
+      final wc = QingyaWindowController.instance;
+      _desktopBackgrounded = wc.isBackground;
+      _desktopFocused = !wc.isReady || wc.isFocused;
+      _desktopModeSub = wc.modeStream.listen((mode) {
+        final nextBg = mode != DesktopWindowMode.normal;
+        if (_desktopBackgrounded == nextBg) return;
+        _desktopBackgrounded = nextBg;
+        if (mounted) _syncAnimationTicker();
+      });
+      _desktopFocusSub = wc.focusStream.listen((focused) {
+        if (_desktopFocused == focused) return;
+        _desktopFocused = focused;
+        _lastTickElapsed = null;
+      });
+    }
     final initialCalls = _mergedRecentCalls();
     if (initialCalls.isNotEmpty) {
       _lastSeenCallId = initialCalls.first.callId;
@@ -1153,9 +1191,20 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
 
   void _handleTick(Duration elapsed) {
     final prev = _lastTickElapsed;
+    if (prev == null) {
+      _lastTickElapsed = elapsed;
+      return;
+    }
+    final dt = elapsed - prev;
+    final hasInteractivePulse = _activePulse != null && _clock.isPulseActive;
+    final minInterval = (!hasInteractivePulse &&
+            isQingyaDesktop &&
+            !_desktopFocused)
+        ? QingyaMotion.unfocusedFrameInterval
+        : QingyaMotion.ambientFrameInterval;
+    if (dt < minInterval) return;
     _lastTickElapsed = elapsed;
-    if (prev == null) return;
-    final pulseFinished = _clock.advance(elapsed - prev);
+    final pulseFinished = _clock.advance(dt);
     if (pulseFinished && mounted) {
       setState(() => _activePulse = null);
       _syncAnimationTicker();
@@ -1169,7 +1218,11 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
     final tickerEnabled = TickerMode.valuesOf(context).enabled;
     final hasMotion =
         _hasActiveInFlight || (_activePulse != null && _clock.isPulseActive);
-    final shouldRun = !reduced && visible && tickerEnabled && hasMotion;
+    final shouldRun = !reduced &&
+        visible &&
+        tickerEnabled &&
+        !_desktopBackgrounded &&
+        hasMotion;
     if (shouldRun) {
       if (!_ticker.isActive) {
         _lastTickElapsed = null;
@@ -1244,6 +1297,8 @@ class _McpLiveRoutingCardState extends ConsumerState<McpLiveRoutingCard>
 
   @override
   void dispose() {
+    unawaited(_desktopModeSub?.cancel() ?? Future.value());
+    unawaited(_desktopFocusSub?.cancel() ?? Future.value());
     _leftScrollCtrl.removeListener(_syncScrollFades);
     _rightScrollCtrl.removeListener(_syncScrollFades);
     _leftScrollCtrl.dispose();

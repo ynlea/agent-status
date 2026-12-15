@@ -10,6 +10,7 @@ import '../../data/desktop/desktop_platform.dart';
 import '../../data/desktop/island_controller.dart';
 import '../../data/desktop/tray_controller.dart';
 import '../../data/desktop/window_controller.dart';
+import '../../data/prefs/settings_store.dart';
 import '../../domain/models.dart';
 import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
@@ -35,8 +36,11 @@ class DesktopHost extends ConsumerStatefulWidget {
 
 class _DesktopHostState extends ConsumerState<DesktopHost> {
   StreamSubscription<int>? _closeSub;
+  StreamSubscription<DesktopWindowMode>? _modeSub;
   StreamSubscription<DesktopNotificationActivation>? _notifyActivationSub;
   StreamSubscription<IslandOpenSessionRequest>? _islandOpenSessionSub;
+  ProviderSubscription<bool>? _islandEnabledSub;
+  bool _mainInBackground = false;
   Brightness? _lastSyncedBrightness;
   Color? _lastSyncedBg;
   bool? _lastSyncedReducedMotion;
@@ -45,6 +49,23 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
   void initState() {
     super.initState();
     if (!isQingyaDesktop) return;
+    _mainInBackground = QingyaWindowController.instance.isBackground;
+    _modeSub = QingyaWindowController.instance.modeStream.listen((mode) {
+      final nextBg = mode != DesktopWindowMode.normal;
+      if (_mainInBackground == nextBg) return;
+      _mainInBackground = nextBg;
+      if (nextBg) {
+        // 主窗退入后台/最小化时清理已解码图像缓存，并在释放离屏页后收缩进程工作集。
+        PaintingBinding.instance.imageCache.clear();
+        PaintingBinding.instance.imageCache.clearLiveImages();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _mainInBackground) {
+            unawaited(QingyaWindowController.instance.trimMemory());
+          }
+        });
+      }
+      if (mounted) setState(() {});
+    });
     _closeSub = QingyaWindowController.instance.closeRequested.listen((seq) {
       unawaited(_onClose(expectedShowSeq: seq));
     });
@@ -55,7 +76,25 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
     final islandCtrl = ref.read(islandControllerProvider.notifier);
     _islandOpenSessionSub =
         islandCtrl.openSessionRequests.listen(_onIslandOpenSession);
+    TrayController.instance.setToggleIslandHandler(_onToggleIsland);
+    unawaited(
+      TrayController.instance.setIslandEnabled(
+        ref.read(settingsProvider).islandEnabled,
+      ),
+    );
+    _islandEnabledSub = ref.listenManual<bool>(
+      settingsProvider.select((s) => s.islandEnabled),
+      (_, next) => unawaited(TrayController.instance.setIslandEnabled(next)),
+    );
     ref.read(desktopNotifierControllerProvider);
+  }
+
+  void _onToggleIsland() {
+    if (!mounted) return;
+    final current = ref.read(settingsProvider).islandEnabled;
+    unawaited(
+      ref.read(islandControllerProvider.notifier).setIslandEnabled(!current),
+    );
   }
 
   void _onNotificationActivated(DesktopNotificationActivation activation) {
@@ -87,7 +126,10 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
 
   @override
   void dispose() {
+    TrayController.instance.setToggleIslandHandler(null);
+    _islandEnabledSub?.close();
     unawaited(_closeSub?.cancel() ?? Future.value());
+    unawaited(_modeSub?.cancel() ?? Future.value());
     unawaited(_notifyActivationSub?.cancel() ?? Future.value());
     unawaited(_islandOpenSessionSub?.cancel() ?? Future.value());
     super.dispose();
@@ -123,13 +165,16 @@ class _DesktopHostState extends ConsumerState<DesktopHost> {
       });
     }
 
-    return ColoredBox(
-      color: scaffoldColor,
-      child: Column(
-        children: [
-          const DesktopTitleBar(),
-          Expanded(child: widget.child),
-        ],
+    return TickerMode(
+      enabled: !_mainInBackground,
+      child: ColoredBox(
+        color: scaffoldColor,
+        child: Column(
+          children: [
+            const DesktopTitleBar(),
+            Expanded(child: widget.child),
+          ],
+        ),
       ),
     );
   }

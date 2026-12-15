@@ -74,6 +74,8 @@ class FlutterWindow : public Win32Window {
 
   void NotifyMainBackgrounded(bool minimized);
   void NotifyMainForegrounded();
+  void ScheduleBackgroundMemoryTrim();
+  void CancelBackgroundMemoryTrim();
   void PostVisibilitySync(bool visible, bool minimized, bool maximized);
   void PostMaximizedSync(bool maximized);
 
@@ -120,6 +122,7 @@ class FlutterWindow : public Win32Window {
   bool destroying_ = false;
   bool main_shown_once_ = false;
   bool main_backgrounded_ = false;
+  bool trim_timer_active_ = false;
   bool last_reported_maximized_ = false;
   bool has_saved_main_rect_ = false;
   bool saved_main_maximized_ = false;

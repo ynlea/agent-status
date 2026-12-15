@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -5,6 +6,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
+import '../../data/desktop/desktop_platform.dart';
+import '../../data/desktop/window_controller.dart';
 import '../../domain/formatters.dart';
 import '../../domain/models.dart';
 import '../../domain/sprout_growth.dart';
@@ -87,9 +90,9 @@ class SessionFlowAnimationClock extends ChangeNotifier {
     }
   }
 
-  /// 按帧增量推进时钟与各链路连续相位（钳位 dt <= 50ms，切回前台不跳帧）。
+  /// 按帧增量推进时钟与各链路连续相位（钳位 dt <= 120ms，兼容失焦 10 FPS 降频且切回前台不跳帧）。
   void advance(Duration dt) {
-    final sec = (dt.inMicroseconds / 1000000.0).clamp(0.0, 0.05);
+    final sec = (dt.inMicroseconds / 1000000.0).clamp(0.0, 0.12);
     if (sec <= 0) return;
     _elapsedSec += sec;
     _breathPhase = (_breathPhase + sec / _breathPeriodSec) % 1.0;
@@ -1014,6 +1017,10 @@ class _SessionLiveFlowPanelState extends State<SessionLiveFlowPanel>
   late final SessionFlowAnimationClock _clock;
   late final Ticker _ticker;
   Duration? _lastTickElapsed;
+  StreamSubscription<DesktopWindowMode>? _desktopModeSub;
+  StreamSubscription<bool>? _desktopFocusSub;
+  bool _desktopBackgrounded = false;
+  bool _desktopFocused = true;
 
   final QingyaScrollController _leftScrollCtrl = QingyaScrollController();
   final QingyaScrollController _rightScrollCtrl = QingyaScrollController();
@@ -1053,6 +1060,22 @@ class _SessionLiveFlowPanelState extends State<SessionLiveFlowPanel>
     ]);
     _leftScrollCtrl.addListener(_syncScrollFades);
     _rightScrollCtrl.addListener(_syncScrollFades);
+    if (isQingyaDesktop) {
+      final wc = QingyaWindowController.instance;
+      _desktopBackgrounded = wc.isBackground;
+      _desktopFocused = !wc.isReady || wc.isFocused;
+      _desktopModeSub = wc.modeStream.listen((mode) {
+        final nextBg = mode != DesktopWindowMode.normal;
+        if (_desktopBackgrounded == nextBg) return;
+        _desktopBackgrounded = nextBg;
+        if (mounted) _syncFlowAnimation();
+      });
+      _desktopFocusSub = wc.focusStream.listen((focused) {
+        if (_desktopFocused == focused) return;
+        _desktopFocused = focused;
+        _lastTickElapsed = null;
+      });
+    }
     _syncClockRates();
     _scheduleMeasure();
   }
@@ -1083,9 +1106,17 @@ class _SessionLiveFlowPanelState extends State<SessionLiveFlowPanel>
 
   void _handleTick(Duration elapsed) {
     final prev = _lastTickElapsed;
+    if (prev == null) {
+      _lastTickElapsed = elapsed;
+      return;
+    }
+    final dt = elapsed - prev;
+    final minInterval = (isQingyaDesktop && !_desktopFocused)
+        ? QingyaMotion.unfocusedFrameInterval
+        : QingyaMotion.ambientFrameInterval;
+    if (dt < minInterval) return;
     _lastTickElapsed = elapsed;
-    if (prev == null) return;
-    _clock.advance(elapsed - prev);
+    _clock.advance(dt);
   }
 
   void _syncClockRates() {
@@ -1138,6 +1169,8 @@ class _SessionLiveFlowPanelState extends State<SessionLiveFlowPanel>
 
   @override
   void dispose() {
+    unawaited(_desktopModeSub?.cancel() ?? Future.value());
+    unawaited(_desktopFocusSub?.cancel() ?? Future.value());
     _leftScrollCtrl.removeListener(_syncScrollFades);
     _rightScrollCtrl.removeListener(_syncScrollFades);
     _leftScrollCtrl.dispose();
@@ -1153,8 +1186,11 @@ class _SessionLiveFlowPanelState extends State<SessionLiveFlowPanel>
     final reduced = QingyaMotion.isReduced(context);
     final visible = ShellBranchScope.isVisibleOf(context);
     final tickerEnabled = TickerMode.valuesOf(context).enabled;
-    final shouldRun =
-        !reduced && visible && tickerEnabled && widget.viewModel.hasLiveCurves;
+    final shouldRun = !reduced &&
+        visible &&
+        tickerEnabled &&
+        !_desktopBackgrounded &&
+        widget.viewModel.hasLiveCurves;
     if (shouldRun) {
       if (!_ticker.isActive) {
         _lastTickElapsed = null;

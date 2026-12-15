@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../../domain/sprout_growth.dart';
+import '../../../theme/qingya_motion.dart';
 import 'sprout_art.dart';
 
 /// 轻芽灵动岛与总览纯矢量状态小芽徽标：
@@ -37,7 +38,7 @@ class QingyaSproutBadge extends StatefulWidget {
 
 class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl;
+  late final QingyaThrottledLoop _ctrl;
 
   bool get _wantsMotion =>
       widget.animate && widget.growth.mood.shouldAnimate;
@@ -51,7 +52,11 @@ class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
   @override
   void initState() {
     super.initState();
-    _ctrl = AnimationController(vsync: this, duration: _periodForMood);
+    _ctrl = QingyaThrottledLoop(
+      vsync: this,
+      period: _periodForMood,
+      minFrameInterval: QingyaMotion.islandLoopFrameInterval,
+    );
   }
 
   @override
@@ -65,22 +70,17 @@ class _QingyaSproutBadgeState extends State<QingyaSproutBadge>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.growth.mood != widget.growth.mood ||
         oldWidget.animate != widget.animate) {
-      _ctrl.duration = _periodForMood;
+      _ctrl.period = _periodForMood;
       _syncAnimation();
     }
   }
 
   void _syncAnimation() {
-    final disableAnim = MediaQuery.disableAnimationsOf(context);
+    final disableAnim = QingyaMotion.isReduced(context);
     if (_wantsMotion && !disableAnim) {
-      if (!_ctrl.isAnimating) {
-        _ctrl.repeat();
-      }
+      _ctrl.start();
     } else {
-      if (_ctrl.isAnimating) {
-        _ctrl.stop();
-      }
-      _ctrl.value = 0;
+      _ctrl.stop(resetValue: 0);
     }
   }
 

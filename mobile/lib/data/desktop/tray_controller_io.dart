@@ -10,23 +10,29 @@ import 'desktop_monitor.dart';
 import 'desktop_platform.dart';
 import 'window_controller.dart';
 
-/// 系统托盘：显示主窗口 / 退出。Windows 必须使用 .ico。
+/// 系统托盘：显示主窗口 / 独立开关灵动岛 / 退出。Windows 必须使用 .ico。
 class TrayController with TrayListener {
   TrayController._();
 
   static final TrayController instance = TrayController._();
 
   bool _ready = false;
+  bool _islandEnabled = true;
   VoidCallback? onShowMain;
+  VoidCallback? onToggleIsland;
   VoidCallback? onQuit;
 
   Future<void> init({
     required VoidCallback onShowMain,
     required VoidCallback onQuit,
+    VoidCallback? onToggleIsland,
+    bool islandEnabled = true,
   }) async {
     if (!isQingyaDesktop || _ready) return;
     this.onShowMain = onShowMain;
+    this.onToggleIsland = onToggleIsland;
     this.onQuit = onQuit;
+    _islandEnabled = islandEnabled;
     try {
       final iconPath = await _resolveIco();
       debugPrint('[TrayController] icon=$iconPath');
@@ -37,20 +43,44 @@ class TrayController with TrayListener {
         debugPrint('[TrayController] window setIcon: $e');
       }
       await trayManager.setToolTip('轻芽');
-      await trayManager.setContextMenu(
-        Menu(
-          items: [
-            MenuItem(key: 'show', label: '显示轻芽'),
-            MenuItem.separator(),
-            MenuItem(key: 'quit', label: '退出'),
-          ],
-        ),
-      );
+      await _rebuildContextMenu();
       trayManager.addListener(this);
       _ready = true;
     } catch (e, st) {
       debugPrint('[TrayController] init failed: $e\n$st');
     }
+  }
+
+  void setToggleIslandHandler(VoidCallback? handler) {
+    onToggleIsland = handler;
+  }
+
+  /// 同步托盘菜单中「关闭灵动岛 / 开启灵动岛」文案，让用户随时可单独开关灵动岛。
+  Future<void> setIslandEnabled(bool enabled) async {
+    if (_islandEnabled == enabled) return;
+    _islandEnabled = enabled;
+    if (!_ready) return;
+    try {
+      await _rebuildContextMenu();
+    } catch (e) {
+      debugPrint('[TrayController] update menu failed: $e');
+    }
+  }
+
+  Future<void> _rebuildContextMenu() {
+    return trayManager.setContextMenu(
+      Menu(
+        items: [
+          MenuItem(key: 'show', label: '显示轻芽'),
+          MenuItem(
+            key: 'toggle_island',
+            label: _islandEnabled ? '关闭灵动岛' : '开启灵动岛',
+          ),
+          MenuItem.separator(),
+          MenuItem(key: 'quit', label: '退出'),
+        ],
+      ),
+    );
   }
 
   Future<String> _resolveIco() async {
@@ -91,6 +121,8 @@ class TrayController with TrayListener {
     switch (menuItem.key) {
       case 'show':
         onShowMain?.call();
+      case 'toggle_island':
+        onToggleIsland?.call();
       case 'quit':
         onQuit?.call();
     }

@@ -28,6 +28,8 @@ class IslandProcessHost {
   final StreamController<IslandRemoteEvent> _eventsController =
       StreamController<IslandRemoteEvent>.broadcast();
 
+  static const Duration defaultIdleTeardownDelay = Duration(seconds: 3);
+
   HttpServer? _server;
   WebSocket? _client;
   StreamSubscription<dynamic>? _clientSub;
@@ -35,10 +37,15 @@ class IslandProcessHost {
   bool _startingServer = false;
   bool _spawningChild = false;
   bool _shuttingDown = false;
+  int _spawnGen = 0;
   DateTime? _lastSpawnAttempt;
   Timer? _respawnTimer;
+  Timer? _idleTeardownTimer;
   IslandRemoteSnapshot? _latestSnapshot;
   bool _pendingResetPresentation = false;
+
+  @visibleForTesting
+  Duration idleTeardownDelay = defaultIdleTeardownDelay;
 
   // 测试注入桩（单测无需起真实子进程或原生通道）。
   Future<void> Function(IslandRemoteSnapshot snapshot)? _testSyncHook;
@@ -77,7 +84,10 @@ class IslandProcessHost {
     _latestSnapshot = null;
     _pendingResetPresentation = false;
     _lastSpawnAttempt = null;
+    _spawnGen++;
+    idleTeardownDelay = defaultIdleTeardownDelay;
     _cancelRespawnTimer();
+    _cancelIdleTeardownTimer();
     await _closeClient();
     await _closeServer();
     _shuttingDown = false;
@@ -107,15 +117,34 @@ class IslandProcessHost {
     }
 
     if (!snapshot.enabled) {
-      await _stopChildProcess(keepServer: true);
+      _spawnGen++;
+      _cancelIdleTeardownTimer();
+      await _stopChildProcess(keepServer: false);
       return;
     }
 
+    // 主窗在前台（灵动岛不可见）时绝不预拉起子进程；若子进程仍在运行，先发隐藏态并在短延迟后回收，
+    // 让主窗前台运行期保持单进程零额外内存与线程开销。
+    if (!snapshot.visible) {
+      _cancelRespawnTimer();
+      if (_client != null) {
+        _flushLatestSnapshotToClient();
+        _scheduleIdleTeardown();
+      } else if (_server != null ||
+          (allowRealHost && await _nativeIsChildAlive())) {
+        _spawnGen++;
+        _cancelIdleTeardownTimer();
+        await _stopChildProcess(keepServer: false);
+      }
+      return;
+    }
+
+    _cancelIdleTeardownTimer();
     if (!await _ensureServerStarted()) {
       return;
     }
     if (allowRealHost) {
-      await _ensureChildAlive(urgent: snapshot.visible);
+      await _ensureChildAlive(urgent: true);
     }
     _flushLatestSnapshotToClient();
   }
@@ -152,8 +181,10 @@ class IslandProcessHost {
       return;
     }
     _shuttingDown = true;
+    _spawnGen++;
     _latestSnapshot = null;
     _pendingResetPresentation = false;
+    _cancelIdleTeardownTimer();
     await _stopChildProcess(keepServer: false);
   }
 
@@ -314,6 +345,7 @@ class IslandProcessHost {
 
     _spawningChild = true;
     _lastSpawnAttempt = now;
+    final spawnGen = _spawnGen;
     try {
       final ok = await _processChannel.invokeMethod<bool>(
         'spawnIslandProcess',
@@ -326,6 +358,19 @@ class IslandProcessHost {
         debugPrint(
           '[IslandProcessHost] spawnIslandProcess returned $ok (port=$port)',
         );
+      } else {
+        // 竞态防护：若子进程拉起期间灵动岛已被关闭或主窗回到前台，立即回收避免孤儿进程残留。
+        final latest = _latestSnapshot;
+        final stillNeeded = !_shuttingDown &&
+            spawnGen == _spawnGen &&
+            latest != null &&
+            latest.enabled &&
+            latest.visible;
+        if (!stillNeeded) {
+          try {
+            await _processChannel.invokeMethod<bool>('terminateIslandProcess');
+          } catch (_) {}
+        }
       }
     } catch (e) {
       debugPrint('[IslandProcessHost] spawnIslandProcess failed: $e');
@@ -350,6 +395,24 @@ class IslandProcessHost {
     _respawnTimer = null;
   }
 
+  void _cancelIdleTeardownTimer() {
+    _idleTeardownTimer?.cancel();
+    _idleTeardownTimer = null;
+  }
+
+  void _scheduleIdleTeardown() {
+    if (_shuttingDown) return;
+    _idleTeardownTimer?.cancel();
+    _idleTeardownTimer = Timer(idleTeardownDelay, () {
+      _idleTeardownTimer = null;
+      if (_shuttingDown) return;
+      final latest = _latestSnapshot;
+      if (latest != null && latest.enabled && latest.visible) return;
+      _spawnGen++;
+      unawaited(_stopChildProcess(keepServer: false));
+    });
+  }
+
   void _scheduleRespawnIfVisible() {
     if (_shuttingDown || _client != null) return;
     final snap = _latestSnapshot;
@@ -367,6 +430,7 @@ class IslandProcessHost {
 
   Future<void> _stopChildProcess({required bool keepServer}) async {
     _cancelRespawnTimer();
+    _cancelIdleTeardownTimer();
     if (_client != null) {
       _sendRaw(<String, dynamic>{'type': 'shutdown'});
       await Future<void>.delayed(const Duration(milliseconds: 30));

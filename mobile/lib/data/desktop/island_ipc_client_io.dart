@@ -166,6 +166,10 @@ class IslandIpcClient {
     );
   }
 
+  void sendCloseIsland() => _send(
+        const IslandRemoteEvent(type: IslandRemoteEventType.closeIsland),
+      );
+
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;

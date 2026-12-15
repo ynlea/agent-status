@@ -211,6 +211,26 @@ class IslandController extends StateNotifier<IslandViewModel> {
           onAnnouncementFinished();
         }
         break;
+
+      case IslandRemoteEventType.closeIsland:
+        unawaited(setIslandEnabled(false));
+        break;
+    }
+  }
+
+  /// 独立开关桌面灵动岛（不影响主程序驻留托盘或内置监测服务）。
+  Future<void> setIslandEnabled(bool enabled) async {
+    if (_disposed) return;
+    final settings = _ref.read(settingsProvider);
+    QingyaWindowController.instance.setIslandPreferred(enabled);
+    if (settings.islandEnabled != enabled) {
+      await _ref.read(settingsProvider.notifier).save(
+            settings.copyWith(islandEnabled: enabled),
+          );
+    } else if (!enabled) {
+      _recompute(previousSessions: _lastAllSessions, nudge: false);
+    } else if (QingyaWindowController.instance.isBackground) {
+      await _pushRemoteSnapshot(forceVisible: true, resetPresentation: true);
     }
   }
 

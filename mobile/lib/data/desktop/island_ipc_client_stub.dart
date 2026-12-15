@@ -30,5 +30,6 @@ class IslandIpcClient {
     required String sessionId,
   }) {}
   void sendAnnouncementFinished({required bool dismissed}) {}
+  void sendCloseIsland() {}
   Future<void> dispose() async {}
 }

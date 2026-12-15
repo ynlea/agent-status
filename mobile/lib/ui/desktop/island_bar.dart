@@ -56,6 +56,7 @@ class IslandSurface extends StatefulWidget {
     this.onHoverExit,
     this.onTap,
     this.onCollapse,
+    this.onCloseIsland,
     this.onAnnouncementFinished,
     this.fillHost = false,
     this.standalone = false,
@@ -68,6 +69,7 @@ class IslandSurface extends StatefulWidget {
   final VoidCallback? onHoverExit;
   final VoidCallback? onTap;
   final VoidCallback? onCollapse;
+  final VoidCallback? onCloseIsland;
   final VoidCallback? onAnnouncementFinished;
   final bool fillHost;
   final bool standalone;
@@ -213,6 +215,7 @@ class _IslandSurfaceState extends State<IslandSurface>
                     onOpenSession: widget.onOpenSession,
                     onOpenMain: widget.onOpenMain,
                     onCollapse: widget.onCollapse,
+                    onCloseIsland: widget.onCloseIsland,
                     onAnnouncementFinished: widget.onAnnouncementFinished,
                   ),
                 ),
@@ -259,6 +262,7 @@ class IslandSurfaceConnected extends ConsumerWidget {
       onHoverExit: ctrl.onHoverExit,
       onTap: ctrl.onTap,
       onCollapse: ctrl.collapse,
+      onCloseIsland: () => unawaited(ctrl.setIslandEnabled(false)),
       onAnnouncementFinished: ctrl.onAnnouncementFinished,
     );
   }
@@ -270,6 +274,7 @@ class _IslandBody extends StatelessWidget {
     required this.onOpenSession,
     this.onOpenMain,
     this.onCollapse,
+    this.onCloseIsland,
     this.onAnnouncementFinished,
     this.fillHost = false,
   });
@@ -278,6 +283,7 @@ class _IslandBody extends StatelessWidget {
   final void Function(Session session) onOpenSession;
   final VoidCallback? onOpenMain;
   final VoidCallback? onCollapse;
+  final VoidCallback? onCloseIsland;
   final VoidCallback? onAnnouncementFinished;
   final bool fillHost;
 
@@ -310,6 +316,7 @@ class _IslandBody extends StatelessWidget {
         viewModel: viewModel,
         accent: accent,
         fillHost: fillHost,
+        onCloseIsland: onCloseIsland,
       );
     }
 
@@ -329,6 +336,7 @@ class _IslandBody extends StatelessWidget {
       onOpenSession: onOpenSession,
       onOpenMain: onOpenMain,
       onCollapse: onCollapse,
+      onCloseIsland: onCloseIsland,
     );
   }
 }
@@ -352,7 +360,9 @@ class _SlimIslandStrip extends StatelessWidget {
     final working = viewModel.workingCount;
     final done = viewModel.doneCount;
     final hasActive = confirm + working + done > 0;
-    final shouldPulse = viewModel.connected && (confirm > 0 || working > 0);
+    final shouldPulseDot = viewModel.connected && (confirm > 0 || working > 0);
+    // 细条态仅在「待确认」紧急状态下脉冲外壳描边，日常工作态由节流微点提示，避免透明窗满帧重绘阴影。
+    final shouldPulseShell = viewModel.connected && confirm > 0;
 
     final activeDots = <Color>[
       if (confirm > 0) c.confirm,
@@ -362,7 +372,7 @@ class _SlimIslandStrip extends StatelessWidget {
 
     return _ObsidianShell(
       accent: viewModel.connected && hasActive ? accent : null,
-      pulse: shouldPulse,
+      pulse: shouldPulseShell,
       compactShadow: true,
       borderRadius: BorderRadius.circular(999),
       child: Container(
@@ -436,7 +446,7 @@ class _SlimIslandStrip extends StatelessWidget {
                       children: [
                         for (var i = 0; i < activeDots.length; i++) ...[
                           if (i > 0) const SizedBox(width: 4),
-                          if (i == 0 && shouldPulse)
+                          if (i == 0 && shouldPulseDot)
                             _BreathingMicroDot(color: activeDots[i])
                           else
                             Container(
@@ -476,11 +486,13 @@ class _HoverCapsule extends StatelessWidget {
     required this.viewModel,
     required this.accent,
     this.fillHost = false,
+    this.onCloseIsland,
   });
 
   final IslandViewModel viewModel;
   final Color accent;
   final bool fillHost;
+  final VoidCallback? onCloseIsland;
 
   @override
   Widget build(BuildContext context) {
@@ -506,7 +518,7 @@ class _HoverCapsule extends StatelessWidget {
       child: Container(
         width: fillHost ? double.infinity : kIslandHoverWidth,
         height: kIslandHoverHeight,
-        padding: const EdgeInsets.fromLTRB(9, 0, 11, 0),
+        padding: EdgeInsets.fromLTRB(9, 0, onCloseIsland != null ? 8 : 11, 0),
         decoration: _obsidianFill(BorderRadius.circular(999)),
         child: Row(
           children: [
@@ -609,6 +621,35 @@ class _HoverCapsule extends StatelessWidget {
               size: 15,
               color: _islandMuted,
             ),
+            if (onCloseIsland != null) ...[
+              const SizedBox(width: 2),
+              Tooltip(
+                message: '关闭灵动岛',
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onCloseIsland,
+                  child: Material(
+                    color: Colors.transparent,
+                    shape: const CircleBorder(),
+                    child: InkWell(
+                      key: const Key('island-hover-close-button'),
+                      customBorder: const CircleBorder(),
+                      hoverColor: _islandHighlight,
+                      onTap: onCloseIsland,
+                      child: const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: Icon(
+                          Icons.close_rounded,
+                          size: 13.5,
+                          color: _islandMuted,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -915,6 +956,7 @@ class _CommandPanel extends StatefulWidget {
     required this.onOpenSession,
     this.onOpenMain,
     this.onCollapse,
+    this.onCloseIsland,
     this.fillHost = false,
   });
 
@@ -923,6 +965,7 @@ class _CommandPanel extends StatefulWidget {
   final void Function(Session session) onOpenSession;
   final VoidCallback? onOpenMain;
   final VoidCallback? onCollapse;
+  final VoidCallback? onCloseIsland;
   final bool fillHost;
 
   @override
@@ -1096,24 +1139,52 @@ class _CommandPanelState extends State<_CommandPanel> {
                     const SizedBox(width: 6),
                   ],
                   if (widget.onCollapse != null)
-                    Material(
-                      color: Colors.transparent,
-                      shape: const CircleBorder(),
-                      child: InkWell(
-                        customBorder: const CircleBorder(),
-                        hoverColor: _islandHighlight,
-                        onTap: widget.onCollapse,
-                        child: const SizedBox(
-                          width: 26,
-                          height: 26,
-                          child: Icon(
-                            Icons.keyboard_arrow_up_rounded,
-                            color: _islandMuted,
-                            size: 17,
+                    Tooltip(
+                      message: '收起',
+                      child: Material(
+                        color: Colors.transparent,
+                        shape: const CircleBorder(),
+                        child: InkWell(
+                          customBorder: const CircleBorder(),
+                          hoverColor: _islandHighlight,
+                          onTap: widget.onCollapse,
+                          child: const SizedBox(
+                            width: 26,
+                            height: 26,
+                            child: Icon(
+                              Icons.keyboard_arrow_up_rounded,
+                              color: _islandMuted,
+                              size: 17,
+                            ),
                           ),
                         ),
                       ),
                     ),
+                  if (widget.onCloseIsland != null) ...[
+                    const SizedBox(width: 2),
+                    Tooltip(
+                      message: '关闭灵动岛',
+                      child: Material(
+                        color: Colors.transparent,
+                        shape: const CircleBorder(),
+                        child: InkWell(
+                          key: const Key('island-close-button'),
+                          customBorder: const CircleBorder(),
+                          hoverColor: c.confirm.withValues(alpha: 0.18),
+                          onTap: widget.onCloseIsland,
+                          child: const SizedBox(
+                            width: 26,
+                            height: 26,
+                            child: Icon(
+                              Icons.close_rounded,
+                              color: _islandMuted,
+                              size: 15,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -1575,14 +1646,17 @@ class _BreathingMicroDot extends StatefulWidget {
 
 class _BreathingMicroDotState extends State<_BreathingMicroDot>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl;
+  late final QingyaThrottledLoop _ctrl;
 
   @override
   void initState() {
     super.initState();
-    _ctrl = AnimationController(
+    _ctrl = QingyaThrottledLoop(
       vsync: this,
-      duration: const Duration(milliseconds: 1500),
+      period: const Duration(milliseconds: 1500),
+      minFrameInterval: QingyaMotion.islandLoopFrameInterval,
+      reverse: true,
+      initialValue: 0.6,
     );
   }
 
@@ -1590,10 +1664,9 @@ class _BreathingMicroDotState extends State<_BreathingMicroDot>
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (QingyaMotion.isReduced(context)) {
-      if (_ctrl.isAnimating) _ctrl.stop();
-      _ctrl.value = 0.6;
-    } else if (!_ctrl.isAnimating) {
-      unawaited(_ctrl.repeat(reverse: true));
+      _ctrl.stop(resetValue: 0.6);
+    } else {
+      _ctrl.start();
     }
   }
 
@@ -1667,7 +1740,7 @@ class _ObsidianShell extends StatefulWidget {
 
 class _ObsidianShellState extends State<_ObsidianShell>
     with SingleTickerProviderStateMixin {
-  AnimationController? _pulse;
+  QingyaThrottledLoop? _pulse;
 
   @override
   void didChangeDependencies() {
@@ -1685,10 +1758,12 @@ class _ObsidianShellState extends State<_ObsidianShell>
     final shouldPulse =
         widget.pulse && !QingyaMotion.isReduced(context);
     if (shouldPulse && _pulse == null) {
-      _pulse = AnimationController(
+      _pulse = QingyaThrottledLoop(
         vsync: this,
-        duration: const Duration(milliseconds: 1600),
-      )..repeat(reverse: true);
+        period: const Duration(milliseconds: 1600),
+        minFrameInterval: QingyaMotion.islandLoopFrameInterval,
+        reverse: true,
+      )..start();
     } else if (!shouldPulse && _pulse != null) {
       _pulse!.dispose();
       _pulse = null;

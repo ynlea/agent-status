@@ -2197,7 +2197,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
             if (isQingyaDesktop)
               _SettingsSwitchRow(
                 label: '启用顶栏灵动岛',
-                subtitle: '关闭主窗口后收起为屏幕顶部状态胶囊，可与系统通知并存',
+                subtitle: '主窗口收起后按需拉起屏顶状态胶囊；关闭后仅驻留系统托盘，零额外进程',
                 value: settings.islandEnabled,
                 onChanged: (value) =>
                     saveLocal(settings.copyWith(islandEnabled: value)),

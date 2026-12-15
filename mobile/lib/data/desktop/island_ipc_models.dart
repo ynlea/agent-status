@@ -244,6 +244,7 @@ enum IslandRemoteEventType {
   openMain,
   openSession,
   announcementFinished,
+  closeIsland,
 }
 
 /// 独立灵动岛子进程发回主进程的交互事件。
@@ -280,6 +281,7 @@ class IslandRemoteEvent {
       'openMain' => IslandRemoteEventType.openMain,
       'openSession' => IslandRemoteEventType.openSession,
       'announcementFinished' => IslandRemoteEventType.announcementFinished,
+      'closeIsland' => IslandRemoteEventType.closeIsland,
       _ => null,
     };
     if (type == null) return null;

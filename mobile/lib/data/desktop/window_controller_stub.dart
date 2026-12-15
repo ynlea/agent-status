@@ -11,9 +11,11 @@ class QingyaWindowController {
 
   DesktopWindowMode get mode => DesktopWindowMode.normal;
   Stream<DesktopWindowMode> get modeStream => const Stream.empty();
+  Stream<bool> get focusStream => const Stream.empty();
   Stream<bool> get maximizedStream => const Stream.empty();
   Stream<int> get closeRequested => const Stream.empty();
   bool get isReady => false;
+  bool get isFocused => true;
   bool get isBackground => false;
   bool get isBackgroundDesired => false;
   int get showIntentSeq => 0;
@@ -21,6 +23,7 @@ class QingyaWindowController {
   String get lastMonitorDevice => '';
 
   void setIslandPreferred(bool enabled) {}
+  Future<void> trimMemory() async {}
   Future<void> syncThemeBrightness(
     Brightness brightness, {
     Color? backgroundColor,

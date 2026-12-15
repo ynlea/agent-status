@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:animations/animations.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:motor/motor.dart';
 
@@ -27,6 +29,16 @@ class QingyaMotion {
   static const Duration breathePulse = Duration(milliseconds: 1350);
   static const Duration breatheRest = Duration(milliseconds: 1050);
   static const Duration shimmerPeriod = Duration(milliseconds: 1450);
+
+  // ── 持续环境动效分层帧预算（高刷屏不空转，交互瞬间仍走原生刷新率） ──
+  /// 前台聚焦时的常驻环境流光/路由帧间隔（约 30 FPS）。
+  static const Duration ambientFrameInterval = Duration(milliseconds: 33);
+
+  /// 桌面窗口可见但失焦时的常驻环境动效帧间隔（约 10 FPS）。
+  static const Duration unfocusedFrameInterval = Duration(milliseconds: 100);
+
+  /// 灵动岛微光/芽标等轻呼吸循环帧间隔（约 20 FPS）。
+  static const Duration islandLoopFrameInterval = Duration(milliseconds: 50);
 
   // ── 曲线令牌 ──
   static const Curve enterCurve = Curves.easeOutCubic;
@@ -570,5 +582,105 @@ class QingyaProgressBar extends StatelessWidget {
       active: !reduced,
       builder: (context, animatedRatio, _) => buildBar(animatedRatio),
     );
+  }
+}
+
+/// 节流循环时钟：为常驻呼吸、微光与状态小芽提供固定低帧率上限（默认 20 FPS），
+/// 避免高刷显示器（120Hz–240Hz）在静置监测期间无意义满帧重绘。
+class QingyaThrottledLoop extends ChangeNotifier
+    implements ValueListenable<double> {
+  QingyaThrottledLoop({
+    required TickerProvider vsync,
+    required Duration period,
+    Duration minFrameInterval = QingyaMotion.islandLoopFrameInterval,
+    this.reverse = false,
+    double initialValue = 0.0,
+  })  : _period = period,
+        _minFrameInterval = minFrameInterval,
+        _value = initialValue.clamp(0.0, 1.0),
+        _cyclePhase = initialValue.clamp(0.0, 1.0) {
+    _ticker = vsync.createTicker(_handleTick);
+  }
+
+  late final Ticker _ticker;
+  Duration _period;
+  Duration _minFrameInterval;
+  final bool reverse;
+
+  Duration? _lastRenderedElapsed;
+  double _cyclePhase;
+  double _value;
+  bool _disposed = false;
+
+  @override
+  double get value => _value;
+
+  bool get isAnimating => _ticker.isActive;
+
+  set period(Duration next) {
+    if (next <= Duration.zero) return;
+    _period = next;
+  }
+
+  set minFrameInterval(Duration next) {
+    if (next < Duration.zero) return;
+    _minFrameInterval = next;
+  }
+
+  void start() {
+    if (_disposed || _ticker.isActive) return;
+    _lastRenderedElapsed = null;
+    _ticker.start();
+  }
+
+  void stop({double? resetValue}) {
+    if (_disposed) return;
+    if (_ticker.isActive) {
+      _ticker.stop();
+    }
+    _lastRenderedElapsed = null;
+    if (resetValue != null) {
+      final clamped = resetValue.clamp(0.0, 1.0);
+      if (_value != clamped) {
+        _value = clamped;
+        _cyclePhase = clamped;
+        notifyListeners();
+      }
+    }
+  }
+
+  void _handleTick(Duration elapsed) {
+    if (_disposed) return;
+    final prev = _lastRenderedElapsed;
+    if (prev == null) {
+      _lastRenderedElapsed = elapsed;
+      return;
+    }
+    final dt = elapsed - prev;
+    if (dt < _minFrameInterval) return;
+    _lastRenderedElapsed = elapsed;
+
+    final periodUs = _period.inMicroseconds;
+    if (periodUs <= 0) return;
+    final clampedUs = dt.inMicroseconds.clamp(0, 120000);
+    if (reverse) {
+      // 往复周期总时长为 2 * period，前半段 0->1，后半段 1->0。
+      _cyclePhase = (_cyclePhase + clampedUs / (periodUs * 2.0)) % 1.0;
+      _value = _cyclePhase <= 0.5
+          ? (_cyclePhase * 2.0)
+          : ((1.0 - _cyclePhase) * 2.0);
+    } else {
+      _cyclePhase = (_cyclePhase + clampedUs / periodUs) % 1.0;
+      _value = _cyclePhase;
+    }
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _ticker.dispose();
+    super.dispose();
   }
 }

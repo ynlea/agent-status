@@ -10,6 +10,7 @@ import 'package:motor/motor.dart';
 
 import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_platform.dart';
+import '../../data/desktop/window_controller.dart';
 import '../../data/prefs/active_connection.dart';
 import '../../data/prefs/settings_store.dart';
 import '../../data/repo/mcp_repository.dart';
@@ -190,15 +191,18 @@ class _MainShellState extends ConsumerState<MainShell>
   UsageEventsRepository? _recordsRepo;
   AppUpdateController? _updateCtrl;
   bool _wasSettingsTab = false;
+  bool _desktopBackgrounded = false;
+  StreamSubscription<DesktopWindowMode>? _desktopModeSub;
 
   void _syncTabVisibility() {
     if (!mounted) return;
+    final visible = !_desktopBackgrounded;
     final idx = widget.navigationShell.currentIndex;
-    final overviewVisible = idx == 0 || idx == 2;
-    final usageVisible = idx == 3;
-    final recordsVisible = idx == 5;
-    final settingsVisible = idx == 6;
-    final gatewayVisible = idx == 7;
+    final overviewVisible = visible && (idx == 0 || idx == 2);
+    final usageVisible = visible && idx == 3;
+    final recordsVisible = visible && idx == 5;
+    final settingsVisible = visible && idx == 6;
+    final gatewayVisible = visible && idx == 7;
     if (ref.read(mcpGatewayShellVisibleProvider) != gatewayVisible) {
       ref.read(mcpGatewayShellVisibleProvider.notifier).state = gatewayVisible;
     }
@@ -289,6 +293,26 @@ class _MainShellState extends ConsumerState<MainShell>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (isQingyaDesktop) {
+      _desktopBackgrounded = QingyaWindowController.instance.isBackground;
+      _desktopModeSub = QingyaWindowController.instance.modeStream.listen(
+        (mode) {
+          final nextBg = mode != DesktopWindowMode.normal;
+          if (_desktopBackgrounded == nextBg) return;
+          _desktopBackgrounded = nextBg;
+          _syncTabVisibility();
+          if (!nextBg && mounted) {
+            unawaited(ref.read(statusRepositoryProvider.notifier).softRefresh());
+            unawaited(
+              ref.read(quotaRepositoryProvider.notifier).refresh(silent: true),
+            );
+            _overviewRepo?.onAppResumed();
+            _usageRepo?.onAppResumed();
+            _recordsRepo?.onAppResumed();
+          }
+        },
+      );
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => _syncTabVisibility());
   }
 
@@ -303,6 +327,7 @@ class _MainShellState extends ConsumerState<MainShell>
 
   @override
   void dispose() {
+    unawaited(_desktopModeSub?.cancel() ?? Future.value());
     _overviewRepo?.setPageVisible(false);
     _usageRepo?.setPageVisible(false);
     _recordsRepo?.setPageVisible(false);
