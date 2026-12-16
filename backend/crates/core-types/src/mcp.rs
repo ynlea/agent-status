@@ -1345,3 +1345,184 @@ pub struct McpLiveCallEvent {
     pub started_at_ms: TimestampMs,
     pub at_ms: TimestampMs,
 }
+
+/// 远程 MCP 工具调用结果内容块（与 Flutter `MCPToolContentBlock` 契约对齐）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct McpToolContentBlock {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// 远程 `mcp_test_tool` / `mcp_replay_call` 执行结果（与 Flutter `MCPToolTestResult` 契约对齐）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct McpToolTestResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub service_id: String,
+    #[serde(default)]
+    pub resolved_upstream: String,
+    #[serde(default)]
+    pub resolved_tool: String,
+    #[serde(default)]
+    pub effective_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content: Vec<McpToolContentBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub structured_content: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_response: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// 远程 `mcp_test_upstream` 探测结果（与 Flutter `MCPUpstreamTestResult` 契约对齐）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct McpUpstreamTestResult {
+    pub ok: bool,
+    pub service_id: String,
+    pub transport: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub tool_count: usize,
+    #[serde(default)]
+    pub estimated_tokens: usize,
+    #[serde(default)]
+    pub tools: Vec<McpCatalogToolItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// 远程 `mcp_get_service_logs` 单条日志记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct McpServiceLogEntryDto {
+    pub timestamp_ms: TimestampMs,
+    pub stream: String,
+    pub line: String,
+}
+
+/// 远程 `mcp_get_service_logs` 返回载荷。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct McpServiceLogsResult {
+    pub service_id: String,
+    #[serde(default)]
+    pub entries: Vec<McpServiceLogEntryDto>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub capacity: usize,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// 远程 `mcp_wake_service` / `mcp_sleep_service` / `mcp_sleep_all_services` 返回载荷。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct McpLifecycleActionResult {
+    pub ok: bool,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<McpManagedServiceStatus>,
+    #[serde(default)]
+    pub slept_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// 远程 `mcp_flush_prefix_cache` 返回载荷。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct McpFlushPrefixCacheResult {
+    pub ok: bool,
+    pub synced_sessions: usize,
+    pub active_sessions: usize,
+    pub config_version: i64,
+}
+
+/// 远程 `mcp_list_snapshots` 返回载荷。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct McpClientSnapshotsResult {
+    #[serde(default)]
+    pub items: Vec<McpClientSnapshot>,
+}
+
+/// 远程 `mcp_get_snapshot` 返回载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct McpClientSnapshotContent {
+    pub snapshot: McpClientSnapshot,
+    #[serde(default)]
+    pub snapshot_content: String,
+    #[serde(default)]
+    pub current_content: String,
+    #[serde(default)]
+    pub restored_preview_content: String,
+    #[serde(default)]
+    pub snapshot_bytes: usize,
+    #[serde(default)]
+    pub current_bytes: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub binary: bool,
+}
+
+/// 远程 `mcp_restore_snapshot` 返回载荷。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct McpClientRestoreResult {
+    pub ok: bool,
+    pub restored_id: String,
+    pub client: String,
+    pub target_path: String,
+    #[serde(default)]
+    pub removed_file: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_restore_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub already_matched: bool,
+    #[serde(default)]
+    pub reused_existing_backup: bool,
+    #[serde(default)]
+    pub backup_created: bool,
+}
+
+/// 远程 `mcp_delete_snapshots` 返回载荷。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct McpClientDeleteSnapshotsResult {
+    pub ok: bool,
+    pub deleted_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}

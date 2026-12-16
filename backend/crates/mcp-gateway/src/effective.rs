@@ -626,6 +626,11 @@ pub struct ResolvedRuntimeFields {
     pub env: HashMap<String, String>,
     pub headers: BTreeMap<String, String>,
     pub cwd: Option<String>,
+    pub managed_command: Option<String>,
+    pub managed_args: Vec<String>,
+    pub managed_cwd: Option<String>,
+    pub managed_env: HashMap<String, String>,
+    pub managed_ready_url: Option<String>,
 }
 
 /// 生成运行实例指纹（含展开后的密钥与代理配置），配置热更新时仅重建指纹漂移的实例。
@@ -666,6 +671,32 @@ pub fn runtime_fingerprint(
         h.update(v.as_bytes());
         h.update(b";");
     }
+    if let Some(ref mc) = fields.managed_command {
+        h.update(b"|mc=");
+        h.update(mc.as_bytes());
+    }
+    for ma in &fields.managed_args {
+        h.update(ma.as_bytes());
+        h.update(b"\x1f");
+    }
+    if let Some(ref m_cwd) = fields.managed_cwd {
+        h.update(b"|mcwd=");
+        h.update(m_cwd.as_bytes());
+    }
+    if let Some(ref m_ready) = fields.managed_ready_url {
+        h.update(b"|mr=");
+        h.update(m_ready.as_bytes());
+    }
+    let mut menv_keys: Vec<&str> = fields.managed_env.keys().map(String::as_str).collect();
+    menv_keys.sort_unstable();
+    for k in menv_keys {
+        h.update(k.as_bytes());
+        h.update(b"=");
+        if let Some(v) = fields.managed_env.get(k) {
+            h.update(v.as_bytes());
+        }
+        h.update(b";");
+    }
     hex::encode(h.finalize())
 }
 
@@ -701,6 +732,43 @@ pub fn resolve_upstream_runtime_fields(
         .map(|c| expand_template_string(c, ctx))
         .filter(|s| !s.trim().is_empty())
         .or_else(|| (!ctx.project_root.is_empty()).then(|| ctx.project_root.to_owned()));
+
+    let (managed_command, managed_args, managed_cwd, managed_env, managed_ready_url) =
+        if let Some(ref m) = tpl.managed {
+            if m.enabled {
+                let mc = m
+                    .command
+                    .as_deref()
+                    .map(|c| expand_template_string(c, ctx))
+                    .filter(|s| !s.trim().is_empty());
+                let margs: Vec<String> = m
+                    .args
+                    .iter()
+                    .map(|a| expand_template_string(a, ctx))
+                    .collect();
+                let mcwd = m
+                    .cwd
+                    .as_deref()
+                    .map(|c| expand_template_string(c, ctx))
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| cwd.clone());
+                let mut menv = HashMap::with_capacity(m.env.len());
+                for (k, v) in &m.env {
+                    menv.insert(k.clone(), expand_template_string(v, ctx));
+                }
+                let mready = m
+                    .ready_url
+                    .as_deref()
+                    .map(|r| expand_template_string(r, ctx))
+                    .filter(|s| !s.trim().is_empty());
+                (mc, margs, mcwd, menv, mready)
+            } else {
+                (None, Vec::new(), None, HashMap::default(), None)
+            }
+        } else {
+            (None, Vec::new(), None, HashMap::default(), None)
+        };
+
     ResolvedRuntimeFields {
         url,
         command,
@@ -708,5 +776,10 @@ pub fn resolve_upstream_runtime_fields(
         env,
         headers,
         cwd,
+        managed_command,
+        managed_args,
+        managed_cwd,
+        managed_env,
+        managed_ready_url,
     }
 }

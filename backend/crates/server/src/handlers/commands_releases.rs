@@ -180,6 +180,7 @@ pub async fn batch_upgrade(
                 commands.push(cmd);
             }
             Err(StoreError::UpgradeInProgress(existing)) => {
+                skipped.push(mid);
                 commands.push(*existing);
             }
             Err(StoreError::MachineNotFound(_)) => {
@@ -251,16 +252,30 @@ pub async fn release_download(
         })?;
 
     match resolved {
-        ReleaseDownloadResolution::Redirect { url } => {
+        ReleaseDownloadResolution::Redirect {
+            url,
+            version,
+            sha256,
+        } => {
             let mut headers = HeaderMap::new();
             let loc = HeaderValue::from_str(&url)
                 .map_err(|_| ApiError::upstream("invalid redirect location"))?;
             headers.insert(LOCATION, loc);
+            if let Ok(ver_val) = HeaderValue::from_str(&version) {
+                headers.insert(HeaderName::from_static("x-release-version"), ver_val);
+            }
+            if let Some(hash) = sha256 {
+                if let Ok(val) = HeaderValue::from_str(&hash) {
+                    headers.insert(HeaderName::from_static("x-checksum-sha256"), val.clone());
+                    headers.insert(HeaderName::from_static("x-content-sha256"), val);
+                }
+            }
             Ok((StatusCode::FOUND, headers).into_response())
         }
         ReleaseDownloadResolution::LocalFile {
             path,
             filename,
+            version,
             sha256,
         } => {
             let bytes = tokio::fs::read(&path)
@@ -279,9 +294,13 @@ pub async fn release_download(
             {
                 headers.insert(CONTENT_DISPOSITION, disp);
             }
+            if let Ok(ver_val) = HeaderValue::from_str(&version) {
+                headers.insert(HeaderName::from_static("x-release-version"), ver_val);
+            }
             if let Some(hash) = sha256 {
                 if let Ok(val) = HeaderValue::from_str(&hash) {
-                    headers.insert(HeaderName::from_static("x-checksum-sha256"), val);
+                    headers.insert(HeaderName::from_static("x-checksum-sha256"), val.clone());
+                    headers.insert(HeaderName::from_static("x-content-sha256"), val);
                 }
             }
             Ok((StatusCode::OK, headers, bytes).into_response())

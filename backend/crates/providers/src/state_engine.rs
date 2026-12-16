@@ -749,11 +749,32 @@ impl StateEngine {
         watcher
             .watch(&markers_dir, RecursiveMode::Recursive)
             .map_err(|err| ProviderError::Config(format!("监听标记目录失败: {err}")))?;
+
+        // 当启用 `codex_file_watch` 且 Codex 未禁用文件通道时，一并监听本地 Codex 会话目录实现低延迟感知。
+        let cfg = self.read_config_clone();
+        if cfg.file_watch_enabled()
+            && !matches!(
+                cfg.status_agent_mode("codex"),
+                AgentStatusMode::Off | AgentStatusMode::Hook
+            )
+        {
+            for root in cfg.status_data_roots("codex") {
+                if !root.to_string_lossy().starts_with(r"\\wsl") && root.is_dir() {
+                    if let Err(err) = watcher.watch(&root, RecursiveMode::Recursive) {
+                        tracing::debug!(path = %root.display(), error = %err, "监听 Codex 会话目录失败，回退轮询");
+                    }
+                }
+            }
+        }
+
         Ok((watcher, rx))
     }
 
-    /// 供 Windows 2 秒定时句柄轮询调用：推进活跃 Codex rollout 句柄。
+    /// 供 Windows 2 秒定时句柄轮询调用：推进活跃 Codex rollout 句柄（遵循 `codex_file_watch` 开关）。
     pub fn poll_active_codex(&self, now_ms: TimestampMs) -> bool {
+        if !self.read_config_clone().file_watch_enabled() {
+            return false;
+        }
         self.inner
             .lock()
             .is_ok_and(|mut inner| inner.codex_native.poll_active_files(now_ms))

@@ -1502,6 +1502,11 @@ fn enrich_summary_timing(
     known_timed_samples: i64,
     has_exact_averages: bool,
 ) -> Result<(), StoreError> {
+    let target_proj = q
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let mut where_parts: Vec<&'static str> =
         vec!["(ttft_ms > 0 OR duration_ms > 0 OR streaming_ms > 0)"];
     let mut args: Vec<rusqlite::types::Value> = Vec::new();
@@ -1517,32 +1522,83 @@ fn enrich_summary_timing(
 
     let bounded_quantiles_only =
         has_exact_averages && known_timed_samples > MAX_EXACT_TIMING_SCAN_ROWS;
-    let mut sql = format!(
-        "SELECT output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
-         FROM usage_events
-         WHERE {}",
-        where_parts.join(" AND ")
-    );
-    if bounded_quantiles_only {
-        sql.push_str(&format!(
-            " ORDER BY occurred_at_ms DESC LIMIT {BOUNDED_TIMING_SAMPLE_LIMIT}"
-        ));
-    }
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-        ))
-    })?;
     let mut agg = TimingAggregator::default();
-    for item in rows {
-        let (out_t, reas_t, dur, ttft, strm) = item?;
-        agg.add(out_t, reas_t, dur, ttft, strm);
+
+    if let Some(proj) = target_proj {
+        let machine_names = load_machine_name_map(conn)?;
+        let (proj_meta, live_meta) = load_session_meta_maps(conn)?;
+        let sql = format!(
+            "SELECT machine_id, agent, session_id, cwd,
+                    output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
+             FROM usage_events
+             WHERE {}
+             ORDER BY occurred_at_ms DESC",
+            where_parts.join(" AND ")
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })?;
+        let mut matched = 0_usize;
+        for item in rows {
+            let (mid, ag, sid, ev_cwd, out_t, reas_t, dur, ttft, strm) = item?;
+            let (mname, cwd) = resolve_machine_and_cwd(
+                &mid,
+                &ag,
+                &sid,
+                &ev_cwd,
+                &machine_names,
+                &proj_meta,
+                &live_meta,
+            );
+            let pkey = project_group_key(&mid, &mname, &cwd);
+            if pkey != proj && cwd != proj {
+                continue;
+            }
+            agg.add(out_t, reas_t, dur, ttft, strm);
+            matched += 1;
+            if bounded_quantiles_only && matched >= BOUNDED_TIMING_SAMPLE_LIMIT {
+                break;
+            }
+        }
+    } else {
+        let mut sql = format!(
+            "SELECT output_tokens, reasoning_tokens, duration_ms, ttft_ms, streaming_ms
+             FROM usage_events
+             WHERE {}",
+            where_parts.join(" AND ")
+        );
+        if bounded_quantiles_only {
+            sql.push_str(&format!(
+                " ORDER BY occurred_at_ms DESC LIMIT {BOUNDED_TIMING_SAMPLE_LIMIT}"
+            ));
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        for item in rows {
+            let (out_t, reas_t, dur, ttft, strm) = item?;
+            agg.add(out_t, reas_t, dur, ttft, strm);
+        }
     }
+
     if bounded_quantiles_only {
         agg.apply_quantiles_and_peak_only(m);
     } else {
@@ -2996,6 +3052,14 @@ impl UsageStore for SqliteStore {
                             if updated > 0 {
                                 changed_row = true;
                                 touched_hours.insert(floor_hour_ms(old_occ_ms));
+                                // 重复事件将原根会话回填为子代理时，需重算旧根键以清理过期的 rollup_kind=1 汇总行。
+                                if old_parent.is_empty() && !next_parent.is_empty() && !sid.is_empty() {
+                                    touched_root.insert(RollupTargetKey {
+                                        machine_id: mid.to_owned(),
+                                        agent: e.agent.clone(),
+                                        session_id: sid.to_owned(),
+                                    });
+                                }
                             }
                         }
                     }

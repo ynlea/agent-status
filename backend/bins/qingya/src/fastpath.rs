@@ -12,7 +12,7 @@ use core_types::common::{
 use core_types::quota::{QuotaBucket, QuotaWindowKind, StatuslinePushPayload};
 use core_types::session::{CanonicalHookEventKind, MarkerEntry, SessionState, StateConfidence};
 use serde_json::{Map, Value};
-use sys::fs_atomic::write_atomic;
+use sys::fs_atomic::{write_atomic, write_atomic_mode};
 use sys::process::{current_parent_pid, resolve_hook_owner_pid};
 
 use crate::cli::{HookArgs, StatuslineArgs};
@@ -105,21 +105,38 @@ pub fn resolve_user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = resolve_user_home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = resolve_user_home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
 pub fn resolve_markers_dir(
     explicit_dir: Option<&Path>,
     config_path: Option<&Path>,
 ) -> Option<PathBuf> {
     if let Some(dir) = explicit_dir.filter(|p| !p.as_os_str().is_empty()) {
-        return Some(dir.to_path_buf());
+        return Some(expand_tilde_path(&dir.to_string_lossy()));
     }
-    if let Some(legacy_env) = std::env::var_os("AGENT_STATUS_MARKERS_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    if let Some(legacy_env) = std::env::var("AGENT_STATUS_MARKERS_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
     {
-        return Some(legacy_env);
+        return Some(expand_tilde_path(&legacy_env));
     }
     if let Some(cfg_dir) = read_json_string_key(config_path, "markers_dir") {
-        return Some(PathBuf::from(cfg_dir));
+        return Some(expand_tilde_path(&cfg_dir));
     }
     resolve_user_home_dir().map(|home| home.join(".agent-status").join("markers"))
 }
@@ -130,16 +147,16 @@ fn resolve_quota_push_dir(
     config_path: Option<&Path>,
 ) -> Option<PathBuf> {
     if let Some(dir) = explicit_push_dir.filter(|p| !p.as_os_str().is_empty()) {
-        return Some(dir.to_path_buf());
+        return Some(expand_tilde_path(&dir.to_string_lossy()));
     }
-    if let Some(legacy_env) = std::env::var_os("AGENT_STATUS_QUOTA_PUSH_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    if let Some(legacy_env) = std::env::var("AGENT_STATUS_QUOTA_PUSH_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
     {
-        return Some(legacy_env);
+        return Some(expand_tilde_path(&legacy_env));
     }
     if let Some(cfg_dir) = read_json_string_key(config_path, "quota_push_dir") {
-        return Some(PathBuf::from(cfg_dir));
+        return Some(expand_tilde_path(&cfg_dir));
     }
     if let Some(markers) = explicit_markers_dir.and_then(Path::parent) {
         return Some(markers.join("quota-push"));
@@ -153,7 +170,8 @@ fn read_json_string_key(config_path: Option<&Path>, key: &str) -> Option<String>
     if raw.len() > 256 * 1024 {
         return None;
     }
-    let parsed: Value = serde_json::from_slice(&raw).ok()?;
+    let clean = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    let parsed: Value = serde_json::from_slice(clean).ok()?;
     parsed
         .get(key)
         .and_then(Value::as_str)
@@ -209,6 +227,8 @@ struct NormalizedHook {
     display_name: Option<String>,
     tool_name: Option<String>,
     prompt_text: Option<String>,
+    message_text: Option<String>,
+    last_assistant_message: Option<String>,
     reason: Option<String>,
     transcript_path: Option<String>,
     is_cancel: bool,
@@ -225,10 +245,13 @@ pub fn process_hook_bytes(
     owner_pid: Option<u32>,
     now_ms: TimestampMs,
 ) -> Option<MarkerEntry> {
-    let raw_map: Map<String, Value> = if stdin_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+    let clean_stdin = stdin_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(stdin_bytes);
+    let raw_map: Map<String, Value> = if clean_stdin.iter().all(|b| b.is_ascii_whitespace()) {
         Map::new()
     } else {
-        match serde_json::from_slice::<Value>(stdin_bytes).ok()? {
+        match serde_json::from_slice::<Value>(clean_stdin).ok()? {
             Value::Object(m) => m,
             _ => Map::new(),
         }
@@ -355,6 +378,16 @@ fn normalize_hook_payload(
     )
     .unwrap_or("");
     let message = first_string(raw, &["message", "title", "summary"]).unwrap_or("");
+    let last_assistant_message = first_string(
+        raw,
+        &[
+            "last_assistant_message",
+            "lastAssistantMessage",
+            "assistant_message",
+            "assistantMessage",
+        ],
+    )
+    .map(str::to_owned);
     let reason = first_string(
         raw,
         &[
@@ -534,6 +567,8 @@ fn normalize_hook_payload(
         display_name,
         tool_name,
         prompt_text,
+        message_text: (!message.trim().is_empty()).then(|| message.to_owned()),
+        last_assistant_message,
         reason,
         transcript_path,
         is_cancel,
@@ -722,8 +757,12 @@ fn apply_normalized_hook(
 
     let parent_id = ev
         .parent_session_id
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| prev.as_ref().and_then(|p| p.parent_session_id.clone()));
+        .filter(|s| !s.trim().is_empty() && s.trim() != ev.session_id)
+        .or_else(|| {
+            prev.as_ref()
+                .and_then(|p| p.parent_session_id.clone())
+                .filter(|s| !s.trim().is_empty() && s.trim() != ev.session_id)
+        });
 
     let transcript_info = ev
         .transcript_path
@@ -737,7 +776,12 @@ fn apply_normalized_hook(
         .or(transcript_info.last_prompt)
         .unwrap_or_default();
 
-    if let Some(asst) = transcript_info.last_assistant {
+    // 优先采用钩子载荷直传的 `last_assistant_message`，未提供时再回退 transcript 尾部解析。
+    if let Some(asst) = ev
+        .last_assistant_message
+        .filter(|s| !s.trim().is_empty())
+        .or(transcript_info.last_assistant)
+    {
         last_asst = Some(asst);
     }
 
@@ -755,8 +799,13 @@ fn apply_normalized_hook(
         }
         CanonicalHookEventKind::TurnStart => {
             state = SessionState::Working;
-            let sum = short_summary(&prompt_text, DEFAULT_SUMMARY_CHARS);
-            if !sum.is_empty() {
+            let raw_candidate = if !prompt_text.trim().is_empty() {
+                prompt_text.as_str()
+            } else {
+                ev.message_text.as_deref().unwrap_or("")
+            };
+            let sum = short_summary(raw_candidate, DEFAULT_SUMMARY_CHARS);
+            if !sum.is_empty() && (!is_generic_status_message(&sum) || msg.is_empty()) {
                 msg = sum;
             }
         }
@@ -844,7 +893,7 @@ fn apply_normalized_hook(
         pid,
         source,
         updated_at: now_ms,
-        pending_approvals: 0,
+        pending_approvals: if state == SessionState::Confirm { 1 } else { 0 },
         stop_fully_idle,
         waiting_background: waiting_bg,
     };
@@ -956,10 +1005,13 @@ pub fn process_statusline_bytes(
     stdin_bytes: &[u8],
     now_ms: TimestampMs,
 ) -> Option<PathBuf> {
-    if stdin_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+    let clean_stdin = stdin_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(stdin_bytes);
+    if clean_stdin.iter().all(|b| b.is_ascii_whitespace()) {
         return None;
     }
-    let Value::Object(raw) = serde_json::from_slice::<Value>(stdin_bytes).ok()? else {
+    let Value::Object(raw) = serde_json::from_slice::<Value>(clean_stdin).ok()? else {
         return None;
     };
 
@@ -986,7 +1038,7 @@ pub fn process_statusline_bytes(
     let target = push_dir.join(format!("{}.json", sanitize_agent_slug(&payload.agent)));
     let mut bytes = serde_json::to_vec(&payload).ok()?;
     bytes.push(b'\n');
-    write_atomic(&target, &bytes).ok()?;
+    write_atomic_mode(&target, &bytes, 0o600).ok()?;
     Some(target)
 }
 
@@ -1053,11 +1105,17 @@ fn parse_claude_statusline(
         return None;
     }
 
-    let email = first_string(raw, &["email"]).or_else(|| {
-        raw.get("account")
-            .and_then(Value::as_object)
-            .and_then(|acc| first_string(acc, &["email", "emailAddress"]))
-    });
+    let email = first_string(raw, &["email"])
+        .or_else(|| {
+            raw.get("account")
+                .and_then(Value::as_object)
+                .and_then(|acc| first_string(acc, &["email", "emailAddress"]))
+        })
+        .or_else(|| {
+            raw.get("user")
+                .and_then(Value::as_object)
+                .and_then(|u| first_string(u, &["email", "emailAddress"]))
+        });
     let (account_key, account_label) = resolve_email_account(email);
 
     Some(StatuslinePushPayload {
@@ -1273,6 +1331,54 @@ mod tests {
         let parsed: StatuslinePushPayload = serde_json::from_str(&raw)?;
         assert_eq!(parsed.account_label.as_deref(), Some("al***@example.com"));
         assert_eq!(parsed.buckets.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn hook_fastpath_bom_pending_approvals_self_parent_and_claude_email(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let now = 1_765_719_600_000;
+
+        // UTF-8 BOM + 直接提取 last_assistant_message + 拒绝自父级引用
+        let bom_stop = "\u{FEFF}{\"hook_event_name\":\"Stop\",\"session_id\":\"sess-bom\",\"parent_session_id\":\"sess-bom\",\"cwd\":\"/work/app\",\"last_assistant_message\":\"Final summary line\\nsecond line\"}";
+        let stop_entry = process_hook_bytes(
+            "claude",
+            None,
+            dir.path(),
+            bom_stop.as_bytes(),
+            Some(5151),
+            now,
+        )
+        .ok_or("expected bom stop marker")?;
+        assert_eq!(stop_entry.state, SessionState::Done);
+        assert!(stop_entry
+            .last_assistant_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Final summary line")));
+        assert!(stop_entry.parent_session_id.is_none());
+
+        // PermissionRequest 必须置 pending_approvals = 1
+        let perm = br#"{"hook_event_name":"PermissionRequest","session_id":"sess-bom","tool_name":"Write"}"#;
+        let perm_entry =
+            process_hook_bytes("claude", None, dir.path(), perm, Some(5151), now + 50)
+                .ok_or("expected confirm marker")?;
+        assert_eq!(perm_entry.state, SessionState::Confirm);
+        assert_eq!(perm_entry.pending_approvals, 1);
+
+        // Claude statusline 嵌套 user.email 脱敏
+        let claude_sl = br#"{
+            "user": { "email": "dev@corp.io" },
+            "rate_limits": {
+                "five_hour": { "used_percentage": 40.0 }
+            }
+        }"#;
+        let written = process_statusline_bytes("claude", dir.path(), claude_sl, now + 100)
+            .ok_or("expected claude statusline push")?;
+        let raw = std::fs::read_to_string(&written)?;
+        assert!(!raw.contains("dev@corp.io"));
+        let parsed: StatuslinePushPayload = serde_json::from_str(&raw)?;
+        assert_eq!(parsed.account_label.as_deref(), Some("de***@corp.io"));
         Ok(())
     }
 }

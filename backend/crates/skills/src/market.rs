@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use core_types::skill::{
-    SkillFetchPreviewResponse, SkillFetchRequest, SkillOrigin, SkillSearchResponse,
-    SkillSearchResult, SkillSettings, SkillSourceAuthType, SkillSourceKind,
+    SkillFetchPreviewResponse, SkillFetchRequest, SkillOrigin, SkillRecord, SkillSearchResponse,
+    SkillSearchResult, SkillSettings, SkillSourceAuthType, SkillSourceKind, SkillUpdateCheckItem,
     SKILL_READ_FILE_MAX_BYTES,
 };
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -282,7 +282,7 @@ impl DefaultSkillSourceResolver {
     async fn fetch_preview_inner(
         &self,
         req: &SkillFetchRequest,
-    ) -> Result<SkillFetchPreviewResponse, SkillError> {
+    ) -> Result<(SkillFetchPreviewResponse, Option<Vec<u8>>), SkillError> {
         let source_input = req.source_input.trim();
         if source_input.is_empty() {
             return Err(SkillError::InvalidSpec("source_input 不能为空".to_owned()));
@@ -337,7 +337,9 @@ impl DefaultSkillSourceResolver {
                 } else {
                     vec![hint.as_str()]
                 };
-                return preview_directory(&expanded, origin, &bundle_opts, &hints);
+                let (preview, bytes) =
+                    preview_directory_with_bytes(&expanded, origin, &bundle_opts, &hints)?;
+                return Ok((preview, Some(bytes)));
             }
             let bytes = read_bounded_local_file(&expanded, bundle_opts.max_compressed_bytes)?;
             let hint = strip_archive_ext(
@@ -352,7 +354,9 @@ impl DefaultSkillSourceResolver {
             } else {
                 vec![hint.as_str()]
             };
-            return preview_archive_bytes(&bytes, origin, &bundle_opts, &hints);
+            let (preview, packed) =
+                preview_archive_bytes_with_bytes(&bytes, origin, &bundle_opts, &hints)?;
+            return Ok((preview, Some(packed)));
         }
 
         let allow_priv = self.config.allow_private_net_for_fetch;
@@ -405,7 +409,9 @@ impl DefaultSkillSourceResolver {
             } else {
                 vec![hint.as_str()]
             };
-            return preview_archive_bytes(&raw_bytes, origin, &bundle_opts, &hints);
+            let (preview, packed) =
+                preview_archive_bytes_with_bytes(&raw_bytes, origin, &bundle_opts, &hints)?;
+            return Ok((preview, Some(packed)));
         }
 
         // 场景 C：安全浅克隆 Git 仓库（先做 DNS 级 SSRF 校验，禁用 hooks/symlinks/file/ext）
@@ -454,30 +460,159 @@ impl DefaultSkillSourceResolver {
                 if !repo_hint.is_empty() {
                     hints.push(&repo_hint);
                 }
-                preview_directory(&skill_dir, origin, &bundle_opts, &hints)
+                let (preview, packed) =
+                    preview_directory_with_bytes(&skill_dir, origin, &bundle_opts, &hints)?;
+                Ok((preview, Some(packed)))
             }
-            RepoSkillLocate::MultipleCandidates(paths) => Ok(SkillFetchPreviewResponse {
-                ok: true,
-                suggested_slug: String::new(),
-                name: String::new(),
-                description: None,
-                license: None,
-                compatibility: None,
-                allowed_tools: Vec::new(),
-                metadata: std::collections::BTreeMap::new(),
-                extensions: std::collections::BTreeMap::new(),
-                markdown_body: None,
-                truncated: false,
-                origin,
-                bundle: core_types::skill::SkillBundleMeta::default(),
-                audit: core_types::skill::SkillAuditSummary::default(),
-                warnings: vec![
-                    "multiple skills found in repository; specify subpath to select one".to_owned(),
-                ],
-                available_paths: paths,
-                error: None,
-            }),
+            RepoSkillLocate::MultipleCandidates(paths) => Ok((
+                SkillFetchPreviewResponse {
+                    ok: true,
+                    suggested_slug: String::new(),
+                    name: String::new(),
+                    description: None,
+                    license: None,
+                    compatibility: None,
+                    allowed_tools: Vec::new(),
+                    metadata: std::collections::BTreeMap::new(),
+                    extensions: std::collections::BTreeMap::new(),
+                    markdown_body: None,
+                    truncated: false,
+                    origin,
+                    bundle: core_types::skill::SkillBundleMeta::default(),
+                    audit: core_types::skill::SkillAuditSummary::default(),
+                    warnings: vec![
+                        "multiple skills found in repository; specify subpath to select one"
+                            .to_owned(),
+                    ],
+                    available_paths: paths,
+                    error: None,
+                },
+                None,
+            )),
         }
+    }
+
+    /// 拉取远端/本地来源预检并同时保留确定性打包后的 `.tar.gz` 字节，供服务端直接落盘或采集端上传。
+    pub async fn fetch_preview_with_bundle(
+        &self,
+        req: &SkillFetchRequest,
+    ) -> Result<(SkillFetchPreviewResponse, Option<Vec<u8>>), SkillError> {
+        self.fetch_preview_inner(req).await
+    }
+
+    /// 更新搜索相关开关同时复用内存搜索与描述缓存，避免每次请求重建解析器丢失缓存。
+    pub async fn search_markets_with_settings(
+        &self,
+        query: &str,
+        market: Option<&str>,
+        limit: usize,
+        enable_skills_sh: bool,
+        enable_clawhub: bool,
+    ) -> Result<SkillSearchResponse, SkillError> {
+        let q = query.trim().to_owned();
+        let source_norm = market.unwrap_or("all").trim().to_ascii_lowercase();
+        let eff_limit = if limit == 0 {
+            self.config.default_limit.clamp(1, DISCOVERY_MAX_LIMIT)
+        } else {
+            limit.min(DISCOVERY_MAX_LIMIT)
+        };
+
+        let (mut want_skills_sh, mut want_clawhub) = match source_norm.as_str() {
+            "" | "all" => (true, true),
+            "skills.sh" | "skills_sh" | "skillssh" => (true, false),
+            "clawhub" => (false, true),
+            other => {
+                return Err(SkillError::InvalidSpec(format!(
+                    "不支持的市场筛选值 {other:?}（仅支持 all / skills.sh / clawhub）"
+                )));
+            }
+        };
+
+        let mut warnings: Vec<String> = Vec::new();
+        if want_skills_sh && !enable_skills_sh {
+            want_skills_sh = false;
+            warnings.push("skills.sh discovery is disabled in settings".to_owned());
+        }
+        if want_clawhub && !enable_clawhub {
+            want_clawhub = false;
+            warnings.push("clawhub discovery is disabled in settings".to_owned());
+        }
+        if !want_skills_sh && !want_clawhub {
+            return Ok(SkillSearchResponse {
+                query: q,
+                enabled: true,
+                items: Vec::new(),
+                warnings,
+            });
+        }
+
+        let cache_key = format!(
+            "{}|{want_skills_sh}|{want_clawhub}|{eff_limit}",
+            q.to_ascii_lowercase()
+        );
+        if let Ok(guard) = self.search_cache.read() {
+            if let Some(hit) = guard.get(&cache_key) {
+                if Instant::now() < hit.expires_at {
+                    return Ok(hit.response.clone());
+                }
+            }
+        }
+
+        let allow_priv = self.config.allow_private_net_for_markets;
+        let skills_sh_fut = async {
+            if !want_skills_sh {
+                return Ok(Vec::new());
+            }
+            query_skills_sh_market(&self.config.skills_sh_search_url, &q, eff_limit, allow_priv)
+                .await
+        };
+        let clawhub_fut = async {
+            if !want_clawhub {
+                return Ok(Vec::new());
+            }
+            query_clawhub_market(&self.config.clawhub_search_url, &q, eff_limit, allow_priv).await
+        };
+
+        let (skills_sh_res, clawhub_res) = tokio::join!(skills_sh_fut, clawhub_fut);
+        let mut all_hits: Vec<SkillSearchResult> = Vec::new();
+        match skills_sh_res {
+            Ok(items) => all_hits.extend(items),
+            Err(err) => warnings.push(format!("skills.sh search failed: {err}")),
+        }
+        match clawhub_res {
+            Ok(items) => all_hits.extend(items),
+            Err(err) => warnings.push(format!("clawhub search failed: {err}")),
+        }
+
+        let mut deduped = merge_and_rank_search_results(all_hits, eff_limit);
+        enrich_skills_sh_descriptions(
+            &self.config.skills_sh_search_url,
+            allow_priv,
+            Arc::clone(&self.desc_cache),
+            &mut deduped,
+        )
+        .await;
+
+        warnings.sort();
+        let resp = SkillSearchResponse {
+            query: q,
+            enabled: true,
+            items: deduped,
+            warnings,
+        };
+        if resp.warnings.is_empty() {
+            if let Ok(mut guard) = self.search_cache.write() {
+                prune_if_full(&mut guard, SEARCH_CACHE_MAX_ENTRIES, |e| e.expires_at);
+                guard.insert(
+                    cache_key,
+                    SearchCacheEntry {
+                        response: resp.clone(),
+                        expires_at: Instant::now() + SEARCH_CACHE_TTL,
+                    },
+                );
+            }
+        }
+        Ok(resp)
     }
 }
 
@@ -497,17 +632,17 @@ impl SkillSourceResolver for DefaultSkillSourceResolver {
         &'a self,
         req: &'a SkillFetchRequest,
     ) -> BoxFuture<'a, Result<SkillFetchPreviewResponse, SkillError>> {
-        Box::pin(async move { self.fetch_preview_inner(req).await })
+        Box::pin(async move { self.fetch_preview_inner(req).await.map(|(p, _)| p) })
     }
 }
 
-/// 对已落盘的技能目录执行 `SKILL.md` 解析、静态安全审计与确定性打包预检。
-pub fn preview_directory(
+/// 对已落盘的技能目录执行 `SKILL.md` 解析、静态安全审计与确定性打包预检（同时返回 `.tar.gz` 字节）。
+pub fn preview_directory_with_bytes(
     skill_dir: &Path,
     origin: SkillOrigin,
     opts: &BundleOptions,
     slug_hints: &[&str],
-) -> Result<SkillFetchPreviewResponse, SkillError> {
+) -> Result<(SkillFetchPreviewResponse, Vec<u8>), SkillError> {
     let Some(md_path) = find_skill_md_in_dir(skill_dir) else {
         return Err(SkillError::NotFound(format!(
             "技能目录缺少 SKILL.md: {}",
@@ -520,7 +655,7 @@ pub fn preview_directory(
     warnings.extend(validate_frontmatter(&parsed.frontmatter, &suggested_slug));
 
     let audit = audit_dir(skill_dir)?;
-    let (_bytes, bundle) = pack_tar_gz_bytes(skill_dir, opts)?;
+    let (bytes, bundle) = pack_tar_gz_bytes(skill_dir, opts)?;
     let (md_body, truncated) = truncate_utf8_bytes(&parsed.body, SKILL_READ_FILE_MAX_BYTES);
 
     let name = if parsed.frontmatter.name.trim().is_empty() {
@@ -529,36 +664,50 @@ pub fn preview_directory(
         parsed.frontmatter.name.trim().to_owned()
     };
 
-    Ok(SkillFetchPreviewResponse {
-        ok: true,
-        suggested_slug,
-        name,
-        description: (!parsed.frontmatter.description.is_empty())
-            .then_some(parsed.frontmatter.description),
-        license: (!parsed.frontmatter.license.is_empty()).then_some(parsed.frontmatter.license),
-        compatibility: (!parsed.frontmatter.compatibility.is_empty())
-            .then_some(parsed.frontmatter.compatibility),
-        allowed_tools: parsed.frontmatter.allowed_tools,
-        metadata: parsed.frontmatter.metadata,
-        extensions: parsed.frontmatter.extensions,
-        markdown_body: (!md_body.is_empty()).then_some(md_body),
-        truncated,
-        origin,
-        bundle,
-        audit,
-        warnings,
-        available_paths: Vec::new(),
-        error: None,
-    })
+    Ok((
+        SkillFetchPreviewResponse {
+            ok: true,
+            suggested_slug,
+            name,
+            description: (!parsed.frontmatter.description.is_empty())
+                .then_some(parsed.frontmatter.description),
+            license: (!parsed.frontmatter.license.is_empty())
+                .then_some(parsed.frontmatter.license),
+            compatibility: (!parsed.frontmatter.compatibility.is_empty())
+                .then_some(parsed.frontmatter.compatibility),
+            allowed_tools: parsed.frontmatter.allowed_tools,
+            metadata: parsed.frontmatter.metadata,
+            extensions: parsed.frontmatter.extensions,
+            markdown_body: (!md_body.is_empty()).then_some(md_body),
+            truncated,
+            origin,
+            bundle,
+            audit,
+            warnings,
+            available_paths: Vec::new(),
+            error: None,
+        },
+        bytes,
+    ))
 }
 
-/// 对内存中的 `.tar.gz` 或 `.zip` 归档执行安全解包、`SKILL.md` 解析、静态安全审计与重打包预检。
-pub fn preview_archive_bytes(
-    raw: &[u8],
+/// 对已落盘的技能目录执行 `SKILL.md` 解析、静态安全审计与确定性打包预检。
+pub fn preview_directory(
+    skill_dir: &Path,
     origin: SkillOrigin,
     opts: &BundleOptions,
     slug_hints: &[&str],
 ) -> Result<SkillFetchPreviewResponse, SkillError> {
+    preview_directory_with_bytes(skill_dir, origin, opts, slug_hints).map(|(p, _)| p)
+}
+
+/// 对内存中的 `.tar.gz` 或 `.zip` 归档执行安全解包、`SKILL.md` 解析、静态安全审计与重打包预检（返回规范 `.tar.gz` 字节）。
+pub fn preview_archive_bytes_with_bytes(
+    raw: &[u8],
+    origin: SkillOrigin,
+    opts: &BundleOptions,
+    slug_hints: &[&str],
+) -> Result<(SkillFetchPreviewResponse, Vec<u8>), SkillError> {
     let tmp = tempfile::tempdir()?;
     let mut unpack_opts = opts.clone();
     unpack_opts.strip_single_root_dir = false;
@@ -574,7 +723,231 @@ pub fn preview_archive_bytes(
         all_hints.push(w.as_str());
     }
     all_hints.extend_from_slice(slug_hints);
-    preview_directory(&skill_dir, origin, opts, &all_hints)
+    preview_directory_with_bytes(&skill_dir, origin, opts, &all_hints)
+}
+
+/// 对内存中的 `.tar.gz` 或 `.zip` 归档执行安全解包、`SKILL.md` 解析、静态安全审计与重打包预检。
+pub fn preview_archive_bytes(
+    raw: &[u8],
+    origin: SkillOrigin,
+    opts: &BundleOptions,
+    slug_hints: &[&str],
+) -> Result<SkillFetchPreviewResponse, SkillError> {
+    preview_archive_bytes_with_bytes(raw, origin, opts, slug_hints).map(|(p, _)| p)
+}
+
+/// 对单条受管技能执行安全的上游提交探测（`git ls-remote`，带 SSRF 校验与 15s 超时）。
+pub async fn check_remote_skill_update(
+    rec: &SkillRecord,
+    auth_type: SkillSourceAuthType,
+    auth_token: Option<&str>,
+    allow_private_net: bool,
+) -> SkillUpdateCheckItem {
+    let current_commit = rec
+        .origin
+        .commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let current_tree = rec
+        .tree_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let repo_url = rec
+        .origin
+        .repo_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            match (
+                rec.origin.owner.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                rec.origin.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(o), Some(r)) => Some(format!("https://github.com/{o}/{r}.git")),
+                _ => None,
+            }
+        });
+
+    let Some(url) = repo_url else {
+        return SkillUpdateCheckItem {
+            skill_id: rec.id.clone(),
+            skill_slug: rec.slug.clone(),
+            current_commit,
+            latest_commit: None,
+            current_tree_hash: current_tree,
+            latest_tree_hash: None,
+            update_available: false,
+            error: None,
+        };
+    };
+
+    if is_archive_filename(&url)
+        || rec.origin.market_name.as_deref() == Some(MARKET_CLAWHUB)
+        || matches!(
+            rec.origin.kind,
+            SkillSourceKind::Local | SkillSourceKind::ScanImport | SkillSourceKind::Archive
+        )
+    {
+        return SkillUpdateCheckItem {
+            skill_id: rec.id.clone(),
+            skill_slug: rec.slug.clone(),
+            current_commit,
+            latest_commit: None,
+            current_tree_hash: current_tree,
+            latest_tree_hash: None,
+            update_available: false,
+            error: None,
+        };
+    }
+
+    let is_ssh = !url.starts_with("http://") && !url.starts_with("https://");
+    if !is_ssh {
+        if let Err(err) = validate_remote_fetch_url_with_dns(&url, allow_private_net).await {
+            return SkillUpdateCheckItem {
+                skill_id: rec.id.clone(),
+                skill_slug: rec.slug.clone(),
+                current_commit,
+                latest_commit: None,
+                current_tree_hash: current_tree,
+                latest_tree_hash: None,
+                update_available: false,
+                error: Some(err.to_string()),
+            };
+        }
+    }
+
+    let git_ref = rec
+        .origin
+        .git_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(rf) = git_ref {
+        if let Err(err) = validate_safe_git_ref(rf) {
+            return SkillUpdateCheckItem {
+                skill_id: rec.id.clone(),
+                skill_slug: rec.slug.clone(),
+                current_commit,
+                latest_commit: None,
+                current_tree_hash: current_tree,
+                latest_tree_hash: None,
+                update_available: false,
+                error: Some(err.to_string()),
+            };
+        }
+    }
+
+    match safe_git_ls_remote_head(&url, git_ref, auth_type, auth_token).await {
+        Ok(latest_sha) => {
+            let update_available = match (&current_commit, latest_sha.as_deref()) {
+                (Some(cur), Some(lat)) => !cur.eq_ignore_ascii_case(lat),
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            SkillUpdateCheckItem {
+                skill_id: rec.id.clone(),
+                skill_slug: rec.slug.clone(),
+                current_commit,
+                latest_commit: latest_sha,
+                current_tree_hash: current_tree,
+                latest_tree_hash: None,
+                update_available,
+                error: None,
+            }
+        }
+        Err(err) => SkillUpdateCheckItem {
+            skill_id: rec.id.clone(),
+            skill_slug: rec.slug.clone(),
+            current_commit,
+            latest_commit: None,
+            current_tree_hash: current_tree,
+            latest_tree_hash: None,
+            update_available: false,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
+async fn safe_git_ls_remote_head(
+    repo_url: &str,
+    git_ref: Option<&str>,
+    auth_type: SkillSourceAuthType,
+    auth_token: Option<&str>,
+) -> Result<Option<String>, SkillError> {
+    let dev_null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let extra_auth_hdr = auth_token
+        .and_then(|t| format_http_auth_value(auth_type, t))
+        .map(|v| format!("Authorization: {v}"));
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-c")
+        .arg(format!("core.hooksPath={dev_null}"))
+        .arg("-c")
+        .arg("protocol.file.allow=never")
+        .arg("-c")
+        .arg("protocol.ext.allow=never")
+        .arg("ls-remote")
+        .arg("--")
+        .arg(repo_url);
+    if let Some(rf) = git_ref.filter(|s| !s.is_empty()) {
+        cmd.arg(rf);
+    } else {
+        cmd.arg("HEAD");
+    }
+
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", dev_null)
+        .env("GIT_ALLOW_PROTOCOL", "http:https:ssh");
+    if let Some(ref hdr) = extra_auth_hdr {
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env("GIT_CONFIG_VALUE_0", hdr);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| SkillError::InvalidSpec("git ls-remote 超时".to_owned()))??;
+    if !output.status.success() {
+        let msg = String::from_utf8_lossy(&output.stderr);
+        let (short_msg, _) = truncate_utf8_bytes(msg.trim(), 300);
+        return Err(SkillError::InvalidSpec(format!(
+            "git ls-remote 失败: {short_msg}"
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut first_sha: Option<String> = None;
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(sha) = parts.next() else {
+            continue;
+        };
+        if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let ref_name = parts.next().unwrap_or("");
+        if let Some(want) = git_ref {
+            if ref_name == want
+                || ref_name == format!("refs/heads/{want}")
+                || ref_name == format!("refs/tags/{want}")
+            {
+                return Ok(Some(sha.to_owned()));
+            }
+        } else if ref_name == "HEAD" {
+            return Ok(Some(sha.to_owned()));
+        }
+        if first_sha.is_none() {
+            first_sha = Some(sha.to_owned());
+        }
+    }
+    Ok(first_sha)
 }
 
 pub fn bundle_options_from_settings(settings: &SkillSettings) -> BundleOptions {

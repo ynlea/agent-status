@@ -177,6 +177,10 @@ pub async fn usage_trends(
 #[derive(Debug, Default, Deserialize)]
 pub struct UsageHeatmapQueryParams {
     #[serde(default)]
+    pub from_ms: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
     pub end_ms: Option<String>,
     #[serde(default)]
     pub to_ms: Option<String>,
@@ -194,20 +198,31 @@ pub struct UsageHeatmapQueryParams {
     pub tz_offset_min: Option<i32>,
 }
 
-/// `GET /api/v2/usage/heatmap` 24 周活动热力图。
+/// `GET /api/v2/usage/heatmap` 24 周活动热力图（同时支持 `from_ms` + `to_ms` 区间换算周数）。
 pub async fn usage_heatmap(
     State(state): State<Arc<AppState>>,
     ApiQuery(raw): ApiQuery<UsageHeatmapQueryParams>,
 ) -> Result<Json<UsageHeatmapResponse>, ApiError> {
+    let from_ms = parse_query_timestamp_ms(raw.from_ms.as_deref().or(raw.from.as_deref()))?;
     let end_ms = parse_query_timestamp_ms(
         raw.end_ms
             .as_deref()
             .or(raw.to_ms.as_deref())
             .or(raw.to.as_deref()),
     )?;
+    let derived_weeks = raw.weeks.or_else(|| {
+        let f = from_ms?;
+        let e = end_ms.unwrap_or_else(now_timestamp_ms);
+        if f <= 0 || e <= f {
+            return None;
+        }
+        let span_days = (e.saturating_sub(f) + 86_400_000 - 1) / 86_400_000;
+        let w = usize::try_from((span_days + 6) / 7).ok()?;
+        Some(w.clamp(1, 52))
+    });
     let query = UsageHeatmapQuery {
         end_ms,
-        weeks: raw.weeks,
+        weeks: derived_weeks,
         machine_id: raw.machine_id.filter(|s| !s.trim().is_empty()),
         agent: raw.agent.filter(|s| !s.trim().is_empty()),
         model: raw.model.filter(|s| !s.trim().is_empty()),
@@ -236,14 +251,18 @@ pub struct UsageRhythmQueryParams {
     pub tz_offset_min: Option<i32>,
 }
 
-/// `GET /api/v2/usage/rhythm` 7x24 作息节律矩阵。
+/// `GET /api/v2/usage/rhythm` 7x24 作息节律矩阵（未指定范围时走存储层默认近 14 天）。
 pub async fn usage_rhythm(
     State(state): State<Arc<AppState>>,
     ApiQuery(raw): ApiQuery<UsageRhythmQueryParams>,
 ) -> Result<Json<UsageRhythmResponse>, ApiError> {
     let from = parse_query_timestamp_ms(raw.from_ms.as_deref().or(raw.from.as_deref()))?;
     let to = parse_query_timestamp_ms(raw.to_ms.as_deref().or(raw.to.as_deref()))?;
-    let (from_ms, to_ms) = default_range(from, to);
+    let (from_ms, to_ms) = match (from, to) {
+        (None, None) => (0, 0),
+        (Some(f), Some(t)) if f > t => (t, f),
+        (f, t) => (f.unwrap_or(0), t.unwrap_or(0)),
+    };
     let query = UsageRhythmQuery {
         from_ms,
         to_ms,
@@ -340,14 +359,18 @@ pub struct UsageInsightQueryParams {
     pub tz_offset_min: Option<i32>,
 }
 
-/// `GET /api/v2/usage/insight` 7 类对象下钻洞察分析。
+/// `GET /api/v2/usage/insight` 7 类对象下钻洞察分析（未指定时间窗时交由存储层按类型推导默认窗口）。
 pub async fn usage_insight(
     State(state): State<Arc<AppState>>,
     ApiQuery(raw): ApiQuery<UsageInsightQueryParams>,
 ) -> Result<Json<UsageInsightResponse>, ApiError> {
     let from = parse_query_timestamp_ms(raw.from_ms.as_deref().or(raw.from.as_deref()))?;
     let to = parse_query_timestamp_ms(raw.to_ms.as_deref().or(raw.to.as_deref()))?;
-    let (from_ms, to_ms) = default_range(from, to);
+    let (from_ms, to_ms) = match (from, to) {
+        (None, None) => (0, 0),
+        (Some(f), Some(t)) if f > t => (t, f),
+        (f, t) => (f.unwrap_or(0), t.unwrap_or(0)),
+    };
     let prev_from_ms = parse_query_timestamp_ms(raw.prev_from_ms.as_deref())?;
     let prev_to_ms = parse_query_timestamp_ms(raw.prev_to_ms.as_deref())?;
 

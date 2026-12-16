@@ -266,11 +266,55 @@ mod platform {
 #[cfg(all(unix, not(target_os = "linux")))]
 mod platform {
     use std::net::SocketAddr;
+    use std::process::Command;
 
     pub(super) fn resolve_loopback_peer_pid(
-        _remote: SocketAddr,
-        _gateway_port: u16,
+        remote: SocketAddr,
+        gateway_port: u16,
     ) -> Option<u32> {
+        let client_port = remote.port();
+        let self_pid = std::process::id();
+        let out = Command::new("lsof")
+            .args([
+                "-nP",
+                "-iTCP",
+                "-sTCP:ESTABLISHED",
+                "-F",
+                "pn",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut cur_pid: Option<u32> = None;
+        let client_suffix = format!(":{client_port}->");
+        let gw_suffix = if gateway_port > 0 {
+            format!(":{gateway_port}")
+        } else {
+            String::new()
+        };
+
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix('p') {
+                cur_pid = rest.trim().parse::<u32>().ok();
+            } else if let Some(name) = line.strip_prefix('n') {
+                let Some(pid) = cur_pid else {
+                    continue;
+                };
+                if pid <= 1 || pid == self_pid {
+                    continue;
+                }
+                let is_loopback_conn = name.contains("127.0.0.1") || name.contains("[::1]");
+                if is_loopback_conn
+                    && name.contains(&client_suffix)
+                    && (gw_suffix.is_empty() || name.ends_with(&gw_suffix))
+                {
+                    return Some(pid);
+                }
+            }
+        }
         None
     }
 }

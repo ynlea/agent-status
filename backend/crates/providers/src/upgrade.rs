@@ -1,12 +1,14 @@
 //! 采集端自更新事务校验、原子备份回滚与防崩溃循环退出码 `43` 守卫（`ManagedUpgradeGuard`）。
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use core_types::common::{now_timestamp_ms, TimestampMs};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sys::fs_atomic::write_atomic_mode;
 use sys::relaunch::{
     ENV_UPGRADE_VERIFY_TIMEOUT_SEC, EXIT_CODE_ROLLBACK_RESTART, UPGRADE_STARTUP_MAX_BOOTS,
@@ -16,6 +18,190 @@ use url::Url;
 use crate::ProviderError;
 
 const LEGACY_ENV_UPGRADE_VERIFY_TIMEOUT_SEC: &str = "AGENT_STATUS_UPGRADE_VERIFY_TIMEOUT_SEC";
+pub const MAX_SELF_UPDATE_BYTES: u64 = 128 * 1024 * 1024;
+const DEFAULT_GH_PROXIES: [&str; 2] = ["https://ghfast.top/", "https://gh-proxy.com/"];
+
+/// 判断字符串是否为合法 64 位小写或大写十六进制 SHA-256 摘要。
+pub fn is_valid_sha256_hex(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 流式计算指定文件的 SHA-256 十六进制摘要（小写）。
+pub fn sha256_file_hex(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        if let Some(slice) = buf.get(..n) {
+            hasher.update(slice);
+        }
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+/// 将 `std::env::consts::ARCH` 映射为发布产物使用的统一架构名称。
+pub fn release_arch_name() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+/// 解析自更新下载地址：支持缺省（自动拼接服务端 `/api/v2/releases/download`）、服务端相对路径 `/api/...` 与外部 `https://` 地址。
+pub fn resolve_self_update_url(
+    server_url: &str,
+    target_version: Option<&str>,
+    download_url: Option<&str>,
+) -> Result<(String, DownloadUrlKind), ProviderError> {
+    let base = server_url.trim().trim_end_matches('/');
+    let raw_dl = download_url.map(str::trim).unwrap_or("");
+    let full_url = if raw_dl.is_empty() {
+        if base.is_empty() {
+            return Err(ProviderError::Config(String::from(
+                "server_url 未配置且缺少 download_url",
+            )));
+        }
+        let ver = target_version
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("latest");
+        let os = std::env::consts::OS;
+        let arch = release_arch_name();
+        let mut parsed_base = Url::parse(base)
+            .map_err(|err| ProviderError::Config(format!("无效的 server_url: {err}")))?;
+        let base_path = parsed_base.path().trim_end_matches('/').to_owned();
+        parsed_base.set_path(&format!("{base_path}/api/v2/releases/download"));
+        parsed_base
+            .query_pairs_mut()
+            .append_pair("version", ver)
+            .append_pair("os", os)
+            .append_pair("arch", arch)
+            .append_pair("proxy", "1");
+        parsed_base.to_string()
+    } else if raw_dl.starts_with("//") {
+        return Err(ProviderError::Config(String::from(
+            "download_url 不允许使用 protocol-relative 地址",
+        )));
+    } else if raw_dl.starts_with('/') {
+        if base.is_empty() {
+            return Err(ProviderError::Config(String::from(
+                "server_url 未配置，无法解析相对 download_url",
+            )));
+        }
+        format!("{base}{raw_dl}")
+    } else {
+        raw_dl.to_owned()
+    };
+
+    let kind = validate_upgrade_download_url(base, &full_url)?;
+    Ok((full_url, kind))
+}
+
+/// 为外部 GitHub Releases 资产构建直连 + 公共加速源候选列表。
+pub fn build_external_download_candidates(target_url: &str) -> Vec<(String, String)> {
+    let is_github = target_url.starts_with("https://github.com/");
+    let first_label = if is_github {
+        String::from("GitHub 直连")
+    } else {
+        String::from("外部直连")
+    };
+    let mut out = vec![(first_label, target_url.to_owned())];
+    if !is_github {
+        return out;
+    }
+
+    let raw_list: Vec<String> = if let Ok(env_val) = std::env::var("QINGYA_GH_PROXY")
+        .or_else(|_| std::env::var("AGENT_STATUS_GH_PROXY"))
+    {
+        let trimmed = env_val.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "" | "off" | "none" | "direct" | "0" | "false"
+        ) {
+            return out;
+        }
+        trimmed.split(',').map(|s| s.trim().to_owned()).collect()
+    } else {
+        DEFAULT_GH_PROXIES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    for item in raw_list {
+        let mut px = item.trim().to_owned();
+        if px.is_empty() {
+            continue;
+        }
+        let Ok(u) = Url::parse(&px) else {
+            continue;
+        };
+        if !u.scheme().eq_ignore_ascii_case("https")
+            || !u.username().is_empty()
+            || u.password().is_some()
+        {
+            continue;
+        }
+        if !px.ends_with('/') {
+            px.push('/');
+        }
+        if !seen.insert(px.clone()) {
+            continue;
+        }
+        let label = u
+            .host_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| String::from("加速源"));
+        out.push((label, format!("{px}{target_url}")));
+    }
+    out
+}
+
+/// 将已通过自检的暂存二进制 `new_path` 原子替换至 `exe_path`，原文件保留为 `.bak` 并在激活失败时自动回滚。
+pub fn replace_binary_with_rollback(exe_path: &Path, new_path: &Path) -> Result<(), ProviderError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(new_path, fs::Permissions::from_mode(0o755)).map_err(|source| {
+            ProviderError::Io {
+                path: new_path.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+
+    let bak_path = PathBuf::from(format!("{}.bak", exe_path.display()));
+    if bak_path.exists() {
+        if let Err(_err) = fs::remove_file(&bak_path) {
+            // 旧备份清理失败继续尝试覆盖重命名
+        }
+    }
+
+    let had_old = exe_path.exists();
+    if had_old {
+        fs::rename(exe_path, &bak_path).map_err(|source| ProviderError::Io {
+            path: exe_path.to_path_buf(),
+            source,
+        })?;
+    }
+    if let Err(source) = fs::rename(new_path, exe_path) {
+        if had_old {
+            if let Err(_restore_err) = fs::rename(&bak_path, exe_path) {}
+        }
+        return Err(ProviderError::Io {
+            path: new_path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
 
 /// 位于 `<exe>.upgrade.json` 的自更新事务状态标记。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,11 +437,13 @@ pub fn cleanup_upgrade_artifacts_async(exe_path: PathBuf) {
     });
 }
 
-/// `ManagedUpgradeGuard` 在启动检查或健康观察超时后给出的明确处置指令。
+/// `ManagedUpgradeGuard` 在启动检查、自更新完成或健康观察超时后给出的明确处置指令。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpgradeGuardDecision {
     /// 无需特殊回滚，继续正常启动运行。
     Continue,
+    /// 自更新已完成落盘替换并安排重启，应以指定退出码退出（托管模式 0/42，独立模式已拉起新进程后 0）。
+    ExitSelfUpdateRestart(i32),
     /// 已将旧版二进制原子还原，应立即以退出码 `43` 退出通知守护进程快速拉起旧版。
     ExitRollbackRestart(i32),
     /// 回滚尝试失败：严禁退出码 43 避免死循环，保持当前进程运行并上报失败状态。
@@ -335,6 +523,25 @@ impl ManagedUpgradeGuard {
         self.perform_rollback_locked(marker, reason)
     }
 
+    /// 预览当前持有的升级/回滚标记（不提前删除磁盘文件，供先补报结果再清理）。
+    pub fn peek_pending_marker(&self) -> Option<UpgradeMarker> {
+        if !self.enabled {
+            return None;
+        }
+        self.inner.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 首次健康心跳上报与可选回滚补报全部完成后调用：移除内存与磁盘标记并异步清理 `.bak`/`.new`/`.broken`。
+    pub fn finalize_first_healthy_report(&self) {
+        if !self.enabled {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            let _ = g.take();
+        }
+        cleanup_upgrade_artifacts_async(self.exe_path.clone());
+    }
+
     /// 首次健康心跳上报成功后调用：返回待补报的回滚标记（若有）并清理全部升级产物。
     pub fn on_first_healthy_report(&self) -> Option<UpgradeMarker> {
         if !self.enabled {
@@ -380,8 +587,10 @@ mod tests {
     use sys::relaunch::EXIT_CODE_ROLLBACK_RESTART;
 
     use super::{
-        load_upgrade_marker, save_upgrade_marker, validate_upgrade_download_url, DownloadUrlKind,
-        ManagedUpgradeGuard, UpgradeGuardDecision, UpgradeMarker,
+        is_valid_sha256_hex, load_upgrade_marker, replace_binary_with_rollback,
+        resolve_self_update_url, save_upgrade_marker, sha256_file_hex,
+        validate_upgrade_download_url, DownloadUrlKind, ManagedUpgradeGuard, UpgradeGuardDecision,
+        UpgradeMarker,
     };
 
     #[test]
@@ -450,6 +659,75 @@ mod tests {
         // 回滚后再次启动绝不再触发 43 循环。
         let guard_after = ManagedUpgradeGuard::new(exe.clone(), true);
         assert_eq!(guard_after.on_startup(), UpgradeGuardDecision::Continue);
+        Ok(())
+    }
+
+    #[test]
+    fn self_update_url_resolution_atomic_swap_and_peek_finalize(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (default_url, default_kind) =
+            resolve_self_update_url("https://status.example.com/sub", Some("v2.1.0"), None)?;
+        assert_eq!(default_kind, DownloadUrlKind::TrustedServer);
+        assert!(default_url.starts_with("https://status.example.com/sub/api/v2/releases/download?"));
+        assert!(default_url.contains("version=v2.1.0"));
+        assert!(default_url.contains("proxy=1"));
+
+        let (rel_url, rel_kind) = resolve_self_update_url(
+            "https://status.example.com",
+            None,
+            Some("/api/v2/releases/download?version=v2.1.0&os=linux&arch=amd64"),
+        )?;
+        assert_eq!(rel_kind, DownloadUrlKind::TrustedServer);
+        assert_eq!(
+            rel_url,
+            "https://status.example.com/api/v2/releases/download?version=v2.1.0&os=linux&arch=amd64"
+        );
+        assert!(resolve_self_update_url(
+            "https://status.example.com",
+            None,
+            Some("//evil.example.com/qingya")
+        )
+        .is_err());
+
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("qingya");
+        let staged = dir.path().join("qingya.new");
+        let bak = dir.path().join("qingya.bak");
+        fs::write(&exe, b"old-bin-v1")?;
+        fs::write(&staged, b"new-bin-v2")?;
+        replace_binary_with_rollback(&exe, &staged)?;
+        assert_eq!(fs::read(&exe)?, b"new-bin-v2");
+        assert_eq!(fs::read(&bak)?, b"old-bin-v1");
+        let sha = sha256_file_hex(&exe).ok_or("missing sha256")?;
+        assert!(is_valid_sha256_hex(&sha));
+
+        save_upgrade_marker(
+            &exe,
+            &UpgradeMarker {
+                command_id: String::from("cmd-rb"),
+                machine_id: String::from("m1"),
+                from_version: String::from("2.0.0"),
+                to_version: String::from("2.1.0"),
+                from_sha256: None,
+                to_sha256: Some(sha),
+                backup_path: bak.display().to_string(),
+                started_at_ms: 1_765_700_000_000,
+                boot_count: 1,
+                rolled_back: true,
+                rollback_failed: false,
+                rollback_err: None,
+            },
+        )?;
+        let guard = ManagedUpgradeGuard::new(exe.clone(), true);
+        assert_eq!(guard.on_startup(), UpgradeGuardDecision::Continue);
+        // peek 在上报完成前保留标记，finalize 后清理。
+        let peeked = guard.peek_pending_marker().ok_or("expected peeked marker")?;
+        assert!(peeked.rolled_back);
+        assert_eq!(peeked.command_id, "cmd-rb");
+        assert!(load_upgrade_marker(&exe)?.is_some());
+        guard.finalize_first_healthy_report();
+        assert!(guard.peek_pending_marker().is_none());
+        assert!(load_upgrade_marker(&exe)?.is_none());
         Ok(())
     }
 }

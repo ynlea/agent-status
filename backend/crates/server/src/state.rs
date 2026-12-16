@@ -8,14 +8,14 @@ use core_types::common::{now_timestamp_ms, TimestampMs};
 use core_types::skill::{
     SkillAuditSummary, SkillBundleMeta, SkillCheckUpdatesRequest, SkillCheckUpdatesResponse,
     SkillFetchPreviewResponse, SkillFetchRequest, SkillOrigin, SkillSearchResponse, SkillSettings,
-    SkillSourceAuthType, SkillSourceKind,
+    SkillSource, SkillSourceAuthType, SkillSourceKind, SkillUpdateCheckItem,
 };
 use core_types::ws::WsEvent;
 use foldhash::HashMap;
 use skills::{
-    pack_tar_gz_bytes, preview_directory, resolve_unpacked_skill_root, unpack_archive_bytes,
-    BundleOptions, DefaultSecurityAuditor, DefaultSkillSourceResolver, MarketResolverConfig,
-    SkillSourceResolver, StaticSecurityAuditor,
+    check_remote_skill_update, pack_tar_gz_bytes, preview_directory, resolve_unpacked_skill_root,
+    unpack_archive_bytes, BundleOptions, DefaultSecurityAuditor, DefaultSkillSourceResolver,
+    MarketResolverConfig, StaticSecurityAuditor,
 };
 use store::QingyaStore;
 
@@ -55,6 +55,10 @@ pub trait SkillBundleAuditorHook: Send + Sync {
     ) -> Result<SkillBundleInspection, String>;
 }
 
+pub type SkillFetchPreviewResult = (SkillFetchPreviewResponse, Option<Vec<u8>>);
+pub type SkillDiscoveryFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
+
 /// 技能发现、拉取预览与更新检查的可选异步扩展回调（由上层 `bins/qingya` 注入 `skills` crate 实现）。
 pub trait SkillDiscoveryHook: Send + Sync {
     fn search_markets(
@@ -64,28 +68,20 @@ pub trait SkillDiscoveryHook: Send + Sync {
         limit: usize,
         enable_skills_sh: bool,
         enable_clawhub: bool,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<SkillSearchResponse, String>> + Send + '_>,
-    >;
+    ) -> SkillDiscoveryFuture<'_, SkillSearchResponse>;
 
     fn fetch_preview(
         &self,
         req: SkillFetchRequest,
+        settings: SkillSettings,
+        source: Option<SkillSource>,
         source_token: Option<String>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<SkillFetchPreviewResponse, String>> + Send + '_,
-        >,
-    >;
+    ) -> SkillDiscoveryFuture<'_, SkillFetchPreviewResult>;
 
     fn check_updates(
         &self,
         req: SkillCheckUpdatesRequest,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<SkillCheckUpdatesResponse, String>> + Send + '_,
-        >,
-    >;
+    ) -> SkillDiscoveryFuture<'_, SkillCheckUpdatesResponse>;
 }
 
 /// 针对匿名 `/api/v2/pairing/exchange` 接口的按来源地址滑动窗口限流器，防暴力枚举一次性令牌。
@@ -242,7 +238,19 @@ impl SkillBundleAuditorHook for DefaultAuditorAdapter {
     }
 }
 
-struct DefaultDiscoveryAdapter;
+struct DefaultDiscoveryAdapter {
+    store: Arc<dyn QingyaStore>,
+    market_resolver: DefaultSkillSourceResolver,
+}
+
+impl DefaultDiscoveryAdapter {
+    fn new(store: Arc<dyn QingyaStore>) -> Self {
+        Self {
+            store,
+            market_resolver: DefaultSkillSourceResolver::new(MarketResolverConfig::default()),
+        }
+    }
+}
 
 impl SkillDiscoveryHook for DefaultDiscoveryAdapter {
     fn search_markets(
@@ -252,24 +260,18 @@ impl SkillDiscoveryHook for DefaultDiscoveryAdapter {
         limit: usize,
         enable_skills_sh: bool,
         enable_clawhub: bool,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<SkillSearchResponse, String>> + Send + '_>,
-    > {
+    ) -> SkillDiscoveryFuture<'_, SkillSearchResponse> {
         let q = query.to_owned();
         let src = source.map(str::to_owned);
         Box::pin(async move {
-            let cfg = MarketResolverConfig {
-                settings: SkillSettings {
-                    enable_public_markets: true,
+            self.market_resolver
+                .search_markets_with_settings(
+                    &q,
+                    src.as_deref(),
+                    limit,
                     enable_skills_sh,
                     enable_clawhub,
-                    ..SkillSettings::default()
-                },
-                ..MarketResolverConfig::default()
-            };
-            let resolver = DefaultSkillSourceResolver::new(cfg);
-            resolver
-                .search_markets_with_limit(&q, src.as_deref(), limit)
+                )
                 .await
                 .map_err(|err| err.to_string())
         })
@@ -277,42 +279,163 @@ impl SkillDiscoveryHook for DefaultDiscoveryAdapter {
 
     fn fetch_preview(
         &self,
-        req: SkillFetchRequest,
+        mut req: SkillFetchRequest,
+        settings: SkillSettings,
+        source: Option<SkillSource>,
         source_token: Option<String>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<SkillFetchPreviewResponse, String>> + Send + '_,
-        >,
-    > {
+    ) -> SkillDiscoveryFuture<'_, SkillFetchPreviewResult> {
         Box::pin(async move {
-            let mut cfg = MarketResolverConfig::default();
+            let mut cfg = MarketResolverConfig {
+                settings,
+                ..MarketResolverConfig::default()
+            };
+            if let Some(ref src) = source {
+                cfg.allow_private_net_for_fetch = src.allow_private_net;
+                if req.source_input.trim().is_empty() && !src.repo_url.trim().is_empty() {
+                    req.source_input = src.repo_url.clone();
+                }
+                if req
+                    .git_ref
+                    .as_deref()
+                    .map_or(true, |s| s.trim().is_empty())
+                {
+                    req.git_ref = src.default_branch.clone();
+                }
+                if req
+                    .subpath
+                    .as_deref()
+                    .map_or(true, |s| s.trim().is_empty())
+                {
+                    req.subpath = src.subpath.clone();
+                }
+            }
             if let Some(tok) = source_token.filter(|s| !s.trim().is_empty()) {
-                cfg.auth_type = SkillSourceAuthType::Token;
+                let auth_type = source
+                    .as_ref()
+                    .map(|s| s.auth_type)
+                    .filter(|t| *t != SkillSourceAuthType::None)
+                    .unwrap_or(SkillSourceAuthType::Token);
+                cfg.auth_type = auth_type;
                 cfg.auth_token = Some(tok);
             }
             let resolver = DefaultSkillSourceResolver::new(cfg);
-            resolver
-                .fetch_preview(&req)
+            let (mut preview, bundle_bytes) = resolver
+                .fetch_preview_with_bundle(&req)
                 .await
-                .map_err(|err| err.to_string())
+                .map_err(|err| err.to_string())?;
+            if let Some(ref src) = source {
+                if preview.origin.source_id.is_none() {
+                    preview.origin.source_id = Some(src.id.clone());
+                }
+            }
+            Ok((preview, bundle_bytes))
         })
     }
 
     fn check_updates(
         &self,
-        _req: SkillCheckUpdatesRequest,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<SkillCheckUpdatesResponse, String>> + Send + '_,
-        >,
-    > {
+        req: SkillCheckUpdatesRequest,
+    ) -> SkillDiscoveryFuture<'_, SkillCheckUpdatesResponse> {
         Box::pin(async move {
+            let now_ms = now_timestamp_ms();
+            let all_records = self
+                .store
+                .list_skill_records()
+                .map_err(|err| err.to_string())?;
+            let filter_ids: std::collections::HashSet<&str> = req
+                .skill_ids
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            let targets: Vec<_> = all_records
+                .into_iter()
+                .filter(|r| filter_ids.is_empty() || filter_ids.contains(r.id.as_str()))
+                .collect();
+
+            let sources_by_id: HashMap<String, SkillSource> = self
+                .store
+                .list_skill_sources()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| (s.id.clone(), s))
+                .collect();
+
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (idx, rec) in targets.into_iter().enumerate() {
+                let source = rec
+                    .origin
+                    .source_id
+                    .as_deref()
+                    .and_then(|sid| sources_by_id.get(sid))
+                    .cloned();
+                let (auth_type, allow_private_net) = source
+                    .as_ref()
+                    .map_or((SkillSourceAuthType::None, false), |s| {
+                        (s.auth_type, s.allow_private_net)
+                    });
+                let token = if let Some(ref sid) = rec.origin.source_id {
+                    self.store
+                        .resolve_skill_source_token(sid, rec.origin.fetcher_machine_id.as_deref())
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                let permit_sem = Arc::clone(&sem);
+                join_set.spawn(async move {
+                    let _permit = permit_sem.acquire_owned().await.ok();
+                    let item = check_remote_skill_update(
+                        &rec,
+                        auth_type,
+                        token.as_deref(),
+                        allow_private_net,
+                    )
+                    .await;
+                    (idx, rec, item)
+                });
+            }
+
+            let mut ordered: Vec<(usize, core_types::skill::SkillRecord, SkillUpdateCheckItem)> =
+                Vec::new();
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(entry) = res {
+                    ordered.push(entry);
+                }
+            }
+            ordered.sort_by_key(|(idx, _, _)| *idx);
+
+            let mut items = Vec::with_capacity(ordered.len());
+            let mut updates_found = 0usize;
+            for (_, mut rec, item) in ordered {
+                if item.update_available {
+                    updates_found += 1;
+                }
+                let changed = rec.update_available != item.update_available
+                    || rec.latest_remote_commit != item.latest_commit
+                    || rec.last_checked_at_ms.is_none();
+                rec.update_available = item.update_available;
+                rec.latest_remote_commit = item.latest_commit.clone();
+                if item.latest_commit.is_some() {
+                    rec.latest_remote_ref = rec.origin.git_ref.clone();
+                }
+                rec.last_checked_at_ms = Some(now_ms);
+                if changed || item.error.is_none() {
+                    if let Err(err) = self.store.upsert_skill_record(&rec) {
+                        tracing::warn!(skill_id = %rec.id, error = %err, "持久化技能更新检查结果失败");
+                    }
+                }
+                items.push(item);
+            }
+
             Ok(SkillCheckUpdatesResponse {
                 ok: true,
-                checked_count: 0,
-                updates_found: 0,
-                items: Vec::new(),
-                checked_at_ms: now_timestamp_ms(),
+                checked_count: items.len(),
+                updates_found,
+                items,
+                checked_at_ms: now_ms,
             })
         })
     }
@@ -330,6 +453,7 @@ impl AppState {
             config.release_base_url.clone(),
             http_client.clone(),
         ));
+        let discovery = Arc::new(DefaultDiscoveryAdapter::new(Arc::clone(&store)));
         Self {
             store,
             hub: Arc::new(WsHub::new()),
@@ -338,7 +462,7 @@ impl AppState {
             http_client,
             pairing_limiter: PairingRateLimiter::new(),
             skill_auditor: Some(Arc::new(DefaultAuditorAdapter)),
-            skill_discovery: Some(Arc::new(DefaultDiscoveryAdapter)),
+            skill_discovery: Some(discovery),
             started_at_ms: now_timestamp_ms(),
         }
     }

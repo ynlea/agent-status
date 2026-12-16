@@ -14,6 +14,7 @@ use crate::{CommandStore, StoreError};
 
 pub const COMMAND_QUEUED_TIMEOUT_MS: i64 = 120_000;
 pub const COMMAND_RUNNING_TIMEOUT_MS: i64 = 60_000;
+pub const COMMAND_MAX_RUNNING_TOTAL_MS: i64 = 300_000;
 pub const COMMAND_LEASE_MS: i64 = 60_000;
 pub const SELF_UPDATE_LEASE_MS: i64 = 90_000;
 pub const SELF_UPDATE_AWAITING_ONLINE_MS: i64 = 90_000;
@@ -255,10 +256,20 @@ fn running_timed_out(cmd: &MachineCommand, now_ms: TimestampMs) -> Option<&'stat
         }
         return None;
     }
+    if let Some(lease) = cmd.lease_until_ms {
+        if lease < now_ms {
+            return Some("running timeout");
+        }
+        if cmd
+            .started_at_ms
+            .is_some_and(|st| st < now_ms.saturating_sub(COMMAND_MAX_RUNNING_TOTAL_MS))
+        {
+            return Some("running timeout");
+        }
+        return None;
+    }
     let cut = now_ms.saturating_sub(COMMAND_RUNNING_TIMEOUT_MS);
-    let started_expired = cmd.started_at_ms.is_some_and(|st| st < cut);
-    let lease_expired = cmd.lease_until_ms.is_some_and(|lu| lu < now_ms);
-    if started_expired || lease_expired {
+    if cmd.started_at_ms.is_some_and(|st| st < cut) {
         Some("running timeout")
     } else {
         None

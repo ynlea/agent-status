@@ -26,10 +26,13 @@ pub enum ReleaseDownloadResolution {
     LocalFile {
         path: PathBuf,
         filename: String,
+        version: String,
         sha256: Option<String>,
     },
     Redirect {
         url: String,
+        version: String,
+        sha256: Option<String>,
     },
 }
 
@@ -106,12 +109,16 @@ impl ReleaseProxy {
         name: Option<&str>,
         proxy: bool,
     ) -> Result<ReleaseDownloadResolution, String> {
-        let info = self.latest(false).await?;
+        let mut info = self.latest(false).await?;
         if let Some(req_ver) = version.map(str::trim).filter(|s| !s.is_empty() && *s != "latest") {
             let norm_req = req_ver.trim_start_matches('v');
             let norm_cur = info.version.trim_start_matches('v');
             if norm_req != norm_cur {
-                return Err(format!("requested release version {req_ver} not found"));
+                if self.local_mirror_dir().is_none() && self.http_mirror_base().is_none() {
+                    info = self.fetch_github_by_tag(req_ver).await?;
+                } else {
+                    return Err(format!("requested release version {req_ver} not found"));
+                }
             }
         }
 
@@ -129,6 +136,7 @@ impl ReleaseProxy {
             return Ok(ReleaseDownloadResolution::LocalFile {
                 path,
                 filename: asset.name.clone(),
+                version: info.version.clone(),
                 sha256: asset.sha256.clone(),
             });
         }
@@ -138,6 +146,7 @@ impl ReleaseProxy {
             return Ok(ReleaseDownloadResolution::LocalFile {
                 path: cached_path,
                 filename: asset.name.clone(),
+                version: info.version.clone(),
                 sha256: asset.sha256.clone(),
             });
         }
@@ -151,6 +160,8 @@ impl ReleaseProxy {
         if !proxy && self.http_mirror_base().is_none() {
             return Ok(ReleaseDownloadResolution::Redirect {
                 url: upstream_url.to_owned(),
+                version: info.version.clone(),
+                sha256: asset.sha256.clone(),
             });
         }
 
@@ -160,6 +171,7 @@ impl ReleaseProxy {
         Ok(ReleaseDownloadResolution::LocalFile {
             path: cached_path,
             filename: asset.name.clone(),
+            version: info.version,
             sha256: Some(downloaded_sha),
         })
     }
@@ -222,9 +234,41 @@ impl ReleaseProxy {
             return Err(String::from("release repository not configured"));
         }
         let url = format!("https://api.github.com/repos/{}/releases/latest", self.repo);
+        self.fetch_github_release_url(&url).await
+    }
+
+    async fn fetch_github_by_tag(&self, raw_tag: &str) -> Result<ReleaseInfoResponse, String> {
+        if self.repo.is_empty() {
+            return Err(String::from("release repository not configured"));
+        }
+        let clean = sanitize_path_segment(raw_tag)?;
+        let candidates = if clean.starts_with('v') {
+            vec![clean.clone(), clean.trim_start_matches('v').to_owned()]
+        } else {
+            vec![format!("v{clean}"), clean.clone()]
+        };
+        let mut last_err = format!("requested release version {raw_tag} not found");
+        for tag in candidates {
+            let url = format!(
+                "https://api.github.com/repos/{}/releases/tags/{tag}",
+                self.repo
+            );
+            match self.fetch_github_release_url(&url).await {
+                Ok(info) => return Ok(info),
+                Err(err) => {
+                    if !err.contains("404") {
+                        last_err = err;
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn fetch_github_release_url(&self, url: &str) -> Result<ReleaseInfoResponse, String> {
         let mut req = self
             .client
-            .get(&url)
+            .get(url)
             .timeout(RELEASE_HTTP_TIMEOUT)
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "qingya-server/2.0");
@@ -237,7 +281,7 @@ impl ReleaseProxy {
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("github releases latest: {e}"))?;
+            .map_err(|e| format!("github releases fetch: {e}"))?;
         if !resp.status().is_success() {
             return Err(format!("github releases HTTP {}", resp.status()));
         }

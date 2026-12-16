@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use core_types::mcp::{McpCatalogToolItem, McpProxyMode, McpTransport, MCP_DEFAULT_MANAGED_STOP_GRACE_SEC};
+use core_types::mcp::{
+    McpCatalogToolItem, McpProxyMode, McpServiceLogEntryDto, McpServiceLogsResult, McpTransport,
+    MCP_DEFAULT_MANAGED_STOP_GRACE_SEC,
+};
 use foldhash::{HashMap, HashMapExt};
 use futures_util::StreamExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -95,6 +98,56 @@ impl ServiceLogStore {
         let skip = ring.len().saturating_sub(cap);
         ring.iter().skip(skip).cloned().collect()
     }
+
+    pub fn clear(&self, service_id: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.remove(service_id);
+        }
+    }
+
+    pub fn get_logs_result(&self, service_id: &str, max_lines: usize) -> McpServiceLogsResult {
+        let cap = if max_lines == 0 {
+            200
+        } else {
+            max_lines.min(SERVICE_LOG_RING_CAPACITY)
+        };
+        let Ok(guard) = self.inner.lock() else {
+            return McpServiceLogsResult {
+                service_id: service_id.to_owned(),
+                entries: Vec::new(),
+                total: 0,
+                capacity: SERVICE_LOG_RING_CAPACITY,
+                truncated: false,
+            };
+        };
+        let Some(ring) = guard.get(service_id) else {
+            return McpServiceLogsResult {
+                service_id: service_id.to_owned(),
+                entries: Vec::new(),
+                total: 0,
+                capacity: SERVICE_LOG_RING_CAPACITY,
+                truncated: false,
+            };
+        };
+        let total = ring.len();
+        let skip = total.saturating_sub(cap);
+        let entries: Vec<McpServiceLogEntryDto> = ring
+            .iter()
+            .skip(skip)
+            .map(|e| McpServiceLogEntryDto {
+                timestamp_ms: e.at_ms,
+                stream: e.stream.clone(),
+                line: e.line.clone(),
+            })
+            .collect();
+        McpServiceLogsResult {
+            service_id: service_id.to_owned(),
+            entries,
+            total,
+            capacity: SERVICE_LOG_RING_CAPACITY,
+            truncated: skip > 0,
+        }
+    }
 }
 
 /// 严格校验 SSE `event: endpoint` 返回的 POST 地址与初始 SSE 地址同源（scheme + host + port），阻断跨源 SSRF。
@@ -162,7 +215,22 @@ pub fn build_http_client(
                 builder = builder.proxy(req_proxy);
             }
         }
-        McpProxyMode::System => {}
+        McpProxyMode::System => {
+            // 系统模式下亦尊重额外配置的 `no_proxy` 白名单，防止本机或内网地址误走系统代理。
+            if let Some(ref custom_np) = proxy.no_proxy {
+                let (raw_sys_url, sys_np, _) = crate::proxy::detect_raw_system_proxy();
+                if let Some(sys_url) = raw_sys_url {
+                    if let Ok(mut req_proxy) = reqwest::Proxy::all(&sys_url) {
+                        let merged = crate::proxy::merge_no_proxy_lists(&[
+                            sys_np.as_deref().unwrap_or(""),
+                            custom_np.as_str(),
+                        ]);
+                        req_proxy = req_proxy.no_proxy(reqwest::NoProxy::from_string(&merged));
+                        builder = builder.no_proxy().proxy(req_proxy);
+                    }
+                }
+            }
+        }
     }
     builder
         .build()
@@ -1466,15 +1534,16 @@ impl StreamableHttpUpstreamClient {
             .unwrap_or("")
             .to_ascii_lowercase();
 
+        // 若上游返回 `text/event-stream`，按块流式解析 SSE 帧，命中目标 JSON-RPC id 即返回，避免长连接缓冲挂死。
+        if content_type.starts_with("text/event-stream") {
+            let parsed = read_streamed_sse_jsonrpc(resp, expect_id, self.rpc_timeout).await?;
+            return Ok(RawHttpOutcome::Result(parsed));
+        }
+
         let body_text = resp
             .text()
             .await
             .map_err(|err| McpGatewayError::Upstream(format!("read http mcp body: {err}")))?;
-
-        if content_type.starts_with("text/event-stream") {
-            let parsed = parse_inline_sse_jsonrpc(&body_text, expect_id)?;
-            return Ok(RawHttpOutcome::Result(parsed));
-        }
 
         let trimmed = body_text.trim();
         if trimmed.is_empty() {
@@ -1523,6 +1592,435 @@ impl StreamableHttpUpstreamClient {
     }
 }
 
+async fn read_streamed_sse_jsonrpc(
+    mut resp: reqwest::Response,
+    expect_id: Option<u64>,
+    timeout: Duration,
+) -> Result<serde_json::Value, McpGatewayError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = String::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut last_result: Option<serde_json::Value> = None;
+
+    let consume_event = |lines: &mut Vec<String>,
+                         last: &mut Option<serde_json::Value>|
+     -> Result<Option<serde_json::Value>, McpGatewayError> {
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let joined = lines.join("\n");
+        lines.clear();
+        let trimmed = joined.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let msg_id = match val.get("id") {
+                Some(serde_json::Value::Number(n)) => n.as_u64(),
+                Some(serde_json::Value::String(s)) => s.parse::<u64>().ok(),
+                _ => None,
+            };
+            if expect_id.is_some() && msg_id == expect_id {
+                return Ok(Some(extract_jsonrpc_result(&val)?));
+            }
+            if val.get("result").is_some() || val.get("error").is_some() {
+                *last = Some(extract_jsonrpc_result(&val)?);
+            }
+        }
+        Ok(None)
+    };
+
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(McpGatewayError::Upstream(String::from(
+                "streamable_http sse response timeout",
+            )));
+        }
+        let chunk_opt = tokio::time::timeout(deadline - now, resp.chunk())
+            .await
+            .map_err(|_| {
+                McpGatewayError::Upstream(String::from("streamable_http sse response timeout"))
+            })?
+            .map_err(|err| McpGatewayError::Upstream(format!("read sse chunk: {err}")))?;
+
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(nl_pos) = buf.find('\n') {
+            let raw_line = buf.get(..nl_pos).unwrap_or("");
+            let line = raw_line.trim_end_matches('\r').to_owned();
+            buf.drain(..=nl_pos);
+            if line.is_empty() {
+                if let Some(hit) = consume_event(&mut data_lines, &mut last_result)? {
+                    return Ok(hit);
+                }
+            } else if let Some(d) = line.strip_prefix("data:") {
+                data_lines.push(d.strip_prefix(' ').unwrap_or(d).to_owned());
+            }
+        }
+    }
+
+    if !buf.is_empty() {
+        let line = buf.trim_end_matches('\r');
+        if let Some(d) = line.strip_prefix("data:") {
+            data_lines.push(d.strip_prefix(' ').unwrap_or(d).to_owned());
+        }
+    }
+    if let Some(hit) = consume_event(&mut data_lines, &mut last_result)? {
+        return Ok(hit);
+    }
+    Ok(last_result.unwrap_or_else(|| serde_json::json!({})))
+}
+
+/// 托管本地 HTTP/SSE 上游子进程的启动参数。
+#[derive(Debug, Clone)]
+pub struct ManagedProcessConfig {
+    pub service_id: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+    pub cwd: Option<String>,
+    pub proxy: ResolvedProxy,
+    pub ready_url: Option<String>,
+    pub fallback_target_url: Option<String>,
+    pub start_timeout: Duration,
+    pub stop_grace: Duration,
+    pub logs: Option<Arc<ServiceLogStore>>,
+}
+
+/// 托管本地子进程包装器：负责子进程拉起、就绪探活、日志采集与优雅停机，并代理底层 HTTP/SSE MCP 客户端。
+pub struct ManagedProcessUpstreamClient {
+    service_id: String,
+    inner: Arc<dyn ManagedUpstreamClient>,
+    pid: Option<u32>,
+    stop_grace: Duration,
+    closed: Arc<AtomicBool>,
+    child_exited: Arc<AtomicBool>,
+    child: Arc<AsyncMutex<Option<tokio::process::Child>>>,
+    logs: Option<Arc<ServiceLogStore>>,
+}
+
+impl ManagedProcessUpstreamClient {
+    /// 启动受托管本地子进程并等待就绪，随后执行给定的底层客户端连接闭包。
+    pub async fn spawn_and_connect<F, Fut>(
+        cfg: ManagedProcessConfig,
+        connect_inner: F,
+    ) -> Result<Self, McpGatewayError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Arc<dyn ManagedUpstreamClient>, McpGatewayError>>,
+    {
+        let cmd_str = cfg.command.trim();
+        if cmd_str.is_empty() {
+            return Err(McpGatewayError::Upstream(String::from(
+                "managed process command is empty",
+            )));
+        }
+        let exe = std::path::Path::new(cmd_str)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(cmd_str)
+            .to_ascii_lowercase();
+        if exe == "docker" || exe == "docker.exe" {
+            return Err(McpGatewayError::Upstream(String::from(
+                "docker runtime is explicitly blocked by security policy",
+            )));
+        }
+
+        let mut cmd = tokio::process::Command::new(cmd_str);
+        cmd.args(&cfg.args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(ref cwd) = cfg.cwd {
+            if !cwd.trim().is_empty() {
+                cmd.current_dir(cwd);
+            }
+        }
+        cmd.env_clear();
+        for (k, v) in merge_process_env_with_proxy(&cfg.proxy, &cfg.env) {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            McpGatewayError::Upstream(format!("spawn managed process {cmd_str:?}: {err}"))
+        })?;
+        let pid = child.id();
+
+        if let Some(ref logs) = cfg.logs {
+            logs.push(
+                &cfg.service_id,
+                "lifecycle",
+                &format!(
+                    "started managed process pid={} cmd={cmd_str}",
+                    pid.unwrap_or(0)
+                ),
+            );
+        }
+
+        if let Some(stdout) = child.stdout.take() {
+            let log_ref = cfg.logs.clone();
+            let sid = cfg.service_id.clone();
+            tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if let Some(ref l) = log_ref {
+                        l.push(&sid, "stdout", &line);
+                    }
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let log_ref = cfg.logs.clone();
+            let sid = cfg.service_id.clone();
+            tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if let Some(ref l) = log_ref {
+                        l.push(&sid, "stderr", &line);
+                    }
+                }
+            });
+        }
+
+        let child_exited = Arc::new(AtomicBool::new(false));
+        let child_arc = Arc::new(AsyncMutex::new(Some(child)));
+        let start_timeout = if cfg.start_timeout.is_zero() {
+            Duration::from_secs(20)
+        } else {
+            cfg.start_timeout
+                .clamp(Duration::from_secs(2), Duration::from_secs(120))
+        };
+
+        let ready_probe_url = cfg
+            .ready_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cfg.fallback_target_url.clone());
+
+        if let Some(ref probe_url) = ready_probe_url {
+            if let Err(err) =
+                wait_managed_process_ready(probe_url, start_timeout, &child_arc, &child_exited)
+                    .await
+            {
+                terminate_managed_child(&child_arc, cfg.stop_grace).await;
+                return Err(err);
+            }
+        }
+
+        let inner = match connect_inner().await {
+            Ok(c) => c,
+            Err(err) => {
+                terminate_managed_child(&child_arc, cfg.stop_grace).await;
+                return Err(err);
+            }
+        };
+
+        let watch_child = Arc::clone(&child_arc);
+        let watch_exited = Arc::clone(&child_exited);
+        let watch_logs = cfg.logs.clone();
+        let watch_sid = cfg.service_id.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let mut guard = watch_child.lock().await;
+                let Some(ch) = guard.as_mut() else {
+                    watch_exited.store(true, Ordering::Release);
+                    break;
+                };
+                match ch.try_wait() {
+                    Ok(Some(status)) => {
+                        watch_exited.store(true, Ordering::Release);
+                        let _ = guard.take();
+                        if let Some(ref l) = watch_logs {
+                            l.push(
+                                &watch_sid,
+                                "lifecycle",
+                                &format!("managed process exited with {status}"),
+                            );
+                        }
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        watch_exited.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            service_id: cfg.service_id,
+            inner,
+            pid,
+            stop_grace: if cfg.stop_grace.is_zero() {
+                Duration::from_secs(u64::from(MCP_DEFAULT_MANAGED_STOP_GRACE_SEC))
+            } else {
+                cfg.stop_grace
+            },
+            closed: Arc::new(AtomicBool::new(false)),
+            child_exited,
+            child: child_arc,
+            logs: cfg.logs,
+        })
+    }
+}
+
+async fn wait_managed_process_ready(
+    probe_url: &str,
+    timeout: Duration,
+    child_arc: &Arc<AsyncMutex<Option<tokio::process::Child>>>,
+    child_exited: &Arc<AtomicBool>,
+) -> Result<(), McpGatewayError> {
+    let parsed = Url::parse(probe_url).map_err(|err| {
+        McpGatewayError::Upstream(format!("invalid managed ready_url {probe_url:?}: {err}"))
+    })?;
+    let host = parsed.host_str().unwrap_or("127.0.0.1").to_owned();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|err| McpGatewayError::Upstream(format!("build ready probe client: {err}")))?;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        {
+            let mut guard = child_arc.lock().await;
+            if let Some(ch) = guard.as_mut() {
+                if let Ok(Some(status)) = ch.try_wait() {
+                    child_exited.store(true, Ordering::Release);
+                    let _ = guard.take();
+                    return Err(McpGatewayError::Upstream(format!(
+                        "managed process exited before ready ({status})"
+                    )));
+                }
+            }
+        }
+
+        if let Ok(resp) = http.get(parsed.clone()).send().await {
+            if resp.status().as_u16() < 500 {
+                return Ok(());
+            }
+        } else if tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::net::TcpStream::connect((host.as_str(), port)),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok())
+        {
+            return Ok(());
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            return Err(McpGatewayError::Upstream(format!(
+                "managed process readiness probe timed out after {}s ({probe_url})",
+                timeout.as_secs()
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+async fn terminate_managed_child(
+    child_arc: &Arc<AsyncMutex<Option<tokio::process::Child>>>,
+    stop_grace: Duration,
+) {
+    let mut guard = child_arc.lock().await;
+    let Some(mut child) = guard.take() else {
+        return;
+    };
+    let grace = if stop_grace.is_zero() {
+        Duration::from_secs(3)
+    } else {
+        stop_grace.min(Duration::from_secs(15))
+    };
+    if tokio::time::timeout(grace, child.wait()).await.is_err() {
+        if let Err(_err) = child.start_kill() {
+            // 进程可能已先退出
+        }
+        if let Err(_timeout) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+            // 忽略超时
+        }
+    }
+}
+
+impl McpUpstreamClient for ManagedProcessUpstreamClient {
+    fn transport(&self) -> McpTransport {
+        self.inner.transport()
+    }
+
+    fn list_tools<'a>(&'a self) -> BoxFuture<'a, Result<Vec<McpCatalogToolItem>, McpGatewayError>> {
+        self.inner.list_tools()
+    }
+
+    fn call_tool<'a>(
+        &'a self,
+        tool_name: &'a str,
+        arguments: serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value, McpGatewayError>> {
+        self.inner.call_tool(tool_name, arguments)
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, Result<(), McpGatewayError>> {
+        Box::pin(async move {
+            self.closed.store(true, Ordering::Release);
+            if let Err(_err) = self.inner.shutdown().await {
+                // 忽略内层关闭错误，确保回收子进程
+            }
+            terminate_managed_child(&self.child, self.stop_grace).await;
+            self.child_exited.store(true, Ordering::Release);
+            if let Some(ref l) = self.logs {
+                l.push(&self.service_id, "lifecycle", "stopped managed process");
+            }
+            Ok(())
+        })
+    }
+}
+
+impl ManagedUpstreamClient for ManagedProcessUpstreamClient {
+    fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+            || self.child_exited.load(Ordering::Acquire)
+            || self.inner.is_closed()
+    }
+
+    fn fetch_catalog<'a>(
+        &'a self,
+        service_id: &'a str,
+        fingerprint: &'a str,
+    ) -> BoxFuture<'a, Result<UpstreamCatalog, McpGatewayError>> {
+        self.inner.fetch_catalog(service_id, fingerprint)
+    }
+
+    fn read_resource<'a>(
+        &'a self,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<serde_json::Value, McpGatewayError>> {
+        self.inner.read_resource(uri)
+    }
+
+    fn get_prompt<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value, McpGatewayError>> {
+        self.inner.get_prompt(name, arguments)
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 fn parse_inline_sse_jsonrpc(
     body: &str,
     expect_id: Option<u64>,

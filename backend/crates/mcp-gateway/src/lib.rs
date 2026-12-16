@@ -7,6 +7,7 @@ pub mod naming;
 pub mod overrides;
 pub mod pool;
 pub mod prefix_cache;
+pub mod proxy;
 pub mod redact;
 pub mod routing;
 pub mod server;
@@ -18,8 +19,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 use core_types::mcp::{
-    McpCatalogToolItem, McpClientApplyResult, McpClientPreviewResult, McpClientScanResult,
-    McpClientSnapshot, McpConfigSyncEnvelope, McpMachineSummary, McpTransport,
+    McpCatalogToolItem, McpClientApplyResult, McpClientDeleteSnapshotsResult,
+    McpClientPreviewResult, McpClientScanResult, McpClientSnapshot, McpClientSnapshotContent,
+    McpConfigSyncEnvelope, McpMachineSummary, McpTransport,
 };
 use thiserror::Error;
 
@@ -84,11 +86,27 @@ pub trait McpClientDialectManager: Send + Sync {
         &self,
         client_id: Option<&str>,
     ) -> Result<Vec<McpClientSnapshot>, McpGatewayError>;
+    fn get_snapshot(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<McpClientSnapshotContent, McpGatewayError>;
     fn restore_snapshot(
         &self,
         snapshot_id: &str,
         expected_sha256: Option<&str>,
     ) -> Result<(), McpGatewayError>;
+    fn delete_snapshots(
+        &self,
+        snapshot_id: Option<&str>,
+        client_id: Option<&str>,
+        keep_latest: Option<usize>,
+    ) -> Result<McpClientDeleteSnapshotsResult, McpGatewayError>;
+    fn unapply_client(
+        &self,
+        client_id: &str,
+        target_path: Option<&str>,
+        server_key: &str,
+    ) -> Result<McpClientApplyResult, McpGatewayError>;
 }
 
 /// 单机常驻本地 `MCP` 网关运行时控制接口。

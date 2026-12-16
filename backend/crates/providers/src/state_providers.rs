@@ -326,7 +326,12 @@ fn read_cline_task_metadata_cwd(ui_path: &Path) -> Option<String> {
 }
 
 fn apply_cline_ttl(sess: &mut Session, now_ms: TimestampMs) {
+    let age = now_ms.saturating_sub(sess.updated_at_ms).max(0);
     if sess.confidence == StateConfidence::Inferred {
+        if sess.state == SessionState::Working && age > PASSIVE_WORKING_TTL_MS {
+            sess.state = SessionState::Idle;
+            sess.attention_reason = None;
+        }
         enforce_inferred_semantics(
             &mut sess.state,
             sess.confidence,
@@ -334,7 +339,6 @@ fn apply_cline_ttl(sess: &mut Session, now_ms: TimestampMs) {
         );
         return;
     }
-    let age = now_ms.saturating_sub(sess.updated_at_ms).max(0);
     match sess.state {
         SessionState::Working if age > CLINE_WORKING_TTL_MS => {
             sess.state = SessionState::Idle;

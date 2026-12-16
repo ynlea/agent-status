@@ -827,27 +827,53 @@ pub async fn discover_skills(
     }))
 }
 
-/// `POST /api/v2/skills/fetch` 拉取远端技能预览并执行静态安全审计。
+/// `POST /api/v2/skills/fetch` 拉取远端技能预览并执行静态安全审计（同时持久化打包后的归档以便后续直接安装）。
 pub async fn fetch_skill_preview(
     State(state): State<Arc<AppState>>,
-    ApiJson(req): ApiJson<SkillFetchRequest>,
+    ApiJson(mut req): ApiJson<SkillFetchRequest>,
 ) -> Result<Json<SkillFetchPreviewResponse>, ApiError> {
-    if req.source_input.trim().is_empty() {
-        return Err(ApiError::invalid_request("source_input is required"));
-    }
-    let token = if let Some(ref sid) = req.source_id {
-        state
-            .store
-            .resolve_skill_source_token(sid, req.fetcher_machine_id.as_deref())?
+    let source = if let Some(sid) = req
+        .source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(state.store.get_skill_source(sid)?)
     } else {
         None
     };
 
+    if req.source_input.trim().is_empty() {
+        if let Some(ref src) = source {
+            if !src.repo_url.trim().is_empty() {
+                req.source_input = src.repo_url.clone();
+            }
+        }
+    }
+    if req.source_input.trim().is_empty() {
+        return Err(ApiError::invalid_request("source_input is required"));
+    }
+
+    let token = if let Some(ref src) = source {
+        state
+            .store
+            .resolve_skill_source_token(&src.id, req.fetcher_machine_id.as_deref())?
+    } else {
+        None
+    };
+    let settings = state.store.get_skill_settings()?;
+
     if let Some(ref discovery) = state.skill_discovery {
-        let preview = discovery
-            .fetch_preview(req, token)
+        let (preview, bundle_bytes) = discovery
+            .fetch_preview(req, settings, source, token)
             .await
             .map_err(ApiError::upstream)?;
+        if let Some(bytes) = bundle_bytes {
+            let clean_sha = preview.bundle.sha256.trim().to_ascii_lowercase();
+            if is_valid_sha256_hex(&clean_sha) {
+                let _ = state.store.put_skill_bundle(Some(&clean_sha), &bytes)?;
+            }
+        }
         return Ok(Json(preview));
     }
 
@@ -866,16 +892,58 @@ pub async fn install_skill(
     if !is_valid_sha256_hex(&bundle_sha) {
         return Err(ApiError::invalid_request("invalid bundle_sha256"));
     }
-    if !state.store.has_skill_bundle(&bundle_sha) {
-        return Err(ApiError::invalid_request(
-            "skill bundle must be uploaded before install",
-        ));
-    }
+    let bundle_bytes = match state.store.get_skill_bundle(&bundle_sha) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Err(ApiError::invalid_request(
+                "skill bundle must be uploaded before install",
+            ));
+        }
+    };
 
     let settings = state.store.get_skill_settings()?;
-    let is_high_risk = req.audit.risk_level == SkillAuditSeverity::High
-        || req.audit.blocked_by_default
-        || req.audit.high_count > 0;
+    let inspected = state.skill_auditor.as_ref().and_then(|auditor| {
+        auditor
+            .inspect_bundle(
+                &bundle_bytes,
+                false,
+                settings.max_bundle_uncompressed_bytes,
+                settings.max_bundle_file_count,
+            )
+            .ok()
+    });
+
+    // 合并服务端静态审计与调用方上报审计（取更严格的风险等级，既防止空审计绕过也保留上层高风险标记）。
+    let mut audit = if let Some(ref info) = inspected {
+        let req_empty = req.audit.findings.is_empty()
+            && req.audit.high_count == 0
+            && req.audit.medium_count == 0
+            && req.audit.low_count == 0
+            && !req.audit.blocked_by_default
+            && req.audit.risk_level == SkillAuditSeverity::None;
+        let mut merged = if req_empty || info.audit.risk_level > req.audit.risk_level {
+            info.audit.clone()
+        } else {
+            req.audit.clone()
+        };
+        if info.audit.blocked_by_default {
+            merged.blocked_by_default = true;
+        }
+        if info.audit.high_count > merged.high_count {
+            merged.high_count = info.audit.high_count;
+        }
+        if req.audit.acknowledged {
+            merged.acknowledged = true;
+            merged.acknowledged_at_ms = req.audit.acknowledged_at_ms;
+        }
+        merged
+    } else {
+        req.audit
+    };
+
+    let is_high_risk = audit.risk_level == SkillAuditSeverity::High
+        || audit.blocked_by_default
+        || audit.high_count > 0;
     if is_high_risk && settings.block_high_risk_by_default && !req.allow_high_risk {
         return Err(ApiError::high_risk_blocked(
             "high-risk skill blocked; explicit allow_high_risk confirmation required",
@@ -883,7 +951,6 @@ pub async fn install_skill(
     }
 
     let now_ms = now_timestamp_ms();
-    let mut audit = req.audit;
     if is_high_risk && req.allow_high_risk {
         audit.acknowledged = true;
         audit.acknowledged_at_ms = Some(now_ms);
@@ -909,19 +976,65 @@ pub async fn install_skill(
     );
     let created_at_ms = existing.as_ref().map_or(now_ms, |old| old.created_at_ms);
 
+    let (
+        inspected_name,
+        inspected_desc,
+        license,
+        compatibility,
+        allowed_tools,
+        metadata,
+        extensions,
+        inspected_tree_sha,
+        file_count,
+        total_bytes,
+        files,
+    ) = if let Some(info) = inspected {
+        (
+            info.name,
+            info.description,
+            info.license,
+            info.compatibility,
+            info.allowed_tools,
+            info.metadata,
+            info.extensions,
+            info.bundle.tree_sha256,
+            info.bundle.file_count,
+            info.bundle.uncompressed_bytes,
+            info.bundle.files,
+        )
+    } else {
+        (
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            None,
+            0,
+            0,
+            Vec::new(),
+        )
+    };
+
     let record = SkillRecord {
         id: skill_id.clone(),
         slug: req.slug.clone(),
         name: req
             .name
             .filter(|s| !s.trim().is_empty())
+            .or(inspected_name)
             .unwrap_or_else(|| req.slug.clone()),
-        description: req.description,
-        license: None,
-        compatibility: None,
-        allowed_tools: Vec::new(),
-        metadata: Default::default(),
-        extensions: Default::default(),
+        description: req
+            .description
+            .filter(|s| !s.trim().is_empty())
+            .or(inspected_desc),
+        license,
+        compatibility,
+        allowed_tools,
+        metadata,
+        extensions,
         scope: req.scope,
         machine_id: req.machine_id.clone(),
         project_id: req.project_id,
@@ -929,11 +1042,11 @@ pub async fn install_skill(
         deploy_mode: req.deploy_mode,
         enabled: true,
         bundle_sha256: Some(bundle_sha),
-        tree_sha256: req.tree_sha256,
+        tree_sha256: req.tree_sha256.or(inspected_tree_sha),
         version: None,
-        file_count: 0,
-        total_bytes: 0,
-        files: Vec::new(),
+        file_count,
+        total_bytes,
+        files,
         origin: req.origin,
         audit,
         update_available: false,
@@ -993,6 +1106,13 @@ pub async fn check_skill_updates(
             .check_updates(req)
             .await
             .map_err(ApiError::upstream)?;
+        if resp.updates_found > 0 {
+            if let Ok(version) = state.store.get_skill_config_version() {
+                state
+                    .hub
+                    .notify_skill_config_updated(version, None, Some("updates_checked"));
+            }
+        }
         return Ok(Json(resp));
     }
     Ok(Json(SkillCheckUpdatesResponse {

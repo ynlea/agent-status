@@ -255,7 +255,12 @@ pub fn normalize_capabilities(input: &[String]) -> Vec<String> {
     let mut seen = HashSet::with_capacity(input.len());
     let mut out = Vec::with_capacity(input.len());
     for raw in input {
-        let tag = raw.trim().to_ascii_lowercase();
+        let trimmed = raw.trim().to_ascii_lowercase();
+        let tag = if trimmed == "prompt_caching" {
+            String::from("caching")
+        } else {
+            trimmed
+        };
         if tag.is_empty() {
             continue;
         }

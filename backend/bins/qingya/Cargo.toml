@@ -17,6 +17,7 @@ workspace = true
 anyhow.workspace = true
 clap.workspace = true
 core-types.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 mcp-gateway.workspace = true
 providers.workspace = true
@@ -24,12 +25,15 @@ rand.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 server.workspace = true
+sha2.workspace = true
 skills.workspace = true
 store.workspace = true
 sys.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

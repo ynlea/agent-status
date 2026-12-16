@@ -451,18 +451,7 @@ fn collect_paths_from_map(
     }
 }
 
-/// 读取指定进程号的工作目录（Linux 通过 `/proc/<pid>/cwd` 纯安全读取）。
+/// 读取指定进程号的工作目录（跨平台委托至 `sys::process::read_process_cwd`）。
 pub fn read_process_cwd(pid: u32) -> Option<String> {
-    if pid <= 1 {
-        return None;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let link = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
-        link.to_str().map(str::to_owned)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    sys::process::read_process_cwd(pid)
 }

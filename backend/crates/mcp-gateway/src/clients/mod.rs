@@ -8,7 +8,8 @@ pub mod toml_edit;
 use std::path::PathBuf;
 
 use core_types::mcp::{
-    McpClientApplyResult, McpClientPreviewResult, McpClientScanResult, McpClientSnapshot,
+    McpClientApplyResult, McpClientDeleteSnapshotsResult, McpClientPreviewResult,
+    McpClientRestoreResult, McpClientScanResult, McpClientSnapshot, McpClientSnapshotContent,
     McpSnapshotKind,
 };
 
@@ -20,8 +21,9 @@ use crate::clients::jsonc::read_bounded_file;
 use crate::clients::presets::{normalize_slash_path, resolve_whitelisted_path, ClientEnv};
 use crate::clients::scanner::{scan_detailed, ScanOptions};
 use crate::clients::snapshots::{
-    acquire_target_file_lock, file_sha256, list_snapshots, record_or_reuse_snapshot,
-    restore_snapshot, sha256_hex, MAX_APPLY_CAS_ATTEMPTS,
+    acquire_target_file_lock, delete_snapshots, file_sha256, get_snapshot_content, list_snapshots,
+    record_or_reuse_snapshot, restore_snapshot, restore_snapshot_detailed, sha256_hex,
+    MAX_APPLY_CAS_ATTEMPTS,
 };
 use crate::naming::truncate_utf8_bytes;
 use crate::redact::redact_config_text;
@@ -336,6 +338,29 @@ impl LocalClientDialectManager {
             snapshot: Some(snap),
         })
     }
+    pub fn get_snapshot(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<McpClientSnapshotContent, McpGatewayError> {
+        get_snapshot_content(&self.env, &self.snapshot_dir, snapshot_id)
+    }
+
+    pub fn restore_snapshot_detailed(
+        &self,
+        snapshot_id: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<McpClientRestoreResult, McpGatewayError> {
+        restore_snapshot_detailed(&self.env, &self.snapshot_dir, snapshot_id, expected_sha256)
+    }
+
+    pub fn delete_snapshots(
+        &self,
+        snapshot_id: Option<&str>,
+        client_id: Option<&str>,
+        keep_latest: Option<usize>,
+    ) -> Result<McpClientDeleteSnapshotsResult, McpGatewayError> {
+        delete_snapshots(&self.snapshot_dir, snapshot_id, client_id, keep_latest)
+    }
 }
 
 fn resolve_archive_keys(req: &SetupRequest, reusable: &[String]) -> Vec<String> {
@@ -420,11 +445,36 @@ impl McpClientDialectManager for LocalClientDialectManager {
         list_snapshots(&self.env, &self.snapshot_dir, client_id)
     }
 
+    fn get_snapshot(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<McpClientSnapshotContent, McpGatewayError> {
+        get_snapshot_content(&self.env, &self.snapshot_dir, snapshot_id)
+    }
+
     fn restore_snapshot(
         &self,
         snapshot_id: &str,
         expected_sha256: Option<&str>,
     ) -> Result<(), McpGatewayError> {
         restore_snapshot(&self.env, &self.snapshot_dir, snapshot_id, expected_sha256)
+    }
+
+    fn delete_snapshots(
+        &self,
+        snapshot_id: Option<&str>,
+        client_id: Option<&str>,
+        keep_latest: Option<usize>,
+    ) -> Result<McpClientDeleteSnapshotsResult, McpGatewayError> {
+        delete_snapshots(&self.snapshot_dir, snapshot_id, client_id, keep_latest)
+    }
+
+    fn unapply_client(
+        &self,
+        client_id: &str,
+        target_path: Option<&str>,
+        server_key: &str,
+    ) -> Result<McpClientApplyResult, McpGatewayError> {
+        LocalClientDialectManager::unapply_client(self, client_id, target_path, server_key)
     }
 }

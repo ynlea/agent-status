@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use core_types::command::{
-    BatchUpgradeRequest, BatchUpgradeTarget, CommandPayload, CommandProgressRequest, CommandStage,
-    CommandStatus, CommandType, CommandsPullRequest, CommandsPullResponse, EnqueueCommandRequest,
-    EnqueueCommandResponse, MachineCommand, ReleaseInfoResponse, COMMAND_APP_MONITOR,
+    BatchUpgradeRequest, BatchUpgradeResponse, BatchUpgradeTarget, CommandPayload,
+    CommandProgressRequest, CommandStage, CommandStatus, CommandType, CommandsPullRequest,
+    CommandsPullResponse, EnqueueCommandRequest, EnqueueCommandResponse, MachineCommand,
+    ReleaseInfoResponse, COMMAND_APP_MONITOR,
 };
 use core_types::common::{now_timestamp_ms, HEADER_AUTH_KEY, HEADER_LEGACY_AUTH_KEY};
 use core_types::local::LocalServerReadyInfo;
@@ -1582,6 +1583,151 @@ async fn flutter_v2_contract_regressions_all_pass() -> Result<(), Box<dyn std::e
         .send()
         .await?;
     assert_eq!(ov_resp.status(), reqwest::StatusCode::OK);
+
+    h.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn alignment_regressions_install_metadata_batch_upgrade_skip_and_release_headers(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mirror = tempfile::tempdir()?;
+    let bin_bytes = b"qingya-fake-release-binary-v2.0.9";
+    let bin_sha = hex::encode(Sha256::digest(bin_bytes));
+    let asset_name = "qingya-linux-amd64";
+    std::fs::write(mirror.path().join(asset_name), bin_bytes)?;
+    std::fs::write(mirror.path().join("VERSION"), "2.0.9\n")?;
+    std::fs::write(
+        mirror.path().join("sha256sums.txt"),
+        format!("{bin_sha}  {asset_name}\n"),
+    )?;
+
+    let h = TestHarness::start(Some(mirror.path().display().to_string())).await?;
+
+    // 1. 发布产物下载返回完整 SHA-256 与版本响应头
+    let dl_resp = h
+        .client
+        .get(h.url("/api/v2/releases/download?version=v2.0.9&os=linux&arch=amd64&proxy=1"))
+        .send()
+        .await?;
+    assert_eq!(dl_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        dl_resp
+            .headers()
+            .get("x-checksum-sha256")
+            .and_then(|v| v.to_str().ok()),
+        Some(bin_sha.as_str())
+    );
+    assert_eq!(
+        dl_resp
+            .headers()
+            .get("x-content-sha256")
+            .and_then(|v| v.to_str().ok()),
+        Some(bin_sha.as_str())
+    );
+    assert_eq!(
+        dl_resp
+            .headers()
+            .get("x-release-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2.0.9")
+    );
+    assert_eq!(dl_resp.bytes().await?.as_ref(), bin_bytes);
+
+    // 2. 批量升级重复触发正在进行中的机器时，写入 skipped 而不报错
+    let report = ReportRequest {
+        machine_id: String::from("m-upg"),
+        machine_name: String::from("Upgrade Box"),
+        platform: String::from("linux"),
+        arch: Some(String::from("amd64")),
+        version: Some(String::from("2.0.1")),
+        binary_sha256: None,
+        reported_at_ms: now_timestamp_ms(),
+        full_snapshot: true,
+        sessions: Vec::new(),
+        mcp_gateway: None,
+    };
+    assert_eq!(
+        h.client
+            .post(h.url("/api/v2/report"))
+            .bearer_auth(TEST_KEY)
+            .json(&report)
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    let batch_req = serde_json::json!({
+        "target_version": "v2.0.9",
+        "targets": [{ "machine_id": "m-upg" }]
+    });
+    let first_batch: BatchUpgradeResponse = h
+        .client
+        .post(h.url("/api/v2/upgrades/batch"))
+        .bearer_auth(TEST_KEY)
+        .json(&batch_req)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(first_batch.skipped.is_empty());
+    assert_eq!(first_batch.commands.len(), 1);
+
+    let second_batch: BatchUpgradeResponse = h
+        .client
+        .post(h.url("/api/v2/upgrades/batch"))
+        .bearer_auth(TEST_KEY)
+        .json(&batch_req)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(second_batch.skipped, vec![String::from("m-upg")]);
+
+    // 3. POST /api/v2/skills/install 自动解析已存储归档并填充文件清单、字节数与树摘要
+    let skill_dir = tempfile::tempdir()?;
+    std::fs::write(
+        skill_dir.path().join("SKILL.md"),
+        "---\nname: meta-populated\ndescription: Auto inspected on install\n---\n# Body\n",
+    )?;
+    std::fs::create_dir_all(skill_dir.path().join("scripts"))?;
+    std::fs::write(
+        skill_dir.path().join("scripts").join("helper.py"),
+        "print('ok')\n",
+    )?;
+    let (bundle_bytes, _) =
+        skills::pack_tar_gz_bytes(skill_dir.path(), &skills::BundleOptions::default())?;
+    let uploaded: SkillBundleUploadResponse = h
+        .client
+        .post(h.url("/api/v2/skills/bundles"))
+        .bearer_auth(TEST_KEY)
+        .body(bundle_bytes)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(uploaded.ok);
+
+    let install_resp = h
+        .client
+        .post(h.url("/api/v2/skills/install"))
+        .bearer_auth(TEST_KEY)
+        .json(&serde_json::json!({
+            "slug": "meta-populated",
+            "scope": "global",
+            "bundle_sha256": uploaded.bundle.sha256,
+            "overwrite": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(install_resp.status(), reqwest::StatusCode::OK);
+    let installed: SkillMutationResponse = install_resp.json().await?;
+    let skill = installed.skill.ok_or("missing installed skill")?;
+    assert_eq!(skill.file_count, 2);
+    assert!(skill.total_bytes > 0);
+    assert!(skill.tree_sha256.is_some());
+    assert_eq!(skill.files.len(), 2);
 
     h.stop().await;
     Ok(())

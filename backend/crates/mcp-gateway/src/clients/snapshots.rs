@@ -3,7 +3,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use core_types::mcp::{McpClientSnapshot, McpSnapshotKind};
+use core_types::mcp::{
+    McpClientDeleteSnapshotsResult, McpClientRestoreResult, McpClientSnapshot,
+    McpClientSnapshotContent, McpSnapshotKind,
+};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -360,13 +363,76 @@ fn compute_snapshot_matches_current(env: &ClientEnv, snap: &McpClientSnapshot) -
     remove_gateway_entry(spec, &cur_bytes, &snap.server_key).is_ok_and(|(_, changed, _)| !changed)
 }
 
-/// 按快照 ID 带跨进程文件锁、CAS 哈希守卫与 `pre_restore` 保护备份执行安全回滚。
-pub fn restore_snapshot(
+/// 读取指定快照的备份内容、当前目标文件内容与恢复预览（用于 `mcp_get_snapshot` 远程审阅）。
+pub fn get_snapshot_content(
+    env: &ClientEnv,
+    snapshot_dir: &Path,
+    snapshot_id: &str,
+) -> Result<McpClientSnapshotContent, McpGatewayError> {
+    let mut snap = find_snapshot_by_id(snapshot_dir, snapshot_id)?;
+    snap.matches_current = compute_snapshot_matches_current(env, &snap);
+
+    let (spec, target_path) = resolve_whitelisted_path(&snap.client, Some(&snap.target_path), env)?;
+    let cur_bytes = read_bounded_file(&target_path)?.unwrap_or_default();
+
+    let snap_bytes = if snap.existed_before {
+        let bf = snap.backup_file.as_deref().ok_or_else(|| {
+            McpGatewayError::ClientConfig(format!("empty backup file for snapshot {}", snap.id))
+        })?;
+        let backup_path = resolve_safe_backup_path(snapshot_dir, bf)?;
+        read_bounded_file(&backup_path)?.ok_or_else(|| {
+            McpGatewayError::ClientConfig(format!("backup file {bf:?} missing"))
+        })?
+    } else {
+        Vec::new()
+    };
+
+    let restored_preview_bytes = if snap.existed_before {
+        snap_bytes.clone()
+    } else if cur_bytes.is_empty() {
+        Vec::new()
+    } else {
+        match remove_gateway_entry(spec, &cur_bytes, &snap.server_key) {
+            Ok((_, _, true)) => Vec::new(),
+            Ok((next, _, false)) => next,
+            Err(_) => cur_bytes.clone(),
+        }
+    };
+
+    let binary = snap_bytes.contains(&0)
+        || cur_bytes.contains(&0)
+        || std::str::from_utf8(&snap_bytes).is_err()
+        || std::str::from_utf8(&cur_bytes).is_err();
+
+    let (snapshot_content, current_content, restored_preview_content) = if binary {
+        (String::new(), String::new(), String::new())
+    } else {
+        (
+            String::from_utf8_lossy(&snap_bytes).into_owned(),
+            String::from_utf8_lossy(&cur_bytes).into_owned(),
+            String::from_utf8_lossy(&restored_preview_bytes).into_owned(),
+        )
+    };
+
+    Ok(McpClientSnapshotContent {
+        snapshot: snap,
+        snapshot_content,
+        current_content,
+        restored_preview_content,
+        snapshot_bytes: snap_bytes.len(),
+        current_bytes: cur_bytes.len(),
+        truncated: false,
+        binary,
+    })
+}
+
+/// 按快照 ID 带跨进程文件锁、CAS 哈希守卫与 `pre_restore` 保护备份执行安全回滚，返回完整恢复报告。
+pub fn restore_snapshot_detailed(
     env: &ClientEnv,
     snapshot_dir: &Path,
     snapshot_id: &str,
     expected_sha256: Option<&str>,
-) -> Result<(), McpGatewayError> {
+) -> Result<McpClientRestoreResult, McpGatewayError> {
     let snap = find_snapshot_by_id(snapshot_dir, snapshot_id)?;
     let (spec, target_path) = resolve_whitelisted_path(&snap.client, Some(&snap.target_path), env)?;
     let _lock = acquire_target_file_lock(&target_path)?;
@@ -381,7 +447,17 @@ pub fn restore_snapshot(
     }
 
     if compute_snapshot_matches_current(env, &snap) {
-        return Ok(());
+        return Ok(McpClientRestoreResult {
+            ok: true,
+            restored_id: snap.id,
+            client: snap.client,
+            target_path: snap.target_path,
+            removed_file: false,
+            pre_restore_snapshot_id: None,
+            already_matched: true,
+            reused_existing_backup: false,
+            backup_created: false,
+        });
     }
 
     let orig_bytes = if snap.existed_before {
@@ -401,7 +477,7 @@ pub fn restore_snapshot(
         Some(b) => (b, true),
         None => (Vec::new(), false),
     };
-    let _ = record_or_reuse_snapshot(
+    let (pre_snap, reused) = record_or_reuse_snapshot(
         env,
         snapshot_dir,
         spec.id,
@@ -415,28 +491,142 @@ pub fn restore_snapshot(
 
     if snap.existed_before {
         sys::fs_atomic::write_atomic(&target_path, &orig_bytes)?;
-        return Ok(());
+        return Ok(McpClientRestoreResult {
+            ok: true,
+            restored_id: snap.id,
+            client: snap.client,
+            target_path: snap.target_path,
+            removed_file: false,
+            pre_restore_snapshot_id: Some(pre_snap.id),
+            already_matched: false,
+            reused_existing_backup: reused,
+            backup_created: !reused,
+        });
     }
 
-    remove_gateway_from_created_file_cas(spec, &target_path, &snap.server_key)
+    let removed_file = remove_gateway_from_created_file_cas(spec, &target_path, &snap.server_key)?;
+    Ok(McpClientRestoreResult {
+        ok: true,
+        restored_id: snap.id,
+        client: snap.client,
+        target_path: snap.target_path,
+        removed_file,
+        pre_restore_snapshot_id: Some(pre_snap.id),
+        already_matched: false,
+        reused_existing_backup: reused,
+        backup_created: !reused,
+    })
+}
+
+/// 按快照 ID 执行安全回滚（兼容原有无返回值接口）。
+pub fn restore_snapshot(
+    env: &ClientEnv,
+    snapshot_dir: &Path,
+    snapshot_id: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(), McpGatewayError> {
+    let _ = restore_snapshot_detailed(env, snapshot_dir, snapshot_id, expected_sha256)?;
+    Ok(())
+}
+
+/// 删除单条快照或按客户端/保留数量裁剪旧快照，并同步回收无引用的备份文件。
+pub fn delete_snapshots(
+    snapshot_dir: &Path,
+    snapshot_id: Option<&str>,
+    client_id: Option<&str>,
+    keep_latest: Option<usize>,
+) -> Result<McpClientDeleteSnapshotsResult, McpGatewayError> {
+    let _idx_guard = SNAPSHOT_INDEX_MU.lock().map_err(|_| {
+        McpGatewayError::ClientConfig(String::from("snapshot index lock poisoned"))
+    })?;
+    let mut items = load_snapshot_index_locked(snapshot_dir)?;
+    let before = items.len();
+
+    let single_id = snapshot_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut removed_backups: Vec<String> = Vec::new();
+    if let Some(ref sid) = single_id {
+        items.retain(|s| {
+            if s.id == *sid {
+                if let Some(ref bf) = s.backup_file {
+                    removed_backups.push(bf.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+    } else {
+        let filter_client = client_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                resolve_preset_client_id(raw)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| raw.to_ascii_lowercase())
+            });
+        let keep = keep_latest.unwrap_or(0);
+        // 按创建时间倒序，按 target_key 分组保留最新 keep 条。
+        items.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+        let mut kept_per_target: foldhash::HashMap<String, usize> = foldhash::HashMap::default();
+        items.retain(|s| {
+            if let Some(ref fc) = filter_client {
+                if s.client != *fc {
+                    return true;
+                }
+            }
+            if keep == 0 {
+                if let Some(ref bf) = s.backup_file {
+                    removed_backups.push(bf.clone());
+                }
+                return false;
+            }
+            let key = format!("{}|{}", s.client, s.target_path);
+            let cnt = kept_per_target.entry(key).or_insert(0);
+            if *cnt < keep {
+                *cnt += 1;
+                true
+            } else {
+                if let Some(ref bf) = s.backup_file {
+                    removed_backups.push(bf.clone());
+                }
+                false
+            }
+        });
+    }
+
+    let deleted_count = before.saturating_sub(items.len());
+    if deleted_count > 0 {
+        save_snapshot_index_locked(snapshot_dir, &items)?;
+        cleanup_unreferenced_backups(snapshot_dir, &items, &removed_backups);
+    }
+
+    Ok(McpClientDeleteSnapshotsResult {
+        ok: true,
+        deleted_count,
+        id: single_id,
+    })
 }
 
 fn remove_gateway_from_created_file_cas(
     spec: &ClientSpec,
     target_path: &Path,
     server_key: &str,
-) -> Result<(), McpGatewayError> {
+) -> Result<bool, McpGatewayError> {
     for _ in 0..MAX_APPLY_CAS_ATTEMPTS {
         let Some(cur_bytes) = read_bounded_file(target_path)? else {
-            return Ok(());
+            return Ok(false);
         };
         let expected_hash = sha256_hex(&cur_bytes);
         let (next_bytes, changed, empty_doc) = remove_gateway_entry(spec, &cur_bytes, server_key)?;
         if !changed {
-            return Ok(());
+            return Ok(false);
         }
         let Some(latest_hash) = file_sha256(target_path)? else {
-            return Ok(());
+            return Ok(false);
         };
         if latest_hash != expected_hash {
             continue;
@@ -448,10 +638,10 @@ fn remove_gateway_from_created_file_cas(
                     return Err(McpGatewayError::Io(err));
                 }
             }
-            return Ok(());
+            return Ok(true);
         }
         sys::fs_atomic::write_atomic(target_path, &next_bytes)?;
-        return Ok(());
+        return Ok(false);
     }
     Err(McpGatewayError::SnapshotCasMismatch(String::from(
         "target file changed concurrently during created-file rollback",

@@ -32,6 +32,8 @@ pub enum Commands {
     Mcp(McpArgs),
     /// 技能包静态安全审计、扫描、同步与快照回滚工具
     Skill(SkillArgs),
+    /// 执行 15 渠道本地订阅额度实时探测并输出快照与诊断信息
+    Quota(QuotaArgs),
     /// 探测本机已安装代理并自动配置或卸载状态钩子与插件
     Setup(SetupArgs),
     /// 执行本机信号目录往返、权限与代理接入健康诊断
@@ -195,10 +197,20 @@ pub enum McpSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// 预览或写入指定客户端的 MCP 网关接入配置
+    /// 预览、写入或移除指定客户端的 MCP 网关接入配置
     Setup {
         #[arg(long)]
         client: String,
+        #[arg(long)]
+        target_path: Option<String>,
+        #[arg(long)]
+        server_key: Option<String>,
+        #[arg(long)]
+        token_id: Option<String>,
+        #[arg(long)]
+        archive_old: bool,
+        #[arg(long)]
+        unapply: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -274,6 +286,65 @@ pub enum SkillSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// 对本地技能目录或归档包（.tar.gz/.zip）执行静态安全审计
+    Audit {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 从 Git 仓库、公共市场或本地路径拉取技能预览（可选上传归档包至中心服务端）
+    Fetch {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        source_id: Option<String>,
+        #[arg(long)]
+        git_ref: Option<String>,
+        #[arg(long)]
+        subpath: Option<String>,
+        #[arg(long)]
+        upload: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 只读读取指定技能目录中的文本文件（如 SKILL.md）
+    ReadFile {
+        #[arg(long)]
+        skill: String,
+        #[arg(long, default_value = "SKILL.md")]
+        path: String,
+        #[arg(long, default_value_t = 49_152)]
+        max_bytes: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 按冲突 ID 执行技能冲突处置（keep_local / adopt_to_hub / snapshot_and_overwrite）
+    ResolveConflict {
+        #[arg(long)]
+        conflict_id: String,
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct QuotaArgs {
+    #[arg(long, env = "QINGYA_MONITOR_CONFIG", default_value = "monitor.json")]
+    pub config: PathBuf,
+
+    /// 仅探测指定代理（如 claude / codex / gemini / copilot / antigravity）
+    #[arg(long)]
+    pub agent: Option<String>,
+
+    /// 强制跳过缓存直接实时刷新
+    #[arg(long)]
+    pub force: bool,
+
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]

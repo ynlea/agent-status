@@ -51,6 +51,10 @@ tokio = { version = "1.43", features = [
     "signal",
 ] }
 axum = { version = "0.8", features = ["ws", "json", "macros", "query"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = [
+    "connect",
+    "rustls-tls-webpki-roots",
+] }
 tower-http = { version = "0.6", features = ["cors", "compression-gzip", "limit", "trace"] }
 reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
@@ -105,6 +109,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
 

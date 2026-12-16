@@ -3,20 +3,21 @@ use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use core_types::mcp::{
-    McpCallDetail, McpCallStatus, McpCallSummary, McpConfigSyncEnvelope, McpEntryToken,
-    McpGatewayReportRequest, McpGatewayState, McpLiveCallEvent, McpLiveCallPhase,
-    McpMachineSummary, McpUpstreamStatus, MCP_META_TOOL_CALL_TOOL, MCP_META_TOOL_USE_PROJECT,
-    MCP_SCOPE_GLOBAL,
+    format_mcp_service_id, McpCallDetail, McpCallStatus, McpCallSummary, McpConfigSyncEnvelope,
+    McpEntryToken, McpFlushPrefixCacheResult, McpGatewayReportRequest, McpGatewayState,
+    McpLifecycleActionResult, McpLiveCallEvent, McpLiveCallPhase, McpMachineSummary,
+    McpServiceLogsResult, McpToolContentBlock, McpToolTestResult, McpUpstreamStatus,
+    McpUpstreamTestResult, MCP_META_TOOL_CALL_TOOL, MCP_META_TOOL_USE_PROJECT, MCP_SCOPE_GLOBAL,
 };
 use foldhash::{HashMap, HashMapExt};
 use futures_util::Stream;
@@ -79,12 +80,13 @@ impl ProcessCwdResolver for OsProcessCwdResolver {
     }
 }
 
-/// 网关调用遥测存储：维护有界本地脱敏调用明细环、待上报摘要队列与实时订阅广播。
+/// 网关调用遥测存储：维护有界本地脱敏调用明细环、待上报摘要队列、在途调用快照与实时订阅广播。
 #[derive(Debug)]
 pub struct CallTelemetryStore {
     details: Mutex<VecDeque<McpCallDetail>>,
     pending_report: Mutex<VecDeque<McpCallSummary>>,
     tool_counts: Mutex<HashMap<String, usize>>,
+    active_live_calls: Mutex<HashMap<String, McpLiveCallEvent>>,
     live_tx: broadcast::Sender<McpLiveCallEvent>,
     live_watch_active: AtomicBool,
 }
@@ -102,6 +104,7 @@ impl CallTelemetryStore {
             details: Mutex::new(VecDeque::with_capacity(64)),
             pending_report: Mutex::new(VecDeque::with_capacity(64)),
             tool_counts: Mutex::new(HashMap::with_capacity(32)),
+            active_live_calls: Mutex::new(HashMap::with_capacity(16)),
             live_tx,
             live_watch_active: AtomicBool::new(false),
         }
@@ -120,12 +123,35 @@ impl CallTelemetryStore {
     }
 
     pub fn emit_live_event(&self, event: McpLiveCallEvent) {
+        if let Ok(mut ag) = self.active_live_calls.lock() {
+            match event.phase {
+                McpLiveCallPhase::Started => {
+                    if ag.len() >= 128 {
+                        ag.clear();
+                    }
+                    ag.insert(event.call_id.clone(), event.clone());
+                }
+                McpLiveCallPhase::Finished => {
+                    ag.remove(&event.call_id);
+                }
+            }
+        }
         if !self.is_live_watch_active() {
             return;
         }
         if let Err(_no_receivers) = self.live_tx.send(event) {
             // 当前无活跃订阅者时忽略丢弃
         }
+    }
+
+    pub fn in_flight_live_snapshot(&self) -> Vec<McpLiveCallEvent> {
+        let mut out: Vec<McpLiveCallEvent> = self
+            .active_live_calls
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        out.sort_unstable_by_key(|e| e.started_at_ms);
+        out
     }
 
     pub fn record_call(&self, detail: McpCallDetail) {
@@ -155,6 +181,39 @@ impl CallTelemetryStore {
             .lock()
             .map(|mut g| g.drain(..).collect())
             .unwrap_or_default()
+    }
+
+    /// 预览待上报的调用摘要（不上锁出队，待远端确认成功后再通过 `ack_pending_summaries` 清理，避免上报失败丢日志）。
+    pub fn peek_pending_summaries(&self) -> Vec<McpCallSummary> {
+        self.pending_report
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// 确认前 `count` 条已成功送达服务端并从待上报队列移除。
+    pub fn ack_pending_summaries(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if let Ok(mut g) = self.pending_report.lock() {
+            let n = count.min(g.len());
+            g.drain(..n);
+        }
+    }
+
+    pub fn get_detail(&self, call_id: &str) -> Option<McpCallDetail> {
+        let target = call_id.trim();
+        if target.is_empty() {
+            return None;
+        }
+        self.details
+            .lock()
+            .ok()?
+            .iter()
+            .rev()
+            .find(|d| d.summary.call_id == target)
+            .cloned()
     }
 
     pub fn recent_details(&self, limit: usize) -> Vec<McpCallDetail> {
@@ -305,6 +364,20 @@ impl GatewayRuntimeOptions {
     }
 }
 
+/// 远程 `mcp_test_tool` 调试调用请求参数。
+#[derive(Debug, Clone, Default)]
+pub struct ToolTestRequest {
+    pub service_id: Option<String>,
+    pub scope: Option<String>,
+    pub upstream_id: Option<String>,
+    pub tool_name: String,
+    pub arguments: Option<serde_json::Value>,
+    pub project_id: Option<String>,
+    pub client_kind: Option<String>,
+    pub dry_run: bool,
+    pub timeout: Duration,
+}
+
 struct ListenerHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
@@ -312,6 +385,7 @@ struct ListenerHandle {
 
 /// 单机常驻本地 `MCP` 网关运行时（实现 `McpGatewayController`）。
 pub struct McpGatewayRuntime {
+    self_weak: Weak<Self>,
     opts: GatewayRuntimeOptions,
     fallback_token: McpEntryToken,
     config: RwLock<Arc<EffectiveConfig>>,
@@ -319,6 +393,7 @@ pub struct McpGatewayRuntime {
     state: RwLock<McpGatewayState>,
     last_error: RwLock<Option<String>>,
     draining: AtomicBool,
+    managed_listener: AtomicBool,
     in_flight_calls: AtomicUsize,
     sessions: Arc<SessionStore>,
     logs: Arc<ServiceLogStore>,
@@ -327,6 +402,7 @@ pub struct McpGatewayRuntime {
     memory: Arc<ProcessMemoryTracker>,
     telemetry: Arc<CallTelemetryStore>,
     listener: AsyncMutex<Option<ListenerHandle>>,
+    reaper: AsyncMutex<Option<ListenerHandle>>,
     bound_addr: RwLock<Option<SocketAddr>>,
 }
 
@@ -352,7 +428,8 @@ impl McpGatewayRuntime {
             McpGatewayState::Disabled
         };
 
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
             opts,
             fallback_token,
             config: RwLock::new(initial_cfg),
@@ -360,6 +437,7 @@ impl McpGatewayRuntime {
             state: RwLock::new(initial_state),
             last_error: RwLock::new(None),
             draining: AtomicBool::new(false),
+            managed_listener: AtomicBool::new(false),
             in_flight_calls: AtomicUsize::new(0),
             sessions: Arc::new(SessionStore::new()),
             logs,
@@ -368,8 +446,467 @@ impl McpGatewayRuntime {
             memory: Arc::new(ProcessMemoryTracker::new()),
             telemetry: Arc::new(CallTelemetryStore::new()),
             listener: AsyncMutex::new(None),
+            reaper: AsyncMutex::new(None),
             bound_addr: RwLock::new(None),
         }))
+    }
+
+    /// 启用由配置热更新自动托管的监听生命周期（配置变更端口/启用状态时自动启停或重绑）。
+    pub fn enable_managed_listener(&self) {
+        self.managed_listener.store(true, Ordering::Release);
+    }
+
+    pub fn entry_tokens(&self) -> Vec<McpEntryToken> {
+        self.effective_config()
+            .entry_tokens
+            .iter()
+            .map(|c| c.meta.clone())
+            .collect()
+    }
+
+    pub fn default_entry_token(&self) -> Option<McpEntryToken> {
+        let tokens = self.entry_tokens();
+        tokens
+            .iter()
+            .find(|t| t.is_default && t.token.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                tokens
+                    .iter()
+                    .find(|t| t.token.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            })
+            .cloned()
+            .or_else(|| Some(self.fallback_token.clone()))
+    }
+
+    pub fn endpoint_url(&self) -> String {
+        let cfg = self.effective_config();
+        let listen_addr = self
+            .bound_addr
+            .read()
+            .ok()
+            .and_then(|g| g.map(|a| a.to_string()))
+            .unwrap_or_else(|| cfg.listen_addr.clone());
+        format!("http://{listen_addr}/mcp")
+    }
+
+    pub fn in_flight_live_snapshot(&self) -> Vec<McpLiveCallEvent> {
+        self.telemetry.in_flight_live_snapshot()
+    }
+
+    pub fn get_call_detail(&self, call_id: &str) -> Option<McpCallDetail> {
+        self.telemetry.get_detail(call_id)
+    }
+
+    pub fn get_service_logs(&self, service_id: &str, max_lines: usize) -> McpServiceLogsResult {
+        self.logs.get_logs_result(service_id, max_lines)
+    }
+
+    pub fn clear_service_logs(&self, service_id: &str) {
+        self.logs.clear(service_id);
+    }
+
+    pub fn flush_prefix_cache_result(
+        &self,
+        session_ids: Option<&[String]>,
+    ) -> McpFlushPrefixCacheResult {
+        let res = self.flush_prefix_cache(session_ids);
+        McpFlushPrefixCacheResult {
+            ok: true,
+            synced_sessions: res.synced_sessions,
+            active_sessions: res.active_sessions,
+            config_version: res.config_version,
+        }
+    }
+
+    /// 唤醒指定上游服务（立即拉起实例并刷新目录缓存），返回生命周期结果。
+    pub async fn wake_service(&self, service_id: &str) -> McpLifecycleActionResult {
+        let sid = service_id.trim();
+        let cfg = self.effective_config();
+        let Some(ru) = cfg.upstreams.get(sid) else {
+            return McpLifecycleActionResult {
+                ok: false,
+                action: String::from("wake"),
+                service_id: Some(sid.to_owned()),
+                error: Some(format!("upstream {sid:?} not found")),
+                ..McpLifecycleActionResult::default()
+            };
+        };
+        if !ru.def.enabled {
+            return McpLifecycleActionResult {
+                ok: false,
+                action: String::from("wake"),
+                service_id: Some(sid.to_owned()),
+                error: Some(format!("upstream {sid:?} is disabled")),
+                ..McpLifecycleActionResult::default()
+            };
+        }
+        let proj = if ru.scope == MCP_SCOPE_GLOBAL {
+            ""
+        } else {
+            ru.scope.as_str()
+        };
+        match self.pool.acquire_instance(&cfg, ru, proj, "wake", "wake").await {
+            Ok(_) => {
+                if let Err(err) = self.pool.refresh_catalog(&cfg, ru).await {
+                    tracing::warn!(service_id = %sid, error = %err, "唤醒上游后刷新目录失败");
+                }
+                let (upstreams, _) = self.pool.runtime_statuses(&cfg, &self.memory);
+                let found = upstreams.into_iter().find(|u| u.service_id == sid);
+                McpLifecycleActionResult {
+                    ok: true,
+                    action: String::from("wake"),
+                    service_id: Some(sid.to_owned()),
+                    status: found.as_ref().map(|u| format!("{:?}", u.status).to_ascii_lowercase()),
+                    health: found.as_ref().map(|u| format!("{:?}", u.health).to_ascii_lowercase()),
+                    lifecycle: found.map(|u| u.lifecycle),
+                    slept_count: 0,
+                    error: None,
+                }
+            }
+            Err(err) => McpLifecycleActionResult {
+                ok: false,
+                action: String::from("wake"),
+                service_id: Some(sid.to_owned()),
+                status: Some(String::from("failed")),
+                health: Some(String::from("unhealthy")),
+                lifecycle: None,
+                slept_count: 0,
+                error: Some(self.redactor().redact_error_text(&err.to_string())),
+            },
+        }
+    }
+
+    /// 休眠单个上游服务并回收对应运行实例。
+    pub async fn sleep_service(&self, service_id: &str) -> McpLifecycleActionResult {
+        let sid = service_id.trim();
+        let cfg = self.effective_config();
+        let slept = self.pool.sleep_service(sid).await;
+        let (upstreams, _) = self.pool.runtime_statuses(&cfg, &self.memory);
+        let found = upstreams.into_iter().find(|u| u.service_id == sid);
+        McpLifecycleActionResult {
+            ok: true,
+            action: String::from("sleep"),
+            service_id: Some(sid.to_owned()),
+            status: found
+                .as_ref()
+                .map(|u| format!("{:?}", u.status).to_ascii_lowercase())
+                .or_else(|| Some(String::from("sleeping"))),
+            health: found
+                .as_ref()
+                .map(|u| format!("{:?}", u.health).to_ascii_lowercase()),
+            lifecycle: found.map(|u| u.lifecycle),
+            slept_count: slept,
+            error: None,
+        }
+    }
+
+    /// 休眠全部运行中的上游服务，返回符合 Flutter `MCPLifecycleActionResult` 契约的结果。
+    pub async fn sleep_all_action(&self, include_always_on: bool) -> McpLifecycleActionResult {
+        let slept = self.pool.sleep_all(include_always_on).await;
+        McpLifecycleActionResult {
+            ok: true,
+            action: String::from("sleep_all"),
+            service_id: None,
+            status: Some(String::from("sleeping")),
+            health: None,
+            lifecycle: None,
+            slept_count: slept,
+            error: None,
+        }
+    }
+
+    /// 对指定上游执行连通性与工具目录探测（用于 `mcp_test_upstream`）。
+    pub async fn test_upstream(
+        &self,
+        service_id: &str,
+        timeout: Duration,
+    ) -> McpUpstreamTestResult {
+        let sid = service_id.trim();
+        let cfg = self.effective_config();
+        let Some(ru) = cfg.upstreams.get(sid) else {
+            return McpUpstreamTestResult {
+                ok: false,
+                service_id: sid.to_owned(),
+                transport: String::new(),
+                error: Some(format!("upstream {sid:?} not found")),
+                ..McpUpstreamTestResult::default()
+            };
+        };
+        let transport_str = serde_json::to_value(ru.def.transport)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("{:?}", ru.def.transport).to_ascii_lowercase());
+        let started = Instant::now();
+        let eff_timeout = if timeout.is_zero() {
+            Duration::from_secs(25)
+        } else {
+            timeout.clamp(Duration::from_secs(3), Duration::from_secs(120))
+        };
+
+        let res = tokio::time::timeout(eff_timeout, self.pool.refresh_catalog(&cfg, ru)).await;
+        let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+
+        match res {
+            Ok(Ok(cat)) => {
+                let (upstreams, _) = self.pool.runtime_statuses(&cfg, &self.memory);
+                let found = upstreams.into_iter().find(|u| u.service_id == sid);
+                let (tools, estimated_tokens) = match found {
+                    Some(u) => (u.tools, u.estimated_tokens),
+                    None => (Vec::new(), 0),
+                };
+                McpUpstreamTestResult {
+                    ok: true,
+                    service_id: sid.to_owned(),
+                    transport: transport_str,
+                    duration_ms,
+                    server_name: ru.def.title.clone().or_else(|| Some(ru.def.id.clone())),
+                    server_version: None,
+                    instructions: cat.instructions,
+                    tool_count: tools.len(),
+                    estimated_tokens,
+                    tools,
+                    error: None,
+                }
+            }
+            Ok(Err(err)) => McpUpstreamTestResult {
+                ok: false,
+                service_id: sid.to_owned(),
+                transport: transport_str,
+                duration_ms,
+                error: Some(self.redactor().redact_error_text(&err.to_string())),
+                ..McpUpstreamTestResult::default()
+            },
+            Err(_) => McpUpstreamTestResult {
+                ok: false,
+                service_id: sid.to_owned(),
+                transport: transport_str,
+                duration_ms,
+                error: Some(format!(
+                    "test upstream timed out after {}s",
+                    eff_timeout.as_secs()
+                )),
+                ..McpUpstreamTestResult::default()
+            },
+        }
+    }
+
+    /// 远程工具沙盒试运行（用于 `mcp_test_tool`），支持 `dry_run` 与完整脱敏请求/响应回显。
+    pub async fn test_tool(&self, req: ToolTestRequest) -> McpToolTestResult {
+        let cfg = self.effective_config();
+        let redactor = self.redactor();
+        let args_val = req
+            .arguments
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let (req_redacted, _, _) = redactor.prepare_payload_for_storage(&args_val);
+
+        let sid = req
+            .service_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                req.upstream_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|uid| {
+                        let sc = req
+                            .scope
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(MCP_SCOPE_GLOBAL);
+                        format_mcp_service_id(sc, uid)
+                    })
+            })
+            .unwrap_or_default();
+
+        let tool_name = req.tool_name.trim();
+        if sid.is_empty() || tool_name.is_empty() {
+            return McpToolTestResult {
+                ok: false,
+                dry_run: req.dry_run,
+                service_id: sid,
+                resolved_tool: tool_name.to_owned(),
+                redacted_request: Some(req_redacted),
+                error: Some(String::from("service_id and tool_name are required")),
+                ..McpToolTestResult::default()
+            };
+        }
+
+        let Some(ru) = cfg.upstreams.get(&sid) else {
+            return McpToolTestResult {
+                ok: false,
+                dry_run: req.dry_run,
+                service_id: sid.clone(),
+                resolved_tool: tool_name.to_owned(),
+                redacted_request: Some(req_redacted),
+                error: Some(format!("upstream {sid:?} not found")),
+                ..McpToolTestResult::default()
+            };
+        };
+
+        let proj_id = req
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if ru.scope == MCP_SCOPE_GLOBAL {
+                    ""
+                } else {
+                    ru.scope.as_str()
+                }
+            });
+        let agent = req
+            .client_kind
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("test");
+
+        let effective_name = format!("{}__{tool_name}", ru.def.id);
+        if req.dry_run {
+            return McpToolTestResult {
+                ok: true,
+                dry_run: true,
+                is_error: false,
+                duration_ms: 0,
+                service_id: sid,
+                resolved_upstream: ru.def.id.clone(),
+                resolved_tool: tool_name.to_owned(),
+                effective_name,
+                content: Vec::new(),
+                structured_content: None,
+                redacted_request: Some(req_redacted),
+                redacted_response: None,
+                truncated: false,
+                error: None,
+            };
+        }
+
+        let started = Instant::now();
+        let eff_timeout = if req.timeout.is_zero() {
+            Duration::from_secs(30)
+        } else {
+            req.timeout.clamp(Duration::from_secs(3), Duration::from_secs(120))
+        };
+
+        let call_fut = async {
+            let inst = self
+                .pool
+                .acquire_instance(&cfg, ru, proj_id, "tool-test", agent)
+                .await?;
+            inst.inc_in_flight();
+            let res = inst.client.call_tool(tool_name, args_val).await;
+            inst.dec_in_flight();
+            res
+        };
+
+        let outcome = tokio::time::timeout(eff_timeout, call_fut).await;
+        let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+
+        match outcome {
+            Ok(Ok(val)) => {
+                let is_error = val
+                    .get("isError")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let (resp_redacted, _, resp_trunc) = redactor.prepare_payload_for_storage(&val);
+                let content = extract_content_blocks(&val, &redactor);
+                let structured_content = val.get("structuredContent").cloned();
+                let err_text = if is_error {
+                    extract_tool_error_text(&val).map(|t| redactor.redact_error_text(&t))
+                } else {
+                    None
+                };
+                McpToolTestResult {
+                    ok: !is_error,
+                    dry_run: false,
+                    is_error,
+                    duration_ms,
+                    service_id: sid,
+                    resolved_upstream: ru.def.id.clone(),
+                    resolved_tool: tool_name.to_owned(),
+                    effective_name,
+                    content,
+                    structured_content,
+                    redacted_request: Some(req_redacted),
+                    redacted_response: Some(resp_redacted),
+                    truncated: resp_trunc,
+                    error: err_text,
+                }
+            }
+            Ok(Err(err)) => McpToolTestResult {
+                ok: false,
+                dry_run: false,
+                is_error: true,
+                duration_ms,
+                service_id: sid,
+                resolved_upstream: ru.def.id.clone(),
+                resolved_tool: tool_name.to_owned(),
+                effective_name,
+                redacted_request: Some(req_redacted),
+                error: Some(redactor.redact_error_text(&err.to_string())),
+                ..McpToolTestResult::default()
+            },
+            Err(_) => McpToolTestResult {
+                ok: false,
+                dry_run: false,
+                is_error: true,
+                duration_ms,
+                service_id: sid,
+                resolved_upstream: ru.def.id.clone(),
+                resolved_tool: tool_name.to_owned(),
+                effective_name,
+                redacted_request: Some(req_redacted),
+                error: Some(format!(
+                    "tool test timed out after {}s",
+                    eff_timeout.as_secs()
+                )),
+                ..McpToolTestResult::default()
+            },
+        }
+    }
+
+    /// 重放本地历史调用记录（用于 `mcp_replay_call`），支持覆盖请求参数。
+    pub async fn replay_call(
+        &self,
+        call_id: &str,
+        args_override: Option<serde_json::Value>,
+        timeout: Duration,
+    ) -> McpToolTestResult {
+        let Some(detail) = self.get_call_detail(call_id) else {
+            return McpToolTestResult {
+                ok: false,
+                error: Some(format!("call detail {call_id:?} not found on this device")),
+                ..McpToolTestResult::default()
+            };
+        };
+        let args = args_override.or_else(|| {
+            detail
+                .request_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        });
+        let tool_name = detail
+            .summary
+            .original_tool_name
+            .clone()
+            .unwrap_or_else(|| detail.summary.tool_name.clone());
+        self.test_tool(ToolTestRequest {
+            service_id: Some(detail.summary.service_id),
+            scope: None,
+            upstream_id: Some(detail.summary.upstream_id),
+            tool_name,
+            arguments: args,
+            project_id: detail.summary.project_id,
+            client_kind: detail.summary.client_kind,
+            dry_run: false,
+            timeout,
+        })
+        .await
     }
 
     pub fn fallback_entry_token(&self) -> &McpEntryToken {
@@ -431,6 +968,9 @@ impl McpGatewayRuntime {
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/health", get(handle_health))
+            .route("/admin/status", get(handle_admin_status))
+            .route("/admin/sleep-all", post(handle_admin_sleep_all))
+            .route("/admin/flush-cache", post(handle_admin_flush_cache))
             .route(
                 "/mcp",
                 get(handle_mcp_get)
@@ -444,6 +984,64 @@ impl McpGatewayRuntime {
                     .delete(handle_mcp_delete),
             )
             .with_state(Arc::clone(self))
+    }
+
+    /// 启动后台空闲回收协程（每 15 秒回收过期会话与空闲 `OnDemand` 上游进程）。
+    async fn ensure_reaper_started(self: &Arc<Self>) {
+        let mut rg = self.reaper.lock().await;
+        if rg.is_some() {
+            return;
+        }
+        let (tx, mut rx) = oneshot::channel::<()>();
+        let gw_weak = Arc::downgrade(self);
+        let jh = tokio::spawn(async move {
+            let period = Duration::from_secs(15);
+            let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    _ = ticker.tick() => {
+                        let Some(gw) = gw_weak.upgrade() else {
+                            break;
+                        };
+                        let cfg = gw.effective_config();
+                        let default_idle_sec = u64::from(cfg.settings.idle_stop_minutes) * 60;
+                        let _ = gw.pool.reap_idle_instances_with_default(default_idle_sec).await;
+                        let expired = gw.sessions.reap_expired(
+                            cfg.settings.session_idle_minutes,
+                            sys::process::is_pid_alive,
+                        );
+                        for sid in expired {
+                            let _ = gw.pool.close_session_instances(&sid).await;
+                        }
+                    }
+                }
+            }
+        });
+        *rg = Some(ListenerHandle {
+            shutdown_tx: Some(tx),
+            join_handle: Some(jh),
+        });
+    }
+
+    async fn stop_listener_only(&self) {
+        let mut lg = self.listener.lock().await;
+        if let Some(mut prev) = lg.take() {
+            if let Some(tx) = prev.shutdown_tx.take() {
+                if let Err(_dropped) = tx.send(()) {
+                    // 监听任务已先退出
+                }
+            }
+            if let Some(jh) = prev.join_handle.take() {
+                if let Err(_timeout) = tokio::time::timeout(Duration::from_secs(2), jh).await {
+                    // 超时后由任务自然回收
+                }
+            }
+        }
+        if let Ok(mut bg) = self.bound_addr.write() {
+            *bg = None;
+        }
     }
 
     /// 绑定本机回环地址启动本地 MCP 网关 HTTP/SSE 服务（拒绝一切非回环地址）。
@@ -512,15 +1110,35 @@ impl McpGatewayRuntime {
             shutdown_tx: Some(shutdown_tx),
             join_handle: Some(join_handle),
         });
+        drop(lg);
+        self.ensure_reaper_started().await;
         Ok(local_addr)
     }
 
     pub fn build_report_request(&self) -> McpGatewayReportRequest {
+        let calls = self.telemetry.drain_pending_summaries();
+        self.build_report_request_with_calls(calls)
+    }
+
+    /// 构造运行态上报请求但暂不出队待上报调用日志，配合 `ack_reported_calls` 确保网络失败时不丢失调用记录。
+    pub fn build_report_request_peek(&self) -> (McpGatewayReportRequest, usize) {
+        let calls = self.telemetry.peek_pending_summaries();
+        let count = calls.len();
+        (self.build_report_request_with_calls(calls), count)
+    }
+
+    pub fn ack_reported_calls(&self, count: usize) {
+        self.telemetry.ack_pending_summaries(count);
+    }
+
+    fn build_report_request_with_calls(
+        &self,
+        calls: Vec<McpCallSummary>,
+    ) -> McpGatewayReportRequest {
         let cfg = self.effective_config();
         let (upstreams, total_memory) = self.pool.runtime_statuses(&cfg, &self.memory);
         let summary = self.machine_summary_with_upstreams(&cfg, &upstreams, total_memory);
         let active_sessions = self.sessions.active_sessions_dto();
-        let calls = self.telemetry.drain_pending_summaries();
         let enabled_names: Vec<String> = cfg
             .upstreams
             .values()
@@ -1133,7 +1751,8 @@ impl McpGatewayController for McpGatewayRuntime {
         envelope: McpConfigSyncEnvelope,
     ) -> BoxFuture<'a, Result<(), McpGatewayError>> {
         Box::pin(async move {
-            let prev_freeze = self.effective_config().settings.freeze_session_tools;
+            let prev_cfg = self.effective_config();
+            let prev_freeze = prev_cfg.settings.freeze_session_tools;
             let next_cfg = Arc::new(resolve_effective_config(
                 Some(&envelope),
                 std::slice::from_ref(&self.fallback_token),
@@ -1154,6 +1773,30 @@ impl McpGatewayController for McpGatewayRuntime {
                     } else {
                         McpGatewayState::Disabled
                     };
+                }
+            }
+
+            // 托管监听模式下，当 `enabled` 或监听地址变化时动态启停/重绑回环监听器。
+            if self.managed_listener.load(Ordering::Acquire) && !self.draining.load(Ordering::Acquire)
+            {
+                if !next_cfg.enabled {
+                    self.stop_listener_only().await;
+                    self.sessions.close_all();
+                    let _ = self.pool.sleep_all(true).await;
+                } else if let Some(arc_self) = self.self_weak.upgrade() {
+                    let desired_addr: Option<SocketAddr> = next_cfg.listen_addr.parse().ok();
+                    let current_addr = self.bound_addr.read().ok().and_then(|g| *g);
+                    if let Some(target) = desired_addr {
+                        if current_addr != Some(target) {
+                            if let Err(err) = arc_self.start_listener(target).await {
+                                tracing::warn!(
+                                    addr = %target,
+                                    error = %err,
+                                    "配置热更新重绑本地 MCP 监听端口失败"
+                                );
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1195,6 +1838,20 @@ impl McpGatewayController for McpGatewayRuntime {
             }
             self.sessions.close_all();
             let _ = self.pool.sleep_all(true).await;
+
+            let mut rg = self.reaper.lock().await;
+            if let Some(mut handle) = rg.take() {
+                if let Some(tx) = handle.shutdown_tx.take() {
+                    if let Err(_dropped) = tx.send(()) {
+                        // 回收协程已先退出
+                    }
+                }
+                if let Some(jh) = handle.join_handle.take() {
+                    if let Err(_timeout) = tokio::time::timeout(Duration::from_secs(2), jh).await {
+                        // 超时后由任务自然回收
+                    }
+                }
+            }
 
             let mut lg = self.listener.lock().await;
             if let Some(mut handle) = lg.take() {
@@ -1267,6 +1924,135 @@ async fn handle_health(
     .into_response()
 }
 
+fn validate_admin_request(
+    gw: &McpGatewayRuntime,
+    remote_addr: SocketAddr,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<(), Response> {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !is_loopback_ip(remote_addr.ip()) || !is_loopback_host_header(host) {
+        return Err((StatusCode::FORBIDDEN, "forbidden: loopback only").into_response());
+    }
+    let cfg = gw.effective_config();
+    let cand_tok = extract_entry_token(headers, query_token);
+    let matched_cfg = match_entry_token(&cfg.entry_tokens, &cand_tok).is_some();
+    let matched_fallback = gw
+        .fallback_token
+        .token
+        .as_deref()
+        .is_some_and(|ft| !ft.is_empty() && ft == cand_tok);
+    if !matched_cfg && !matched_fallback {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized").into_response());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct AdminSleepQuery {
+    #[serde(default)]
+    include_always_on: bool,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn handle_admin_status(
+    State(gw): State<Arc<McpGatewayRuntime>>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<AdminSleepQuery>,
+) -> Response {
+    if let Err(resp) = validate_admin_request(&gw, remote_addr, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let (report, _) = gw.build_report_request_peek();
+    axum::Json(report).into_response()
+}
+
+async fn handle_admin_sleep_all(
+    State(gw): State<Arc<McpGatewayRuntime>>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<AdminSleepQuery>,
+) -> Response {
+    if let Err(resp) = validate_admin_request(&gw, remote_addr, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let res = gw.sleep_all_action(q.include_always_on).await;
+    axum::Json(res).into_response()
+}
+
+async fn handle_admin_flush_cache(
+    State(gw): State<Arc<McpGatewayRuntime>>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<AdminSleepQuery>,
+) -> Response {
+    if let Err(resp) = validate_admin_request(&gw, remote_addr, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let res = gw.flush_prefix_cache_result(None);
+    axum::Json(res).into_response()
+}
+
+fn extract_content_blocks(
+    val: &serde_json::Value,
+    redactor: &Redactor,
+) -> Vec<McpToolContentBlock> {
+    let Some(arr) = val.get("content").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let kind = obj
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("text")
+            .to_owned();
+        let text = obj
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| redactor.redact_error_text(s));
+        let data = obj
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let mime_type = obj
+            .get("mimeType")
+            .or_else(|| obj.get("mime_type"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let uri = obj
+            .get("uri")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let name = obj
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let description = obj
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| redactor.redact_error_text(s));
+        out.push(McpToolContentBlock {
+            kind,
+            text,
+            data,
+            mime_type,
+            uri,
+            name,
+            description,
+        });
+    }
+    out
+}
+
 fn validate_inbound_security(
     gw: &McpGatewayRuntime,
     remote_addr: SocketAddr,
@@ -1308,6 +2094,9 @@ fn validate_inbound_security(
     }
 
     let cfg = gw.effective_config();
+    if !cfg.enabled {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "gateway is disabled").into_response());
+    }
     let cand_tok = extract_entry_token(headers, query.token.as_deref());
     let Some(matched_tok) = match_entry_token(&cfg.entry_tokens, &cand_tok).cloned() else {
         let mut resp = (

@@ -1,7 +1,9 @@
 mod cli;
 mod cmd_monitor;
 mod cmd_ops;
+mod cmd_remote;
 mod cmd_serve;
+mod cmd_ws;
 mod fastpath;
 
 use std::io::{self, Write};
@@ -13,7 +15,7 @@ use sys::fs_atomic::write_atomic;
 
 use crate::cli::{Cli, Commands, OpenapiArgs};
 use crate::cmd_monitor::{run_local, run_monitor};
-use crate::cmd_ops::{run_doctor_sync, run_mcp, run_setup_sync, run_skill};
+use crate::cmd_ops::{run_doctor_sync, run_mcp, run_quota, run_setup_sync, run_skill};
 use crate::cmd_serve::run_serve;
 use crate::fastpath::{run_hook, run_statusline};
 
@@ -129,6 +131,10 @@ fn run_with_async_runtime(command: Commands) -> ExitCode {
             }
             Commands::Skill(args) => {
                 run_skill(args).await?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Commands::Quota(args) => {
+                run_quota(args).await?;
                 Ok(ExitCode::SUCCESS)
             }
             Commands::Hook(_)

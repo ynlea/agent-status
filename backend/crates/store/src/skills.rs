@@ -11,7 +11,8 @@ use core_types::skill::{
     SkillConfigSyncEnvelope, SkillDeployMode, SkillImportCommitRequest, SkillImportCommitResponse,
     SkillImportItemResult, SkillImportItemStatus, SkillMachineStatus,
     SkillMachinesOverviewResponse, SkillRecord, SkillReportRequest, SkillScope, SkillSettings,
-    SkillSource, SkillSourceKind, SkillSyncState, SKILL_DEFAULT_MAX_COMPRESSED_BYTES,
+    SkillSource, SkillSourceAuthType, SkillSourceKind, SkillSyncState,
+    SKILL_DEFAULT_MAX_COMPRESSED_BYTES,
     SKILL_DEFAULT_MAX_FILE_COUNT, SKILL_DEFAULT_MAX_UNCOMPRESSED_BYTES,
     SKILL_DEFAULT_UPDATE_INTERVAL_HOURS, SKILL_MAX_SNAPSHOTS_PER_MACHINE,
 };
@@ -962,9 +963,17 @@ impl SkillStore for SqliteStore {
                 )
                 .optional()?;
 
+            let clear_inline = norm.auth_type == SkillSourceAuthType::None
+                || (encrypted_token.is_none()
+                    && norm
+                        .secret_name
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()));
             let (created_ms, enc_ver, nonce, ct) = match (existing, encrypted_token) {
+                (Some((c, _, _, _)), _) if clear_inline => (c, 0, String::new(), String::new()),
                 (Some((c, _, _, _)), Some((n, cipher))) => (c, ENC_VERSION_V1, n, cipher),
                 (Some((c, ev, n, cipher)), None) => (c, ev, n, cipher),
+                (None, _) if clear_inline => (now_ms, 0, String::new(), String::new()),
                 (None, Some((n, cipher))) => (now_ms, ENC_VERSION_V1, n, cipher),
                 (None, None) => (now_ms, 0, String::new(), String::new()),
             };
@@ -1030,17 +1039,20 @@ impl SkillStore for SqliteStore {
     ) -> Result<Option<String>, StoreError> {
         let sid = source_id.trim();
         let conn = self.borrow_reader()?;
-        let row: Option<(String, String, String)> = conn
+        let row: Option<(String, String, String, String)> = conn
             .query_row(
-                "SELECT secret_name, token_nonce, token_ciphertext
+                "SELECT auth_type, secret_name, token_nonce, token_ciphertext
                  FROM skill_sources WHERE id = ?1",
                 params![sid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((secret_name, nonce, ct)) = row else {
+        let Some((auth_type, secret_name, nonce, ct)) = row else {
             return Err(StoreError::SkillNotFound(sid.to_owned()));
         };
+        if auth_type.trim().eq_ignore_ascii_case("none") {
+            return Ok(None);
+        }
         if !nonce.is_empty() && !ct.is_empty() {
             let key = self.get_master_key()?;
             let plain = decrypt_secret(&key, &skill_source_token_aad(sid), &nonce, &ct)?;
@@ -1141,17 +1153,15 @@ impl SkillStore for SqliteStore {
                 src.updated_at_ms = upd_ms;
             }
             let enabled = src.enabled;
+            let auth_none = src.auth_type == SkillSourceAuthType::None;
             sources.push(src);
-            if !enabled {
+            if !enabled || auth_none {
                 continue;
             }
             if !nonce.is_empty() && !ct.is_empty() {
                 let key = ensure_key()?;
                 let plain = decrypt_secret(&key, &skill_source_token_aad(&sid), &nonce, &ct)?;
-                resolved_secrets.insert(format!("skill_source:{sid}"), plain.clone());
-                if !secret_name.is_empty() {
-                    resolved_secrets.insert(secret_name, plain);
-                }
+                resolved_secrets.insert(format!("skill_source:{sid}"), plain);
             } else if !secret_name.is_empty() {
                 needed_secret_names.insert(secret_name);
             }

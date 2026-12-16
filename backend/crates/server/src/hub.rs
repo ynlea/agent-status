@@ -102,10 +102,10 @@ impl WsHub {
             return;
         }
         let sender = {
-            let Ok(guard) = self.inner.lock() else {
+            let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
-            guard.clients.get(&peer_id).cloned()
+            guard.clients.remove(&peer_id)
         };
         if let Some(tx) = sender {
             self.attach_monitor_sender(peer_id, mid, tx);

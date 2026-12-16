@@ -39,7 +39,7 @@ pub use crate::deploy::{
     RemovePlan, RemoveRequest, RemoveResult, ResolveConflictOutcome, ResolveConflictRequest,
     TargetInspection, TrackedCopyManifest,
 };
-pub use crate::engine::LocalSkillProjectionEngine;
+pub use crate::engine::{ConflictResolveHint, LocalSkillProjectionEngine, SkillScanOptions};
 pub use crate::frontmatter::{
     derive_skill_slug, find_skill_md_in_dir, parse_skill_file, parse_skill_markdown,
     resolve_unpacked_skill_root, validate_frontmatter, ParsedSkillMd, SkillFrontmatter,
@@ -50,7 +50,9 @@ pub use crate::hash::{
     should_exclude_entry_name, should_exclude_rel_path, slugify_skill_name, TreeHashResult,
 };
 pub use crate::market::{
-    preview_archive_bytes, preview_directory, DefaultSkillSourceResolver, MarketResolverConfig,
+    check_remote_skill_update, preview_archive_bytes, preview_archive_bytes_with_bytes,
+    preview_directory, preview_directory_with_bytes, DefaultSkillSourceResolver,
+    MarketResolverConfig,
 };
 pub use crate::source_parser::{
     is_cloud_metadata_host, is_cloud_metadata_ip, is_private_or_special_ip, parse_source_input,

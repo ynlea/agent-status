@@ -431,7 +431,7 @@ pub fn parse_litellm_json(bytes: &[u8]) -> Result<Vec<ModelPriceInfo>, String> {
             caps.push(String::from("tools"));
         }
         if flex_bool(map.get("supports_prompt_caching")) || cache_read_per_mtok > 0.0 {
-            caps.push(String::from("prompt_caching"));
+            caps.push(String::from("caching"));
         }
         if flex_bool(map.get("supports_web_search")) {
             caps.push(String::from("web_search"));
@@ -589,7 +589,7 @@ pub fn parse_openrouter_json(bytes: &[u8]) -> Result<Vec<ModelPriceInfo>, String
             }
         }
         if cache_read_per_mtok > 0.0 || cache_write_per_mtok > 0.0 {
-            caps.push(String::from("prompt_caching"));
+            caps.push(String::from("caching"));
         }
 
         let is_variant = raw_lower.contains(':');

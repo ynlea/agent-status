@@ -119,116 +119,34 @@ impl ProcessMemoryTracker {
     }
 }
 
-#[cfg(target_os = "linux")]
 mod platform {
-    use std::fs::{self, File};
-    use std::io::{BufRead, BufReader};
-
     use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
     use super::ProcessTreeSnapshot;
 
     pub(super) fn capture_process_tree_snapshot() -> ProcessTreeSnapshot {
+        let rows = sys::process::snapshot_process_table();
         let mut snap = ProcessTreeSnapshot {
-            alive: HashSet::with_capacity(128),
-            children: HashMap::with_capacity(128),
+            alive: HashSet::with_capacity(rows.len().max(64)),
+            children: HashMap::with_capacity(rows.len().max(64)),
             rss_cache: HashMap::with_capacity(64),
         };
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return snap;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            let Ok(pid) = name_str.parse::<u32>() else {
-                continue;
-            };
+        for (pid, ppid, rss_opt) in rows {
             if pid == 0 {
                 continue;
             }
-            let stat_path = entry.path().join("stat");
-            let Ok(stat_str) = fs::read_to_string(stat_path) else {
-                continue;
-            };
-            // `comm` 字段可能含空格或括号，必须以最后一个 ')' 为界提取 `state` 与 `ppid`。
-            let Some(rparen) = stat_str.rfind(')') else {
-                continue;
-            };
-            let Some(rest) = stat_str.get(rparen + 1..) else {
-                continue;
-            };
-            let mut fields = rest.split_whitespace();
-            let _state = fields.next();
-            let Some(ppid_str) = fields.next() else {
-                continue;
-            };
-            let Ok(ppid) = ppid_str.parse::<u32>() else {
-                continue;
-            };
             snap.alive.insert(pid);
             if ppid > 0 {
                 snap.children.entry(ppid).or_default().push(pid);
+            }
+            if let Some(rss) = rss_opt {
+                snap.rss_cache.insert(pid, rss);
             }
         }
         snap
     }
 
     pub(super) fn read_process_memory_bytes(pid: u32) -> Option<i64> {
-        if pid == 0 {
-            return None;
-        }
-        let file = File::open(format!("/proc/{pid}/status")).ok()?;
-        let mut reader = BufReader::new(file);
-        let mut line = String::with_capacity(128);
-        let mut rss_anon: Option<i64> = None;
-        let mut vm_rss: Option<i64> = None;
-
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line).ok()?;
-            if n == 0 {
-                break;
-            }
-            if line.starts_with("RssAnon:") {
-                if let Some(kb) = parse_proc_kb(&line) {
-                    rss_anon = Some(kb.saturating_mul(1024));
-                }
-            } else if line.starts_with("VmRSS:") {
-                if let Some(kb) = parse_proc_kb(&line) {
-                    vm_rss = Some(kb.saturating_mul(1024));
-                }
-            }
-            if rss_anon.is_some() && vm_rss.is_some() {
-                break;
-            }
-        }
-
-        match (rss_anon, vm_rss) {
-            (Some(anon), _) if anon > 0 => Some(anon),
-            (_, Some(rss)) => Some(rss),
-            _ => None,
-        }
-    }
-
-    fn parse_proc_kb(line: &str) -> Option<i64> {
-        let (_, val) = line.split_once(':')?;
-        let first = val.split_whitespace().next()?;
-        let kb = first.parse::<i64>().ok()?;
-        (kb >= 0).then_some(kb)
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-mod platform {
-    use super::ProcessTreeSnapshot;
-
-    pub(super) fn capture_process_tree_snapshot() -> ProcessTreeSnapshot {
-        ProcessTreeSnapshot::default()
-    }
-
-    pub(super) fn read_process_memory_bytes(_pid: u32) -> Option<i64> {
-        None
+        sys::process::read_process_memory_bytes(pid)
     }
 }

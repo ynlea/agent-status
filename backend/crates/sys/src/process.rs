@@ -42,6 +42,27 @@ pub fn read_process_ancestors(pid: u32, max_depth: usize) -> Vec<u32> {
     platform::read_ancestors_impl(pid, max_depth)
 }
 
+/// 采集当前系统的进程父子关系快照，返回 `(pid, ppid, optional_rss_bytes)` 列表，供跨平台进程树内存统计使用。
+pub fn snapshot_process_table() -> Vec<(u32, u32, Option<i64>)> {
+    platform::snapshot_process_table_impl()
+}
+
+/// 读取单个进程的驻留内存占用（字节）；不支持或进程已退出时返回 `None`。
+pub fn read_process_memory_bytes(pid: u32) -> Option<i64> {
+    if pid == 0 {
+        return None;
+    }
+    platform::read_process_memory_bytes_impl(pid)
+}
+
+/// 读取指定进程的当前工作目录（Linux `/proc/<pid>/cwd`，macOS `lsof`）。
+pub fn read_process_cwd(pid: u32) -> Option<String> {
+    if pid <= 1 {
+        return None;
+    }
+    platform::read_process_cwd_impl(pid)
+}
+
 pub(crate) fn walk_owner_pid<F>(start_pid: u32, agent_hint: &str, mut lookup: F) -> Option<u32>
 where
     F: FnMut(u32) -> Option<(u32, String)>,
@@ -120,6 +141,26 @@ mod platform {
         Some((ppid, comm))
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn read_unix_parent_and_comm(pid: u32) -> Option<(u32, String)> {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "ppid=,comm=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let line = String::from_utf8_lossy(&out.stdout);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let ppid = parts.next()?.parse::<u32>().ok()?;
+        let comm = parts.collect::<Vec<_>>().join(" ");
+        Some((ppid, comm))
+    }
+
     pub(super) fn resolve_owner_pid_impl(start_pid: u32, agent_hint: &str) -> Option<u32> {
         let seed = if start_pid <= 1 {
             get_parent_pid()
@@ -135,8 +176,8 @@ mod platform {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = agent_hint;
-            is_pid_alive_impl(seed).then_some(seed)
+            walk_owner_pid(seed, agent_hint, read_unix_parent_and_comm)
+                .or_else(|| is_pid_alive_impl(seed).then_some(seed))
         }
     }
 
@@ -162,12 +203,183 @@ mod platform {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = max_depth;
-            if is_pid_alive_impl(pid) {
-                vec![pid]
-            } else {
-                Vec::new()
+            let mut out = Vec::with_capacity(max_depth.min(12));
+            let mut cur = pid;
+            for _ in 0..max_depth {
+                if cur <= 1 || out.contains(&cur) {
+                    break;
+                }
+                out.push(cur);
+                let Some((ppid, _)) = read_unix_parent_and_comm(cur) else {
+                    break;
+                };
+                if ppid <= 1 {
+                    break;
+                }
+                cur = ppid;
             }
+            out
+        }
+    }
+
+    pub(super) fn snapshot_process_table_impl() -> Vec<(u32, u32, Option<i64>)> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut out = Vec::with_capacity(128);
+            let Ok(entries) = std::fs::read_dir("/proc") else {
+                return out;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                let Ok(pid) = name_str.parse::<u32>() else {
+                    continue;
+                };
+                if pid == 0 {
+                    continue;
+                }
+                let stat_path = entry.path().join("stat");
+                let Ok(stat_str) = std::fs::read_to_string(stat_path) else {
+                    continue;
+                };
+                let Some(rparen) = stat_str.rfind(')') else {
+                    continue;
+                };
+                let Some(rest) = stat_str.get(rparen + 1..) else {
+                    continue;
+                };
+                let mut fields = rest.split_whitespace();
+                let _state = fields.next();
+                let Some(ppid_str) = fields.next() else {
+                    continue;
+                };
+                let Ok(ppid) = ppid_str.parse::<u32>() else {
+                    continue;
+                };
+                out.push((pid, ppid, None));
+            }
+            out
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let Ok(out) = std::process::Command::new("ps")
+                .args(["-eo", "pid=,ppid=,rss="])
+                .output()
+            else {
+                return Vec::new();
+            };
+            if !out.status.success() {
+                return Vec::new();
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut rows = Vec::with_capacity(128);
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let rss = parts
+                    .next()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|&kb| kb >= 0)
+                    .map(|kb| kb.saturating_mul(1024));
+                if pid > 0 {
+                    rows.push((pid, ppid, rss));
+                }
+            }
+            rows
+        }
+    }
+
+    pub(super) fn read_process_memory_bytes_impl(pid: u32) -> Option<i64> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::{BufRead, BufReader};
+            let file = std::fs::File::open(format!("/proc/{pid}/status")).ok()?;
+            let mut reader = BufReader::new(file);
+            let mut line = String::with_capacity(128);
+            let mut rss_anon: Option<i64> = None;
+            let mut vm_rss: Option<i64> = None;
+
+            let parse_kb = |l: &str| -> Option<i64> {
+                let (_, val) = l.split_once(':')?;
+                let first = val.split_whitespace().next()?;
+                let kb = first.parse::<i64>().ok()?;
+                (kb >= 0).then_some(kb)
+            };
+
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).ok()?;
+                if n == 0 {
+                    break;
+                }
+                if line.starts_with("RssAnon:") {
+                    if let Some(kb) = parse_kb(&line) {
+                        rss_anon = Some(kb.saturating_mul(1024));
+                    }
+                } else if line.starts_with("VmRSS:") {
+                    if let Some(kb) = parse_kb(&line) {
+                        vm_rss = Some(kb.saturating_mul(1024));
+                    }
+                }
+                if rss_anon.is_some() && vm_rss.is_some() {
+                    break;
+                }
+            }
+            match (rss_anon, vm_rss) {
+                (Some(anon), _) if anon > 0 => Some(anon),
+                (_, Some(rss)) => Some(rss),
+                _ => None,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "rss=", "-p", &pid.to_string()])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let kb = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<i64>()
+                .ok()?;
+            (kb >= 0).then_some(kb.saturating_mul(1024))
+        }
+    }
+
+    pub(super) fn read_process_cwd_impl(pid: u32) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let link = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+            link.to_str().map(str::to_owned)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let out = std::process::Command::new("lsof")
+                .args(["-a", "-d", "cwd", "-Fn", "-p", &pid.to_string()])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(path) = line.strip_prefix('n') {
+                    let trimmed = path.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+            }
+            None
         }
     }
 
@@ -185,6 +397,9 @@ mod platform {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -296,6 +511,50 @@ mod platform {
             cur = *ppid;
         }
         out
+    }
+
+    pub(super) fn snapshot_process_table_impl() -> Vec<(u32, u32, Option<i64>)> {
+        snapshot_process_tree()
+            .into_iter()
+            .filter(|(pid, _)| *pid > 0)
+            .map(|(pid, (ppid, _))| (pid, ppid, None))
+            .collect()
+    }
+
+    pub(super) fn read_process_memory_bytes_impl(pid: u32) -> Option<i64> {
+        // SAFETY: `OpenProcess` 仅请求只读有限查询权限，句柄在本函数内立即关闭。
+        #[expect(unsafe_code, reason = "调用 Win32 OpenProcess 读取目标进程内存占用")]
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut counters: PROCESS_MEMORY_COUNTERS = PROCESS_MEMORY_COUNTERS {
+            cb: u32::try_from(core::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or(0),
+            PageFaultCount: 0,
+            PeakWorkingSetSize: 0,
+            WorkingSetSize: 0,
+            QuotaPeakPagedPoolUsage: 0,
+            QuotaPagedPoolUsage: 0,
+            QuotaPeakNonPagedPoolUsage: 0,
+            QuotaNonPagedPoolUsage: 0,
+            PagefileUsage: 0,
+            PeakPagefileUsage: 0,
+        };
+        // SAFETY: `handle` 为有效只读进程句柄，`counters.cb` 已按 Win32 契约初始化为结构体字节大小。
+        #[expect(unsafe_code, reason = "调用 Win32 K32GetProcessMemoryInfo 读取工作集内存并关闭句柄")]
+        let ok = unsafe {
+            let res = K32GetProcessMemoryInfo(handle, &mut counters, counters.cb);
+            let _ = CloseHandle(handle);
+            res
+        };
+        if ok == 0 {
+            return None;
+        }
+        i64::try_from(counters.WorkingSetSize).ok()
+    }
+
+    pub(super) fn read_process_cwd_impl(_pid: u32) -> Option<String> {
+        None
     }
 
     pub(crate) fn current_parent_pid() -> u32 {

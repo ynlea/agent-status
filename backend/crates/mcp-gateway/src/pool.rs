@@ -19,13 +19,14 @@ use crate::effective::{
     EffectiveConfig, ResolvedUpstream, TemplateExpandContext,
 };
 use crate::memory::ProcessMemoryTracker;
-use crate::naming::is_tool_allowed;
+use crate::naming::{is_project_tool_disabled, is_tool_allowed};
 use crate::overrides::resolve_tool_override;
 use crate::routing::UpstreamCatalog;
 use crate::tokens::now_epoch_ms;
 use crate::transport::{
-    HttpClientConfig, ManagedUpstreamClient, ServiceLogStore, SseUpstreamClient, StdioClientConfig,
-    StdioUpstreamClient, StreamableHttpUpstreamClient,
+    HttpClientConfig, ManagedProcessConfig, ManagedProcessUpstreamClient, ManagedUpstreamClient,
+    ServiceLogStore, SseUpstreamClient, StdioClientConfig, StdioUpstreamClient,
+    StreamableHttpUpstreamClient,
 };
 use crate::{BoxFuture, McpGatewayError};
 
@@ -105,6 +106,16 @@ impl UpstreamClientFactory for DefaultUpstreamClientFactory {
                     .unwrap_or(MCP_DEFAULT_MANAGED_STOP_GRACE_SEC),
             ));
 
+            let managed_enabled = ru.def.managed.as_ref().is_some_and(|m| m.enabled);
+            let managed_start_timeout = Duration::from_secs(u64::from(
+                ru.def
+                    .managed
+                    .as_ref()
+                    .map(|m| m.start_timeout_sec)
+                    .filter(|&s| s > 0)
+                    .unwrap_or(20),
+            ));
+
             let client: Arc<dyn ManagedUpstreamClient> = match ru.def.transport {
                 McpTransport::Stdio => {
                     let command = fields.command.unwrap_or_default();
@@ -124,27 +135,77 @@ impl UpstreamClientFactory for DefaultUpstreamClientFactory {
                 }
                 McpTransport::Sse => {
                     let target_url = fields.url.unwrap_or_default();
-                    let sse = SseUpstreamClient::connect(HttpClientConfig {
-                        url: target_url,
+                    let http_cfg = HttpClientConfig {
+                        url: target_url.clone(),
                         headers: fields.headers,
                         proxy: cfg.proxy.clone(),
                         connect_timeout,
                         rpc_timeout: timeout,
-                    })
-                    .await?;
-                    Arc::new(sse)
+                    };
+                    if managed_enabled {
+                        let m_cfg = ManagedProcessConfig {
+                            service_id: ru.service_id.clone(),
+                            command: fields.managed_command.unwrap_or_default(),
+                            args: fields.managed_args,
+                            env: fields.managed_env,
+                            cwd: fields.managed_cwd,
+                            proxy: cfg.proxy.clone(),
+                            ready_url: fields.managed_ready_url,
+                            fallback_target_url: Some(target_url),
+                            start_timeout: managed_start_timeout,
+                            stop_grace,
+                            logs: Some(logs),
+                        };
+                        let wrapped = ManagedProcessUpstreamClient::spawn_and_connect(
+                            m_cfg,
+                            || async move {
+                                let sse = SseUpstreamClient::connect(http_cfg).await?;
+                                Ok(Arc::new(sse) as Arc<dyn ManagedUpstreamClient>)
+                            },
+                        )
+                        .await?;
+                        Arc::new(wrapped)
+                    } else {
+                        let sse = SseUpstreamClient::connect(http_cfg).await?;
+                        Arc::new(sse)
+                    }
                 }
                 McpTransport::StreamableHttp => {
                     let target_url = fields.url.unwrap_or_default();
-                    let http = StreamableHttpUpstreamClient::connect(HttpClientConfig {
-                        url: target_url,
+                    let http_cfg = HttpClientConfig {
+                        url: target_url.clone(),
                         headers: fields.headers,
                         proxy: cfg.proxy.clone(),
                         connect_timeout,
                         rpc_timeout: timeout,
-                    })
-                    .await?;
-                    Arc::new(http)
+                    };
+                    if managed_enabled {
+                        let m_cfg = ManagedProcessConfig {
+                            service_id: ru.service_id.clone(),
+                            command: fields.managed_command.unwrap_or_default(),
+                            args: fields.managed_args,
+                            env: fields.managed_env,
+                            cwd: fields.managed_cwd,
+                            proxy: cfg.proxy.clone(),
+                            ready_url: fields.managed_ready_url,
+                            fallback_target_url: Some(target_url),
+                            start_timeout: managed_start_timeout,
+                            stop_grace,
+                            logs: Some(logs),
+                        };
+                        let wrapped = ManagedProcessUpstreamClient::spawn_and_connect(
+                            m_cfg,
+                            || async move {
+                                let http = StreamableHttpUpstreamClient::connect(http_cfg).await?;
+                                Ok(Arc::new(http) as Arc<dyn ManagedUpstreamClient>)
+                            },
+                        )
+                        .await?;
+                        Arc::new(wrapped)
+                    } else {
+                        let http = StreamableHttpUpstreamClient::connect(http_cfg).await?;
+                        Arc::new(http)
+                    }
                 }
             };
 
@@ -189,6 +250,7 @@ pub struct PooledInstance {
     pub idle_sleep_sec: u32,
     pub project_id: Option<String>,
     pub session_id: Option<String>,
+    pub agent: String,
     pub transport: McpTransport,
     pub fingerprint: String,
     pub client: Arc<dyn ManagedUpstreamClient>,
@@ -248,6 +310,7 @@ pub struct UpstreamPool {
     catalogs: RwLock<BTreeMap<String, UpstreamCatalog>>,
     last_errors: RwLock<HashMap<String, String>>,
     sleeping_services: RwLock<HashMap<String, bool>>,
+    restart_counts: RwLock<HashMap<String, (u32, Instant)>>,
 }
 
 impl UpstreamPool {
@@ -272,6 +335,7 @@ impl UpstreamPool {
             catalogs: RwLock::new(catalogs),
             last_errors: RwLock::new(HashMap::with_capacity(16)),
             sleeping_services: RwLock::new(HashMap::with_capacity(16)),
+            restart_counts: RwLock::new(HashMap::with_capacity(16)),
         }
     }
 
@@ -343,6 +407,40 @@ impl UpstreamPool {
             return Ok(existing);
         }
 
+        let had_closed_prior = self
+            .instances
+            .read()
+            .ok()
+            .and_then(|g| g.get(&key).map(|i| i.client.is_closed()))
+            .unwrap_or(false);
+        if had_closed_prior {
+            if let Some(ref m) = ru.def.managed {
+                if m.enabled && m.auto_restart == Some(false) {
+                    return Err(McpGatewayError::Upstream(format!(
+                        "managed service {} exited and auto_restart is disabled",
+                        ru.service_id
+                    )));
+                }
+                if m.enabled && m.max_restarts > 0 {
+                    if let Ok(mut rg) = self.restart_counts.write() {
+                        let now = Instant::now();
+                        let entry = rg.entry(ru.service_id.clone()).or_insert((0, now));
+                        if now.saturating_duration_since(entry.1) >= Duration::from_secs(300) {
+                            *entry = (0, now);
+                        }
+                        if entry.0 >= m.max_restarts {
+                            return Err(McpGatewayError::Upstream(format!(
+                                "managed service {} exceeded max_restarts ({})",
+                                ru.service_id, m.max_restarts
+                            )));
+                        }
+                        entry.0 += 1;
+                        entry.1 = now;
+                    }
+                }
+            }
+        }
+
         let connect_res = self
             .factory
             .connect(
@@ -382,6 +480,7 @@ impl UpstreamPool {
             idle_sleep_sec: ru.def.effective_idle_sleep_sec(),
             project_id: (!project_id.is_empty()).then(|| project_id.to_owned()),
             session_id: (!session_id.is_empty()).then(|| session_id.to_owned()),
+            agent: agent.to_owned(),
             transport: ru.def.transport,
             fingerprint: fp,
             client,
@@ -507,8 +606,8 @@ impl UpstreamPool {
         count
     }
 
-    /// 按空闲时间回收 `OnDemand` 实例，降低闲置进程内存占用。
-    pub async fn reap_idle_instances(&self) -> usize {
+    /// 按空闲时间回收 `OnDemand` 实例，降低闲置进程内存占用；支持使用全局 `default_idle_stop_sec` 作为兜底阈值。
+    pub async fn reap_idle_instances_with_default(&self, default_idle_stop_sec: u64) -> usize {
         let to_stop: Vec<Arc<PooledInstance>> = self
             .instances
             .write()
@@ -516,10 +615,16 @@ impl UpstreamPool {
                 let keys: Vec<String> = g
                     .iter()
                     .filter(|(_, inst)| {
+                        let threshold_sec = if inst.idle_sleep_sec > 0 {
+                            u64::from(inst.idle_sleep_sec)
+                        } else if default_idle_stop_sec > 0 {
+                            default_idle_stop_sec
+                        } else {
+                            600
+                        };
                         inst.sleep_policy == McpSleepPolicy::OnDemand
                             && inst.in_flight() == 0
-                            && inst.idle_duration()
-                                >= Duration::from_secs(u64::from(inst.idle_sleep_sec).max(1))
+                            && inst.idle_duration() >= Duration::from_secs(threshold_sec.max(1))
                     })
                     .map(|(k, _)| k.clone())
                     .collect();
@@ -538,6 +643,10 @@ impl UpstreamPool {
             }
         }
         count
+    }
+
+    pub async fn reap_idle_instances(&self) -> usize {
+        self.reap_idle_instances_with_default(0).await
     }
 
     pub async fn close_session_instances(&self, session_id: &str) -> usize {
@@ -589,7 +698,7 @@ impl UpstreamPool {
                         secrets: &cfg.resolved_secrets,
                         project_id: proj,
                         project_root: &proj_root,
-                        agent: "",
+                        agent: inst.agent.as_str(),
                         service_data_dir: &svc_dir_str,
                     };
                     let fields = resolve_upstream_runtime_fields(&ru.def, &ctx);
@@ -652,6 +761,15 @@ impl UpstreamPool {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let restarts = self
+            .restart_counts
+            .read()
+            .map(|g| {
+                g.iter()
+                    .map(|(k, (c, _))| (k.clone(), *c))
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
 
         let mut out = Vec::with_capacity(cfg.upstreams.len());
         for (sid, ru) in &cfg.upstreams {
@@ -713,7 +831,17 @@ impl UpstreamPool {
                         &cfg.tool_overrides,
                         ct.input_schema.as_ref(),
                     );
-                    if allowed {
+                    let proj = cfg.projects.get(&ru.scope);
+                    let project_disabled = is_project_tool_disabled(
+                        proj,
+                        &ru.scope,
+                        &ru.def.id,
+                        &ct.name,
+                        &ov.exposed_name,
+                        &ov.effective_name,
+                    );
+                    let effective_allowed = allowed && !project_disabled;
+                    if effective_allowed {
                         exposed_tools += 1;
                         estimated_tokens += ov.estimated_tokens;
                         original_estimated_tokens += ov.original_estimated_tokens;
@@ -731,8 +859,8 @@ impl UpstreamPool {
                         estimated_tokens: ov.estimated_tokens,
                         original_estimated_tokens: ov.original_estimated_tokens,
                         input_schema: ct.input_schema.clone(),
-                        allowed,
-                        project_disabled: false,
+                        allowed: effective_allowed,
+                        project_disabled,
                     });
                 }
             }
@@ -786,7 +914,7 @@ impl UpstreamPool {
                     memory_bytes: svc_mem,
                     last_active_at_ms: latest_active,
                     started_at_ms: first_started,
-                    restart_count: 0,
+                    restart_count: restarts.get(sid).copied().unwrap_or(0),
                     last_error: last_error.clone(),
                 },
                 exposed_tools,
