@@ -1,6 +1,7 @@
 //! Cline、Roo Code 与 Kilo Code（VS Code 扩展 `ui_messages.json`、Cline CLI v3 与 Kilo CLI SQLite 发现）用量及上下文解析器。
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use core_types::common::now_timestamp_ms;
@@ -10,7 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::context_estimate::{
     classify_anthropic_blocks, estimate_any_tokens, estimate_text_tokens,
-    reconcile_context_breakdown, ContextBucketAccumulator, MAX_CONTEXT_SCAN_BYTES,
+    reconcile_context_breakdown, ContextBucketAccumulator, MAX_DOM_CONTEXT_SCAN_BYTES,
 };
 use crate::summary::clean_session_title_candidate;
 use crate::usage_common::{
@@ -427,14 +428,16 @@ pub fn parse_cline_ui_context_breakdown(
         path: path.to_path_buf(),
         source,
     })?;
-    if meta.is_dir() || meta.len() == 0 || meta.len() > MAX_CONTEXT_SCAN_BYTES {
+    if meta.is_dir() || meta.len() == 0 || meta.len() > MAX_DOM_CONTEXT_SCAN_BYTES {
         return Ok(None);
     }
-    let raw = fs::read_to_string(path).map_err(|source| ProviderError::Io {
+    let file = File::open(path).map_err(|source| ProviderError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(Value::Array(entries)) =
+        serde_json::from_reader::<_, Value>(BufReader::with_capacity(64 * 1024, file))
+    else {
         return Ok(None);
     };
 
@@ -506,14 +509,18 @@ pub fn parse_cline_ui_context_breakdown(
     if anchor <= 0 {
         return Ok(None);
     }
+    // 提前释放 ui_messages.json DOM 树，避免与 api_conversation_history.json 双树并存拉高峰值内存。
+    drop(entries);
 
     let mut acc = ContextBucketAccumulator::default();
     let mut tool_names: HashMap<String, String> = HashMap::with_capacity(16);
     if let Some(hist_path) = task_dir.map(|d| d.join("api_conversation_history.json")) {
         if let Ok(hmeta) = fs::metadata(&hist_path) {
-            if hmeta.is_file() && hmeta.len() <= MAX_CONTEXT_SCAN_BYTES {
-                if let Ok(hraw) = fs::read_to_string(&hist_path) {
-                    if let Ok(Value::Array(msgs)) = serde_json::from_str::<Value>(&hraw) {
+            if hmeta.is_file() && hmeta.len() <= MAX_DOM_CONTEXT_SCAN_BYTES {
+                if let Ok(hfile) = File::open(&hist_path) {
+                    if let Ok(Value::Array(msgs)) = serde_json::from_reader::<_, Value>(
+                        BufReader::with_capacity(64 * 1024, hfile),
+                    ) {
                         for item in &msgs {
                             let Some(m) = item.as_object() else {
                                 continue;
@@ -602,14 +609,16 @@ pub fn parse_cline_cli_context_breakdown(
         path: path.to_path_buf(),
         source,
     })?;
-    if meta.is_dir() || meta.len() == 0 || meta.len() > MAX_CONTEXT_SCAN_BYTES {
+    if meta.is_dir() || meta.len() == 0 || meta.len() > MAX_DOM_CONTEXT_SCAN_BYTES {
         return Ok(None);
     }
-    let raw = fs::read_to_string(path).map_err(|source| ProviderError::Io {
+    let file = File::open(path).map_err(|source| ProviderError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(Value::Object(doc)) =
+        serde_json::from_reader::<_, Value>(BufReader::with_capacity(64 * 1024, file))
+    else {
         return Ok(None);
     };
 

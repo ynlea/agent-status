@@ -11,7 +11,7 @@ use foldhash::{HashMap, HashMapExt};
 use serde_json::{Map, Value};
 
 use crate::context_estimate::{
-    estimate_any_tokens, estimate_text_tokens, reconcile_context_breakdown,
+    estimate_any_tokens, estimate_map_tokens, estimate_text_tokens, reconcile_context_breakdown,
     ContextBucketAccumulator, MAX_CONTEXT_SCAN_BYTES,
 };
 use crate::summary::clean_session_title_candidate;
@@ -912,7 +912,7 @@ pub fn parse_codex_context_breakdown(
                         }
                     }
                     "reasoning" => {
-                        let toks = estimate_any_tokens(&Value::Object(payload.clone()));
+                        let toks = estimate_map_tokens(payload);
                         acc.assistant_replies = acc.assistant_replies.saturating_add(toks);
                     }
                     "function_call" | "custom_tool_call" | "mcp_tool_call" => {

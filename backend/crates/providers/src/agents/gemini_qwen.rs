@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use crate::context_estimate::{
     estimate_any_tokens, estimate_text_tokens, reconcile_context_breakdown,
     ContextBucketAccumulator, ESTIMATED_IMAGE_TOKENS, MAX_CONTEXT_SCAN_BYTES,
+    MAX_DOM_CONTEXT_SCAN_BYTES,
 };
 use crate::usage_common::{
     collect_files_recursive, file_mtime_ms, first_i64, first_non_empty, first_str,
@@ -576,14 +577,16 @@ pub fn parse_gemini_session_json_context_breakdown(
         path: path.to_path_buf(),
         source,
     })?;
-    if meta.is_dir() || meta.len() == 0 || meta.len() > MAX_CONTEXT_SCAN_BYTES {
+    if meta.is_dir() || meta.len() == 0 || meta.len() > MAX_DOM_CONTEXT_SCAN_BYTES {
         return Ok(None);
     }
-    let raw = fs::read_to_string(path).map_err(|source| ProviderError::Io {
+    let file = File::open(path).map_err(|source| ProviderError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(Value::Object(doc)) =
+        serde_json::from_reader::<_, Value>(BufReader::with_capacity(64 * 1024, file))
+    else {
         return Ok(None);
     };
 

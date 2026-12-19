@@ -87,6 +87,49 @@ const FLUSH_CTX_THRESHOLD: usize = 200;
 const MAX_UPLOAD_CHUNK: usize = 500;
 const HISTORICAL_ACCOUNT_GUARD_MS: i64 = 30 * 60 * 1_000;
 const LIVE_DISCOVER_COOLDOWN_MS: i64 = 15 * 1_000;
+const MAX_RETAINED_LINE_BUF_BYTES: usize = 64 * 1024;
+const MID_LOOP_LINE_BUF_SHRINK_BYTES: usize = 1024 * 1024;
+const CTX_REPARSE_SMALL_MS: i64 = 5_000;
+const CTX_REPARSE_MEDIUM_MS: i64 = 30_000;
+const CTX_REPARSE_LARGE_MS: i64 = 120_000;
+
+fn context_reparse_cooldown_ms(file_size: u64) -> i64 {
+    if file_size >= 8 * 1024 * 1024 {
+        CTX_REPARSE_LARGE_MS
+    } else if file_size >= 1024 * 1024 {
+        CTX_REPARSE_MEDIUM_MS
+    } else {
+        CTX_REPARSE_SMALL_MS
+    }
+}
+
+fn shrink_line_buf(buf: &mut String, limit: usize) {
+    if buf.capacity() > limit {
+        *buf = String::with_capacity(8192);
+    } else {
+        buf.clear();
+    }
+}
+
+fn encode_cursor_state(state: &UsageCursorState) -> Result<Vec<u8>, ProviderError> {
+    // 使用紧凑 JSON 减少大游标表落盘时的临时分配与磁盘体积。
+    let mut encoded = serde_json::to_vec(state)?;
+    encoded.push(b'\n');
+    Ok(encoded)
+}
+
+struct FileProbe {
+    path_str: String,
+    kind: String,
+    offset: u64,
+    size: u64,
+    mod_unix_ns: i64,
+    wal_size: u64,
+    wal_mod_ns: i64,
+    context_mod_ns: i64,
+    context_size: u64,
+    last_ctx_parse_ms: i64,
+}
 
 /// 抽象用量上报通道（生产端走 `/api/v2/usage/report` 60s 超时 HTTP 客户端，测试端可注入桩）。
 pub trait UsageReporter: Send + Sync {
@@ -166,6 +209,7 @@ impl UsageScanner for CatalogUsageScanner {
 
         let now_ms = now_timestamp_ms();
         let ag_meta_empty = HashMap::new();
+        let mut ctx_parsed = false;
         scan_single_file_kind(
             source_path,
             &kind,
@@ -177,6 +221,8 @@ impl UsageScanner for CatalogUsageScanner {
             &ag_meta_empty,
             line_buf,
             now_ms,
+            true,
+            &mut ctx_parsed,
             &mut batch,
         )?;
 
@@ -203,12 +249,14 @@ struct PendingAdvance {
     files: Vec<(String, FileCursor)>,
     hermes_totals: BTreeMap<String, CumulativeBaseline>,
     cumulative_totals: BTreeMap<String, CumulativeBaseline>,
+    ctx_parsed: Vec<(String, i64)>,
 }
 
 struct SyncStateInner {
     state: UsageCursorState,
     last_live_discover_ms: TimestampMs,
     ag_meta_cache: HashMap<PathBuf, (SqliteFingerprint, HashMap<String, AntigravityConvMeta>)>,
+    last_ctx_parse_ms: HashMap<String, TimestampMs>,
     line_buf: String,
 }
 
@@ -248,6 +296,7 @@ impl UsageSyncer {
                 state,
                 last_live_discover_ms: 0,
                 ag_meta_cache: HashMap::with_capacity(8),
+                last_ctx_parse_ms: HashMap::with_capacity(64),
                 line_buf: String::with_capacity(8192),
             }),
         }
@@ -295,6 +344,7 @@ impl UsageSyncer {
                 hermes_totals: BTreeMap::new(),
                 cumulative_totals: BTreeMap::new(),
             };
+            inner.last_ctx_parse_ms.clear();
             save_cursor_state_atomic(&state_path, &inner.state)?;
         }
         Ok(())
@@ -319,14 +369,8 @@ impl UsageSyncer {
         let now_sec = now_ms / 1_000;
         let state_path = cfg.effective_usage_state_file();
 
-        // 在阻塞阶段执行目录发现与文件/SQLite 只读解析，避免跨 `.await` 持有 `MutexGuard`。
-        let (
-            mut working_state,
-            mut dirty,
-            paths_to_scan,
-            codex_root_index,
-            ag_meta_map,
-        ) = {
+        // 第一阶段：加锁执行目录发现并导出轻量 stat 探测清单，避免整表克隆 1700+ FileCursor。
+        let (probes, mut dirty, backfill_done, mut line_buf) = {
             let Ok(mut inner) = self.inner.lock() else {
                 return Ok(0);
             };
@@ -371,34 +415,193 @@ impl UsageSyncer {
                 }
             });
             if inner.state.files.len() != before_len {
+                let SyncStateInner {
+                    ref state,
+                    ref mut last_ctx_parse_ms,
+                    ..
+                } = *inner;
+                last_ctx_parse_ms.retain(|k, _| state.files.contains_key(k));
                 local_dirty = true;
             }
 
-            let mut sorted_paths: Vec<(String, String)> = inner
-                .state
-                .files
-                .iter()
-                .map(|(p, c)| (p.clone(), c.kind.clone()))
-                .collect();
-            sorted_paths.sort_by(|a, b| {
-                usage_kind_priority(&a.1)
-                    .cmp(&usage_kind_priority(&b.1))
-                    .then_with(|| a.0.cmp(&b.0))
-            });
+            let mut list: Vec<FileProbe> = Vec::with_capacity(inner.state.files.len());
+            for (p, c) in &inner.state.files {
+                let last_ctx = inner.last_ctx_parse_ms.get(p).copied().unwrap_or(0);
+                list.push(FileProbe {
+                    path_str: p.clone(),
+                    kind: c.kind.clone(),
+                    offset: c.offset,
+                    size: c.size,
+                    mod_unix_ns: c.mod_unix_ns,
+                    wal_size: c.wal_size,
+                    wal_mod_ns: c.wal_mod_ns,
+                    context_mod_ns: c.context_mod_ns,
+                    context_size: c.context_size,
+                    last_ctx_parse_ms: last_ctx,
+                });
+            }
 
-            let codex_paths: Vec<PathBuf> = sorted_paths
-                .iter()
-                .filter(|(_, k)| k == "codex")
-                .map(|(p, _)| PathBuf::from(p))
-                .collect();
-            let codex_root_index = if codex_paths.is_empty() {
-                HashMap::new()
+            let mut buf = std::mem::take(&mut inner.line_buf);
+            if buf.capacity() == 0 {
+                buf.reserve(8192);
             } else {
+                buf.clear();
+            }
+            (list, local_dirty, inner.state.backfill_done, buf)
+        };
+
+        // 第二阶段：无锁轻量 stat 预过滤，仅保留真正发生变更或上下文冷却已到期的文件。
+        let mut candidates: Vec<(String, String, bool)> = Vec::new();
+        for probe in probes {
+            let path = Path::new(&probe.path_str);
+            let supports_ctx = supports_context_breakdown_kind(&probe.kind);
+            if is_sqlite_usage_kind(&probe.kind) {
+                let Some(st) = stat_with_wal(path) else {
+                    continue;
+                };
+                let usage_unchanged = probe.size == st.size
+                    && probe.mod_unix_ns == st.mod_ns
+                    && probe.wal_size == st.wal_size
+                    && probe.wal_mod_ns == st.wal_mod_ns
+                    && probe.mod_unix_ns != 0;
+                let allow_ctx = probe.last_ctx_parse_ms <= 0
+                    || now_ms.saturating_sub(probe.last_ctx_parse_ms)
+                        >= context_reparse_cooldown_ms(st.combined_size());
+                let need_ctx = supports_ctx
+                    && allow_ctx
+                    && (probe.context_mod_ns != st.max_mod_ns()
+                        || probe.context_size != st.combined_size());
+                if !usage_unchanged || need_ctx {
+                    candidates.push((probe.path_str, probe.kind, allow_ctx));
+                }
+                continue;
+            }
+
+            let Ok(meta) = fs::metadata(path) else {
+                continue;
+            };
+            let file_size = meta.len();
+            let mod_ns = file_mtime_ns(&meta);
+            let mod_ms = file_mtime_ms(&meta);
+            let is_recent = now_ms.saturating_sub(mod_ms) <= CONTEXT_SNAPSHOT_ACTIVE_WINDOW_MS;
+            let allow_ctx = probe.last_ctx_parse_ms <= 0
+                || now_ms.saturating_sub(probe.last_ctx_parse_ms)
+                    >= context_reparse_cooldown_ms(file_size);
+
+            if is_full_rescan_usage_kind(&probe.kind) {
+                let usage_unchanged = probe.size == file_size
+                    && probe.mod_unix_ns == mod_ns
+                    && probe.mod_unix_ns != 0;
+                let need_ctx = supports_ctx
+                    && is_recent
+                    && allow_ctx
+                    && (probe.context_mod_ns != mod_ns || probe.context_size != file_size);
+                if !usage_unchanged || need_ctx {
+                    candidates.push((probe.path_str, probe.kind, allow_ctx));
+                }
+            } else {
+                let truncated = probe.size > file_size || probe.offset > file_size;
+                let usage_unchanged =
+                    !truncated && file_size == probe.offset && probe.mod_unix_ns != 0;
+                let need_ctx = if supports_ctx && is_recent && allow_ctx {
+                    let (ctx_sig_mod, ctx_sig_size) = if probe.kind == "antigravity" {
+                        antigravity_context_signature(path).unwrap_or((mod_ns, file_size))
+                    } else {
+                        (mod_ns, file_size)
+                    };
+                    probe.context_mod_ns != ctx_sig_mod || probe.context_size != ctx_sig_size
+                } else {
+                    false
+                };
+                if truncated || !usage_unchanged || need_ctx {
+                    candidates.push((probe.path_str, probe.kind, allow_ctx));
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            let encoded_opt = {
+                let Ok(mut inner) = self.inner.lock() else {
+                    return Ok(0);
+                };
+                shrink_line_buf(&mut line_buf, MAX_RETAINED_LINE_BUF_BYTES);
+                inner.line_buf = line_buf;
+                if !inner.state.backfill_done {
+                    inner.state.backfill_done = true;
+                    dirty = true;
+                }
+                if dirty {
+                    Some(encode_cursor_state(&inner.state)?)
+                } else {
+                    None
+                }
+            };
+            if let Some(encoded) = encoded_opt {
+                write_atomic_mode(&state_path, &encoded, 0o600)?;
+            }
+            return Ok(0);
+        }
+
+        candidates.sort_by(|a, b| {
+            usage_kind_priority(&a.1)
+                .cmp(&usage_kind_priority(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        // 第三阶段：仅为实际变更的文件克隆游标，按需构建索引与累计基线快照。
+        let has_codex = candidates.iter().any(|(_, k, _)| k == "codex");
+        let has_ag = candidates.iter().any(|(_, k, _)| k == "antigravity");
+        let has_copilot_db = candidates.iter().any(|(_, k, _)| k == "copilot-db");
+        let has_hermes = candidates.iter().any(|(_, k, _)| k == "hermes-db");
+        let has_cum = candidates
+            .iter()
+            .any(|(_, k, _)| matches!(k.as_str(), "goose-db" | "zed-db" | "droid"));
+
+        let (
+            work_items,
+            codex_root_index,
+            copilot_state_paths,
+            ag_meta_map,
+            base_hermes_totals,
+            base_cum_totals,
+        ) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return Ok(0);
+            };
+            let mut items: Vec<(String, String, FileCursor, bool)> =
+                Vec::with_capacity(candidates.len());
+            for (p, k, allow_ctx) in candidates {
+                if let Some(cur) = inner.state.files.get(&p) {
+                    items.push((p, k, cur.clone(), allow_ctx));
+                }
+            }
+
+            let codex_idx = if has_codex {
+                let codex_paths: Vec<PathBuf> = inner
+                    .state
+                    .files
+                    .iter()
+                    .filter(|(_, c)| c.kind == "codex")
+                    .map(|(p, _)| PathBuf::from(p))
+                    .collect();
                 build_codex_root_index(&codex_paths)
+            } else {
+                HashMap::new()
             };
 
-            let has_ag = sorted_paths.iter().any(|(_, k)| k == "antigravity");
-            let ag_meta_map = if has_ag {
+            let copilot_states = if has_copilot_db {
+                inner
+                    .state
+                    .files
+                    .iter()
+                    .filter(|(_, c)| c.kind == "copilot-state")
+                    .map(|(p, _)| p.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+
+            let ag_map = if has_ag {
                 let ag_roots = cfg.usage_roots("antigravity");
                 let mut fp_cache = std::mem::take(&mut inner.ag_meta_cache);
                 let map = load_antigravity_meta_across_roots(&ag_roots, &mut fp_cache, now_ms);
@@ -408,16 +611,19 @@ impl UsageSyncer {
                 HashMap::new()
             };
 
-            (
-                inner.state.clone(),
-                local_dirty,
-                sorted_paths,
-                codex_root_index,
-                ag_meta_map,
-            )
+            let hermes = if has_hermes {
+                inner.state.hermes_totals.clone()
+            } else {
+                BTreeMap::new()
+            };
+            let cum = if has_cum {
+                inner.state.cumulative_totals.clone()
+            } else {
+                BTreeMap::new()
+            };
+            (items, codex_idx, copilot_states, ag_map, hermes, cum)
         };
 
-        let mut line_buf = String::with_capacity(8192);
         let mut copilot_turn_index = CopilotTurnIndex::new();
         let mut copilot_index_built = false;
         let quota_env = QuotaFetchEnv::from_config(&cfg, false);
@@ -429,31 +635,35 @@ impl UsageSyncer {
         let mut pending = PendingAdvance::default();
         let mut total_uploaded = 0_usize;
 
-        for (path_str, kind) in &paths_to_scan {
-            let Some(orig_cur) = working_state.files.get(path_str).cloned() else {
-                continue;
-            };
+        for (path_str, kind, orig_cur, allow_ctx) in &work_items {
             let path = Path::new(path_str);
             let mut cur = orig_cur.clone();
 
             // 懒构建 copilotTurnIndex：当 copilot-db 变动而 copilot-state 未变动时补扫一次。
             if kind == "copilot-db" && !copilot_index_built {
-                for (sp, sk) in &paths_to_scan {
-                    if sk == "copilot-state" {
-                        if let Err(_err) = parse_copilot_session_state_file(
-                            Path::new(sp),
-                            &mut line_buf,
-                            Some(&mut copilot_turn_index),
-                        ) {}
-                    }
+                for sp in &copilot_state_paths {
+                    if let Err(_err) = parse_copilot_session_state_file(
+                        Path::new(sp),
+                        &mut line_buf,
+                        Some(&mut copilot_turn_index),
+                    ) {}
                 }
                 copilot_turn_index.finalize();
                 copilot_index_built = true;
             }
 
             let mut file_batch = UsageScanBatch::default();
-            let mut hermes_delta_map = working_state.hermes_totals.clone();
-            let mut cum_delta_map = working_state.cumulative_totals.clone();
+            let mut hermes_delta_map = if kind == "hermes-db" {
+                base_hermes_totals.clone()
+            } else {
+                BTreeMap::new()
+            };
+            let mut cum_delta_map = if matches!(kind.as_str(), "goose-db" | "zed-db" | "droid") {
+                base_cum_totals.clone()
+            } else {
+                BTreeMap::new()
+            };
+            let mut ctx_parsed = false;
 
             let scan_res = scan_single_file_kind(
                 path,
@@ -466,8 +676,11 @@ impl UsageSyncer {
                 &ag_meta_map,
                 &mut line_buf,
                 now_ms,
+                *allow_ctx,
+                &mut ctx_parsed,
                 &mut file_batch,
             );
+            shrink_line_buf(&mut line_buf, MID_LOOP_LINE_BUF_SHRINK_BYTES);
             if kind == "copilot-state" {
                 copilot_turn_index.finalize();
                 copilot_index_built = true;
@@ -475,7 +688,11 @@ impl UsageSyncer {
 
             match scan_res {
                 Ok(changed) => {
-                    if !changed && file_batch.events.is_empty() && file_batch.timing_patches.is_empty() && file_batch.context_snapshots.is_empty() {
+                    if !changed
+                        && file_batch.events.is_empty()
+                        && file_batch.timing_patches.is_empty()
+                        && file_batch.context_snapshots.is_empty()
+                    {
                         continue;
                     }
                     // 为事件补充账号归属键（隔离槽位 -> 历史回填 30m 保护 -> 当前活跃账号）。
@@ -484,7 +701,7 @@ impl UsageSyncer {
                         &mut file_batch.events,
                         &agent_slug,
                         path,
-                        working_state.backfill_done,
+                        backfill_done,
                         now_ms,
                         &quota_env,
                         self.account_resolver.as_deref(),
@@ -509,17 +726,24 @@ impl UsageSyncer {
                     batch_patches.extend(file_batch.timing_patches);
                     batch_ctx.extend(file_batch.context_snapshots);
 
-                    if cur != orig_cur {
+                    if cur != *orig_cur {
                         pending.files.push((path_str.clone(), cur));
                     }
-                    for (k, v) in hermes_delta_map {
-                        if working_state.hermes_totals.get(&k) != Some(&v) {
-                            pending.hermes_totals.insert(k, v);
+                    if ctx_parsed {
+                        pending.ctx_parsed.push((path_str.clone(), now_ms));
+                    }
+                    if kind == "hermes-db" {
+                        for (k, v) in hermes_delta_map {
+                            if base_hermes_totals.get(&k) != Some(&v) {
+                                pending.hermes_totals.insert(k, v);
+                            }
                         }
                     }
-                    for (k, v) in cum_delta_map {
-                        if working_state.cumulative_totals.get(&k) != Some(&v) {
-                            pending.cumulative_totals.insert(k, v);
+                    if matches!(kind.as_str(), "goose-db" | "zed-db" | "droid") {
+                        for (k, v) in cum_delta_map {
+                            if base_cum_totals.get(&k) != Some(&v) {
+                                pending.cumulative_totals.insert(k, v);
+                            }
                         }
                     }
                 }
@@ -544,15 +768,19 @@ impl UsageSyncer {
                 {
                     Ok(uploaded) => {
                         total_uploaded = total_uploaded.saturating_add(uploaded);
-                        commit_pending(&mut working_state, &mut pending, &mut dirty);
+                        if let Ok(mut inner) = self.inner.lock() {
+                            commit_pending(&mut inner, &mut pending, &mut dirty);
+                        }
                     }
                     Err(err) => {
-                        working_state.backfill_done = false;
-                        if dirty {
-                            let _save = save_cursor_state_atomic(&state_path, &working_state);
-                        }
-                        if let Ok(mut inner) = self.inner.lock() {
-                            inner.state = working_state;
+                        let encoded_opt = self.inner.lock().ok().and_then(|mut inner| {
+                            inner.state.backfill_done = false;
+                            shrink_line_buf(&mut line_buf, MAX_RETAINED_LINE_BUF_BYTES);
+                            inner.line_buf = std::mem::take(&mut line_buf);
+                            dirty.then(|| encode_cursor_state(&inner.state).ok()).flatten()
+                        });
+                        if let Some(encoded) = encoded_opt {
+                            let _save = write_atomic_mode(&state_path, &encoded, 0o600);
                         }
                         return Err(err);
                     }
@@ -574,64 +802,79 @@ impl UsageSyncer {
             {
                 Ok(uploaded) => {
                     total_uploaded = total_uploaded.saturating_add(uploaded);
-                    commit_pending(&mut working_state, &mut pending, &mut dirty);
+                    if let Ok(mut inner) = self.inner.lock() {
+                        commit_pending(&mut inner, &mut pending, &mut dirty);
+                    }
                 }
                 Err(err) => {
-                    working_state.backfill_done = false;
-                    if dirty {
-                        let _save = save_cursor_state_atomic(&state_path, &working_state);
-                    }
-                    if let Ok(mut inner) = self.inner.lock() {
-                        inner.state = working_state;
+                    let encoded_opt = self.inner.lock().ok().and_then(|mut inner| {
+                        inner.state.backfill_done = false;
+                        shrink_line_buf(&mut line_buf, MAX_RETAINED_LINE_BUF_BYTES);
+                        inner.line_buf = std::mem::take(&mut line_buf);
+                        dirty.then(|| encode_cursor_state(&inner.state).ok()).flatten()
+                    });
+                    if let Some(encoded) = encoded_opt {
+                        let _save = write_atomic_mode(&state_path, &encoded, 0o600);
                     }
                     return Err(err);
                 }
             }
-        } else {
+        } else if let Ok(mut inner) = self.inner.lock() {
             // 仅游标元数据（如近期空上下文文件的 context_mod_ns）推进，无网络载荷时直接提交。
-            commit_pending(&mut working_state, &mut pending, &mut dirty);
-        }
-
-        if !working_state.backfill_done {
-            working_state.backfill_done = true;
-            dirty = true;
+            commit_pending(&mut inner, &mut pending, &mut dirty);
         }
 
         // 空闲零写盘保证：仅当 dirty == true 才落盘 usage-cursors.json。
-        if dirty {
-            save_cursor_state_atomic(&state_path, &working_state)?;
-        }
-
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.state = working_state;
+        let encoded_opt = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return Ok(total_uploaded);
+            };
+            shrink_line_buf(&mut line_buf, MAX_RETAINED_LINE_BUF_BYTES);
             inner.line_buf = line_buf;
+            if !inner.state.backfill_done {
+                inner.state.backfill_done = true;
+                dirty = true;
+            }
+            if dirty {
+                Some(encode_cursor_state(&inner.state)?)
+            } else {
+                None
+            }
+        };
+        if let Some(encoded) = encoded_opt {
+            write_atomic_mode(&state_path, &encoded, 0o600)?;
         }
         Ok(total_uploaded)
     }
 }
 
 fn commit_pending(
-    state: &mut UsageCursorState,
+    inner: &mut SyncStateInner,
     pending: &mut PendingAdvance,
     dirty: &mut bool,
 ) {
     if !pending.files.is_empty() {
         for (path, cur) in pending.files.drain(..) {
-            state.files.insert(path, cur);
+            inner.state.files.insert(path, cur);
         }
         *dirty = true;
     }
     if !pending.hermes_totals.is_empty() {
         for (k, v) in std::mem::take(&mut pending.hermes_totals) {
-            state.hermes_totals.insert(k, v);
+            inner.state.hermes_totals.insert(k, v);
         }
         *dirty = true;
     }
     if !pending.cumulative_totals.is_empty() {
         for (k, v) in std::mem::take(&mut pending.cumulative_totals) {
-            state.cumulative_totals.insert(k, v);
+            inner.state.cumulative_totals.insert(k, v);
         }
         *dirty = true;
+    }
+    if !pending.ctx_parsed.is_empty() {
+        for (path, ts) in pending.ctx_parsed.drain(..) {
+            inner.last_ctx_parse_ms.insert(path, ts);
+        }
     }
 }
 
@@ -777,6 +1020,8 @@ fn scan_single_file_kind(
     ag_meta_map: &HashMap<String, AntigravityConvMeta>,
     line_buf: &mut String,
     now_ms: TimestampMs,
+    allow_ctx: bool,
+    ctx_parsed: &mut bool,
     out: &mut UsageScanBatch,
 ) -> Result<bool, ProviderError> {
     if is_sqlite_usage_kind(kind) {
@@ -791,6 +1036,7 @@ fn scan_single_file_kind(
         let db_sig_mod = st.max_mod_ns();
         let db_sig_size = st.combined_size();
         let need_ctx = supports_context_breakdown_kind(kind)
+            && allow_ctx
             && (cur.context_mod_ns != db_sig_mod || cur.context_size != db_sig_size);
         if usage_unchanged && !need_ctx {
             return Ok(false);
@@ -862,6 +1108,7 @@ fn scan_single_file_kind(
             out.context_snapshots.extend(snaps);
             cur.context_mod_ns = db_sig_mod;
             cur.context_size = db_sig_size;
+            *ctx_parsed = true;
         }
         return Ok(true);
     }
@@ -880,6 +1127,7 @@ fn scan_single_file_kind(
             cur.size == file_size && cur.mod_unix_ns == mod_ns && cur.mod_unix_ns != 0;
         let need_ctx = supports_context_breakdown_kind(kind)
             && is_recent
+            && allow_ctx
             && (cur.context_mod_ns != mod_ns || cur.context_size != file_size);
         if usage_unchanged && !need_ctx {
             return Ok(false);
@@ -925,6 +1173,7 @@ fn scan_single_file_kind(
             }
             cur.context_mod_ns = mod_ns;
             cur.context_size = file_size;
+            *ctx_parsed = true;
         }
         return Ok(true);
     }
@@ -935,15 +1184,24 @@ fn scan_single_file_kind(
         cur.size = 0;
     }
 
-    let (ctx_sig_mod, ctx_sig_size) = if kind == "antigravity" {
-        antigravity_context_signature(path).unwrap_or((mod_ns, file_size))
-    } else {
-        (mod_ns, file_size)
-    };
     let usage_unchanged = file_size == cur.offset && cur.mod_unix_ns != 0;
-    let need_ctx = supports_context_breakdown_kind(kind)
+    let (need_ctx, ctx_sig_mod, ctx_sig_size) = if supports_context_breakdown_kind(kind)
         && is_recent
-        && (cur.context_mod_ns != ctx_sig_mod || cur.context_size != ctx_sig_size);
+        && allow_ctx
+    {
+        let (sig_mod, sig_size) = if kind == "antigravity" {
+            antigravity_context_signature(path).unwrap_or((mod_ns, file_size))
+        } else {
+            (mod_ns, file_size)
+        };
+        (
+            cur.context_mod_ns != sig_mod || cur.context_size != sig_size,
+            sig_mod,
+            sig_size,
+        )
+    } else {
+        (false, mod_ns, file_size)
+    };
 
     if usage_unchanged && !need_ctx {
         return Ok(false);
@@ -1108,6 +1366,7 @@ fn scan_single_file_kind(
         }
         cur.context_mod_ns = ctx_sig_mod;
         cur.context_size = ctx_sig_size;
+        *ctx_parsed = true;
     }
 
     Ok(true)
@@ -1427,8 +1686,7 @@ fn load_cursor_state(path: &Path) -> UsageCursorState {
 }
 
 fn save_cursor_state_atomic(path: &Path, state: &UsageCursorState) -> Result<(), ProviderError> {
-    let mut encoded = serde_json::to_vec_pretty(state)?;
-    encoded.push(b'\n');
+    let encoded = encode_cursor_state(state)?;
     write_atomic_mode(path, &encoded, 0o600)?;
     Ok(())
 }

@@ -19,6 +19,10 @@ use crate::cmd_ops::{run_doctor_sync, run_mcp, run_quota, run_setup_sync, run_sk
 use crate::cmd_serve::run_serve;
 use crate::fastpath::{run_hook, run_statusline};
 
+// 固定挂载 mimalloc，避免 musl 静态编译默认分配器在高频碎片分配下 RSS 只涨不还。
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 

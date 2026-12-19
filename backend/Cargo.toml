@@ -90,6 +90,7 @@ notify = { version = "7.0", default-features = false, features = ["macos_fsevent
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 
 # Error handling, diagnostics, allocator & fast hashing
+mimalloc = "0.1.52"
 thiserror = "2.0"
 anyhow = "1.0"
 tracing = "0.1"

@@ -46,7 +46,17 @@ impl StateScanCache {
         if self.file_sessions.len() >= MAX_STATE_CACHE_ENTRIES
             && !self.file_sessions.contains_key(&path)
         {
-            self.file_sessions.clear();
+            // 按修改时间淘汰最旧的四分之一条目，避免整表清空引发下一轮全量重解析抖动。
+            let drop_count = (self.file_sessions.len() / 4).max(1);
+            let mut entries: Vec<(i64, PathBuf)> = self
+                .file_sessions
+                .iter()
+                .map(|(p, ((_, mtime_ns), _))| (*mtime_ns, p.clone()))
+                .collect();
+            entries.sort_by_key(|(mtime_ns, _)| *mtime_ns);
+            for (_, old_path) in entries.into_iter().take(drop_count) {
+                self.file_sessions.remove(&old_path);
+            }
         }
         self.file_sessions.insert(path, (sig, sess));
     }
@@ -55,7 +65,16 @@ impl StateScanCache {
         if self.sqlite_sessions.len() >= MAX_STATE_CACHE_ENTRIES
             && !self.sqlite_sessions.contains_key(&path)
         {
-            self.sqlite_sessions.clear();
+            let drop_count = (self.sqlite_sessions.len() / 4).max(1);
+            let mut entries: Vec<(i64, PathBuf)> = self
+                .sqlite_sessions
+                .iter()
+                .map(|(p, (sfp, _))| (sfp.mod_ns.max(sfp.wal_mod_ns), p.clone()))
+                .collect();
+            entries.sort_by_key(|(mtime_ns, _)| *mtime_ns);
+            for (_, old_path) in entries.into_iter().take(drop_count) {
+                self.sqlite_sessions.remove(&old_path);
+            }
         }
         self.sqlite_sessions.insert(path, (fp, sessions));
     }
@@ -441,6 +460,11 @@ fn scan_pi_passive_states(
             Some(s) => s,
             None => {
                 let parsed = parse_pi_passive_file(&path, agent, machine_id, mod_ms, &mut line_buf);
+                if line_buf.capacity() > 64 * 1024 {
+                    line_buf = String::with_capacity(8192);
+                } else {
+                    line_buf.clear();
+                }
                 cache.insert_file(path.clone(), sig, parsed.clone());
                 parsed
             }
@@ -1110,10 +1134,10 @@ fn collect_recent_files<F>(
             continue;
         };
         for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(m) = fs::metadata(&p) else {
+            let Ok(m) = entry.metadata() else {
                 continue;
             };
+            let p = entry.path();
             if m.is_dir() {
                 stack.push(p);
             } else if m.is_file() && predicate(&p) {

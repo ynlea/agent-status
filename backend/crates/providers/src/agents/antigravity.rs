@@ -131,30 +131,34 @@ pub fn load_antigravity_meta_across_roots(
             continue;
         };
 
-        let db_rows = if !changed {
-            fp_cache
-                .get(&db_path)
-                .map(|(_, rows)| rows.clone())
-                .unwrap_or_default()
-        } else {
+        if changed {
             let loaded = read_single_antigravity_summaries_db(&db_path);
             if fp_cache.len() >= 512 && !fp_cache.contains_key(&db_path) {
-                fp_cache.clear();
+                let drop_count = (fp_cache.len() / 4).max(1);
+                let mut entries: Vec<(i64, PathBuf)> = fp_cache
+                    .iter()
+                    .map(|(p, (fp, _))| (fp.mod_ns.max(fp.wal_mod_ns), p.clone()))
+                    .collect();
+                entries.sort_by_key(|(mtime_ns, _)| *mtime_ns);
+                for (_, old_path) in entries.into_iter().take(drop_count) {
+                    fp_cache.remove(&old_path);
+                }
             }
-            fp_cache.insert(db_path.clone(), (next_fp, loaded.clone()));
-            loaded
-        };
+            fp_cache.insert(db_path.clone(), (next_fp, loaded));
+        }
 
-        for (cid, row) in db_rows {
-            if !row.parent_conversation_id.is_empty() {
-                parent_edges.insert(cid.clone(), row.parent_conversation_id.clone());
-            }
-            let replace = match merged.get(&cid) {
-                None => true,
-                Some(prev) => row.last_modified_ms >= prev.last_modified_ms,
-            };
-            if replace {
-                merged.insert(cid, row);
+        if let Some((_, db_rows)) = fp_cache.get(&db_path) {
+            for (cid, row) in db_rows {
+                if !row.parent_conversation_id.is_empty() {
+                    parent_edges.insert(cid.clone(), row.parent_conversation_id.clone());
+                }
+                let replace = match merged.get(cid) {
+                    None => true,
+                    Some(prev) => row.last_modified_ms >= prev.last_modified_ms,
+                };
+                if replace {
+                    merged.insert(cid.clone(), row.clone());
+                }
             }
         }
     }

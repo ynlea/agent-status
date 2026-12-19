@@ -6,6 +6,8 @@ use serde_json::{Map, Value};
 
 pub const ESTIMATED_IMAGE_TOKENS: i64 = 1_000;
 pub const MAX_CONTEXT_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+/// 整文件 DOM 解析（非 JSONL 流式）的字节上限，防止单文件 10 倍膨胀击穿常驻内存。
+pub const MAX_DOM_CONTEXT_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 pub const CONTEXT_SNAPSHOT_ACTIVE_WINDOW_MS: i64 = 7 * 24 * 3_600 * 1_000;
 const MAX_JSON_ESTIMATE_DEPTH: usize = 12;
 
@@ -36,6 +38,11 @@ pub fn estimate_any_tokens(val: &Value) -> i64 {
     estimate_any_tokens_depth(val, 0)
 }
 
+/// 借用对象映射直接估算词元数，避免调用方为复用估算函数而深克隆 `Map`。
+pub fn estimate_map_tokens(map: &Map<String, Value>) -> i64 {
+    estimate_object_tokens_depth(map, 0)
+}
+
 fn estimate_any_tokens_depth(val: &Value, depth: usize) -> i64 {
     if depth > MAX_JSON_ESTIMATE_DEPTH {
         return 0;
@@ -47,40 +54,45 @@ fn estimate_any_tokens_depth(val: &Value, depth: usize) -> i64 {
         Value::Array(arr) => arr
             .iter()
             .fold(0_i64, |acc, item| acc.saturating_add(estimate_any_tokens_depth(item, depth + 1))),
-        Value::Object(map) => {
-            if let Some(typ) = map.get("type").and_then(Value::as_str) {
-                let lt = typ.trim().to_ascii_lowercase();
-                if matches!(lt.as_str(), "image" | "image_url" | "input_image") {
-                    return ESTIMATED_IMAGE_TOKENS;
-                }
-            }
-            if map.contains_key("inlineData") || map.contains_key("inline_data") {
-                return ESTIMATED_IMAGE_TOKENS;
-            }
-            let is_image_media = map
-                .get("media_type")
-                .or_else(|| map.get("mimeType"))
-                .and_then(Value::as_str)
-                .is_some_and(|m| m.to_ascii_lowercase().contains("image"));
+        Value::Object(map) => estimate_object_tokens_depth(map, depth),
+    }
+}
 
-            let mut total = 0_i64;
-            for (k, v) in map {
-                let lk = k.to_ascii_lowercase();
-                if lk == "data" && is_image_media && v.as_str().is_some_and(|s| s.len() > 1024) {
-                    total = total.saturating_add(ESTIMATED_IMAGE_TOKENS);
-                    continue;
-                }
-                if matches!(
-                    lk.as_str(),
-                    "signature" | "encrypted_content" | "thoughtsignature"
-                ) {
-                    continue;
-                }
-                total = total.saturating_add(estimate_any_tokens_depth(v, depth + 1));
-            }
-            total
+fn estimate_object_tokens_depth(map: &Map<String, Value>, depth: usize) -> i64 {
+    if depth > MAX_JSON_ESTIMATE_DEPTH {
+        return 0;
+    }
+    if let Some(typ) = map.get("type").and_then(Value::as_str) {
+        let lt = typ.trim().to_ascii_lowercase();
+        if matches!(lt.as_str(), "image" | "image_url" | "input_image") {
+            return ESTIMATED_IMAGE_TOKENS;
         }
     }
+    if map.contains_key("inlineData") || map.contains_key("inline_data") {
+        return ESTIMATED_IMAGE_TOKENS;
+    }
+    let is_image_media = map
+        .get("media_type")
+        .or_else(|| map.get("mimeType"))
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.to_ascii_lowercase().contains("image"));
+
+    let mut total = 0_i64;
+    for (k, v) in map {
+        let lk = k.to_ascii_lowercase();
+        if lk == "data" && is_image_media && v.as_str().is_some_and(|s| s.len() > 1024) {
+            total = total.saturating_add(ESTIMATED_IMAGE_TOKENS);
+            continue;
+        }
+        if matches!(
+            lk.as_str(),
+            "signature" | "encrypted_content" | "thoughtsignature"
+        ) {
+            continue;
+        }
+        total = total.saturating_add(estimate_any_tokens_depth(v, depth + 1));
+    }
+    total
 }
 
 pub fn is_mcp_tool_name(name: &str) -> bool {
@@ -379,7 +391,7 @@ fn classify_single_anthropic_block(
             }
         }
         _ => {
-            let toks = estimate_any_tokens(&Value::Object(block.clone()));
+            let toks = estimate_map_tokens(block);
             if is_user {
                 acc.user_messages = acc.user_messages.saturating_add(toks);
             } else {

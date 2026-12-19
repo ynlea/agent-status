@@ -9,7 +9,7 @@ use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use serde_json::{Map, Value};
 
 use crate::context_estimate::{
-    estimate_any_tokens, estimate_text_tokens, reconcile_context_breakdown,
+    estimate_any_tokens, estimate_map_tokens, estimate_text_tokens, reconcile_context_breakdown,
     ContextBucketAccumulator, CONTEXT_SNAPSHOT_ACTIVE_WINDOW_MS,
 };
 use crate::summary::clean_session_title_candidate;
@@ -416,23 +416,23 @@ pub fn parse_opencode_schema_context_breakdowns(
         let mut latest_model = String::new();
         let mut latest_ts = unix_smart_time_ms(sess_updated).unwrap_or(now_ms);
 
-        let msgs: Vec<(String, String, i64)> = msg_stmt
-            .query_map([&sid], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let msg_rows = msg_stmt.query_map([&sid], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
 
-        for (mid, mdata, m_upd) in msgs {
+        for msg_res in msg_rows {
+            let (mid, mdata, m_upd) = msg_res?;
             if let Some(ts) = unix_smart_time_ms(m_upd) {
                 latest_ts = latest_ts.max(ts);
             }
             let Ok(Value::Object(mobj)) = serde_json::from_str::<Value>(&mdata) else {
                 continue;
             };
+            drop(mdata);
             let role = mobj.get("role").and_then(Value::as_str).unwrap_or("").trim();
             if let Some(m) = first_str(&mobj, &["modelID"]) {
                 latest_model = m;
@@ -465,13 +465,13 @@ pub fn parse_opencode_schema_context_breakdowns(
 
             let mut part_texts = 0_i64;
             if let Some(ref mut ps) = part_stmt {
-                let parts: Vec<String> = ps
-                    .query_map([&mid], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for pdata in parts {
+                let part_rows = ps.query_map([&mid], |row| row.get::<_, String>(0))?;
+                for part_res in part_rows {
+                    let pdata = part_res?;
                     let Ok(Value::Object(pobj)) = serde_json::from_str::<Value>(&pdata) else {
                         continue;
                     };
+                    drop(pdata);
                     apply_opencode_part(&pobj, role, &sem_kind, &sem_origin, &mut acc, &mut part_texts);
                 }
             }
@@ -549,7 +549,7 @@ fn apply_opencode_part(
             acc.reset_for_compaction(toks);
         }
         "subtask" => {
-            let toks = estimate_any_tokens(&Value::Object(pobj.clone()));
+            let toks = estimate_map_tokens(pobj);
             acc.subagent_notices = acc.subagent_notices.saturating_add(toks);
         }
         "reasoning" => {
