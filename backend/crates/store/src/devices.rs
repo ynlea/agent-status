@@ -5,8 +5,9 @@ use base64::Engine;
 use core_types::common::{now_timestamp_ms, TimestampMs};
 use core_types::mcp::{McpGatewaySettings, McpMachineSummary, MCP_DEFAULT_CALL_LOG_RETENTION_DAYS};
 use core_types::session::{
-    HistoryEntry, HistoryListResponse, HistoryQuery, Machine, ReportRequest, Session,
-    SessionState, StateConfidence, DEFAULT_PAIRING_TTL_SEC,
+    HistoryEntry, HistoryListResponse, HistoryQuery, Machine, MonitorHeartbeatRequest,
+    MonitorHeartbeatResponse, ReportRequest, Session, SessionState, SessionSyncRequest,
+    StateConfidence, DEFAULT_PAIRING_TTL_SEC,
 };
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -482,7 +483,29 @@ fn clamp_pairing_ttl_sec(ttl_sec: u32) -> u32 {
 }
 
 impl DeviceStore for SqliteStore {
+    fn apply_session_sync(
+        &self,
+        req: &SessionSyncRequest,
+    ) -> Result<crate::ApplySessionSyncOutcome, StoreError> {
+        crate::sync::apply_session_sync(self, req)
+    }
+
+    fn apply_monitor_heartbeat(
+        &self,
+        req: &MonitorHeartbeatRequest,
+    ) -> Result<MonitorHeartbeatResponse, StoreError> {
+        crate::sync::apply_monitor_heartbeat(self, req)
+    }
+
     fn apply_report_detailed(&self, req: &ReportRequest) -> Result<ApplyReportOutcome, StoreError> {
+        self.with_immediate_tx(|tx| self.apply_report_tx(tx, req))
+    }
+
+    fn apply_report_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        req: &ReportRequest,
+    ) -> Result<ApplyReportOutcome, StoreError> {
         let mid = req.machine_id.trim();
         if mid.is_empty() {
             return Err(StoreError::InvalidInput(String::from(
@@ -515,7 +538,6 @@ impl DeviceStore for SqliteStore {
         let mut price_map = crate::pricing::PriceCache::new();
         price_map.load_all(prices_snapshot);
 
-        self.with_immediate_tx(|tx| {
             let prev_online: Option<i64> = tx
                 .query_row(
                     "SELECT online FROM machines WHERE machine_id = ?1",
@@ -829,7 +851,6 @@ impl DeviceStore for SqliteStore {
                 removed_sessions,
                 was_online,
             })
-        })
     }
 
     fn get_machine(&self, machine_id: &str) -> Result<Option<Machine>, StoreError> {

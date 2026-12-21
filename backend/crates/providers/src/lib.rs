@@ -15,6 +15,8 @@ pub mod quota_common;
 pub mod quota_sync;
 pub mod quotas;
 pub mod runner;
+pub mod session_store;
+pub mod session_sync;
 pub mod setup;
 pub mod state_engine;
 pub mod state_providers;

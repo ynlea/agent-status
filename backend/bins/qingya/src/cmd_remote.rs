@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use core_types::command::{CommandResultRequest, CommandType, MachineCommand};
@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 use skills::{
     check_remote_skill_update, preview_directory_with_bytes, BundleOptions, ConflictResolveHint,
     DefaultSkillSourceResolver, LocalSkillProjectionEngine, MarketResolverConfig, SkillScanOptions,
-    SkillProjectionEngine,
+    SkillEnv, SkillProjectionEngine,
 };
 use sys::fs_atomic::write_atomic_mode;
 use tokio::sync::mpsc;
@@ -46,6 +46,22 @@ const MAX_STRUCTURED_CONTENT_BYTES: usize = 32 * 1024;
 const MAX_SKILL_RESULT_BYTES: usize = 240 * 1024;
 const DEFAULT_CMD_TIMEOUT_SEC: u32 = 30;
 const MAX_CMD_TIMEOUT_SEC: u32 = 120;
+
+pub type SharedSkillEngine = Arc<OnceLock<Arc<LocalSkillProjectionEngine>>>;
+
+pub fn ensure_skill_engine(
+    shared: &SharedSkillEngine,
+    cfg: &MonitorConfig,
+) -> Arc<LocalSkillProjectionEngine> {
+    shared
+        .get_or_init(|| {
+            Arc::new(LocalSkillProjectionEngine::new(
+                cfg.machine_id.clone(),
+                SkillEnv::detect(),
+            ))
+        })
+        .clone()
+}
 
 /// 解析本机 MCP 网关数据目录（缺省回退至 `~/.agent-status/mcp`，避免随工作目录漂移）。
 pub fn resolve_mcp_data_dir(cfg: &MonitorConfig) -> PathBuf {
@@ -422,7 +438,8 @@ pub async fn report_skills_once(
 pub struct RemoteOpsHandler {
     cfg: SharedMonitorConfig,
     mcp_runtime: Option<Arc<McpGatewayRuntime>>,
-    skill_engine: Arc<LocalSkillProjectionEngine>,
+    skill_engine: SharedSkillEngine,
+    skills_enabled: bool,
     http_client: reqwest::Client,
     mcp_wake_tx: mpsc::Sender<()>,
     skill_wake_tx: mpsc::Sender<()>,
@@ -433,7 +450,8 @@ impl RemoteOpsHandler {
     pub fn new(
         cfg: SharedMonitorConfig,
         mcp_runtime: Option<Arc<McpGatewayRuntime>>,
-        skill_engine: Arc<LocalSkillProjectionEngine>,
+        skill_engine: SharedSkillEngine,
+        skills_enabled: bool,
         mcp_wake_tx: mpsc::Sender<()>,
         skill_wake_tx: mpsc::Sender<()>,
         mcp_data_dir: PathBuf,
@@ -446,6 +464,7 @@ impl RemoteOpsHandler {
             cfg,
             mcp_runtime,
             skill_engine,
+            skills_enabled,
             http_client,
             mcp_wake_tx,
             skill_wake_tx,
@@ -455,6 +474,11 @@ impl RemoteOpsHandler {
 
     fn read_cfg(&self) -> MonitorConfig {
         self.cfg.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn skill_engine(&self) -> Arc<LocalSkillProjectionEngine> {
+        let cfg = self.read_cfg();
+        ensure_skill_engine(&self.skill_engine, &cfg)
     }
 
     fn build_dialect_manager(&self, rt: &McpGatewayRuntime) -> LocalClientDialectManager {
@@ -1127,7 +1151,7 @@ impl RemoteOpsHandler {
                     client_id: sp.client_id.clone().filter(|s| !s.trim().is_empty()),
                     project_id: sp.project_id.clone().filter(|s| !s.trim().is_empty()),
                 };
-                let eng = Arc::clone(&self.skill_engine);
+                let eng = self.skill_engine();
                 match tokio::task::spawn_blocking(move || eng.scan_targets_with_options(&opts))
                     .await
                 {
@@ -1140,7 +1164,7 @@ impl RemoteOpsHandler {
                 self.execute_skill_import_commit(*sp, cfg, machine_id).await
             }
             CommandType::SkillPreviewApply => {
-                let env_snap = self.skill_engine.envelope_snapshot();
+                let env_snap = self.skill_engine().envelope_snapshot();
                 let mut ver = env_snap.version;
                 let need_sync = sp.apply
                     || sp.target_version.is_some_and(|tv| tv > ver)
@@ -1149,7 +1173,7 @@ impl RemoteOpsHandler {
                     sync_skills_once(
                         &self.http_client,
                         &cfg,
-                        &self.skill_engine,
+                        &self.skill_engine(),
                         &mut ver,
                         true,
                         false,
@@ -1159,7 +1183,7 @@ impl RemoteOpsHandler {
                     (Vec::new(), None)
                 };
                 let apply_flag = sp.apply;
-                let eng = Arc::clone(&self.skill_engine);
+                let eng = self.skill_engine();
                 let out = tokio::task::spawn_blocking(move || eng.preview_or_apply(apply_flag))
                     .await;
                 match out {
@@ -1168,7 +1192,7 @@ impl RemoteOpsHandler {
                             report_skills_once(
                                 &self.http_client,
                                 &cfg,
-                                &self.skill_engine,
+                                &self.skill_engine(),
                                 pending,
                                 sync_err,
                             )
@@ -1192,7 +1216,7 @@ impl RemoteOpsHandler {
                     .unwrap_or("SKILL.md")
                     .to_owned();
                 let max_bytes = sp.max_bytes.unwrap_or(MAX_COMMAND_TEXT_BYTES).min(MAX_COMMAND_TEXT_BYTES);
-                let eng = Arc::clone(&self.skill_engine);
+                let eng = self.skill_engine();
                 let skill_id = sp.skill_id.clone().filter(|s| !s.trim().is_empty());
                 let skill_slug = sp.skill_slug.clone().filter(|s| !s.trim().is_empty());
                 let client_id = sp.client_id.clone().filter(|s| !s.trim().is_empty());
@@ -1221,7 +1245,7 @@ impl RemoteOpsHandler {
                 self.execute_skill_check_updates(*sp, machine_id).await
             }
             CommandType::SkillListSnapshots => {
-                let eng = Arc::clone(&self.skill_engine);
+                let eng = self.skill_engine();
                 let slug = sp.skill_slug.clone().filter(|s| !s.trim().is_empty());
                 let client = sp.client_id.clone().filter(|s| !s.trim().is_empty());
                 match tokio::task::spawn_blocking(move || {
@@ -1248,14 +1272,14 @@ impl RemoteOpsHandler {
                     .expected_tree_sha256
                     .clone()
                     .filter(|s| !s.trim().is_empty());
-                let eng = Arc::clone(&self.skill_engine);
+                let eng = self.skill_engine();
                 match tokio::task::spawn_blocking(move || {
                     eng.restore_snapshot(&snapshot_id, exp.as_deref())
                 })
                 .await
                 {
                     Ok(Ok(res)) => {
-                        report_skills_once(&self.http_client, &cfg, &self.skill_engine, Vec::new(), None)
+                        report_skills_once(&self.http_client, &cfg, &self.skill_engine(), Vec::new(), None)
                             .await;
                         ok_cmd_result(machine_id, serde_json::to_string(&res).ok())
                     }
@@ -1285,7 +1309,7 @@ impl RemoteOpsHandler {
             return err_cmd_result(machine_id, String::from("server_url or key not configured"));
         }
 
-        let env_snap = self.skill_engine.envelope_snapshot();
+        let env_snap = self.skill_engine().envelope_snapshot();
         let settings = env_snap.settings.clone();
         let bundle_opts = BundleOptions {
             max_uncompressed_bytes: if settings.max_bundle_uncompressed_bytes > 0 {
@@ -1596,16 +1620,16 @@ impl RemoteOpsHandler {
                 if ok_status {
                     if let Some((bytes, sha, paths, do_relink)) = local_packed.get(&item.slug) {
                         if self
-                            .skill_engine
+                            .skill_engine()
                             .install_archive_to_central(&item.slug, bytes, &bundle_opts, true)
                             .is_ok()
                         {
-                            self.skill_engine.record_central_bundle_sha(&item.slug, sha);
+                            self.skill_engine().record_central_bundle_sha(&item.slug, sha);
                             if *do_relink {
                                 let sid = item.skill_id.as_deref().unwrap_or(&item.slug);
                                 for p in paths {
                                     if self
-                                        .skill_engine
+                                        .skill_engine()
                                         .relink_imported_path(
                                             sid,
                                             &item.slug,
@@ -1627,9 +1651,9 @@ impl RemoteOpsHandler {
 
             let mut ver = config_version.saturating_sub(1);
             let (pending, sync_err) =
-                sync_skills_once(&self.http_client, &cfg, &self.skill_engine, &mut ver, true, true)
+                sync_skills_once(&self.http_client, &cfg, &self.skill_engine(), &mut ver, true, true)
                     .await;
-            report_skills_once(&self.http_client, &cfg, &self.skill_engine, pending, sync_err)
+            report_skills_once(&self.http_client, &cfg, &self.skill_engine(), pending, sync_err)
                 .await;
         }
 
@@ -1658,7 +1682,7 @@ impl RemoteOpsHandler {
         cfg: MonitorConfig,
         machine_id: String,
     ) -> CommandResultRequest {
-        let env_snap = self.skill_engine.envelope_snapshot();
+        let env_snap = self.skill_engine().envelope_snapshot();
         let source = sp
             .source_id
             .as_deref()
@@ -1810,7 +1834,7 @@ impl RemoteOpsHandler {
             target_path: sp.target_path.clone(),
         };
 
-        let eng = Arc::clone(&self.skill_engine);
+        let eng = self.skill_engine();
         let resolve_out = tokio::task::spawn_blocking(move || {
             eng.resolve_conflict_with_bundle(&conflict_id, action, Some(&hint))
         })
@@ -1846,7 +1870,7 @@ impl RemoteOpsHandler {
                         );
                     }
 
-                    let env = self.skill_engine.envelope_snapshot();
+                    let env = self.skill_engine().envelope_snapshot();
                     if let Some(mut rec) = env
                         .skills
                         .iter()
@@ -1878,13 +1902,13 @@ impl RemoteOpsHandler {
                             }
                         }
                     }
-                    self.skill_engine
+                    self.skill_engine()
                         .record_central_bundle_sha(&res.skill_slug, &sha);
                 }
             }
         }
 
-        report_skills_once(&self.http_client, &cfg, &self.skill_engine, Vec::new(), None).await;
+        report_skills_once(&self.http_client, &cfg, &self.skill_engine(), Vec::new(), None).await;
         if let Err(_full) = self.skill_wake_tx.try_send(()) {}
         ok_cmd_result(machine_id, serde_json::to_string(&res).ok())
     }
@@ -1895,7 +1919,7 @@ impl RemoteOpsHandler {
         machine_id: String,
     ) -> CommandResultRequest {
         let now_ms = now_timestamp_ms();
-        let env = self.skill_engine.envelope_snapshot();
+        let env = self.skill_engine().envelope_snapshot();
         if env.skills.is_empty() {
             return ok_cmd_result(
                 machine_id,
@@ -1991,6 +2015,12 @@ impl ExternalCommandHandler for RemoteOpsHandler {
             if is_mcp_command(cmd.command_type) {
                 self.execute_mcp_command(cmd, machine_id).await
             } else if is_skill_command(cmd.command_type) {
+                if !self.skills_enabled {
+                    return err_cmd_result(
+                        machine_id,
+                        String::from("skills are disabled on this monitor"),
+                    );
+                }
                 self.execute_skill_command(cmd, machine_id).await
             } else {
                 err_cmd_result(
@@ -2196,7 +2226,7 @@ fn marshal_bounded_skill_scan(mut res: SkillScanResult) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, RwLock};
+    use std::sync::{Arc, OnceLock, RwLock};
 
     use core_types::command::{
         CommandPayload, CommandStatus, CommandType, MachineCommand,
@@ -2205,7 +2235,6 @@ mod tests {
     use core_types::skill::{SkillCommandPayload, SkillScanResult};
     use providers::config::MonitorConfig;
     use providers::runner::ExternalCommandHandler;
-    use skills::{LocalSkillProjectionEngine, SkillEnv};
     use tokio::sync::mpsc;
 
     use super::RemoteOpsHandler;
@@ -2220,18 +2249,14 @@ mod tests {
             ..MonitorConfig::default()
         };
         let shared_cfg = Arc::new(RwLock::new(cfg));
-        let skill_env = SkillEnv {
-            home_dir: dir.path().display().to_string(),
-            target_os: std::env::consts::OS.to_owned(),
-            ..SkillEnv::default()
-        };
-        let skill_engine = Arc::new(LocalSkillProjectionEngine::new("m-test", skill_env));
+        let skill_engine = Arc::new(OnceLock::new());
         let (mcp_wake_tx, _mcp_rx) = mpsc::channel(4);
         let (skill_wake_tx, _skill_rx) = mpsc::channel(4);
         let handler = RemoteOpsHandler::new(
             shared_cfg,
             None,
             skill_engine,
+            true,
             mcp_wake_tx,
             skill_wake_tx,
             dir.path().join("mcp"),

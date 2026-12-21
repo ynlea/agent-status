@@ -385,3 +385,28 @@ Dispatched via `POST /api/v1/machines/{id}/commands` with `CommandPayload.skill`
 
 
 
+
+## `POST /api/v2/sessions/sync`
+
+新版监测端使用基线和增量同步会话状态。`generation`（状态代次）在每次监测端启动时重新生成，`sequence`（事件序号）从 `1` 开始，基线必须使用序号 `1`。
+
+```json
+{
+  "sync_protocol_version": 1,
+  "mode": "delta",
+  "machine_id": "machine-1",
+  "machine_name": "开发机",
+  "platform": "linux",
+  "generation": "random-generation",
+  "sequence": 2,
+  "reported_at_ms": 0,
+  "sessions": [],
+  "removed": [{"agent": "codex", "session_id": "session-1"}]
+}
+```
+
+服务端按设备、代次和序号幂等处理重复请求；序号跳跃、旧代次或同序号不同内容会返回 `resync_required: true`。
+
+## `POST /api/v2/monitor/heartbeat`
+
+轻量心跳只携带设备信息、当前代次、最后确认序号和会话数量，不携带会话列表。

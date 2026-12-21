@@ -47,7 +47,7 @@ impl Default for LocalServerOptions {
             pricing_sync_enabled: false,
             history_ttl_sec: 7 * 24 * 3600,
             history_max: 500,
-            offline_after_sec: 90,
+            offline_after_sec: 180,
         }
     }
 }
@@ -72,7 +72,9 @@ pub fn normalize_local_listen_addr(raw: &str) -> Result<String, ServerError> {
     }
 
     if let Some((host, port_str)) = trimmed.rsplit_once(':') {
-        let clean_host = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+        let clean_host = host
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase();
         let port = parse_port(port_str, trimmed)?;
         if clean_host == "localhost" || clean_host == "127.0.0.1" {
             return Ok(format!("{DEFAULT_LOCAL_LISTEN_HOST}:{port}"));
@@ -199,7 +201,8 @@ impl LocalEmbeddedServer {
             }
         });
 
-        let cleanup_handle = tokio::spawn(run_cleanup_loop(Arc::clone(&state), shutdown_rx.clone()));
+        let cleanup_handle =
+            tokio::spawn(run_cleanup_loop(Arc::clone(&state), shutdown_rx.clone()));
         let mut handles = vec![server_handle, cleanup_handle];
         if opts.pricing_sync_enabled {
             handles.push(tokio::spawn(run_pricing_sync_loop(
@@ -299,7 +302,9 @@ mod tests {
             Some("127.0.0.1:29135")
         );
         assert_eq!(
-            normalize_local_listen_addr("localhost:30000").ok().as_deref(),
+            normalize_local_listen_addr("localhost:30000")
+                .ok()
+                .as_deref(),
             Some("127.0.0.1:30000")
         );
         assert_eq!(

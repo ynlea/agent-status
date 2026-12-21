@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/mcp_models.dart';
+import '../../domain/models.dart';
 import '../../ui/widgets/common/global_notice.dart';
 import '../api/mcp_api.dart';
 import '../api/rest_client.dart';
@@ -294,7 +295,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   Timer? _wsConfigDebounce;
   Timer? _wsCallsDebounce;
   Timer? _wsDetailDebounce;
-  String _wsPendingDetailMachineId = '';
+  final Set<String> _wsPendingDetailMachineIds = <String>{};
   final Set<String> _inFlightDetailLoads = <String>{};
   int _refreshSeq = 0;
   int _connectionEpoch = 0;
@@ -309,7 +310,7 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     _wsConfigDebounce?.cancel();
     _wsCallsDebounce?.cancel();
     _wsDetailDebounce?.cancel();
-    _wsPendingDetailMachineId = '';
+    _wsPendingDetailMachineIds.clear();
     _inFlightDetailLoads.clear();
     _optimisticQueue.dispose();
     _optimisticQueue = OptimisticIntentCoalescer<Object?>();
@@ -414,14 +415,21 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     });
   }
 
-  void onStatusUpdated(String machineId, MCPMachineSummary summary) {
+  void onStatusUpdated(
+    String machineId,
+    MCPMachineSummary summary, {
+    bool? online,
+  }) {
     if (!mounted || machineId.isEmpty) return;
     final overview = state.overview;
     if (overview != null) {
       final updatedList = [
         for (final item in overview.machines)
           if (item.machineId == machineId)
-            item.copyWith(summary: summary)
+            item.copyWith(
+              online: online ?? item.online,
+              summary: summary,
+            )
           else
             item,
       ];
@@ -435,7 +443,9 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     final detail = state.machineDetails[machineId];
     if (detail != null) {
       final prevSum = detail.summary;
-      final runtimeChanged = prevSum.activeSessions != summary.activeSessions ||
+      final nextOnline = online ?? detail.online;
+      final runtimeChanged = nextOnline != detail.online ||
+          prevSum.activeSessions != summary.activeSessions ||
           prevSum.runningUpstreams != summary.runningUpstreams ||
           prevSum.sleepingUpstreams != summary.sleepingUpstreams ||
           prevSum.failedUpstreams != summary.failedUpstreams ||
@@ -448,7 +458,10 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
           prevSum.state != summary.state;
       final nextDetails =
           Map<String, MCPMachineDetailResponse>.from(state.machineDetails)
-            ..[machineId] = detail.copyWith(summary: summary);
+            ..[machineId] = detail.copyWith(
+              online: nextOnline,
+              summary: summary,
+            );
       state = state.copyWith(machineDetails: nextDetails);
       final c = _conn;
       if (runtimeChanged && c.canRequestApi && state.initialized) {
@@ -457,14 +470,318 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     }
   }
 
+  /// 同步主状态通道收到的单机在线态、名称与平台变更，避免网关页设备状态滞后。
+  void onMachineUpdated(Machine machine) {
+    if (!mounted || _conn.demoMode) return;
+    final mid = machine.machineId.trim();
+    if (mid.isEmpty) return;
+    if (!state.initialized &&
+        state.overview == null &&
+        state.machineDetails.isEmpty) {
+      return;
+    }
+
+    var becameOnline = false;
+    var overviewChanged = false;
+    MCPMachinesOverviewResponse? nextOverview = state.overview;
+    final overview = state.overview;
+    if (overview != null) {
+      var found = false;
+      final updatedList = <MCPMachineOverviewItem>[];
+      for (final item in overview.machines) {
+        if (item.machineId != mid) {
+          updatedList.add(item);
+          continue;
+        }
+        found = true;
+        final nextName = machine.machineName.trim().isNotEmpty
+            ? machine.machineName.trim()
+            : item.machineName;
+        final nextPlatform = machine.platform.trim().isNotEmpty
+            ? machine.platform.trim()
+            : item.platform;
+        if (!item.online && machine.online) {
+          becameOnline = true;
+        }
+        if (item.online != machine.online ||
+            item.machineName != nextName ||
+            item.platform != nextPlatform) {
+          overviewChanged = true;
+          updatedList.add(
+            item.copyWith(
+              machineName: nextName,
+              platform: nextPlatform,
+              online: machine.online,
+            ),
+          );
+        } else {
+          updatedList.add(item);
+        }
+      }
+      if (!found) {
+        overviewChanged = true;
+        becameOnline = machine.online;
+        updatedList.add(
+          MCPMachineOverviewItem(
+            machineId: mid,
+            machineName: machine.machineName.trim().isNotEmpty
+                ? machine.machineName.trim()
+                : mid,
+            platform: machine.platform.trim(),
+            online: machine.online,
+            summary: machine.mcpGateway ?? const MCPMachineSummary(),
+          ),
+        );
+      }
+      if (overviewChanged) {
+        nextOverview = MCPMachinesOverviewResponse(
+          configVersion: overview.configVersion,
+          machines: updatedList,
+        );
+      }
+    }
+
+    var detailChanged = false;
+    Map<String, MCPMachineDetailResponse>? nextDetails;
+    final detail = state.machineDetails[mid];
+    if (detail != null) {
+      final nextName = machine.machineName.trim().isNotEmpty
+          ? machine.machineName.trim()
+          : detail.machineName;
+      final nextPlatform = machine.platform.trim().isNotEmpty
+          ? machine.platform.trim()
+          : detail.platform;
+      if (!detail.online && machine.online) {
+        becameOnline = true;
+      }
+      if (detail.online != machine.online ||
+          detail.machineName != nextName ||
+          detail.platform != nextPlatform) {
+        detailChanged = true;
+        nextDetails =
+            Map<String, MCPMachineDetailResponse>.from(state.machineDetails)
+              ..[mid] = detail.copyWith(
+                machineName: nextName,
+                platform: nextPlatform,
+                online: machine.online,
+              );
+      }
+    }
+
+    if (overviewChanged || detailChanged) {
+      state = state.copyWith(
+        overview: nextOverview,
+        machineDetails: nextDetails,
+      );
+    }
+    if (becameOnline &&
+        state.machineDetails.containsKey(mid) &&
+        _conn.canRequestApi &&
+        state.initialized) {
+      _scheduleDetailRefresh(mid);
+    }
+  }
+
+  /// 将主状态拉取到的权威设备列表同步至网关概览与详情缓存（仅在字段实际变化时写入）。
+  void syncMachinesFromStatus(List<Machine> statusMachines) {
+    if (!mounted || _conn.demoMode) return;
+    if (!state.initialized &&
+        state.overview == null &&
+        state.machineDetails.isEmpty) {
+      return;
+    }
+
+    final statusById = <String, Machine>{
+      for (final m in statusMachines)
+        if (m.machineId.trim().isNotEmpty) m.machineId.trim(): m,
+    };
+
+    final reconnectedIds = <String>{};
+    var overviewChanged = false;
+    MCPMachinesOverviewResponse? nextOverview = state.overview;
+    final overview = state.overview;
+    if (overview != null) {
+      final seen = <String>{};
+      final updatedList = <MCPMachineOverviewItem>[];
+      for (final item in overview.machines) {
+        final sm = statusById[item.machineId];
+        if (sm == null) {
+          overviewChanged = true;
+          continue;
+        }
+        seen.add(item.machineId);
+        final nextName = sm.machineName.trim().isNotEmpty
+            ? sm.machineName.trim()
+            : item.machineName;
+        final nextPlatform = sm.platform.trim().isNotEmpty
+            ? sm.platform.trim()
+            : item.platform;
+        if (!item.online && sm.online) {
+          reconnectedIds.add(item.machineId);
+        }
+        if (item.online != sm.online ||
+            item.machineName != nextName ||
+            item.platform != nextPlatform) {
+          overviewChanged = true;
+          updatedList.add(
+            item.copyWith(
+              machineName: nextName,
+              platform: nextPlatform,
+              online: sm.online,
+            ),
+          );
+        } else {
+          updatedList.add(item);
+        }
+      }
+      for (final sm in statusMachines) {
+        final mid = sm.machineId.trim();
+        if (mid.isEmpty || seen.contains(mid)) continue;
+        overviewChanged = true;
+        if (sm.online) {
+          reconnectedIds.add(mid);
+        }
+        updatedList.add(
+          MCPMachineOverviewItem(
+            machineId: mid,
+            machineName:
+                sm.machineName.trim().isNotEmpty ? sm.machineName.trim() : mid,
+            platform: sm.platform.trim(),
+            online: sm.online,
+            summary: sm.mcpGateway ?? const MCPMachineSummary(),
+          ),
+        );
+      }
+      if (overviewChanged) {
+        nextOverview = MCPMachinesOverviewResponse(
+          configVersion: overview.configVersion,
+          machines: updatedList,
+        );
+      }
+    }
+
+    var detailChanged = false;
+    Map<String, MCPMachineDetailResponse>? nextDetails;
+    if (state.machineDetails.isNotEmpty) {
+      final cloned =
+          Map<String, MCPMachineDetailResponse>.from(state.machineDetails);
+      for (final entry in state.machineDetails.entries) {
+        final sm = statusById[entry.key];
+        if (sm == null) {
+          cloned.remove(entry.key);
+          detailChanged = true;
+          continue;
+        }
+        final d = entry.value;
+        final nextName = sm.machineName.trim().isNotEmpty
+            ? sm.machineName.trim()
+            : d.machineName;
+        final nextPlatform = sm.platform.trim().isNotEmpty
+            ? sm.platform.trim()
+            : d.platform;
+        if (!d.online && sm.online) {
+          reconnectedIds.add(entry.key);
+        }
+        if (d.online != sm.online ||
+            d.machineName != nextName ||
+            d.platform != nextPlatform) {
+          cloned[entry.key] = d.copyWith(
+            machineName: nextName,
+            platform: nextPlatform,
+            online: sm.online,
+          );
+          detailChanged = true;
+        }
+      }
+      if (detailChanged) {
+        nextDetails = cloned;
+      }
+    }
+
+    if (overviewChanged || detailChanged) {
+      state = state.copyWith(
+        overview: nextOverview,
+        machineDetails: nextDetails,
+      );
+    }
+
+    if (reconnectedIds.isNotEmpty && _conn.canRequestApi && state.initialized) {
+      final activeDetails = nextDetails ?? state.machineDetails;
+      for (final mid in reconnectedIds) {
+        if (activeDetails.containsKey(mid)) {
+          _scheduleDetailRefresh(mid);
+        }
+      }
+    }
+  }
+
+  MCPMachinesOverviewResponse? _mergeDetailsIntoOverview(
+    Iterable<MCPMachineDetailResponse> details,
+  ) {
+    final overview = state.overview;
+    if (overview == null) return null;
+    final detailById = <String, MCPMachineDetailResponse>{
+      for (final d in details)
+        if (d.machineId.trim().isNotEmpty) d.machineId.trim(): d,
+    };
+    if (detailById.isEmpty) return overview;
+    var changed = false;
+    final seen = <String>{};
+    final updatedList = <MCPMachineOverviewItem>[];
+    for (final item in overview.machines) {
+      final d = detailById[item.machineId];
+      if (d == null) {
+        updatedList.add(item);
+        continue;
+      }
+      seen.add(item.machineId);
+      final nextName =
+          d.machineName.trim().isNotEmpty ? d.machineName.trim() : item.machineName;
+      final nextPlatform =
+          d.platform.trim().isNotEmpty ? d.platform.trim() : item.platform;
+      changed = true;
+      updatedList.add(
+        item.copyWith(
+          machineName: nextName,
+          platform: nextPlatform,
+          online: d.online,
+          summary: d.summary,
+        ),
+      );
+    }
+    for (final entry in detailById.entries) {
+      if (seen.contains(entry.key)) continue;
+      final d = entry.value;
+      changed = true;
+      updatedList.add(
+        MCPMachineOverviewItem(
+          machineId: entry.key,
+          machineName:
+              d.machineName.trim().isNotEmpty ? d.machineName.trim() : entry.key,
+          platform: d.platform.trim(),
+          online: d.online,
+          summary: d.summary,
+        ),
+      );
+    }
+    if (!changed) return overview;
+    return MCPMachinesOverviewResponse(
+      configVersion: overview.configVersion,
+      machines: updatedList,
+    );
+  }
+
   void _scheduleDetailRefresh(String machineId) {
-    _wsPendingDetailMachineId = machineId;
+    final mid = machineId.trim();
+    if (mid.isEmpty) return;
+    _wsPendingDetailMachineIds.add(mid);
     _wsDetailDebounce?.cancel();
     _wsDetailDebounce = Timer(const Duration(milliseconds: 650), () {
       if (!mounted) return;
-      final mid = _wsPendingDetailMachineId;
-      if (mid.isNotEmpty) {
-        unawaited(loadMachineDetail(mid, silent: true));
+      final pending = _wsPendingDetailMachineIds.toList();
+      _wsPendingDetailMachineIds.clear();
+      for (final id in pending) {
+        unawaited(loadMachineDetail(id, silent: true));
       }
     });
   }
@@ -707,7 +1024,10 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
       final nextDetails =
           Map<String, MCPMachineDetailResponse>.from(state.machineDetails)
             ..[mid] = detail;
-      state = state.copyWith(machineDetails: nextDetails);
+      state = state.copyWith(
+        overview: _mergeDetailsIntoOverview([detail]),
+        machineDetails: nextDetails,
+      );
       _optimisticQueue.reapplyAll();
       return detail;
     } catch (e) {
@@ -757,15 +1077,20 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
       final nextDetails =
           Map<String, MCPMachineDetailResponse>.from(state.machineDetails);
       var changed = false;
+      final loadedDetails = <MCPMachineDetailResponse>[];
       for (var i = 0; i < targetIds.length; i++) {
         final detail = fetched[i];
         if (detail != null) {
           nextDetails[targetIds[i]] = detail;
+          loadedDetails.add(detail);
           changed = true;
         }
       }
       if (changed) {
-        state = state.copyWith(machineDetails: nextDetails);
+        state = state.copyWith(
+          overview: _mergeDetailsIntoOverview(loadedDetails),
+          machineDetails: nextDetails,
+        );
         _optimisticQueue.reapplyAll();
       }
     } finally {

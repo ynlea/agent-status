@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +21,9 @@ use crate::config::{MonitorConfig, SharedMonitorConfig};
 use crate::liveness::{
     enforce_inferred_semantics, reconcile_marker, MARKER_NATIVE_WORKING_TTL_MS,
 };
-use crate::markers::{prune_stale_markers, read_all_markers, MarkerWithMeta};
+use crate::markers::{
+    prune_stale_markers, read_all_markers, read_markers_for_agent, MarkerWithMeta,
+};
 use crate::state_providers::{scan_cline_family_states, scan_passive_agent_states, StateScanCache};
 use crate::summary::{choose_preferred_session_title, prefer_message};
 use crate::usage_common::SqliteFingerprint;
@@ -404,10 +407,18 @@ struct StateEngineInner {
     last_ag_meta_refresh_ms: TimestampMs,
     cached_ag_meta: HashMap<String, AntigravityConvMeta>,
     cached_link_candidates: (TimestampMs, Vec<LinkCandidate>),
+    cached_sessions: HashMap<(String, String), Session>,
     last_prune_ms: TimestampMs,
 }
 
-/// 统一实时状态引擎（快路径 `notify` + Codex 尾扫 + 5 秒清扫；慢路径 10 秒后台 WSL/结构化日志/被动扫描）。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SourceKey {
+    All,
+    Agent(String),
+    CodexPath(PathBuf),
+}
+
+/// 统一实时状态引擎（事件驱动刷新 + Codex 增量尾扫 + 低频校准）。
 pub struct StateEngine {
     cfg: SharedMonitorConfig,
     inner: Mutex<StateEngineInner>,
@@ -424,6 +435,7 @@ impl StateEngine {
                 last_ag_meta_refresh_ms: 0,
                 cached_ag_meta: HashMap::new(),
                 cached_link_candidates: (0, Vec::new()),
+                cached_sessions: HashMap::with_capacity(64),
                 last_prune_ms: 0,
             }),
         }
@@ -438,11 +450,33 @@ impl StateEngine {
 
     /// 执行一次完整的双频多通道状态汇聚与子代理折叠快照。
     pub fn snapshot(&self, now_ms: TimestampMs) -> Vec<Session> {
+        self.snapshot_filtered(None, None, now_ms)
+    }
+
+    /// 只重新扫描指定代理的来源，并与其他代理的最近状态合并。
+    pub fn snapshot_agent(&self, agent: &str, now_ms: TimestampMs) -> Vec<Session> {
+        self.snapshot_filtered(Some(agent), None, now_ms)
+    }
+
+    /// 只刷新监听到的单个 Codex rollout 文件，并返回融合后的 Codex 快照。
+    pub fn snapshot_codex_path(&self, path: &Path, now_ms: TimestampMs) -> Vec<Session> {
+        self.snapshot_filtered(Some("codex"), Some(path), now_ms)
+    }
+
+    fn snapshot_filtered(
+        &self,
+        agent_filter: Option<&str>,
+        codex_path: Option<&Path>,
+        now_ms: TimestampMs,
+    ) -> Vec<Session> {
         let cfg = self.read_config_clone();
         let machine_id = cfg.machine_id.clone();
 
         let marker_roots = cfg.markers_dirs();
-        let raw_markers = read_all_markers(&marker_roots);
+        let raw_markers = agent_filter.map_or_else(
+            || read_all_markers(&marker_roots),
+            |agent| read_markers_for_agent(&marker_roots, agent),
+        );
         let mut live_markers: Vec<MarkerWithMeta> = Vec::with_capacity(raw_markers.len());
         let mut ag_markers_by_sid: HashMap<String, MarkerEntry> = HashMap::new();
         let mut codex_markers: Vec<MarkerWithMeta> = Vec::new();
@@ -496,7 +530,9 @@ impl StateEngine {
 
         // 1. Codex 钩子 + Rollout 双轨融合
         let codex_mode = cfg.status_agent_mode("codex");
-        if codex_mode != AgentStatusMode::Off {
+        if codex_mode != AgentStatusMode::Off
+            && agent_filter.is_none_or(|agent| agent == "codex")
+        {
             let rollouts = if codex_mode == AgentStatusMode::Hook {
                 Vec::new()
             } else {
@@ -504,9 +540,13 @@ impl StateEngine {
                 let (native_roots, wsl_roots): (Vec<_>, Vec<_>) = roots
                     .into_iter()
                     .partition(|p| !p.to_string_lossy().starts_with(r"\\wsl"));
-                inner.codex_native.rescan_roots(&native_roots, now_ms);
+                if let Some(path) = codex_path {
+                    inner.codex_native.refresh_path(path, now_ms);
+                } else {
+                    inner.codex_native.rescan_roots(&native_roots, now_ms);
+                }
                 let mut snaps = inner.codex_native.snapshot(&machine_id, now_ms);
-                if !wsl_roots.is_empty() {
+                if codex_path.is_none() && !wsl_roots.is_empty() {
                     snaps.extend(scan_codex_with_meta(&wsl_roots, &machine_id, now_ms));
                 }
                 snaps
@@ -520,6 +560,9 @@ impl StateEngine {
         // 2. 其余 25 个代理的结构化日志与被动推断通道
         for desc in &CODING_AGENT_CATALOG {
             if desc.slug == "codex" {
+                continue;
+            }
+            if agent_filter.is_some_and(|agent| agent != desc.slug) {
                 continue;
             }
             let mode = cfg.status_agent_mode(desc.slug);
@@ -626,7 +669,36 @@ impl StateEngine {
             inner.last_prune_ms = now_ms;
         }
 
-        sessions
+        if let Some(agent) = agent_filter {
+            inner
+                .cached_sessions
+                .retain(|(cached_agent, _), _| cached_agent != agent);
+            for session in sessions {
+                inner.cached_sessions.insert(
+                    (session.agent.clone(), session.session_id.clone()),
+                    session,
+                );
+            }
+            let mut merged: Vec<Session> = inner.cached_sessions.values().cloned().collect();
+            merged.sort_by(|left, right| {
+                left.agent
+                    .cmp(&right.agent)
+                    .then_with(|| left.session_id.cmp(&right.session_id))
+            });
+            merged
+        } else {
+            inner.cached_sessions = sessions
+                .iter()
+                .cloned()
+                .map(|session| {
+                    (
+                        (session.agent.clone(), session.session_id.clone()),
+                        session,
+                    )
+                })
+                .collect();
+            sessions
+        }
     }
 
     /// 返回供 MCP 对端套接字关联使用的 `(agent, session_id, owner_pid, cwd)` 候选集（1.5 秒缓存）。
@@ -715,8 +787,9 @@ impl StateEngine {
     /// 启动本地标记目录 `notify` 监听并返回有界变化通知通道（自动忽略 `.tmp.` 临时写入事件）。
     pub fn watch_native_markers(
         self: &Arc<Self>,
-    ) -> Result<(RecommendedWatcher, mpsc::Receiver<()>), ProviderError> {
-        let markers_dir = self.read_config_clone().effective_markers_dir();
+    ) -> Result<(RecommendedWatcher, mpsc::Receiver<SourceKey>, Arc<AtomicBool>), ProviderError> {
+        let cfg = self.read_config_clone();
+        let markers_dir = cfg.effective_markers_dir();
         if let Err(source) = fs::create_dir_all(&markers_dir) {
             return Err(ProviderError::Io {
                 path: markers_dir,
@@ -724,7 +797,24 @@ impl StateEngine {
             });
         }
 
-        let (tx, rx) = mpsc::channel::<()>(64);
+        let codex_roots: Vec<PathBuf> = if cfg.file_watch_enabled()
+            && !matches!(
+                cfg.status_agent_mode("codex"),
+                AgentStatusMode::Off | AgentStatusMode::Hook
+            )
+        {
+            cfg.status_data_roots("codex")
+                .into_iter()
+                .filter(|root| !root.to_string_lossy().starts_with(r"\\wsl") && root.is_dir())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let callback_markers_dir = markers_dir.clone();
+        let callback_codex_roots = codex_roots.clone();
+        let overflow = Arc::new(AtomicBool::new(false));
+        let callback_overflow = Arc::clone(&overflow);
+        let (tx, rx) = mpsc::channel::<SourceKey>(4);
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             let Ok(event) = res else {
                 return;
@@ -732,16 +822,44 @@ impl StateEngine {
             if matches!(event.kind, EventKind::Access(_)) {
                 return;
             }
-            let meaningful = event.paths.iter().any(|p| {
-                let name = p
+            let sources = event.paths.iter().filter_map(|path| {
+                let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
-                !name.contains(".tmp.")
+                if name.contains(".tmp.") {
+                    return None;
+                }
+                if let Ok(relative) = path.strip_prefix(&callback_markers_dir) {
+                    if let Some(agent) = relative.components().next() {
+                        if let Some(agent) = agent.as_os_str().to_str() {
+                            return Some(SourceKey::Agent(
+                                core_types::common::sanitize_agent_slug(agent),
+                            ));
+                        }
+                    }
+                    return Some(SourceKey::All);
+                }
+                if callback_codex_roots.iter().any(|root| path.starts_with(root)) {
+                    let is_rollout = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with("rollout-") && name.ends_with(".jsonl")
+                        });
+                    return Some(if is_rollout {
+                        SourceKey::CodexPath(path.to_path_buf())
+                    } else {
+                        SourceKey::Agent(String::from("codex"))
+                    });
+                }
+                None
             });
-            if meaningful {
-                // 有界通道满时直接丢弃多余唤醒信号，消费者下一轮快照必然覆盖全部最新状态。
-                if let Err(_full) = tx.try_send(()) {}
+            for source in sources {
+                if let Err(_full) = tx.try_send(source) {
+                    callback_overflow.store(true, Ordering::Release);
+                    break;
+                }
             }
         })
         .map_err(|err| ProviderError::Config(format!("初始化文件系统监听器失败: {err}")))?;
@@ -750,34 +868,13 @@ impl StateEngine {
             .watch(&markers_dir, RecursiveMode::Recursive)
             .map_err(|err| ProviderError::Config(format!("监听标记目录失败: {err}")))?;
 
-        // 当启用 `codex_file_watch` 且 Codex 未禁用文件通道时，一并监听本地 Codex 会话目录实现低延迟感知。
-        let cfg = self.read_config_clone();
-        if cfg.file_watch_enabled()
-            && !matches!(
-                cfg.status_agent_mode("codex"),
-                AgentStatusMode::Off | AgentStatusMode::Hook
-            )
-        {
-            for root in cfg.status_data_roots("codex") {
-                if !root.to_string_lossy().starts_with(r"\\wsl") && root.is_dir() {
-                    if let Err(err) = watcher.watch(&root, RecursiveMode::Recursive) {
-                        tracing::debug!(path = %root.display(), error = %err, "监听 Codex 会话目录失败，回退轮询");
-                    }
-                }
+        for root in &codex_roots {
+            if let Err(err) = watcher.watch(root, RecursiveMode::Recursive) {
+                tracing::debug!(path = %root.display(), error = %err, "监听 Codex 会话目录失败，使用低频校准");
             }
         }
 
-        Ok((watcher, rx))
-    }
-
-    /// 供 Windows 2 秒定时句柄轮询调用：推进活跃 Codex rollout 句柄（遵循 `codex_file_watch` 开关）。
-    pub fn poll_active_codex(&self, now_ms: TimestampMs) -> bool {
-        if !self.read_config_clone().file_watch_enabled() {
-            return false;
-        }
-        self.inner
-            .lock()
-            .is_ok_and(|mut inner| inner.codex_native.poll_active_files(now_ms))
+        Ok((watcher, rx, overflow))
     }
 
     /// 使用当前时钟获取快照。

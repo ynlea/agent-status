@@ -528,6 +528,28 @@ impl CodexFileSourceMulti {
         self.trackers.retain(|p, _| live_paths.contains(p));
     }
 
+    /// 只刷新监听事件对应的单个 rollout 文件，目录校准仍由 `rescan_roots` 负责。
+    pub fn refresh_path(&mut self, path: &Path, now_ms: TimestampMs) {
+        if !path.is_file() {
+            self.trackers.remove(path);
+            return;
+        }
+        let Ok(meta) = fs::metadata(path) else {
+            self.trackers.remove(path);
+            return;
+        };
+        let mod_ms = file_mtime_ms(&meta);
+        if now_ms.saturating_sub(mod_ms) > SESSION_IDLE_DROP_TTL_MS {
+            self.trackers.remove(path);
+            return;
+        }
+        if let Some(tracker) = self.trackers.get_mut(path) {
+            let _changed = tracker.update_incremental(&mut self.line_buf);
+        } else if let Some(tracker) = CodexRolloutTracker::load_initial(path, &mut self.line_buf) {
+            self.trackers.insert(path.to_path_buf(), tracker);
+        }
+    }
+
     /// 仅轮询处于 `working`/`confirm` 或最近 5 分钟内修改的活跃文件句柄（用于 Windows 2 秒快速刷新）。
     pub fn poll_active_files(&mut self, now_ms: TimestampMs) -> bool {
         let mut any_changed = false;

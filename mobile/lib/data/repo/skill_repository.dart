@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../domain/models.dart';
 import '../../ui/widgets/common/global_notice.dart';
 import '../api/local_skill_fetcher.dart';
 import '../api/local_skill_market.dart';
@@ -429,6 +430,119 @@ class SkillRepository extends StateNotifier<SkillState> {
         : [...state.machines, status];
     state = state.copyWith(machines: nextMachines);
     _optimisticQueue.reapplyAll();
+  }
+
+  /// 同步主状态通道收到的单机在线态、名称与平台变更，避免技能页设备状态滞后。
+  void onMachineUpdated(Machine machine) {
+    if (!mounted || _conn.demoMode) return;
+    final mid = machine.machineId.trim();
+    if (mid.isEmpty || (!state.initialized && state.machines.isEmpty)) return;
+    var changed = false;
+    var found = false;
+    final nextMachines = <SkillMachineStatus>[];
+    for (final item in state.machines) {
+      if (item.machineId != mid) {
+        nextMachines.add(item);
+        continue;
+      }
+      found = true;
+      final nextName = machine.machineName.trim().isNotEmpty
+          ? machine.machineName.trim()
+          : item.machineName;
+      final nextPlatform = machine.platform.trim().isNotEmpty
+          ? machine.platform.trim()
+          : item.platform;
+      if (item.online != machine.online ||
+          item.machineName != nextName ||
+          item.platform != nextPlatform) {
+        changed = true;
+        nextMachines.add(
+          item.copyWith(
+            machineName: nextName,
+            platform: nextPlatform,
+            online: machine.online,
+          ),
+        );
+      } else {
+        nextMachines.add(item);
+      }
+    }
+    if (!found && state.initialized) {
+      changed = true;
+      nextMachines.add(
+        SkillMachineStatus(
+          machineId: mid,
+          machineName: machine.machineName.trim().isNotEmpty
+              ? machine.machineName.trim()
+              : mid,
+          platform: machine.platform.trim(),
+          online: machine.online,
+        ),
+      );
+    }
+    if (changed) {
+      state = state.copyWith(machines: nextMachines);
+    }
+  }
+
+  /// 将主状态拉取到的权威设备列表同步至技能设备缓存（仅在字段实际变化时写入）。
+  void syncMachinesFromStatus(List<Machine> statusMachines) {
+    if (!mounted || _conn.demoMode) return;
+    if (!state.initialized && state.machines.isEmpty) return;
+    final statusById = <String, Machine>{
+      for (final m in statusMachines)
+        if (m.machineId.trim().isNotEmpty) m.machineId.trim(): m,
+    };
+    var changed = false;
+    final seen = <String>{};
+    final nextMachines = <SkillMachineStatus>[];
+    for (final item in state.machines) {
+      final sm = statusById[item.machineId];
+      if (sm == null) {
+        changed = true;
+        continue;
+      }
+      seen.add(item.machineId);
+      final nextName = sm.machineName.trim().isNotEmpty
+          ? sm.machineName.trim()
+          : item.machineName;
+      final nextPlatform = sm.platform.trim().isNotEmpty
+          ? sm.platform.trim()
+          : item.platform;
+      if (item.online != sm.online ||
+          item.machineName != nextName ||
+          item.platform != nextPlatform) {
+        changed = true;
+        nextMachines.add(
+          item.copyWith(
+            machineName: nextName,
+            platform: nextPlatform,
+            online: sm.online,
+          ),
+        );
+      } else {
+        nextMachines.add(item);
+      }
+    }
+    if (state.initialized) {
+      for (final sm in statusMachines) {
+        final mid = sm.machineId.trim();
+        if (mid.isEmpty || seen.contains(mid)) continue;
+        changed = true;
+        nextMachines.add(
+          SkillMachineStatus(
+            machineId: mid,
+            machineName:
+                sm.machineName.trim().isNotEmpty ? sm.machineName.trim() : mid,
+            platform: sm.platform.trim(),
+            online: sm.online,
+          ),
+        );
+      }
+    }
+    if (changed) {
+      state = state.copyWith(machines: nextMachines);
+    }
   }
 
   void onMachineDeleted(String machineId) {

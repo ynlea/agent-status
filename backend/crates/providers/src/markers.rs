@@ -108,6 +108,16 @@ pub fn read_marker_file(path: &Path, fallback_agent_dir: &str) -> Option<(Marker
 
 /// 扫描全部原生与 WSL 跨边界标记目录，按 `(agent, session_id)` 保留最新 `updated_at` 去重。
 pub fn read_all_markers(roots: &[MarkerRoot]) -> Vec<MarkerWithMeta> {
+    read_markers_filtered(roots, None)
+}
+
+/// 只读取指定代理的标记目录，供来源事件触发的单代理刷新使用。
+pub fn read_markers_for_agent(roots: &[MarkerRoot], agent: &str) -> Vec<MarkerWithMeta> {
+    let wanted = sanitize_agent_slug(agent);
+    read_markers_filtered(roots, Some(wanted.as_str()))
+}
+
+fn read_markers_filtered(roots: &[MarkerRoot], agent_filter: Option<&str>) -> Vec<MarkerWithMeta> {
     let mut best: HashMap<(String, String), MarkerWithMeta> = HashMap::with_capacity(32);
 
     for root in roots {
@@ -120,6 +130,9 @@ pub fn read_all_markers(roots: &[MarkerRoot]) -> Vec<MarkerWithMeta> {
                 continue;
             }
             let dir_name = agent_entry.file_name().to_string_lossy().into_owned();
+            if agent_filter.is_some_and(|wanted| sanitize_agent_slug(&dir_name) != wanted) {
+                continue;
+            }
             let Ok(files) = fs::read_dir(&agent_path) else {
                 continue;
             };

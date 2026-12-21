@@ -34,7 +34,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v2/openapi.json", get(core::openapi_json))
         .route("/api/v2/install.sh", get(core::install_sh))
         .route("/api/v2/install.ps1", get(core::install_ps1))
-        .route("/api/v2/pairing/exchange", post(core::exchange_pairing_token))
+        .route(
+            "/api/v2/pairing/exchange",
+            post(core::exchange_pairing_token),
+        )
         .route("/api/v2/pair", post(core::exchange_pairing_token))
         .route(
             "/api/v2/releases/download",
@@ -42,7 +45,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         );
 
     let bundle_routes = Router::new()
-        .route("/api/v2/skills/bundles", post(skills::upload_skill_bundle_auto))
+        .route(
+            "/api/v2/skills/bundles",
+            post(skills::upload_skill_bundle_auto),
+        )
         .route(
             "/api/v2/skills/bundles/{sha256}",
             get(skills::download_skill_bundle).post(skills::upload_skill_bundle),
@@ -54,6 +60,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v2/pairing/tokens", post(core::create_pairing_token))
         .route("/api/v2/pairing-tokens", post(core::create_pairing_token))
         .route("/api/v2/report", post(core::report_heartbeat))
+        .route("/api/v2/sessions/sync", post(core::sync_sessions))
+        .route("/api/v2/monitor/heartbeat", post(core::monitor_heartbeat))
         .route("/api/v2/machines", get(core::list_machines))
         .route(
             "/api/v2/machines/{id}",
@@ -96,10 +104,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v2/commands/pull",
             post(commands_releases::pull_commands),
         )
-        .route(
-            "/api/v2/commands/{id}",
-            get(commands_releases::get_command),
-        )
+        .route("/api/v2/commands/{id}", get(commands_releases::get_command))
         .route(
             "/api/v2/commands/{id}/progress",
             post(commands_releases::update_command_progress),
@@ -169,7 +174,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .delete(skills::delete_skill_source),
         )
         .route("/api/v2/skills/sync", get(skills::sync_skills))
-        .route("/api/v2/skills/sync/trigger", post(skills::trigger_skill_sync))
+        .route(
+            "/api/v2/skills/sync/trigger",
+            post(skills::trigger_skill_sync),
+        )
         .route("/api/v2/skills/report", post(skills::report_skills))
         .route("/api/v2/skills/machines", get(skills::list_skill_machines))
         .route("/api/v2/skills/overview", get(skills::list_skill_machines))
@@ -248,10 +256,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v2/mcp/machines/{id}/status",
             get(mcp::get_mcp_machine_detail),
         )
-        .route(
-            "/api/v2/mcp/devices/{id}",
-            get(mcp::get_mcp_machine_detail),
-        )
+        .route("/api/v2/mcp/devices/{id}", get(mcp::get_mcp_machine_detail))
         .route(
             "/api/v2/mcp/machines/{id}/override",
             get(mcp::get_mcp_device_override)
@@ -299,10 +304,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(mcp::list_mcp_calls).delete(mcp::delete_mcp_calls),
         )
         .route("/api/v2/mcp/analytics", get(mcp::mcp_analytics))
-        .route(
-            "/api/v2/mcp/live/events",
-            post(mcp::ingest_mcp_live_events),
-        )
+        .route("/api/v2/mcp/live/events", post(mcp::ingest_mcp_live_events))
         .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT))
         .merge(bundle_routes)
         .route_layer(middleware::from_fn_with_state(

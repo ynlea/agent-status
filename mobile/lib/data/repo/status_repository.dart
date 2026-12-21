@@ -297,6 +297,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
         machineDeletedSeq: state.machineDeletedSeq,
         lastDeletedMachineId: state.lastDeletedMachineId,
       );
+      _syncDownstreamMachines(machines);
       _bindWs(c);
       if (!c.isLocalMode) {
         unawaited(_ref.read(upgradeRepositoryProvider.notifier).syncFromServer());
@@ -367,6 +368,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
     ];
     _stateMutationSeq++;
     state = state.copyWith(machines: machines, sessions: sessions);
+    _syncDownstreamMachine(updated);
   }
 
   /// 永久删除设备及其关联的全部服务端数据。
@@ -510,6 +512,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
           historyTriggerSeq:
               changed ? state.historyTriggerSeq + 1 : state.historyTriggerSeq,
         );
+        _syncDownstreamMachines(machines);
       });
     } catch (_) {
     } finally {
@@ -606,6 +609,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
           _stateMutationSeq++;
           state = state.copyWith(connected: true);
         }
+        _syncDownstreamMachine(m);
         return;
       }
       final machines = [
@@ -614,6 +618,7 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       ];
       _stateMutationSeq++;
       state = state.copyWith(machines: machines, connected: true);
+      _syncDownstreamMachine(m);
     } else if (type == 'machine_deleted') {
       final machineId = '${payload['machine_id'] ?? ''}'.trim();
       _applyMachineDeleted(machineId);
@@ -681,15 +686,28 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
       if (machineId.isNotEmpty && rawSum is Map) {
         final summary =
             MCPMachineSummary.fromJson(rawSum.cast<String, dynamic>());
+        Machine? flippedOnline;
         final nextMachines = [
           for (final m in state.machines)
-            if (m.machineId == machineId) m.copyWith(mcpGateway: summary) else m,
+            if (m.machineId == machineId)
+              () {
+                final updated = m.copyWith(online: true, mcpGateway: summary);
+                if (!m.online) flippedOnline = updated;
+                return updated;
+              }()
+            else
+              m,
         ];
         _stateMutationSeq++;
         state = state.copyWith(machines: nextMachines, connected: true);
         _ref
             .read(mcpGatewayRepositoryProvider.notifier)
-            .onStatusUpdated(machineId, summary);
+            .onStatusUpdated(machineId, summary, online: true);
+        if (flippedOnline != null) {
+          _ref
+              .read(skillRepositoryProvider.notifier)
+              .onMachineUpdated(flippedOnline!);
+        }
       } else if (!state.connected) {
         _stateMutationSeq++;
         state = state.copyWith(connected: true);
@@ -821,6 +839,20 @@ class StatusRepository extends StateNotifier<StatusSnapshot> {
         );
       }
     }
+  }
+
+  void _syncDownstreamMachine(Machine machine) {
+    _ref.read(mcpGatewayRepositoryProvider.notifier).onMachineUpdated(machine);
+    _ref.read(skillRepositoryProvider.notifier).onMachineUpdated(machine);
+  }
+
+  void _syncDownstreamMachines(List<Machine> machines) {
+    _ref
+        .read(mcpGatewayRepositoryProvider.notifier)
+        .syncMachinesFromStatus(machines);
+    _ref
+        .read(skillRepositoryProvider.notifier)
+        .syncMachinesFromStatus(machines);
   }
 
   void _bindWs(ActiveConnection c) {

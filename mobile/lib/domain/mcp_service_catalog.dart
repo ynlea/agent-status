@@ -1,5 +1,6 @@
 import '../data/repo/mcp_repository.dart';
 import 'mcp_models.dart';
+import 'models.dart';
 
 /// 判断运行态或模板是否属于默认全局作用域（非项目专属）。
 bool isMcpDefaultScope(String scope) {
@@ -254,20 +255,46 @@ MCPDeviceOverride? resolveMachineOverride(
 
 /// 收集所有已知设备（概览列表 + 配置覆写/详情中出现但尚未在概览中的设备）。
 /// 若传入 [allowedMachineIds]（来自监控中心设备页权威列表），自动剔除已删除设备的残留项。
+/// 若传入 [statusMachines]（主状态权威设备列表），自动覆写最新在线态、设备名与平台，防止网关缓存滞后。
 List<MCPMachineOverviewItem> collectKnownMcpMachines(
   McpGatewayState state, {
   Set<String>? allowedMachineIds,
+  List<Machine>? statusMachines,
 }) {
   final byId = <String, MCPMachineOverviewItem>{};
   final order = <String>[];
+  final statusById = <String, Machine>{
+    for (final m in statusMachines ?? const <Machine>[])
+      if (m.machineId.trim().isNotEmpty) m.machineId.trim(): m,
+  };
   bool isAllowed(String mid) =>
       allowedMachineIds == null || allowedMachineIds.contains(mid);
+  MCPMachineOverviewItem overlayStatus(MCPMachineOverviewItem item) {
+    final sm = statusById[item.machineId];
+    if (sm == null) return item;
+    final nextName = sm.machineName.trim().isNotEmpty
+        ? sm.machineName.trim()
+        : item.machineName;
+    final nextPlatform =
+        sm.platform.trim().isNotEmpty ? sm.platform.trim() : item.platform;
+    if (item.online == sm.online &&
+        item.machineName == nextName &&
+        item.platform == nextPlatform) {
+      return item;
+    }
+    return item.copyWith(
+      machineName: nextName,
+      platform: nextPlatform,
+      online: sm.online,
+    );
+  }
+
   void put(MCPMachineOverviewItem item) {
     if (!isAllowed(item.machineId)) return;
     if (!byId.containsKey(item.machineId)) {
       order.add(item.machineId);
     }
-    byId[item.machineId] = item;
+    byId[item.machineId] = overlayStatus(item);
   }
 
   for (final m in state.machines) {
@@ -304,6 +331,22 @@ List<MCPMachineOverviewItem> collectKnownMcpMachines(
       ),
     );
   }
+  if (statusMachines != null && state.overview != null) {
+    for (final sm in statusMachines) {
+      final mid = sm.machineId.trim();
+      if (mid.isEmpty || byId.containsKey(mid) || !isAllowed(mid)) continue;
+      put(
+        MCPMachineOverviewItem(
+          machineId: mid,
+          machineName:
+              sm.machineName.trim().isNotEmpty ? sm.machineName.trim() : mid,
+          platform: sm.platform.trim(),
+          online: sm.online,
+          summary: sm.mcpGateway ?? const MCPMachineSummary(),
+        ),
+      );
+    }
+  }
   return [for (final id in order) byId[id]!];
 }
 
@@ -333,12 +376,14 @@ List<McpAggregatedServiceItem> buildMcpAggregatedServices(
   McpGatewayState state, {
   String? filterMachineId,
   Set<String>? allowedMachineIds,
+  List<Machine>? statusMachines,
 }) {
   final targetMid = (filterMachineId ?? '').trim();
   final isSingleDevice = targetMid.isNotEmpty;
   final knownMachines = collectKnownMcpMachines(
     state,
     allowedMachineIds: allowedMachineIds,
+    statusMachines: statusMachines,
   );
 
   final globalUpstreams = [

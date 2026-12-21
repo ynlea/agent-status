@@ -193,6 +193,8 @@ $s='https://<你的服务端地址>'; irm "$s/api/v1/install.ps1" -OutFile "$env
 | [手动部署与运维](docs/deploy.md) | Go 源码与 Docker Compose 启动参数、Hook 挂载、WSL 配置、外网访问与隐私/通知策略 |
 | [API 契约（v1）](docs/api.md) | 认证方式、状态枚举、状态/用量/历史/额度/技能管理 REST 接口、远程命令与 WebSocket 事件格式 |
 | [OpenAPI 规范](api/openapi.yaml) | 机器可读的完整 HTTP 接口定义 |
+| [监测端轻量化设计](docs/monitor-lightweight-design.md) | 事件驱动采集、会话同步协议、检查点、资源预算与兼容边界 |
+| [监测端轻量化实施计划](docs/monitor-lightweight-implementation-plan.md) | 从服务端协议到监测端切换的分阶段实施与发布闸门 |
 | [轻芽客户端说明](mobile/README.md) | Flutter 运行方式、Windows 桌面端打包脚本与本地联调指引 |
 | [示例配置](configs/monitor.example.json) | 监测端配置模板，以及 [Claude Hooks](configs/claude-hooks.example.json) / [DeepSeek Harness Hooks](configs/dsh-hooks.example.json) 示例 |
 

@@ -24,6 +24,26 @@ CREATE TABLE IF NOT EXISTS machines (
   last_seen_at_ms INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS monitor_stream_state (
+  machine_id           TEXT PRIMARY KEY,
+  generation           TEXT NOT NULL,
+  last_sequence        INTEGER NOT NULL DEFAULT 0,
+  protocol_version     INTEGER NOT NULL DEFAULT 1,
+  last_seen_at_ms      INTEGER NOT NULL DEFAULT 0,
+  last_request_digest  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS monitor_request_digests (
+  machine_id    TEXT NOT NULL,
+  generation    TEXT NOT NULL,
+  sequence      INTEGER NOT NULL,
+  request_digest TEXT NOT NULL,
+  accepted_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (machine_id, generation, sequence)
+);
+CREATE INDEX IF NOT EXISTS idx_monitor_request_digests_machine
+  ON monitor_request_digests(machine_id, accepted_at_ms DESC);
+
 CREATE TABLE IF NOT EXISTS sessions (
   machine_id             TEXT NOT NULL,
   agent                  TEXT NOT NULL,

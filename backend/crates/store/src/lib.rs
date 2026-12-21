@@ -20,8 +20,9 @@ use core_types::quota::{
     QuotaWindowUsageResponse,
 };
 use core_types::session::{
-    HistoryEntry, HistoryListResponse, HistoryQuery, Machine, ReportRequest, Session,
-    SessionHistoryQuery, SessionHistoryResponse,
+    HistoryEntry, HistoryListResponse, HistoryQuery, Machine, MonitorHeartbeatRequest,
+    MonitorHeartbeatResponse, ReportRequest, Session, SessionHistoryQuery, SessionHistoryResponse,
+    SessionSyncRequest, SessionSyncResponse,
 };
 use core_types::skill::{
     SkillAssignment, SkillConfigSnapshot, SkillConfigSyncEnvelope, SkillImportCommitRequest,
@@ -31,9 +32,9 @@ use core_types::skill::{
 use core_types::usage::{
     ModelPriceInfo, SessionUsageQuery, SessionUsageResponse, UsageBreakdownResponse,
     UsageEventsQuery, UsageEventsResponse, UsageHeatmapQuery, UsageHeatmapResponse,
-    UsageInsightQuery, UsageInsightResponse, UsageQuery, UsageRankingsQuery,
-    UsageRankingsResponse, UsageReportRequest, UsageReportResponse, UsageRhythmQuery,
-    UsageRhythmResponse, UsageSummaryResponse, UsageTrendsQuery, UsageTrendsResponse,
+    UsageInsightQuery, UsageInsightResponse, UsageQuery, UsageRankingsQuery, UsageRankingsResponse,
+    UsageReportRequest, UsageReportResponse, UsageRhythmQuery, UsageRhythmResponse,
+    UsageSummaryResponse, UsageTrendsQuery, UsageTrendsResponse,
 };
 use thiserror::Error;
 
@@ -47,12 +48,13 @@ pub mod quotas;
 pub mod schema;
 pub mod skills;
 pub mod sqlite;
+pub mod sync;
 pub mod timing;
 pub mod usage;
 
 pub use sqlite::SqliteStore;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -109,6 +111,14 @@ pub struct ApplyReportOutcome {
     pub was_online: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ApplySessionSyncOutcome {
+    pub response: Option<SessionSyncResponse>,
+    pub changed: Vec<Session>,
+    pub removed_sessions: Vec<(String, String)>,
+    pub was_online: bool,
+}
+
 /// 设备、心跳与 10 分钟一次性配对存储边界。
 pub trait DeviceStore: Send + Sync {
     fn apply_report(&self, req: &ReportRequest) -> Result<(Vec<Session>, bool), StoreError> {
@@ -116,6 +126,19 @@ pub trait DeviceStore: Send + Sync {
         Ok((out.changed, out.was_online))
     }
     fn apply_report_detailed(&self, req: &ReportRequest) -> Result<ApplyReportOutcome, StoreError>;
+    fn apply_report_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        req: &ReportRequest,
+    ) -> Result<ApplyReportOutcome, StoreError>;
+    fn apply_session_sync(
+        &self,
+        req: &SessionSyncRequest,
+    ) -> Result<ApplySessionSyncOutcome, StoreError>;
+    fn apply_monitor_heartbeat(
+        &self,
+        req: &MonitorHeartbeatRequest,
+    ) -> Result<MonitorHeartbeatResponse, StoreError>;
     fn get_machine(&self, machine_id: &str) -> Result<Option<Machine>, StoreError>;
     fn list_machines(&self) -> Result<Vec<Machine>, StoreError>;
     fn rename_machine(&self, machine_id: &str, name: &str) -> Result<Machine, StoreError>;

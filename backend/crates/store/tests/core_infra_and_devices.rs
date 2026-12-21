@@ -3,9 +3,7 @@
 use std::sync::Arc;
 
 use core_types::common::now_timestamp_ms;
-use core_types::session::{
-    HistoryQuery, ReportRequest, Session, SessionState, StateConfidence,
-};
+use core_types::session::{HistoryQuery, ReportRequest, Session, SessionState, StateConfidence};
 use core_types::usage::{UsageEvent, UsageQuery, UsageReportRequest};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -159,9 +157,7 @@ fn wal_disk_permissions_and_concurrent_read_write() -> TestResult {
             }));
         }
 
-        w_handle
-            .join()
-            .map_err(|_| "writer thread panicked")??;
+        w_handle.join().map_err(|_| "writer thread panicked")??;
         for r in readers {
             r.join().map_err(|_| "reader thread panicked")??;
         }
@@ -301,8 +297,9 @@ fn devices_heartbeat_name_locked_working_streak_full_snapshot_and_cleanup() -> T
     let mut s_done = s_work.clone();
     s_done.state = SessionState::Done;
     s_done.updated_at_ms = t2;
-    s_done.last_assistant_message =
-        Some(String::from("```rust\ncode();\n```\n\n## **已通过全部测试**"));
+    s_done.last_assistant_message = Some(String::from(
+        "```rust\ncode();\n```\n\n## **已通过全部测试**",
+    ));
     let out3 = store.apply_report_detailed(&ReportRequest {
         machine_id: String::from("m1"),
         machine_name: String::from("Original Host"),
@@ -401,7 +398,10 @@ fn devices_heartbeat_name_locked_working_streak_full_snapshot_and_cleanup() -> T
     assert_eq!(cleanup.offline_machines.len(), 1);
     assert_eq!(cleanup.reset_sessions.len(), 1);
     assert_eq!(
-        cleanup.reset_sessions.first().map(|s| s.session_id.as_str()),
+        cleanup
+            .reset_sessions
+            .first()
+            .map(|s| s.session_id.as_str()),
         Some("sess-confirm")
     );
     let m1_after = store.get_machine("m1")?.ok_or("m1 missing after cleanup")?;
@@ -544,5 +544,96 @@ fn qingya_store_blanket_impl_and_rename_machine_fts_sync() -> TestResult {
         hits.items.first().map(|s| s.machine_name.as_str()),
         Some("AlphaWorkstation")
     );
+    Ok(())
+}
+
+#[test]
+fn session_sync_baseline_delta_idempotency_and_resync() -> TestResult {
+    use core_types::session::{SessionKey, SessionSyncMode, SessionSyncRequest};
+
+    let store = SqliteStore::open_in_memory()?;
+    let t0 = 1_770_000_000_000_i64;
+    let first = SessionSyncRequest {
+        sync_protocol_version: 1,
+        mode: SessionSyncMode::Baseline,
+        machine_id: String::from("m-sync"),
+        machine_name: String::from("Sync Host"),
+        platform: String::from("linux"),
+        arch: Some(String::from("x86_64")),
+        version: Some(String::from("v2")),
+        binary_sha256: None,
+        generation: String::from("gen-a"),
+        sequence: 1,
+        reported_at_ms: t0,
+        sessions: vec![make_session(
+            "m-sync",
+            "codex",
+            "s-1",
+            SessionState::Working,
+            t0,
+        )],
+        removed: Vec::new(),
+        mcp_gateway: None,
+    };
+
+    let accepted = store.apply_session_sync(&first)?;
+    assert_eq!(accepted.response.as_ref().map(|r| r.accepted_sequence), Some(1));
+    assert!(!accepted.response.as_ref().is_some_and(|r| r.resync_required));
+    assert_eq!(store.list_sessions("m-sync")?.len(), 1);
+
+    let repeated = store.apply_session_sync(&first)?;
+    assert_eq!(repeated.response.as_ref().map(|r| r.accepted_sequence), Some(1));
+    assert!(repeated.changed.is_empty());
+
+    let mut delta = first.clone();
+    delta.mode = SessionSyncMode::Delta;
+    delta.sequence = 2;
+    delta.sessions = Vec::new();
+    delta.removed = vec![SessionKey {
+        agent: String::from("codex"),
+        session_id: String::from("s-1"),
+    }];
+    let delta_outcome = store.apply_session_sync(&delta)?;
+    assert_eq!(delta_outcome.response.as_ref().map(|r| r.accepted_sequence), Some(2));
+    assert_eq!(store.list_sessions("m-sync")?.len(), 0);
+
+    let mut jumped = delta.clone();
+    jumped.sequence = 4;
+    let jumped_outcome = store.apply_session_sync(&jumped)?;
+    assert!(jumped_outcome.response.as_ref().is_some_and(|r| r.resync_required));
+
+    let mut changed_same_sequence = delta.clone();
+    changed_same_sequence.removed.clear();
+    changed_same_sequence.sessions = vec![make_session(
+        "m-sync",
+        "codex",
+        "s-2",
+        SessionState::Done,
+        t0 + 1_000,
+    )];
+    let changed_outcome = store.apply_session_sync(&changed_same_sequence)?;
+    assert!(changed_outcome.response.as_ref().is_some_and(|r| r.resync_required));
+
+    let mut new_generation = first.clone();
+    new_generation.generation = String::from("gen-b");
+    let new_outcome = store.apply_session_sync(&new_generation)?;
+    assert_eq!(new_outcome.response.as_ref().map(|r| r.accepted_sequence), Some(1));
+    assert!(!new_outcome.response.as_ref().is_some_and(|r| r.resync_required));
+
+    let heartbeat = store.apply_monitor_heartbeat(&core_types::session::MonitorHeartbeatRequest {
+        sync_protocol_version: 1,
+        machine_id: String::from("m-sync"),
+        machine_name: String::from("Sync Host"),
+        platform: String::from("linux"),
+        arch: None,
+        version: None,
+        binary_sha256: None,
+        generation: String::from("gen-b"),
+        last_sequence: 1,
+        session_count: 1,
+        reported_at_ms: t0 + 2_000,
+    })?;
+    assert!(!heartbeat.resync_required);
+    assert_eq!(heartbeat.accepted_sequence, 1);
     Ok(())
 }

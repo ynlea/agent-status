@@ -1,6 +1,7 @@
 //! 轻芽开发机常驻采集协调器（`MonitorRunner`）：串联 `StateEngine`、`UsageSyncer`、`QuotaSyncer`、v2 HTTP 上报器、远程命令轮询、真实自更新事务与 `ManagedUpgradeGuard`。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,13 +12,15 @@ use core_types::command::{
 use core_types::common::{now_timestamp_ms, API_V2_PREFIX, HEADER_AUTH_KEY};
 use core_types::mcp::McpMachineSummary;
 use core_types::quota::{QuotaReportRequest, QuotaReportResponse};
-use core_types::session::{ReportRequest, ReportResponse, Session};
+use core_types::session::{
+    MonitorHeartbeatRequest, MonitorHeartbeatResponse, ReportRequest, ReportResponse, Session,
+    SessionSyncRequest, SessionSyncResponse,
+};
 use core_types::usage::{UsageReportRequest, UsageReportResponse};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use sha2::{Digest, Sha256};
 use sys::relaunch::{
-    is_supervised, needs_nonzero_exit_for_restart, spawn_detached,
-    EXIT_CODE_LEGACY_SYSTEMD_RESTART,
+    is_supervised, needs_nonzero_exit_for_restart, spawn_detached, EXIT_CODE_LEGACY_SYSTEMD_RESTART,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch};
@@ -26,8 +29,9 @@ use url::Url;
 use crate::config::{MonitorConfig, SharedMonitorConfig};
 use crate::quota_sync::QuotaSyncer;
 use crate::quotas::default_quota_probes;
+use crate::session_sync::SessionSyncer;
 use crate::setup::{DefaultHookSetupManager, SetupOptions};
-use crate::state_engine::{sessions_digest, StateEngine};
+use crate::state_engine::{sessions_digest, SourceKey, StateEngine};
 use crate::upgrade::{
     build_external_download_candidates, is_valid_sha256_hex, remove_upgrade_marker,
     replace_binary_with_rollback, resolve_self_update_url, save_upgrade_marker, sha256_file_hex,
@@ -55,6 +59,11 @@ pub type McpSummaryProvider = Arc<dyn Fn() -> Option<McpMachineSummary> + Send +
 
 /// 自更新替换二进制并重启前执行的异步优雅排空回调（例如排空本地 MCP 网关）。
 pub type PreRestartHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+enum ResponseEnvelope {
+    Sync(core_types::session::SessionSyncResponse),
+    Heartbeat(core_types::session::MonitorHeartbeatResponse),
+}
 
 /// 注入 `MonitorRunner` 的跨子系统协调钩子集合。
 #[derive(Default)]
@@ -114,6 +123,12 @@ impl HttpMonitorClient {
         self.binary_sha256.as_deref()
     }
 
+    pub fn mcp_summary(&self) -> Option<McpMachineSummary> {
+        self.mcp_summary_provider
+            .as_ref()
+            .and_then(|provider| provider())
+    }
+
     fn base_and_headers(&self) -> Result<(String, HeaderMap), ProviderError> {
         let snap = self.cfg.read().map(|g| g.clone()).unwrap_or_default();
         let base = snap.server_url.trim().trim_end_matches('/').to_owned();
@@ -165,6 +180,42 @@ impl HttpMonitorClient {
             .await?
             .error_for_status()?;
         Ok(resp.json::<ReportResponse>().await?)
+    }
+
+    pub async fn sync_sessions(
+        &self,
+        req: SessionSyncRequest,
+    ) -> Result<SessionSyncResponse, ProviderError> {
+        let (base, headers) = self.base_and_headers()?;
+        let url = format!("{base}{API_V2_PREFIX}/sessions/sync");
+        let resp = self
+            .client
+            .post(&url)
+            .headers(headers)
+            .timeout(HEARTBEAT_TIMEOUT)
+            .json(&req)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json::<SessionSyncResponse>().await?)
+    }
+
+    pub async fn monitor_heartbeat(
+        &self,
+        req: MonitorHeartbeatRequest,
+    ) -> Result<MonitorHeartbeatResponse, ProviderError> {
+        let (base, headers) = self.base_and_headers()?;
+        let url = format!("{base}{API_V2_PREFIX}/monitor/heartbeat");
+        let resp = self
+            .client
+            .post(&url)
+            .headers(headers)
+            .timeout(HEARTBEAT_TIMEOUT)
+            .json(&req)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json::<MonitorHeartbeatResponse>().await?)
     }
 
     pub async fn report_quotas(
@@ -317,6 +368,7 @@ pub struct MonitorRunner {
     pub setup_manager: DefaultHookSetupManager,
     pub http_client: Arc<HttpMonitorClient>,
     pub upgrade_guard: Arc<ManagedUpgradeGuard>,
+    pub session_syncer: Arc<tokio::sync::Mutex<SessionSyncer>>,
     pub local_server_mode: bool,
     external_handler: Option<Arc<dyn ExternalCommandHandler>>,
     pre_restart_hook: Option<PreRestartHook>,
@@ -354,6 +406,9 @@ impl MonitorRunner {
             hooks.mcp_summary_provider,
         )?);
         let state_engine = Arc::new(StateEngine::new(Arc::clone(&cfg)));
+        let session_syncer = Arc::new(tokio::sync::Mutex::new(SessionSyncer::new(Arc::clone(
+            &cfg,
+        ))));
         let quota_syncer = Arc::new(QuotaSyncer::from_shared_config(
             Arc::clone(&cfg),
             default_quota_probes(),
@@ -374,7 +429,7 @@ impl MonitorRunner {
         let init_quota_sec = cfg
             .read()
             .map(|g| g.effective_quota_interval_sec())
-            .unwrap_or(300);
+            .unwrap_or(900);
         let (quota_interval_tx, _) = watch::channel(init_quota_sec);
 
         Ok(Self {
@@ -388,6 +443,7 @@ impl MonitorRunner {
             setup_manager,
             http_client,
             upgrade_guard,
+            session_syncer,
             local_server_mode,
             external_handler: hooks.external_handler,
             pre_restart_hook: hooks.pre_restart_hook,
@@ -418,7 +474,9 @@ impl MonitorRunner {
         let sessions = tokio::task::spawn_blocking(move || engine.snapshot_now())
             .await
             .unwrap_or_default();
-        let _resp = self.http_client.report_sessions(sessions, true).await?;
+        let mut syncer = self.session_syncer.lock().await;
+        let work = syncer.replace_sessions(sessions, true);
+        let _resp = syncer.send(&self.http_client, work).await?;
         Ok(())
     }
 
@@ -470,17 +528,21 @@ impl MonitorRunner {
         let mut quota_shutdown = shutdown_rx.clone();
         let mut quota_interval_rx = self.quota_interval_tx.subscribe();
         let quota_handle = tokio::spawn(async move {
-            let cfg_snap = quota_runner.cfg.read().map(|g| g.clone()).unwrap_or_default();
+            let cfg_snap = quota_runner
+                .cfg
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             if !cfg_snap.quota_sync_enabled() {
                 return;
             }
-            let mut cur_sec = (*quota_interval_rx.borrow()).max(30);
+            let mut cur_sec = (*quota_interval_rx.borrow()).max(900);
             let mut ticker = tokio::time::interval(Duration::from_secs(u64::from(cur_sec)));
             loop {
                 tokio::select! {
                     _ = quota_shutdown.changed() => break,
                     Ok(()) = quota_interval_rx.changed() => {
-                        let next_sec = (*quota_interval_rx.borrow()).max(30);
+                        let next_sec = (*quota_interval_rx.borrow()).max(900);
                         if next_sec != cur_sec {
                             cur_sec = next_sec;
                             let dur = Duration::from_secs(u64::from(cur_sec));
@@ -539,7 +601,7 @@ impl MonitorRunner {
                 .cfg
                 .read()
                 .map(|g| g.effective_command_poll_sec())
-                .unwrap_or(5);
+                .unwrap_or(30);
             let mut ticker = tokio::time::interval(Duration::from_secs(u64::from(poll_sec.max(1))));
             loop {
                 tokio::select! {
@@ -561,26 +623,60 @@ impl MonitorRunner {
             }
         });
 
-        // 4. 主循环：本地 marker / Codex notify 监听 + 2s/5s 快扫 + 心跳保活 + 升级健康观察期超时看门狗。
+        // 先建立监听器但暂不消费事件，确保启动完整扫描期间的变化不会丢失。
         let watcher_pair = self.state_engine.watch_native_markers().ok();
-        let (_watcher_guard, mut marker_rx) = match watcher_pair {
-            Some((w, rx)) => (Some(w), Some(rx)),
-            None => (None, None),
+        let (_watcher_guard, mut marker_rx, marker_overflow) = match watcher_pair {
+            Some((watcher, rx, overflow)) => (Some(watcher), Some(rx), Some(overflow)),
+            None => (None, None, None),
         };
+
+        // 启动时必须先完成完整扫描和基线确认，之后才处理 marker/Codex 增量事件。
+        let startup_engine = Arc::clone(&self.state_engine);
+        let startup_sessions = tokio::task::spawn_blocking(move || startup_engine.snapshot_now())
+            .await
+            .unwrap_or_default();
+        let startup_digest = sessions_digest(&startup_sessions);
+        let mut startup_baseline_confirmed = false;
+        {
+            let mut syncer = self.session_syncer.lock().await;
+            let work = syncer.replace_sessions(startup_sessions, true);
+            match syncer.send(&self.http_client, work).await {
+                Ok(response) => {
+                    tracing::debug!(
+                        sequence = response.accepted_sequence,
+                        "启动完整状态基线已确认"
+                    );
+                    startup_baseline_confirmed = !response.resync_required;
+                    if startup_baseline_confirmed && !*healthy_rx.borrow() {
+                        self.upgrade_guard.finalize_first_healthy_report();
+                        if let Err(_err) = healthy_tx.send(true) {}
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "启动完整状态基线同步失败，将在后续事件中重试");
+                }
+            }
+        }
 
         let heartbeat_sec = self
             .cfg
             .read()
             .map(|g| g.effective_report_interval_sec())
             .unwrap_or(60);
-        let mut sweep_tick = tokio::time::interval(Duration::from_secs(5));
-        let mut codex_poll_tick = tokio::time::interval(Duration::from_secs(2));
-        let mut heartbeat_tick =
-            tokio::time::interval(Duration::from_secs(u64::from(heartbeat_sec)));
+        let heartbeat_duration = Duration::from_secs(u64::from(heartbeat_sec.max(120)));
+        let mut heartbeat_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + heartbeat_duration,
+            heartbeat_duration,
+        );
+        let calibration_duration = Duration::from_secs(120);
+        let mut calibration_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + calibration_duration,
+            calibration_duration,
+        );
         let verify_deadline = tokio::time::sleep(upgrade_verify_timeout());
         tokio::pin!(verify_deadline);
 
-        let mut last_digest = String::new();
+        let mut last_digest = startup_digest;
         let mut last_mcp_ver: i64 = -1;
         let mut last_skill_ver: i64 = -1;
         let mut final_decision = UpgradeGuardDecision::Continue;
@@ -588,6 +684,7 @@ impl MonitorRunner {
         loop {
             let mut trigger_report = false;
             let mut force_heartbeat = false;
+            let mut dirty_sources = std::collections::BTreeSet::new();
 
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
@@ -604,54 +701,133 @@ impl MonitorRunner {
                         break;
                     }
                 }
-                _ = codex_poll_tick.tick(), if cfg!(windows) => {
-                    let eng = Arc::clone(&self.state_engine);
-                    let changed = tokio::task::spawn_blocking(move || eng.poll_active_codex(now_timestamp_ms()))
-                        .await
-                        .unwrap_or(false);
-                    if changed {
-                        trigger_report = true;
-                    }
-                }
-                _ = sweep_tick.tick() => {
-                    let eng = Arc::clone(&self.state_engine);
-                    let _changed = tokio::task::spawn_blocking(move || eng.poll_active_codex(now_timestamp_ms()))
-                        .await
-                        .unwrap_or(false);
-                    trigger_report = true;
-                }
                 _ = heartbeat_tick.tick() => {
                     trigger_report = true;
                     force_heartbeat = true;
                 }
-                Some(()) = async {
+                _ = calibration_tick.tick() => {
+                    trigger_report = true;
+                }
+                Some(source) = async {
                     match marker_rx.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
                 } => {
+                    dirty_sources.insert(source);
+                    while let Some(next) = marker_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
+                        dirty_sources.insert(next);
+                    }
+                    if marker_overflow
+                        .as_ref()
+                        .is_some_and(|overflow| overflow.swap(false, Ordering::AcqRel))
+                    {
+                        dirty_sources.clear();
+                        dirty_sources.insert(SourceKey::All);
+                    }
                     trigger_report = true;
                 }
             }
 
             if trigger_report {
-                let eng = Arc::clone(&self.state_engine);
-                let sessions = tokio::task::spawn_blocking(move || eng.snapshot_now())
-                    .await
-                    .unwrap_or_default();
+                if force_heartbeat && dirty_sources.is_empty() && startup_baseline_confirmed {
+                    let response = {
+                        let mut syncer = self.session_syncer.lock().await;
+                        syncer
+                            .heartbeat(&self.http_client)
+                            .await
+                            .map(ResponseEnvelope::Heartbeat)
+                    };
+                    match response {
+                        Ok(ResponseEnvelope::Heartbeat(resp)) => {
+                            if resp.pending_commands > 0 {
+                                if let Err(_full) = cmd_wake_tx.try_send(()) {}
+                            }
+                            if resp.resync_required {
+                                let eng = Arc::clone(&self.state_engine);
+                                let sessions =
+                                    tokio::task::spawn_blocking(move || eng.snapshot_now())
+                                        .await
+                                        .unwrap_or_default();
+                                let mut syncer = self.session_syncer.lock().await;
+                                let work = syncer.replace_sessions(sessions, true);
+                                if let Err(err) = syncer.send(&self.http_client, work).await {
+                                    tracing::warn!(error = %err, "心跳触发重新基线失败");
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "状态心跳上报失败");
+                        }
+                        Ok(ResponseEnvelope::Sync(_)) => {}
+                    }
+                    continue;
+                }
+
+                let engine = Arc::clone(&self.state_engine);
+                let sessions = if !force_heartbeat && !dirty_sources.is_empty() {
+                    let mut latest = Vec::new();
+                    if startup_baseline_confirmed {
+                        for source in dirty_sources {
+                            let engine = Arc::clone(&engine);
+                            let refreshed = match source {
+                                SourceKey::All => {
+                                    tokio::task::spawn_blocking(move || engine.snapshot_now()).await
+                                }
+                                SourceKey::Agent(agent) => tokio::task::spawn_blocking(move || {
+                                    engine.snapshot_agent(&agent, now_timestamp_ms())
+                                })
+                                .await,
+                                SourceKey::CodexPath(path) => tokio::task::spawn_blocking(move || {
+                                    engine.snapshot_codex_path(&path, now_timestamp_ms())
+                                })
+                                .await,
+                            };
+                            match refreshed {
+                                Ok(snapshot) => latest = snapshot,
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "刷新状态来源失败");
+                                    latest.clear();
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        latest = tokio::task::spawn_blocking(move || engine.snapshot_now())
+                            .await
+                            .unwrap_or_default();
+                    }
+                    latest
+                } else {
+                    tokio::task::spawn_blocking(move || engine.snapshot_now())
+                        .await
+                        .unwrap_or_default()
+                };
+                if sessions.is_empty() && !*healthy_rx.borrow() {
+                    tracing::debug!("首次状态扫描结果为空");
+                }
                 let digest = sessions_digest(&sessions);
-                if force_heartbeat || digest != last_digest {
+                if digest != last_digest || !startup_baseline_confirmed {
                     if digest != last_digest {
                         if let Err(_full) = activity_tx.try_send(()) {}
                     }
-                    match self.http_client.report_sessions(sessions, true).await {
-                        Ok(resp) => {
+                    let response = {
+                        let mut syncer = self.session_syncer.lock().await;
+                        let work = syncer.replace_sessions(sessions, false);
+                        syncer.send(&self.http_client, work).await.map(ResponseEnvelope::Sync)
+                    };
+                    match response {
+                        Ok(ResponseEnvelope::Sync(resp)) => {
                             last_digest = digest;
+                            if !resp.resync_required {
+                                startup_baseline_confirmed = true;
+                            }
                             if !*healthy_rx.borrow() {
                                 let mut can_cleanup = true;
                                 if let Some(marker) = self.upgrade_guard.peek_pending_marker() {
                                     if marker.rolled_back || marker.rollback_failed {
-                                        can_cleanup = self.report_upgrade_marker_outcome(&marker).await;
+                                        can_cleanup =
+                                            self.report_upgrade_marker_outcome(&marker).await;
                                     }
                                 }
                                 if can_cleanup {
@@ -662,7 +838,8 @@ impl MonitorRunner {
                             if resp.pending_commands > 0 {
                                 if let Err(_full) = cmd_wake_tx.try_send(()) {}
                             }
-                            if resp.mcp_config_version > 0 && resp.mcp_config_version != last_mcp_ver
+                            if resp.mcp_config_version > 0
+                                && resp.mcp_config_version != last_mcp_ver
                             {
                                 last_mcp_ver = resp.mcp_config_version;
                                 if let Some(ref tx) = self.mcp_wake_tx {
@@ -675,6 +852,23 @@ impl MonitorRunner {
                                 last_skill_ver = resp.skill_config_version;
                                 if let Some(ref tx) = self.skill_wake_tx {
                                     if let Err(_full) = tx.try_send(()) {}
+                                }
+                            }
+                        }
+                        Ok(ResponseEnvelope::Heartbeat(resp)) => {
+                            if resp.pending_commands > 0 {
+                                if let Err(_full) = cmd_wake_tx.try_send(()) {}
+                            }
+                            if resp.resync_required {
+                                let eng = Arc::clone(&self.state_engine);
+                                let sessions =
+                                    tokio::task::spawn_blocking(move || eng.snapshot_now())
+                                        .await
+                                        .unwrap_or_default();
+                                let mut syncer = self.session_syncer.lock().await;
+                                let work = syncer.replace_sessions(sessions, true);
+                                if let Err(err) = syncer.send(&self.http_client, work).await {
+                                    tracing::warn!(error = %err, "心跳触发重新基线失败");
                                 }
                             }
                         }
@@ -692,6 +886,35 @@ impl MonitorRunner {
         quota_handle.abort();
         usage_handle.abort();
         cmd_handle.abort();
+
+        let final_sync = async {
+            let engine = Arc::clone(&self.state_engine);
+            let sessions = tokio::task::spawn_blocking(move || engine.snapshot_now())
+                .await
+                .unwrap_or_default();
+            let mut syncer = self.session_syncer.lock().await;
+            let work = syncer.replace_sessions(sessions, false);
+            syncer.send(&self.http_client, work).await
+        };
+        match tokio::time::timeout(Duration::from_secs(3), final_sync).await {
+            Ok(Ok(response)) => {
+                tracing::debug!(
+                    sequence = response.accepted_sequence,
+                    resync_required = response.resync_required,
+                    "退出前状态同步已确认"
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "退出前状态同步失败，将依赖启动时重新基线");
+            }
+            Err(_) => {
+                tracing::warn!("退出前状态同步超过 3 秒，保留已确认检查点");
+            }
+        }
+        let syncer = self.session_syncer.lock().await;
+        if let Err(err) = syncer.persist_checkpoint() {
+            tracing::warn!(error = %err, "正常退出写入监测基线失败");
+        }
         final_decision
     }
 
@@ -713,7 +936,10 @@ impl MonitorRunner {
                     .result_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-                    .and_then(|v| v.get("restart_scheduled").and_then(serde_json::Value::as_bool))
+                    .and_then(|v| {
+                        v.get("restart_scheduled")
+                            .and_then(serde_json::Value::as_bool)
+                    })
                     .unwrap_or(false);
 
             if let Err(err) = self.http_client.complete_command(&cmd.id, res).await {
@@ -764,7 +990,11 @@ impl MonitorRunner {
             error_message: marker.rollback_err.clone(),
             result_json: None,
         };
-        match self.http_client.complete_command(&marker.command_id, req).await {
+        match self
+            .http_client
+            .complete_command(&marker.command_id, req)
+            .await
+        {
             Ok(()) => true,
             Err(err) => {
                 tracing::warn!(command_id = %marker.command_id, error = %err, "补报自更新回滚结果失败，保留标记等待下次重试");
@@ -905,9 +1135,12 @@ impl MonitorRunner {
             CommandType::RefreshQuota => {
                 let filter = cmd.payload.quota_agent.as_deref().unwrap_or("");
                 let (snaps, diags) = self.quota_syncer.collect(None, filter, true).await;
-                let req = self
-                    .quota_syncer
-                    .build_report_request(filter, snaps, diags, now_timestamp_ms());
+                let req = self.quota_syncer.build_report_request(
+                    filter,
+                    snaps,
+                    diags,
+                    now_timestamp_ms(),
+                );
                 if let Err(err) = self.http_client.report_quotas(req).await {
                     return err_cmd_result(machine_id, err.to_string());
                 }
@@ -1077,7 +1310,9 @@ impl MonitorRunner {
                     .build()
                 {
                     Ok(c) => c,
-                    Err(err) => return err_cmd_result(machine_id, format!("创建下载客户端失败: {err}")),
+                    Err(err) => {
+                        return err_cmd_result(machine_id, format!("创建下载客户端失败: {err}"))
+                    }
                 };
 
                 let mut cur_url = resolved_url.clone();
@@ -1224,7 +1459,9 @@ impl MonitorRunner {
                 .build()
             {
                 Ok(c) => c,
-                Err(err) => return err_cmd_result(machine_id, format!("创建外部下载客户端失败: {err}")),
+                Err(err) => {
+                    return err_cmd_result(machine_id, format!("创建外部下载客户端失败: {err}"))
+                }
             };
 
             let mut last_err = String::from("未能从任何下载源拉取新版本");
@@ -1300,7 +1537,8 @@ impl MonitorRunner {
             return err_cmd_result(machine_id, String::from("缺少有效的 sha256 校验摘要"));
         }
 
-        if let Err(err) = run_staged_binary_preflight(&new_path, cfg_snap.config_path.as_deref()).await
+        if let Err(err) =
+            run_staged_binary_preflight(&new_path, cfg_snap.config_path.as_deref()).await
         {
             if let Err(_e) = std::fs::remove_file(&new_path) {}
             return err_cmd_result(machine_id, err);
@@ -1410,17 +1648,19 @@ impl MonitorRunner {
             if written > MAX_SELF_UPDATE_BYTES {
                 drop(file);
                 if let Err(_e) = std::fs::remove_file(dest) {}
-                return Err(format!("安装包体积超过上限 ({MAX_SELF_UPDATE_BYTES} bytes)"));
+                return Err(format!(
+                    "安装包体积超过上限 ({MAX_SELF_UPDATE_BYTES} bytes)"
+                ));
             }
             hasher.update(&chunk);
             file.write_all(&chunk)
                 .await
                 .map_err(|err| format!("写入暂存安装包失败: {err}"))?;
 
-            let pct = written
-                .saturating_mul(90)
-                .checked_div(total)
-                .map_or_else(|| last_pct.min(85), |p| u8::try_from(p.min(90)).unwrap_or(90));
+            let pct = written.saturating_mul(90).checked_div(total).map_or_else(
+                || last_pct.min(85),
+                |p| u8::try_from(p.min(90)).unwrap_or(90),
+            );
             if pct >= last_pct.saturating_add(10) || last_report.elapsed() >= Duration::from_secs(1)
             {
                 last_pct = pct;

@@ -2098,13 +2098,15 @@ class MCPMachineOverviewItem {
   }
 
   MCPMachineOverviewItem copyWith({
+    String? machineName,
+    String? platform,
     bool? online,
     MCPMachineSummary? summary,
   }) {
     return MCPMachineOverviewItem(
       machineId: machineId,
-      machineName: machineName,
-      platform: platform,
+      machineName: machineName ?? this.machineName,
+      platform: platform ?? this.platform,
       online: online ?? this.online,
       summary: summary ?? this.summary,
     );
@@ -2181,6 +2183,9 @@ class MCPMachineDetailResponse {
   }
 
   MCPMachineDetailResponse copyWith({
+    String? machineName,
+    String? platform,
+    bool? online,
     MCPMachineSummary? summary,
     MCPDeviceOverride? override,
     List<MCPUpstreamRuntime>? upstreams,
@@ -2191,9 +2196,9 @@ class MCPMachineDetailResponse {
   }) {
     return MCPMachineDetailResponse(
       machineId: machineId,
-      machineName: machineName,
-      platform: platform,
-      online: online,
+      machineName: machineName ?? this.machineName,
+      platform: platform ?? this.platform,
+      online: online ?? this.online,
       configVersion: configVersion ?? this.configVersion,
       summary: summary ?? this.summary,
       override: override ?? this.override,

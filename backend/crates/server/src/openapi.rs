@@ -43,9 +43,10 @@ use core_types::session::{
     CanonicalHookEventKind, CreatePairingTokenRequest, DeleteMachineResponse,
     ExchangePairingTokenRequest, ExchangePairingTokenResponse, HistoryEntry, HistoryListResponse,
     HistoryQuery, Machine, MachineListResponse, MachineSessionsResponse, MarkerEntry,
-    PairingTokenResponse, RenameMachineRequest, RenameMachineResponse, ReportRequest,
-    ReportResponse, Session, SessionHistoryItem, SessionHistoryQuery, SessionHistoryResponse,
-    SessionHistorySort, SessionState, StateConfidence,
+    MonitorHeartbeatRequest, MonitorHeartbeatResponse, PairingTokenResponse, RenameMachineRequest,
+    RenameMachineResponse, ReportRequest, ReportResponse, Session, SessionHistoryItem,
+    SessionHistoryQuery, SessionHistoryResponse, SessionHistorySort, SessionState, SessionSyncMode,
+    SessionSyncRequest, SessionSyncResponse, StateConfidence,
 };
 use core_types::skill::{
     SkillApplyAction, SkillApplyActionKind, SkillAssignment, SkillAssignmentsListResponse,
@@ -185,6 +186,34 @@ pub mod paths {
         )
     )]
     pub fn report_heartbeat() {}
+
+    #[utoipa::path(
+        post,
+        path = "/api/v2/sessions/sync",
+        tag = "sessions",
+        security(("bearer_auth" = []), ("qingya_key" = [])),
+        request_body = SessionSyncRequest,
+        responses(
+            (status = 200, description = "Accepted baseline or delta session sync", body = SessionSyncResponse),
+            (status = 400, description = "Invalid sync payload", body = ErrorBody),
+            (status = 401, description = "Unauthorized", body = ErrorBody)
+        )
+    )]
+    pub fn sync_sessions() {}
+
+    #[utoipa::path(
+        post,
+        path = "/api/v2/monitor/heartbeat",
+        tag = "machines",
+        security(("bearer_auth" = []), ("qingya_key" = [])),
+        request_body = MonitorHeartbeatRequest,
+        responses(
+            (status = 200, description = "Accepted lightweight monitor heartbeat", body = MonitorHeartbeatResponse),
+            (status = 400, description = "Invalid heartbeat payload", body = ErrorBody),
+            (status = 401, description = "Unauthorized", body = ErrorBody)
+        )
+    )]
+    pub fn monitor_heartbeat() {}
 
     #[utoipa::path(
         get,
@@ -1168,6 +1197,8 @@ pub mod paths {
         paths::create_pairing_token,
         paths::exchange_pairing_token,
         paths::report_heartbeat,
+        paths::sync_sessions,
+        paths::monitor_heartbeat,
         paths::list_machines,
         paths::rename_machine,
         paths::delete_machine,
@@ -1279,6 +1310,11 @@ pub mod paths {
             Machine,
             ReportRequest,
             ReportResponse,
+            SessionSyncMode,
+            SessionSyncRequest,
+            SessionSyncResponse,
+            MonitorHeartbeatRequest,
+            MonitorHeartbeatResponse,
             MachineListResponse,
             RenameMachineRequest,
             RenameMachineResponse,

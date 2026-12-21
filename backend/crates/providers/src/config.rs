@@ -112,6 +112,8 @@ pub struct MonitorConfig {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mcp_listen_host: String,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
@@ -255,13 +257,13 @@ impl MonitorConfig {
                 .to_string();
         }
         if cfg.usage_interval_sec == 0 {
-            cfg.usage_interval_sec = 60;
+            cfg.usage_interval_sec = 30;
         }
         if cfg.usage_discover_sec == 0 {
             cfg.usage_discover_sec = 600;
         }
         if cfg.quota_interval_sec == 0 {
-            cfg.quota_interval_sec = 300;
+            cfg.quota_interval_sec = 900;
         }
         if cfg.quota_state_file.trim().is_empty() && !home.as_os_str().is_empty() {
             cfg.quota_state_file = home
@@ -284,7 +286,7 @@ impl MonitorConfig {
             cfg.skills_data_dir = home.join(".qingya").join("skills").display().to_string();
         }
         if cfg.command_poll_sec.is_none() {
-            cfg.command_poll_sec = Some(5);
+            cfg.command_poll_sec = Some(30);
         }
 
         cfg.config_path = Some(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
@@ -297,7 +299,7 @@ impl MonitorConfig {
     }
 
     pub fn usage_scan_enabled(&self) -> bool {
-        self.usage_enabled.unwrap_or(true)
+        self.usage_enabled.unwrap_or(false)
     }
 
     pub fn file_watch_enabled(&self) -> bool {
@@ -305,11 +307,15 @@ impl MonitorConfig {
     }
 
     pub fn quota_sync_enabled(&self) -> bool {
-        self.quota_enabled.unwrap_or(true)
+        self.quota_enabled.unwrap_or(false)
     }
 
     pub fn mcp_enabled(&self) -> bool {
-        self.mcp_enabled.unwrap_or(true)
+        self.mcp_enabled.unwrap_or(false)
+    }
+
+    pub fn skills_enabled(&self) -> bool {
+        self.skills_enabled.unwrap_or(false)
     }
 
     pub fn effective_report_interval_sec(&self) -> u32 {
@@ -322,9 +328,9 @@ impl MonitorConfig {
 
     pub fn effective_usage_interval_sec(&self) -> u32 {
         if self.usage_interval_sec == 0 {
-            60
+            30
         } else {
-            self.usage_interval_sec
+            self.usage_interval_sec.max(30)
         }
     }
 
@@ -338,14 +344,14 @@ impl MonitorConfig {
 
     pub fn effective_quota_interval_sec(&self) -> u32 {
         if self.quota_interval_sec == 0 {
-            300
+            900
         } else {
-            self.quota_interval_sec.max(60)
+            self.quota_interval_sec.max(900)
         }
     }
 
     pub fn effective_command_poll_sec(&self) -> u32 {
-        self.command_poll_sec.unwrap_or(5)
+        self.command_poll_sec.unwrap_or(30)
     }
 
     pub fn effective_markers_dir(&self) -> PathBuf {
@@ -795,7 +801,7 @@ impl MonitorConfig {
         }
         if let Some(sec) = interval_sec {
             if sec > 0 {
-                self.quota_interval_sec = sec.max(60);
+                self.quota_interval_sec = sec.max(900);
             }
         }
         self.quota_config_snapshot(Vec::new())
@@ -880,7 +886,7 @@ impl MonitorConfig {
                 serde_json::to_value(&self.quota_disabled_agents)?,
             );
         }
-        if self.quota_interval_sec > 0 && self.quota_interval_sec != 300 {
+        if self.quota_interval_sec > 0 && self.quota_interval_sec != 900 {
             root.insert(
                 String::from("quota_interval_sec"),
                 Value::from(self.quota_interval_sec),
@@ -1575,7 +1581,7 @@ mod tests {
         assert!(cfg.usage_agent_disabled("claude"));
         // 状态监控配置与 usage_disabled_agents 严格解耦。
         assert!(!cfg.status_agent_disabled("claude"));
-        assert_eq!(cfg.effective_quota_interval_sec(), 60);
+        assert_eq!(cfg.effective_quota_interval_sec(), 900);
 
         cfg.apply_usage_update(None, Some("wsl-only"), None, false);
         assert_eq!(cfg.effective_wsl_mode(), WSL_MODE_WSL_ONLY);

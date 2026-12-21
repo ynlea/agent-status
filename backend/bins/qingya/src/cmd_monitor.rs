@@ -19,7 +19,7 @@ use providers::upgrade::{ManagedUpgradeGuard, UpgradeGuardDecision};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use server::{LocalEmbeddedServer, LocalServerOptions};
-use skills::{LocalSkillProjectionEngine, SkillEnv};
+use skills::LocalSkillProjectionEngine;
 use store::SqliteStore;
 use sys::fs_atomic::write_atomic_mode;
 use sys::relaunch::resolve_startup_executable;
@@ -136,7 +136,7 @@ async fn execute_pairing(args: &MonitorArgs, token: &str) -> anyhow::Result<()> 
 struct WiredDaemon {
     runner: Arc<MonitorRunner>,
     mcp_runtime: Option<Arc<McpGatewayRuntime>>,
-    aux_handle: tokio::task::JoinHandle<()>,
+    aux_handle: Option<tokio::task::JoinHandle<()>>,
     ws_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -151,6 +151,7 @@ async fn build_and_start_wired_daemon(
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let skills_enabled = snap.skills_enabled();
     let mcp_data_dir = resolve_mcp_data_dir(&snap);
     let late_engine = Arc::new(OnceLock::<Arc<StateEngine>>::new());
 
@@ -196,10 +197,7 @@ async fn build_and_start_wired_daemon(
         None
     };
 
-    let skill_engine = Arc::new(LocalSkillProjectionEngine::new(
-        snap.machine_id.clone(),
-        SkillEnv::detect(),
-    ));
+    let skill_engine = Arc::new(OnceLock::<Arc<LocalSkillProjectionEngine>>::new());
 
     let (cmd_wake_tx, cmd_wake_rx) = mpsc::channel::<()>(16);
     let (mcp_wake_tx, mcp_wake_rx) = mpsc::channel::<()>(16);
@@ -209,6 +207,7 @@ async fn build_and_start_wired_daemon(
         Arc::clone(&shared_cfg),
         mcp_runtime.clone(),
         Arc::clone(&skill_engine),
+        skills_enabled,
         mcp_wake_tx.clone(),
         skill_wake_tx.clone(),
         mcp_data_dir.clone(),
@@ -248,15 +247,18 @@ async fn build_and_start_wired_daemon(
         tracing::debug!("StateEngine 会话桥接器已绑定");
     }
 
-    let aux_handle = tokio::spawn(run_aux_sync_loop(
-        Arc::clone(&shared_cfg),
-        mcp_runtime.clone(),
-        skill_engine,
-        mcp_data_dir,
-        mcp_wake_rx,
-        skill_wake_rx,
-        shutdown_rx.clone(),
-    ));
+    let aux_handle = (mcp_runtime.is_some() || skills_enabled).then(|| {
+        tokio::spawn(run_aux_sync_loop(
+            Arc::clone(&shared_cfg),
+            mcp_runtime.clone(),
+            skill_engine,
+            skills_enabled,
+            mcp_data_dir,
+            mcp_wake_rx,
+            skill_wake_rx,
+            shutdown_rx.clone(),
+        ))
+    });
 
     let ws_handle = tokio::spawn(run_monitor_ws_loop(MonitorWsOptions {
         cfg: shared_cfg,
@@ -280,7 +282,8 @@ async fn build_and_start_wired_daemon(
 async fn run_aux_sync_loop(
     shared_cfg: SharedMonitorConfig,
     mcp_runtime: Option<Arc<McpGatewayRuntime>>,
-    skill_engine: Arc<LocalSkillProjectionEngine>,
+    skill_engine: crate::cmd_remote::SharedSkillEngine,
+    skills_enabled: bool,
     mcp_data_dir: PathBuf,
     mut mcp_wake_rx: mpsc::Receiver<()>,
     mut skill_wake_rx: mpsc::Receiver<()>,
@@ -318,11 +321,11 @@ async fn run_aux_sync_loop(
             () = &mut initial_delay, if !initial_done => {
                 initial_done = true;
                 do_mcp = true;
-                do_skill = true;
+                do_skill = skills_enabled;
             }
             _ = ticker.tick() => {
                 do_mcp = true;
-                do_skill = true;
+                do_skill = skills_enabled;
             }
             Some(()) = mcp_wake_rx.recv() => {
                 while mcp_wake_rx.try_recv().is_ok() {}
@@ -330,7 +333,7 @@ async fn run_aux_sync_loop(
             }
             Some(()) = skill_wake_rx.recv() => {
                 while skill_wake_rx.try_recv().is_ok() {}
-                do_skill = true;
+                do_skill = skills_enabled;
             }
         }
 
@@ -349,6 +352,7 @@ async fn run_aux_sync_loop(
             }
         }
         if do_skill {
+            let skill_engine = crate::cmd_remote::ensure_skill_engine(&skill_engine, &cfg);
             let (pending, last_err) = sync_skills_once(
                 &client,
                 &cfg,
@@ -468,8 +472,10 @@ pub async fn run_monitor(args: MonitorArgs) -> anyhow::Result<ExitCode> {
     }
     sig_handle.abort();
     wired.ws_handle.abort();
-    if let Err(err) = wired.aux_handle.await {
-        tracing::debug!(error = %err, "辅助同步协程回收异常");
+    if let Some(aux_handle) = wired.aux_handle {
+        if let Err(err) = aux_handle.await {
+            tracing::debug!(error = %err, "辅助同步协程回收异常");
+        }
     }
     if let Some(rt) = wired.mcp_runtime {
         if let Err(err) = rt.shutdown().await {
@@ -580,8 +586,10 @@ pub async fn run_local(args: LocalArgs) -> anyhow::Result<ExitCode> {
     }
     sig_handle.abort();
     wired.ws_handle.abort();
-    if let Err(err) = wired.aux_handle.await {
-        tracing::debug!(error = %err, "本地模式辅助协程回收异常");
+    if let Some(aux_handle) = wired.aux_handle {
+        if let Err(err) = aux_handle.await {
+            tracing::debug!(error = %err, "本地模式辅助协程回收异常");
+        }
     }
     if let Some(rt) = wired.mcp_runtime {
         if let Err(err) = rt.shutdown().await {

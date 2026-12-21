@@ -284,7 +284,7 @@ impl UsageSyncer {
         state.last_discover_unix = 0;
 
         let sync_sec = u64::from(snap.effective_usage_interval_sec());
-        let fast_check = Duration::from_secs(5).min(Duration::from_secs(sync_sec));
+        let fast_check = Duration::from_secs(sync_sec.max(30));
 
         Self {
             cfg,
@@ -1751,6 +1751,7 @@ mod tests {
             platform: String::from("linux"),
             claude_projects_dir: claude_dir.display().to_string(),
             usage_state_file: state_file.display().to_string(),
+            usage_enabled: Some(true),
             usage_auto_discover: false,
             ..MonitorConfig::default()
         }));

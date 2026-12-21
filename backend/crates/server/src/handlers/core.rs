@@ -10,9 +10,10 @@ use core_types::common::{now_timestamp_ms, HealthResponse};
 use core_types::session::{
     CreatePairingTokenRequest, DeleteMachineResponse, ExchangePairingTokenRequest,
     ExchangePairingTokenResponse, HistoryListResponse, HistoryQuery, MachineListResponse,
-    MachineSessionsResponse, PairingTokenResponse, RenameMachineRequest, RenameMachineResponse,
-    ReportRequest, ReportResponse, SessionHistoryQuery, SessionHistoryResponse, SessionHistorySort,
-    SessionState, DEFAULT_PAIRING_TTL_SEC,
+    MachineSessionsResponse, MonitorHeartbeatRequest, MonitorHeartbeatResponse,
+    PairingTokenResponse, RenameMachineRequest, RenameMachineResponse, ReportRequest,
+    ReportResponse, SessionHistoryQuery, SessionHistoryResponse, SessionHistorySort, SessionState,
+    SessionSyncRequest, SessionSyncResponse, DEFAULT_PAIRING_TTL_SEC,
 };
 use core_types::ws::{
     MachineDeletedPayload, NotificationPayload, SessionRemovedPayload, WsEvent,
@@ -46,7 +47,10 @@ pub async fn openapi_json() -> Result<Response, ApiError> {
         .map_err(|e| ApiError::internal(format!("render openapi json failed: {e}")))?;
     Ok((
         StatusCode::OK,
-        [(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"))],
+        [(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        )],
         raw,
     )
         .into_response())
@@ -281,6 +285,140 @@ pub async fn report_heartbeat(
         mcp_config_version,
         skill_config_version,
     }))
+}
+
+/// `POST /api/v2/sessions/sync` 处理监测端基线与增量状态同步。
+pub async fn sync_sessions(
+    State(state): State<Arc<AppState>>,
+    ApiJson(mut req): ApiJson<SessionSyncRequest>,
+) -> Result<Json<SessionSyncResponse>, ApiError> {
+    let machine_id = req.machine_id.trim().to_owned();
+    if machine_id.is_empty() {
+        return Err(ApiError::invalid_request("machine_id is required"));
+    }
+    req.machine_id = machine_id.clone();
+    let now_ms = now_timestamp_ms();
+    if req.reported_at_ms <= 0 {
+        req.reported_at_ms = now_ms;
+    }
+
+    let outcome = state.store.apply_session_sync(&req)?;
+    if let Some(confirmed_cmd) = state.store.confirm_self_update_online(
+        &machine_id,
+        req.version.as_deref(),
+        req.binary_sha256.as_deref(),
+        now_ms,
+    )? {
+        state.broadcast_command(&confirmed_cmd);
+    }
+    if let Some(summary) = req.mcp_gateway.clone() {
+        state.broadcast_event(WsEvent::McpStatusUpdated(WsMcpStatusUpdatedPayload {
+            machine_id: machine_id.clone(),
+            summary,
+            at_ms: now_ms,
+        }));
+    }
+    if !outcome.was_online || !outcome.changed.is_empty() || !outcome.removed_sessions.is_empty() {
+        broadcast_session_changes(
+            &state,
+            &machine_id,
+            &req.machine_name,
+            outcome.was_online,
+            &outcome.changed,
+            &outcome.removed_sessions,
+            now_ms,
+        )?;
+    }
+    let response = match outcome.response {
+        Some(response) => response,
+        None => return Err(ApiError::internal("sync response missing")),
+    };
+    Ok(Json(response))
+}
+
+/// `POST /api/v2/monitor/heartbeat` 处理不携带会话快照的轻量心跳。
+pub async fn monitor_heartbeat(
+    State(state): State<Arc<AppState>>,
+    ApiJson(mut req): ApiJson<MonitorHeartbeatRequest>,
+) -> Result<Json<MonitorHeartbeatResponse>, ApiError> {
+    if req.machine_id.trim().is_empty() {
+        return Err(ApiError::invalid_request("machine_id is required"));
+    }
+    req.machine_id = req.machine_id.trim().to_owned();
+    let now_ms = now_timestamp_ms();
+    if req.reported_at_ms <= 0 {
+        req.reported_at_ms = now_ms;
+    }
+    let was_online = state
+        .store
+        .get_machine(&req.machine_id)?
+        .is_some_and(|machine| machine.online);
+    let response = state.store.apply_monitor_heartbeat(&req)?;
+    if !was_online {
+        if let Some(machine) = state.store.get_machine(&req.machine_id)? {
+            state.broadcast_event(WsEvent::MachineOnline(machine));
+        }
+    }
+    Ok(Json(response))
+}
+
+fn broadcast_session_changes(
+    state: &AppState,
+    machine_id: &str,
+    request_machine_name: &str,
+    was_online: bool,
+    changed: &[core_types::session::Session],
+    removed_sessions: &[(String, String)],
+    now_ms: i64,
+) -> Result<(), ApiError> {
+    let machine = state.store.get_machine(machine_id)?;
+    let display_machine_name = machine
+        .as_ref()
+        .map(|m| m.machine_name.clone())
+        .or_else(|| {
+            let trimmed = request_machine_name.trim();
+            (!trimmed.is_empty()).then_some(trimmed.to_owned())
+        });
+    if !was_online {
+        if let Some(m) = machine {
+            state.broadcast_event(WsEvent::MachineOnline(m));
+        }
+    }
+    for session in changed {
+        state.broadcast_event(WsEvent::SessionUpsert(session.clone()));
+        let is_root = session
+            .parent_session_id
+            .as_deref()
+            .map_or(true, |p| p.trim().is_empty());
+        if is_root && matches!(session.state, SessionState::Confirm | SessionState::Done) {
+            state.broadcast_event(WsEvent::Notification(NotificationPayload {
+                machine_id: session.machine_id.clone(),
+                machine_name: session
+                    .machine_name
+                    .clone()
+                    .or_else(|| display_machine_name.clone()),
+                agent: session.agent.clone(),
+                session_id: session.session_id.clone(),
+                display_name: Some(session.display_name.clone()),
+                parent_session_id: None,
+                state: session.state,
+                confidence: session.confidence,
+                attention_reason: session.attention_reason.clone(),
+                color: String::from(session.state.color()),
+                message: session.message.clone(),
+                at_ms: now_ms,
+            }));
+        }
+    }
+    for (agent, session_id) in removed_sessions {
+        state.broadcast_event(WsEvent::SessionRemove(SessionRemovedPayload {
+            machine_id: machine_id.to_owned(),
+            agent: agent.clone(),
+            session_id: session_id.clone(),
+            at_ms: now_ms,
+        }));
+    }
+    Ok(())
 }
 
 /// `GET /api/v2/machines` 列出全部已注册设备。

@@ -81,7 +81,7 @@ impl Default for ServerConfig {
             release_base_url: None,
             history_ttl_sec: 7 * 24 * 3600,
             history_max: 500,
-            offline_after_sec: 90,
+            offline_after_sec: 180,
             cleanup_interval: Duration::from_secs(30),
             pricing_sync_openrouter: true,
             pricing_sync_litellm: true,

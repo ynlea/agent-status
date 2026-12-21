@@ -153,6 +153,102 @@ pub struct ReportResponse {
     pub skill_config_version: i64,
 }
 
+/// 新版监测流同步模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSyncMode {
+    Baseline,
+    Delta,
+}
+
+/// 会话唯一键，用于增量删除，避免把完整会话对象放进删除列表。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SessionKey {
+    pub agent: String,
+    pub session_id: String,
+}
+
+/// 新版监测端基线或增量同步请求（`POST /api/v2/sessions/sync`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SessionSyncRequest {
+    pub sync_protocol_version: u32,
+    pub mode: SessionSyncMode,
+    pub machine_id: String,
+    #[serde(default)]
+    pub machine_name: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
+    pub generation: String,
+    pub sequence: u64,
+    pub reported_at_ms: TimestampMs,
+    #[serde(default)]
+    pub sessions: Vec<Session>,
+    #[serde(default)]
+    pub removed: Vec<SessionKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_gateway: Option<McpMachineSummary>,
+}
+
+/// 新版监测流同步响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SessionSyncResponse {
+    pub ok: bool,
+    pub accepted_sequence: u64,
+    pub server_generation: String,
+    pub resync_required: bool,
+    pub server_time_ms: TimestampMs,
+    #[serde(default)]
+    pub pending_commands: usize,
+    #[serde(default)]
+    pub mcp_config_version: i64,
+    #[serde(default)]
+    pub skill_config_version: i64,
+}
+
+/// 轻量设备心跳请求（不携带会话快照）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MonitorHeartbeatRequest {
+    pub sync_protocol_version: u32,
+    pub machine_id: String,
+    #[serde(default)]
+    pub machine_name: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
+    pub generation: String,
+    pub last_sequence: u64,
+    #[serde(default)]
+    pub session_count: usize,
+    pub reported_at_ms: TimestampMs,
+}
+
+/// 轻量设备心跳响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MonitorHeartbeatResponse {
+    pub ok: bool,
+    pub server_generation: String,
+    pub accepted_sequence: u64,
+    pub resync_required: bool,
+    pub server_time_ms: TimestampMs,
+    #[serde(default)]
+    pub pending_commands: usize,
+    #[serde(default)]
+    pub mcp_config_version: i64,
+    #[serde(default)]
+    pub skill_config_version: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct MachineListResponse {
     pub machines: Vec<Machine>,

@@ -78,7 +78,7 @@ pub struct ServeArgs {
     #[arg(long, env = "QINGYA_HISTORY_MAX", default_value_t = 50)]
     pub history_max: usize,
 
-    #[arg(long, env = "QINGYA_OFFLINE_AFTER_SEC", default_value_t = 120)]
+    #[arg(long, env = "QINGYA_OFFLINE_AFTER_SEC", default_value_t = 180)]
     pub offline_after_sec: i64,
 
     #[arg(long, env = "QINGYA_CLEANUP_EVERY_SEC", default_value_t = 30)]
