@@ -303,9 +303,9 @@ Pricing sync on server (`cmd/server`):
 
 Uses `/api/v1/machines/{id}/commands`, `/api/v1/monitor/ws`, `/api/v1/commands/pull`, `/api/v1/commands/{id}/result` (with structured `result_json` returned in `GET /api/v1/commands/{id}`):
 
-- `get_usage_config` — returns current monitor `version`, `os`, `arch`, `usage_enabled`, `usage_disabled_agents`, `usage_wsl_mode`, and `usage_dirs` in `result_json`.
-- `update_usage_config` — updates `usage_disabled_agents`, `usage_wsl_mode`, `usage_dirs`, persists atomically to `monitor.json`, and reloads `UsageSyncer` (optional `reset_cursors: true`).
-- `rescan_usage` — clears local usage cursors & baselines and triggers full historical backfill (server deduplicates idempotently).
+- `get_usage_config` — returns current monitor `version`, `os`, `arch`, `usage_enabled`, `report_interval_sec`, `usage_interval_sec`, `usage_discover_sec`, `quota_enabled`, `quota_interval_sec`, `command_poll_sec`, `autostart_enabled`, `usage_disabled_agents`, `usage_wsl_mode`, and `usage_dirs` in `result_json`.
+- `update_usage_config` — updates the usage switch, reporting/scanning/discovery periods, disabled agents, Windows subsystem scope, and monitor autostart. Period changes take effect in the running process; autostart is applied through the native Windows task or Linux user service.
+- `rescan_usage` — with `reset_cursors=true`, clears local usage cursors and baselines for a full historical backfill. With `rescan_from_ms` and `rescan_to_ms`, performs a temporary date range scan without advancing the normal incremental cursors. The server deduplicates uploads idempotently.
 - `get_status_config` — returns local `markers_dir`, decoupled `status_disabled_agents` / `status_modes`, and the full 26-agent probe matrix (`installed`, `hook_installed`, `paradigm`, `capabilities`, `config_path`).
 - `setup_status_hooks` — updates `status_disabled_agents` / `status_modes` (persisted atomically to `monitor.json`) and runs safe idempotent hook/plugin install (`install_all`, `install_agents`) or uninstall (`uninstall_agents`) with automatic timestamped backups, reloading `StateEngine`.
 - `self_update` — resolves target OS/arch release (following server `302` direct URL in GitHub mode or streaming in local-mirror mode, with automatic fallback to direct GitHub Releases and acceleration mirrors using local proxy settings), verifies `SHA-256`, runs `-self-check` preflight, atomically swaps executable with `.bak` auto-rollback on error, enters `awaiting_online`, and restarts cleanly until confirmed by the new version's heartbeat.

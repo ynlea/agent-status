@@ -376,6 +376,8 @@ pub struct MonitorRunner {
     skill_wake_tx: Option<mpsc::Sender<()>>,
     external_cmd_wake_rx: Mutex<Option<mpsc::Receiver<()>>>,
     usage_wake_tx: Mutex<Option<mpsc::Sender<()>>>,
+    usage_interval_tx: watch::Sender<u32>,
+    report_interval_tx: watch::Sender<u32>,
     quota_interval_tx: watch::Sender<u32>,
 }
 
@@ -431,6 +433,16 @@ impl MonitorRunner {
             .map(|g| g.effective_quota_interval_sec())
             .unwrap_or(900);
         let (quota_interval_tx, _) = watch::channel(init_quota_sec);
+        let init_usage_sec = cfg
+            .read()
+            .map(|g| g.effective_usage_interval_sec())
+            .unwrap_or(30);
+        let (usage_interval_tx, _) = watch::channel(init_usage_sec);
+        let init_report_sec = cfg
+            .read()
+            .map(|g| g.effective_report_interval_sec())
+            .unwrap_or(60);
+        let (report_interval_tx, _) = watch::channel(init_report_sec);
 
         Ok(Self {
             cfg,
@@ -451,6 +463,8 @@ impl MonitorRunner {
             skill_wake_tx: hooks.skill_wake_tx,
             external_cmd_wake_rx: Mutex::new(hooks.external_cmd_wake_rx),
             usage_wake_tx: Mutex::new(None),
+            usage_interval_tx,
+            report_interval_tx,
             quota_interval_tx,
         })
     }
@@ -568,13 +582,22 @@ impl MonitorRunner {
         // 2. 双频增量用量同步后台协程（5s 轻量 Stat + 1200ms 防抖实时活动唤醒）。
         let usage_runner = Arc::clone(&self);
         let mut usage_shutdown = shutdown_rx.clone();
+        let mut usage_interval_rx = self.usage_interval_tx.subscribe();
         let usage_handle = tokio::spawn(async move {
-            let mut fast_tick =
-                tokio::time::interval(usage_runner.usage_syncer.fast_check_interval());
+            let mut cur_sec = (*usage_interval_rx.borrow()).max(5);
+            let mut fast_tick = tokio::time::interval(Duration::from_secs(u64::from(cur_sec)));
             let debounce = usage_runner.usage_syncer.live_debounce();
             loop {
                 tokio::select! {
                     _ = usage_shutdown.changed() => break,
+                    Ok(()) = usage_interval_rx.changed() => {
+                        let next_sec = (*usage_interval_rx.borrow()).max(5);
+                        if next_sec != cur_sec {
+                            cur_sec = next_sec;
+                            let dur = Duration::from_secs(u64::from(cur_sec));
+                            fast_tick = tokio::time::interval_at(tokio::time::Instant::now() + dur, dur);
+                        }
+                    }
                     _ = fast_tick.tick() => {
                         if let Err(err) = usage_runner.usage_syncer.sync_once().await {
                             tracing::warn!(error = %err, "用量周期增量同步失败");
@@ -663,7 +686,8 @@ impl MonitorRunner {
             .read()
             .map(|g| g.effective_report_interval_sec())
             .unwrap_or(60);
-        let heartbeat_duration = Duration::from_secs(u64::from(heartbeat_sec.max(120)));
+        let mut report_interval_rx = self.report_interval_tx.subscribe();
+        let heartbeat_duration = Duration::from_secs(u64::from(heartbeat_sec.max(5)));
         let mut heartbeat_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + heartbeat_duration,
             heartbeat_duration,
@@ -704,6 +728,11 @@ impl MonitorRunner {
                 _ = heartbeat_tick.tick() => {
                     trigger_report = true;
                     force_heartbeat = true;
+                }
+                Ok(()) = report_interval_rx.changed() => {
+                    let sec = (*report_interval_rx.borrow()).max(5);
+                    let dur = Duration::from_secs(u64::from(sec));
+                    heartbeat_tick = tokio::time::interval_at(tokio::time::Instant::now() + dur, dur);
                 }
                 _ = calibration_tick.tick() => {
                     trigger_report = true;
@@ -1025,6 +1054,7 @@ impl MonitorRunner {
                     .map(|g| g.usage_config_snapshot())
                     .unwrap_or_else(|_| MonitorConfig::default().usage_config_snapshot());
                 snap.version = self.build_version.clone();
+                snap.autostart_enabled = self.setup_manager.autostart_enabled();
                 ok_cmd_result(machine_id, serde_json::to_string(&snap).ok())
             }
             CommandType::UpdateUsageConfig => {
@@ -1034,6 +1064,10 @@ impl MonitorRunner {
                     .map(|mut g| {
                         let mut s = g.apply_usage_update(
                             cmd.payload.usage_disabled_agents.as_deref(),
+                            cmd.payload.usage_enabled,
+                            cmd.payload.report_interval_sec,
+                            cmd.payload.usage_interval_sec,
+                            cmd.payload.usage_discover_sec,
                             cmd.payload.usage_wsl_mode.as_deref(),
                             (!cmd.payload.usage_dirs.is_empty()).then_some(&cmd.payload.usage_dirs),
                             cmd.payload.clear_usage_dirs,
@@ -1052,6 +1086,17 @@ impl MonitorRunner {
                         } else {
                             self.usage_syncer.force_discover();
                         }
+                        if let Some(enabled) = cmd.payload.autostart_enabled {
+                            if let Err(err) = self.setup_manager.set_autostart(enabled) {
+                                return err_cmd_result(machine_id, err.to_string());
+                            }
+                        }
+                        if let Ok(guard) = self.cfg.read() {
+                            let _ = self.usage_interval_tx.send(guard.effective_usage_interval_sec());
+                            let _ = self.report_interval_tx.send(guard.effective_report_interval_sec());
+                        }
+                        let mut snap = snap;
+                        snap.autostart_enabled = self.setup_manager.autostart_enabled();
                         if let Ok(guard) = self.usage_wake_tx.lock() {
                             if let Some(ref tx) = *guard {
                                 if let Err(_full) = tx.try_send(()) {}
@@ -1064,7 +1109,13 @@ impl MonitorRunner {
                 }
             }
             CommandType::RescanUsage => {
-                if cmd.payload.reset_cursors {
+                if let (Some(from_ms), Some(to_ms)) =
+                    (cmd.payload.rescan_from_ms, cmd.payload.rescan_to_ms)
+                {
+                    if let Err(err) = self.usage_syncer.request_rescan_range(from_ms, to_ms) {
+                        return err_cmd_result(machine_id, err.to_string());
+                    }
+                } else if cmd.payload.reset_cursors {
                     if let Err(err) = self.usage_syncer.reset_cursors() {
                         return err_cmd_result(machine_id, err.to_string());
                     }
@@ -1074,7 +1125,11 @@ impl MonitorRunner {
                 match self.usage_syncer.sync_once().await {
                     Ok(count) => ok_cmd_result(
                         machine_id,
-                        Some(format!("{{\"rescanned\":true,\"uploaded\":{count}}}")),
+                        Some(format!(
+                            "{{\"rescanned\":true,\"uploaded\":{count},\"from_ms\":{},\"to_ms\":{}}}",
+                            cmd.payload.rescan_from_ms.unwrap_or(0),
+                            cmd.payload.rescan_to_ms.unwrap_or(0)
+                        )),
                     ),
                     Err(err) => err_cmd_result(machine_id, err.to_string()),
                 }

@@ -2290,6 +2290,11 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
         machineId: widget.machineId,
         type: 'update_usage_config',
         payload: {
+          'usage_enabled': editResult.usageEnabled,
+          'report_interval_sec': editResult.reportIntervalSec,
+          'usage_interval_sec': editResult.usageIntervalSec,
+          'usage_discover_sec': editResult.usageDiscoverSec,
+          'autostart_enabled': editResult.autostartEnabled,
           'usage_disabled_agents': editResult.disabledAgents,
           if (current.os == 'windows') 'usage_wsl_mode': editResult.wslMode,
           if (editResult.resetCursors) 'reset_cursors': true,
@@ -2417,7 +2422,7 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
       _showSnack(conn.isLocalMode ? '本机服务尚未就绪' : '当前无法触发远程扫描');
       return;
     }
-    final confirm = await showDialog<bool>(
+    final range = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('重新扫描历史日志'),
@@ -2428,17 +2433,40 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
+            onPressed: () => Navigator.of(ctx).pop(),
             child: const Text('取消'),
           ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop('today'),
+            child: const Text('今天'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop('week'),
+            child: const Text('本周'),
+          ),
           FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('开始扫描'),
+            onPressed: () => Navigator.of(ctx).pop('all'),
+            child: const Text('全部历史'),
           ),
         ],
       ),
     );
-    if (confirm != true || !mounted) return;
+    if (range == null || !mounted) return;
+
+    final now = DateTime.now();
+    Map<String, dynamic> payload;
+    if (range == 'all') {
+      payload = const {'reset_cursors': true};
+    } else {
+      final start = range == 'today'
+          ? DateTime(now.year, now.month, now.day)
+          : DateTime(now.year, now.month, now.day)
+              .subtract(Duration(days: now.weekday - DateTime.monday));
+      payload = {
+        'rescan_from_ms': start.millisecondsSinceEpoch,
+        'rescan_to_ms': now.millisecondsSinceEpoch + 1,
+      };
+    }
 
     setState(() {
       _remoteBusy = true;
@@ -2448,14 +2476,12 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
       final cmd = await client.runMonitorCommand(
         machineId: widget.machineId,
         type: 'rescan_usage',
+        payload: payload,
         timeout: const Duration(seconds: 60),
       );
       if (!mounted) return;
       if (cmd.isSuccess) {
-        final files = cmd.resultMap?['files_discovered'];
-        _showSnack(
-          files != null ? '已启动扫描（发现 $files 个日志文件）' : '已启动扫描',
-        );
+        _showSnack(range == 'all' ? '已启动全部历史重扫' : '已启动${range == 'today' ? '今天' : '本周'}重扫');
       } else {
         _showSnack(
           '扫描失败：${cmd.errorMessage.isEmpty ? cmd.status : cmd.errorMessage}',
@@ -3719,11 +3745,21 @@ class _RemoteUsageConfigDraft {
     required this.disabledAgents,
     required this.wslMode,
     required this.resetCursors,
+    required this.usageEnabled,
+    required this.reportIntervalSec,
+    required this.usageIntervalSec,
+    required this.usageDiscoverSec,
+    required this.autostartEnabled,
   });
 
   final List<String> disabledAgents;
   final String wslMode;
   final bool resetCursors;
+  final bool usageEnabled;
+  final int reportIntervalSec;
+  final int usageIntervalSec;
+  final int usageDiscoverSec;
+  final bool autostartEnabled;
 }
 
 class _RemoteUsageConfigSheet extends StatefulWidget {
@@ -3743,6 +3779,11 @@ class _RemoteUsageConfigSheet extends StatefulWidget {
 class _RemoteUsageConfigSheetState extends State<_RemoteUsageConfigSheet> {
   late final Set<String> _disabled;
   late String _wslMode;
+  late bool _usageEnabled;
+  late bool _autostartEnabled;
+  late final TextEditingController _reportCtrl;
+  late final TextEditingController _usageCtrl;
+  late final TextEditingController _discoverCtrl;
   bool _resetCursors = false;
 
   static const _wslModes = <(String, String)>[
@@ -3760,6 +3801,38 @@ class _RemoteUsageConfigSheetState extends State<_RemoteUsageConfigSheet> {
     _wslMode = widget.initial.usageWslMode.isEmpty
         ? 'both'
         : widget.initial.usageWslMode;
+    _usageEnabled = widget.initial.usageEnabled;
+    _autostartEnabled = widget.initial.autostartEnabled;
+    _reportCtrl = TextEditingController(
+      text: '${widget.initial.reportIntervalSec}',
+    );
+    _usageCtrl = TextEditingController(
+      text: '${widget.initial.usageIntervalSec}',
+    );
+    _discoverCtrl = TextEditingController(
+      text: '${widget.initial.usageDiscoverSec}',
+    );
+  }
+
+  @override
+  void dispose() {
+    _reportCtrl.dispose();
+    _usageCtrl.dispose();
+    _discoverCtrl.dispose();
+    super.dispose();
+  }
+
+  Widget _secondsField(
+    String label,
+    TextEditingController controller,
+    String suffix,
+  ) {
+    return TextField(
+      controller: controller,
+      keyboardType: TextInputType.number,
+      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+      decoration: InputDecoration(labelText: label, suffixText: suffix),
+    );
   }
 
   @override
@@ -3788,6 +3861,21 @@ class _RemoteUsageConfigSheetState extends State<_RemoteUsageConfigSheet> {
             style: TextStyle(fontSize: 12.5, color: c.textSecondary),
           ),
           const SizedBox(height: 14),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('启用用量采集', style: TextStyle(fontSize: 13.5)),
+            value: _usageEnabled,
+            onChanged: (v) => setState(() => _usageEnabled = v),
+          ),
+          Row(
+            children: [
+              Expanded(child: _secondsField('状态上报', _reportCtrl, '秒')),
+              const SizedBox(width: 8),
+              Expanded(child: _secondsField('用量扫描', _usageCtrl, '秒')),
+              const SizedBox(width: 8),
+              Expanded(child: _secondsField('目录发现', _discoverCtrl, '秒')),
+            ],
+          ),
           Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -3844,6 +3932,12 @@ class _RemoteUsageConfigSheetState extends State<_RemoteUsageConfigSheet> {
             value: _resetCursors,
             onChanged: (v) => setState(() => _resetCursors = v),
           ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('开机自动启动监测端', style: TextStyle(fontSize: 13.5)),
+            value: _autostartEnabled,
+            onChanged: (v) => setState(() => _autostartEnabled = v),
+          ),
           const SizedBox(height: 16),
           Row(
             mainAxisAlignment: MainAxisAlignment.end,
@@ -3862,6 +3956,11 @@ class _RemoteUsageConfigSheetState extends State<_RemoteUsageConfigSheet> {
                       disabledAgents: list,
                       wslMode: _wslMode,
                       resetCursors: _resetCursors,
+                      usageEnabled: _usageEnabled,
+                      reportIntervalSec: int.tryParse(_reportCtrl.text) ?? 60,
+                      usageIntervalSec: int.tryParse(_usageCtrl.text) ?? 30,
+                      usageDiscoverSec: int.tryParse(_discoverCtrl.text) ?? 600,
+                      autostartEnabled: _autostartEnabled,
                     ),
                   );
                 },

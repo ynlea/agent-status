@@ -1575,6 +1575,13 @@ class MonitorUsageConfig {
     this.arch = '',
     this.configPath = '',
     this.usageEnabled = true,
+    this.reportIntervalSec = 60,
+    this.usageIntervalSec = 30,
+    this.usageDiscoverSec = 600,
+    this.quotaEnabled = false,
+    this.quotaIntervalSec = 900,
+    this.commandPollSec = 30,
+    this.autostartEnabled = false,
     this.usageDisabledAgents = const [],
     this.usageWslMode = 'both',
     this.usageDirs = const {},
@@ -1585,6 +1592,13 @@ class MonitorUsageConfig {
   final String arch;
   final String configPath;
   final bool usageEnabled;
+  final int reportIntervalSec;
+  final int usageIntervalSec;
+  final int usageDiscoverSec;
+  final bool quotaEnabled;
+  final int quotaIntervalSec;
+  final int commandPollSec;
+  final bool autostartEnabled;
   final List<String> usageDisabledAgents;
   final String usageWslMode;
   final Map<String, String> usageDirs;
@@ -1604,6 +1618,23 @@ class MonitorUsageConfig {
       arch: '${json['arch'] ?? ''}',
       configPath: '${json['config_path'] ?? ''}',
       usageEnabled: json['usage_enabled'] != false,
+      reportIntervalSec: _asInt(json['report_interval_sec']) == 0
+          ? 60
+          : _asInt(json['report_interval_sec']),
+      usageIntervalSec: _asInt(json['usage_interval_sec']) == 0
+          ? 30
+          : _asInt(json['usage_interval_sec']),
+      usageDiscoverSec: _asInt(json['usage_discover_sec']) == 0
+          ? 600
+          : _asInt(json['usage_discover_sec']),
+      quotaEnabled: json['quota_enabled'] == true,
+      quotaIntervalSec: _asInt(json['quota_interval_sec']) == 0
+          ? 900
+          : _asInt(json['quota_interval_sec']),
+      commandPollSec: _asInt(json['command_poll_sec']) == 0
+          ? 30
+          : _asInt(json['command_poll_sec']),
+      autostartEnabled: json['autostart_enabled'] == true,
       usageDisabledAgents: disabledRaw
           .map((e) => '$e'.trim().toLowerCase())
           .where((e) => e.isNotEmpty)

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use chrono::Utc;
 use core_types::command::{
@@ -27,6 +28,29 @@ use crate::{
     agent_capabilities, agent_supports_subagent, lookup_agent_descriptor, HookSetupManager,
     ProviderError, CODING_AGENT_CATALOG,
 };
+
+const MACOS_LAUNCHD_LABEL: &str = "com.qingya.monitor";
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn launchd_domain() -> Option<String> {
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())?
+        .trim()
+        .to_owned();
+    (!uid.is_empty()).then(|| format!("gui/{uid}"))
+}
 
 /// `setup` / `doctor` 执行路径覆写选项（便于 CLI 与跨平台单测沙箱隔离）。
 #[derive(Debug, Clone, Default)]
@@ -115,6 +139,177 @@ impl DefaultHookSetupManager {
         self.cfg
             .as_ref()
             .and_then(|lock| lock.read().ok().map(|g| g.clone()))
+    }
+
+    pub fn autostart_enabled(&self) -> bool {
+        let Some(_cfg) = self.config_snapshot() else {
+            return false;
+        };
+        match self.opts.goos().as_str() {
+            "windows" => Command::new("schtasks")
+                .args(["/Query", "/TN", "QingyaMonitor"])
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false),
+            "linux" => Command::new("systemctl")
+                .args(["--user", "is-enabled", "qingya-monitor.service"])
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false),
+            "darwin" | "macos" => {
+                let Some(home) = self.opts.home() else {
+                    return false;
+                };
+                let Some(domain) = launchd_domain() else {
+                    return false;
+                };
+                let target = format!("{domain}/{MACOS_LAUNCHD_LABEL}");
+                Command::new("launchctl")
+                    .args(["print", &target])
+                    .current_dir(home)
+                    .output()
+                    .map(|out| out.status.success())
+                    .unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn set_autostart(&self, enabled: bool) -> Result<bool, ProviderError> {
+        let cfg = self
+            .config_snapshot()
+            .ok_or_else(|| ProviderError::Config(String::from("监测端配置不可用")))?;
+        let binary = self.opts.binary();
+        let config_path = cfg
+            .config_path
+            .as_ref()
+            .ok_or_else(|| ProviderError::Config(String::from("monitor.json 路径不可用")))?;
+
+        match self.opts.goos().as_str() {
+            "windows" => {
+                if enabled {
+                    let task_run = format!(
+                        "\"{}\" monitor --config \"{}\"",
+                        binary, config_path.display()
+                    );
+                    let out = Command::new("schtasks")
+                        .args([
+                            "/Create",
+                            "/TN",
+                            "QingyaMonitor",
+                            "/TR",
+                            &task_run,
+                            "/SC",
+                            "ONLOGON",
+                            "/F",
+                        ])
+                        .output()
+                        .map_err(|e| ProviderError::Config(format!("创建 Windows 计划任务失败: {e}")))?;
+                    if !out.status.success() {
+                        return Err(ProviderError::Config(String::from(
+                            "创建 Windows 计划任务失败",
+                        )));
+                    }
+                } else {
+                    let _ = Command::new("schtasks")
+                        .args(["/Delete", "/TN", "QingyaMonitor", "/F"])
+                        .output();
+                }
+            }
+            "linux" => {
+                let home = self
+                    .opts
+                    .home()
+                    .ok_or_else(|| ProviderError::Config(String::from("用户目录不可用")))?;
+                let unit_dir = self.opts.xdg_config(&home).join("systemd/user");
+                let unit = unit_dir.join("qingya-monitor.service");
+                if enabled {
+                    fs::create_dir_all(&unit_dir).map_err(|source| ProviderError::Io {
+                        path: unit_dir.clone(),
+                        source,
+                    })?;
+                    let content = format!(
+                        "[Unit]\nDescription=轻芽 Qingya 监测端\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nEnvironment=QINGYA_SUPERVISED=1\nExecStart=\"{}\" monitor --config \"{}\"\nWorkingDirectory={}\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
+                        binary,
+                        config_path.display(),
+                        config_path.parent().unwrap_or_else(|| Path::new("." )).display()
+                    );
+                    fs::write(&unit, content).map_err(|source| ProviderError::Io {
+                        path: unit.clone(),
+                        source,
+                    })?;
+                    let reload = Command::new("systemctl")
+                        .args(["--user", "daemon-reload"])
+                        .status()
+                        .map_err(|e| ProviderError::Config(format!("刷新 systemd 配置失败: {e}")))?;
+                    if !reload.success() {
+                        return Err(ProviderError::Config(String::from("刷新 systemd 配置失败")));
+                    }
+                    let out = Command::new("systemctl")
+                        .args(["--user", "enable", "--now", "qingya-monitor.service"])
+                        .output()
+                        .map_err(|e| ProviderError::Config(format!("启用 systemd 服务失败: {e}")))?;
+                    if !out.status.success() {
+                        return Err(ProviderError::Config(String::from("启用 systemd 服务失败")));
+                    }
+                } else {
+                    let _ = Command::new("systemctl")
+                        .args(["--user", "disable", "--now", "qingya-monitor.service"])
+                        .output();
+                }
+            }
+            "darwin" | "macos" => {
+                let home = self
+                    .opts
+                    .home()
+                    .ok_or_else(|| ProviderError::Config(String::from("用户目录不可用")))?;
+                let domain = launchd_domain()
+                    .ok_or_else(|| ProviderError::Config(String::from("无法获取 macOS 用户会话")))?;
+                let launch_agents = home.join("Library/LaunchAgents");
+                let plist = launch_agents.join(format!("{MACOS_LAUNCHD_LABEL}.plist"));
+                let target = format!("{domain}/{MACOS_LAUNCHD_LABEL}");
+                let _ = Command::new("launchctl").args(["bootout", &target]).output();
+                if enabled {
+                    fs::create_dir_all(&launch_agents).map_err(|source| ProviderError::Io {
+                        path: launch_agents.clone(),
+                        source,
+                    })?;
+                    let working_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+                    let content = format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>monitor</string><string>--config</string><string>{}</string></array>\n<key>WorkingDirectory</key><string>{}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n</dict></plist>\n",
+                        MACOS_LAUNCHD_LABEL,
+                        xml_escape(&binary),
+                        xml_escape(&config_path.display().to_string()),
+                        xml_escape(&working_dir.display().to_string()),
+                    );
+                    fs::write(&plist, content).map_err(|source| ProviderError::Io {
+                        path: plist.clone(),
+                        source,
+                    })?;
+                    let out = Command::new("launchctl")
+                        .args(["bootstrap", &domain, &plist.display().to_string()])
+                        .output()
+                        .map_err(|e| ProviderError::Config(format!("加载 macOS 启动项失败: {e}")))?;
+                    if !out.status.success() {
+                        return Err(ProviderError::Config(String::from("加载 macOS 启动项失败")));
+                    }
+                    let out = Command::new("launchctl")
+                        .args(["enable", &target])
+                        .output()
+                        .map_err(|e| ProviderError::Config(format!("启用 macOS 启动项失败: {e}")))?;
+                    if !out.status.success() {
+                        return Err(ProviderError::Config(String::from("启用 macOS 启动项失败")));
+                    }
+                } else if plist.exists() {
+                    fs::remove_file(&plist).map_err(|source| ProviderError::Io {
+                        path: plist,
+                        source,
+                    })?;
+                }
+            }
+            _ => return Err(ProviderError::Config(String::from("当前平台不支持开机自启动"))),
+        }
+        Ok(self.autostart_enabled() == enabled)
     }
 }
 

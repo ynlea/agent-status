@@ -258,6 +258,7 @@ struct SyncStateInner {
     ag_meta_cache: HashMap<PathBuf, (SqliteFingerprint, HashMap<String, AntigravityConvMeta>)>,
     last_ctx_parse_ms: HashMap<String, TimestampMs>,
     line_buf: String,
+    rescan_range: Option<(TimestampMs, TimestampMs)>,
 }
 
 /// 双频事务性增量用量同步器（保证 HTTP 失败零丢数、空闲零写盘与服务端切换自动全量回填）。
@@ -298,6 +299,7 @@ impl UsageSyncer {
                 ag_meta_cache: HashMap::with_capacity(8),
                 last_ctx_parse_ms: HashMap::with_capacity(64),
                 line_buf: String::with_capacity(8192),
+                rescan_range: None,
             }),
         }
     }
@@ -327,11 +329,24 @@ impl UsageSyncer {
         }
     }
 
+    /// 请求一次临时日期范围重扫。该扫描从临时空游标开始，成功后不会推进正常增量游标。
+    pub fn request_rescan_range(&self, from_ms: TimestampMs, to_ms: TimestampMs) -> Result<(), ProviderError> {
+        if from_ms <= 0 || to_ms <= from_ms {
+            return Err(ProviderError::Config(String::from("重扫时间范围无效")));
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.rescan_range = Some((from_ms, to_ms));
+            inner.state.last_discover_unix = 0;
+        }
+        Ok(())
+    }
+
     /// 重置全部游标与累计基线并立即持久化（用于远程 `rescan_usage` 的 `reset_cursors` 指令）。
     pub fn reset_cursors(&self) -> Result<(), ProviderError> {
         let cfg = self.cfg.read().map(|g| g.clone()).unwrap_or_default();
         let state_path = cfg.effective_usage_state_file();
         if let Ok(mut inner) = self.inner.lock() {
+            inner.rescan_range = None;
             inner.state = UsageCursorState {
                 server_url: normalize_server_url(&cfg.server_url),
                 backfill_done: false,
@@ -370,7 +385,7 @@ impl UsageSyncer {
         let state_path = cfg.effective_usage_state_file();
 
         // 第一阶段：加锁执行目录发现并导出轻量 stat 探测清单，避免整表克隆 1700+ FileCursor。
-        let (probes, mut dirty, backfill_done, mut line_buf) = {
+        let (probes, mut dirty, backfill_done, range_scan, mut line_buf) = {
             let Ok(mut inner) = self.inner.lock() else {
                 return Ok(0);
             };
@@ -447,7 +462,13 @@ impl UsageSyncer {
             } else {
                 buf.clear();
             }
-            (list, local_dirty, inner.state.backfill_done, buf)
+            (
+                list,
+                local_dirty,
+                inner.state.backfill_done,
+                inner.rescan_range.take(),
+                buf,
+            )
         };
 
         // 第二阶段：无锁轻量 stat 预过滤，仅保留真正发生变更或上下文冷却已到期的文件。
@@ -455,6 +476,10 @@ impl UsageSyncer {
         for probe in probes {
             let path = Path::new(&probe.path_str);
             let supports_ctx = supports_context_breakdown_kind(&probe.kind);
+            if range_scan.is_some() {
+                candidates.push((probe.path_str, probe.kind, false));
+                continue;
+            }
             if is_sqlite_usage_kind(&probe.kind) {
                 let Some(st) = stat_with_wal(path) else {
                     continue;
@@ -571,7 +596,17 @@ impl UsageSyncer {
             let mut items: Vec<(String, String, FileCursor, bool)> =
                 Vec::with_capacity(candidates.len());
             for (p, k, allow_ctx) in candidates {
-                if let Some(cur) = inner.state.files.get(&p) {
+                if range_scan.is_some() {
+                    items.push((
+                        p,
+                        k.clone(),
+                        FileCursor {
+                            kind: k,
+                            ..FileCursor::default()
+                        },
+                        allow_ctx,
+                    ));
+                } else if let Some(cur) = inner.state.files.get(&p) {
                     items.push((p, k, cur.clone(), allow_ctx));
                 }
             }
@@ -688,6 +723,17 @@ impl UsageSyncer {
 
             match scan_res {
                 Ok(changed) => {
+                    if let Some((from_ms, to_ms)) = range_scan {
+                        file_batch.events.retain(|event| {
+                            event.occurred_at_ms >= from_ms && event.occurred_at_ms < to_ms
+                        });
+                        file_batch.timing_patches.retain(|patch| {
+                            patch.occurred_at_ms >= from_ms && patch.occurred_at_ms < to_ms
+                        });
+                        file_batch.context_snapshots.retain(|snapshot| {
+                            snapshot.updated_at_ms >= from_ms && snapshot.updated_at_ms < to_ms
+                        });
+                    }
                     if !changed
                         && file_batch.events.is_empty()
                         && file_batch.timing_patches.is_empty()
@@ -726,20 +772,20 @@ impl UsageSyncer {
                     batch_patches.extend(file_batch.timing_patches);
                     batch_ctx.extend(file_batch.context_snapshots);
 
-                    if cur != *orig_cur {
+                    if range_scan.is_none() && cur != *orig_cur {
                         pending.files.push((path_str.clone(), cur));
                     }
-                    if ctx_parsed {
+                    if range_scan.is_none() && ctx_parsed {
                         pending.ctx_parsed.push((path_str.clone(), now_ms));
                     }
-                    if kind == "hermes-db" {
+                    if range_scan.is_none() && kind == "hermes-db" {
                         for (k, v) in hermes_delta_map {
                             if base_hermes_totals.get(&k) != Some(&v) {
                                 pending.hermes_totals.insert(k, v);
                             }
                         }
                     }
-                    if matches!(kind.as_str(), "goose-db" | "zed-db" | "droid") {
+                    if range_scan.is_none() && matches!(kind.as_str(), "goose-db" | "zed-db" | "droid") {
                         for (k, v) in cum_delta_map {
                             if base_cum_totals.get(&k) != Some(&v) {
                                 pending.cumulative_totals.insert(k, v);
@@ -774,6 +820,9 @@ impl UsageSyncer {
                     }
                     Err(err) => {
                         let encoded_opt = self.inner.lock().ok().and_then(|mut inner| {
+                            if let Some(range) = range_scan {
+                                inner.rescan_range = Some(range);
+                            }
                             inner.state.backfill_done = false;
                             shrink_line_buf(&mut line_buf, MAX_RETAINED_LINE_BUF_BYTES);
                             inner.line_buf = std::mem::take(&mut line_buf);
@@ -808,6 +857,9 @@ impl UsageSyncer {
                 }
                 Err(err) => {
                     let encoded_opt = self.inner.lock().ok().and_then(|mut inner| {
+                        if let Some(range) = range_scan {
+                            inner.rescan_range = Some(range);
+                        }
                         inner.state.backfill_done = false;
                         shrink_line_buf(&mut line_buf, MAX_RETAINED_LINE_BUF_BYTES);
                         inner.line_buf = std::mem::take(&mut line_buf);

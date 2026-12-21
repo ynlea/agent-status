@@ -126,14 +126,21 @@ class DeviceMcpGatewayCard extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.qingya;
     final gw = machine.mcpGateway;
+    final String subtitle;
+    if (gw == null) {
+      subtitle = '监测端尚未上报网关状态';
+    } else if (gw.hasPortConflict) {
+      subtitle =
+          '端口冲突：${gw.listenAddr.isNotEmpty ? gw.listenAddr : '默认监听地址'} · 打开网关管理修改单机端口';
+    } else if (gw.listenAddr.isNotEmpty) {
+      subtitle = '${gw.listenAddr} · 配置 v${gw.configVersion}';
+    } else {
+      subtitle = mcpGatewayStateLabel(gw.state);
+    }
 
     return DashboardCard(
       title: 'MCP 本地网关',
-      subtitle: gw == null
-          ? '监测端尚未上报网关状态'
-          : (gw.listenAddr.isNotEmpty
-              ? '${gw.listenAddr} · 配置 v${gw.configVersion}'
-              : mcpGatewayStateLabel(gw.state)),
+      subtitle: subtitle,
       trailing: TextButton.icon(
         onPressed: () {
           final stack = QingyaDrawerStack.maybeOf(context);
@@ -150,7 +157,10 @@ class DeviceMcpGatewayCard extends ConsumerWidget {
           minimumSize: const Size(0, 30),
         ),
         icon: const Icon(Icons.hub_outlined, size: 15),
-        label: const Text('管理网关 ›', style: TextStyle(fontSize: 12)),
+        label: Text(
+          gw?.hasPortConflict == true ? '修改端口 ›' : '管理网关 ›',
+          style: const TextStyle(fontSize: 12),
+        ),
       ),
       child: gw == null
           ? Text(
@@ -162,6 +172,14 @@ class DeviceMcpGatewayCard extends ConsumerWidget {
               runSpacing: 8,
               children: [
                 McpGatewayStatePill(state: gw.state),
+                if (gw.hasPortConflict)
+                  McpTagPill(
+                    label: gw.lastError.isNotEmpty
+                        ? '端口冲突 · ${gw.lastError}'
+                        : '端口冲突 · 修改单机监听端口',
+                    color: c.confirm,
+                    background: c.confirmSoft,
+                  ),
                 McpTagPill(
                   label: '${gw.activeSessions} 活跃会话',
                   color: gw.activeSessions > 0 ? c.primary : c.textSecondary,

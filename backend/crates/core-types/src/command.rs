@@ -110,6 +110,14 @@ pub struct CommandPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_disabled_agents: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_interval_sec: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_interval_sec: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_discover_sec: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_wsl_mode: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub usage_dirs: BTreeMap<String, String>,
@@ -117,6 +125,12 @@ pub struct CommandPayload {
     pub clear_usage_dirs: bool,
     #[serde(default)]
     pub reset_cursors: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescan_from_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescan_to_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autostart_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_disabled_agents: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -337,6 +351,13 @@ pub struct MonitorUsageConfigSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
     pub usage_enabled: bool,
+    pub report_interval_sec: u32,
+    pub usage_interval_sec: u32,
+    pub usage_discover_sec: u32,
+    pub quota_enabled: bool,
+    pub quota_interval_sec: u32,
+    pub command_poll_sec: u32,
+    pub autostart_enabled: bool,
     pub usage_disabled_agents: Vec<String>,
     pub usage_wsl_mode: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

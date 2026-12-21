@@ -670,6 +670,13 @@ impl MonitorConfig {
                 .as_ref()
                 .map(|p| p.display().to_string()),
             usage_enabled: self.usage_scan_enabled(),
+            report_interval_sec: self.effective_report_interval_sec(),
+            usage_interval_sec: self.effective_usage_interval_sec(),
+            usage_discover_sec: self.effective_usage_discover_sec(),
+            quota_enabled: self.quota_sync_enabled(),
+            quota_interval_sec: self.effective_quota_interval_sec(),
+            command_poll_sec: self.effective_command_poll_sec(),
+            autostart_enabled: false,
             usage_disabled_agents: disabled,
             usage_wsl_mode: String::from(self.effective_wsl_mode()),
             usage_dirs: self.usage_dirs.clone(),
@@ -679,10 +686,32 @@ impl MonitorConfig {
     pub fn apply_usage_update(
         &mut self,
         disabled: Option<&[String]>,
+        usage_enabled: Option<bool>,
+        report_interval_sec: Option<u32>,
+        usage_interval_sec: Option<u32>,
+        usage_discover_sec: Option<u32>,
         wsl_mode: Option<&str>,
         dirs: Option<&BTreeMap<String, String>>,
         clear_dirs: bool,
     ) -> MonitorUsageConfigSnapshot {
+        if let Some(enabled) = usage_enabled {
+            self.usage_enabled = Some(enabled);
+        }
+        if let Some(sec) = report_interval_sec {
+            if sec > 0 {
+                self.report_interval_sec = sec.max(5);
+            }
+        }
+        if let Some(sec) = usage_interval_sec {
+            if sec > 0 {
+                self.usage_interval_sec = sec.max(30);
+            }
+        }
+        if let Some(sec) = usage_discover_sec {
+            if sec > 0 {
+                self.usage_discover_sec = sec.max(30);
+            }
+        }
         if let Some(items) = disabled {
             let mut clean: Vec<String> = items
                 .iter()
@@ -834,6 +863,38 @@ impl MonitorConfig {
         };
 
         // 用量配置字段
+        match self.usage_enabled {
+            Some(enabled) => {
+                root.insert(String::from("usage_enabled"), Value::Bool(enabled));
+            }
+            None => {
+                root.remove("usage_enabled");
+            }
+        }
+        if self.report_interval_sec > 0 && self.report_interval_sec != 60 {
+            root.insert(
+                String::from("report_interval_sec"),
+                Value::from(self.report_interval_sec),
+            );
+        } else {
+            root.remove("report_interval_sec");
+        }
+        if self.usage_interval_sec > 0 && self.usage_interval_sec != 30 {
+            root.insert(
+                String::from("usage_interval_sec"),
+                Value::from(self.usage_interval_sec),
+            );
+        } else {
+            root.remove("usage_interval_sec");
+        }
+        if self.usage_discover_sec > 0 && self.usage_discover_sec != 600 {
+            root.insert(
+                String::from("usage_discover_sec"),
+                Value::from(self.usage_discover_sec),
+            );
+        } else {
+            root.remove("usage_discover_sec");
+        }
         if self.usage_disabled_agents.is_empty() {
             root.remove("usage_disabled_agents");
         } else {
@@ -1583,7 +1644,7 @@ mod tests {
         assert!(!cfg.status_agent_disabled("claude"));
         assert_eq!(cfg.effective_quota_interval_sec(), 900);
 
-        cfg.apply_usage_update(None, Some("wsl-only"), None, false);
+        cfg.apply_usage_update(None, None, None, None, None, Some("wsl-only"), None, false);
         assert_eq!(cfg.effective_wsl_mode(), WSL_MODE_WSL_ONLY);
         cfg.persist_mutable_fields()?;
 
