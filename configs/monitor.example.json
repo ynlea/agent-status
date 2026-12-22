@@ -9,6 +9,7 @@
   "codex_sessions_dir": "",
   "state_file": "",
   "command_poll_sec": 5,
+  "mcp_enabled": true,
   "usage_dirs": {},
   "usage_disabled_agents": [],
   "usage_wsl_mode": "both",

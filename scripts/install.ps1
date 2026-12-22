@@ -599,6 +599,7 @@ function Write-MonitorJson([string]$Url, [string]$KeyValue) {
         report_interval_sec  = 60
         codex_file_watch     = $true
         codex_sessions_dir   = ''
+        mcp_enabled          = $true
     }
     Write-Utf8NoBom $path ($obj | ConvertTo-Json)
     Write-PathLine '写入' $path

@@ -311,7 +311,8 @@ impl MonitorConfig {
     }
 
     pub fn mcp_enabled(&self) -> bool {
-        self.mcp_enabled.unwrap_or(false)
+        // 服务端 MCP 网关默认开启；只有显式写入 false 时才关闭本机网关。
+        self.mcp_enabled.unwrap_or(true)
     }
 
     pub fn skills_enabled(&self) -> bool {
@@ -1651,5 +1652,17 @@ mod tests {
         let reloaded = MonitorConfig::load(&cfg_path)?;
         assert_eq!(reloaded.effective_wsl_mode(), WSL_MODE_WSL_ONLY);
         Ok(())
+    }
+
+    #[test]
+    fn mcp_gateway_defaults_to_enabled_but_honors_explicit_disable() {
+        let cfg = MonitorConfig::default();
+        assert!(cfg.mcp_enabled());
+
+        let disabled = MonitorConfig {
+            mcp_enabled: Some(false),
+            ..MonitorConfig::default()
+        };
+        assert!(!disabled.mcp_enabled());
     }
 }

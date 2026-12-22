@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use core_types::common::{now_timestamp_ms, API_V2_PREFIX};
 use core_types::local::DEFAULT_LOCAL_DB_FILENAME;
+use core_types::mcp::{McpGatewayState, McpMachineSummary, MCP_DEFAULT_SERVER_KEY};
 use core_types::session::{ExchangePairingTokenRequest, ExchangePairingTokenResponse};
 use mcp_gateway::server::{AgentSessionProvider, GatewayRuntimeOptions, McpGatewayRuntime};
 use mcp_gateway::session_linker::AgentSessionCandidate;
@@ -172,9 +173,8 @@ async fn build_and_start_wired_daemon(
                     }
                 }
                 if rt.effective_config().enabled {
-                    let host = snap.effective_mcp_listen_host();
-                    let port = snap.effective_mcp_port();
-                    let bind_str = format!("{host}:{port}");
+                    // 远程单机配置是网关监听地址的权威来源；本地字段只作为没有远程缓存时的默认值。
+                    let bind_str = rt.effective_config().listen_addr.clone();
                     if let Ok(addr) = bind_str.parse::<SocketAddr>() {
                         match rt.start_listener(addr).await {
                             Ok(bound) => {
@@ -213,9 +213,41 @@ async fn build_and_start_wired_daemon(
         mcp_data_dir.clone(),
     ));
 
-    let mcp_summary_provider: Option<McpSummaryProvider> = mcp_runtime.clone().map(|rt| {
-        Arc::new(move || Some(rt.machine_summary())) as McpSummaryProvider
-    });
+    let mcp_summary_provider: Option<McpSummaryProvider> = if let Some(rt) = mcp_runtime.clone() {
+        Some(Arc::new(move || Some(rt.machine_summary())) as McpSummaryProvider)
+    } else if !snap.mcp_enabled() {
+        let listen_addr = format!(
+            "{}:{}",
+            snap.effective_mcp_listen_host(),
+            snap.effective_mcp_port()
+        );
+        Some(Arc::new(move || {
+            Some(McpMachineSummary {
+                enabled: false,
+                state: McpGatewayState::Disabled,
+                listen_addr: Some(listen_addr.clone()),
+                endpoint_url: Some(format!("http://{listen_addr}/mcp")),
+                server_key: Some(String::from(MCP_DEFAULT_SERVER_KEY)),
+                config_version: 0,
+                config_hash: None,
+                pending_sync_sessions: 0,
+                active_sessions: 0,
+                in_flight_calls: 0,
+                upstream_count: 0,
+                running_upstreams: 0,
+                sleeping_upstreams: 0,
+                failed_upstreams: 0,
+                total_tools: 0,
+                exposed_tools: 0,
+                estimated_tokens: 0,
+                total_memory_bytes: 0,
+                last_error: None,
+                updated_at_ms: now_timestamp_ms(),
+            })
+        }) as McpSummaryProvider)
+    } else {
+        None
+    };
 
     let pre_restart_hook: Option<PreRestartHook> = mcp_runtime.clone().map(|rt| {
         Arc::new(move || {

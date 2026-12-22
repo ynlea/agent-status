@@ -703,7 +703,8 @@ write_monitor_json() {
   "platform": "${platform}",
   "report_interval_sec": 60,
   "codex_file_watch": true,
-  "codex_sessions_dir": ""
+  "codex_sessions_dir": "",
+  "mcp_enabled": true
 }
 EOF
   chmod 600 "$path"

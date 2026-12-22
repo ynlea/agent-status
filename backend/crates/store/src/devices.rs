@@ -416,6 +416,19 @@ pub(crate) fn upsert_mcp_machine_summary_tx(
            updated_at_ms = excluded.updated_at_ms",
         params![machine_id, raw, now_ms],
     )?;
+    if !copy.enabled {
+        conn.execute(
+            "INSERT INTO mcp_machine_details(
+               machine_id, upstreams_json, sessions_json, clients_json, updated_at_ms
+             ) VALUES(?1, '[]', '[]', '[]', ?2)
+             ON CONFLICT(machine_id) DO UPDATE SET
+               upstreams_json = '[]',
+               sessions_json = '[]',
+               clients_json = '[]',
+               updated_at_ms = excluded.updated_at_ms",
+            params![machine_id, now_ms],
+        )?;
+    }
     Ok(())
 }
 
