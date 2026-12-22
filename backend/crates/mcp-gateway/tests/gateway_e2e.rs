@@ -5,7 +5,8 @@ use std::sync::Arc;
 use core_types::mcp::{
     McpAgentVisibilityRules, McpCallStatus, McpCatalogToolItem, McpConfigSyncEnvelope,
     McpDeviceOverride, McpEntryToken, McpGatewaySettings, McpLiveCallPhase, McpProject,
-    McpShareScope, McpSleepPolicy, McpToolFilterRules, McpTransport, McpUpstreamTemplate,
+    McpGatewayState, McpShareScope, McpSleepPolicy, McpToolFilterRules, McpTransport,
+    McpUpstreamTemplate,
     MCP_META_TOOL_CALL_TOOL, MCP_META_TOOL_USE_PROJECT,
 };
 use mcp_gateway::effective::{EffectiveConfig, ResolvedUpstream};
@@ -130,6 +131,26 @@ fn make_upstream(id: &str, scope: &str, enabled: bool) -> McpUpstreamTemplate {
         managed: None,
         updated_at_ms: None,
     }
+}
+
+#[tokio::test]
+async fn starting_same_listener_is_idempotent() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let opts = GatewayRuntimeOptions::new("dev-box", dir.path().to_path_buf());
+    let gw = McpGatewayRuntime::new(opts)?;
+
+    let addr = gw.start_listener("127.0.0.1:0".parse()?).await?;
+    let same_addr = gw.start_listener(addr).await?;
+
+    assert_eq!(same_addr, addr);
+    assert_eq!(gw.machine_summary().state, McpGatewayState::Running);
+
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let health = http.get(format!("http://{addr}/health")).send().await?;
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+
+    gw.shutdown().await?;
+    Ok(())
 }
 
 #[tokio::test]

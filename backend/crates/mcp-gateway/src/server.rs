@@ -1052,6 +1052,40 @@ impl McpGatewayRuntime {
         if !is_loopback_ip(bind_addr.ip()) {
             return Err(McpGatewayError::NonLoopbackAddress(bind_addr.to_string()));
         }
+
+        // 配置同步可能重复推送相同的监听地址。复用现有监听器，避免把自己
+        // 误判为端口占用并将健康状态写成 `port_conflict`。
+        let mut listener_guard = self.listener.lock().await;
+        let current_addr = self.bound_addr.read().ok().and_then(|g| *g);
+        if current_addr == Some(bind_addr) && listener_guard.is_some() {
+            if let Ok(mut sg) = self.state.write() {
+                *sg = McpGatewayState::Running;
+            }
+            if let Ok(mut eg) = self.last_error.write() {
+                *eg = None;
+            }
+            return Ok(bind_addr);
+        }
+
+        // 切换监听地址时先释放旧监听器，再绑定新地址。先绑定再释放会在
+        // 热更新同端口时触发本进程自己的 `AddrInUse`。
+        if let Some(mut prev) = listener_guard.take() {
+            if let Some(tx) = prev.shutdown_tx.take() {
+                if let Err(_dropped) = tx.send(()) {
+                    // 监听任务已先退出
+                }
+            }
+            if let Some(h) = prev.join_handle.take() {
+                h.abort();
+                if let Err(_join_err) = h.await {
+                    // 监听任务已退出，或已被取消
+                }
+            }
+        }
+        if let Ok(mut bg) = self.bound_addr.write() {
+            *bg = None;
+        }
+
         let listener = match TcpListener::bind(bind_addr).await {
             Ok(l) => l,
             Err(err) => {
@@ -1095,22 +1129,11 @@ impl McpGatewayRuntime {
             *eg = None;
         }
 
-        let mut lg = self.listener.lock().await;
-        if let Some(mut prev) = lg.take() {
-            if let Some(tx) = prev.shutdown_tx.take() {
-                if let Err(_dropped) = tx.send(()) {
-                    // 旧监听任务已退出
-                }
-            }
-            if let Some(h) = prev.join_handle.take() {
-                h.abort();
-            }
-        }
-        *lg = Some(ListenerHandle {
+        *listener_guard = Some(ListenerHandle {
             shutdown_tx: Some(shutdown_tx),
             join_handle: Some(join_handle),
         });
-        drop(lg);
+        drop(listener_guard);
         self.ensure_reaper_started().await;
         Ok(local_addr)
     }
