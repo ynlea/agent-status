@@ -15,7 +15,7 @@ use crate::context_estimate::{
 use crate::usage_common::{
     collect_files_recursive, file_mtime_ms, first_i64, first_non_empty, first_str,
     normalize_disjoint_output, open_maybe_zstd, parse_time_field_ms, read_jsonl_incremental,
-    DEFAULT_ZSTD_MAX_BYTES,
+    DEFAULT_ZSTD_STREAM_MAX_BYTES,
 };
 use crate::ProviderError;
 
@@ -63,13 +63,13 @@ pub fn collect_kimi_usage_files(roots: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// 解析 DeepSeek Harness 日志（透明兼容 Zstd 压缩与明文 JSONL）。
+/// 解析 DeepSeek Harness 日志（透明兼容多帧 Zstd 压缩与明文 JSONL）。
 /// 按 `seedLength` 跳过分支继承的父会话前缀，按 `(turn, step)` 覆盖中间结算并保留重试后尝试。
 pub fn parse_dsh_usage_file(
     path: &Path,
     line_buf: &mut String,
 ) -> Result<Vec<UsageEvent>, ProviderError> {
-    let mut reader = open_maybe_zstd(path, DEFAULT_ZSTD_MAX_BYTES)?;
+    let mut reader = open_maybe_zstd(path, DEFAULT_ZSTD_STREAM_MAX_BYTES)?;
 
     let mut sid = path
         .parent()
@@ -78,6 +78,8 @@ pub fn parse_dsh_usage_file(
         .filter(|s| !s.is_empty() && *s != ".")
         .unwrap_or("unknown")
         .to_owned();
+    let mut parent_sid: Option<String> = None;
+    let mut session_title: Option<String> = None;
     let mut cwd = String::new();
     let mut seed_length: i64 = 0;
     let mut fallback_model = String::new();
@@ -116,6 +118,11 @@ pub fn parse_dsh_usage_file(
                 if let Some(s) = first_str(&rec, &["id"]) {
                     sid = s;
                 }
+                if let Some(p) = dsh_parent_session_id(&rec) {
+                    if p != sid {
+                        parent_sid = Some(p);
+                    }
+                }
                 if let Some(c) = first_str(&rec, &["cwd"]) {
                     cwd = c;
                 }
@@ -123,6 +130,11 @@ pub fn parse_dsh_usage_file(
                     if sl > 0 {
                         seed_length = sl;
                     }
+                }
+            }
+            "session/title" => {
+                if let Some(t) = data.and_then(|d| first_str(d, &["title"])) {
+                    session_title = Some(t);
                 }
             }
             "request/header" => {
@@ -271,8 +283,8 @@ pub fn parse_dsh_usage_file(
                     model: Some(model),
                     response_model: None,
                     session_id: (!sid.is_empty()).then(|| sid.clone()),
-                    parent_session_id: None,
-                    session_title: None,
+                    parent_session_id: parent_sid.clone(),
+                    session_title: session_title.clone(),
                     cwd: (!cwd.is_empty()).then(|| cwd.clone()),
                     occurred_at_ms: ts_ms,
                     input_tokens: in_tok,
@@ -317,7 +329,27 @@ pub fn parse_dsh_usage_file(
         }
     }
 
+    if let Some(ref title) = session_title {
+        for ev in &mut events {
+            if ev.session_title.is_none() {
+                ev.session_title = Some(title.clone());
+            }
+        }
+    }
+
     Ok(events)
+}
+
+pub(crate) fn dsh_parent_session_id(rec: &Map<String, Value>) -> Option<String> {
+    if let Some(s) = first_str(
+        rec,
+        &["parentSession", "parentSessionId", "parent_session_id"],
+    ) {
+        return Some(s);
+    }
+    rec.get("parentSession")
+        .and_then(Value::as_object)
+        .and_then(|obj| first_str(obj, &["id", "sessionId", "session_id"]))
 }
 
 fn dsh_first_stream_time_ms(data: &Map<String, Value>) -> i64 {
@@ -385,7 +417,7 @@ fn dsh_served_model(source: Option<&Map<String, Value>>) -> String {
         .and_then(Value::as_object)
         .and_then(|rs| rs.get("response"))
         .and_then(Value::as_object)
-        .and_then(|resp| first_str(resp, &["responseModel"]))
+        .and_then(|resp| first_str(resp, &["responseModel", "model"]))
     {
         return m;
     }
@@ -438,7 +470,7 @@ pub fn parse_dsh_context_breakdown(
     if meta.is_dir() || meta.len() == 0 || meta.len() > MAX_CONTEXT_SCAN_BYTES {
         return Ok(None);
     }
-    let max_bytes = usize::try_from(MAX_CONTEXT_SCAN_BYTES).unwrap_or(64 * 1024 * 1024);
+    let max_bytes = DEFAULT_ZSTD_STREAM_MAX_BYTES;
     let mut reader = open_maybe_zstd(path, max_bytes)?;
 
     let mut sid = path
@@ -1350,41 +1382,60 @@ fn update_kimi_anchor(tu: &Map<String, Value>, anchor: &mut i64) {
 mod tests {
     use std::fs;
 
-    use crate::usage_common::ZSTD_MAGIC;
+    use crate::usage_common::wrap_zstd_raw_frame;
 
     use super::{
         collect_dsh_usage_files, collect_kimi_usage_files, parse_dsh_context_breakdown,
         parse_dsh_usage_file, parse_kimi_context_breakdown, parse_kimi_usage_file,
     };
 
-    /// 生成标准 RFC 8878 无压缩 Raw-Block Zstd 帧，供纯静态 Rust 单测覆盖 Zstd 流解析路径。
-    fn wrap_zstd_raw_frame(data: &[u8]) -> Vec<u8> {
-        const MAX_BLOCK: usize = 128 * 1024;
-        let mut out = Vec::with_capacity(data.len() + 16);
-        out.extend_from_slice(&ZSTD_MAGIC);
-        // FHD = 0xA0: Single_Segment_Flag=1, FCS_Field_Size=4 bytes
-        out.push(0xA0);
-        let len_u32 = u32::try_from(data.len()).unwrap_or(0);
-        out.extend_from_slice(&len_u32.to_le_bytes());
+    #[test]
+    fn dsh_multiframe_v4_zstd_parses_all_frames_title_and_survives_torn_tail(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let sess_dir = dir.path().join("session-v4-multi");
+        fs::create_dir_all(&sess_dir)?;
 
-        if data.is_empty() {
-            out.extend_from_slice(&[1, 0, 0]);
-            return out;
-        }
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let end = (offset + MAX_BLOCK).min(data.len());
-            let chunk = data.get(offset..end).unwrap_or(&[]);
-            let is_last = u32::from(end == data.len());
-            let block_len = u32::try_from(chunk.len()).unwrap_or(0);
-            let hdr = is_last | (block_len << 3);
-            out.push((hdr & 0xFF) as u8);
-            out.push(((hdr >> 8) & 0xFF) as u8);
-            out.push(((hdr >> 16) & 0xFF) as u8);
-            out.extend_from_slice(chunk);
-            offset = end;
-        }
-        out
+        // 模拟真实 DeepSeek Harness v4：第 0 帧仅含 session 头，后续帧逐批追加并带半截尾帧。
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&wrap_zstd_raw_frame(
+            b"{\"type\":\"session\",\"version\":4,\"id\":\"sess-v4-1\",\"cwd\":\"D:\\\\work\\\\demo\",\"parentSession\":{\"id\":\"sess-root\"}}\n",
+        ));
+        payload.extend_from_slice(&wrap_zstd_raw_frame(concat!(
+            "{\"type\":\"request/header\",\"seq\":1,\"time\":1798003860181,\"data\":{\"header\":{\"config\":{\"model\":\"deepseek/deepseek-v4.1-flash-1214\"}}}}\n",
+            "{\"type\":\"session/title\",\"seq\":2,\"time\":1798003860199,\"data\":{\"title\":\"逆向分析任务\"}}\n",
+            "{\"type\":\"step/start\",\"seq\":3,\"time\":1798003860200,\"data\":{\"turn\":1,\"step\":1}}\n"
+        ).as_bytes()));
+        payload.extend_from_slice(&wrap_zstd_raw_frame(
+            b"{\"type\":\"assistant/message\",\"seq\":4,\"time\":1798003865200,\"data\":{\"turn\":1,\"step\":1,\"message\":{\"id\":\"m-1\",\"source\":{\"provider\":\"vercel\",\"model\":\"deepseek/deepseek-v4.1-flash-1214\",\"replayState\":{\"response\":{\"model\":\"deepseek/deepseek-v4.1-flash-1214\"}}}},\"usage\":{\"inputTokens\":37374,\"outputTokens\":438,\"reasoningTokens\":100}}}\n",
+        ));
+        payload.extend_from_slice(&wrap_zstd_raw_frame(
+            b"{\"type\":\"assistant/message\",\"seq\":5,\"time\":1798003870200,\"data\":{\"turn\":1,\"step\":2,\"message\":{\"id\":\"m-2\",\"source\":{\"model\":\"deepseek/deepseek-v4.1-flash-1214\"}},\"usage\":{\"inputTokens\":1200,\"outputTokens\":80}}}\n",
+        ));
+        // 追加半截未写完的 Zstd 帧，验证已提交帧的数据不会被丢弃。
+        payload.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x04]);
+
+        let zstd_path = sess_dir.join("session.v4.jsonl.zstd");
+        fs::write(&zstd_path, &payload)?;
+
+        let mut buf = String::new();
+        let evs = parse_dsh_usage_file(&zstd_path, &mut buf)?;
+        assert_eq!(evs.len(), 2);
+        let ev0 = evs.first().ok_or("missing ev0")?;
+        assert_eq!(ev0.session_id.as_deref(), Some("sess-v4-1"));
+        assert_eq!(ev0.parent_session_id.as_deref(), Some("sess-root"));
+        assert_eq!(ev0.session_title.as_deref(), Some("逆向分析任务"));
+        assert_eq!(ev0.model.as_deref(), Some("deepseek/deepseek-v4.1-flash-1214"));
+        assert_eq!(ev0.input_tokens, 37374);
+        assert_eq!(ev0.output_tokens, 338);
+        assert_eq!(ev0.reasoning_tokens, 100);
+        assert_eq!(ev0.duration_ms, 5000);
+        assert!(ev0.is_turn_start);
+
+        let ev1 = evs.get(1).ok_or("missing ev1")?;
+        assert_eq!(ev1.input_tokens, 1200);
+        assert_eq!(ev1.output_tokens, 80);
+        Ok(())
     }
 
     #[test]

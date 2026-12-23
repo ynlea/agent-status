@@ -128,20 +128,9 @@ Windows 常驻：进程 + 可选「登录时」计划任务（`AgentStatusServer
 
 跳过初始化：`--no-init-agents` / `-NoInitAgents`。
 
-### DeepSeek Harness（dsh，手动挂载）
+### DeepSeek Harness（dsh，自动只读结构化日志）
 
-监测端不自动写 dsh 配置。dsh 用 `@deepseek-ai/dsh-hooks-claude-code` 桥接 Claude Code 命令钩子，把它的 `configPath` 指向
-`configs/dsh-hooks.example.json`（把命令里的 `/path/to/` 改成实际路径）即可上报会话状态：
-
-```yaml
-- name: '@deepseek-ai/dsh-hooks-claude-code'
-  config:
-    configPath: /path/to/configs/dsh-hooks.json
-```
-
-限制：dsh 只触发 `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` /
-`SubagentStart` / `SubagentStop`；`transcript_path` 恒为空，因此钩子通道不会携带完整助手文本（但监测端的被动用量扫描会自动解析 `~/.dsh/sessions/**/session*.jsonl[.zstd]` 上报 Token 用量与项目目录）；
-钩子同步执行（dsh 忽略 `async`），每个事件会给对应工具调用增加一次本地 HTTP 上报的耗时。
+监测端默认通过只读监听 `~/.dsh/sessions/**/session*.jsonl[.zstd]`（含 `DSH_HOME` 覆写目录及 Windows 桌面端默认目录）自动完成会话状态监测与用量采集，无需写入 `~/.dsh/settings.json` 或手动挂载插件。日志内自带轮次启停、等待审批、会话标题、子会话与多帧压缩用量记录，跨 Windows / Linux / macOS 与桌面端 / CLI 开箱即用。
 
 ### 多代理本地 Token 用量统计（自动探测，不依赖任务通知）
 

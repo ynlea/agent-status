@@ -1,7 +1,8 @@
 //! 结构化日志状态采集器（Cline / Roo / Kilo `ui_messages.json`）与全渠道被动文件/SQLite WAL 推断状态扫描器。
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use core_types::common::{
@@ -9,29 +10,60 @@ use core_types::common::{
 };
 use core_types::session::{Session, SessionState, StateConfidence};
 use foldhash::{HashMap, HashMapExt};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use crate::agents::dsh_kimi::dsh_parent_session_id;
 use crate::liveness::{enforce_inferred_semantics, SESSION_IDLE_DROP_TTL_MS};
 use crate::summary::{choose_preferred_session_title, clean_session_title_candidate};
 use crate::usage_common::{
-    file_mtime_ms, file_mtime_ns, first_str, open_readonly_sqlite, parse_flexible_timestamp_ms,
-    parse_time_field_ms, probe_sqlite_fingerprint, sqlite_column_exists, sqlite_table_exists,
-    stat_with_wal, unix_smart_time_ms, SqliteFingerprint,
+    file_mtime_ms, file_mtime_ns, first_i64, first_str, is_zstd_magic, open_readonly_sqlite,
+    parse_flexible_timestamp_ms, parse_time_field_ms, probe_sqlite_fingerprint,
+    read_jsonl_incremental, sqlite_column_exists, sqlite_table_exists, stat_with_wal,
+    unix_smart_time_ms, MultiFrameZstdReader, SqliteFingerprint, DEFAULT_ZSTD_STREAM_MAX_BYTES,
 };
 use crate::{ProviderError, StateProvider};
 
 const CLINE_WORKING_TTL_MS: i64 = 5 * 60 * 1_000;
 const CLINE_CONFIRM_TTL_MS: i64 = 30 * 60 * 1_000;
 const CLINE_DONE_TTL_MS: i64 = 10 * 60 * 1_000;
+const DSH_WORKING_TTL_MS: i64 = 10 * 60 * 1_000;
 const PASSIVE_WORKING_TTL_MS: i64 = 2 * 60 * 1_000;
 const PI_PASSIVE_REVIVE_MS: i64 = 45 * 1_000;
 const MAX_STATE_CACHE_ENTRIES: usize = 512;
+
+/// DeepSeek Harness 单文件增量状态游标（按完整 Zstd 帧或 JSONL 行偏移续读）。
+#[derive(Debug, Clone)]
+struct DshStateCursor {
+    file_size: u64,
+    mtime_ns: i64,
+    committed_offset: u64,
+    is_zstd: bool,
+    state: DshParsedState,
+}
+
+#[derive(Debug, Clone)]
+struct DshParsedState {
+    session_id: String,
+    parent_session_id: Option<String>,
+    cwd: Option<String>,
+    title: String,
+    last_prompt: String,
+    last_assistant: String,
+    started_at_ms: Option<TimestampMs>,
+    last_ts_ms: TimestampMs,
+    state: SessionState,
+    attention_reason: Option<String>,
+    pending_approvals: BTreeMap<String, String>,
+    seed_length: i64,
+    has_session_header: bool,
+}
 
 /// 文件/SQLite 慢速状态扫描指纹缓存（上限 512 项，防止低频扫描重复读取未变文件）。
 #[derive(Debug, Default)]
 pub struct StateScanCache {
     file_sessions: HashMap<PathBuf, ((u64, i64), Option<Session>)>,
     sqlite_sessions: HashMap<PathBuf, (SqliteFingerprint, Vec<Session>)>,
+    dsh_sessions: HashMap<PathBuf, DshStateCursor>,
 }
 
 impl StateScanCache {
@@ -39,7 +71,26 @@ impl StateScanCache {
         Self {
             file_sessions: HashMap::with_capacity(64),
             sqlite_sessions: HashMap::with_capacity(16),
+            dsh_sessions: HashMap::with_capacity(32),
         }
+    }
+
+    fn insert_dsh(&mut self, path: PathBuf, cursor: DshStateCursor) {
+        if self.dsh_sessions.len() >= MAX_STATE_CACHE_ENTRIES
+            && !self.dsh_sessions.contains_key(&path)
+        {
+            let drop_count = (self.dsh_sessions.len() / 4).max(1);
+            let mut entries: Vec<(i64, PathBuf)> = self
+                .dsh_sessions
+                .iter()
+                .map(|(p, c)| (c.mtime_ns, p.clone()))
+                .collect();
+            entries.sort_by_key(|(mtime_ns, _)| *mtime_ns);
+            for (_, old_path) in entries.into_iter().take(drop_count) {
+                self.dsh_sessions.remove(&old_path);
+            }
+        }
+        self.dsh_sessions.insert(path, cursor);
     }
 
     fn insert_file(&mut self, path: PathBuf, sig: (u64, i64), sess: Option<Session>) {
@@ -342,6 +393,437 @@ fn read_cline_task_metadata_cwd(ui_path: &Path) -> Option<String> {
     let val: Value = serde_json::from_slice(&raw).ok()?;
     let obj = val.as_object()?;
     first_str(obj, &["cwd", "workspace", "workspacePath"])
+}
+
+/// 判断文件名是否为 DeepSeek Harness 会话日志文件（明文或 Zstd 压缩）。
+pub fn is_dsh_session_file_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with("session")
+        && (low.ends_with(".jsonl")
+            || low.ends_with(".jsonl.zstd")
+            || low.ends_with(".jsonl.zst"))
+}
+
+/// 扫描 DeepSeek Harness 结构化日志（支持多帧 Zstd 增量帧尾扫与明文 JSONL），产出精确 4 态会话。
+pub fn scan_dsh_structured_states(
+    roots: &[PathBuf],
+    machine_id: &str,
+    now_ms: TimestampMs,
+    cache: &mut StateScanCache,
+) -> Vec<Session> {
+    let mut files = Vec::new();
+    for root in roots {
+        collect_recent_files(root, now_ms, 64, &mut files, |p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_dsh_session_file_name)
+        });
+    }
+
+    let mut out = Vec::new();
+    let mut line_buf = String::new();
+    for path in files {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let mod_ms = file_mtime_ms(&meta);
+        if now_ms.saturating_sub(mod_ms) > SESSION_IDLE_DROP_TTL_MS {
+            continue;
+        }
+        let file_size = meta.len();
+        let mtime_ns = file_mtime_ns(&meta);
+
+        let cached_unchanged = cache
+            .dsh_sessions
+            .get(&path)
+            .is_some_and(|c| c.file_size == file_size && c.mtime_ns == mtime_ns);
+        if !cached_unchanged {
+            let prev = cache.dsh_sessions.get(&path).cloned();
+            if let Some(updated) =
+                refresh_dsh_state_cursor(&path, file_size, mtime_ns, mod_ms, prev, &mut line_buf)
+            {
+                cache.insert_dsh(path.clone(), updated);
+            }
+        }
+
+        if let Some(cur) = cache.dsh_sessions.get(&path) {
+            if let Some(mut sess) = cur.state.to_session(machine_id, mod_ms) {
+                apply_dsh_ttl(&mut sess, now_ms);
+                if now_ms.saturating_sub(sess.updated_at_ms) <= SESSION_IDLE_DROP_TTL_MS {
+                    out.push(sess);
+                }
+            }
+        }
+    }
+    out
+}
+
+impl DshParsedState {
+    fn new(path: &Path, mod_ms: TimestampMs) -> Self {
+        let sid = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && *s != ".")
+            .unwrap_or("dsh")
+            .to_owned();
+        Self {
+            session_id: sid,
+            parent_session_id: None,
+            cwd: None,
+            title: String::new(),
+            last_prompt: String::new(),
+            last_assistant: String::new(),
+            started_at_ms: None,
+            last_ts_ms: mod_ms,
+            state: SessionState::Idle,
+            attention_reason: None,
+            pending_approvals: BTreeMap::new(),
+            seed_length: 0,
+            has_session_header: false,
+        }
+    }
+
+    fn apply_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            return;
+        }
+        let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(trimmed) else {
+            return;
+        };
+        self.apply_event(&rec);
+    }
+
+    fn apply_event(&mut self, rec: &Map<String, Value>) {
+        let ev_type = rec.get("type").and_then(Value::as_str).unwrap_or("").trim();
+        let data = rec.get("data").and_then(Value::as_object);
+
+        match ev_type {
+            "session" => {
+                if let Some(id) = first_str(rec, &["id"]) {
+                    self.session_id = id;
+                }
+                if let Some(parent) = dsh_parent_session_id(rec) {
+                    if parent != self.session_id {
+                        self.parent_session_id = Some(parent);
+                    }
+                }
+                if let Some(cwd) = first_str(rec, &["cwd"]) {
+                    self.cwd = Some(cwd);
+                }
+                if let Some(created) = first_i64(rec, &["createdAt", "time"]).filter(|&t| t > 0) {
+                    self.started_at_ms = Some(created);
+                    if self.last_ts_ms == 0 {
+                        self.last_ts_ms = created;
+                    }
+                }
+                if let Some(sl) = first_i64(rec, &["seedLength"]).filter(|&n| n > 0) {
+                    self.seed_length = sl;
+                }
+                self.has_session_header = true;
+                return;
+            }
+            "session/title" => {
+                if let Some(t) = data.and_then(|d| first_str(d, &["title"])) {
+                    let clean = clean_session_title_candidate(&t, DEFAULT_SUMMARY_CHARS);
+                    if !clean.is_empty() {
+                        self.title = clean;
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        // 分支会话继承的父会话前缀事件不参与当前会话状态跃迁。
+        if self.seed_length > 0
+            && rec.contains_key("seq")
+            && first_i64(rec, &["seq"]).unwrap_or(0) < self.seed_length
+        {
+            return;
+        }
+
+        if let Some(ts) = first_i64(rec, &["time"]).filter(|&t| t > 0) {
+            self.last_ts_ms = self.last_ts_ms.max(ts);
+        }
+
+        match ev_type {
+            "turn/start" => {
+                self.pending_approvals.clear();
+                self.state = SessionState::Working;
+                self.attention_reason = None;
+            }
+            "user/message" => {
+                let Some(d) = data else {
+                    return;
+                };
+                let src_kind = d
+                    .get("source")
+                    .and_then(Value::as_object)
+                    .and_then(|s| first_str(s, &["kind"]))
+                    .unwrap_or_default();
+                if matches!(src_kind.as_str(), "user-approval" | "system" | "policy") {
+                    return;
+                }
+                let content = d.get("content").or_else(|| {
+                    d.get("message")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get("content"))
+                });
+                if let Some(c) = content {
+                    let txt = extract_plain_text_skip_thinking(c);
+                    let clean = clean_session_title_candidate(&txt, DEFAULT_SUMMARY_CHARS);
+                    if !clean.is_empty() {
+                        self.last_prompt = clean;
+                    }
+                }
+                if self.pending_approvals.is_empty() {
+                    self.state = SessionState::Working;
+                    self.attention_reason = None;
+                }
+            }
+            "step/start"
+            | "assistant/attempt"
+            | "llm/retry-started"
+            | "tool/call"
+            | "tool/result"
+            | "step/end"
+            | "deliverables/presented"
+            | "compaction/summary" => {
+                if self.pending_approvals.is_empty() {
+                    self.state = SessionState::Working;
+                    self.attention_reason = None;
+                }
+            }
+            "assistant/message" => {
+                if let Some(content) = data
+                    .and_then(|d| d.get("message"))
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get("content"))
+                {
+                    let txt = extract_plain_text_skip_thinking(content);
+                    if !txt.is_empty() {
+                        self.last_assistant = txt;
+                    }
+                }
+                if self.pending_approvals.is_empty() {
+                    self.state = SessionState::Working;
+                    self.attention_reason = None;
+                }
+            }
+            "approval/asked" => {
+                let id = data
+                    .and_then(|d| first_str(d, &["id", "callId"]))
+                    .unwrap_or_else(|| format!("approval-{}", self.pending_approvals.len()));
+                let tool = data
+                    .and_then(|d| first_str(d, &["toolName", "tool", "name"]))
+                    .unwrap_or_default();
+                let reason = if !tool.is_empty() {
+                    format!("等待审批: {tool}")
+                } else {
+                    String::from("等待工具审批")
+                };
+                self.pending_approvals.insert(id, reason.clone());
+                self.state = SessionState::Confirm;
+                self.attention_reason = Some(reason);
+            }
+            "approval/decided" => {
+                if let Some(id) = data.and_then(|d| first_str(d, &["id", "callId"])) {
+                    self.pending_approvals.remove(&id);
+                } else {
+                    self.pending_approvals.clear();
+                }
+                if let Some((_, next_reason)) = self.pending_approvals.iter().next_back() {
+                    self.state = SessionState::Confirm;
+                    self.attention_reason = Some(next_reason.clone());
+                } else {
+                    self.state = SessionState::Working;
+                    self.attention_reason = None;
+                }
+            }
+            "turn/end" => {
+                self.pending_approvals.clear();
+                self.attention_reason = None;
+                let reason_kind = data
+                    .and_then(|d| {
+                        d.get("reason")
+                            .and_then(Value::as_object)
+                            .and_then(|r| first_str(r, &["kind", "type"]))
+                            .or_else(|| first_str(d, &["reason"]))
+                    })
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if matches!(
+                    reason_kind.as_str(),
+                    "cancelled" | "aborted" | "interrupted" | "error" | "failed"
+                ) {
+                    self.state = SessionState::Idle;
+                } else {
+                    self.state = SessionState::Done;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn to_session(&self, machine_id: &str, mod_ms: TimestampMs) -> Option<Session> {
+        if !self.has_session_header && self.state == SessionState::Idle && self.title.is_empty() {
+            return None;
+        }
+        let display_name = self
+            .cwd
+            .as_deref()
+            .and_then(path_basename_cross_platform)
+            .map(str::to_owned)
+            .or_else(|| (!self.title.is_empty()).then(|| self.title.clone()))
+            .unwrap_or_else(|| self.session_id.chars().take(24).collect());
+        let message =
+            choose_preferred_session_title(&self.title, &self.last_prompt, DEFAULT_SUMMARY_CHARS);
+        let updated_at_ms = self.last_ts_ms.max(mod_ms);
+
+        Some(Session {
+            machine_id: machine_id.to_owned(),
+            machine_name: None,
+            agent: String::from("dsh"),
+            session_id: self.session_id.clone(),
+            display_name,
+            state: self.state,
+            confidence: StateConfidence::Exact,
+            attention_reason: if self.state == SessionState::Confirm {
+                self.attention_reason.clone()
+            } else {
+                None
+            },
+            message: (!message.is_empty()).then_some(message),
+            cwd: self.cwd.clone(),
+            last_assistant_message: (!self.last_assistant.is_empty())
+                .then(|| self.last_assistant.clone()),
+            parent_session_id: self.parent_session_id.clone(),
+            source: Some(String::from("dsh-session-log")),
+            updated_at_ms,
+            started_at_ms: self.started_at_ms,
+            real_usage: 0,
+        })
+    }
+}
+
+fn path_basename_cross_platform(raw: &str) -> Option<&str> {
+    raw.trim()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn refresh_dsh_state_cursor(
+    path: &Path,
+    file_size: u64,
+    mtime_ns: i64,
+    mod_ms: TimestampMs,
+    prev: Option<DshStateCursor>,
+    line_buf: &mut String,
+) -> Option<DshStateCursor> {
+    let mut file = File::open(path).ok()?;
+    let mut head_magic = [0_u8; 4];
+    let head_n = file.read(&mut head_magic).ok()?;
+    let is_zstd = head_n == 4 && is_zstd_magic(head_magic);
+
+    let can_resume = prev.as_ref().is_some_and(|p| {
+        p.is_zstd == is_zstd && p.committed_offset > 0 && p.committed_offset <= file_size
+    });
+
+    if !is_zstd {
+        let (start_offset, mut state) = if can_resume {
+            let p = prev?;
+            (p.committed_offset, p.state)
+        } else {
+            (0_u64, DshParsedState::new(path, mod_ms))
+        };
+        let (committed, _) =
+            read_jsonl_incremental(path, start_offset, line_buf, |_, line| {
+                state.apply_line(line);
+            })
+            .ok()?;
+        return Some(DshStateCursor {
+            file_size,
+            mtime_ns,
+            committed_offset: committed,
+            is_zstd: false,
+            state,
+        });
+    }
+
+    // Zstd 多帧拼接：优先从上次完整帧边界续读，若文件被原地重写则回退到偏移 0 全量重解。
+    let (start_offset, mut state) = if can_resume {
+        let p = prev?;
+        let mut resume_ok = p.committed_offset == file_size;
+        if !resume_ok && file.seek(SeekFrom::Start(p.committed_offset)).is_ok() {
+            let mut next_magic = [0_u8; 4];
+            if file.read_exact(&mut next_magic).is_ok() && is_zstd_magic(next_magic) {
+                resume_ok = true;
+            }
+        }
+        if resume_ok {
+            (p.committed_offset, p.state)
+        } else {
+            (0_u64, DshParsedState::new(path, mod_ms))
+        }
+    } else {
+        (0_u64, DshParsedState::new(path, mod_ms))
+    };
+
+    if start_offset >= file_size {
+        return Some(DshStateCursor {
+            file_size,
+            mtime_ns,
+            committed_offset: start_offset,
+            is_zstd: true,
+            state,
+        });
+    }
+
+    file.seek(SeekFrom::Start(start_offset)).ok()?;
+    let zstd_reader = MultiFrameZstdReader::new_lazy(BufReader::new(file));
+    let limit = u64::try_from(DEFAULT_ZSTD_STREAM_MAX_BYTES).unwrap_or(u64::MAX);
+    let mut reader = BufReader::new(zstd_reader.take(limit));
+    loop {
+        line_buf.clear();
+        match reader.read_line(line_buf) {
+            Ok(0) => break,
+            Ok(_) => state.apply_line(line_buf),
+            // 尾部正在追加写入半截帧时停在上一完整帧，下一轮继续补齐。
+            Err(_) => break,
+        }
+    }
+    let advanced = reader.into_inner().into_inner().committed_source_bytes();
+    Some(DshStateCursor {
+        file_size,
+        mtime_ns,
+        committed_offset: start_offset.saturating_add(advanced),
+        is_zstd: true,
+        state,
+    })
+}
+
+fn apply_dsh_ttl(sess: &mut Session, now_ms: TimestampMs) {
+    let age = now_ms.saturating_sub(sess.updated_at_ms).max(0);
+    match sess.state {
+        SessionState::Working if age > DSH_WORKING_TTL_MS => {
+            sess.state = SessionState::Idle;
+            sess.attention_reason = None;
+        }
+        SessionState::Confirm if age > CLINE_CONFIRM_TTL_MS => {
+            sess.state = SessionState::Idle;
+            sess.attention_reason = None;
+        }
+        SessionState::Done if age > CLINE_DONE_TTL_MS => {
+            sess.state = SessionState::Idle;
+            sess.attention_reason = None;
+        }
+        _ => {}
+    }
 }
 
 fn apply_cline_ttl(sess: &mut Session, now_ms: TimestampMs) {
@@ -1200,6 +1682,12 @@ impl StateProvider for SingleAgentStateProvider {
             .into_iter()
             .map(|r| r.session)
             .collect()),
+            "dsh" => Ok(scan_dsh_structured_states(
+                &self.roots,
+                machine_id,
+                now_ms,
+                &mut cache,
+            )),
             "cline" | "roo" => Ok(scan_cline_family_states(
                 self.slug,
                 &self.roots,
@@ -1236,7 +1724,11 @@ mod tests {
 
     use core_types::session::{SessionState, StateConfidence};
 
-    use super::{scan_cline_family_states, scan_passive_agent_states, StateScanCache};
+    use super::{
+        scan_cline_family_states, scan_dsh_structured_states, scan_passive_agent_states,
+        StateScanCache,
+    };
+    use crate::usage_common::wrap_zstd_raw_frame;
 
     #[test]
     fn cline_structured_log_and_zed_passive_lock6() -> Result<(), Box<dyn std::error::Error>> {
@@ -1290,6 +1782,137 @@ mod tests {
         let zs = zed_sessions.first().ok_or("missing zed session")?;
         assert_eq!(zs.state, SessionState::Idle);
         assert_eq!(zs.confidence, StateConfidence::Inferred);
+        Ok(())
+    }
+
+    #[test]
+    fn dsh_structured_log_multiframe_incremental_four_states_and_subagent(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let sess_dir = dir
+            .path()
+            .join("--D-work-demo--")
+            .join("session-dsh-1");
+        fs::create_dir_all(&sess_dir)?;
+        let log_path = sess_dir.join("session.v4.jsonl.zstd");
+
+        // 第 0 帧：仅含 session 头；第 1 帧：标题 + turn/start + user/message -> Working
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&wrap_zstd_raw_frame(
+            format!(
+                "{{\"type\":\"session\",\"version\":4,\"id\":\"sess-dsh-1\",\"cwd\":\"D:\\\\work\\\\demo\",\"createdAt\":{}}}\n",
+                now_ms - 5_000
+            )
+            .as_bytes(),
+        ));
+        bytes.extend_from_slice(&wrap_zstd_raw_frame(
+            format!(
+                concat!(
+                    "{{\"type\":\"session/title\",\"seq\":1,\"time\":{t1},\"data\":{{\"title\":\"排查采集链路\"}}}}\n",
+                    "{{\"type\":\"turn/start\",\"seq\":2,\"time\":{t1},\"data\":{{\"turn\":1}}}}\n",
+                    "{{\"type\":\"user/message\",\"seq\":3,\"time\":{t1},\"data\":{{\"source\":{{\"kind\":\"user-approval\"}},\"content\":[{{\"type\":\"text\",\"text\":\"policy switched\"}}]}}}}\n"
+                ),
+                t1 = now_ms - 4_000
+            )
+            .as_bytes(),
+        ));
+        fs::write(&log_path, &bytes)?;
+
+        let mut cache = StateScanCache::new();
+        let s1 = scan_dsh_structured_states(&[dir.path().to_path_buf()], "m1", now_ms, &mut cache);
+        assert_eq!(s1.len(), 1);
+        let first = s1.first().ok_or("missing dsh session 1")?;
+        assert_eq!(first.agent, "dsh");
+        assert_eq!(first.session_id, "sess-dsh-1");
+        assert_eq!(first.display_name, "demo");
+        assert_eq!(first.message.as_deref(), Some("排查采集链路"));
+        assert_eq!(first.state, SessionState::Working);
+        assert_eq!(first.confidence, StateConfidence::Exact);
+
+        // 追加第 2 帧：approval/asked -> Confirm（增量帧尾扫）
+        bytes.extend_from_slice(&wrap_zstd_raw_frame(
+            format!(
+                "{{\"type\":\"approval/asked\",\"seq\":4,\"time\":{},\"data\":{{\"id\":\"ap-1\",\"toolName\":\"shell_exec\"}}}}\n",
+                now_ms - 3_000
+            )
+            .as_bytes(),
+        ));
+        fs::write(&log_path, &bytes)?;
+        let s2 = scan_dsh_structured_states(&[dir.path().to_path_buf()], "m1", now_ms, &mut cache);
+        let second = s2.first().ok_or("missing dsh session 2")?;
+        assert_eq!(second.state, SessionState::Confirm);
+        assert_eq!(
+            second.attention_reason.as_deref(),
+            Some("等待审批: shell_exec")
+        );
+
+        // 追加第 3 帧：approval/decided + assistant/message（跳过 reasoning 仅留 text）-> Working
+        bytes.extend_from_slice(&wrap_zstd_raw_frame(
+            format!(
+                concat!(
+                    "{{\"type\":\"approval/decided\",\"seq\":5,\"time\":{t},\"data\":{{\"id\":\"ap-1\",\"outcome\":\"allowed-once\"}}}}\n",
+                    "{{\"type\":\"assistant/message\",\"seq\":6,\"time\":{t},\"data\":{{\"turn\":1,\"step\":1,\"message\":{{\"content\":[{{\"type\":\"reasoning\",\"text\":\"思考中\"}},{{\"type\":\"text\",\"text\":\"已完成修复\"}}]}}}}}}\n"
+                ),
+                t = now_ms - 2_000
+            )
+            .as_bytes(),
+        ));
+        fs::write(&log_path, &bytes)?;
+        let s3 = scan_dsh_structured_states(&[dir.path().to_path_buf()], "m1", now_ms, &mut cache);
+        let third = s3.first().ok_or("missing dsh session 3")?;
+        assert_eq!(third.state, SessionState::Working);
+        assert_eq!(third.attention_reason, None);
+        assert_eq!(third.last_assistant_message.as_deref(), Some("已完成修复"));
+
+        // 追加第 4 帧：turn/end completed -> Done，并追加半截尾帧验证容错
+        let complete_len = bytes.len();
+        let frame4 = wrap_zstd_raw_frame(
+            format!(
+                "{{\"type\":\"turn/end\",\"seq\":7,\"time\":{},\"data\":{{\"turn\":1,\"reason\":{{\"kind\":\"completed\"}}}}}}\n",
+                now_ms - 1_000
+            )
+            .as_bytes(),
+        );
+        let expected_committed = complete_len + frame4.len();
+        bytes.extend_from_slice(&frame4);
+        bytes.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x04]);
+        fs::write(&log_path, &bytes)?;
+        let s4 = scan_dsh_structured_states(&[dir.path().to_path_buf()], "m1", now_ms, &mut cache);
+        let fourth = s4.first().ok_or("missing dsh session 4")?;
+        assert_eq!(fourth.state, SessionState::Done);
+        assert_eq!(
+            cache.dsh_sessions.get(&log_path).map(|c| c.committed_offset),
+            Some(u64::try_from(expected_committed).unwrap_or(0))
+        );
+
+        // 分支子会话：seedLength 前缀事件不得触发误报 Working，同时保留 parent_session_id
+        let child_dir = dir.path().join("--D-work-demo--").join("session-child");
+        fs::create_dir_all(&child_dir)?;
+        let child_path = child_dir.join("session.v4.jsonl.zstd");
+        let mut child_bytes = Vec::new();
+        child_bytes.extend_from_slice(&wrap_zstd_raw_frame(
+            format!(
+                "{{\"type\":\"session\",\"version\":4,\"id\":\"sess-child\",\"parentSession\":\"sess-dsh-1\",\"cwd\":\"D:\\\\work\\\\demo\",\"seedLength\":2,\"createdAt\":{}}}\n",
+                now_ms - 1_000
+            )
+            .as_bytes(),
+        ));
+        child_bytes.extend_from_slice(&wrap_zstd_raw_frame(
+            format!(
+                "{{\"type\":\"turn/start\",\"seq\":1,\"time\":{},\"data\":{{\"turn\":1}}}}\n",
+                now_ms - 1_000
+            )
+            .as_bytes(),
+        ));
+        fs::write(&child_path, &child_bytes)?;
+        let s5 = scan_dsh_structured_states(&[dir.path().to_path_buf()], "m1", now_ms, &mut cache);
+        let child = s5
+            .iter()
+            .find(|s| s.session_id == "sess-child")
+            .ok_or("missing child session")?;
+        assert_eq!(child.parent_session_id.as_deref(), Some("sess-dsh-1"));
+        assert_eq!(child.state, SessionState::Idle);
         Ok(())
     }
 }

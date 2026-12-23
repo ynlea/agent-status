@@ -8,7 +8,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
-use ruzstd::decoding::StreamingDecoder;
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -16,7 +17,17 @@ use crate::ProviderError;
 
 pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 pub const DEFAULT_ZSTD_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_ZSTD_STREAM_MAX_BYTES: usize = 256 * 1024 * 1024;
 pub const SQLITE_HOT_CHECK_WINDOW_MS: i64 = 2_000;
+
+/// 判断 4 字节文件头是否为 Zstd 标准帧或可跳过帧魔数（RFC 8878）。
+pub const fn is_zstd_magic(magic: [u8; 4]) -> bool {
+    matches!(magic, ZSTD_MAGIC)
+        || ((magic[0] & 0xF0) == 0x50
+            && magic[1] == 0x2A
+            && magic[2] == 0x4D
+            && magic[3] == 0x18)
+}
 
 /// 文件及可选同名 `-wal` 文件的大小与纳秒级修改时间指纹。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -170,6 +181,8 @@ pub struct UsageCursorState {
     #[serde(default)]
     pub response_model_backfill_version: i32,
     #[serde(default)]
+    pub dsh_multiframe_backfill_done: bool,
+    #[serde(default)]
     pub files: BTreeMap<String, FileCursor>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hermes_totals: BTreeMap<String, CumulativeBaseline>,
@@ -314,11 +327,131 @@ fn is_safe_sqlite_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// 纯 Rust `ruzstd` 有界流式解压 Zstd 字节块，超出 `max_bytes` 立即拒收防止内存放大。
+/// 兼容多帧拼接与可跳过帧的流式 Zstd 解码器，并记录最后完整帧在源流中的结束字节偏移。
+pub struct MultiFrameZstdReader<R: BufRead> {
+    source: R,
+    decoder: FrameDecoder,
+    in_frame: bool,
+    eof: bool,
+    frames_decoded: usize,
+    committed_source_bytes: u64,
+}
+
+impl<R: BufRead> MultiFrameZstdReader<R> {
+    /// 创建多帧 Zstd 流式解码器并预检首个有效帧头。
+    pub fn new(source: R) -> Result<Self, ProviderError> {
+        let mut reader = Self::new_lazy(source);
+        if !reader
+            .advance_to_next_frame()
+            .map_err(|err| ProviderError::Decompress(format!("初始化 Zstd 解码器失败: {err}")))?
+        {
+            return Err(ProviderError::Decompress(String::from("Zstd 输入流为空")));
+        }
+        Ok(reader)
+    }
+
+    /// 创建惰性多帧 Zstd 流式解码器（适用于增量尾扫，允许从恰好位于 EOF 的偏移处启动）。
+    pub fn new_lazy(source: R) -> Self {
+        Self {
+            source,
+            decoder: FrameDecoder::new(),
+            in_frame: false,
+            eof: false,
+            frames_decoded: 0,
+            committed_source_bytes: 0,
+        }
+    }
+
+    /// 返回已完成解码的所有完整帧（含已跳过帧）在当前源流中消耗的总字节数。
+    pub const fn committed_source_bytes(&self) -> u64 {
+        self.committed_source_bytes
+    }
+
+    fn advance_to_next_frame(&mut self) -> std::io::Result<bool> {
+        loop {
+            if self.source.fill_buf()?.is_empty() {
+                self.eof = true;
+                return Ok(false);
+            }
+            match self.decoder.reset(&mut self.source) {
+                Ok(()) => {
+                    self.in_frame = true;
+                    return Ok(true);
+                }
+                Err(FrameDecoderError::ReadFrameHeaderError(
+                    ReadFrameHeaderError::SkipFrame { length, .. },
+                )) => {
+                    let want = u64::from(length);
+                    let skipped = std::io::copy(
+                        &mut self.source.by_ref().take(want),
+                        &mut std::io::sink(),
+                    )?;
+                    if skipped < want {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "Zstd 可跳过帧在结尾处被截断",
+                        ));
+                    }
+                    self.committed_source_bytes = self
+                        .committed_source_bytes
+                        .saturating_add(8_u64.saturating_add(want));
+                }
+                Err(err) => {
+                    return Err(std::io::Error::other(err));
+                }
+            }
+        }
+    }
+}
+
+impl<R: BufRead> Read for MultiFrameZstdReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.eof {
+            return Ok(0);
+        }
+        loop {
+            if !self.in_frame && !self.advance_to_next_frame()? {
+                return Ok(0);
+            }
+            if self.decoder.is_finished() && self.decoder.can_collect() == 0 {
+                self.committed_source_bytes = self
+                    .committed_source_bytes
+                    .saturating_add(self.decoder.bytes_read_from_source());
+                self.frames_decoded = self.frames_decoded.saturating_add(1);
+                self.in_frame = false;
+                continue;
+            }
+            while self.decoder.can_collect() < buf.len() && !self.decoder.is_finished() {
+                let need = buf.len().saturating_sub(self.decoder.can_collect());
+                self.decoder
+                    .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBytes(need))
+                    .map_err(std::io::Error::other)?;
+            }
+            let n = self.decoder.read(buf)?;
+            if n > 0 {
+                if self.decoder.is_finished() && self.decoder.can_collect() == 0 {
+                    self.committed_source_bytes = self
+                        .committed_source_bytes
+                        .saturating_add(self.decoder.bytes_read_from_source());
+                    self.frames_decoded = self.frames_decoded.saturating_add(1);
+                    self.in_frame = false;
+                }
+                return Ok(n);
+            }
+            if self.decoder.is_finished() {
+                self.committed_source_bytes = self
+                    .committed_source_bytes
+                    .saturating_add(self.decoder.bytes_read_from_source());
+                self.frames_decoded = self.frames_decoded.saturating_add(1);
+                self.in_frame = false;
+            }
+        }
+    }
+}
+
+/// 纯 Rust `ruzstd` 有界流式解压 Zstd 字节块（兼容多帧拼接），超出 `max_bytes` 立即拒收防止内存放大。
 pub fn decompress_zstd_bytes(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, ProviderError> {
-    let decoder = StreamingDecoder::new(data).map_err(|err| {
-        ProviderError::Decompress(format!("初始化 Zstd 解码器失败: {err}"))
-    })?;
+    let decoder = MultiFrameZstdReader::new(std::io::Cursor::new(data))?;
     let mut out = Vec::new();
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     decoder
@@ -333,7 +466,7 @@ pub fn decompress_zstd_bytes(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, P
     Ok(out)
 }
 
-/// 自动嗅探前 4 字节魔数透明打开明文 JSONL 或 Zstd 压缩 JSONL 文件。
+/// 自动嗅探前 4 字节魔数透明打开明文 JSONL 或多帧拼接 Zstd 压缩 JSONL 文件。
 pub fn open_maybe_zstd(
     path: &Path,
     max_bytes: usize,
@@ -352,14 +485,11 @@ pub fn open_maybe_zstd(
             path: path.to_path_buf(),
             source,
         })?;
-    if n == 4 && magic == ZSTD_MAGIC {
-        let decoder = StreamingDecoder::new(file).map_err(|err| {
-            ProviderError::Decompress(format!("打开 Zstd 文件流失败: {err}"))
-        })?;
-        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if n == 4 && is_zstd_magic(magic) {
+        let decoder = MultiFrameZstdReader::new(BufReader::new(file))?;
         return Ok(Box::new(BufReader::new(decoder.take(limit))));
     }
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     Ok(Box::new(BufReader::new(file.take(limit))))
 }
 
@@ -842,13 +972,44 @@ where
 }
 
 #[cfg(test)]
+pub(crate) fn wrap_zstd_raw_frame(data: &[u8]) -> Vec<u8> {
+    const MAX_BLOCK: usize = 128 * 1024;
+    let mut out = Vec::with_capacity(data.len() + 16);
+    out.extend_from_slice(&ZSTD_MAGIC);
+    // FHD = 0xA0: Single_Segment_Flag=1, FCS_Field_Size=4 bytes
+    out.push(0xA0);
+    let len_u32 = u32::try_from(data.len()).unwrap_or(0);
+    out.extend_from_slice(&len_u32.to_le_bytes());
+
+    if data.is_empty() {
+        out.extend_from_slice(&[1, 0, 0]);
+        return out;
+    }
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let end = (offset + MAX_BLOCK).min(data.len());
+        let chunk = data.get(offset..end).unwrap_or(&[]);
+        let is_last = u32::from(end == data.len());
+        let block_len = u32::try_from(chunk.len()).unwrap_or(0);
+        let hdr = is_last | (block_len << 3);
+        out.push((hdr & 0xFF) as u8);
+        out.push(((hdr >> 8) & 0xFF) as u8);
+        out.push(((hdr >> 16) & 0xFF) as u8);
+        out.extend_from_slice(chunk);
+        offset = end;
+    }
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::Write;
+    use std::io::{BufRead, Read, Write};
 
     use super::{
-        normalize_disjoint_output, normalize_model_id, normalize_uncached_input,
-        probe_sqlite_fingerprint, read_jsonl_incremental,
+        decompress_zstd_bytes, normalize_disjoint_output, normalize_model_id,
+        normalize_uncached_input, open_maybe_zstd, probe_sqlite_fingerprint,
+        read_jsonl_incremental, wrap_zstd_raw_frame, MultiFrameZstdReader,
     };
 
     #[test]
@@ -925,6 +1086,53 @@ mod tests {
             .ok_or("expected fingerprint 3")?;
         assert!(changed3);
         assert_ne!(fp2.change_counter, fp3.change_counter);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_frame_zstd_reads_concatenated_and_skippable_frames(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let f0 = wrap_zstd_raw_frame(b"{\"line\":0}\n");
+        let f1 = wrap_zstd_raw_frame(b"");
+        // 标准 RFC 8878 可跳过帧（magic = 0x184D2A50, payload = 4 bytes）
+        let mut skip_frame = Vec::new();
+        skip_frame.extend_from_slice(&[0x50, 0x2A, 0x4D, 0x18]);
+        skip_frame.extend_from_slice(&4_u32.to_le_bytes());
+        skip_frame.extend_from_slice(b"SKIP");
+        let f2 = wrap_zstd_raw_frame(b"{\"line\":1}\n{\"line\":2}\n");
+
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&f0);
+        combined.extend_from_slice(&f1);
+        combined.extend_from_slice(&skip_frame);
+        combined.extend_from_slice(&f2);
+
+        let decoded = decompress_zstd_bytes(&combined, 1024)?;
+        assert_eq!(
+            String::from_utf8(decoded)?,
+            "{\"line\":0}\n{\"line\":1}\n{\"line\":2}\n"
+        );
+
+        let mut reader = MultiFrameZstdReader::new(std::io::Cursor::new(combined.as_slice()))?;
+        let mut out = String::new();
+        reader.read_to_string(&mut out)?;
+        assert_eq!(out, "{\"line\":0}\n{\"line\":1}\n{\"line\":2}\n");
+        assert_eq!(
+            reader.committed_source_bytes(),
+            u64::try_from(combined.len()).unwrap_or(0)
+        );
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("multi.jsonl.zstd");
+        fs::write(&path, &combined)?;
+        let mut file_reader = open_maybe_zstd(&path, 1024)?;
+        let mut lines = Vec::new();
+        let mut buf = String::new();
+        while file_reader.read_line(&mut buf)? > 0 {
+            lines.push(buf.trim().to_owned());
+            buf.clear();
+        }
+        assert_eq!(lines, vec!["{\"line\":0}", "{\"line\":1}", "{\"line\":2}"]);
         Ok(())
     }
 }

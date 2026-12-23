@@ -24,7 +24,10 @@ use crate::liveness::{
 use crate::markers::{
     prune_stale_markers, read_all_markers, read_markers_for_agent, MarkerWithMeta,
 };
-use crate::state_providers::{scan_cline_family_states, scan_passive_agent_states, StateScanCache};
+use crate::state_providers::{
+    is_dsh_session_file_name, scan_cline_family_states, scan_dsh_structured_states,
+    scan_passive_agent_states, StateScanCache,
+};
 use crate::summary::{choose_preferred_session_title, prefer_message};
 use crate::usage_common::SqliteFingerprint;
 use crate::{CODING_AGENT_CATALOG, ProviderError};
@@ -575,6 +578,12 @@ impl StateEngine {
             }
 
             let mut file_sessions = match desc.slug {
+                "dsh" => scan_dsh_structured_states(
+                    &roots,
+                    &machine_id,
+                    now_ms,
+                    &mut inner.state_cache,
+                ),
                 "cline" | "roo" => scan_cline_family_states(
                     desc.slug,
                     &roots,
@@ -810,8 +819,20 @@ impl StateEngine {
         } else {
             Vec::new()
         };
+        let dsh_roots: Vec<PathBuf> = if !matches!(
+            cfg.status_agent_mode("dsh"),
+            AgentStatusMode::Off | AgentStatusMode::Hook
+        ) {
+            cfg.status_data_roots("dsh")
+                .into_iter()
+                .filter(|root| !root.to_string_lossy().starts_with(r"\\wsl") && root.is_dir())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let callback_markers_dir = markers_dir.clone();
         let callback_codex_roots = codex_roots.clone();
+        let callback_dsh_roots = dsh_roots.clone();
         let overflow = Arc::new(AtomicBool::new(false));
         let callback_overflow = Arc::clone(&overflow);
         let (tx, rx) = mpsc::channel::<SourceKey>(4);
@@ -853,6 +874,10 @@ impl StateEngine {
                         SourceKey::Agent(String::from("codex"))
                     });
                 }
+                if callback_dsh_roots.iter().any(|root| path.starts_with(root)) {
+                    return is_dsh_session_file_name(name)
+                        .then(|| SourceKey::Agent(String::from("dsh")));
+                }
                 None
             });
             for source in sources {
@@ -871,6 +896,11 @@ impl StateEngine {
         for root in &codex_roots {
             if let Err(err) = watcher.watch(root, RecursiveMode::Recursive) {
                 tracing::debug!(path = %root.display(), error = %err, "监听 Codex 会话目录失败，使用低频校准");
+            }
+        }
+        for root in &dsh_roots {
+            if let Err(err) = watcher.watch(root, RecursiveMode::Recursive) {
+                tracing::debug!(path = %root.display(), error = %err, "监听 DeepSeek Harness 会话目录失败，使用低频校准");
             }
         }
 

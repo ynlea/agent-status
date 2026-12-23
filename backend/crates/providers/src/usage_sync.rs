@@ -355,6 +355,7 @@ impl UsageSyncer {
                 timing_backfill_version: 1,
                 context_backfill_version: 1,
                 response_model_backfill_version: 1,
+                dsh_multiframe_backfill_done: true,
                 files: BTreeMap::new(),
                 hermes_totals: BTreeMap::new(),
                 cumulative_totals: BTreeMap::new(),
@@ -1642,6 +1643,7 @@ fn rebind_server_if_needed(state: &mut UsageCursorState, server_url: &str) -> bo
             timing_backfill_version: 1,
             context_backfill_version: 1,
             response_model_backfill_version: 1,
+            dsh_multiframe_backfill_done: true,
             files: BTreeMap::new(),
             hermes_totals: BTreeMap::new(),
             cumulative_totals: BTreeMap::new(),
@@ -1719,6 +1721,18 @@ fn apply_upgrade_backfill_healers(state: &mut UsageCursorState) -> bool {
             }
         }
         state.response_model_backfill_version = 1;
+        changed = true;
+    }
+    if !state.dsh_multiframe_backfill_done {
+        for cur in state.files.values_mut() {
+            if cur.kind == "dsh" {
+                *cur = FileCursor {
+                    kind: String::from("dsh"),
+                    ..FileCursor::default()
+                };
+            }
+        }
+        state.dsh_multiframe_backfill_done = true;
         changed = true;
     }
     changed
@@ -1838,6 +1852,68 @@ mod tests {
         assert_eq!(idle_count, 0);
         assert_eq!(mock.calls.load(Ordering::SeqCst), calls_after_ok);
         assert_eq!(fs::metadata(&state_file)?.modified()?, mtime1);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_healer_resets_only_dsh_cursors_once() -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::BTreeMap;
+
+        use crate::usage_common::{FileCursor, UsageCursorState};
+
+        use super::apply_upgrade_backfill_healers;
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            String::from("/home/u/.dsh/sessions/s1/session.v4.jsonl.zstd"),
+            FileCursor {
+                kind: String::from("dsh"),
+                size: 12345,
+                mod_unix_ns: 999,
+                context_size: 12345,
+                context_mod_ns: 999,
+                ..FileCursor::default()
+            },
+        );
+        files.insert(
+            String::from("/home/u/.claude/projects/p/a.jsonl"),
+            FileCursor {
+                kind: String::from("claude"),
+                offset: 500,
+                size: 500,
+                mod_unix_ns: 888,
+                ..FileCursor::default()
+            },
+        );
+
+        let mut state = UsageCursorState {
+            codex_model_heal_done: true,
+            timing_backfill_version: 1,
+            context_backfill_version: 1,
+            response_model_backfill_version: 1,
+            dsh_multiframe_backfill_done: false,
+            files,
+            ..UsageCursorState::default()
+        };
+
+        assert!(apply_upgrade_backfill_healers(&mut state));
+        assert!(state.dsh_multiframe_backfill_done);
+        let dsh_cur = state
+            .files
+            .get("/home/u/.dsh/sessions/s1/session.v4.jsonl.zstd")
+            .ok_or("missing dsh cursor")?;
+        assert_eq!(dsh_cur.size, 0);
+        assert_eq!(dsh_cur.mod_unix_ns, 0);
+        assert_eq!(dsh_cur.context_size, 0);
+        let claude_cur = state
+            .files
+            .get("/home/u/.claude/projects/p/a.jsonl")
+            .ok_or("missing claude cursor")?;
+        assert_eq!(claude_cur.offset, 500);
+        assert_eq!(claude_cur.size, 500);
+
+        // 第二次调用应幂等无变更。
+        assert!(!apply_upgrade_backfill_healers(&mut state));
         Ok(())
     }
 }

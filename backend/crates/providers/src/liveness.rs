@@ -45,7 +45,17 @@ pub fn match_process_agent(comm: &str, cmdline: &str) -> Option<&'static str> {
         ("amp", &["/amp", " amp", "amp.exe"]),
         ("zcode", &["zcode"]),
         ("zed", &["zed-editor", "/zed", " zed"]),
-        ("dsh", &["/dsh", " dsh", "deepseek-harness"]),
+        (
+            "dsh",
+            &[
+                "/dsh",
+                " dsh",
+                "deepseek-harness",
+                "deepseek harness",
+                "dsh-desktop",
+                "dsh-cua-windows",
+            ],
+        ),
         (
             "pi",
             &[

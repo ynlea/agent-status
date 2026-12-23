@@ -94,7 +94,7 @@ pub fn lookup_agent_descriptor(slug: &str) -> Option<&'static AgentDescriptor> {
 pub fn agent_supports_subagent(slug: &str) -> bool {
     matches!(
         slug.trim().to_ascii_lowercase().as_str(),
-        "claude" | "codex" | "copilot" | "antigravity" | "opencode"
+        "claude" | "codex" | "copilot" | "antigravity" | "opencode" | "dsh"
     )
 }
 
@@ -134,7 +134,7 @@ pub struct AgentDescriptor {
     pub supports_quota: bool,
 }
 
-/// 全部 26 个编码代理渠道静态注册表（22 个支持钩子/插件接入，15 个支持订阅额度探测）。
+/// 全部 26 个编码代理渠道静态注册表（21 个支持钩子/插件接入，15 个支持订阅额度探测）。
 pub const CODING_AGENT_CATALOG: [AgentDescriptor; 26] = [
     AgentDescriptor {
         slug: "claude",
@@ -220,8 +220,8 @@ pub const CODING_AGENT_CATALOG: [AgentDescriptor; 26] = [
     AgentDescriptor {
         slug: "dsh",
         display_name: "DeepSeek Harness",
-        paradigm: AgentParadigm::Hook,
-        supports_hook: true,
+        paradigm: AgentParadigm::StructuredLog,
+        supports_hook: false,
         supports_confirm: true,
         supports_done: true,
         supports_quota: false,
@@ -446,13 +446,13 @@ mod tests {
     use crate::CODING_AGENT_CATALOG;
 
     #[test]
-    fn catalog_covers_all_26_agents_22_hookable_and_15_quota_channels() {
+    fn catalog_covers_all_26_agents_21_hookable_and_15_quota_channels() {
         assert_eq!(CODING_AGENT_CATALOG.len(), 26);
         let hook_count = CODING_AGENT_CATALOG
             .iter()
             .filter(|a| a.supports_hook)
             .count();
-        assert_eq!(hook_count, 22);
+        assert_eq!(hook_count, 21);
         let quota_count = CODING_AGENT_CATALOG
             .iter()
             .filter(|a| a.supports_quota)

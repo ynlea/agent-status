@@ -1,4 +1,4 @@
-//! 26 个编码代理本地探测、22 个钩子/插件幂等安装与卸载（含备份与非受管文件保护）及 `qingya doctor` 自检引擎。
+//! 26 个编码代理本地探测、21 个钩子/插件幂等安装与卸载（含备份与非受管文件保护）及 `qingya doctor` 自检引擎。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -491,7 +491,7 @@ pub fn setup_status_agent(agent: &str, opts: &SetupOptions) -> MonitorStatusOpRe
     let bin = opts.binary();
 
     match slug.as_str() {
-        "claude" | "dsh" | "qwen" | "droid" | "grok" | "codebuddy" | "workbuddy" => {
+        "claude" | "qwen" | "droid" | "grok" | "codebuddy" | "workbuddy" => {
             const EVENTS: [&str; 12] = [
                 "SessionStart",
                 "UserPromptSubmit",
@@ -676,7 +676,7 @@ pub fn uninstall_status_agent(agent: &str, opts: &SetupOptions) -> MonitorStatus
     };
 
     match slug.as_str() {
-        "claude" | "dsh" | "qwen" | "droid" | "grok" | "codebuddy" | "workbuddy" | "gemini"
+        "claude" | "qwen" | "droid" | "grok" | "codebuddy" | "workbuddy" | "gemini"
         | "copilot" => uninstall_json_nested_hooks(&slug, primary),
         "antigravity" => uninstall_antigravity_hooks(primary),
         "kiro" => uninstall_json_flat_hooks(&slug, primary),
@@ -839,7 +839,6 @@ fn agent_config_paths(
         "claude" => vec![home.join(".claude").join("settings.json")],
         "codex" => vec![home.join(".codex").join("config.toml")],
         "gemini" => vec![home.join(".gemini").join("settings.json")],
-        "dsh" => vec![home.join(".dsh").join("settings.json")],
         "copilot" => vec![home.join(".copilot").join("hooks.json")],
         "kimi" => vec![home.join(".kimi-code").join("config.toml")],
         "qwen" => vec![home.join(".qwen").join("settings.json")],
@@ -1659,7 +1658,13 @@ mod tests {
         assert!(toml_clean.contains("model = \"gpt-5.2\""));
         assert!(!toml_clean.contains("agent-status-managed"));
 
-        // 7. Doctor 往返自检
+        // 7. DeepSeek Harness 走只读结构化日志，不再写入无效的 ~/.dsh/settings.json
+        let dsh_res = setup_status_agent("dsh", &opts);
+        assert!(dsh_res.ok);
+        assert_eq!(dsh_res.action, "skip");
+        assert!(!home.join(".dsh").join("settings.json").exists());
+
+        // 8. Doctor 往返自检
         let report = run_status_doctor(None, &opts);
         assert!(report.ok);
         assert!(report.marker_round_trip);
