@@ -185,8 +185,8 @@ void main() {
       expect((encoded['mcp'] as Map)['archive_old_mcps'], isTrue);
     });
 
-    test('All 16 preset client IDs have display names and valid slug validation works', () {
-      expect(kMCPPresetClientIds.length, 16);
+    test('All 17 preset client IDs have display names and valid slug validation works', () {
+      expect(kMCPPresetClientIds.length, 17);
       for (final id in kMCPPresetClientIds) {
         expect(mcpClientDisplayName(id), isNotEmpty);
       }

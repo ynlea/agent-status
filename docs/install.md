@@ -146,7 +146,7 @@ Windows 常驻：进程 + 可选「登录时」计划任务（`AgentStatusServer
 
 ## 多代理技能管理（CLI 与本地中央库）
 
-监测端内置本地受管技能中央库，默认位于 `~/.qingya/skills/`（路径解析优先级：命令行 `-data-dir` > `monitor.json` 中的 `skills_data_dir` > 环境变量 `QINGYA_SKILLS_DIR` > `~/.qingya/skills`）：
+监测端默认启用技能管理与远程 `skill_scan` 探测，只有在 `monitor.json` 中明确写入 `"skills_enabled": false` 时才关闭。监测端内置本地受管技能中央库，默认位于 `~/.qingya/skills/`（路径解析优先级：命令行 `-data-dir` > `monitor.json` 中的 `skills_data_dir` > 环境变量 `QINGYA_SKILLS_DIR` > `~/.qingya/skills`）：
 
 - `store/`：本机权威技能目录树（含 `SKILL.md`、`scripts/`、`references/`、`assets/`）。
 - `sync-envelope.json`：最近一次同步的期望状态离线缓存（`0600` 权限）。

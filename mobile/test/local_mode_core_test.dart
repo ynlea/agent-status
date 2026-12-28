@@ -363,6 +363,7 @@ void main() {
 
     test('syncLocalConfigAt writes fully isolated local-monitor.json and builds exact args', () async {
       final localDir = '${tempDir.path}/isolated-local';
+      final sep = Platform.pathSeparator;
       final secret = await DesktopMonitorController.ensureLocalSecretAt(localDir);
       final synced = await DesktopMonitorController.syncLocalConfigAt(
         localDir: localDir,
@@ -371,9 +372,9 @@ void main() {
         defaultHostName: 'dev-workstation',
       );
 
-      expect(synced.path, '$localDir/local-monitor.json');
-      expect(synced.dbPath, '$localDir/qingya-local.db');
-      expect(synced.readyFilePath, '$localDir/local-server.ready.json');
+      expect(synced.path, '$localDir${sep}local-monitor.json');
+      expect(synced.dbPath, '$localDir${sep}qingya-local.db');
+      expect(synced.readyFilePath, '$localDir${sep}local-server.ready.json');
       expect(synced.machineId, 'dev-workstation');
 
       final doc = jsonDecode(await File(synced.path).readAsString())
@@ -383,9 +384,10 @@ void main() {
       expect(doc['machine_id'], 'dev-workstation');
       expect(doc['machine_name'], 'dev-workstation');
       expect(doc['platform'], 'linux');
-      expect(doc['usage_state_file'], '$localDir/usage-cursors.json');
-      expect(doc['quota_state_file'], '$localDir/quota-cache.json');
-      expect(doc['mcp_data_dir'], '$localDir/mcp');
+      expect(doc['usage_state_file'], '$localDir${sep}usage-cursors.json');
+      expect(doc['quota_state_file'], '$localDir${sep}quota-cache.json');
+      expect(doc['mcp_data_dir'], '$localDir${sep}mcp');
+      expect(doc['usage_enabled'], isTrue);
       expect(doc['usage_state_file'].toString(), isNot(contains('.agent-status')));
 
       final args = DesktopMonitorController.buildLocalServerArgs(
@@ -413,6 +415,27 @@ void main() {
         '--config',
         synced.path,
       ]);
+    });
+
+    test('usage collection defaults on for legacy configs and honors opt-out',
+        () {
+      final legacy = <String, dynamic>{'server_url': 'https://example.invalid'};
+      DesktopMonitorController.ensureUsageCollectionDefault(legacy);
+      expect(legacy['usage_enabled'], isTrue);
+
+      final optedOut = <String, dynamic>{'usage_enabled': false};
+      DesktopMonitorController.ensureUsageCollectionDefault(optedOut);
+      expect(optedOut['usage_enabled'], isFalse);
+    });
+
+    test('skills sync defaults on for legacy configs and honors opt-out', () {
+      final legacy = <String, dynamic>{'server_url': 'https://example.invalid'};
+      DesktopMonitorController.ensureSkillsSyncDefault(legacy);
+      expect(legacy['skills_enabled'], isTrue);
+
+      final optedOut = <String, dynamic>{'skills_enabled': false};
+      DesktopMonitorController.ensureSkillsSyncDefault(optedOut);
+      expect(optedOut['skills_enabled'], isFalse);
     });
 
     test('parseReadyFileContent validates PID and loopback base_url strictly', () {

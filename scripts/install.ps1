@@ -583,6 +583,14 @@ QINGYA_DB=$db
 function Write-MonitorJson([string]$Url, [string]$KeyValue) {
     $path = Join-Path $ConfigDir 'monitor.json'
     if ((Test-Path $path) -and -not $ForceConfig) {
+        # 旧配置未显式写入 usage_enabled 时回填开启，保持旧版默认采集用量行为。
+        try {
+            $legacy = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($legacy -and $legacy.PSObject.Properties.Name -notcontains 'usage_enabled') {
+                $legacy | Add-Member -NotePropertyName usage_enabled -NotePropertyValue $true
+                Write-Utf8NoBom $path ($legacy | ConvertTo-Json)
+            }
+        } catch {}
         Write-PathLine '保留配置' $path
         return
     }
@@ -600,6 +608,8 @@ function Write-MonitorJson([string]$Url, [string]$KeyValue) {
         codex_file_watch     = $true
         codex_sessions_dir   = ''
         mcp_enabled          = $true
+        skills_enabled       = $true
+        usage_enabled        = $true
     }
     Write-Utf8NoBom $path ($obj | ConvertTo-Json)
     Write-PathLine '写入' $path

@@ -58,8 +58,8 @@ pub const ALL_QUOTA_AGENTS: [&str; 15] = [
     "gemini",
 ];
 
-/// MCP 网关内置支持的 16 个预设客户端标识。
-pub const ALL_MCP_PRESET_CLIENTS: [&str; 16] = [
+/// MCP 网关内置支持的 17 个预设客户端标识。
+pub const ALL_MCP_PRESET_CLIENTS: [&str; 17] = [
     "claude-code",
     "codex",
     "cursor",
@@ -76,6 +76,7 @@ pub const ALL_MCP_PRESET_CLIENTS: [&str; 16] = [
     "zcode",
     "codebuddy",
     "workbuddy",
+    "dsh",
 ];
 
 pub const DEFAULT_SUMMARY_CHARS: usize = 48;

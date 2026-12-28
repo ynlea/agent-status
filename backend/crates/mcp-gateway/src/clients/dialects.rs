@@ -6,6 +6,9 @@ use core_types::mcp::{
 use foldhash::{HashSet, HashSetExt};
 use url::Url;
 
+use crate::clients::dsh_yaml::{
+    extract_dsh_mcp_servers, merge_dsh_cordis_yaml, remove_dsh_cordis_entry,
+};
 use crate::clients::jsonc::{
     marshal_ordered_json_indent, parse_ordered_jsonc, OrderedObject, OrderedValue,
 };
@@ -117,11 +120,16 @@ fn build_json_dialect_entry(
                 "codex_toml dialect cannot be serialized as JSON",
             )));
         }
+        ClientDialect::DshCordisYaml => {
+            return Err(McpGatewayError::ClientConfig(String::from(
+                "dsh_cordis_yaml dialect cannot be serialized as JSON",
+            )));
+        }
     }
     Ok(OrderedValue::Object(entry))
 }
 
-/// 将轻芽网关条目按对应客户端方言合并写入配置字节（支持 JSON / JSONC / Codex TOML）。
+/// 将轻芽网关条目按对应客户端方言合并写入配置字节（支持 JSON / JSONC / Codex TOML / DSH Cordis YAML）。
 pub fn merge_client_config(
     spec: &ClientSpec,
     existing: &[u8],
@@ -140,6 +148,9 @@ pub fn merge_client_config(
     }
     if spec.dialect == ClientDialect::CodexToml || spec.format == McpClientFormat::Toml {
         return merge_codex_toml_config(existing, file_exists, &normalized_opts);
+    }
+    if spec.dialect == ClientDialect::DshCordisYaml || spec.format == McpClientFormat::Yaml {
+        return merge_dsh_cordis_yaml(existing, file_exists, &normalized_opts);
     }
     merge_json_client_config(spec, existing, file_exists, &normalized_opts)
 }
@@ -230,6 +241,9 @@ pub fn remove_gateway_entry(
     let key = effective_server_key(server_key);
     if spec.dialect == ClientDialect::CodexToml || spec.format == McpClientFormat::Toml {
         return remove_codex_toml_entry(existing, &key);
+    }
+    if spec.dialect == ClientDialect::DshCordisYaml || spec.format == McpClientFormat::Yaml {
+        return remove_dsh_cordis_entry(existing, &key);
     }
     let mut val = parse_ordered_jsonc(existing)?;
     let Some(root) = val.as_object_mut() else {
@@ -433,6 +447,27 @@ pub fn probe_config_entries(
         for (k, entry) in &servers {
             let url = extract_toml_entry_url(entry);
             if is_gateway_entry(k, &url, server_key, gateway_url) {
+                configured = true;
+                continue;
+            }
+            if enabled_keys.contains(&normalize_match_key(k)) && seen.insert(k.clone()) {
+                reusable.push(k.clone());
+            }
+        }
+        reusable.sort_unstable();
+        return (configured, reusable);
+    }
+
+    if spec.dialect == ClientDialect::DshCordisYaml || spec.format == McpClientFormat::Yaml {
+        let Ok(servers) = extract_dsh_mcp_servers(raw) else {
+            return (false, Vec::new());
+        };
+        for (k, map) in &servers {
+            let url = map
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if is_gateway_entry(k, url, server_key, gateway_url) {
                 configured = true;
                 continue;
             }

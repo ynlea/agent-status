@@ -213,6 +213,7 @@ pub enum McpClientFormat {
     Json,
     Jsonc,
     Toml,
+    Yaml,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]

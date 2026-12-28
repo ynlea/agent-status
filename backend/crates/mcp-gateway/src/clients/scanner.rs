@@ -14,6 +14,7 @@ use crate::clients::dialects::{
     build_enabled_key_set, default_gateway_url, effective_server_key, is_gateway_entry,
     is_loopback_host, lookup_ordered_container, probe_config_entries,
 };
+use crate::clients::dsh_yaml::extract_dsh_mcp_servers;
 use crate::clients::jsonc::{parse_ordered_jsonc, read_bounded_file};
 use crate::clients::presets::{
     candidate_targets, is_client_installed, join_rel, normalize_compare_path, normalize_slash_path,
@@ -321,6 +322,29 @@ pub fn scan_detailed(env: &ClientEnv, opts: &ScanOptions) -> Result<ScanReport, 
                                     "",
                                     &k,
                                     &entry_json,
+                                    &server_key,
+                                    &gateway_url,
+                                    opts,
+                                ) {
+                                    all_scanned.push(sc);
+                                }
+                            }
+                        }
+                        Err(err) => report.warnings.push(format!("{src_path}: {err}")),
+                    }
+                    continue;
+                }
+                if spec.format == core_types::mcp::McpClientFormat::Yaml {
+                    match extract_dsh_mcp_servers(&raw) {
+                        Ok(servers) => {
+                            for (k, entry_map) in servers {
+                                if let Some(sc) = build_scanned_candidate(
+                                    spec.id,
+                                    &src_path,
+                                    "user",
+                                    "",
+                                    &k,
+                                    &entry_map,
                                     &server_key,
                                     &gateway_url,
                                     opts,

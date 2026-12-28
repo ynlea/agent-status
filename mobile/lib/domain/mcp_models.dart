@@ -83,12 +83,13 @@ const kMCPImportTargetProject = 'project';
 const kMCPClientFormatJSON = 'json';
 const kMCPClientFormatJSONC = 'jsonc';
 const kMCPClientFormatTOML = 'toml';
+const kMCPClientFormatYAML = 'yaml';
 
 const kMCPImportConflictNone = 'none';
 const kMCPImportConflictExistsGlobal = 'exists_global';
 const kMCPImportConflictExistsDevice = 'exists_device';
 
-/// 内置支持的 16 个预设客户端规范标识。
+/// 内置支持的 17 个预设客户端规范标识。
 const kMCPPresetClientIds = <String>[
   'claude-code',
   'codex',
@@ -106,6 +107,7 @@ const kMCPPresetClientIds = <String>[
   'zcode',
   'codebuddy',
   'workbuddy',
+  'dsh',
 ];
 
 const _kClientDisplayNames = <String, String>{
@@ -125,6 +127,7 @@ const _kClientDisplayNames = <String, String>{
   'zcode': 'ZCode',
   'codebuddy': 'CodeBuddy',
   'workbuddy': 'WorkBuddy',
+  'dsh': 'DSH',
 };
 
 String mcpClientDisplayName(String clientId) {

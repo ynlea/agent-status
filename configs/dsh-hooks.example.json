@@ -1,5 +1,5 @@
 {
-  "_comment": "DeepSeek Harness (dsh) 钩子配置。推荐使用 `agent-status-monitor setup --agent dsh` 自动写入。",
+  "_comment": "仅作历史参考：DeepSeek Harness (dsh) 默认通过只读监听 ~/.dsh/sessions 或 $DSH_HOME/sessions 下的结构化日志完成实时状态与用量采集，无需向 ~/.dsh/settings.json 写入钩子。",
   "hooks": {
     "SessionStart": [
       {

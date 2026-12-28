@@ -12,7 +12,7 @@ pub enum BaseKind {
     AppData,
 }
 
-/// 7 种客户端 MCP 配置写入方言。
+/// 8 种客户端 MCP 配置写入方言。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientDialect {
     TypeHttpUrl,
@@ -22,6 +22,7 @@ pub enum ClientDialect {
     OpenCodeRemote,
     KimiHttp,
     CodexToml,
+    DshCordisYaml,
 }
 
 #[derive(Debug, Clone)]
@@ -44,12 +45,13 @@ pub struct ClientTarget {
     pub format: McpClientFormat,
 }
 
-/// 可注入的客户端目录环境，便于单元测试在临时目录内完整覆盖全部 16 个客户端。
+/// 可注入的客户端目录环境，便于单元测试在临时目录内完整覆盖全部 17 个客户端。
 #[derive(Debug, Clone)]
 pub struct ClientEnv {
     pub home_dir: PathBuf,
     pub app_data_dir: PathBuf,
     pub is_windows: bool,
+    pub dsh_home: Option<PathBuf>,
 }
 
 impl ClientEnv {
@@ -69,10 +71,15 @@ impl ClientEnv {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home_dir.join(".config"))
         };
+        let dsh_home = std::env::var_os("DSH_HOME")
+            .map(|v| v.to_string_lossy().trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         Self {
             home_dir,
             app_data_dir,
             is_windows: cfg!(windows),
+            dsh_home,
         }
     }
 
@@ -81,6 +88,7 @@ impl ClientEnv {
             home_dir: root.join("home"),
             app_data_dir: root.join("appdata"),
             is_windows: false,
+            dsh_home: None,
         }
     }
 
@@ -92,7 +100,7 @@ impl ClientEnv {
     }
 }
 
-/// 全部 16 个支持一键写入配置的预设客户端。
+/// 全部 17 个支持一键写入配置的预设客户端。
 pub const SUPPORTED_CLIENT_SPECS: &[ClientSpec] = &[
     ClientSpec {
         id: "claude-code",
@@ -270,21 +278,21 @@ pub const SUPPORTED_CLIENT_SPECS: &[ClientSpec] = &[
         dialect: ClientDialect::TypeHttpUrl,
         install_check: &[".workbuddy"],
     },
-];
-
-/// 3 个仅参与可见性与令牌归一化的客户端预设。
-pub const VISIBILITY_ONLY_CLIENT_SPECS: &[ClientSpec] = &[
     ClientSpec {
         id: "dsh",
         display_name: "DSH",
-        format: McpClientFormat::Json,
-        supported: false,
+        format: McpClientFormat::Yaml,
+        supported: true,
         base: BaseKind::Home,
-        rel_path: &[],
+        rel_path: &[".dsh", "profiles", "desktop", "cordis.patch.yml"],
         container_path: &[],
-        dialect: ClientDialect::BareUrl,
-        install_check: &[],
+        dialect: ClientDialect::DshCordisYaml,
+        install_check: &[".dsh"],
     },
+];
+
+/// 2 个仅参与可见性与令牌归一化的客户端预设。
+pub const VISIBILITY_ONLY_CLIENT_SPECS: &[ClientSpec] = &[
     ClientSpec {
         id: "cline",
         display_name: "Cline",
@@ -363,6 +371,42 @@ pub fn candidate_targets(
     };
     if !spec.supported {
         return Ok(Vec::new());
+    }
+    if spec.id == "dsh" {
+        let dsh_home = resolve_dsh_home(env);
+        let profiles_dir = dsh_home.join("profiles");
+        let mut profiles: Vec<(u8, String, PathBuf)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&profiles_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let name = ent.file_name().to_string_lossy().to_string();
+                let priority = match name.as_str() {
+                    "desktop" => 0,
+                    "web" => 1,
+                    _ => 2,
+                };
+                profiles.push((priority, name, p.join("cordis.patch.yml")));
+            }
+        }
+        profiles.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if profiles.is_empty() {
+            return Ok(vec![ClientTarget {
+                label: String::from("DSH (desktop)"),
+                path: join_rel(&dsh_home, &["profiles", "desktop", "cordis.patch.yml"]),
+                format: McpClientFormat::Yaml,
+            }]);
+        }
+        return Ok(profiles
+            .into_iter()
+            .map(|(_, name, path)| ClientTarget {
+                label: format!("DSH ({name})"),
+                path,
+                format: McpClientFormat::Yaml,
+            })
+            .collect());
     }
     let base = env.base_dir(spec.base);
     let primary = join_rel(base, spec.rel_path);
@@ -517,8 +561,21 @@ pub fn is_client_installed(spec: &ClientSpec, env: &ClientEnv, targets: &[Client
     if !spec.install_check.is_empty() && join_rel(base, spec.install_check).is_dir() {
         return true;
     }
+    if spec.id == "dsh" && resolve_dsh_home(env).is_dir() {
+        return true;
+    }
     if spec.id == "trae" && base.join("Trae CN").is_dir() {
         return true;
     }
     false
+}
+
+/// 解析 DeepSeek Harness 数据根目录（优先 `DSH_HOME`，否则回退 `~/.dsh`）。
+pub fn resolve_dsh_home(env: &ClientEnv) -> PathBuf {
+    if let Some(ref dh) = env.dsh_home {
+        if !dh.as_os_str().is_empty() {
+            return dh.clone();
+        }
+    }
+    env.home_dir.join(".dsh")
 }

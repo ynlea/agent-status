@@ -920,7 +920,16 @@ fn detect_agent_installed(
         "claude" => vec![home.join(".claude")],
         "codex" => vec![home.join(".codex")],
         "gemini" => vec![home.join(".gemini")],
-        "dsh" => vec![home.join(".dsh")],
+        "dsh" => {
+            let mut dirs = vec![home.join(".dsh")];
+            if let Ok(raw) = std::env::var("DSH_HOME") {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    dirs.push(PathBuf::from(trimmed));
+                }
+            }
+            dirs
+        }
         "copilot" => vec![home.join(".copilot")],
         "kimi" => vec![home.join(".kimi-code"), home.join(".kimi")],
         "qwen" => vec![home.join(".qwen")],

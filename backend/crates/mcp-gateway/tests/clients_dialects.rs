@@ -11,8 +11,8 @@ use mcp_gateway::{McpClientDialectManager, McpGatewayError};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-fn all_16_presets_across_7_dialects_apply_idempotently() -> TestResult {
-    assert_eq!(SUPPORTED_CLIENT_SPECS.len(), 16);
+fn all_17_presets_across_8_dialects_apply_idempotently() -> TestResult {
+    assert_eq!(SUPPORTED_CLIENT_SPECS.len(), 17);
     let dir = tempfile::tempdir()?;
     let env = ClientEnv::for_test_root(dir.path());
     let mgr = LocalClientDialectManager::new(
@@ -42,8 +42,97 @@ fn all_16_presets_across_7_dialects_apply_idempotently() -> TestResult {
     }
 
     let scan = mgr.scan_clients(false)?;
-    assert_eq!(scan.clients.len(), 16);
+    assert_eq!(scan.clients.len(), 17);
     assert!(scan.clients.iter().all(|c| c.configured && c.file_exists));
+    Ok(())
+}
+
+#[test]
+fn dsh_cordis_yaml_preserves_comments_js_tags_and_is_idempotent() -> TestResult {
+    use mcp_gateway::clients::dsh_yaml::{extract_dsh_mcp_servers, remove_dsh_cordis_entry};
+    use mcp_gateway::clients::presets::candidate_targets;
+
+    let dir = tempfile::tempdir()?;
+    let dsh_home = dir.path().join("custom-dsh");
+    let profile_dir = dsh_home.join("profiles").join("desktop");
+    fs::create_dir_all(&profile_dir)?;
+    let patch_path = profile_dir.join("cordis.patch.yml");
+    let initial = concat!(
+        "# user comment kept\n",
+        "- id: ui-theme\n",
+        "  name: \"@deepseek-ai/dsh-client-ui-theme\"\n",
+        "  config:\n",
+        "    preference: dark\n",
+        "- insert:\n",
+        "    - id: browser-use\n",
+        "      name: '@deepseek-ai/dsh-browser-use'\n",
+        "    - id: mcp-github\n",
+        "      name: '@deepseek-ai/dsh-mcp-client'\n",
+        "      config:\n",
+        "        serverName: github\n",
+        "        transport: stdio\n",
+        "        command: npx\n",
+        "        args:\n",
+        "          - '-y'\n",
+        "          - '@modelcontextprotocol/server-github'\n",
+        "        env:\n",
+        "          GITHUB_TOKEN: !!js process.env.GITHUB_TOKEN\n",
+    );
+    fs::write(&patch_path, initial)?;
+
+    let mut env = ClientEnv::for_test_root(dir.path());
+    env.dsh_home = Some(dsh_home.clone());
+
+    let targets = candidate_targets("dsh", &env)?;
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].path, patch_path);
+
+    let extracted = extract_dsh_mcp_servers(initial.as_bytes())?;
+    assert!(extracted.contains_key("github"));
+    assert_eq!(
+        extracted["github"].get("command").and_then(|v| v.as_str()),
+        Some("npx")
+    );
+    assert_eq!(
+        extracted["github"]
+            .get("env")
+            .and_then(|v| v.get("GITHUB_TOKEN"))
+            .and_then(|v| v.as_str()),
+        Some("!!js process.env.GITHUB_TOKEN")
+    );
+
+    let mgr = LocalClientDialectManager::new(
+        env,
+        dir.path().join("snapshots"),
+        String::from("m1"),
+        String::from("http://127.0.0.1:18790/mcp"),
+        String::from("qy_ent_0123456789abcdef0123456789abcdef"),
+    );
+
+    let applied = mgr.apply_client("dsh", None, "qingya", false)?;
+    assert!(applied.ok && applied.configured && !applied.unchanged);
+    let after = fs::read_to_string(&patch_path)?;
+    assert!(after.contains("# user comment kept"));
+    assert!(after.contains("GITHUB_TOKEN: !!js process.env.GITHUB_TOKEN"));
+    assert!(after.contains("name: '@deepseek-ai/dsh-mcp-client'"));
+    assert!(after.contains("transport: streamable-http"));
+    assert!(after.contains("url: \"http://127.0.0.1:18790/mcp\""));
+
+    let second = mgr.apply_client("dsh", None, "qingya", false)?;
+    assert!(second.unchanged);
+
+    let (removed, changed, empty_doc) = remove_dsh_cordis_entry(after.as_bytes(), "qingya")?;
+    assert!(changed && !empty_doc);
+    let removed_text = String::from_utf8(removed)?;
+    assert!(removed_text.contains("# user comment kept"));
+    assert!(removed_text.contains("mcp-github"));
+    assert!(!removed_text.contains("mcp-qingya"));
+
+    let (only_empty, ch2, emp2) = remove_dsh_cordis_entry(
+        b"- insert:\n    - id: mcp-qingya\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: \"qingya\"\n        transport: streamable-http\n        url: \"http://127.0.0.1:18790/mcp\"\n",
+        "qingya",
+    )?;
+    assert!(ch2 && emp2 && only_empty.is_empty());
     Ok(())
 }
 

@@ -3495,6 +3495,7 @@ components:
       - json
       - jsonc
       - toml
+      - yaml
     McpClientImportResult:
       type: object
       required:

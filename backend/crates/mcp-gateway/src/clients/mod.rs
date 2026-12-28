@@ -1,4 +1,5 @@
 pub mod dialects;
+pub mod dsh_yaml;
 pub mod jsonc;
 pub mod presets;
 pub mod scanner;

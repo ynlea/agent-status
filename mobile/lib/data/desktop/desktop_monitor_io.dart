@@ -1252,6 +1252,22 @@ class DesktopMonitorController {
     return secret;
   }
 
+  /// 旧版配置未显式写入 `usage_enabled` 时按默认开启回填；显式关闭保持不变。
+  @visibleForTesting
+  static void ensureUsageCollectionDefault(Map<String, dynamic> doc) {
+    if (!doc.containsKey('usage_enabled')) {
+      doc['usage_enabled'] = true;
+    }
+  }
+
+  /// 确保托管与本地监测配置默认开启技能管理与远程探测，同时保留用户显式关闭配置。
+  @visibleForTesting
+  static void ensureSkillsSyncDefault(Map<String, dynamic> doc) {
+    if (!doc.containsKey('skills_enabled')) {
+      doc['skills_enabled'] = true;
+    }
+  }
+
   /// 生成本地模式完全隔离的 `local-monitor.json` 配置（绝不触碰 `~/.agent-status/`）。
   @visibleForTesting
   static Future<
@@ -1310,6 +1326,8 @@ class DesktopMonitorController {
     doc['usage_state_file'] = '$localDir${sep}usage-cursors.json';
     doc['quota_state_file'] = '$localDir${sep}quota-cache.json';
     doc['mcp_data_dir'] = '$localDir${sep}mcp';
+    ensureUsageCollectionDefault(doc);
+    ensureSkillsSyncDefault(doc);
 
     final encoded = const JsonEncoder.withIndent('  ').convert(doc);
     final tmpFile = File('${cfgFile.path}.tmp');
@@ -1568,6 +1586,8 @@ class DesktopMonitorController {
       doc['usage_state_file'] =
           '$home$sep.agent-status${sep}usage-cursors.json';
     }
+    ensureUsageCollectionDefault(doc);
+    ensureSkillsSyncDefault(doc);
 
     final encoded = const JsonEncoder.withIndent('  ').convert(doc);
     final tmpFile = File('${cfgFile.path}.tmp');

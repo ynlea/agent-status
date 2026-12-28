@@ -3769,6 +3769,16 @@ class _AddWorkspaceAgentSheetState
         _error = ref.read(skillRepositoryProvider).error ??
             ref.read(mcpGatewayRepositoryProvider).error ??
             '未能扫描到本机已安装的编码代理';
+      } else if (sRes == null) {
+        final skillErr = ref.read(skillRepositoryProvider).error?.trim();
+        _error = skillErr != null && skillErr.isNotEmpty
+            ? '技能代理探测失败，仅显示网关预设代理（如 DSH 等代理可能未列出）：$skillErr'
+            : '技能代理探测失败，仅显示网关预设代理（如 DSH 等代理可能未列出）';
+      } else if (mRes == null) {
+        final mcpErr = ref.read(mcpGatewayRepositoryProvider).error?.trim();
+        _error = mcpErr != null && mcpErr.isNotEmpty
+            ? 'MCP 网关客户端扫描失败，仅显示技能探测代理：$mcpErr'
+            : 'MCP 网关客户端扫描失败，仅显示技能探测代理';
       }
     });
   }

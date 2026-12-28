@@ -299,7 +299,7 @@ impl MonitorConfig {
     }
 
     pub fn usage_scan_enabled(&self) -> bool {
-        self.usage_enabled.unwrap_or(false)
+        self.usage_enabled.unwrap_or(true)
     }
 
     pub fn file_watch_enabled(&self) -> bool {
@@ -316,7 +316,8 @@ impl MonitorConfig {
     }
 
     pub fn skills_enabled(&self) -> bool {
-        self.skills_enabled.unwrap_or(false)
+        // 默认开启技能管理与远程 skill_scan 探测；仅在显式写入 false 时关闭。
+        self.skills_enabled.unwrap_or(true)
     }
 
     pub fn effective_report_interval_sec(&self) -> u32 {
@@ -1664,5 +1665,29 @@ mod tests {
             ..MonitorConfig::default()
         };
         assert!(!disabled.mcp_enabled());
+    }
+
+    #[test]
+    fn skills_sync_defaults_to_enabled_but_honors_explicit_disable() {
+        let cfg = MonitorConfig::default();
+        assert!(cfg.skills_enabled());
+
+        let disabled = MonitorConfig {
+            skills_enabled: Some(false),
+            ..MonitorConfig::default()
+        };
+        assert!(!disabled.skills_enabled());
+    }
+
+    #[test]
+    fn usage_collection_defaults_on_but_honors_explicit_disable() {
+        let cfg = MonitorConfig::default();
+        assert!(cfg.usage_scan_enabled());
+
+        let disabled = MonitorConfig {
+            usage_enabled: Some(false),
+            ..MonitorConfig::default()
+        };
+        assert!(!disabled.usage_scan_enabled());
     }
 }
