@@ -19,6 +19,20 @@ jobs:
   build-rust:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            asset_name: qingya-linux-amd64
+            bin_name: qingya
+            rustflags: -C target-feature=+crt-static
+            smoke_check: true
+          - target: aarch64-unknown-linux-musl
+            asset_name: qingya-linux-arm64
+            bin_name: qingya
+            rustflags: -C target-feature=+crt-static
+            smoke_check: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -26,81 +40,133 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnu
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend -> target
+          shared-key: rust-${{ matrix.target }}
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
+        with:
+          use-cache: true
 
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@cargo-zigbuild
 
-      - name: Cross-compile unified qingya binaries
+      - name: Cross-compile ${{ matrix.asset_name }}
         env:
           QINGYA_BUILD_VERSION: ${{ github.ref_name }}
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
-          CFLAGS_x86_64_pc_windows_gnu: -Wno-error=date-time
+          CARGO_BUILD_RUSTFLAGS: ${{ matrix.rustflags }}
         run: |
           set -euo pipefail
           out=dist/release
           mkdir -p "$out"
           ver="${GITHUB_REF_NAME}"
-          echo "QINGYA_BUILD_VERSION=${ver}"
+          target="${{ matrix.target }}"
+          asset_name="${{ matrix.asset_name }}"
+          bin_name="${{ matrix.bin_name }}"
+          echo "building ${asset_name} (${target}) QINGYA_BUILD_VERSION=${ver}"
 
-          build_one() {
-            local target="$1" asset_name="$2" bin_name="$3"
-            echo "building ${asset_name} (${target})"
-            cargo zigbuild --release --locked \
-              --manifest-path backend/Cargo.toml \
-              --bin qingya \
-              --target "$target"
-            cp -f "backend/target/${target}/release/${bin_name}" "$out/${asset_name}"
-          }
-
-          build_one x86_64-unknown-linux-musl qingya-linux-amd64 qingya
-          build_one aarch64-unknown-linux-musl qingya-linux-arm64 qingya
-          build_one x86_64-pc-windows-gnu qingya-windows-amd64.exe qingya.exe
-
-          chmod +x "$out/qingya-linux-amd64" "$out/qingya-linux-arm64"
-
-          # 冒烟校验：确认 linux amd64 单二进制可运行且 --version 输出正常
-          got="$("$out/qingya-linux-amd64" --version | head -n1 | tr -d '\r\n')"
-          echo "qingya --version => ${got}"
-          if [ -z "$got" ]; then
-            echo "qingya --version returned empty output" >&2
-            exit 1
-          fi
-          got_norm="${got#qingya }"
-          got_norm="${got_norm#v}"
-          want_norm="${ver#v}"
-          if [ "$got_norm" != "$want_norm" ]; then
-            echo "::warning::qingya --version (${got_norm}) differs from tag (${want_norm})"
+          if [ "${target}" = "x86_64-unknown-linux-musl" ]; then
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="${CARGO_BUILD_RUSTFLAGS}"
+          elif [ "${target}" = "aarch64-unknown-linux-musl" ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="${CARGO_BUILD_RUSTFLAGS}"
           fi
 
-          # 纯静态 musl 校验：禁止出现任何宿主机动态库依赖
-          ldd_out="$(ldd "$out/qingya-linux-amd64" 2>&1 || true)"
-          echo "ldd qingya-linux-amd64 => ${ldd_out}"
-          if ! printf '%s' "$ldd_out" | grep -Eqi 'not a dynamic executable|statically linked'; then
-            echo "expected pure-static musl binary, got dynamic dependencies:" >&2
-            echo "$ldd_out" >&2
-            exit 1
+          cargo zigbuild --release --locked \
+            --manifest-path backend/Cargo.toml \
+            --bin qingya \
+            --target "$target"
+          cp -f "backend/target/${target}/release/${bin_name}" "$out/${asset_name}"
+          chmod +x "$out/${asset_name}"
+
+          if [ "${{ matrix.smoke_check }}" = "true" ]; then
+            # 冒烟校验：确认 linux amd64 单二进制可运行且 --version 输出正常
+            got="$("$out/${asset_name}" --version | head -n1 | tr -d '\r\n')"
+            echo "qingya --version => ${got}"
+            if [ -z "$got" ]; then
+              echo "qingya --version returned empty output" >&2
+              exit 1
+            fi
+            got_norm="${got#qingya }"
+            got_norm="${got_norm#v}"
+            want_norm="${ver#v}"
+            if [ "$got_norm" != "$want_norm" ]; then
+              echo "::warning::qingya --version (${got_norm}) differs from tag (${want_norm})"
+            fi
+
+            # 纯静态 musl 校验：禁止出现任何宿主机动态库依赖
+            ldd_out="$(ldd "$out/${asset_name}" 2>&1 || true)"
+            echo "ldd ${asset_name} => ${ldd_out}"
+            if ! printf '%s' "$ldd_out" | grep -Eqi 'not a dynamic executable|statically linked'; then
+              echo "expected pure-static musl binary, got dynamic dependencies:" >&2
+              echo "$ldd_out" >&2
+              exit 1
+            fi
           fi
 
-          file "$out/qingya-linux-amd64" "$out/qingya-linux-arm64" "$out/qingya-windows-amd64.exe"
-          (cd "$out" && sha256sum qingya-linux-amd64 qingya-linux-arm64 qingya-windows-amd64.exe > sha256sums.txt)
-          ls -lh "$out"
-          cat "$out/sha256sums.txt"
+          file "$out/${asset_name}"
+          ls -lh "$out/${asset_name}"
 
-      - name: Upload Rust artifacts
+      - name: Upload Rust artifact (${{ matrix.asset_name }})
         uses: actions/upload-artifact@v4
         with:
-          name: rust-binaries
-          path: dist/release/*
+          name: rust-binary-${{ matrix.asset_name }}
+          path: dist/release/${{ matrix.asset_name }}
+          if-no-files-found: error
+
+  build-rust-windows:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend -> target
+          shared-key: rust-x86_64-pc-windows-gnu
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          use-cache: true
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Cross-compile qingya-windows-amd64.exe
+        env:
+          QINGYA_BUILD_VERSION: ${{ github.ref_name }}
+          CFLAGS_x86_64_pc_windows_gnu: -Wno-error=date-time
+        run: |
+          set -euo pipefail
+          out=dist/release
+          mkdir -p "$out"
+          echo "building qingya-windows-amd64.exe (x86_64-pc-windows-gnu) QINGYA_BUILD_VERSION=${GITHUB_REF_NAME}"
+
+          cargo zigbuild --release --locked \
+            --manifest-path backend/Cargo.toml \
+            --bin qingya \
+            --target x86_64-pc-windows-gnu
+          cp -f "backend/target/x86_64-pc-windows-gnu/release/qingya.exe" "$out/qingya-windows-amd64.exe"
+          file "$out/qingya-windows-amd64.exe"
+          ls -lh "$out/qingya-windows-amd64.exe"
+
+      - name: Upload Rust Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-binary-qingya-windows-amd64.exe
+          path: dist/release/qingya-windows-amd64.exe
           if-no-files-found: error
 
   build-flutter-android:
@@ -124,6 +190,16 @@ jobs:
         with:
           channel: stable
           cache: true
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('mobile/android/**/*.gradle*', 'mobile/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-android-
 
       - name: Flutter pub get
         run: flutter pub get
@@ -176,7 +252,7 @@ jobs:
 
   build-flutter-windows:
     if: github.event_name == 'push'
-    needs: [build-rust]
+    needs: [build-rust-windows]
     runs-on: windows-latest
     defaults:
       run:
@@ -185,10 +261,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download Rust binaries for desktop bundling
+      - name: Download Rust Windows binary for desktop bundling
         uses: actions/download-artifact@v4
         with:
-          name: rust-binaries
+          name: rust-binary-qingya-windows-amd64.exe
           path: dist/rust-binaries
 
       - name: Ensure unzip is available for Flutter setup
@@ -242,8 +318,13 @@ jobs:
       - name: Install Inno Setup
         shell: pwsh
         run: |
-          choco install innosetup -y --no-progress
-          # Chinese language file may be missing on some images; English-only is fine
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          } else {
+            Write-Host "Inno Setup already installed: $iscc"
+          }
 
       - name: Package setup.exe
         shell: pwsh
@@ -271,7 +352,7 @@ jobs:
 
   release:
     if: github.event_name == 'push'
-    needs: [build-rust, build-flutter-android, build-flutter-windows]
+    needs: [build-rust, build-rust-windows, build-flutter-android, build-flutter-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -283,7 +364,8 @@ jobs:
       - name: Download Rust artifacts
         uses: actions/download-artifact@v4
         with:
-          name: rust-binaries
+          pattern: rust-binary-*
+          merge-multiple: true
           path: dist/release
 
       - name: Download Flutter Android artifacts
