@@ -330,6 +330,31 @@ pub struct CodexParseResult {
     pub codex_turn: CodexTurnState,
 }
 
+/// 记录本步骤内的一条模型输出事件时间，首次命中时锁定步骤起始锚点。
+fn codex_mark_step_item(turn_state: &mut CodexTurnState, ts_ns: i64) {
+    if ts_ns <= 0 {
+        return;
+    }
+    if turn_state.step_first_item_ns == 0 {
+        turn_state.step_start_ns = turn_state.turn_start_ns.max(turn_state.last_tool_output_ns);
+        turn_state.step_first_item_ns = ts_ns;
+    }
+    turn_state.step_last_item_ns = ts_ns;
+}
+
+/// 由事件时间戳推算本步 `(ttft_ms, duration_ms)`；缺少锚点时返回 `(0, 0)`。
+fn codex_step_timing(turn_state: &CodexTurnState) -> (i64, i64) {
+    let start = turn_state.step_start_ns;
+    let first = turn_state.step_first_item_ns;
+    let last = turn_state.step_last_item_ns;
+    if start <= 0 || first <= start || last < first {
+        return (0, 0);
+    }
+    let ttft = (first - start).saturating_add(500_000) / 1_000_000;
+    let duration = (last - start).saturating_add(500_000) / 1_000_000;
+    (ttft.max(0), duration.max(0))
+}
+
 /// 增量解析单个 Codex `rollout-*.jsonl` 文件（含中断偏移前缀恢复、累计饱和差分、子代理复放跳过与跨周期耗时回填）。
 #[expect(clippy::too_many_arguments, reason = "显式传递增量游标持久化字段避免隐式状态")]
 pub fn parse_codex_usage_file_with_state(
@@ -427,8 +452,13 @@ pub fn parse_codex_usage_file_with_state(
                     }
                 }
                 "turn_context" => {
+                    // 回合计时锚点由 task_started / 上一步工具输出维护，复位状态时保留。
+                    let turn_start_ns = turn_state.turn_start_ns;
+                    let last_tool_output_ns = turn_state.last_tool_output_ns;
                     turn_state = CodexTurnState {
                         expect_turn_start: true,
+                        turn_start_ns,
+                        last_tool_output_ns,
                         ..CodexTurnState::default()
                     };
                     first_in_batch_idx = None;
@@ -439,6 +469,36 @@ pub fn parse_codex_usage_file_with_state(
                         cur_model = m;
                     }
                 }
+                "response_item" => {
+                    let Some(ts_ns) = parse_rfc3339_ns(&rec, "timestamp") else {
+                        return;
+                    };
+                    let item_type = payload
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    match item_type {
+                        // 工具输出写入时刻即下一轮模型请求的起点。
+                        "function_call_output" | "custom_tool_call_output" => {
+                            turn_state.last_tool_output_ns = ts_ns;
+                        }
+                        "reasoning"
+                        | "function_call"
+                        | "custom_tool_call"
+                        | "local_shell_call"
+                        | "web_search_call" => {
+                            codex_mark_step_item(&mut turn_state, ts_ns);
+                        }
+                        "message"
+                            if payload.get("role").and_then(Value::as_str)
+                                == Some("assistant") =>
+                        {
+                            codex_mark_step_item(&mut turn_state, ts_ns);
+                        }
+                        _ => {}
+                    }
+                }
                 "event_msg" => {
                     let ptype = payload
                         .get("type")
@@ -446,9 +506,20 @@ pub fn parse_codex_usage_file_with_state(
                         .unwrap_or("")
                         .trim();
                     match ptype {
+                        "task_started" => {
+                            if let Some(ts_ns) = parse_rfc3339_ns(&rec, "timestamp") {
+                                turn_state.turn_start_ns = ts_ns;
+                            }
+                            turn_state.step_start_ns = 0;
+                            turn_state.step_first_item_ns = 0;
+                            turn_state.step_last_item_ns = 0;
+                            turn_state.last_tool_output_ns = 0;
+                        }
                         "user_message" => {
+                            let turn_start_ns = parse_rfc3339_ns(&rec, "timestamp").unwrap_or(0);
                             turn_state = CodexTurnState {
                                 expect_turn_start: true,
+                                turn_start_ns,
                                 ..CodexTurnState::default()
                             };
                             first_in_batch_idx = None;
@@ -465,6 +536,16 @@ pub fn parse_codex_usage_file_with_state(
                             if let Some(m) = first_str(info, &["model"]) {
                                 cur_model = m;
                             }
+                            // 本步用量落账：先按事件时间戳取出本步首字与耗时，再切换到下一步锚点。
+                            let (step_ttft_ms, step_dur_ms) = codex_step_timing(&turn_state);
+                            let step_stream_ms = if step_ttft_ms > 0 && step_dur_ms > step_ttft_ms {
+                                step_dur_ms - step_ttft_ms
+                            } else {
+                                0
+                            };
+                            turn_state.step_start_ns = 0;
+                            turn_state.step_first_item_ns = 0;
+                            turn_state.step_last_item_ns = 0;
                             let total = info.get("total_token_usage").and_then(Value::as_object);
                             let last = info.get("last_token_usage").and_then(Value::as_object);
                             if total.is_none() && last.is_none() {
@@ -583,9 +664,9 @@ pub fn parse_codex_usage_file_with_state(
                                 cache_write_1h_tokens: 0,
                                 cache_read_tokens: cached,
                                 reported_cost_usd: None,
-                                duration_ms: 0,
-                                ttft_ms: 0,
-                                streaming_ms: 0,
+                                duration_ms: step_dur_ms,
+                                ttft_ms: step_ttft_ms,
+                                streaming_ms: step_stream_ms,
                                 is_turn_start,
                             };
 
@@ -632,14 +713,15 @@ pub fn parse_codex_usage_file_with_state(
 
                             if let Some(idx) = first_in_batch_idx {
                                 if let Some(ev) = events.get_mut(idx) {
-                                    if ttft_ms > 0 && ev.ttft_ms == 0 {
+                                    // task_complete 的回合首字是精确值，覆盖解析期按事件时间戳推算的近似值。
+                                    if ttft_ms > 0 {
                                         ev.ttft_ms = ttft_ms;
                                     }
-                                    if apply_dur > 0 && ev.duration_ms == 0 {
+                                    if apply_dur > 0 {
                                         ev.duration_ms = apply_dur;
-                                    }
-                                    if apply_stream > 0 && ev.streaming_ms == 0 {
-                                        ev.streaming_ms = apply_stream;
+                                        if apply_stream > 0 {
+                                            ev.streaming_ms = apply_stream;
+                                        }
                                     }
                                 }
                             } else if !turn_state.dedupe_key.is_empty()
@@ -1079,6 +1161,71 @@ mod tests {
         assert_eq!(child_res.events.len(), 1);
         assert_eq!(child_res.events.first().map(|e| e.input_tokens), Some(200));
         assert_eq!(child_res.events.first().map(|e| e.output_tokens), Some(30));
+        Ok(())
+    }
+
+    /// 多步回合：每步按事件时间戳推算首字与耗时（≈ 每步均有 TPS），单步回合由 task_complete 精确覆盖。
+    #[test]
+    fn codex_multistep_step_timing_from_event_timestamps(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rollout-2026-12-14-steps.jsonl");
+        let body = concat!(
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-14T10:00:00Z\",\"payload\":{\"type\":\"task_started\"}}\n",
+            "{\"type\":\"response_item\",\"timestamp\":\"2026-12-14T10:00:00.100Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\"}}\n",
+            "{\"type\":\"turn_context\",\"timestamp\":\"2026-12-14T10:00:00.200Z\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n",
+            // 第一步：02.000 首字 -> 03.000 结束，工具 05.500 返回
+            "{\"type\":\"response_item\",\"timestamp\":\"2026-12-14T10:00:02.000Z\",\"payload\":{\"type\":\"reasoning\"}}\n",
+            "{\"type\":\"response_item\",\"timestamp\":\"2026-12-14T10:00:03.000Z\",\"payload\":{\"type\":\"custom_tool_call\"}}\n",
+            "{\"type\":\"response_item\",\"timestamp\":\"2026-12-14T10:00:05.500Z\",\"payload\":{\"type\":\"custom_tool_call_output\"}}\n",
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-14T10:00:05.501Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":0,\"output_tokens\":100},\"last_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":0,\"output_tokens\":100}}}}\n",
+            // 第二步：07.000 首字 -> 09.000 结束
+            "{\"type\":\"response_item\",\"timestamp\":\"2026-12-14T10:00:07.000Z\",\"payload\":{\"type\":\"reasoning\"}}\n",
+            "{\"type\":\"response_item\",\"timestamp\":\"2026-12-14T10:00:09.000Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\"}}\n",
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-14T10:00:09.001Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":1500,\"cached_input_tokens\":0,\"output_tokens\":150},\"last_token_usage\":{\"input_tokens\":500,\"cached_input_tokens\":0,\"output_tokens\":50}}}}\n",
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-14T10:00:09.100Z\",\"payload\":{\"type\":\"task_complete\",\"time_to_first_token_ms\":2000,\"duration_ms\":9100}}\n"
+        );
+        fs::write(&path, body)?;
+
+        let mut buf = String::new();
+        let res = parse_codex_usage_file_with_state(&path, 0, "", "", "", None, None, 0, &mut buf)?;
+        assert_eq!(res.events.len(), 2);
+        let ev1 = res.events.first().ok_or("missing ev1")?;
+        assert_eq!(ev1.ttft_ms, 2000);
+        assert_eq!(ev1.duration_ms, 3000);
+        assert_eq!(ev1.streaming_ms, 1000);
+        assert!(ev1.is_turn_start);
+        let ev2 = res.events.get(1).ok_or("missing ev2")?;
+        assert_eq!(ev2.ttft_ms, 1500);
+        assert_eq!(ev2.duration_ms, 3500);
+        assert_eq!(ev2.streaming_ms, 2000);
+        assert!(!ev2.is_turn_start);
+        Ok(())
+    }
+
+    /// 单步回合：task_complete 的精确耗时覆盖解析期推算值，工具输出不污染下一步。
+    #[test]
+    fn codex_single_step_task_complete_overrides_derived_timing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rollout-2026-12-14-single.jsonl");
+        let body = concat!(
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-14T10:00:00Z\",\"payload\":{\"type\":\"task_started\"}}\n",
+            "{\"type\":\"turn_context\",\"timestamp\":\"2026-12-14T10:00:00.100Z\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n",
+            "{\"type\":\"response_item\",\"timestamp\":\"2026-12-14T10:00:02.000Z\",\"payload\":{\"type\":\"reasoning\"}}\n",
+            "{\"type\":\"response_item\",\"timestamp\":\"2026-12-14T10:00:03.000Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\"}}\n",
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-14T10:00:03.001Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":0,\"output_tokens\":100},\"last_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":0,\"output_tokens\":100}}}}\n",
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-14T10:00:03.100Z\",\"payload\":{\"type\":\"task_complete\",\"time_to_first_token_ms\":2100,\"duration_ms\":3300}}\n"
+        );
+        fs::write(&path, body)?;
+
+        let mut buf = String::new();
+        let res = parse_codex_usage_file_with_state(&path, 0, "", "", "", None, None, 0, &mut buf)?;
+        assert_eq!(res.events.len(), 1);
+        let ev = res.events.first().ok_or("missing ev")?;
+        assert_eq!(ev.ttft_ms, 2100);
+        assert_eq!(ev.duration_ms, 3300);
+        assert_eq!(ev.streaming_ms, 1200);
         Ok(())
     }
 }

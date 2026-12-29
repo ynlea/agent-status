@@ -185,6 +185,22 @@ pub struct UsageTimingPatch {
 }
 
 /// 单会话上下文窗口词元构成快照（仅存词元计数，不存任何对话原文）。
+/// 计时补丁与事件的会话标识兼容判断：允许 rollout 文件名（含会话 UUID 后缀）与 OTel 会话 UUID 相互匹配。
+pub fn timing_session_ids_compatible(patch_sid: &str, event_sid: &str) -> bool {
+    let patch = patch_sid.trim().to_ascii_lowercase();
+    let event = event_sid.trim().to_ascii_lowercase();
+    if patch.is_empty() || event.is_empty() || patch == event {
+        return true;
+    }
+    if patch.len() >= 8 && event.ends_with(&patch) {
+        return true;
+    }
+    if event.len() >= 8 && patch.ends_with(&event) {
+        return true;
+    }
+    false
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct SessionContextBreakdown {
     pub agent: String,

@@ -91,6 +91,12 @@ pub struct MonitorConfig {
     pub usage_dirs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub otel_files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otel_receiver_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub otel_receiver_listen: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub otel_receiver_file: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage_disabled_agents: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -288,6 +294,17 @@ impl MonitorConfig {
         if cfg.command_poll_sec.is_none() {
             cfg.command_poll_sec = Some(30);
         }
+        if cfg.otel_receiver_listen.trim().is_empty() {
+            cfg.otel_receiver_listen = String::from("127.0.0.1:4318");
+        }
+        if cfg.otel_receiver_file.trim().is_empty() && !home.as_os_str().is_empty() {
+            cfg.otel_receiver_file = home
+                .join(".agent-status")
+                .join("otel")
+                .join("codex.jsonl")
+                .display()
+                .to_string();
+        }
 
         cfg.config_path = Some(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         cfg.usage_auto_discover = true;
@@ -308,6 +325,31 @@ impl MonitorConfig {
 
     pub fn quota_sync_enabled(&self) -> bool {
         self.quota_enabled.unwrap_or(false)
+    }
+
+    /// 本机 OTLP/HTTP 接收器默认开启，便于 Codex 等代理直接推送遥测。
+    pub fn otel_receiver_enabled(&self) -> bool {
+        self.otel_receiver_enabled.unwrap_or(true)
+    }
+
+    pub fn effective_otel_receiver_listen(&self) -> String {
+        let raw = self.otel_receiver_listen.trim();
+        if raw.is_empty() {
+            String::from("127.0.0.1:4318")
+        } else {
+            raw.to_owned()
+        }
+    }
+
+    /// OTLP 接收器落盘文件；未配置且无法定位家目录时返回空路径。
+    pub fn effective_otel_receiver_file(&self) -> PathBuf {
+        if !self.otel_receiver_file.trim().is_empty() {
+            let home = self.home_dir();
+            return expand_home_path(&self.otel_receiver_file, home.as_deref());
+        }
+        self.home_dir()
+            .map(|h| h.join(".agent-status").join("otel").join("codex.jsonl"))
+            .unwrap_or_default()
     }
 
     pub fn mcp_enabled(&self) -> bool {

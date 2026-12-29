@@ -107,6 +107,21 @@ pub struct CodexTurnState {
     pub first_ttft_ms: i64,
     #[serde(default)]
     pub first_duration_ms: i64,
+    /// 本回合开始时间（task_started 事件时间戳，纳秒）。
+    #[serde(default)]
+    pub turn_start_ns: i64,
+    /// 当前步骤的起始锚点（回合开始或上一步工具输出，纳秒）。
+    #[serde(default)]
+    pub step_start_ns: i64,
+    /// 当前步骤内第一条模型输出事件时间（≈ 首字到达，纳秒）。
+    #[serde(default)]
+    pub step_first_item_ns: i64,
+    /// 当前步骤内最后一条模型输出事件时间（≈ 本步结束，纳秒）。
+    #[serde(default)]
+    pub step_last_item_ns: i64,
+    /// 最近一次工具输出事件时间（下一步骤的起点，纳秒）。
+    #[serde(default)]
+    pub last_tool_output_ns: i64,
 }
 
 /// Hermes / Droid / Goose / Zed 累计差值持久化基线。

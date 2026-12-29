@@ -10,6 +10,7 @@ pub mod liveness;
 pub mod markers;
 pub mod orca_wsl;
 pub mod otel;
+pub mod otel_receiver;
 pub mod plugins;
 pub mod quota_common;
 pub mod quota_sync;

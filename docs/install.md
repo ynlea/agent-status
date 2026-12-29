@@ -142,6 +142,25 @@ Windows 常驻：进程 + 可选「登录时」计划任务（`AgentStatusServer
 
 如需覆盖默认目录或关闭指定渠道，可在 `monitor.json` 中配置 `usage_dirs`（键为渠道标识）与 `usage_disabled_agents`。Windows 主机还支持自动探测 WSL 发行版内的 Linux 代理日志，可通过 `usage_wsl_mode` 或环境变量 `AGENT_STATUS_WSL_MODE` 控制策略（`both` 默认双扫 / `native-only` / `wsl-only` / `wsl-first` / `native-first`）。
 
+### Codex 每步首字延时与 TPS（本地 OTLP 接收器）
+
+Codex 的 rollout 只在回合末尾给出整回合的 `time_to_first_token_ms` 与 `duration_ms`。监测端现在会按 rollout 事件时间戳推算每一步的首字与耗时，因此多步回合（含工具调用）也能得到每步 TPS。
+
+监测端同时内置本地 OTLP/HTTP JSON 接收器（默认监听 `127.0.0.1:4318`，落盘 `~/.agent-status/otel/codex.jsonl`，可用 `monitor.json` 的 `otel_receiver_enabled`、`otel_receiver_listen`、`otel_receiver_file` 调整）。在 Codex 配置里打开遥测后，每次请求的首字与耗时还会通过 OTel 日志补充回填：
+
+```toml
+[otel]
+log_user_prompt = false
+
+[otel.exporter.otlp-http]
+endpoint = "http://127.0.0.1:4318/v1/logs"
+protocol = "json"
+
+[otel.metrics_exporter.otlp-http]
+endpoint = "http://127.0.0.1:4318/v1/metrics"
+protocol = "json"
+```
+
 监测端默认按服务端单机配置启动本地 MCP 网关，监听地址默认为 `127.0.0.1:18790`。只有在 `monitor.json` 中明确写入 `"mcp_enabled": false` 时才关闭网关；修改监听端口应在设备页的单机网关设置中完成，避免本地配置与服务端配置不一致。
 
 ## 多代理技能管理（CLI 与本地中央库）

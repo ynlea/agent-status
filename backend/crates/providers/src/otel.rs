@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use core_types::usage::{UsageEvent, UsageTimingPatch};
+use core_types::usage::{timing_session_ids_compatible, UsageEvent, UsageTimingPatch};
 use foldhash::{HashSet, HashSetExt};
 use serde_json::{Map, Value};
 
@@ -90,6 +90,18 @@ pub fn discover_local_otel_files(cfg: &MonitorConfig) -> BTreeMap<String, Vec<Pa
             }
         }
     }
+
+    // 本机 OTLP 接收器落盘文件（Codex 等代理推送的遥测），与文件式 OTel 发现互为补充。
+    if cfg.otel_receiver_enabled() {
+        let receiver_file = cfg.effective_otel_receiver_file();
+        if !receiver_file.as_os_str().is_empty() && receiver_file.is_file() {
+            by_agent
+                .entry(String::from("codex"))
+                .or_default()
+                .push(receiver_file);
+        }
+    }
+
 
     for paths in by_agent.values_mut() {
         paths.sort();
@@ -182,15 +194,24 @@ pub fn parse_otel_timing_file(
     } else {
         from_offset
     };
-    file.seek(SeekFrom::Start(start_offset))
+    // Codex OTel 日志按批分多次上报，请求的 SSE 事件常跨多行/多批到达；
+    // 解析时回看一段已消费尾部，保证跨批事件能拼成完整请求（只为新行末尾的请求产出补丁）。
+    let read_start = if agent == "codex" {
+        start_offset.saturating_sub(CODEX_OTEL_LOOKBACK_BYTES)
+    } else {
+        start_offset
+    };
+    file.seek(SeekFrom::Start(read_start))
         .map_err(|source| ProviderError::Io {
             path: path.to_path_buf(),
             source,
         })?;
 
     let mut reader = BufReader::new(file);
-    let mut pos = start_offset;
+    let mut scan_pos = read_start;
+    let mut new_offset = start_offset;
     let mut patches = Vec::new();
+    let mut codex_accum = (agent == "codex").then(CodexOtelAccum::default);
 
     loop {
         line_buf.clear();
@@ -203,32 +224,76 @@ pub fn parse_otel_timing_file(
         if bytes_read == 0 {
             break;
         }
+        let bytes = u64::try_from(bytes_read).unwrap_or(0);
         let has_newline = line_buf.ends_with('\n');
         let trimmed = line_buf.trim();
         if !has_newline {
             if trimmed.is_empty() {
-                pos = pos.saturating_add(u64::try_from(bytes_read).unwrap_or(0));
+                scan_pos = scan_pos.saturating_add(bytes);
+                new_offset = new_offset.max(scan_pos);
                 break;
             }
             if trimmed.starts_with('{') {
                 if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    collect_otel_patches_from_value(&val, agent, fallback_ms, &mut patches);
-                    pos = pos.saturating_add(u64::try_from(bytes_read).unwrap_or(0));
+                    scan_pos = scan_pos.saturating_add(bytes);
+                    let line_is_new = scan_pos > start_offset;
+                    new_offset = new_offset.max(scan_pos);
+                    collect_otel_line(
+                        &val,
+                        agent,
+                        fallback_ms,
+                        line_is_new,
+                        &mut patches,
+                        codex_accum.as_mut(),
+                    );
                 }
             }
             break;
         }
 
-        pos = pos.saturating_add(u64::try_from(bytes_read).unwrap_or(0));
+        scan_pos = scan_pos.saturating_add(bytes);
+        let line_is_new = scan_pos > start_offset;
+        new_offset = new_offset.max(scan_pos);
         if trimmed.is_empty() {
             continue;
         }
         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            collect_otel_patches_from_value(&val, agent, fallback_ms, &mut patches);
+            collect_otel_line(
+                &val,
+                agent,
+                fallback_ms,
+                line_is_new,
+                &mut patches,
+                codex_accum.as_mut(),
+            );
         }
     }
 
-    Ok((patches, pos, file_size))
+    if let Some(accum) = codex_accum {
+        accum.finish(&mut patches);
+    }
+
+    Ok((patches, new_offset, file_size))
+}
+
+fn collect_otel_line(
+    val: &Value,
+    agent: &str,
+    fallback_ms: i64,
+    line_is_new: bool,
+    out: &mut Vec<UsageTimingPatch>,
+    codex_accum: Option<&mut CodexOtelAccum>,
+) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if let Some(accum) = codex_accum {
+        // 回看旧行只用于拼装请求，不重复产出通用补丁。
+        accum.push_payload(obj, line_is_new);
+    }
+    if line_is_new {
+        collect_otel_patches_from_value(val, agent, fallback_ms, out);
+    }
 }
 
 fn collect_otel_patches_from_value(
@@ -269,6 +334,10 @@ fn collect_otel_patches_from_value(
                     if let Some(recs) = sl.get("logRecords").and_then(Value::as_array) {
                         for rec in recs {
                             if let Some(rmap) = rec.as_object() {
+                                // Codex 业务事件由 CodexOtelAccum 重建，避免把单条日志误当独立计时。
+                                if agent == "codex" && is_codex_otel_record(rmap) {
+                                    continue;
+                                }
                                 if let Some(p) = parse_otel_record_map(rmap, agent, fallback_ms) {
                                     out.push(p);
                                 }
@@ -285,6 +354,210 @@ fn collect_otel_patches_from_value(
             out.push(p);
         }
     }
+}
+
+/// Codex OTLP 日志里的 `codex.*` 业务事件（`codex.sse_event` / `codex.api_request` 等）。
+fn is_codex_otel_record(rec: &Map<String, Value>) -> bool {
+    let attrs = otel_attr_map(rec);
+    attrs
+        .get("event.name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| name.starts_with("codex."))
+}
+
+const CODEX_OTEL_LOOKBACK_BYTES: u64 = 512 * 1024;
+
+#[derive(Default)]
+struct CodexOtelAccum {
+    sse: Vec<CodexSseLog>,
+    api: Vec<CodexApiLog>,
+}
+
+struct CodexSseLog {
+    ts_ms: i64,
+    kind: String,
+    duration_ms: i64,
+    conversation_id: String,
+    model: String,
+    line_is_new: bool,
+}
+
+struct CodexApiLog {
+    end_ms: i64,
+    duration_ms: i64,
+    conversation_id: String,
+}
+
+impl CodexOtelAccum {
+    fn push_payload(&mut self, payload: &Map<String, Value>, line_is_new: bool) {
+        let Some(rl_arr) = payload.get("resourceLogs").and_then(Value::as_array) else {
+            return;
+        };
+        for rl in rl_arr {
+            let Some(sl_arr) = rl.get("scopeLogs").and_then(Value::as_array) else {
+                continue;
+            };
+            for sl in sl_arr {
+                let Some(recs) = sl.get("logRecords").and_then(Value::as_array) else {
+                    continue;
+                };
+                for rec in recs {
+                    let Some(rmap) = rec.as_object() else {
+                        continue;
+                    };
+                    let attrs = otel_attr_map(rmap);
+                    let name = attrs
+                        .get("event.name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let conversation_id = attrs
+                        .get("conversation.id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if name == "codex.sse_event" {
+                        let Some(ts_ms) = otel_log_time_ms(rmap, &attrs) else {
+                            continue;
+                        };
+                        self.sse.push(CodexSseLog {
+                            ts_ms,
+                            kind: attrs
+                                .get("event.kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            duration_ms: first_i64(&attrs, &["duration_ms"]).unwrap_or(0).max(0),
+                            conversation_id,
+                            model: attrs
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            line_is_new,
+                        });
+                    } else if name == "codex.api_request" {
+                        let endpoint = attrs.get("endpoint").and_then(Value::as_str).unwrap_or("");
+                        if !endpoint.ends_with("/responses") {
+                            continue;
+                        }
+                        let Some(end_ms) = otel_log_time_ms(rmap, &attrs) else {
+                            continue;
+                        };
+                        self.api.push(CodexApiLog {
+                            end_ms,
+                            duration_ms: first_i64(&attrs, &["duration_ms"]).unwrap_or(0).max(0),
+                            conversation_id,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// 按会话聚合 SSE 事件重建每次请求的计时补丁；只为本次新读到末尾事件的请求产出。
+    fn finish(mut self, out: &mut Vec<UsageTimingPatch>) {
+        if self.sse.is_empty() {
+            return;
+        }
+        self.sse.sort_by_key(|e| e.ts_ms);
+        let mut by_conv: BTreeMap<String, Vec<CodexSseLog>> = BTreeMap::new();
+        for ev in self.sse.drain(..) {
+            by_conv
+                .entry(ev.conversation_id.clone())
+                .or_default()
+                .push(ev);
+        }
+        for (conversation_id, events) in by_conv {
+            let mut groups: Vec<Vec<CodexSseLog>> = Vec::new();
+            for ev in events {
+                let prev_ended = groups.last().is_some_and(|g| {
+                    g.last().is_some_and(|last| {
+                        matches!(last.kind.as_str(), "response.completed" | "response.failed")
+                    })
+                });
+                if ev.kind == "response.created" || prev_ended || groups.is_empty() {
+                    groups.push(Vec::new());
+                }
+                if let Some(group) = groups.last_mut() {
+                    group.push(ev);
+                }
+            }
+            for group in groups {
+                if let Some(patch) = codex_request_patch(&conversation_id, &group, &self.api) {
+                    out.push(patch);
+                }
+            }
+        }
+    }
+}
+
+fn is_codex_content_kind(kind: &str) -> bool {
+    kind == "response.in_progress"
+        || kind.starts_with("response.output_item")
+        || kind.starts_with("response.content_part")
+        || kind.starts_with("response.output_text")
+        || kind.starts_with("response.reasoning")
+}
+
+fn codex_request_patch(
+    conversation_id: &str,
+    group: &[CodexSseLog],
+    api: &[CodexApiLog],
+) -> Option<UsageTimingPatch> {
+    let first = group.first()?;
+    let last = group.last()?;
+    if !last.line_is_new {
+        return None;
+    }
+    let has_created = group.iter().any(|e| e.kind == "response.created");
+    let has_completed = group
+        .iter()
+        .any(|e| matches!(e.kind.as_str(), "response.completed" | "response.failed"));
+    if !has_created || !has_completed {
+        return None;
+    }
+    let first_content = group.iter().find(|e| is_codex_content_kind(&e.kind))?;
+    let stream_start_ms = first.ts_ms.saturating_sub(first.duration_ms);
+    // api_request 的结束时刻≈SSE 流起点，同会话内取最接近的一条估算请求起点。
+    let mut request_start_ms = stream_start_ms;
+    let mut best_diff = i64::MAX;
+    for entry in api {
+        if entry.conversation_id != conversation_id || entry.duration_ms <= 0 {
+            continue;
+        }
+        let diff = (entry.end_ms - stream_start_ms).abs();
+        if diff <= 5_000 && diff < best_diff {
+            best_diff = diff;
+            request_start_ms = entry.end_ms.saturating_sub(entry.duration_ms);
+        }
+    }
+    let ttft_ms = first_content.ts_ms.saturating_sub(request_start_ms).max(0);
+    let duration_ms = last.ts_ms.saturating_sub(request_start_ms).max(0);
+    if ttft_ms <= 0 || duration_ms <= 0 {
+        return None;
+    }
+    Some(UsageTimingPatch {
+        agent: String::from("codex"),
+        model: (!first.model.is_empty()).then(|| first.model.clone()),
+        response_model: None,
+        session_id: (!conversation_id.is_empty()).then(|| conversation_id.to_owned()),
+        occurred_at_ms: last.ts_ms,
+        input_tokens: 0,
+        output_tokens: 0,
+        duration_ms,
+        ttft_ms,
+        streaming_ms: duration_ms.saturating_sub(ttft_ms),
+    })
+}
+
+fn otel_log_time_ms(rec: &Map<String, Value>, attrs: &Map<String, Value>) -> Option<i64> {
+    if let Some(s) = attrs.get("event.timestamp").and_then(Value::as_str) {
+        if let Some(ms) = parse_flexible_timestamp_ms(s) {
+            return Some(ms);
+        }
+    }
+    parse_otel_time_field(attrs, &["event.timestamp"])
+        .or_else(|| parse_otel_time_field(rec, &["timeUnixNano", "observedTimeUnixNano"]))
 }
 
 fn otel_attr_map(rec: &Map<String, Value>) -> Map<String, Value> {
@@ -645,7 +918,7 @@ pub fn bind_timing_patches_to_events(
 
             let patch_sid = patch.session_id.as_deref().unwrap_or("").trim();
             let ev_sid = ev.session_id.as_deref().unwrap_or("").trim();
-            if !patch_sid.is_empty() && !ev_sid.is_empty() && patch_sid != ev_sid {
+            if !timing_session_ids_compatible(patch_sid, ev_sid) {
                 continue;
             }
 
@@ -659,8 +932,13 @@ pub fn bind_timing_patches_to_events(
             }
 
             let mut score = 100_i64;
-            if !patch_sid.is_empty() && patch_sid == ev_sid {
+            if !patch_sid.is_empty()
+                && !ev_sid.is_empty()
+                && patch_sid.eq_ignore_ascii_case(ev_sid)
+            {
                 score += 500;
+            } else if !patch_sid.is_empty() && !ev_sid.is_empty() {
+                score += 300;
             }
             if (!patch_model.is_empty() && patch_model.eq_ignore_ascii_case(ev_model))
                 || (!patch_resp.is_empty() && patch_resp.eq_ignore_ascii_case(ev_model))
@@ -743,7 +1021,10 @@ mod tests {
 
     use core_types::usage::UsageEvent;
 
-    use super::{bind_timing_patches_to_events, discover_local_otel_files, parse_otel_timing_file};
+    use super::{
+        bind_timing_patches_to_events, discover_local_otel_files, parse_otel_timing_file,
+        CodexOtelAccum,
+    };
     use crate::config::MonitorConfig;
 
     #[test]
@@ -821,6 +1102,63 @@ mod tests {
         let discovered = discover_local_otel_files(&cfg);
         assert!(discovered.contains_key("kimi"));
         assert!(!discovered.contains_key("qwen"));
+        Ok(())
+    }
+    /// Codex OTLP 日志：按会话聚合 SSE 事件并配对 api_request 起点，重建每次请求的首字与耗时。
+    #[test]
+    fn codex_otel_logs_rebuild_per_request_timing() -> Result<(), Box<dyn std::error::Error>> {
+        let payload: serde_json::Value = serde_json::from_str(
+            r#"{
+          "resourceLogs": [{
+            "resource": {"attributes": [{"key":"service.name","value":{"stringValue":"codex-cli"}}]},
+            "scopeLogs": [{"logRecords": [
+              {"observedTimeUnixNano": "1765706405000000000", "attributes": [
+                {"key":"event.name","value":{"stringValue":"codex.api_request"}},
+                {"key":"endpoint","value":{"stringValue":"/responses"}},
+                {"key":"conversation.id","value":{"stringValue":"sess-1"}},
+                {"key":"duration_ms","value":{"stringValue":"5000"}}]},
+              {"observedTimeUnixNano": "1765706400000000000", "attributes": [
+                {"key":"event.name","value":{"stringValue":"codex.api_request"}},
+                {"key":"endpoint","value":{"stringValue":"/models"}},
+                {"key":"duration_ms","value":{"stringValue":"9999"}}]},
+              {"observedTimeUnixNano": "1765706405300000000", "attributes": [
+                {"key":"event.name","value":{"stringValue":"codex.sse_event"}},
+                {"key":"event.kind","value":{"stringValue":"response.created"}},
+                {"key":"duration_ms","value":{"stringValue":"300"}},
+                {"key":"event.timestamp","value":{"stringValue":"2025-12-14T10:00:05.300Z"}},
+                {"key":"conversation.id","value":{"stringValue":"sess-1"}},
+                {"key":"model","value":{"stringValue":"gpt-6.3-astra"}}]},
+              {"observedTimeUnixNano": "1765706408000000000", "attributes": [
+                {"key":"event.name","value":{"stringValue":"codex.sse_event"}},
+                {"key":"event.kind","value":{"stringValue":"response.in_progress"}},
+                {"key":"duration_ms","value":{"stringValue":"2700"}},
+                {"key":"event.timestamp","value":{"stringValue":"2025-12-14T10:00:08.000Z"}},
+                {"key":"conversation.id","value":{"stringValue":"sess-1"}},
+                {"key":"model","value":{"stringValue":"gpt-6.3-astra"}}]},
+              {"observedTimeUnixNano": "1765706409000000000", "attributes": [
+                {"key":"event.name","value":{"stringValue":"codex.sse_event"}},
+                {"key":"event.kind","value":{"stringValue":"response.completed"}},
+                {"key":"duration_ms","value":{"stringValue":"900"}},
+                {"key":"event.timestamp","value":{"stringValue":"2025-12-14T10:00:09.000Z"}},
+                {"key":"conversation.id","value":{"stringValue":"sess-1"}},
+                {"key":"model","value":{"stringValue":"gpt-6.3-astra"}}]}
+            ]}]
+          }]
+        }"#,
+        )?;
+        let obj = payload.as_object().ok_or("payload object")?;
+        let mut patches = Vec::new();
+        let mut accum = CodexOtelAccum::default();
+        accum.push_payload(obj, true);
+        accum.finish(&mut patches);
+        assert_eq!(patches.len(), 1);
+        let patch = patches.first().ok_or("missing patch")?;
+        assert_eq!(patch.agent, "codex");
+        assert_eq!(patch.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(patch.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(patch.ttft_ms, 8000);
+        assert_eq!(patch.duration_ms, 9000);
+        assert_eq!(patch.streaming_ms, 1000);
         Ok(())
     }
 }

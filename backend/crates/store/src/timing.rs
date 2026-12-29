@@ -2,7 +2,8 @@
 
 use core_types::common::TimestampMs;
 use core_types::usage::{
-    SessionContextPoint, TpsMode, UsageEvent, UsageMetrics, UsageTimingPatch,
+    timing_session_ids_compatible, SessionContextPoint, TpsMode, UsageEvent, UsageMetrics,
+    UsageTimingPatch,
 };
 use foldhash::{HashMap, HashMapExt};
 
@@ -789,7 +790,7 @@ pub fn score_timing_patch_candidate(
         return None;
     }
     let patch_sid = patch.session_id.as_deref().unwrap_or("");
-    if !patch_sid.is_empty() && !ev_session_id.is_empty() && patch_sid != ev_session_id {
+    if !timing_session_ids_compatible(patch_sid, ev_session_id) {
         return None;
     }
     let patch_model = patch.model.as_deref().unwrap_or("");
@@ -801,8 +802,16 @@ pub fn score_timing_patch_candidate(
     }
 
     let mut score = 100_i32;
-    if !patch_sid.is_empty() && ev_session_id == patch_sid {
+    if !patch_sid.is_empty()
+        && !ev_session_id.is_empty()
+        && patch_sid.eq_ignore_ascii_case(ev_session_id)
+    {
         score += 500;
+    } else if !patch_sid.is_empty()
+        && !ev_session_id.is_empty()
+        && timing_session_ids_compatible(patch_sid, ev_session_id)
+    {
+        score += 300;
     }
     if (!patch_model.is_empty()
         && !is_unknown_usage_model(patch_model)

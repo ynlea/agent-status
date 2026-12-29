@@ -138,6 +138,7 @@ struct WiredDaemon {
     runner: Arc<MonitorRunner>,
     mcp_runtime: Option<Arc<McpGatewayRuntime>>,
     aux_handle: Option<tokio::task::JoinHandle<()>>,
+    otel_handle: Option<tokio::task::JoinHandle<()>>,
     ws_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -292,6 +293,26 @@ async fn build_and_start_wired_daemon(
         ))
     });
 
+    let otel_handle = if snap.otel_receiver_enabled() {
+        let listen = snap.effective_otel_receiver_listen();
+        let out_file = snap.effective_otel_receiver_file();
+        if out_file.as_os_str().is_empty() {
+            tracing::warn!("OTLP 接收器落盘路径为空，跳过启动");
+            None
+        } else {
+            let rx = shutdown_rx.clone();
+            Some(tokio::spawn(async move {
+                if let Err(err) =
+                    providers::otel_receiver::run_otel_receiver(listen.clone(), out_file, rx).await
+                {
+                    tracing::warn!(listen = %listen, error = %err, "本地 OTLP 接收器停止");
+                }
+            }))
+        }
+    } else {
+        None
+    };
+
     let ws_handle = tokio::spawn(run_monitor_ws_loop(MonitorWsOptions {
         cfg: shared_cfg,
         build_version: runner.build_version.clone(),
@@ -307,6 +328,7 @@ async fn build_and_start_wired_daemon(
         runner,
         mcp_runtime,
         aux_handle,
+        otel_handle,
         ws_handle,
     })
 }
@@ -504,6 +526,9 @@ pub async fn run_monitor(args: MonitorArgs) -> anyhow::Result<ExitCode> {
     }
     sig_handle.abort();
     wired.ws_handle.abort();
+    if let Some(otel_handle) = wired.otel_handle {
+        otel_handle.abort();
+    }
     if let Some(aux_handle) = wired.aux_handle {
         if let Err(err) = aux_handle.await {
             tracing::debug!(error = %err, "辅助同步协程回收异常");
@@ -618,6 +643,9 @@ pub async fn run_local(args: LocalArgs) -> anyhow::Result<ExitCode> {
     }
     sig_handle.abort();
     wired.ws_handle.abort();
+    if let Some(otel_handle) = wired.otel_handle {
+        otel_handle.abort();
+    }
     if let Some(aux_handle) = wired.aux_handle {
         if let Err(err) = aux_handle.await {
             tracing::debug!(error = %err, "本地模式辅助协程回收异常");
