@@ -38,9 +38,12 @@ pub fn normalize_model_id(raw: &str) -> String {
         return String::new();
     }
 
-    // 去掉 OpenRouter 计费/路由后缀（:free / :extended / :nitro 等）。
+    // 去掉 OpenRouter 计费/路由后缀（:free / :batch / :extended / :nitro 等）。
     for suffix in [
         ":free",
+        ":batch",
+        ":flex",
+        ":priority",
         ":extended",
         ":thinking",
         ":nitro",
@@ -496,6 +499,15 @@ fn strip_vendor_display_prefix(raw_name: &str) -> Option<String> {
     }
 }
 
+fn is_openrouter_billing_variant(raw_id: &str) -> bool {
+    raw_id.split_once(':').is_some_and(|(_, suffix)| {
+        matches!(
+            suffix,
+            "batch" | "free" | "flex" | "priority" | "nitro" | "floor" | "online" | "exacto"
+        )
+    })
+}
+
 /// 解析 `OpenRouter` `/api/v1/models` 响应为归一化价表列表。
 pub fn parse_openrouter_json(bytes: &[u8]) -> Result<Vec<ModelPriceInfo>, String> {
     let root: Value =
@@ -515,6 +527,10 @@ pub fn parse_openrouter_json(bytes: &[u8]) -> Result<Vec<ModelPriceInfo>, String
             continue;
         };
         let raw_lower = raw_id.trim().to_ascii_lowercase();
+        // 跳过批处理/免费/路由等特殊计费变体，防止入库剥离冒号后缀后覆盖标准单价。
+        if is_openrouter_billing_variant(&raw_lower) {
+            continue;
+        }
         let model_id = normalize_model_id(&raw_lower);
         if model_id.is_empty() {
             continue;
@@ -681,22 +697,34 @@ async fn fetch_litellm_bytes(client: &reqwest::Client) -> Result<Vec<u8>, String
     Err(errs.join(" | "))
 }
 
-/// 执行单次 LiteLLM + OpenRouter 公开价表拉取并落库；成功后重建归档会话费用聚合。
+/// 执行单次 LiteLLM + OpenRouter 公开价表拉取并落库；仅在费率变化时于阻塞线程重建 1 次汇总。
 pub async fn sync_pricing_once(
-    store: &dyn QingyaStore,
+    store: Arc<dyn QingyaStore>,
     client: &reqwest::Client,
     enable_openrouter: bool,
     enable_litellm: bool,
 ) -> PricingSyncReport {
     let mut report = PricingSyncReport::default();
+    let mut any_rate_change = false;
 
     if enable_litellm {
         match fetch_litellm_bytes(client).await {
             Ok(bytes) => match parse_litellm_json(&bytes) {
-                Ok(models) => match store.upsert_model_prices_batch(&models, "litellm") {
-                    Ok(count) => report.litellm_upserted = count,
-                    Err(err) => report.errors.push(format!("litellm upsert: {err}")),
-                },
+                Ok(models) => {
+                    let s = Arc::clone(&store);
+                    match tokio::task::spawn_blocking(move || {
+                        s.upsert_model_prices_batch_no_rebuild(&models, "litellm")
+                    })
+                    .await
+                    {
+                        Ok(Ok((count, changed))) => {
+                            report.litellm_upserted = count;
+                            any_rate_change |= changed;
+                        }
+                        Ok(Err(err)) => report.errors.push(format!("litellm upsert: {err}")),
+                        Err(err) => report.errors.push(format!("litellm upsert task: {err}")),
+                    }
+                }
                 Err(err) => report.errors.push(err),
             },
             Err(err) => report.errors.push(err),
@@ -706,20 +734,35 @@ pub async fn sync_pricing_once(
     if enable_openrouter {
         match fetch_bounded_bytes(client, OPENROUTER_MODELS_URL).await {
             Ok(bytes) => match parse_openrouter_json(&bytes) {
-                Ok(models) => match store.upsert_model_prices_batch(&models, "openrouter") {
-                    Ok(count) => report.openrouter_upserted = count,
-                    Err(err) => report.errors.push(format!("openrouter upsert: {err}")),
-                },
+                Ok(models) => {
+                    let s = Arc::clone(&store);
+                    match tokio::task::spawn_blocking(move || {
+                        s.upsert_model_prices_batch_no_rebuild(&models, "openrouter")
+                    })
+                    .await
+                    {
+                        Ok(Ok((count, changed))) => {
+                            report.openrouter_upserted = count;
+                            any_rate_change |= changed;
+                        }
+                        Ok(Err(err)) => report.errors.push(format!("openrouter upsert: {err}")),
+                        Err(err) => report
+                            .errors
+                            .push(format!("openrouter upsert task: {err}")),
+                    }
+                }
                 Err(err) => report.errors.push(err),
             },
             Err(err) => report.errors.push(err),
         }
     }
 
-    if report.litellm_upserted > 0 || report.openrouter_upserted > 0 {
-        match store.rebuild_session_rollups() {
-            Ok(()) => report.rollups_rebuilt = true,
-            Err(err) => report.errors.push(format!("rebuild rollups: {err}")),
+    if any_rate_change {
+        let s = Arc::clone(&store);
+        match tokio::task::spawn_blocking(move || s.rebuild_session_rollups()).await {
+            Ok(Ok(())) => report.rollups_rebuilt = true,
+            Ok(Err(err)) => report.errors.push(format!("rebuild rollups: {err}")),
+            Err(err) => report.errors.push(format!("rebuild rollups task: {err}")),
         }
     }
 
@@ -782,7 +825,7 @@ pub async fn run_pricing_sync_loop(state: Arc<AppState>, mut shutdown_rx: watch:
 
 async fn run_one_cycle(state: &AppState) -> bool {
     let report = sync_pricing_once(
-        state.store.as_ref(),
+        Arc::clone(&state.store),
         &state.http_client,
         state.config.pricing_sync_openrouter,
         state.config.pricing_sync_litellm,
@@ -920,6 +963,43 @@ mod tests {
             assert_eq!(m.released_at.as_deref(), Some("2026-01-01"));
             assert!(m.capabilities.contains(&String::from("vision")));
             assert!(m.capabilities.contains(&String::from("tools")));
+        }
+    }
+
+    #[test]
+    fn openrouter_batch_variant_does_not_override_standard_price() {
+        let sample = br#"{
+            "data": [
+                {
+                    "id": "google/gemini-helium",
+                    "name": "Google: Gemini Helium",
+                    "context_length": 1048576,
+                    "pricing": {
+                        "prompt": "0.0000015",
+                        "completion": "0.0000075",
+                        "input_cache_read": "0.000000075"
+                    }
+                },
+                {
+                    "id": "google/gemini-helium:batch",
+                    "name": "Google: Gemini Helium (batch)",
+                    "context_length": 1048576,
+                    "pricing": {
+                        "prompt": "0.00000075",
+                        "completion": "0.00000375",
+                        "input_cache_read": "0.0000000375"
+                    }
+                }
+            ]
+        }"#;
+
+        let list = parse_openrouter_json(sample).unwrap_or_default();
+        assert_eq!(list.len(), 1);
+        if let Some(m) = list.first() {
+            assert_eq!(m.model_id, "gemini-helium");
+            assert!((m.input_per_mtok - 1.5).abs() < 1e-6);
+            assert!((m.output_per_mtok - 7.5).abs() < 1e-6);
+            assert!((m.cache_read_per_mtok - 0.075).abs() < 1e-6);
         }
     }
 }

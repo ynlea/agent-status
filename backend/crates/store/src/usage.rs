@@ -1008,6 +1008,237 @@ where
     Ok(())
 }
 
+struct FullRollupAcc {
+    buckets: HashMap<UsageCostKey, UsageCostBucket>,
+    model_usage: HashMap<String, i64>,
+    sub_ids: HashSet<String>,
+    timing: TimingAggregator,
+    first_at_ms: i64,
+    last_at_ms: i64,
+    dur_ms_sum: i64,
+    turn_sum: i64,
+    event_sum: i64,
+    parent_sid: String,
+    ev_cwd: String,
+}
+
+impl Default for FullRollupAcc {
+    fn default() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            model_usage: HashMap::new(),
+            sub_ids: HashSet::new(),
+            timing: TimingAggregator::default(),
+            first_at_ms: i64::MAX,
+            last_at_ms: i64::MIN,
+            dur_ms_sum: 0,
+            turn_sum: 0,
+            event_sum: 0,
+            parent_sid: String::new(),
+            ev_cwd: String::new(),
+        }
+    }
+}
+
+struct PreparedRollupRow {
+    kind: i64,
+    key: RollupTargetKey,
+    machine_name: String,
+    parent_sid: String,
+    display_name: String,
+    cwd: String,
+    primary_model: String,
+    models_csv: String,
+    models_json: String,
+    subagent_count: i64,
+    first_at_ms: i64,
+    last_at_ms: i64,
+    span_ms: i64,
+    duration_sec: i64,
+    turn_count: i64,
+    metrics: UsageMetrics,
+    tps_mode_str: Option<&'static str>,
+    search_text: String,
+}
+
+impl FullRollupAcc {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "单次扫描事件聚合需要直接接收原始用量与耗时列，避免额外构造临时结构体"
+    )]
+    fn add_event(
+        &mut self,
+        kind: i64,
+        sid: &str,
+        psid: &str,
+        model: &str,
+        cwd: &str,
+        at_ms: i64,
+        in_t: i64,
+        out_t: i64,
+        reas_t: i64,
+        cw_t: i64,
+        cw1h_t: i64,
+        cr_t: i64,
+        rep: f64,
+        tier: i64,
+        dur: i64,
+        ttft: i64,
+        strm: i64,
+        is_turn: i64,
+    ) {
+        self.event_sum = self.event_sum.saturating_add(1);
+        if at_ms < self.first_at_ms {
+            self.first_at_ms = at_ms;
+        }
+        if at_ms > self.last_at_ms {
+            self.last_at_ms = at_ms;
+        }
+        let is_sub = !psid.is_empty() && psid != sid;
+        if kind == 0 && self.parent_sid.is_empty() && is_sub {
+            self.parent_sid = psid.to_owned();
+        }
+        if kind == 1 && is_sub {
+            self.sub_ids.insert(sid.to_owned());
+        }
+        if self.ev_cwd.is_empty() && !cwd.trim().is_empty() {
+            self.ev_cwd = cwd.to_owned();
+        }
+        let sp = resolve_call_speed(out_t, reas_t, dur, ttft, strm);
+        self.dur_ms_sum = self.dur_ms_sum.saturating_add(sp.duration_ms);
+        if is_turn != 0 {
+            self.turn_sum = self.turn_sum.saturating_add(1);
+        }
+        if !model.is_empty() && !is_unknown_usage_model(model) {
+            let real = in_t
+                .saturating_add(out_t)
+                .saturating_add(cw_t)
+                .saturating_add(cr_t);
+            let entry = self.model_usage.entry(model.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(real);
+        }
+        add_row_to_cost_map(
+            &mut self.buckets,
+            model,
+            tier.clamp(0, 2) as u8,
+            rep > 0.0,
+            rep,
+            cw1h_t,
+            in_t,
+            out_t,
+            reas_t,
+            cw_t,
+            cr_t,
+            1,
+        );
+        self.timing.add(out_t, reas_t, dur, ttft, strm);
+    }
+
+    fn finalize<F>(
+        self,
+        kind: i64,
+        key: RollupTargetKey,
+        lookup: &F,
+        machine_names: &HashMap<String, String>,
+        proj_meta: &HashMap<RollupTargetKey, (String, String, String)>,
+        sess_meta: &HashMap<RollupTargetKey, (String, String, String)>,
+    ) -> Result<Option<PreparedRollupRow>, StoreError>
+    where
+        F: Fn(&str) -> Option<ModelPriceInfo>,
+    {
+        if self.event_sum == 0 {
+            return Ok(None);
+        }
+        let mut metrics = finalize_metrics_from_cost_map(lookup, &self.buckets).unwrap_or_default();
+        self.timing.apply_to(&mut metrics);
+
+        let (sp_mname, sp_title, sp_cwd) = proj_meta
+            .get(&key)
+            .map(|(m, t, c)| (m.as_str(), t.as_str(), c.as_str()))
+            .unwrap_or(("", "", ""));
+        let (ss_disp, ss_msg, ss_cwd) = sess_meta
+            .get(&key)
+            .map(|(d, m, c)| (d.as_str(), m.as_str(), c.as_str()))
+            .unwrap_or(("", "", ""));
+
+        let machine_name = machine_names
+            .get(&key.machine_id)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .or_else(|| (!sp_mname.trim().is_empty()).then(|| sp_mname.to_owned()))
+            .unwrap_or_else(|| key.machine_id.clone());
+
+        let meta_cwd = if !sp_cwd.trim().is_empty() {
+            sp_cwd
+        } else {
+            ss_cwd
+        };
+        let cwd = if !meta_cwd.is_empty() {
+            meta_cwd.to_owned()
+        } else {
+            self.ev_cwd
+        };
+        let t1 = pick_best_session_title(sp_title, ss_msg, &cwd, &key.session_id);
+        let meta_title = pick_best_session_title(&t1, ss_disp, &cwd, &key.session_id);
+        let display_name = fallback_session_title(&meta_title, &cwd, &key.session_id);
+
+        let mut models_ranked: Vec<(String, i64)> = self.model_usage.into_iter().collect();
+        models_ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let primary_model = models_ranked
+            .first()
+            .map(|(m, _)| m.clone())
+            .unwrap_or_default();
+        let models_list: Vec<String> = models_ranked.into_iter().map(|(m, _)| m).collect();
+        let models_csv = models_list.join(",");
+        let models_json = serde_json::to_string(&models_list)?;
+
+        let span_ms = if self.last_at_ms >= self.first_at_ms {
+            self.last_at_ms - self.first_at_ms
+        } else {
+            0
+        };
+        let duration_sec = if self.dur_ms_sum > 0 {
+            (self.dur_ms_sum + 500) / 1_000
+        } else {
+            span_ms / 1_000
+        };
+        let turn_count = if self.turn_sum > 0 {
+            self.turn_sum
+        } else {
+            self.event_sum
+        };
+        let search_text = format!(
+            "{display_name} {cwd} {models_csv} {machine_name} {} {}",
+            key.session_id, key.agent
+        );
+        let tps_mode_str = metrics.tps_mode.map(|m| match m {
+            TpsMode::Stream => "stream",
+            TpsMode::Whole => "whole",
+        });
+
+        Ok(Some(PreparedRollupRow {
+            kind,
+            key,
+            machine_name,
+            parent_sid: self.parent_sid,
+            display_name,
+            cwd,
+            primary_model,
+            models_csv,
+            models_json,
+            subagent_count: self.sub_ids.len() as i64,
+            first_at_ms: self.first_at_ms,
+            last_at_ms: self.last_at_ms,
+            span_ms,
+            duration_sec,
+            turn_count,
+            metrics,
+            tps_mode_str,
+            search_text,
+        }))
+    }
+}
+
 pub(crate) fn recompute_session_rollups_tx<F>(
     conn: &Connection,
     fts_enabled: bool,
@@ -2724,42 +2955,196 @@ impl SessionStore for SqliteStore {
         price_map.load_all(prices_snapshot);
         let fts_enabled = self.fts_enabled();
 
-        self.with_immediate_tx(|tx| {
-            let mut stmt = tx.prepare(
-                "SELECT DISTINCT machine_id, agent, session_id, parent_session_id
-                 FROM usage_events
-                 WHERE session_id != ''",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?;
-            let mut raw_targets = HashSet::new();
-            let mut root_targets = HashSet::new();
-            for item in rows {
-                let (mid, ag, sid, psid) = item?;
-                raw_targets.insert(RollupTargetKey {
-                    machine_id: mid.clone(),
-                    agent: ag.clone(),
-                    session_id: sid.clone(),
-                });
-                let root_sid = if !psid.is_empty() && psid != sid {
-                    psid
-                } else {
-                    sid
-                };
-                root_targets.insert(RollupTargetKey {
-                    machine_id: mid,
-                    agent: ag,
-                    session_id: root_sid,
-                });
-            }
-            drop(stmt);
+        // 在读连接上单次顺序扫描原始事件与元数据，避免在写锁内对大表做数千次带 OR 的查询。
+        let (raw_map, root_map, machine_names, proj_meta, sess_meta) = {
+            let reader = self.borrow_reader()?;
+            let machine_names = load_machine_name_map(&reader)?;
 
+            let mut proj_meta: HashMap<RollupTargetKey, (String, String, String)> = HashMap::new();
+            {
+                let mut stmt = reader.prepare(
+                    "SELECT machine_id, agent, session_id, machine_name, title, cwd
+                     FROM session_projects",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        RollupTargetKey {
+                            machine_id: row.get(0)?,
+                            agent: row.get(1)?,
+                            session_id: row.get(2)?,
+                        },
+                        (row.get(3)?, row.get(4)?, row.get(5)?),
+                    ))
+                })?;
+                for item in rows {
+                    let (k, v) = item?;
+                    proj_meta.insert(k, v);
+                }
+            }
+
+            let mut sess_meta: HashMap<RollupTargetKey, (String, String, String)> = HashMap::new();
+            {
+                let mut stmt = reader.prepare(
+                    "SELECT machine_id, agent, session_id, display_name, message, cwd
+                     FROM sessions",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        RollupTargetKey {
+                            machine_id: row.get(0)?,
+                            agent: row.get(1)?,
+                            session_id: row.get(2)?,
+                        },
+                        (row.get(3)?, row.get(4)?, row.get(5)?),
+                    ))
+                })?;
+                for item in rows {
+                    let (k, v) = item?;
+                    sess_meta.insert(k, v);
+                }
+            }
+
+            let mut raw_map: HashMap<RollupTargetKey, FullRollupAcc> = HashMap::new();
+            let mut root_map: HashMap<RollupTargetKey, FullRollupAcc> = HashMap::new();
+            {
+                let mut stmt = reader.prepare(
+                    "SELECT machine_id, agent, session_id, parent_session_id, model, cwd,
+                            occurred_at_ms, input_tokens, output_tokens, reasoning_tokens,
+                            cache_write_tokens, cache_write_1h_tokens, cache_read_tokens,
+                            reported_cost_usd, prompt_tier, duration_ms, ttft_ms, streaming_ms,
+                            is_turn_start
+                     FROM usage_events
+                     WHERE session_id != ''",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    let rep: Option<f64> = row.get(13)?;
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, i64>(10)?,
+                        row.get::<_, i64>(11)?,
+                        row.get::<_, i64>(12)?,
+                        rep.unwrap_or(0.0),
+                        row.get::<_, i64>(14)?,
+                        row.get::<_, i64>(15)?,
+                        row.get::<_, i64>(16)?,
+                        row.get::<_, i64>(17)?,
+                        row.get::<_, i64>(18)?,
+                    ))
+                })?;
+
+                for item in rows {
+                    let (
+                        mid,
+                        ag,
+                        sid,
+                        psid,
+                        model,
+                        cwd,
+                        at_ms,
+                        in_t,
+                        out_t,
+                        reas_t,
+                        cw_t,
+                        cw1h_t,
+                        cr_t,
+                        rep,
+                        tier,
+                        dur,
+                        ttft,
+                        strm,
+                        is_turn,
+                    ) = item?;
+                    if mid.is_empty() || ag.is_empty() || sid.is_empty() {
+                        continue;
+                    }
+                    let is_subagent = !psid.is_empty() && psid != sid;
+
+                    let raw_key = RollupTargetKey {
+                        machine_id: mid.clone(),
+                        agent: ag.clone(),
+                        session_id: sid.clone(),
+                    };
+                    raw_map.entry(raw_key).or_default().add_event(
+                        0,
+                        &sid,
+                        &psid,
+                        &model,
+                        &cwd,
+                        at_ms,
+                        in_t,
+                        out_t,
+                        reas_t,
+                        cw_t,
+                        cw1h_t,
+                        cr_t,
+                        rep,
+                        tier,
+                        dur,
+                        ttft,
+                        strm,
+                        is_turn,
+                    );
+
+                    let root_sid = if is_subagent { psid.clone() } else { sid.clone() };
+                    let root_key = RollupTargetKey {
+                        machine_id: mid,
+                        agent: ag,
+                        session_id: root_sid,
+                    };
+                    root_map.entry(root_key).or_default().add_event(
+                        1,
+                        &sid,
+                        &psid,
+                        &model,
+                        &cwd,
+                        at_ms,
+                        in_t,
+                        out_t,
+                        reas_t,
+                        cw_t,
+                        cw1h_t,
+                        cr_t,
+                        rep,
+                        tier,
+                        dur,
+                        ttft,
+                        strm,
+                        is_turn,
+                    );
+                }
+            }
+
+            (raw_map, root_map, machine_names, proj_meta, sess_meta)
+        };
+
+        let lookup = |m: &str| price_map.lookup(m);
+        let mut prepared = Vec::with_capacity(raw_map.len() + root_map.len());
+        for (k, acc) in raw_map {
+            if let Some(row) =
+                acc.finalize(0, k, &lookup, &machine_names, &proj_meta, &sess_meta)?
+            {
+                prepared.push(row);
+            }
+        }
+        for (k, acc) in root_map {
+            if let Some(row) =
+                acc.finalize(1, k, &lookup, &machine_names, &proj_meta, &sess_meta)?
+            {
+                prepared.push(row);
+            }
+        }
+
+        // 写事务仅做整表替换与 FTS 重建，将写锁占用缩短至毫秒级。
+        self.with_immediate_tx(|tx| {
             tx.execute("DELETE FROM session_rollups", [])?;
             if fts_enabled {
                 tx.execute(
@@ -2767,13 +3152,72 @@ impl SessionStore for SqliteStore {
                     [],
                 )?;
             }
-            recompute_session_rollups_tx(
-                tx,
-                false,
-                &|m| price_map.lookup(m),
-                &raw_targets,
-                &root_targets,
-            )?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO session_rollups(
+                       rollup_kind, machine_id, machine_name, agent, session_id, parent_session_id,
+                       display_name, cwd, primary_model, models_csv, models_json, subagent_count,
+                       first_at_ms, last_at_ms, span_ms, duration_sec, turn_count,
+                       input_tokens, output_tokens, reasoning_tokens,
+                       cache_write_tokens, cache_write_1h_tokens, cache_read_tokens,
+                       real_usage, cache_hit_rate, estimated_cost_usd, cache_saved_usd, priced, event_count,
+                       avg_ttft_ms, p50_ttft_ms, p90_ttft_ms, ttft_count,
+                       avg_tps, peak_tps, tps_mode, tps_count, total_duration_ms, search_text
+                     ) VALUES(
+                       ?1, ?2, ?3, ?4, ?5, ?6,
+                       ?7, ?8, ?9, ?10, ?11, ?12,
+                       ?13, ?14, ?15, ?16, ?17,
+                       ?18, ?19, ?20,
+                       ?21, ?22, ?23,
+                       ?24, ?25, ?26, ?27, ?28, ?29,
+                       ?30, ?31, ?32, ?33,
+                       ?34, ?35, ?36, ?37, ?38, ?39
+                     )",
+                )?;
+                for r in &prepared {
+                    stmt.execute(params![
+                        r.kind,
+                        r.key.machine_id,
+                        r.machine_name,
+                        r.key.agent,
+                        r.key.session_id,
+                        r.parent_sid,
+                        r.display_name,
+                        r.cwd,
+                        r.primary_model,
+                        r.models_csv,
+                        r.models_json,
+                        r.subagent_count,
+                        r.first_at_ms,
+                        r.last_at_ms,
+                        r.span_ms,
+                        r.duration_sec,
+                        r.turn_count,
+                        r.metrics.input_tokens,
+                        r.metrics.output_tokens,
+                        r.metrics.reasoning_tokens,
+                        r.metrics.cache_write_tokens,
+                        r.metrics.cache_write_1h_tokens,
+                        r.metrics.cache_read_tokens,
+                        r.metrics.real_usage,
+                        r.metrics.cache_hit_rate,
+                        r.metrics.estimated_cost_usd,
+                        r.metrics.cache_saved_usd,
+                        i64::from(r.metrics.priced),
+                        r.metrics.event_count,
+                        r.metrics.avg_ttft_ms,
+                        r.metrics.p50_ttft_ms,
+                        r.metrics.p90_ttft_ms,
+                        r.metrics.ttft_count,
+                        r.metrics.avg_tps,
+                        r.metrics.peak_tps,
+                        r.tps_mode_str,
+                        r.metrics.tps_count,
+                        r.metrics.total_duration_ms,
+                        r.search_text,
+                    ])?;
+                }
+            }
             if fts_enabled {
                 tx.execute(
                     "INSERT INTO session_rollups_fts(session_rollups_fts) VALUES('rebuild')",
@@ -4680,8 +5124,20 @@ impl UsageStore for SqliteStore {
         prices: &[ModelPriceInfo],
         source: &str,
     ) -> Result<usize, StoreError> {
+        let (upserted, any_rate_change) = self.upsert_model_prices_batch_no_rebuild(prices, source)?;
+        if any_rate_change && upserted > 0 {
+            self.rebuild_session_rollups()?;
+        }
+        Ok(upserted)
+    }
+
+    fn upsert_model_prices_batch_no_rebuild(
+        &self,
+        prices: &[ModelPriceInfo],
+        source: &str,
+    ) -> Result<(usize, bool), StoreError> {
         if prices.is_empty() {
-            return Ok(0);
+            return Ok((0, false));
         }
         let now_ms = now_timestamp_ms();
         let mut any_rate_change = false;
@@ -4719,10 +5175,7 @@ impl UsageStore for SqliteStore {
         })?;
         self.replace_price_cache(rows);
 
-        if any_rate_change && upserted > 0 {
-            self.rebuild_session_rollups()?;
-        }
-        Ok(upserted)
+        Ok((upserted, any_rate_change && upserted > 0))
     }
 
     fn list_model_prices(&self) -> Result<Vec<ModelPriceInfo>, StoreError> {

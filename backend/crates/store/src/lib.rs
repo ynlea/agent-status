@@ -206,6 +206,15 @@ pub trait UsageStore: Send + Sync {
         prices: &[ModelPriceInfo],
         source: &str,
     ) -> Result<usize, StoreError>;
+    /// 批量写入公开价表但不立即触发全量汇总重算；返回 `(写入条数, 是否发生费率变化)`。
+    fn upsert_model_prices_batch_no_rebuild(
+        &self,
+        prices: &[ModelPriceInfo],
+        source: &str,
+    ) -> Result<(usize, bool), StoreError> {
+        let count = self.upsert_model_prices_batch(prices, source)?;
+        Ok((count, count > 0))
+    }
     fn list_model_prices(&self) -> Result<Vec<ModelPriceInfo>, StoreError>;
 }
 
