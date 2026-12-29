@@ -84,10 +84,12 @@ pub struct ServeArgs {
     #[arg(long, env = "QINGYA_CLEANUP_EVERY_SEC", default_value_t = 30)]
     pub cleanup_every_sec: u64,
 
-    #[arg(long, env = "QINGYA_PRICING_SYNC", default_value_t = true)]
+    /// 是否自动同步 OpenRouter 公开价表（默认开启；离线环境可设 `QINGYA_AUTO_PRICING_OPENROUTER=false` 关闭）
+    #[arg(long, env = "QINGYA_AUTO_PRICING_OPENROUTER", default_value_t = true)]
     pub pricing_sync: bool,
 
-    #[arg(long, env = "QINGYA_PRICING_LITELLM_SYNC", default_value_t = true)]
+    /// 是否自动同步 LiteLLM 公开价表（默认开启；离线环境可设 `QINGYA_AUTO_PRICING_LITELLM=false` 关闭）
+    #[arg(long, env = "QINGYA_AUTO_PRICING_LITELLM", default_value_t = true)]
     pub pricing_litellm_sync: bool,
 }
 

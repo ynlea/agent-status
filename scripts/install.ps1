@@ -523,10 +523,21 @@ function Migrate-ServerEnvIfNeeded {
     if ($rawLines | Where-Object { $_ -match '^QINGYA_KEY=' }) {
         $curAddr = Read-ServerEnvValue 'ADDR'
         $normAddr = Normalize-ListenAddr $curAddr
+        $changed = $false
+        $updated = $rawLines
         if ($curAddr -and ($curAddr -ne $normAddr)) {
-            $updated = $rawLines | ForEach-Object {
+            $updated = $updated | ForEach-Object {
                 if ($_ -match '^QINGYA_ADDR=') { "QINGYA_ADDR=$normAddr" } else { $_ }
             }
+            $changed = $true
+        }
+        # 清理旧版价表同步关闭项，迁移至 QINGYA_AUTO_PRICING_* 默认开启语义
+        if ($updated | Where-Object { $_ -match '^QINGYA_PRICING_(LITELLM_)?SYNC=' }) {
+            $updated = $updated | Where-Object { $_ -notmatch '^QINGYA_PRICING_(LITELLM_)?SYNC=' }
+            $changed = $true
+            Write-Ok '已清理旧版 QINGYA_PRICING_* 开关，恢复默认自动同步价表'
+        }
+        if ($changed) {
             Write-Utf8NoBom $path (($updated -join [Environment]::NewLine) + [Environment]::NewLine)
         }
         return

@@ -13,9 +13,12 @@ use tokio::sync::watch;
 use crate::state::AppState;
 
 pub const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
+pub const LITELLM_CDN_URL: &str =
+    "https://cdn.jsdelivr.net/gh/BerriAI/litellm@main/model_prices_and_context_window.json";
 pub const LITELLM_PRICES_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const PRICING_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const PRICING_RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const MAX_PRICING_BODY_BYTES: usize = 32 * 1024 * 1024;
 const ONE_MILLION: f64 = 1_000_000.0;
 
@@ -98,6 +101,7 @@ fn is_known_vendor_prefix(prefix: &str) -> bool {
         "anthropic"
             | "openai"
             | "google"
+            | "gemini"
             | "deepseek"
             | "x-ai"
             | "xai"
@@ -665,6 +669,18 @@ async fn fetch_bounded_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<
     Ok(bytes.to_vec())
 }
 
+/// 优先从 jsDelivr 加速节点拉取 LiteLLM 价表，失败时自动回退 GitHub 源站。
+async fn fetch_litellm_bytes(client: &reqwest::Client) -> Result<Vec<u8>, String> {
+    let mut errs = Vec::with_capacity(2);
+    for url in [LITELLM_CDN_URL, LITELLM_PRICES_URL] {
+        match fetch_bounded_bytes(client, url).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => errs.push(err),
+        }
+    }
+    Err(errs.join(" | "))
+}
+
 /// 执行单次 LiteLLM + OpenRouter 公开价表拉取并落库；成功后重建归档会话费用聚合。
 pub async fn sync_pricing_once(
     store: &dyn QingyaStore,
@@ -675,7 +691,7 @@ pub async fn sync_pricing_once(
     let mut report = PricingSyncReport::default();
 
     if enable_litellm {
-        match fetch_bounded_bytes(client, LITELLM_PRICES_URL).await {
+        match fetch_litellm_bytes(client).await {
             Ok(bytes) => match parse_litellm_json(&bytes) {
                 Ok(models) => match store.upsert_model_prices_batch(&models, "litellm") {
                     Ok(count) => report.litellm_upserted = count,
@@ -716,6 +732,14 @@ pub async fn run_pricing_sync_loop(state: Arc<AppState>, mut shutdown_rx: watch:
         return;
     }
 
+    let interval = if state.config.pricing_sync_interval.is_zero() {
+        Duration::from_secs(24 * 3600)
+    } else {
+        state.config.pricing_sync_interval
+    };
+    let retry_interval = PRICING_RETRY_INTERVAL.min(interval);
+    let mut next_wait = interval;
+
     if state.config.pricing_sync_on_start {
         tokio::select! {
             changed = shutdown_rx.changed() => {
@@ -723,46 +747,40 @@ pub async fn run_pricing_sync_loop(state: Arc<AppState>, mut shutdown_rx: watch:
                     return;
                 }
             }
-            () = run_one_cycle(&state) => {}
+            had_error = run_one_cycle(&state) => {
+                next_wait = if had_error { retry_interval } else { interval };
+            }
         }
         if *shutdown_rx.borrow() {
             return;
         }
     }
 
-    let interval = if state.config.pricing_sync_interval.is_zero() {
-        Duration::from_secs(24 * 3600)
-    } else {
-        state.config.pricing_sync_interval
-    };
-
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // 跳过 interval 首次立即触发，由 pricing_sync_on_start 控制启动同步。
-    let _ = ticker.tick().await;
-
     loop {
+        let timer = tokio::time::sleep(next_wait);
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }
-            _ = ticker.tick() => {
+            () = timer => {
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
-                    () = run_one_cycle(&state) => {}
+                    had_error = run_one_cycle(&state) => {
+                        next_wait = if had_error { retry_interval } else { interval };
+                    }
                 }
             }
         }
     }
 }
 
-async fn run_one_cycle(state: &AppState) {
+async fn run_one_cycle(state: &AppState) -> bool {
     let report = sync_pricing_once(
         state.store.as_ref(),
         &state.http_client,
@@ -775,8 +793,9 @@ async fn run_one_cycle(state: &AppState) {
             litellm = report.litellm_upserted,
             openrouter = report.openrouter_upserted,
             errors = ?report.errors,
-            "公开模型价表同步存在部分错误"
+            "公开模型价表同步存在部分错误，将在短间隔后重试"
         );
+        true
     } else {
         tracing::info!(
             litellm = report.litellm_upserted,
@@ -784,6 +803,7 @@ async fn run_one_cycle(state: &AppState) {
             rebuilt = report.rollups_rebuilt,
             "公开模型价表同步完成"
         );
+        false
     }
 }
 
@@ -802,6 +822,8 @@ mod tests {
             "claude-opus-4-6"
         );
         assert_eq!(normalize_model_id("openai/gpt-5.4:free"), "gpt-5.4");
+        assert_eq!(normalize_model_id("gemini/gemini-helium"), "gemini-helium");
+        assert_eq!(normalize_model_id("google/gemini-helium"), "gemini-helium");
     }
 
     #[test]

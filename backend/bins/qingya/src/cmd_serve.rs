@@ -125,6 +125,8 @@ pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         addr = %listen_addr,
         db = %db_path.display(),
         schema_version = store::SCHEMA_VERSION,
+        pricing_openrouter = args.pricing_sync,
+        pricing_litellm = args.pricing_litellm_sync,
         "轻芽 v2 中心服务端启动"
     );
 

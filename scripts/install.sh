@@ -626,6 +626,11 @@ migrate_server_env_if_needed() {
     if [[ -n "$cur_addr" && "$cur_addr" != "$norm_addr" ]]; then
       sed -i "s|^QINGYA_ADDR=.*|QINGYA_ADDR=${norm_addr}|" "$path"
     fi
+    # 清理旧版价表同步关闭项，迁移至 QINGYA_AUTO_PRICING_* 默认开启语义
+    if grep -qE '^QINGYA_PRICING_(LITELLM_)?SYNC=' "$path" 2>/dev/null; then
+      sed -i '/^QINGYA_PRICING_\(LITELLM_\)\?SYNC=/d' "$path"
+      ok "已清理旧版 QINGYA_PRICING_* 开关，恢复默认自动同步价表"
+    fi
     return 0
   fi
   if ! grep -q '^AGENT_STATUS_' "$path" 2>/dev/null; then
