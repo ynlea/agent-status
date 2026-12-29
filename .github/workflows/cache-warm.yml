@@ -1,0 +1,191 @@
+name: Cache Warm
+
+# 在 main 分支预热 Rust/Zig/Flutter/Gradle 缓存，供后续 v* 标签发版直接复用
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - backend/Cargo.toml
+      - backend/Cargo.lock
+      - mobile/pubspec.lock
+      - mobile/android/**/*.gradle*
+      - mobile/android/gradle/wrapper/gradle-wrapper.properties
+      - mobile/android/gradle.properties
+      - .github/workflows/release.yml
+      - .github/workflows/cache-warm.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-warm-${{ github.ref }}
+  cancel-in-progress: true
+
+# 与 release.yml 保持完全一致
+env:
+  RUST_VERSION: "1.101.0"
+  ZIG_VERSION: "0.17.1"
+  FLUTTER_VERSION: "3.50.4"
+
+jobs:
+  warm-rust:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            rustflags: -C target-feature=+crt-static
+            cflags: ""
+          - target: aarch64-unknown-linux-musl
+            rustflags: -C target-feature=+crt-static
+            cflags: ""
+          - target: x86_64-pc-windows-gnu
+            rustflags: ""
+            cflags: -Wno-error=date-time
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend -> target
+          shared-key: rust-${{ matrix.target }}-${{ env.RUST_VERSION }}
+
+      - name: Cache Zig toolchain and cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/zig-${{ env.ZIG_VERSION }}
+            .zig-cache
+          key: zig-linux-x64-${{ env.ZIG_VERSION }}-${{ matrix.target }}
+          restore-keys: |
+            zig-linux-x64-${{ env.ZIG_VERSION }}-
+
+      - name: Setup Zig (fast mirror fallback)
+        run: |
+          set -euo pipefail
+          zig_dir="${HOME}/zig-${ZIG_VERSION}"
+          if [ ! -x "${zig_dir}/zig" ]; then
+            tarball="${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            ok=0
+            for url in \
+              "https://zigmirror.com/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+              "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+              "https://pkg.hexops.org/zig/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"; do
+              echo "trying Zig download: ${url}"
+              if curl -fSL --connect-timeout 5 --max-time 60 -o "${tarball}" "${url}"; then
+                ok=1
+                break
+              fi
+            done
+            if [ "${ok}" -ne 1 ]; then
+              echo "failed to download Zig ${ZIG_VERSION} from all mirrors" >&2
+              exit 1
+            fi
+            rm -rf "${zig_dir}"
+            mkdir -p "${zig_dir}"
+            tar -xJf "${tarball}" -C "${zig_dir}" --strip-components=1
+            rm -f "${tarball}"
+          fi
+          echo "${zig_dir}" >> "${GITHUB_PATH}"
+          echo "ZIG_GLOBAL_CACHE_DIR=${GITHUB_WORKSPACE}/.zig-cache" >> "${GITHUB_ENV}"
+          echo "ZIG_LOCAL_CACHE_DIR=${GITHUB_WORKSPACE}/.zig-cache" >> "${GITHUB_ENV}"
+          "${zig_dir}/zig" version
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Warm Cargo release build (${{ matrix.target }})
+        run: |
+          set -euo pipefail
+          target="${{ matrix.target }}"
+          if [ "${target}" = "x86_64-unknown-linux-musl" ]; then
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="${{ matrix.rustflags }}"
+          elif [ "${target}" = "aarch64-unknown-linux-musl" ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="${{ matrix.rustflags }}"
+          elif [ "${target}" = "x86_64-pc-windows-gnu" ]; then
+            export CFLAGS_x86_64_pc_windows_gnu="${{ matrix.cflags }}"
+          fi
+          cargo zigbuild --release --locked \
+            --manifest-path backend/Cargo.toml \
+            --bin qingya \
+            --target "$target"
+
+  warm-flutter-android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('mobile/android/**/*.gradle*', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/gradle.properties') }}
+          restore-keys: |
+            gradle-android-
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Warm Android Gradle build cache
+        run: flutter build apk --release --build-name=0.0.0 --build-number=1
+
+  warm-flutter-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure unzip is available for Flutter setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\Program Files\Git\usr\bin\unzip.exe") {
+              "C:\Program Files\Git\usr\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              choco install unzip -y --no-progress
+            }
+          }
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Flutter pub get
+        run: flutter pub get

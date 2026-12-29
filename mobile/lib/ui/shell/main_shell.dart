@@ -12,7 +12,6 @@ import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/desktop/window_controller.dart';
 import '../../data/prefs/active_connection.dart';
-import '../../data/prefs/settings_store.dart';
 import '../../data/repo/mcp_repository.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
@@ -93,20 +92,20 @@ const _secondaryDestinations = <_NavDestination>[
 
 enum _WorkspaceNavKind { branch, gateway, skill }
 
-/// 工作区桌面侧栏分组（Agent代理 / MCP管理 / SKILL管理 / SKILL市场 / 项目覆写）。
+/// 工作区桌面侧栏分组（代理装配 / MCP 服务 / SKILL 库 / 项目覆写）。
 const _workspaceDestinations = <(_NavDestination, _WorkspaceNavKind, int)>[
   (
     _NavDestination(
-      label: 'Agent代理',
-      icon: Icons.cable_outlined,
-      activeIcon: Icons.cable_rounded,
+      label: '代理装配',
+      icon: Icons.grid_view_outlined,
+      activeIcon: Icons.grid_view_rounded,
     ),
     _WorkspaceNavKind.branch,
     9,
   ),
   (
     _NavDestination(
-      label: 'MCP管理',
+      label: 'MCP 服务',
       icon: Icons.extension_outlined,
       activeIcon: Icons.extension_rounded,
     ),
@@ -115,21 +114,12 @@ const _workspaceDestinations = <(_NavDestination, _WorkspaceNavKind, int)>[
   ),
   (
     _NavDestination(
-      label: 'SKILL管理',
+      label: 'SKILL 库',
       icon: Icons.auto_awesome_outlined,
       activeIcon: Icons.auto_awesome_rounded,
     ),
     _WorkspaceNavKind.skill,
     kSkillTabLibrary,
-  ),
-  (
-    _NavDestination(
-      label: 'SKILL市场',
-      icon: Icons.explore_outlined,
-      activeIcon: Icons.explore_rounded,
-    ),
-    _WorkspaceNavKind.skill,
-    kSkillTabDiscover,
   ),
   (
     _NavDestination(
@@ -601,14 +591,6 @@ class _MainShellState extends ConsumerState<MainShell>
         ),
       ),
     );
-    final hiddenQuotaAgents = ref.watch(
-      settingsProvider.select((s) => s.quotaHiddenAgents),
-    );
-    final quotaAlertCount = ref.watch(
-      quotaRepositoryProvider.select(
-        (q) => q.lowOrExpired(hiddenAgents: hiddenQuotaAgents).length,
-      ),
-    );
     final appUpdate = ref.watch(appUpdateControllerProvider);
 
     final confirmCount = shellStats.confirmCount;
@@ -635,7 +617,6 @@ class _MainShellState extends ConsumerState<MainShell>
             confirmCount: confirmCount,
             activeCount: activeCount,
             outdatedDevicesCount: outdatedDevicesCount,
-            quotaAlertCount: quotaAlertCount,
             mcpPendingCount: shellStats.mcpPendingCount,
             mcpActiveSessionsCount: shellStats.mcpActiveSessionsCount,
             skillConflictCount: skillBadges.conflicts,
@@ -1078,7 +1059,6 @@ class _CollapsibleSidebar extends StatefulWidget {
     required this.confirmCount,
     required this.activeCount,
     required this.outdatedDevicesCount,
-    required this.quotaAlertCount,
     required this.mcpPendingCount,
     required this.mcpActiveSessionsCount,
     required this.skillConflictCount,
@@ -1105,7 +1085,6 @@ class _CollapsibleSidebar extends StatefulWidget {
   final int confirmCount;
   final int activeCount;
   final int outdatedDevicesCount;
-  final int quotaAlertCount;
   final int mcpPendingCount;
   final int mcpActiveSessionsCount;
   final int skillConflictCount;
@@ -1209,14 +1188,12 @@ class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
 
     final index = widget.index;
     final gatewayTab = widget.gatewayTab;
-    final skillTab = widget.skillTab;
     final collapsed = widget.collapsed;
     final labelOpacity = widget.labelOpacity;
     final connected = widget.connected;
     final confirmCount = widget.confirmCount;
     final activeCount = widget.activeCount;
     final outdatedDevicesCount = widget.outdatedDevicesCount;
-    final quotaAlertCount = widget.quotaAlertCount;
     final mcpPendingCount = widget.mcpPendingCount;
     final mcpActiveSessionsCount = widget.mcpActiveSessionsCount;
     final skillConflictCount = widget.skillConflictCount;
@@ -1465,18 +1442,6 @@ class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
                       onTap: () => onTap(3),
                     ),
                     _SidebarTile(
-                      key: _keyFor('branch_4'),
-                      destination: _secondaryDestinations[0],
-                      selected: index == 4,
-                      useSharedIndicator: showScrollPill,
-                      collapsed: collapsed,
-                      labelOpacity: labelOpacity,
-                      badgeCount: quotaAlertCount,
-                      badgeColor: quotaAlertCount > 0 ? c.confirm : null,
-                      badgeSoft: quotaAlertCount > 0 ? c.confirmSoft : null,
-                      onTap: () => onTap(4),
-                    ),
-                    _SidebarTile(
                       key: _keyFor('branch_5'),
                       destination: _secondaryDestinations[1],
                       selected: index == 5,
@@ -1518,7 +1483,7 @@ class _CollapsibleSidebarState extends State<_CollapsibleSidebar> {
                         _WorkspaceNavKind.skill => _SidebarTile(
                             key: _keyFor('skill_$target'),
                             destination: dest,
-                            selected: index == 8 && skillTab == target,
+                            selected: index == 8,
                             useSharedIndicator: showScrollPill,
                             collapsed: collapsed,
                             labelOpacity: labelOpacity,

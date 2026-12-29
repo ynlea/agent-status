@@ -12,6 +12,7 @@ import '../../data/prefs/active_connection.dart';
 import '../../data/prefs/settings_store.dart';
 import '../../data/repo/history_repository.dart';
 import '../../data/repo/release_provider.dart';
+import '../../data/repo/server_info_provider.dart';
 import '../../data/repo/status_repository.dart';
 import '../../data/repo/upgrade_repository.dart';
 import '../../data/repo/usage_repository.dart';
@@ -64,6 +65,37 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     super.dispose();
   }
 
+  Future<void> _confirmServerUpgrade(
+    BuildContext context,
+    String targetTag,
+  ) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('远程升级中心服务端'),
+        content: Text(
+          targetTag.isNotEmpty
+              ? '服务端将下载并校验 $targetTag，自检通过后自动重启（预计短暂中断约 5 秒）。旧版本会保留为 .bak 备份。'
+              : '服务端将下载并校验最新发行包，自检通过后自动重启（预计短暂中断约 5 秒）。旧版本会保留为 .bak 备份。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('开始升级'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await ref.read(serverInfoProvider.notifier).triggerUpgrade(
+          targetVersion: targetTag.isNotEmpty ? targetTag : null,
+        );
+  }
+
   Future<void> _refresh() async {
     final isLocalMode = ref.read(activeConnectionProvider).isLocalMode;
     await Future.wait([
@@ -71,6 +103,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       ref.read(todayOverviewUsageProvider.notifier).refresh(),
       if (!isLocalMode)
         ref.read(upgradeRepositoryProvider.notifier).syncFromServer(),
+      if (!isLocalMode)
+        ref.read(serverInfoProvider.notifier).refresh(silent: true),
     ]);
     ref.invalidate(machinesTodayUsageProvider);
     if (!isLocalMode) {
@@ -576,6 +610,17 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                   upgradeState.forMachine(m.machineId)?.isActive != true,
             )
             .toList();
+    final newerOnlineCount = latestRel == null
+        ? 0
+        : outdatedOnline
+            .where(
+              (m) =>
+                  evaluateMonitorUpgrade(m, latestRel).status !=
+                  MonitorUpgradeStatus.digestMismatch,
+            )
+            .length;
+    final digestMismatchCount = outdatedOnline.length - newerOnlineCount;
+    final serverInfoState = conn.isLocalMode ? null : ref.watch(serverInfoProvider);
 
     final hPad = qingyaHorizontalPadding(context);
     final bottomPad = wide ? 32.0 : kFloatingDockClearance;
@@ -680,7 +725,11 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                             const SizedBox(width: 9),
                             Expanded(
                               child: Text(
-                                '${outdatedOnline.length} 台设备可更新至 ${latestRel.tag}',
+                                newerOnlineCount > 0 && digestMismatchCount > 0
+                                    ? '$newerOnlineCount 台设备可更新至 ${latestRel.tag} · $digestMismatchCount 台构建摘要不同'
+                                    : (newerOnlineCount > 0
+                                        ? '$newerOnlineCount 台设备可更新至 ${latestRel.tag}'
+                                        : '$digestMismatchCount 台设备本地构建与官方 ${latestRel.tag} 摘要不同'),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
@@ -702,12 +751,25 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                                 ),
                                 minimumSize: const Size(0, 32),
                               ),
-                              child: const Text('一键升级'),
+                              child: Text(
+                                newerOnlineCount > 0 ? '一键升级' : '同步官方包',
+                              ),
                             ),
                           ],
                         ),
                       ),
                       const SizedBox(height: 14),
+                    ],
+                    if (serverInfoState?.info != null && !conn.isLocalMode) ...[
+                      _ServerOverviewCard(
+                        connection: conn,
+                        state: serverInfoState!,
+                        latestRel: latestRel,
+                        onUpgrade: (targetTag) => unawaited(
+                          _confirmServerUpgrade(context, targetTag),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
                     ],
                     if (wide && !(status.loading && machines.isEmpty) && machines.isNotEmpty) ...[
                       _DeviceFleetPulseBar(
@@ -778,8 +840,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                               child: Row(
                                 children: [
                                   _MobileWorkspaceJumpPill(
-                                    icon: Icons.cable_outlined,
-                                    label: 'Agent代理 ›',
+                                    icon: Icons.grid_view_outlined,
+                                    label: '代理装配 ›',
                                     onTap: () => navigateToAgents(context, ref),
                                   ),
                                   const SizedBox(width: 6),
@@ -799,7 +861,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                                   const SizedBox(width: 6),
                                   _MobileWorkspaceJumpPill(
                                     icon: Icons.auto_awesome_outlined,
-                                    label: 'SKILL管理 ›',
+                                    label: 'SKILL 库 ›',
                                     onTap: () => navigateToSkills(context, ref),
                                   ),
                                 ],
@@ -1004,6 +1066,11 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                                       m,
                                       latestRel,
                                     ),
+                                    isDigestMismatch: latestRel != null &&
+                                        m.online &&
+                                        evaluateMonitorUpgrade(m, latestRel)
+                                                .status ==
+                                            MonitorUpgradeStatus.digestMismatch,
                                     upgradeCommand: upgradeState
                                         .visibleForMachine(m.machineId),
                                     onTap: () => _openDevice(context, m),
@@ -1189,6 +1256,7 @@ class _DeviceFleetRow extends StatelessWidget {
     required this.maxTodayUsage,
     required this.latestTag,
     required this.isOutdated,
+    this.isDigestMismatch = false,
     this.upgradeCommand,
     required this.onTap,
     required this.onAction,
@@ -1203,6 +1271,7 @@ class _DeviceFleetRow extends StatelessWidget {
   final int maxTodayUsage;
   final String? latestTag;
   final bool isOutdated;
+  final bool isDigestMismatch;
   final MachineCommand? upgradeCommand;
   final VoidCallback onTap;
   final ValueChanged<String> onAction;
@@ -1327,7 +1396,7 @@ class _DeviceFleetRow extends StatelessWidget {
                   children: [
                     Flexible(
                       child: Text(
-                        machine.version.isEmpty ? '—' : machine.version,
+                        _formatDisplayVersion(machine.version),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: qingyaMonoStyle(
@@ -1357,16 +1426,20 @@ class _DeviceFleetRow extends StatelessWidget {
                             vertical: 2.5,
                           ),
                           decoration: BoxDecoration(
-                            color: c.workingSoft,
+                            color: isDigestMismatch
+                                ? c.surfaceSubtle
+                                : c.workingSoft,
                             borderRadius:
                                 BorderRadius.circular(QingyaRadius.pill),
                           ),
                           child: Text(
-                            '可更新',
+                            isDigestMismatch ? '构建差异' : '可更新',
                             style: TextStyle(
                               fontSize: 10.5,
                               fontWeight: FontWeight.w600,
-                              color: c.working,
+                              color: isDigestMismatch
+                                  ? c.textSecondary
+                                  : c.working,
                             ),
                           ),
                         ),
@@ -1678,7 +1751,7 @@ class _DeviceCard extends StatelessWidget {
                                     Flexible(
                                       child: Text(
                                         ' · ${platformDisplayName(machine.platform)}'
-                                        '${machine.version.isNotEmpty ? ' · ${machine.version}' : ''}',
+                                        '${machine.version.isNotEmpty ? ' · ${_formatDisplayVersion(machine.version)}' : ''}',
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
@@ -1915,6 +1988,285 @@ class _DeviceBadge extends StatelessWidget {
           color: color,
           fontFeatures: kTabularFigures,
         ),
+      ),
+    );
+  }
+}
+
+String _formatDisplayVersion(String raw) {
+  final t = raw.trim();
+  if (t.isEmpty) return '—';
+  if (t.startsWith('v') || t.startsWith('V')) return t;
+  if (t.isNotEmpty && t.codeUnitAt(0) >= 48 && t.codeUnitAt(0) <= 57) {
+    return 'v$t';
+  }
+  return t;
+}
+
+String _formatUptime(int seconds) {
+  if (seconds <= 0) return '刚刚启动';
+  final d = seconds ~/ 86400;
+  final h = (seconds % 86400) ~/ 3600;
+  final m = (seconds % 3600) ~/ 60;
+  if (d > 0) return '运行 $d天$h小时';
+  if (h > 0) return '运行 $h小时$m分';
+  return '运行 ${m > 0 ? m : 1}分钟';
+}
+
+/// 设备页顶部的中心服务端状态与远程升级卡片。
+class _ServerOverviewCard extends StatelessWidget {
+  const _ServerOverviewCard({
+    required this.connection,
+    required this.state,
+    required this.latestRel,
+    required this.onUpgrade,
+  });
+
+  final ActiveConnection connection;
+  final ServerInfoState state;
+  final ReleaseInfo? latestRel;
+  final ValueChanged<String> onUpgrade;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final info = state.info!;
+    final eval = info.evaluateUpgrade(latestRel);
+    final hostLabel = () {
+      final uri = Uri.tryParse(connection.baseUrl);
+      if (uri != null && uri.host.isNotEmpty) return uri.host;
+      return connection.baseUrl;
+    }();
+    final isActive = state.upgrading || info.upgrade.isActive || state.waitingRestart;
+    final isNewer = eval?.status == MonitorUpgradeStatus.newerVersion ||
+        eval?.status == MonitorUpgradeStatus.devOrUnknown;
+    final isMismatch = eval?.status == MonitorUpgradeStatus.digestMismatch;
+    final targetTag = eval?.targetTag ?? latestRel?.tag ?? '';
+    final statusColor = isActive
+        ? c.primary
+        : (info.upgrade.isFailed || (state.error != null && state.error!.isNotEmpty)
+            ? c.confirm
+            : (isNewer ? c.working : c.done));
+
+    final String subtitleText;
+    if (state.waitingRestart) {
+      subtitleText = '正在重启并等待上线…';
+    } else if (info.upgrade.isActive) {
+      subtitleText = info.upgrade.message.isNotEmpty
+          ? info.upgrade.message
+          : '${info.upgrade.stageLabel}…';
+    } else if (state.error != null && state.error!.isNotEmpty) {
+      subtitleText = state.error!;
+    } else if (info.upgrade.isFailed && info.upgrade.message.isNotEmpty) {
+      subtitleText = info.upgrade.message;
+    } else if (state.notice != null && state.notice!.isNotEmpty) {
+      subtitleText = state.notice!;
+    } else {
+      subtitleText = [
+        if (info.os.isNotEmpty || info.arch.isNotEmpty)
+          '${platformDisplayName(info.os)}${info.arch.isNotEmpty ? ' · ${info.arch}' : ''}',
+        _formatUptime(info.uptimeSec),
+        '${info.onlineMachineCount}/${info.machineCount} 设备在线',
+      ].join(' · ');
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: BoxDecoration(
+        color: c.card,
+        borderRadius: BorderRadius.circular(QingyaRadius.md),
+        border: Border.all(
+          color: isActive ? c.primary.withValues(alpha: 0.35) : c.hairline,
+        ),
+        boxShadow: c.cardShadow,
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: c.surfaceSubtle,
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: Icon(
+              Icons.cloud_done_outlined,
+              size: 18,
+              color: statusColor,
+            ),
+          ),
+          const SizedBox(width: 11),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    OnlineDot(online: !state.waitingRestart, size: 7),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        hostLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 1.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                      ),
+                      child: Text(
+                        '中心服务端',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      _formatDisplayVersion(info.version),
+                      style: qingyaMonoStyle(
+                        size: 11.5,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                    if (isMismatch && !isActive) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.surfaceSubtle,
+                          borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                        ),
+                        child: Text(
+                          '构建差异',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w600,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ] else if (isNewer && !isActive) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.workingSoft,
+                          borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                        ),
+                        child: Text(
+                          '可更新',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w600,
+                            color: c.working,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  subtitleText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: (info.upgrade.isFailed ||
+                            (state.error != null && state.error!.isNotEmpty))
+                        ? c.confirm
+                        : (state.notice != null && state.notice!.isNotEmpty
+                            ? c.done
+                            : c.textTertiary),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (info.upgradeEnabled) ...[
+            const SizedBox(width: 10),
+            if (isActive)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: c.primarySoft,
+                  borderRadius: BorderRadius.circular(QingyaRadius.pill),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.8,
+                        color: c.primary,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      state.waitingRestart
+                          ? '重启中'
+                          : (info.upgrade.stageLabel.isNotEmpty
+                              ? info.upgrade.stageLabel
+                              : '升级中'),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.primary,
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            else
+              OutlinedButton.icon(
+                onPressed: () => onUpgrade(targetTag),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: isNewer ? c.working : c.textSecondary,
+                  side: BorderSide(
+                    color: isNewer
+                        ? c.working.withValues(alpha: 0.45)
+                        : c.hairline,
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 32),
+                ),
+                icon: const Icon(Icons.system_update_alt_rounded, size: 14),
+                label: Text(
+                  isNewer
+                      ? '升级服务端'
+                      : (isMismatch ? '同步官方包' : '重装/升级'),
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+          ],
+        ],
       ),
     );
   }

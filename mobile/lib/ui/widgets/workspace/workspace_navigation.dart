@@ -15,10 +15,24 @@ import '../common/dashboard_card.dart';
 import '../mcp/mcp_common_widgets.dart';
 import '../skills/skill_common_widgets.dart';
 
+/// 工作区全局作用域标识：表示「全部设备」（编辑全局基线）。
+const String kWorkspaceScopeAll = 'all';
+
+/// 工作区（代理装配 / MCP 服务 / SKILL 库 / 项目覆写）共用的顶部设备作用域。
+/// 值为 [kWorkspaceScopeAll] 表示全局编排模式；其余值表示单机聚焦模式。
+final workspaceScopeMachineIdProvider =
+    StateProvider<String>((ref) => kWorkspaceScopeAll);
+
 /// 同步更新工作区（代理 / 项目 / 网关 / 技能）共用的当前选中设备 ID。
 void syncWorkspaceMachineSelection(WidgetRef ref, String? machineId) {
   final mid = (machineId ?? '').trim();
   if (mid.isEmpty) return;
+  if (mid == kWorkspaceScopeAll) {
+    ref.read(workspaceScopeMachineIdProvider.notifier).state =
+        kWorkspaceScopeAll;
+    return;
+  }
+  ref.read(workspaceScopeMachineIdProvider.notifier).state = mid;
   ref.read(mcpSelectedMachineIdProvider.notifier).state = mid;
   ref.read(skillSelectedMachineIdProvider.notifier).state = mid;
 }
@@ -245,8 +259,8 @@ class DeviceWorkspaceCard extends ConsumerWidget {
         runSpacing: 8,
         children: [
           McpSoftActionButton(
-            label: agentCount > 0 ? 'Agent代理 ($agentCount) ›' : 'Agent代理 ›',
-            icon: Icons.cable_outlined,
+            label: agentCount > 0 ? '代理装配 ($agentCount) ›' : '代理装配 ›',
+            icon: Icons.grid_view_outlined,
             compact: true,
             onTap: () {
               QingyaDrawerStack.maybeOf(context)?.closeAll();

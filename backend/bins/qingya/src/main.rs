@@ -5,6 +5,7 @@ mod cmd_remote;
 mod cmd_serve;
 mod cmd_ws;
 mod fastpath;
+mod scan_cache;
 
 use std::io::{self, Write};
 use std::process::ExitCode;

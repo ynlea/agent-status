@@ -914,6 +914,7 @@ class MCPUpstreamOverride {
     this.managedCwd,
     this.managedEnv = const {},
     this.managedReadyUrl,
+    this.agentOverrides = const {},
   });
 
   final bool? enabled;
@@ -930,6 +931,7 @@ class MCPUpstreamOverride {
   final String? managedCwd;
   final Map<String, String> managedEnv;
   final String? managedReadyUrl;
+  final Map<String, bool> agentOverrides;
 
   bool get isEmpty =>
       enabled == null &&
@@ -945,7 +947,8 @@ class MCPUpstreamOverride {
       managedArgs == null &&
       managedCwd == null &&
       managedEnv.isEmpty &&
-      managedReadyUrl == null;
+      managedReadyUrl == null &&
+      agentOverrides.isEmpty;
 
   factory MCPUpstreamOverride.fromJson(Map<String, dynamic> json) {
     return MCPUpstreamOverride(
@@ -970,6 +973,7 @@ class MCPUpstreamOverride {
       managedReadyUrl: json['managed_ready_url'] is String
           ? json['managed_ready_url'] as String
           : null,
+      agentOverrides: _boolMap(json['agent_overrides']),
     );
   }
 
@@ -988,6 +992,7 @@ class MCPUpstreamOverride {
         if (managedCwd != null) 'managed_cwd': managedCwd,
         if (managedEnv.isNotEmpty) 'managed_env': managedEnv,
         if (managedReadyUrl != null) 'managed_ready_url': managedReadyUrl,
+        if (agentOverrides.isNotEmpty) 'agent_overrides': agentOverrides,
       };
 
   MCPUpstreamOverride copyWith({
@@ -1005,6 +1010,7 @@ class MCPUpstreamOverride {
     String? managedCwd,
     Map<String, String>? managedEnv,
     String? managedReadyUrl,
+    Map<String, bool>? agentOverrides,
   }) {
     return MCPUpstreamOverride(
       enabled: enabled ?? this.enabled,
@@ -1021,8 +1027,21 @@ class MCPUpstreamOverride {
       managedCwd: managedCwd ?? this.managedCwd,
       managedEnv: managedEnv ?? this.managedEnv,
       managedReadyUrl: managedReadyUrl ?? this.managedReadyUrl,
+      agentOverrides: agentOverrides ?? this.agentOverrides,
     );
   }
+}
+
+Map<String, bool> _boolMap(Object? raw) {
+  if (raw is! Map) return const {};
+  final out = <String, bool>{};
+  raw.forEach((k, v) {
+    final key = '$k'.trim().toLowerCase();
+    if (key.isNotEmpty && v is bool) {
+      out[key] = v;
+    }
+  });
+  return out;
 }
 
 const String kMCPProxyModeSystem = 'system';
@@ -3284,6 +3303,7 @@ class MCPCommandPayload {
     this.expectedSha256 = '',
     this.keepLatest = 0,
     this.includeCandidates = false,
+    this.force = false,
     this.imports = const [],
     this.toolName = '',
     this.clientKind = '',
@@ -3313,6 +3333,7 @@ class MCPCommandPayload {
   final String expectedSha256;
   final int keepLatest;
   final bool includeCandidates;
+  final bool force;
   final List<MCPImportSelection> imports;
   final String toolName;
   final String clientKind;
@@ -3342,6 +3363,7 @@ class MCPCommandPayload {
         if (expectedSha256.isNotEmpty) 'expected_sha256': expectedSha256,
         if (keepLatest > 0) 'keep_latest': keepLatest,
         if (includeCandidates) 'include_candidates': includeCandidates,
+        if (force) 'force': force,
         if (imports.isNotEmpty)
           'imports': [for (final item in imports) item.toJson()],
         if (toolName.isNotEmpty) 'tool_name': toolName,
@@ -3561,22 +3583,39 @@ class MCPAgentVisibilityBatchItem {
     this.machineId = '',
     required this.upstreamId,
     required this.enabled,
+    this.clearDeviceOverride = false,
   });
 
   final String scope; // global | device_local
   final String machineId;
   final String upstreamId;
   final bool enabled;
+  final bool clearDeviceOverride;
 
-  String get targetKey => scope == 'device_local'
-      ? 'device_local:${machineId.trim()}:${upstreamId.trim().toLowerCase()}'
-      : 'global:${upstreamId.trim().toLowerCase()}';
+  bool get isDeviceScopedOverride =>
+      scope != 'device_local' &&
+      machineId.trim().isNotEmpty &&
+      machineId.trim() != '*';
+
+  String get serviceId {
+    final sc = scope.trim().isEmpty ? kMCPScopeGlobal : scope.trim();
+    return '$sc/${upstreamId.trim().toLowerCase()}';
+  }
+
+  String get targetKey {
+    final uid = upstreamId.trim().toLowerCase();
+    final mid = machineId.trim();
+    if (scope == 'device_local') return 'device_local:$mid:$uid';
+    if (isDeviceScopedOverride) return 'device_override:$mid:$scope:$uid';
+    return 'global:$uid';
+  }
 
   Map<String, dynamic> toJson() => {
         'scope': scope,
         if (machineId.trim().isNotEmpty) 'machine_id': machineId.trim(),
         'upstream_id': upstreamId,
         'enabled': enabled,
+        if (clearDeviceOverride) 'clear_device_override': true,
       };
 }
 

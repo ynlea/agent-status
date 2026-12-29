@@ -80,47 +80,22 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(tester.takeException(), isNull);
-      expect(find.text('Agent代理'), findsOneWidget);
-      expect(find.text('个代理'), findsOneWidget);
-      expect(find.byType(WorkspaceMasterDetailShell), findsOneWidget);
-      expect(
-        find.descendant(
-          of: find.byType(WorkspaceMasterRailTile),
-          matching: find.byType(Switch),
-        ),
-        findsNothing,
-      );
-      expect(find.text('添加更多代理'), findsOneWidget);
-      expect(find.text('全部'), findsOneWidget);
-      expect(find.text('在线'), findsWidgets);
-      expect(find.text('含技能'), findsOneWidget);
+      expect(find.text('代理装配'), findsOneWidget);
+      expect(find.text('按代理配置'), findsNothing);
+      expect(find.text('能力资产 / 全网状态'), findsOneWidget);
 
-      // 切换到「在线」筛选：仅展示在线代理并隐藏左侧底部添加入口
-      await tester.tap(find.text('在线').last);
-      await tester.pumpAndSettle();
-      expect(tester.takeException(), isNull);
-      expect(find.text('添加更多代理'), findsNothing);
-
-      // 切回「全部」
-      await tester.tap(find.text('全部'));
-      await tester.pumpAndSettle();
-      expect(find.text('添加更多代理'), findsOneWidget);
-
-      // 在左侧列表选中 Claude Code，右侧常驻详情区展示双能力开关与三页签（基础信息 | MCP管理 | SKILL管理）
-      final claudeRail = find.descendant(
-        of: find.byType(WorkspaceMasterRailTile),
-        matching: find.text('Claude Code'),
-      );
-      await tester.tap(claudeRail);
+      // 点击矩阵顶部代理表头 Claude Code，滑出右侧详情抽屉（含基础信息、关联能力与移除代理）
+      await tester.tap(find.text('Claude Code').first);
       await tester.pumpAndSettle();
       expect(find.text('MCP 网关接入'), findsOneWidget);
       expect(find.text('技能目录同步'), findsOneWidget);
       expect(find.text('基础信息'), findsOneWidget);
-      expect(find.textContaining('MCP管理'), findsOneWidget);
-      expect(find.textContaining('SKILL管理'), findsOneWidget);
+      expect(find.text('移除代理'), findsOneWidget);
+      expect(find.textContaining('关联 MCP'), findsOneWidget);
+      expect(find.textContaining('关联 SKILL'), findsOneWidget);
 
-      // 切换到 MCP管理 页签并切换列表中的 MCP 服务开关
-      await tester.tap(find.textContaining('MCP管理').last);
+      // 切换到 关联 MCP 页签并切换列表中的 MCP 服务开关
+      await tester.tap(find.textContaining('关联 MCP').last);
       await tester.pumpAndSettle();
       expect(find.textContaining('项 MCP 服务'), findsOneWidget);
       final mcpSwitches = find.byType(Switch);
@@ -144,8 +119,8 @@ void main() {
         isTrue,
       );
 
-      // 切换到 SKILL管理 页签并切换一个 SKILL 分配开关
-      await tester.tap(find.textContaining('SKILL管理').last);
+      // 切换到 关联 SKILL 页签并切换一个 SKILL 分配开关
+      await tester.tap(find.textContaining('关联 SKILL').last);
       await tester.pumpAndSettle();
       expect(find.textContaining('项 SKILL'), findsOneWidget);
       final skillRepoBefore = container.read(skillRepositoryProvider);
@@ -280,31 +255,27 @@ void main() {
 
       expect(tester.takeException(), isNull);
       expect(find.text('项目覆写'), findsOneWidget);
-      expect(find.byType(WorkspaceMasterDetailShell), findsOneWidget);
-      expect(find.text('新建更多项目'), findsOneWidget);
-      expect(find.text('基础信息'), findsOneWidget);
-      expect(find.textContaining('MCP管理'), findsOneWidget);
-      expect(find.textContaining('SKILL管理'), findsOneWidget);
+      expect(find.text('按项目目录覆写 MCP 与 SKILL'), findsOneWidget);
+      expect(find.text('配置'), findsWidgets);
 
-      // 切换三级页签验证「MCP管理」与「SKILL管理」编辑入口
-      await tester.tap(find.textContaining('MCP管理').last);
+      // 点击首个项目的「配置」按钮滑出右侧详情抽屉
+      await tester.tap(find.text('配置').first);
+      await tester.pumpAndSettle();
+      expect(find.text('基础信息'), findsOneWidget);
+      expect(find.textContaining('关联 MCP'), findsOneWidget);
+      expect(find.textContaining('关联 SKILL'), findsOneWidget);
+
+      // 切换三级页签验证「关联 MCP」与「关联 SKILL」编辑入口
+      await tester.tap(find.textContaining('关联 MCP').last);
       await tester.pumpAndSettle();
       expect(find.text('添加专属服务'), findsOneWidget);
 
-      await tester.tap(find.textContaining('SKILL管理').last);
+      await tester.tap(find.textContaining('关联 SKILL').last);
       await tester.pumpAndSettle();
       expect(find.text('添加技能'), findsOneWidget);
 
       await tester.tap(find.text('基础信息'));
       await tester.pumpAndSettle();
-
-      // 切换左侧不同项目，右侧详情同步刷新
-      final railTiles = find.byType(WorkspaceMasterRailTile);
-      if (railTiles.evaluate().length >= 2) {
-        await tester.tap(railTiles.at(1));
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
-      }
 
       // 在内嵌详情区删除项目不会错误弹出整个页面
       final beforeCount =

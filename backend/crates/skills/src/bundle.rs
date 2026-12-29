@@ -209,12 +209,14 @@ pub fn pack_tar_gz_bytes(
 
     let archive_sha256 = sha256_hex(&compressed_bytes);
     let tree_sha256 = hex::encode(tree_hasher.finalize());
+    let estimated_tokens = core_types::skill::estimate_skill_tokens(&file_metas, actual_uncompressed);
     let meta = SkillBundleMeta {
         sha256: archive_sha256,
         tree_sha256: Some(tree_sha256),
         compressed_bytes: compressed_len,
         uncompressed_bytes: actual_uncompressed,
         file_count: file_metas.len(),
+        estimated_tokens,
         files: file_metas,
         created_at_ms: Some(now_epoch_ms()),
     };
@@ -757,12 +759,14 @@ fn materialize_staged_entries(
         });
     }
 
+    let estimated_tokens = core_types::skill::estimate_skill_tokens(&file_metas, uncompressed_bytes);
     Ok(SkillBundleMeta {
         sha256: archive_sha256,
         tree_sha256: Some(hex::encode(tree_hasher.finalize())),
         compressed_bytes,
         uncompressed_bytes,
         file_count: file_metas.len(),
+        estimated_tokens,
         files: file_metas,
         created_at_ms: Some(now_epoch_ms()),
     })

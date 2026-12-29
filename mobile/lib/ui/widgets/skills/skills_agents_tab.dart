@@ -1413,15 +1413,31 @@ class SkillSnapshotsListViewState
       );
     }
     return ListView.separated(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
       itemCount: items.length,
-      separatorBuilder: (_, __) => Divider(height: 1, color: c.divider),
+      separatorBuilder: (_, __) => const SizedBox(height: 10),
       itemBuilder: (_, idx) {
         final snap = items[idx];
-        return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10),
+        return Container(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+          decoration: BoxDecoration(
+            color: c.surfaceSubtle.withValues(alpha: c.isDark ? 0.42 : 0.58),
+            borderRadius: BorderRadius.circular(QingyaRadius.md),
+            border: Border.all(color: c.hairline),
+          ),
           child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              AgentIcon(
+                agent: snap.clientId.isNotEmpty
+                    ? skillClientAgentSlug(snap.clientId)
+                    : 'universal',
+                size: 16,
+                framed: true,
+                frameSize: 32,
+                borderRadius: QingyaRadius.sm,
+              ),
+              const SizedBox(width: 10),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -1443,12 +1459,12 @@ class SkillSnapshotsListViewState
                           McpTagPill(
                             label: skillClientDisplayName(snap.clientId),
                             color: c.textSecondary,
-                            background: c.surfaceSubtle,
+                            background: c.card,
                           ),
                         McpTagPill(
                           label: skillSnapshotKindLabel(snap.kind),
                           color: c.textSecondary,
-                          background: c.surfaceSubtle,
+                          background: c.card,
                         ),
                         if (snap.matchesCurrent)
                           McpTagPill(
@@ -1458,7 +1474,7 @@ class SkillSnapshotsListViewState
                           ),
                       ],
                     ),
-                    const SizedBox(height: 3),
+                    const SizedBox(height: 4),
                     Text(
                       snap.targetPath,
                       maxLines: 1,
@@ -1469,6 +1485,7 @@ class SkillSnapshotsListViewState
                         tabular: false,
                       ),
                     ),
+                    const SizedBox(height: 3),
                     Text(
                       '${snap.fileCount} 文件 · ${formatSkillBytes(snap.totalBytes)} · ${snap.id}',
                       style: TextStyle(
@@ -1480,7 +1497,7 @@ class SkillSnapshotsListViewState
                 ),
               ),
               if (desktopEdit) ...[
-                const SizedBox(width: 8),
+                const SizedBox(width: 10),
                 McpSoftActionButton(
                   label: '恢复快照',
                   icon: Icons.restore_rounded,

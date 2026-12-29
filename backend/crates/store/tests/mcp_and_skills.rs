@@ -200,12 +200,14 @@ fn mcp_full_lifecycle_tokens_visibility_sync_import_and_analytics() -> TestResul
                 machine_id: None,
                 upstream_id: String::from("context7"),
                 enabled: false,
+                clear_device_override: false,
             },
             McpAgentVisibilityBatchItem {
                 scope: Some(String::from("device_local")),
                 machine_id: Some(String::from("m-mcp")),
                 upstream_id: String::from("local-fs"),
                 enabled: false,
+                clear_device_override: false,
             },
         ],
     })?;
@@ -214,6 +216,45 @@ fn mcp_full_lifecycle_tokens_visibility_sync_import_and_analytics() -> TestResul
     assert_eq!(vis_resp.updated_overrides.len(), 1);
     let u_vis = vis_resp.updated_upstreams.first().ok_or("missing updated upstream")?;
     assert!(u_vis.agents.deny.contains(&String::from("claude")));
+
+    // 5b. 单机作用域代理可见性覆写：写入不改变全局基线，且支持按代理精准清除
+    let dev_vis = store.batch_update_mcp_agent_visibility(&McpAgentVisibilityBatchRequest {
+        client_id: String::from("codex"),
+        items: vec![McpAgentVisibilityBatchItem {
+            scope: Some(String::from("global")),
+            machine_id: Some(String::from("m-mcp")),
+            upstream_id: String::from("context7"),
+            enabled: false,
+            clear_device_override: false,
+        }],
+    })?;
+    assert!(dev_vis.ok);
+    assert!(dev_vis.updated_upstreams.is_empty());
+    assert_eq!(dev_vis.updated_overrides.len(), 1);
+    let ov_after_set = dev_vis
+        .updated_overrides
+        .first()
+        .and_then(|o| o.upstream_overrides.get("global/context7"))
+        .ok_or("missing upstream agent_override")?;
+    assert_eq!(ov_after_set.agent_overrides.get("codex"), Some(&false));
+
+    let dev_clear = store.batch_update_mcp_agent_visibility(&McpAgentVisibilityBatchRequest {
+        client_id: String::from("codex"),
+        items: vec![McpAgentVisibilityBatchItem {
+            scope: Some(String::from("global")),
+            machine_id: Some(String::from("m-mcp")),
+            upstream_id: String::from("context7"),
+            enabled: true,
+            clear_device_override: true,
+        }],
+    })?;
+    assert!(dev_clear.ok);
+    assert_eq!(dev_clear.updated_overrides.len(), 1);
+    assert!(dev_clear
+        .updated_overrides
+        .first()
+        .and_then(|o| o.upstream_overrides.get("global/context7"))
+        .is_none());
 
     // 6. build_mcp_sync_envelope：机器级密钥覆盖全局 + 稳定 config_hash（不随 generated_at_ms 变化）
     let env1 = store.build_mcp_sync_envelope("m-mcp")?;

@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.9"
+version = "2.0.10"
 edition = "2021"
 rust-version = "1.81"
 license = "MIT"
@@ -120,5 +120,6 @@ tempfile = "3.15"
 [profile.release]
 panic = "abort"
 lto = "thin"
-codegen-units = 1
+# 并行 LLVM 代码生成以缩短 CI 链接阶段耗时，同时保留 thin LTO 优化
+codegen-units = 4
 strip = "symbols"

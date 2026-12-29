@@ -545,24 +545,73 @@ pub struct StdioUpstreamClient {
     logs: Option<Arc<ServiceLogStore>>,
 }
 
+fn resolve_home_dir(env: &[(String, String)]) -> Option<String> {
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some((_, val)) = env.iter().rev().find(|(k, _)| k == key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    for key in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 展开命令、参数与工作目录开头的 `~` / `~/` / `~\`（不经过 shell 时系统不会自动展开）。
+fn expand_stdio_tilde(raw: &str, home: Option<&str>) -> String {
+    let Some(home) = home.map(str::trim).filter(|s| !s.is_empty()) else {
+        return raw.to_owned();
+    };
+    if raw == "~" {
+        return home.to_owned();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let base = home.trim_end_matches(['/', '\\']);
+        return format!("{base}/{rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("~\\") {
+        let base = home.trim_end_matches(['/', '\\']);
+        return format!("{base}\\{rest}");
+    }
+    raw.to_owned()
+}
+
 impl StdioUpstreamClient {
     pub async fn connect(cfg: StdioClientConfig) -> Result<Self, McpGatewayError> {
-        let cmd_str = cfg.command.trim();
-        if cmd_str.is_empty() {
+        let cmd_raw = cfg.command.trim();
+        if cmd_raw.is_empty() {
             return Err(McpGatewayError::Upstream(String::from(
                 "stdio command is empty",
             )));
         }
 
-        let mut std_cmd = std::process::Command::new(cmd_str);
-        std_cmd.args(&cfg.args);
+        let merged_env = merge_process_env_with_proxy(&cfg.proxy, &cfg.env);
+        let home_dir = resolve_home_dir(&merged_env);
+        let cmd_str = expand_stdio_tilde(cmd_raw, home_dir.as_deref());
+        let expanded_args: Vec<String> = cfg
+            .args
+            .iter()
+            .map(|a| expand_stdio_tilde(a, home_dir.as_deref()))
+            .collect();
+
+        let mut std_cmd = std::process::Command::new(&cmd_str);
+        std_cmd.args(&expanded_args);
         if let Some(ref dir) = cfg.cwd {
-            if !dir.trim().is_empty() {
-                std_cmd.current_dir(dir);
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                std_cmd.current_dir(expand_stdio_tilde(trimmed, home_dir.as_deref()));
             }
         }
         std_cmd.env_clear();
-        for (k, v) in merge_process_env_with_proxy(&cfg.proxy, &cfg.env) {
+        for (k, v) in merged_env {
             std_cmd.env(k, v);
         }
         std_cmd
@@ -619,6 +668,50 @@ impl StdioUpstreamClient {
             }
         });
 
+        // 读 stderr 协程：推送至每服务脱敏环形日志缓冲，同时留出完成通知供 stdout 提前关闭时带出原因。
+        let stderr_done = Arc::new(tokio::sync::Notify::new());
+        let stderr_tail_buf: Arc<Mutex<VecDeque<String>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(4)));
+        if let Some(stderr_pipe) = stderr {
+            let logs_clone = cfg.logs.clone();
+            let sid_clone = cfg.service_id.clone();
+            let done_clone = Arc::clone(&stderr_done);
+            let tail_clone = Arc::clone(&stderr_tail_buf);
+            tokio::spawn(async move {
+                let mut reader = BufReader::with_capacity(32 * 1024, stderr_pipe);
+                let mut line = String::with_capacity(256);
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                let safe_line = if let Some(ref logs) = logs_clone {
+                                    logs.push(&sid_clone, "stderr", &line);
+                                    logs.tail(&sid_clone, 1)
+                                        .last()
+                                        .map(|e| e.line.trim().to_owned())
+                                        .unwrap_or_else(|| trimmed.to_owned())
+                                } else {
+                                    Redactor::default().redact_error_text(trimmed)
+                                };
+                                if let Ok(mut q) = tail_clone.lock() {
+                                    if q.len() >= 3 {
+                                        q.pop_front();
+                                    }
+                                    q.push_back(safe_line);
+                                }
+                            }
+                        }
+                    }
+                }
+                done_clone.notify_waiters();
+            });
+        } else {
+            stderr_done.notify_waiters();
+        }
+
         // 读 stdout 协程：按行解析 JSON-RPC 响应并派发到对应调用方。
         let pending_reader = Arc::clone(&pending);
         let closed_reader = Arc::clone(&closed);
@@ -644,29 +737,22 @@ impl StdioUpstreamClient {
                 }
             }
             closed_reader.store(true, Ordering::Release);
-            fail_all_pending(&pending_reader, "stdio upstream stdout closed");
+            if let Err(_timeout) =
+                tokio::time::timeout(Duration::from_millis(50), stderr_done.notified()).await
+            {
+                // 超时后直接携带当前已收集到的 stderr 尾部返回
+            }
+            let err_msg = stderr_tail_buf
+                .lock()
+                .ok()
+                .filter(|q| !q.is_empty())
+                .map(|q| {
+                    let tail = q.iter().cloned().collect::<Vec<_>>().join(" | ");
+                    format!("stdio upstream stdout closed: {tail}")
+                })
+                .unwrap_or_else(|| String::from("stdio upstream stdout closed"));
+            fail_all_pending(&pending_reader, &err_msg);
         });
-
-        // 读 stderr 协程：推送至每服务脱敏环形日志缓冲。
-        if let Some(stderr_pipe) = stderr {
-            let logs_clone = cfg.logs.clone();
-            let sid_clone = cfg.service_id.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::with_capacity(32 * 1024, stderr_pipe);
-                let mut line = String::with_capacity(256);
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if let Some(ref logs) = logs_clone {
-                                logs.push(&sid_clone, "stderr", &line);
-                            }
-                        }
-                    }
-                }
-            });
-        }
 
         let stop_grace = if cfg.stop_grace.is_zero() {
             Duration::from_secs(u64::from(MCP_DEFAULT_MANAGED_STOP_GRACE_SEC))
@@ -2185,5 +2271,38 @@ impl ManagedUpstreamClient for StreamableHttpUpstreamClient {
             )
             .await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_stdio_tilde;
+
+    #[test]
+    fn expand_stdio_tilde_handles_unix_windows_and_non_home_values() {
+        assert_eq!(
+            expand_stdio_tilde("~/.local/share/mcp/wps_mcp.py", Some("/home/ynlea")),
+            "/home/ynlea/.local/share/mcp/wps_mcp.py"
+        );
+        assert_eq!(
+            expand_stdio_tilde("~", Some("/home/ynlea/")),
+            "/home/ynlea/"
+        );
+        assert_eq!(
+            expand_stdio_tilde(r"~\mcp\server.py", Some(r"C:\Users\ynlea\")),
+            r"C:\Users\ynlea\mcp\server.py"
+        );
+        assert_eq!(
+            expand_stdio_tilde("python3", Some("/home/ynlea")),
+            "python3"
+        );
+        assert_eq!(
+            expand_stdio_tilde("~other/file.py", Some("/home/ynlea")),
+            "~other/file.py"
+        );
+        assert_eq!(
+            expand_stdio_tilde("~/.local/bin/tool", None),
+            "~/.local/bin/tool"
+        );
     }
 }

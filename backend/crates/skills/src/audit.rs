@@ -22,7 +22,7 @@ use crate::{AuditedBundle, SkillError, StaticSecurityAuditor};
 
 const MAX_AUDIT_FINDINGS: usize = 100;
 const MAX_AUDIT_SNIPPET_LEN: usize = 160;
-const MAX_AUDIT_TEXT_BYTES: usize = 2 << 20; // 单文件静态扫描上限 2 MiB
+pub const MAX_AUDIT_TEXT_BYTES: usize = 2 << 20; // 单文件静态扫描上限 2 MiB
 
 struct LineRuleSpec {
     rule_id: &'static str,
@@ -227,12 +227,15 @@ impl StaticSecurityAuditor for DefaultSecurityAuditor {
     fn audit_directory(&self, dir_path: &Path) -> Result<AuditedBundle, SkillError> {
         let tree = compute_tree_sha256(dir_path)?;
         let audit = audit_dir(dir_path)?;
+        let estimated_tokens =
+            core_types::skill::estimate_skill_tokens(&tree.files, tree.total_bytes);
         let bundle = SkillBundleMeta {
             sha256: tree.tree_sha256.clone(),
             tree_sha256: Some(tree.tree_sha256),
             compressed_bytes: 0,
             uncompressed_bytes: tree.total_bytes,
             file_count: tree.file_count,
+            estimated_tokens,
             files: tree.files,
             created_at_ms: Some(now_epoch_ms()),
         };

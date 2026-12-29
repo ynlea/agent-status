@@ -1004,6 +1004,7 @@ class SkillBundleMeta {
     this.compressedBytes = 0,
     this.uncompressedBytes = 0,
     this.fileCount = 0,
+    this.estimatedTokens,
     this.files = const [],
     this.createdAt,
   });
@@ -1013,17 +1014,31 @@ class SkillBundleMeta {
   final int compressedBytes;
   final int uncompressedBytes;
   final int fileCount;
+  final int? estimatedTokens;
   final List<SkillFileEntry> files;
   final DateTime? createdAt;
 
+  /// 返回估算词元开销（优先使用后端统计，历史记录回退按文本字节粗估）。
+  int get effectiveEstimatedTokens {
+    final direct = estimatedTokens;
+    if (direct != null && direct > 0) return direct;
+    final textBytes = files.isEmpty
+        ? uncompressedBytes
+        : files.where((f) => !f.isBinary).fold<int>(0, (s, f) => s + (f.size > 0 ? f.size : 0));
+    if (textBytes <= 0) return 0;
+    return (textBytes + 3) ~/ 4;
+  }
+
   factory SkillBundleMeta.fromJson(Map<String, dynamic> json) {
     final rawFiles = json['files'];
+    final rawTokens = json['estimated_tokens'];
     return SkillBundleMeta(
       sha256: _s(json['sha256']),
       treeSha256: _s(json['tree_sha256']),
       compressedBytes: _i(json['compressed_bytes']),
       uncompressedBytes: _i(json['uncompressed_bytes']),
       fileCount: _i(json['file_count']),
+      estimatedTokens: rawTokens is num && rawTokens > 0 ? rawTokens.toInt() : null,
       files: rawFiles is List
           ? [
               for (final item in rawFiles)
@@ -1041,6 +1056,8 @@ class SkillBundleMeta {
         'compressed_bytes': compressedBytes,
         'uncompressed_bytes': uncompressedBytes,
         'file_count': fileCount,
+        if (estimatedTokens != null && estimatedTokens! > 0)
+          'estimated_tokens': estimatedTokens,
         if (files.isNotEmpty) 'files': [for (final f in files) f.toJson()],
         if (createdAt != null)
           'created_at_ms': createdAt!.toUtc().millisecondsSinceEpoch,
@@ -1176,6 +1193,17 @@ class SkillRecord {
   final int totalBytes;
   final List<SkillFileEntry> files;
   final SkillOrigin origin;
+
+  /// 按非二进制文本文件大小粗估词元开销（无文件列表时回退 `totalBytes`）。
+  int get estimatedTokens {
+    final textBytes = files.isEmpty
+        ? totalBytes
+        : files
+            .where((f) => !f.isBinary)
+            .fold<int>(0, (s, f) => s + (f.size > 0 ? f.size : 0));
+    if (textBytes <= 0) return 0;
+    return (textBytes + 3) ~/ 4;
+  }
   final SkillAuditSummary audit;
   final bool updateAvailable;
   final String latestRemoteRef;
@@ -2354,6 +2382,7 @@ class SkillCommandPayload {
     this.includeOrca = true,
     this.includeUnmanaged = false,
     this.skipCandidates = false,
+    this.force = false,
     this.apply = false,
     this.targetVersion = 0,
     this.imports = const [],
@@ -2384,6 +2413,7 @@ class SkillCommandPayload {
   final bool includeOrca;
   final bool includeUnmanaged;
   final bool skipCandidates;
+  final bool force;
   final bool apply;
   final int targetVersion;
   final List<SkillImportSelection> imports;
@@ -2414,6 +2444,7 @@ class SkillCommandPayload {
         if (includeOrca) 'include_orca': true,
         if (includeUnmanaged) 'include_unmanaged': true,
         if (skipCandidates) 'skip_candidates': true,
+        if (force) 'force': true,
         if (apply) 'apply': true,
         if (targetVersion > 0) 'target_version': targetVersion,
         if (imports.isNotEmpty)

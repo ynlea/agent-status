@@ -125,6 +125,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v2/releases/latest",
             get(commands_releases::release_latest),
         )
+        .route("/api/v2/server/info", get(core::server_info))
+        .route("/api/v2/server/upgrade", post(core::upgrade_server))
         // 技能中心库控制面
         .route("/api/v2/skills/config", get(skills::get_skill_config))
         .route(

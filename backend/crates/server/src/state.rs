@@ -12,6 +12,7 @@ use core_types::skill::{
 };
 use core_types::ws::WsEvent;
 use foldhash::HashMap;
+use serde::{Deserialize, Serialize};
 use skills::{
     check_remote_skill_update, pack_tar_gz_bytes, preview_directory, resolve_unpacked_skill_root,
     unpack_archive_bytes, BundleOptions, DefaultSecurityAuditor, DefaultSkillSourceResolver,
@@ -124,6 +125,39 @@ impl PairingRateLimiter {
     }
 }
 
+/// 服务端自更新任务内存状态（供 `/api/v2/server/info` 与前端远程升级进度轮询使用）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerUpgradeStatus {
+    pub state: String, // "idle" | "downloading" | "verifying" | "restarting" | "failed"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub progress: u8,
+    #[serde(default)]
+    pub updated_at_ms: TimestampMs,
+}
+
+impl ServerUpgradeStatus {
+    pub fn idle() -> Self {
+        Self {
+            state: String::from("idle"),
+            target_version: None,
+            message: None,
+            progress: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "downloading" | "verifying" | "restarting"
+        )
+    }
+}
+
 /// 服务端共享运行时状态，通过 `axum::extract::State<Arc<AppState>>` 注入所有处理器。
 pub struct AppState {
     pub store: Arc<dyn QingyaStore>,
@@ -135,6 +169,7 @@ pub struct AppState {
     pub skill_auditor: Option<Arc<dyn SkillBundleAuditorHook>>,
     pub skill_discovery: Option<Arc<dyn SkillDiscoveryHook>>,
     pub started_at_ms: TimestampMs,
+    pub server_upgrade: Mutex<ServerUpgradeStatus>,
 }
 
 struct DefaultAuditorAdapter;
@@ -464,6 +499,7 @@ impl AppState {
             skill_auditor: Some(Arc::new(DefaultAuditorAdapter)),
             skill_discovery: Some(discovery),
             started_at_ms: now_timestamp_ms(),
+            server_upgrade: Mutex::new(ServerUpgradeStatus::idle()),
         }
     }
 
@@ -532,5 +568,18 @@ impl AppState {
             .hub
             .wrap_event(WsEvent::MonitorCommand(Box::new(cmd.clone())));
         self.hub.push_to_monitor(&cmd.machine_id, env);
+    }
+
+    pub fn server_upgrade_status(&self) -> ServerUpgradeStatus {
+        self.server_upgrade
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| ServerUpgradeStatus::idle())
+    }
+
+    pub fn set_server_upgrade_status(&self, next: ServerUpgradeStatus) {
+        if let Ok(mut guard) = self.server_upgrade.lock() {
+            *guard = next;
+        }
     }
 }

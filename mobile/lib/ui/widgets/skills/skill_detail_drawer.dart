@@ -403,50 +403,76 @@ class _SkillDetailDrawerState extends ConsumerState<SkillDetailDrawer> {
                   ),
                   const SizedBox(height: 6),
                 ],
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  crossAxisAlignment: WrapCrossAlignment.center,
+                // 精简头部：与代理详情抽屉保持一致（图标 + 名称 + 一行元数据，减少标签堆砌）
+                Row(
                   children: [
-                    McpTagPill(
-                      label: skill.slug,
-                      color: c.textSecondary,
-                      background: c.surfaceSubtle,
-                      mono: true,
+                    Container(
+                      width: 34,
+                      height: 34,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                      ),
+                      child: Icon(
+                        Icons.auto_awesome_rounded,
+                        size: 17,
+                        color: skill.audit.isHighRisk ? c.confirm : c.primary,
+                      ),
                     ),
-                    SkillScopePill(scope: skill.scope),
-                    McpTagPill(
-                      label: skillSourceKindLabel(
-                        skill.origin.kind,
-                        marketName: skill.origin.marketName,
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            skill.displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            [
+                              skill.slug,
+                              skillSourceKindLabel(
+                                skill.origin.kind,
+                                marketName: skill.origin.marketName,
+                              ),
+                              if (skill.updateAvailable) '有可用更新',
+                              if (conflicts.isNotEmpty) '${conflicts.length} 冲突',
+                            ].join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: conflicts.isNotEmpty
+                                  ? c.confirm
+                                  : c.textTertiary,
+                            ),
+                          ),
+                        ],
                       ),
-                      color: c.textSecondary,
-                      background: c.surfaceSubtle,
                     ),
-                    SkillAuditBadge(audit: skill.audit),
-                    if (skill.updateAvailable)
-                      McpTagPill(
-                        label: '有可用更新',
-                        color: c.working,
-                        background: c.workingSoft,
-                        icon: Icons.upgrade_rounded,
-                      ),
-                    if (conflicts.isNotEmpty)
-                      McpTagPill(
-                        label: '${conflicts.length} 冲突',
-                        color: c.confirm,
-                        background: c.confirmSoft,
-                        icon: Icons.warning_amber_rounded,
-                      ),
+                    if (skill.audit.isHighRisk) ...[
+                      const SizedBox(width: 8),
+                      SkillAuditBadge(audit: skill.audit),
+                    ],
                   ],
                 ),
                 if (skill.description.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Text(
                     skill.description,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 12.5,
-                      height: 1.5,
+                      height: 1.45,
                       color: c.textSecondary,
                     ),
                   ),

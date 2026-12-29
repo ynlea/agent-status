@@ -8,7 +8,7 @@ use chrono::{TimeZone, Utc};
 use core_types::common::{now_timestamp_ms, TimestampMs};
 use core_types::mcp::{
     format_mcp_service_id, is_valid_mcp_slug, parse_mcp_service_id, McpActiveSession,
-    McpAgentVisibilityBatchRequest, McpAgentVisibilityBatchResponse, McpAgentVisibilityRules,
+    McpAgentVisibilityBatchRequest, McpAgentVisibilityBatchResponse,
     McpAnalyticsGroup, McpAnalyticsQuery, McpAnalyticsResponse, McpCallStatus,
     McpCallStatusCounts, McpCallSummary, McpCallsListResponse, McpCallsQuery,
     McpClientImportResult, McpClientSetupStatus, McpConfigSnapshot, McpConfigSyncEnvelope,
@@ -16,7 +16,8 @@ use core_types::mcp::{
     McpGatewaySettings, McpGatewayState, McpImportCommitRequest, McpMachineDetailResponse,
     McpMachineOverviewItem, McpMachineSummary, McpMachinesOverviewResponse, McpOverrideScope,
     McpProject, McpSecretMeta, McpToolOverride, McpTransport, McpUpstreamRuntime,
-    McpUpstreamTemplate, MCP_DEFAULT_LISTEN_HOST, MCP_DEFAULT_SERVER_KEY, MCP_SCOPE_GLOBAL,
+    McpUpstreamTemplate, with_agent_visibility, MCP_DEFAULT_LISTEN_HOST, MCP_DEFAULT_SERVER_KEY,
+    MCP_SCOPE_GLOBAL,
 };
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -280,50 +281,6 @@ fn normalize_mcp_tool_override(mut o: McpToolOverride) -> Result<McpToolOverride
         )));
     }
     Ok(o)
-}
-
-fn with_agent_visibility(
-    rules: &McpAgentVisibilityRules,
-    client_id: &str,
-    enabled: bool,
-) -> McpAgentVisibilityRules {
-    let target = client_id.trim().to_ascii_lowercase();
-    if target.is_empty() || target == "unknown" {
-        return rules.clone();
-    }
-    let mut next_only = rules.only.clone();
-    let mut next_deny = rules.deny.clone();
-    let has_target = |list: &[String]| {
-        list.iter()
-            .any(|e| e.trim().eq_ignore_ascii_case(&target))
-    };
-    let remove_target = |list: Vec<String>| -> Vec<String> {
-        list.into_iter()
-            .filter(|e| !e.trim().eq_ignore_ascii_case(&target))
-            .collect()
-    };
-
-    if enabled {
-        next_deny = remove_target(next_deny);
-        if !next_only.is_empty() && !has_target(&next_only) {
-            next_only.push(target);
-        }
-    } else if !next_only.is_empty() {
-        let remaining = remove_target(next_only.clone());
-        if !remaining.is_empty() {
-            next_only = remaining;
-            next_deny = remove_target(next_deny);
-        } else if !has_target(&next_deny) {
-            // 若 only 列表仅剩当前客户端，不可清空 only（空列表表示全放行），需写入 deny 拒绝。
-            next_deny.push(target);
-        }
-    } else if !has_target(&next_deny) {
-        next_deny.push(target);
-    }
-    McpAgentVisibilityRules {
-        only: next_only,
-        deny: next_deny,
-    }
 }
 
 fn read_mcp_settings_conn(
@@ -1089,6 +1046,10 @@ impl McpStore for SqliteStore {
             let mut updated_overrides = Vec::new();
             let mut local_by_machine: HashMap<String, Vec<(String, bool)>> = HashMap::new();
             let mut local_order = Vec::new();
+            let mut agent_ov_by_machine: HashMap<String, Vec<(String, Option<bool>)>> =
+                HashMap::new();
+            let mut agent_ov_order = Vec::new();
+            let mut clear_all_agent_ov_keys: Vec<String> = Vec::new();
 
             for item in &req.items {
                 let uid = item.upstream_id.trim().to_ascii_lowercase();
@@ -1101,13 +1062,13 @@ impl McpStore for SqliteStore {
                     .unwrap_or(MCP_SCOPE_GLOBAL)
                     .trim()
                     .to_ascii_lowercase();
+                let target_mid = item
+                    .machine_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "*");
                 if sc == "device_local" {
-                    if let Some(mid) = item
-                        .machine_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
+                    if let Some(mid) = target_mid {
                         if !local_by_machine.contains_key(mid) {
                             local_order.push(mid.to_owned());
                         }
@@ -1123,6 +1084,23 @@ impl McpStore for SqliteStore {
                 } else {
                     sc.as_str()
                 };
+                if let Some(mid) = target_mid {
+                    // 单机作用域：写入或清除该设备的代理可见性覆写，不修改全局基线。
+                    let sid = format_mcp_service_id(eff_scope, &uid);
+                    let next_val = if item.clear_device_override {
+                        None
+                    } else {
+                        Some(item.enabled)
+                    };
+                    if !agent_ov_by_machine.contains_key(mid) {
+                        agent_ov_order.push(mid.to_owned());
+                    }
+                    agent_ov_by_machine
+                        .entry(mid.to_owned())
+                        .or_default()
+                        .push((sid, next_val));
+                    continue;
+                }
                 let existing: Option<String> = tx
                     .query_row(
                         "SELECT def_json FROM mcp_upstreams WHERE scope = ?1 AND upstream_id = ?2",
@@ -1143,6 +1121,23 @@ impl McpStore for SqliteStore {
                     params![encoded, now_ms, eff_scope, uid],
                 )?;
                 updated_upstreams.push(cur);
+                if item.clear_device_override {
+                    clear_all_agent_ov_keys.push(format_mcp_service_id(eff_scope, &uid));
+                }
+            }
+
+            let mut modified_overrides: HashMap<String, McpDeviceOverride> = HashMap::new();
+            let mut modified_order: Vec<String> = Vec::new();
+            fn mark_modified(
+                modified_overrides: &mut HashMap<String, McpDeviceOverride>,
+                modified_order: &mut Vec<String>,
+                mid: String,
+                ov: McpDeviceOverride,
+            ) {
+                if !modified_overrides.contains_key(&mid) {
+                    modified_order.push(mid.clone());
+                }
+                modified_overrides.insert(mid, ov);
             }
 
             for mid in local_order {
@@ -1165,9 +1160,89 @@ impl McpStore for SqliteStore {
                         touched = true;
                     }
                 }
-                if !touched {
-                    continue;
+                if touched {
+                    mark_modified(&mut modified_overrides, &mut modified_order, mid, ov);
                 }
+            }
+
+            for mid in agent_ov_order {
+                let mut ov = match modified_overrides.remove(&mid) {
+                    Some(existing) => existing,
+                    None => {
+                        let (loaded, _) = read_mcp_device_override_conn(tx, &mid)?;
+                        loaded
+                    }
+                };
+                if ov.machine_id.trim().is_empty() {
+                    ov.machine_id = mid.clone();
+                }
+                let mut touched = false;
+                if let Some(items) = agent_ov_by_machine.get(&mid) {
+                    for (sid, next_val) in items {
+                        match next_val {
+                            Some(en) => {
+                                let entry = ov.upstream_overrides.entry(sid.clone()).or_default();
+                                if entry.agent_overrides.get(&client_id) != Some(en) {
+                                    entry.agent_overrides.insert(client_id.clone(), *en);
+                                    touched = true;
+                                }
+                            }
+                            None => {
+                                let mut remove_entry = false;
+                                if let Some(entry) = ov.upstream_overrides.get_mut(sid) {
+                                    if entry.agent_overrides.remove(&client_id).is_some() {
+                                        touched = true;
+                                    }
+                                    remove_entry = entry.is_empty();
+                                }
+                                if remove_entry {
+                                    ov.upstream_overrides.remove(sid);
+                                }
+                            }
+                        }
+                    }
+                }
+                if touched {
+                    mark_modified(&mut modified_overrides, &mut modified_order, mid, ov);
+                }
+            }
+
+            if !clear_all_agent_ov_keys.is_empty() {
+                let mut stmt = tx.prepare(
+                    "SELECT machine_id, override_json FROM mcp_device_overrides",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                for (mid, raw_ov) in rows {
+                    let mut ov = match modified_overrides.remove(&mid) {
+                        Some(existing) => existing,
+                        None => serde_json::from_str(&raw_ov)?,
+                    };
+                    let mut touched = false;
+                    for sid in &clear_all_agent_ov_keys {
+                        let mut remove_entry = false;
+                        if let Some(entry) = ov.upstream_overrides.get_mut(sid) {
+                            if entry.agent_overrides.remove(&client_id).is_some() {
+                                touched = true;
+                            }
+                            remove_entry = entry.is_empty();
+                        }
+                        if remove_entry {
+                            ov.upstream_overrides.remove(sid);
+                        }
+                    }
+                    if touched {
+                        mark_modified(&mut modified_overrides, &mut modified_order, mid, ov);
+                    }
+                }
+            }
+
+            for mid in modified_order {
+                let Some(mut ov) = modified_overrides.remove(&mid) else {
+                    continue;
+                };
                 ov.updated_at_ms = Some(now_ms);
                 let encoded = serde_json::to_string(&ov)?;
                 tx.execute(

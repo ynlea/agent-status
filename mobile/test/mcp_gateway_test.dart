@@ -23,6 +23,7 @@ import 'package:qingya/ui/widgets/charts/movers_comparison_card.dart';
 import 'package:qingya/ui/widgets/common/header_device_menu.dart';
 import 'package:qingya/ui/widgets/mcp/mcp_common_widgets.dart';
 import 'package:qingya/ui/widgets/mcp/mcp_editors.dart';
+import 'package:qingya/ui/widgets/workspace/workspace_fleet_bar.dart';
 import 'package:qingya/ui/widgets/mcp/mcp_linkage_cards.dart';
 import 'package:qingya/ui/widgets/mcp/mcp_live_routing_panel.dart';
 import 'package:qingya/ui/widgets/mcp/mcp_settings_sheet.dart';
@@ -226,14 +227,14 @@ void main() {
       (tester) async {
         await pumpApp(tester, size: const Size(1280, 820));
 
-        // 桌面侧栏应展示重组后的「工作区（Agent代理 / MCP管理 / SKILL管理 / SKILL市场 / 项目覆写）」与「MCP 网关（实时路由 / 调用日志）」
+        // 桌面侧栏应展示收敛后的「工作区（代理装配 / MCP 服务 / SKILL 库 / 项目覆写）」与「MCP 网关（实时路由 / 调用日志）」
         expect(find.text('监控'), findsOneWidget);
         expect(find.text('分析'), findsOneWidget);
         expect(find.text('工作区'), findsOneWidget);
-        expect(find.text('Agent代理'), findsOneWidget);
-        expect(find.text('MCP管理'), findsOneWidget);
-        expect(find.text('SKILL管理'), findsOneWidget);
-        expect(find.text('SKILL市场'), findsOneWidget);
+        expect(find.text('代理装配'), findsOneWidget);
+        expect(find.text('MCP 服务'), findsOneWidget);
+        expect(find.text('SKILL 库'), findsOneWidget);
+        expect(find.text('SKILL市场'), findsNothing);
         expect(find.text('项目覆写'), findsOneWidget);
         expect(find.text('MCP 网关'), findsOneWidget);
         expect(find.text('实时路由'), findsOneWidget);
@@ -313,8 +314,8 @@ void main() {
         await tester.tap(find.byIcon(Icons.close_rounded).last);
         await tester.pumpAndSettle();
 
-        // 通过桌面侧栏切换到「MCP管理」
-        await tester.tap(find.text('MCP管理'));
+        // 通过桌面侧栏切换到「MCP 服务」
+        await tester.tap(find.text('MCP 服务'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.text('一键导入'), findsOneWidget);
@@ -395,14 +396,14 @@ void main() {
         expect(find.text('外观与显示'), findsOneWidget);
         expect(find.text('关于与更新'), findsOneWidget);
 
-        // 通过桌面侧栏切换到共用「Agent代理」页：展示等高极简卡片、独立双开关与统一历史快照
-        await tester.tap(find.text('Agent代理'));
+        // 通过桌面侧栏切换到共用「代理装配」页：默认展示装配矩阵，也可切到按代理配置
+        await tester.tap(find.text('代理装配'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.byType(AgentsPage), findsOneWidget);
         expect(find.text('添加代理'), findsWidgets);
         expect(find.text('历史快照'), findsWidgets);
-        expect(find.text('在线连接'), findsWidgets);
+        expect(find.text('能力资产 / 全网状态'), findsOneWidget);
         expect(find.text('Claude Code'), findsWidgets);
 
         // 通过桌面侧栏切换到共用「项目覆写」页：桌面端主从双栏 + 三页签常驻展示右侧项目详情区
@@ -410,42 +411,30 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.byType(ProjectsPage), findsOneWidget);
-        expect(find.byType(QingyaHeaderDeviceMenu), findsOneWidget);
+        expect(find.byType(WorkspaceFleetScopeBar), findsOneWidget);
         expect(find.text('新建项目'), findsOneWidget);
         expect(find.text('Qingya 轻芽'), findsWidgets);
         await tester.tap(find.text('Qingya 轻芽').first);
         await tester.pumpAndSettle();
         expect(find.text('基础信息'), findsOneWidget);
         expect(find.text('修改目录'), findsWidgets);
-        await tester.tap(
-          find.descendant(
-            of: find.byType(ProjectsPage),
-            matching: find.textContaining('MCP管理'),
-          ),
-        );
+        await tester.tap(find.textContaining('关联 MCP').last);
         await tester.pumpAndSettle();
         expect(find.text('本地 SQLite 调试'), findsOneWidget);
         expect(find.text('添加专属服务'), findsWidgets);
-        await tester.tap(
-          find.descendant(
-            of: find.byType(ProjectsPage),
-            matching: find.textContaining('SKILL管理'),
-          ),
-        );
+        await tester.tap(find.textContaining('关联 SKILL').last);
         await tester.pumpAndSettle();
         expect(find.textContaining('项目级技能'), findsWidgets);
         expect(find.text('添加技能'), findsWidgets);
-        await tester.tap(
-          find.descendant(
-            of: find.byType(ProjectsPage),
-            matching: find.text('基础信息'),
-          ),
-        );
+        await tester.tap(find.text('基础信息').last);
         await tester.pumpAndSettle();
         await tester.tap(find.text('删除项目'));
         await tester.pumpAndSettle();
         expect(find.text('确认删除'), findsOneWidget);
         await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        // 关闭项目详情抽屉后再点击侧栏「调用日志」
+        await tester.tap(find.byTooltip('关闭').last);
         await tester.pumpAndSettle();
 
         // 通过桌面侧栏切换到「调用日志」：按当前设备过滤并展示具体时间，验证筛选弹层、重置与清空二次确认
@@ -523,13 +512,13 @@ void main() {
         Navigator.of(tester.element(find.text('重新执行'))).pop();
         await tester.pumpAndSettle();
 
-        // 返回设备页：通过设备页顶部的「Agent代理 ›」「项目覆写 ›」直达入口进入工作区，验证手机只读边界
+        // 返回设备页：通过设备页顶部的「代理装配 ›」「项目覆写 ›」直达入口进入工作区，验证手机只读边界
         await tester.tap(find.byTooltip('返回'));
         await tester.pumpAndSettle();
-        expect(find.text('Agent代理 ›'), findsOneWidget);
+        expect(find.text('代理装配 ›'), findsOneWidget);
         expect(find.text('项目覆写 ›'), findsOneWidget);
 
-        await tester.tap(find.text('Agent代理 ›'));
+        await tester.tap(find.text('代理装配 ›'));
         await tester.pumpAndSettle();
         expect(find.byType(AgentsPage), findsOneWidget);
         expect(find.text('代理开关与配置请在桌面端操作'), findsOneWidget);
@@ -2297,18 +2286,21 @@ NODE_ENV = "production"
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
-        // 1. 当前设备 MacBook 视角：展示 MacBook 生效的 2 项服务（全局 context7 + Mac 备忘录），不展示项目服务或其他设备专属服务
-        expect(find.byType(McpHeaderDeviceMenu), findsOneWidget);
+        // 1. 桌面顶栏改为全局设备作用域条，当前聚焦 MacBook 视角
+        expect(find.byType(WorkspaceFleetScopeBar), findsOneWidget);
         expect(find.text('MCP管理 (2)'), findsOneWidget);
         expect(find.text('MCP服务（2）'), findsOneWidget);
         expect(find.text('Context7'), findsOneWidget);
         expect(find.text('Mac 备忘录'), findsOneWidget);
         expect(find.text('Linux 容器'), findsNothing);
 
-        // 2. 通过顶栏右侧设备切换器切到 Linux-Dev：只看 Linux-Dev 生效的 2 项，同名项标注「覆盖全局」
-        await tester.tap(find.byType(McpHeaderDeviceMenu));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Linux-Dev').last);
+        // 2. 通过顶栏全局设备作用域条切到 Linux-Dev：只看 Linux-Dev 生效的 2 项，同名项标注「覆盖全局」
+        await tester.tap(
+          find.descendant(
+            of: find.byType(WorkspaceFleetScopeBar),
+            matching: find.text('Linux-Dev'),
+          ),
+        );
         await tester.pumpAndSettle();
 
         expect(find.text('MCP管理 (2)'), findsOneWidget);

@@ -19,7 +19,8 @@ use core_types::ws::{
     MachineDeletedPayload, NotificationPayload, SessionRemovedPayload, WsEvent,
     WsMcpStatusUpdatedPayload,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::ApiError;
 use crate::handlers::{
@@ -39,6 +40,248 @@ pub async fn healthz() -> Json<HealthResponse> {
         version: String::from(SERVER_VERSION),
         timestamp_ms: now_timestamp_ms(),
     })
+}
+
+fn server_release_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+fn current_server_binary_sha256() -> String {
+    static SHA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SHA.get_or_init(|| {
+        let Ok(exe) = std::env::current_exe() else {
+            return String::new();
+        };
+        let Ok(bytes) = std::fs::read(exe) else {
+            return String::new();
+        };
+        hex::encode(Sha256::digest(&bytes))
+    })
+    .clone()
+}
+
+fn is_server_upgrade_supported() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    exe.is_file()
+        && exe
+            .parent()
+            .is_some_and(|dir| dir.is_dir())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerInfoResponse {
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub binary_sha256: String,
+    pub started_at_ms: i64,
+    pub uptime_sec: i64,
+    pub machine_count: usize,
+    pub online_machine_count: usize,
+    pub upgrade_enabled: bool,
+    pub upgrade: crate::state::ServerUpgradeStatus,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ServerUpgradeRequest {
+    #[serde(default)]
+    pub target_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerUpgradeResponse {
+    pub accepted: bool,
+    pub upgrade: crate::state::ServerUpgradeStatus,
+}
+
+/// `GET /api/v2/server/info` 返回当前中心服务端版本、校验摘要、运行时间与自更新状态。
+pub async fn server_info(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<ServerInfoResponse>, ApiError> {
+    let machines = state.store.list_machines().unwrap_or_default();
+    let online_count = machines.iter().filter(|m| m.online).count();
+    let now_ms = now_timestamp_ms();
+    let uptime_sec = now_ms.saturating_sub(state.started_at_ms).max(0) / 1000;
+    Ok(Json(ServerInfoResponse {
+        version: String::from(SERVER_VERSION),
+        os: String::from(std::env::consts::OS),
+        arch: String::from(server_release_arch()),
+        binary_sha256: current_server_binary_sha256(),
+        started_at_ms: state.started_at_ms,
+        uptime_sec,
+        machine_count: machines.len(),
+        online_machine_count: online_count,
+        upgrade_enabled: is_server_upgrade_supported(),
+        upgrade: state.server_upgrade_status(),
+    }))
+}
+
+/// `POST /api/v2/server/upgrade` 触发中心服务端后台自更新（校验 SHA-256 + 试跑 `--version` + 原子替换 + 退出码 42 交由 systemd 重启）。
+pub async fn upgrade_server(
+    State(state): State<Arc<AppState>>,
+    ApiOptionalJson(req): ApiOptionalJson<ServerUpgradeRequest>,
+) -> Result<Json<ServerUpgradeResponse>, ApiError> {
+    if !is_server_upgrade_supported() {
+        return Err(ApiError::invalid_request(
+            "当前运行环境不支持中心服务端自更新",
+        ));
+    }
+    let current = state.server_upgrade_status();
+    if current.is_active() {
+        return Ok(Json(ServerUpgradeResponse {
+            accepted: false,
+            upgrade: current,
+        }));
+    }
+
+    let target_ver = req
+        .target_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let initial = crate::state::ServerUpgradeStatus {
+        state: String::from("downloading"),
+        target_version: target_ver.clone(),
+        message: Some(String::from("正在获取并校验目标版本安装包")),
+        progress: 15,
+        updated_at_ms: now_timestamp_ms(),
+    };
+    state.set_server_upgrade_status(initial.clone());
+
+    let task_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let res = perform_server_self_upgrade(&task_state, target_ver.as_deref()).await;
+        if let Err(err) = res {
+            tracing::error!(error = %err, "中心服务端远程自更新失败");
+            task_state.set_server_upgrade_status(crate::state::ServerUpgradeStatus {
+                state: String::from("failed"),
+                target_version: target_ver,
+                message: Some(err),
+                progress: 0,
+                updated_at_ms: now_timestamp_ms(),
+            });
+        }
+    });
+
+    Ok(Json(ServerUpgradeResponse {
+        accepted: true,
+        upgrade: initial,
+    }))
+}
+
+async fn perform_server_self_upgrade(
+    state: &AppState,
+    target_version: Option<&str>,
+) -> Result<(), String> {
+    let exe_path = std::env::current_exe().map_err(|e| format!("无法解析可执行文件路径: {e}"))?;
+    let resolved = state
+        .releases
+        .resolve_download(
+            target_version,
+            Some(std::env::consts::OS),
+            Some(server_release_arch()),
+            None,
+            true,
+        )
+        .await
+        .map_err(|e| format!("解析发布包失败: {e}"))?;
+
+    let (bytes, resolved_version, expected_sha) = match resolved {
+        crate::releases::ReleaseDownloadResolution::LocalFile {
+            path,
+            version,
+            sha256,
+            ..
+        } => {
+            let data = tokio::fs::read(&path)
+                .await
+                .map_err(|e| format!("读取发布包失败: {e}"))?;
+            (data, version, sha256)
+        }
+        crate::releases::ReleaseDownloadResolution::Redirect {
+            url,
+            version,
+            sha256,
+        } => {
+            let (data, _) = state
+                .releases
+                .fetch_asset_with_mirrors(&url, sha256.as_deref())
+                .await
+                .map_err(|e| format!("下载发布包失败: {e}"))?;
+            (data, version, sha256)
+        }
+    };
+
+    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    if let Some(exp) = expected_sha
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        if actual_sha != exp {
+            return Err(format!("SHA-256 校验失败: 期望 {exp}，实际 {actual_sha}"));
+        }
+    }
+
+    state.set_server_upgrade_status(crate::state::ServerUpgradeStatus {
+        state: String::from("verifying"),
+        target_version: Some(resolved_version.clone()),
+        message: Some(format!("校验通过，正在自检 {resolved_version}")),
+        progress: 75,
+        updated_at_ms: now_timestamp_ms(),
+    });
+
+    let new_path = std::path::PathBuf::from(format!("{}.new", exe_path.display()));
+    let bak_path = std::path::PathBuf::from(format!("{}.bak", exe_path.display()));
+    sys::fs_atomic::write_atomic_mode(&new_path, &bytes, 0o755)
+        .map_err(|e| format!("写入暂存程序失败: {e}"))?;
+
+    let preflight = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(&new_path)
+            .arg("--version")
+            .output(),
+    )
+    .await
+    .map_err(|_| String::from("新版本试跑自检超时"))?
+    .map_err(|e| format!("启动新版本自检失败: {e}"))?;
+    if !preflight.status.success() {
+        let _ = std::fs::remove_file(&new_path);
+        return Err(format!("新版本自检异常退出 ({})", preflight.status));
+    }
+
+    // 原子替换可执行文件并保留 `.bak` 备份（Unix 下替换运行中的 inode 安全无中断）。
+    if bak_path.exists() {
+        let _ = std::fs::remove_file(&bak_path);
+    }
+    if exe_path.exists() {
+        std::fs::rename(&exe_path, &bak_path).map_err(|e| format!("备份旧程序失败: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(&new_path, &exe_path) {
+        if bak_path.exists() {
+            let _ = std::fs::rename(&bak_path, &exe_path);
+        }
+        return Err(format!("替换可执行文件失败: {e}"));
+    }
+
+    state.set_server_upgrade_status(crate::state::ServerUpgradeStatus {
+        state: String::from("restarting"),
+        target_version: Some(resolved_version.clone()),
+        message: Some(format!("替换完成，服务端正在重启至 {resolved_version}")),
+        progress: 98,
+        updated_at_ms: now_timestamp_ms(),
+    });
+    tracing::info!(target = %resolved_version, sha256 = %actual_sha, "中心服务端自更新替换完成，准备退出交由 systemd 重启");
+
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    std::process::exit(sys::relaunch::EXIT_CODE_LEGACY_SYSTEMD_RESTART);
 }
 
 /// `GET /api/v2/openapi.json` 导出当前运行时完整 OpenAPI v2 JSON 规范（匿名可访问）。

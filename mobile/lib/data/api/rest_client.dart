@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../../domain/models.dart';
+import '../repo/server_info_provider.dart';
 
 Map<String, dynamic> _decodeJsonMapSync(String raw) =>
     jsonDecode(raw) as Map<String, dynamic>;
@@ -775,6 +776,39 @@ class RestClient {
     );
   }
 
+  /// 查询当前中心服务端版本、校验摘要与自更新状态。
+  Future<ServerInfoData> fetchServerInfo() async {
+    final res = await _client
+        .get(_u('/api/v2/server/info'), headers: _headers)
+        .timeout(const Duration(seconds: 10));
+    _ensureOk(res);
+    return ServerInfoData.fromJson(await _decodeJsonObject(res.body));
+  }
+
+  /// 触发当前中心服务端后台远程升级。
+  Future<ServerUpgradeStatusInfo> triggerServerUpgrade({
+    String? targetVersion,
+  }) async {
+    final body = <String, dynamic>{
+      if (targetVersion != null && targetVersion.trim().isNotEmpty)
+        'target_version': targetVersion.trim(),
+    };
+    final res = await _client
+        .post(
+          _u('/api/v2/server/upgrade'),
+          headers: _headers,
+          body: jsonEncode(body),
+        )
+        .timeout(const Duration(seconds: 15));
+    _ensureOk(res);
+    final data = await _decodeJsonObject(res.body);
+    final raw = data['upgrade'];
+    if (raw is Map<String, dynamic>) {
+      return ServerUpgradeStatusInfo.fromJson(raw);
+    }
+    return const ServerUpgradeStatusInfo();
+  }
+
   /// 查询服务端保存的已登录代理订阅额度快照及设备诊断。
   Future<QuotaListData> fetchQuotas({
     String? machineId,
@@ -857,7 +891,7 @@ class RestClient {
     );
   }
 
-  /// 下发监测端自身远程运维命令（self_update / get_usage_config / update_usage_config / rescan_usage / refresh_quota）。
+  /// 下发监测端自身远程运维命令（self_update / get_usage_config / update_usage_config / rescan_usage / refresh_quota / fs_list_dirs）。
   Future<MachineCommand> runMonitorCommand({
     required String machineId,
     required String type,
@@ -871,6 +905,43 @@ class RestClient {
       payload: payload,
       timeout: timeout,
     );
+  }
+
+  /// 远程只读列举目标机器指定目录下的子文件夹（供新建项目与编辑目录映射使用）。
+  Future<Map<String, dynamic>> listRemoteDirectories({
+    required String machineId,
+    String path = '',
+    bool showHidden = false,
+  }) async {
+    final cmd = await runMonitorCommand(
+      machineId: machineId,
+      type: 'fs_list_dirs',
+      payload: {
+        if (path.trim().isNotEmpty) 'fs_path': path.trim(),
+        if (showHidden) 'fs_show_hidden': true,
+      },
+      timeout: const Duration(seconds: 25),
+    );
+    if (cmd.status != 'succeeded') {
+      throw RestException(
+        500,
+        cmd.errorMessage.isNotEmpty
+            ? cmd.errorMessage
+            : '远程读取目录失败（${cmd.status}）',
+        message: cmd.errorMessage.isNotEmpty
+            ? cmd.errorMessage
+            : '远程读取目录失败（${cmd.status}）',
+      );
+    }
+    final raw = cmd.resultJson.trim();
+    if (raw.isEmpty) {
+      throw RestException(500, '远程未返回目录信息', message: '远程未返回目录信息');
+    }
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) {
+      throw RestException(500, '远程目录数据格式无效', message: '远程目录数据格式无效');
+    }
+    return decoded.cast<String, dynamic>();
   }
 
   void ensureOk(http.Response res) => _ensureOk(res);

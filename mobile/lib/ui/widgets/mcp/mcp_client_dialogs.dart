@@ -8,6 +8,7 @@ import '../../../domain/formatters.dart';
 import '../../../domain/mcp_agent_rules.dart';
 import '../../../domain/mcp_models.dart';
 import '../../../theme/qingya_theme.dart';
+import '../common/agent_icon.dart';
 import '../common/glass_surface.dart';
 import '../common/qingya_form_widgets.dart';
 import 'mcp_common_widgets.dart';
@@ -645,150 +646,193 @@ class McpSnapshotsListViewState extends ConsumerState<McpSnapshotsListView> {
                         style: TextStyle(fontSize: 13, color: c.textTertiary),
                       ),
                     )
-                  : ListView(
+                  : ListView.separated(
                       padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
-                      children: [
-                        for (var i = 0; i < filtered.length; i++) ...[
-                          if (i > 0) Divider(height: 1, color: c.divider),
-                          Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 12),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Wrap(
-                                  spacing: 6,
-                                  runSpacing: 4,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    Text(
-                                      mcpClientDisplayName(filtered[i].client),
-                                      style: TextStyle(
-                                        fontSize: 13.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: c.textPrimary,
-                                      ),
-                                    ),
-                                    McpTagPill(
-                                      label: mcpSnapshotKindLabel(
-                                        filtered[i].kind,
-                                      ),
-                                      color: c.textSecondary,
-                                      background: c.surfaceSubtle,
-                                    ),
-                                    if (filtered[i].matchesCurrent)
-                                      McpTagPill(
-                                        label: '与当前一致',
-                                        color: c.done,
-                                        background: c.doneSoft,
-                                      ),
-                                    Text(
-                                      formatDateTimeCompact(
-                                        filtered[i].createdAt,
-                                      ),
-                                      style: TextStyle(
-                                        fontSize: 11.5,
-                                        color: c.textTertiary,
-                                        fontFeatures: kTabularFigures,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  filtered[i].targetPath,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: qingyaMonoStyle(
-                                    size: 11.5,
-                                    color: c.textTertiary,
-                                    tabular: false,
-                                  ),
-                                ),
-                                if (filtered[i]
-                                    .archivedUpstreams
-                                    .isNotEmpty) ...[
-                                  const SizedBox(height: 3),
-                                  Text(
-                                    '含归档旧服务：${filtered[i].archivedUpstreams.join(', ')}',
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      color: c.textTertiary,
-                                    ),
-                                  ),
-                                ],
-                                const SizedBox(height: 8),
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.end,
-                                  children: [
-                                    QingyaInlineGhostPill(
-                                      label: '查看内容',
-                                      onTap: _busy
-                                          ? null
-                                          : () => _inspect(filtered[i]),
-                                    ),
-                                    if (desktopEdit) ...[
-                                      const SizedBox(width: 8),
-                                      QingyaInlineGhostPill(
-                                        label: '删除',
-                                        accent: c.confirm,
-                                        onTap: _busy
-                                            ? null
-                                            : () => _delete(filtered[i]),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      McpSoftActionButton(
-                                        label: '恢复快照',
-                                        icon: Icons.restore_rounded,
-                                        compact: true,
-                                        onTap: (_busy ||
-                                                filtered[i].matchesCurrent)
-                                            ? null
-                                            : () => _restore(filtered[i]),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                        if (_selectedContent != null) ...[
-                          const SizedBox(height: 8),
-                          Container(
+                      itemCount: filtered.length +
+                          (_selectedContent != null ? 1 : 0),
+                      separatorBuilder: (_, __) => const SizedBox(height: 10),
+                      itemBuilder: (context, idx) {
+                        if (idx >= filtered.length) {
+                          return Container(
                             padding: const EdgeInsets.all(14),
                             decoration: BoxDecoration(
-                              color: c.surfaceSubtle,
+                              color: c.surfaceSubtle.withValues(
+                                alpha: c.isDark ? 0.55 : 0.72,
+                              ),
                               borderRadius:
                                   BorderRadius.circular(QingyaRadius.md),
                               border: Border.all(color: c.hairline),
                             ),
                             child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                Text(
-                                  '快照备份内容 (${_selectedContent!.snapshotBytes} B)',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                    color: c.textSecondary,
-                                  ),
+                                Row(
+                                  children: [
+                                    Text(
+                                      '快照备份内容 (${_selectedContent!.snapshotBytes} B)',
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: c.textPrimary,
+                                      ),
+                                    ),
+                                    const Spacer(),
+                                    QingyaInlineGhostPill(
+                                      label: '收起',
+                                      onTap: () => setState(
+                                        () => _selectedContent = null,
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                                const SizedBox(height: 6),
-                                SelectableText(
-                                  _selectedContent!.snapshotContent.isEmpty
-                                      ? '（操作前文件不存在，恢复后将移除该文件）'
-                                      : _selectedContent!.snapshotContent,
-                                  style: qingyaMonoStyle(
-                                    size: 11.5,
-                                    color: c.textPrimary,
-                                    tabular: false,
+                                const SizedBox(height: 8),
+                                ConstrainedBox(
+                                  constraints:
+                                      const BoxConstraints(maxHeight: 240),
+                                  child: SingleChildScrollView(
+                                    child: SelectableText(
+                                      _selectedContent!.snapshotContent.isEmpty
+                                          ? '（操作前文件不存在，恢复后将移除该文件）'
+                                          : _selectedContent!.snapshotContent,
+                                      style: qingyaMonoStyle(
+                                        size: 11.5,
+                                        color: c.textSecondary,
+                                        tabular: false,
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ],
                             ),
+                          );
+                        }
+                        final snap = filtered[idx];
+                        return Container(
+                          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                          decoration: BoxDecoration(
+                            color: c.surfaceSubtle.withValues(
+                              alpha: c.isDark ? 0.42 : 0.58,
+                            ),
+                            borderRadius:
+                                BorderRadius.circular(QingyaRadius.md),
+                            border: Border.all(color: c.hairline),
                           ),
-                        ],
-                      ],
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  AgentIcon(
+                                    agent: snap.client,
+                                    size: 16,
+                                    framed: true,
+                                    frameSize: 32,
+                                    borderRadius: QingyaRadius.sm,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Wrap(
+                                          spacing: 6,
+                                          runSpacing: 4,
+                                          crossAxisAlignment:
+                                              WrapCrossAlignment.center,
+                                          children: [
+                                            Text(
+                                              mcpClientDisplayName(snap.client),
+                                              style: TextStyle(
+                                                fontSize: 13.5,
+                                                fontWeight: FontWeight.w600,
+                                                color: c.textPrimary,
+                                              ),
+                                            ),
+                                            McpTagPill(
+                                              label: mcpSnapshotKindLabel(
+                                                snap.kind,
+                                              ),
+                                              color: c.textSecondary,
+                                              background: c.card,
+                                            ),
+                                            if (snap.matchesCurrent)
+                                              McpTagPill(
+                                                label: '与当前一致',
+                                                color: c.done,
+                                                background: c.doneSoft,
+                                              ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          snap.targetPath,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: qingyaMonoStyle(
+                                            size: 11.5,
+                                            color: c.textTertiary,
+                                            tabular: false,
+                                          ),
+                                        ),
+                                        if (snap
+                                            .archivedUpstreams.isNotEmpty) ...[
+                                          const SizedBox(height: 3),
+                                          Text(
+                                            '含归档旧服务：${snap.archivedUpstreams.join(', ')}',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color: c.textTertiary,
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    formatDateTimeCompact(snap.createdAt),
+                                    style: qingyaMonoStyle(
+                                      size: 11,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 10),
+                              Divider(height: 1, color: c.divider),
+                              const SizedBox(height: 8),
+                              Row(
+                                children: [
+                                  QingyaInlineGhostPill(
+                                    label: '查看内容',
+                                    onTap: _busy ? null : () => _inspect(snap),
+                                  ),
+                                  if (desktopEdit) ...[
+                                    const SizedBox(width: 6),
+                                    QingyaInlineGhostPill(
+                                      label: '删除',
+                                      accent: c.confirm,
+                                      onTap: _busy ? null : () => _delete(snap),
+                                    ),
+                                  ],
+                                  const Spacer(),
+                                  if (desktopEdit)
+                                    McpSoftActionButton(
+                                      label: '恢复快照',
+                                      icon: Icons.restore_rounded,
+                                      compact: true,
+                                      onTap: (_busy || snap.matchesCurrent)
+                                          ? null
+                                          : () => _restore(snap),
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        );
+                      },
                     ),
         ),
       ],

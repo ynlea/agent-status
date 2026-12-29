@@ -1945,6 +1945,7 @@ Future<McpProjectEditResult?> showMcpProjectEditorSheet(
   String machineName = '',
   String initialLocalPath = '',
   bool canPickLocalDir = false,
+  Future<String?> Function(String initialPath)? onBrowseDirectory,
 }) {
   return showQingyaAdaptiveSheet<McpProjectEditResult>(
     context: context,
@@ -1955,6 +1956,7 @@ Future<McpProjectEditResult?> showMcpProjectEditorSheet(
       machineName: machineName,
       initialLocalPath: initialLocalPath,
       canPickLocalDir: canPickLocalDir,
+      onBrowseDirectory: onBrowseDirectory,
     ),
   );
 }
@@ -1966,6 +1968,7 @@ class _McpProjectEditor extends StatefulWidget {
     this.machineName = '',
     this.initialLocalPath = '',
     this.canPickLocalDir = false,
+    this.onBrowseDirectory,
   });
 
   final MCPProject? initial;
@@ -1973,6 +1976,7 @@ class _McpProjectEditor extends StatefulWidget {
   final String machineName;
   final String initialLocalPath;
   final bool canPickLocalDir;
+  final Future<String?> Function(String initialPath)? onBrowseDirectory;
 
   @override
   State<_McpProjectEditor> createState() => _McpProjectEditorState();
@@ -2056,7 +2060,9 @@ class _McpProjectEditorState extends State<_McpProjectEditor> {
   }
 
   Future<void> _pickFolder() async {
-    final picked = await pickLocalDirectory(dialogTitle: '选择项目所在目录');
+    final picked = widget.onBrowseDirectory != null
+        ? await widget.onBrowseDirectory!(_pathCtrl.text.trim())
+        : await pickLocalDirectory(dialogTitle: '选择项目所在目录');
     if (!mounted || picked == null || picked.isEmpty) return;
     setState(() {
       _pathCtrl.text = picked;
@@ -2150,14 +2156,15 @@ class _McpProjectEditorState extends State<_McpProjectEditor> {
                 _syncDerivedFromFolder(v);
                 if (_error != null) setState(() => _error = null);
               },
-              trailingButton: widget.canPickLocalDir
-                  ? McpSoftActionButton(
-                      label: '浏览…',
-                      icon: Icons.folder_open_rounded,
-                      compact: true,
-                      onTap: () => unawaited(_pickFolder()),
-                    )
-                  : null,
+              trailingButton:
+                  (widget.canPickLocalDir || widget.onBrowseDirectory != null)
+                      ? McpSoftActionButton(
+                          label: '浏览…',
+                          icon: Icons.folder_open_rounded,
+                          compact: true,
+                          onTap: () => unawaited(_pickFolder()),
+                        )
+                      : null,
             ),
             const SizedBox(height: 14),
           ],

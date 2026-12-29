@@ -15,6 +15,12 @@ on:
 permissions:
   contents: write
 
+# 与 cache-warm.yml 保持完全一致，确保标签构建直接命中 main 分支预热缓存
+env:
+  RUST_VERSION: "1.101.0"
+  ZIG_VERSION: "0.17.1"
+  FLUTTER_VERSION: "3.50.4"
+
 jobs:
   build-rust:
     if: github.event_name == 'push'
@@ -38,20 +44,59 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.target }}
 
-      - name: Cache Cargo artifacts
+      - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend -> target
-          shared-key: rust-${{ matrix.target }}
+          shared-key: rust-${{ matrix.target }}-${{ env.RUST_VERSION }}
+          # 标签分支的缓存对下一个标签不可见，仅消费 main 分支预热缓存
+          save-if: false
 
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+      - name: Restore Zig toolchain and cache
+        uses: actions/cache/restore@v4
         with:
-          use-cache: true
+          path: |
+            ~/zig-${{ env.ZIG_VERSION }}
+            .zig-cache
+          key: zig-linux-x64-${{ env.ZIG_VERSION }}-${{ matrix.target }}
+          restore-keys: |
+            zig-linux-x64-${{ env.ZIG_VERSION }}-
+
+      - name: Setup Zig (fast mirror fallback)
+        run: |
+          set -euo pipefail
+          zig_dir="${HOME}/zig-${ZIG_VERSION}"
+          if [ ! -x "${zig_dir}/zig" ]; then
+            tarball="${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            ok=0
+            for url in \
+              "https://zigmirror.com/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+              "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+              "https://pkg.hexops.org/zig/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"; do
+              echo "trying Zig download: ${url}"
+              if curl -fSL --connect-timeout 5 --max-time 60 -o "${tarball}" "${url}"; then
+                ok=1
+                break
+              fi
+            done
+            if [ "${ok}" -ne 1 ]; then
+              echo "failed to download Zig ${ZIG_VERSION} from all mirrors" >&2
+              exit 1
+            fi
+            rm -rf "${zig_dir}"
+            mkdir -p "${zig_dir}"
+            tar -xJf "${tarball}" -C "${zig_dir}" --strip-components=1
+            rm -f "${tarball}"
+          fi
+          echo "${zig_dir}" >> "${GITHUB_PATH}"
+          echo "ZIG_GLOBAL_CACHE_DIR=${GITHUB_WORKSPACE}/.zig-cache" >> "${GITHUB_ENV}"
+          echo "ZIG_LOCAL_CACHE_DIR=${GITHUB_WORKSPACE}/.zig-cache" >> "${GITHUB_ENV}"
+          "${zig_dir}/zig" version
 
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@cargo-zigbuild
@@ -126,20 +171,58 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: x86_64-pc-windows-gnu
 
-      - name: Cache Cargo artifacts
+      - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend -> target
-          shared-key: rust-x86_64-pc-windows-gnu
+          shared-key: rust-x86_64-pc-windows-gnu-${{ env.RUST_VERSION }}
+          save-if: false
 
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+      - name: Restore Zig toolchain and cache
+        uses: actions/cache/restore@v4
         with:
-          use-cache: true
+          path: |
+            ~/zig-${{ env.ZIG_VERSION }}
+            .zig-cache
+          key: zig-linux-x64-${{ env.ZIG_VERSION }}-x86_64-pc-windows-gnu
+          restore-keys: |
+            zig-linux-x64-${{ env.ZIG_VERSION }}-
+
+      - name: Setup Zig (fast mirror fallback)
+        run: |
+          set -euo pipefail
+          zig_dir="${HOME}/zig-${ZIG_VERSION}"
+          if [ ! -x "${zig_dir}/zig" ]; then
+            tarball="${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            ok=0
+            for url in \
+              "https://zigmirror.com/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+              "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+              "https://pkg.hexops.org/zig/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"; do
+              echo "trying Zig download: ${url}"
+              if curl -fSL --connect-timeout 5 --max-time 60 -o "${tarball}" "${url}"; then
+                ok=1
+                break
+              fi
+            done
+            if [ "${ok}" -ne 1 ]; then
+              echo "failed to download Zig ${ZIG_VERSION} from all mirrors" >&2
+              exit 1
+            fi
+            rm -rf "${zig_dir}"
+            mkdir -p "${zig_dir}"
+            tar -xJf "${tarball}" -C "${zig_dir}" --strip-components=1
+            rm -f "${tarball}"
+          fi
+          echo "${zig_dir}" >> "${GITHUB_PATH}"
+          echo "ZIG_GLOBAL_CACHE_DIR=${GITHUB_WORKSPACE}/.zig-cache" >> "${GITHUB_ENV}"
+          echo "ZIG_LOCAL_CACHE_DIR=${GITHUB_WORKSPACE}/.zig-cache" >> "${GITHUB_ENV}"
+          "${zig_dir}/zig" version
 
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@cargo-zigbuild
@@ -189,15 +272,16 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - name: Cache Gradle packages
-        uses: actions/cache@v4
+      - name: Restore Gradle cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-android-${{ hashFiles('mobile/android/**/*.gradle*', 'mobile/android/gradle/wrapper/gradle-wrapper.properties') }}
+          key: gradle-android-${{ hashFiles('mobile/android/**/*.gradle*', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/gradle.properties') }}
           restore-keys: |
             gradle-android-
 
@@ -250,9 +334,9 @@ jobs:
           path: dist/flutter/*
           if-no-files-found: error
 
+  # 与 Rust 交叉编译并行启动，不再等待 build-rust-windows 完成
   build-flutter-windows:
     if: github.event_name == 'push'
-    needs: [build-rust-windows]
     runs-on: windows-latest
     defaults:
       run:
@@ -260,12 +344,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Download Rust Windows binary for desktop bundling
-        uses: actions/download-artifact@v4
-        with:
-          name: rust-binary-qingya-windows-amd64.exe
-          path: dist/rust-binaries
 
       - name: Ensure unzip is available for Flutter setup
         shell: pwsh
@@ -283,6 +361,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - name: Flutter pub get
@@ -302,6 +381,39 @@ jobs:
           $ver = $tag -replace '^v',''
           if ([string]::IsNullOrWhiteSpace($ver)) { throw "empty version from tag $tag" }
           flutter build windows --release --build-name="$ver" --build-number="$env:BUILD_NO"
+
+      - name: Upload Windows runner directory
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-windows-runner
+          path: mobile/build/windows/x64/runner/Release
+          compression-level: 1
+          if-no-files-found: error
+
+  package-windows:
+    if: github.event_name == 'push'
+    needs: [build-flutter-windows, build-rust-windows]
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Checkout packaging script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: mobile/scripts
+
+      - name: Download Windows runner directory
+        uses: actions/download-artifact@v4
+        with:
+          name: flutter-windows-runner
+          path: mobile/build/windows/x64/runner/Release
+
+      - name: Download Rust Windows binary for desktop bundling
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-binary-qingya-windows-amd64.exe
+          path: dist/rust-binaries
 
       - name: Bundle Windows qingya single-binary executable
         shell: pwsh
@@ -352,7 +464,7 @@ jobs:
 
   release:
     if: github.event_name == 'push'
-    needs: [build-rust, build-rust-windows, build-flutter-android, build-flutter-windows]
+    needs: [build-rust, build-rust-windows, build-flutter-android, package-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -491,7 +603,8 @@ jobs:
         if: steps.cfg.outputs.enabled == 'true' && github.event_name == 'push'
         uses: actions/download-artifact@v4
         with:
-          name: rust-binaries
+          pattern: rust-binary-qingya-linux-*
+          merge-multiple: true
           path: dist/rust-binaries
 
       - name: Download Rust unified binaries (from GitHub Release)
@@ -555,7 +668,11 @@ jobs:
             echo "missing unified binary: $LOCAL_BIN" >&2
             exit 1
           fi
-          EXPECT_SHA="$(awk -v name="$BIN_NAME" '{sub(/^\*/, "", $2); if ($2 == name) print $1}' dist/rust-binaries/sha256sums.txt)"
+          if [ -f dist/rust-binaries/sha256sums.txt ]; then
+            EXPECT_SHA="$(awk -v name="$BIN_NAME" '{sub(/^\*/, "", $2); if ($2 == name) print $1}' dist/rust-binaries/sha256sums.txt)"
+          else
+            EXPECT_SHA="$(sha256sum "$LOCAL_BIN" | awk '{print $1}')"
+          fi
           if [ -z "$EXPECT_SHA" ]; then
             echo "missing sha256 entry for $BIN_NAME" >&2
             exit 1

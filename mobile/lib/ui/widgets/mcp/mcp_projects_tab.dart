@@ -18,6 +18,7 @@ import '../common/dashboard_card.dart';
 import '../common/glass_surface.dart';
 import '../common/local_path_picker.dart';
 import '../common/qingya_form_widgets.dart';
+import '../common/remote_dir_picker.dart';
 import '../common/smooth_scroll.dart';
 import '../empty_state.dart';
 import '../skills/skill_detail_drawer.dart';
@@ -27,6 +28,27 @@ import '../workspace/workspace_navigation.dart';
 import 'mcp_common_widgets.dart';
 import 'mcp_editors.dart';
 import 'mcp_service_detail_sheet.dart';
+
+/// 打开工作区项目详情右侧抽屉（基础信息 / 关联 MCP / 关联 SKILL）。
+Future<void> showWorkspaceProjectDetailDrawer(
+  BuildContext context, {
+  required MCPProject project,
+  required McpGatewayState state,
+  MCPMachineOverviewItem? machine,
+}) {
+  final title = project.name.trim().isNotEmpty ? project.name : project.id;
+  return showMcpDetailPanel<void>(
+    context,
+    title: title,
+    drawerWidth: 660,
+    child: _ProjectDetailDrawer(
+      projectId: project.id,
+      initialProject: project,
+      fallbackState: state,
+      initialMachine: machine,
+    ),
+  );
+}
 
 /// 打开新建/编辑项目弹窗，并在一次保存中同时写入项目定义与当前设备本地目录映射。
 Future<bool> openAndSaveWorkspaceProjectEditor(
@@ -50,6 +72,27 @@ Future<bool> openAndSaveWorkspaceProjectEditor(
     connection: conn,
     machineId: mid,
   );
+  final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
+  final machineOnline = mid.isNotEmpty &&
+      (mcpState.machines.where((m) => m.machineId == mid).firstOrNull?.online ??
+          true);
+  Future<String?> Function(String initialPath)? onBrowse;
+  if (canPick) {
+    onBrowse = (_) => pickLocalDirectory(dialogTitle: '选择项目所在目录');
+  } else if (mid.isNotEmpty && machineOnline) {
+    onBrowse = (initialPath) => showRemoteDirectoryPickerSheet(
+          context,
+          machineName: machineName.trim().isNotEmpty ? machineName.trim() : mid,
+          initialPath: initialPath,
+          title: '选择项目目录',
+          loadDirectories: ({String path = '', bool showHidden = false}) =>
+              repo.listMachineDirectories(
+            machineId: mid,
+            path: path,
+            showHidden: showHidden,
+          ),
+        );
+  }
 
   final res = await showMcpProjectEditorSheet(
     context,
@@ -58,10 +101,10 @@ Future<bool> openAndSaveWorkspaceProjectEditor(
     machineName: machineName,
     initialLocalPath: currentPath,
     canPickLocalDir: canPick,
+    onBrowseDirectory: onBrowse,
   );
   if (res == null) return false;
 
-  final repo = ref.read(mcpGatewayRepositoryProvider.notifier);
   await repo.upsertProject(res.project);
 
   if (mid.isNotEmpty && res.localPath != null) {
@@ -899,6 +942,23 @@ class _ProjectDetailDrawerState extends ConsumerState<_ProjectDetailDrawer> {
     required String currentPath,
     required bool canPickLocalDir,
   }) async {
+    Future<String?> Function(String initialPath)? onBrowse;
+    if (canPickLocalDir) {
+      onBrowse = (_) => pickLocalDirectory(dialogTitle: '选择项目所在目录');
+    } else if (machine.online) {
+      onBrowse = (initialPath) => showRemoteDirectoryPickerSheet(
+            context,
+            machineName: machine.machineName,
+            initialPath: initialPath,
+            title: '选择项目目录',
+            loadDirectories: ({String path = '', bool showHidden = false}) =>
+                repo.listMachineDirectories(
+              machineId: machine.machineId,
+              path: path,
+              showHidden: showHidden,
+            ),
+          );
+    }
     final saved = await showQingyaAdaptiveSheet<String>(
       context: context,
       desktopMaxWidth: 480,
@@ -907,6 +967,7 @@ class _ProjectDetailDrawerState extends ConsumerState<_ProjectDetailDrawer> {
         machineName: machine.machineName,
         initialPath: currentPath,
         canPickLocalDir: canPickLocalDir,
+        onBrowseDirectory: onBrowse,
       ),
     );
     if (saved == null) return;
@@ -921,10 +982,26 @@ class _ProjectDetailDrawerState extends ConsumerState<_ProjectDetailDrawer> {
 
   Future<void> _quickBrowseAndSaveRoot(
     McpGatewayRepository repo, {
+    required MCPMachineOverviewItem machine,
     required MCPDeviceOverride override,
     required MCPProject project,
+    required bool canPickLocalDir,
+    required String currentPath,
   }) async {
-    final picked = await pickLocalDirectory(dialogTitle: '选择项目所在目录');
+    final picked = canPickLocalDir
+        ? await pickLocalDirectory(dialogTitle: '选择项目所在目录')
+        : await showRemoteDirectoryPickerSheet(
+            context,
+            machineName: machine.machineName,
+            initialPath: currentPath,
+            title: '选择项目目录',
+            loadDirectories: ({String path = '', bool showHidden = false}) =>
+                repo.listMachineDirectories(
+              machineId: machine.machineId,
+              path: path,
+              showHidden: showHidden,
+            ),
+          );
     if (!mounted || picked == null || picked.isEmpty) return;
     final nextRoots = Map<String, String>.from(override.projectRoots)
       ..[project.id] = picked;
@@ -1283,7 +1360,7 @@ class _ProjectDetailDrawerState extends ConsumerState<_ProjectDetailDrawer> {
                   ),
                   const Spacer(),
                   if (desktopEdit) ...[
-                    if (canPickLocal) ...[
+                    if (canPickLocal || targetMachine.online) ...[
                       QingyaInlineGhostPill(
                         label: '浏览选择…',
                         icon: Icons.folder_open_rounded,
@@ -1292,8 +1369,11 @@ class _ProjectDetailDrawerState extends ConsumerState<_ProjectDetailDrawer> {
                             : () => unawaited(
                                   _quickBrowseAndSaveRoot(
                                     repo,
+                                    machine: targetMachine,
                                     override: override,
                                     project: project,
+                                    canPickLocalDir: canPickLocal,
+                                    currentPath: mappedPath,
                                   ),
                                 ),
                       ),
@@ -1932,8 +2012,8 @@ class _ProjectDetailDrawerState extends ConsumerState<_ProjectDetailDrawer> {
                     value: _tab,
                     options: [
                       const (0, '基础信息'),
-                      (1, 'MCP管理 (${project.upstreams.length})'),
-                      (2, 'SKILL管理 (${projectSkills.length})'),
+                      (1, '关联 MCP (${project.upstreams.length})'),
+                      (2, '关联 SKILL (${projectSkills.length})'),
                     ],
                     onChanged: _switchTab,
                   ),
@@ -1979,12 +2059,14 @@ class _ProjectLocalRootEditorSheet extends StatefulWidget {
     required this.machineName,
     required this.initialPath,
     required this.canPickLocalDir,
+    this.onBrowseDirectory,
   });
 
   final String projectTitle;
   final String machineName;
   final String initialPath;
   final bool canPickLocalDir;
+  final Future<String?> Function(String initialPath)? onBrowseDirectory;
 
   @override
   State<_ProjectLocalRootEditorSheet> createState() =>
@@ -2002,7 +2084,9 @@ class _ProjectLocalRootEditorSheetState
   }
 
   Future<void> _browse() async {
-    final picked = await pickLocalDirectory(dialogTitle: '选择项目所在目录');
+    final picked = widget.onBrowseDirectory != null
+        ? await widget.onBrowseDirectory!(_ctrl.text.trim())
+        : await pickLocalDirectory(dialogTitle: '选择项目所在目录');
     if (!mounted || picked == null || picked.isEmpty) return;
     setState(() => _ctrl.text = picked);
   }
@@ -2020,14 +2104,15 @@ class _ProjectLocalRootEditorSheetState
         autofocus: true,
         monospace: true,
         hintText: '/home/user/projects/demo 或 D:\\code\\demo',
-        trailingButton: widget.canPickLocalDir
-            ? McpSoftActionButton(
-                label: '浏览…',
-                icon: Icons.folder_open_rounded,
-                compact: true,
-                onTap: () => unawaited(_browse()),
-              )
-            : null,
+        trailingButton:
+            (widget.canPickLocalDir || widget.onBrowseDirectory != null)
+                ? McpSoftActionButton(
+                    label: '浏览…',
+                    icon: Icons.folder_open_rounded,
+                    compact: true,
+                    onTap: () => unawaited(_browse()),
+                  )
+                : null,
       ),
     );
   }

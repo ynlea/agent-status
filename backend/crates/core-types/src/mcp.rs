@@ -292,6 +292,48 @@ pub struct McpAgentVisibilityRules {
     pub deny: Vec<String>,
 }
 
+/// 生成针对单个代理开启或关闭可见性后的新规则，保持白名单与黑名单组合语义一致。
+pub fn with_agent_visibility(
+    rules: &McpAgentVisibilityRules,
+    client_id: &str,
+    enabled: bool,
+) -> McpAgentVisibilityRules {
+    let target = client_id.trim().to_ascii_lowercase();
+    if target.is_empty() || target == "unknown" {
+        return rules.clone();
+    }
+    let mut next_only = rules.only.clone();
+    let mut next_deny = rules.deny.clone();
+    let has_target = |list: &[String]| list.iter().any(|e| e.trim().eq_ignore_ascii_case(&target));
+    let remove_target = |list: Vec<String>| -> Vec<String> {
+        list.into_iter()
+            .filter(|e| !e.trim().eq_ignore_ascii_case(&target))
+            .collect()
+    };
+
+    if enabled {
+        next_deny = remove_target(next_deny);
+        if !next_only.is_empty() && !has_target(&next_only) {
+            next_only.push(target);
+        }
+    } else if !next_only.is_empty() {
+        let remaining = remove_target(next_only.clone());
+        if !remaining.is_empty() {
+            next_only = remaining;
+            next_deny = remove_target(next_deny);
+        } else if !has_target(&next_deny) {
+            // 若 only 列表仅剩当前客户端，不可清空 only（空列表表示全放行），需写入 deny 拒绝。
+            next_deny.push(target);
+        }
+    } else if !has_target(&next_deny) {
+        next_deny.push(target);
+    }
+    McpAgentVisibilityRules {
+        only: next_only,
+        deny: next_deny,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct McpManagedProcessConfig {
     pub enabled: bool,
@@ -426,6 +468,29 @@ pub struct McpUpstreamOverride {
     pub managed_env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_ready_url: Option<String>,
+    /// 按代理 ID 覆盖全局可见性（键为归一化小写 client_id，值覆盖全局 `agents` 规则）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_overrides: BTreeMap<String, bool>,
+}
+
+impl McpUpstreamOverride {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.command.is_none()
+            && self.args.is_none()
+            && self.cwd.is_none()
+            && self.url.is_none()
+            && self.env.is_empty()
+            && self.unset_env.is_empty()
+            && self.headers.is_empty()
+            && self.unset_headers.is_empty()
+            && self.managed_command.is_none()
+            && self.managed_args.is_none()
+            && self.managed_cwd.is_none()
+            && self.managed_env.is_empty()
+            && self.managed_ready_url.is_none()
+            && self.agent_overrides.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -1205,6 +1270,9 @@ pub struct McpAgentVisibilityBatchItem {
     pub machine_id: Option<String>,
     pub upstream_id: String,
     pub enabled: bool,
+    /// 为 `true` 且指定 `machine_id` 时移除该设备对应代理覆写；`machine_id` 为空时一并清理全设备该代理覆写。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_device_override: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -1283,6 +1351,8 @@ pub struct McpCommandPayload {
     pub keep_latest: Option<usize>,
     #[serde(default)]
     pub include_candidates: bool,
+    #[serde(default)]
+    pub force: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imports: Vec<McpImportSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -22,11 +22,33 @@ import '../widgets/quota_section.dart';
 
 enum _QuotaQuickFilter { all, attention }
 
+/// 在弹窗/底部抽屉中呼出订阅额度面板（桌面端从用量页顶栏按钮触发）。
+Future<void> showQuotasModal(BuildContext context) async {
+  await showQingyaAdaptiveSheet<void>(
+    context: context,
+    desktopMaxWidth: 960,
+    mobileHeightFactor: 0.9,
+    expandMobileHeight: true,
+    builder: (ctx) {
+      final wide = isWideLayout(ctx);
+      final h = (MediaQuery.sizeOf(ctx).height * 0.78).clamp(420.0, 760.0);
+      const body = QuotasPage(embeddedInSheet: true);
+      if (!wide) return body;
+      return SizedBox(height: h, child: body);
+    },
+  );
+}
+
 /// 独立的订阅额度中心页：
-/// - 桌面端在侧栏「订阅额度」直达；手机端从顶栏快捷按钮或预警条进入（不占用底栏 4 项）
+/// - 桌面端由用量页顶栏「订阅额度」弹窗呼出；手机端从顶栏快捷按钮或预警条进入
 /// - 去掉厚重外框套内框，以无框轻芽脉搏栏 + 独立悬浮卡片网格呈现，展示开关与未登录诊断收起至顶部配置弹窗
 class QuotasPage extends ConsumerStatefulWidget {
-  const QuotasPage({super.key});
+  const QuotasPage({
+    super.key,
+    this.embeddedInSheet = false,
+  });
+
+  final bool embeddedInSheet;
 
   @override
   ConsumerState<QuotasPage> createState() => _QuotasPageState();
@@ -43,7 +65,8 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
   void initState() {
     super.initState();
     _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted && ShellBranchScope.isVisibleNow(context)) {
+      if (mounted &&
+          (widget.embeddedInSheet || ShellBranchScope.isVisibleNow(context))) {
         setState(() => _now = DateTime.now());
       }
     });
@@ -176,16 +199,18 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
           raw.where((d) => !d.loggedIn && (d.installed || d.disabled)).length;
     }
 
-    final hPad = qingyaHorizontalPadding(context);
+    final hPad = widget.embeddedInSheet ? 20.0 : qingyaHorizontalPadding(context);
     final listContent = LayoutBuilder(
       builder: (context, constraints) {
         final maxW = (constraints.maxWidth - hPad * 2)
             .clamp(0.0, kQingyaFluidMaxWidth);
-        final rawCols = maxW >= 1840
-            ? 5
-            : (maxW >= 1340
-                ? 4
-                : (maxW >= 900 ? 3 : (maxW >= 560 ? 2 : 1)));
+        final rawCols = widget.embeddedInSheet
+            ? (maxW >= 820 ? 3 : (maxW >= 540 ? 2 : 1))
+            : (maxW >= 1840
+                ? 5
+                : (maxW >= 1340
+                    ? 4
+                    : (maxW >= 900 ? 3 : (maxW >= 560 ? 2 : 1))));
         final cols = (visibleList.length >= 2 && visibleList.length < rawCols)
             ? visibleList.length
             : rawCols;
@@ -423,7 +448,7 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
       },
     );
 
-    final scrollBody = wide
+    final scrollBody = wide && !widget.embeddedInSheet
         ? Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
@@ -435,6 +460,69 @@ class _QuotasPageState extends ConsumerState<QuotasPage> {
             onRefresh: _refresh,
             child: listContent,
           );
+
+    if (widget.embeddedInSheet) {
+      return Material(
+        color: c.scaffold,
+        child: Column(
+          children: [
+            Container(
+              padding: const EdgeInsets.fromLTRB(20, 14, 12, 12),
+              decoration: BoxDecoration(
+                color: c.card,
+                border: Border(bottom: BorderSide(color: c.hairline)),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.donut_large_rounded,
+                    size: 18,
+                    color: c.textPrimary,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '订阅额度',
+                      style: TextStyle(
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                  QingyaHeaderIconButton(
+                    icon: Icons.tune_rounded,
+                    tooltip: '显示配置',
+                    badgeDot: hiddenSet.isNotEmpty,
+                    badgeColor: c.primary,
+                    onTap: () => unawaited(
+                      _openConfigSheet(
+                        activeMachine: activeMachine,
+                        machineNameMap: machineNameMap,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  QingyaHeaderIconButton(
+                    icon: Icons.refresh_rounded,
+                    tooltip: '刷新额度',
+                    loading: quotaState.loading,
+                    onTap: _refresh,
+                  ),
+                  const SizedBox(width: 4),
+                  QingyaHeaderIconButton(
+                    icon: Icons.close_rounded,
+                    tooltip: '关闭',
+                    onTap: () => Navigator.of(context).maybePop(),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(child: scrollBody),
+          ],
+        ),
+      );
+    }
 
     return Scaffold(
       backgroundColor: c.scaffold,

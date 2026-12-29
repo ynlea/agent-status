@@ -317,6 +317,11 @@ pub fn apply_upstream_override(
             managed.ready_url = Some(ready.clone());
         }
     }
+    if !ov.agent_overrides.is_empty() {
+        for (client_id, enabled) in &ov.agent_overrides {
+            u.agents = core_types::mcp::with_agent_visibility(&u.agents, client_id, *enabled);
+        }
+    }
     u
 }
 

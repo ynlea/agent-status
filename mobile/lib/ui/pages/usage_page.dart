@@ -32,6 +32,7 @@ import '../widgets/empty_state.dart';
 import '../widgets/mcp/mcp_linkage_cards.dart';
 import '../widgets/quota_section.dart';
 import '../widgets/usage_insight/usage_insight_drawer.dart';
+import 'quotas_page.dart';
 
 /// 用量分析中心：
 /// - 吸顶激活筛选条 + 4 格可联动核心指标卡（点选直驱主趋势图与多维排行）
@@ -1077,6 +1078,10 @@ class _UsagePageState extends ConsumerState<UsagePage> {
                 ),
               ],
               if (!wide) const QuotaHeaderIconButton(),
+              if (wide)
+                QuotaHeaderPillButton(
+                  onTap: () => unawaited(showQuotasModal(context)),
+                ),
               if (wide)
                 QingyaHeaderActionPill(
                   label: '记录',

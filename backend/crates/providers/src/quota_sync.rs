@@ -19,6 +19,11 @@ use crate::{ProviderError, QuotaProbeOutcome};
 /// 并发额度探测信号量上限，防止同时拉起过多 CLI 子进程或外部 HTTP 请求。
 pub const MAX_CONCURRENT_QUOTA_PROBES: usize = 4;
 
+/// 限流或瞬时失败后的指数退避参数：5 分钟起步，每次 ×3，上限 2 小时，并叠加最多 +15% 抖动。
+const BACKOFF_BASE_MS: i64 = 5 * 60 * 1000;
+const BACKOFF_MAX_MS: i64 = 2 * 60 * 60 * 1000;
+const BACKOFF_JITTER_MAX_PCT: u64 = 15;
+
 /// `~/.agent-status/quota-cache.json` 磁盘持久化缓存结构。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuotaDiskCache {
@@ -28,6 +33,42 @@ pub struct QuotaDiskCache {
     pub diagnostics: Vec<QuotaDiagnostic>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub backoff_until_ms: BTreeMap<String, TimestampMs>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub consecutive_failures: BTreeMap<String, u32>,
+}
+
+/// 根据连续失败次数与服务端 `Retry-After` 计算退避时长（含 0..=15% 抖动）。
+fn compute_backoff_duration_ms(
+    slug: &str,
+    failures: u32,
+    retry_after: Option<std::time::Duration>,
+    now_ms: TimestampMs,
+) -> i64 {
+    let shift = failures.saturating_sub(1).min(6);
+    let mut exp_ms = BACKOFF_BASE_MS;
+    for _ in 0..shift {
+        exp_ms = exp_ms.saturating_mul(3).min(BACKOFF_MAX_MS);
+    }
+    let ra_ms = retry_after
+        .filter(|d| !d.is_zero())
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let base_ms = exp_ms.max(ra_ms);
+    let jitter_pct = deterministic_jitter_pct(slug, now_ms, failures);
+    let jitter_ms = (base_ms.saturating_mul(jitter_pct as i64)) / 100;
+    base_ms.saturating_add(jitter_ms)
+}
+
+fn deterministic_jitter_pct(slug: &str, now_ms: TimestampMs, failures: u32) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in slug.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= (now_ms as u64).rotate_left(17);
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    h ^= u64::from(failures);
+    h % (BACKOFF_JITTER_MAX_PCT + 1)
 }
 
 /// 独立订阅额度采集调度器，与会话状态与用量扫描完全解耦。
@@ -146,6 +187,7 @@ impl QuotaSyncer {
         let filter = agent_filter.trim().to_ascii_lowercase();
         let probe_count = self.probes.len();
         let mut results: Vec<Option<QuotaProbeOutcome>> = vec![None; probe_count];
+        let mut skipped_backoff: Vec<bool> = vec![false; probe_count];
         let mut active_indices = Vec::new();
 
         // 1) 预过滤：禁用渠道与 429 退避期内渠道不消耗并发槽位也不触发外部探针。
@@ -176,30 +218,47 @@ impl QuotaSyncer {
                     continue;
                 }
 
-                let backoff_hit = cache_guard
+                let backoff_until = cache_guard
                     .as_ref()
                     .and_then(|c| c.backoff_until_ms.get(slug))
-                    .is_some_and(|&until| !force && now_ms < until);
-                if backoff_hit {
+                    .copied()
+                    .filter(|&until| !force && now_ms < until);
+                if let Some(until) = backoff_until {
+                    let rem_mins = ((until - now_ms) + 59_999) / 60_000;
+                    let is_failure_backoff = cache_guard
+                        .as_ref()
+                        .and_then(|c| c.consecutive_failures.get(slug))
+                        .copied()
+                        .unwrap_or(0)
+                        > 0;
                     let cached_snap = cache_guard
                         .as_ref()
                         .and_then(|c| c.snapshots.get(slug))
                         .cloned();
                     let outcome = match cached_snap {
-                        Some(snap) => QuotaProbeOutcome {
-                            diagnostic: QuotaDiagnostic {
-                                agent: slug.to_owned(),
-                                installed: true,
-                                logged_in: true,
-                                disabled: false,
-                                source: non_empty_opt(&snap.source),
-                                status: snap.status,
-                                message: Some(String::from("处于限流退避期，沿用上次缓存")),
-                            },
-                            snapshot: Some(snap),
-                            reportable: true,
-                            retry_after: None,
-                        },
+                        Some(snap) => {
+                            let is_rate_limited =
+                                is_failure_backoff || snap.status == QuotaStatus::RateLimited;
+                            let msg = if is_rate_limited {
+                                format!("处于限流退避期（约 {rem_mins} 分钟后重试），沿用上次缓存")
+                            } else {
+                                format!("缓存有效期内（约 {rem_mins} 分钟后刷新）")
+                            };
+                            QuotaProbeOutcome {
+                                diagnostic: QuotaDiagnostic {
+                                    agent: slug.to_owned(),
+                                    installed: true,
+                                    logged_in: true,
+                                    disabled: false,
+                                    source: non_empty_opt(&snap.source),
+                                    status: snap.status,
+                                    message: Some(msg),
+                                },
+                                snapshot: Some(snap),
+                                reportable: true,
+                                retry_after: None,
+                            }
+                        }
                         None => QuotaProbeOutcome {
                             snapshot: None,
                             diagnostic: QuotaDiagnostic {
@@ -209,7 +268,7 @@ impl QuotaSyncer {
                                 disabled: false,
                                 source: None,
                                 status: QuotaStatus::RateLimited,
-                                message: Some(String::from("处于限流退避期")),
+                                message: Some(format!("处于限流退避期（约 {rem_mins} 分钟后重试）")),
                             },
                             reportable: false,
                             retry_after: None,
@@ -217,6 +276,9 @@ impl QuotaSyncer {
                     };
                     if let Some(slot) = results.get_mut(idx) {
                         *slot = Some(outcome);
+                    }
+                    if let Some(flag) = skipped_backoff.get_mut(idx) {
+                        *flag = true;
                     }
                     continue;
                 }
@@ -269,18 +331,46 @@ impl QuotaSyncer {
                 }
                 diagnostics.push(outcome.diagnostic.clone());
 
-                if let Some(ra) = outcome.retry_after.filter(|d| !d.is_zero()) {
+                let was_skipped_backoff = skipped_backoff.get(idx).copied().unwrap_or(false);
+                let is_ok_snap = outcome.reportable
+                    && outcome
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.status == QuotaStatus::Ok);
+                let is_transient_failure = outcome.diagnostic.status == QuotaStatus::RateLimited
+                    || (outcome.diagnostic.logged_in
+                        && outcome.diagnostic.status == QuotaStatus::Error);
+
+                if was_skipped_backoff {
+                    // 退避跳过复用缓存，保留原有 backoff_until_ms 与 consecutive_failures。
+                } else if is_ok_snap {
+                    cache.consecutive_failures.remove(slug);
+                    if let Some(ra) = outcome.retry_after.filter(|d| !d.is_zero()) {
+                        let add_ms = i64::try_from(ra.as_millis()).unwrap_or(i64::MAX);
+                        cache
+                            .backoff_until_ms
+                            .insert(slug.to_owned(), now_ms.saturating_add(add_ms));
+                    } else {
+                        cache.backoff_until_ms.remove(slug);
+                    }
+                } else if is_transient_failure {
+                    let failures = cache
+                        .consecutive_failures
+                        .get(slug)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    cache.consecutive_failures.insert(slug.to_owned(), failures);
+                    let wait_ms =
+                        compute_backoff_duration_ms(slug, failures, outcome.retry_after, now_ms);
+                    cache
+                        .backoff_until_ms
+                        .insert(slug.to_owned(), now_ms.saturating_add(wait_ms));
+                } else if let Some(ra) = outcome.retry_after.filter(|d| !d.is_zero()) {
                     let add_ms = i64::try_from(ra.as_millis()).unwrap_or(i64::MAX);
                     cache
                         .backoff_until_ms
                         .insert(slug.to_owned(), now_ms.saturating_add(add_ms));
-                } else if outcome.reportable
-                    && outcome
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|s| s.status == QuotaStatus::Ok)
-                {
-                    cache.backoff_until_ms.remove(slug);
                 }
 
                 if outcome.reportable {
@@ -338,9 +428,30 @@ impl QuotaSyncer {
                     } else {
                         cache.snapshots.remove(slug);
                     }
+                } else if is_transient_failure {
+                    // 限流或瞬时网络异常时保留上次有效快照，避免卡片抖动消失。
+                    if let Some(prev) = cache
+                        .snapshots
+                        .get(slug)
+                        .filter(|p| !p.buckets.is_empty())
+                        .cloned()
+                    {
+                        let mut kept = prev;
+                        kept.status = outcome.diagnostic.status;
+                        kept.updated_at_ms = now_ms;
+                        kept.error_reason = outcome
+                            .diagnostic
+                            .message
+                            .clone()
+                            .or_else(|| Some(String::from("接口暂不可用，沿用上次缓存")));
+                        cache.snapshots.insert(slug.to_owned(), kept.clone());
+                        snapshots.push(kept);
+                    }
                 } else {
                     // 已登出或关闭的代理立即清理旧缓存，确保主界面不再保留失效卡片。
                     cache.snapshots.remove(slug);
+                    cache.consecutive_failures.remove(slug);
+                    cache.backoff_until_ms.remove(slug);
                 }
             }
 
@@ -841,5 +952,184 @@ mod tests {
         let observed_peak = peak.load(Ordering::SeqCst);
         assert!((2..=super::MAX_CONCURRENT_QUOTA_PROBES).contains(&observed_peak));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn syncer_applies_exponential_backoff_and_keeps_last_good_on_transient_error(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let cache_file = tmp.path().join("quota-cache.json");
+        let cfg = MonitorConfig {
+            machine_id: String::from("m1"),
+            machine_name: String::from("Box"),
+            platform: String::from("linux"),
+            quota_state_file: cache_file.display().to_string(),
+            ..MonitorConfig::default()
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let probes: Vec<Box<dyn EnvQuotaProbe>> = vec![Box::new(StubProbe {
+            slug: "claude",
+            handler: Arc::new(move |env| {
+                let n = calls_cb.fetch_add(1, Ordering::SeqCst);
+                if n == 0 || n == 3 {
+                    QuotaProbeOutcome {
+                        snapshot: Some(make_ok_snap(
+                            "claude",
+                            "email:cccc1111dddd2222",
+                            75.0,
+                            env.now_ms,
+                        )),
+                        diagnostic: QuotaDiagnostic {
+                            agent: String::from("claude"),
+                            installed: true,
+                            logged_in: true,
+                            disabled: false,
+                            source: Some(String::from("oauth")),
+                            status: QuotaStatus::Ok,
+                            message: None,
+                        },
+                        reportable: true,
+                        retry_after: None,
+                    }
+                } else if n == 1 {
+                    // 瞬时网络异常（diag_only），应保留上次有效快照并进入 5m+ 退避
+                    QuotaProbeOutcome {
+                        snapshot: None,
+                        diagnostic: QuotaDiagnostic {
+                            agent: String::from("claude"),
+                            installed: true,
+                            logged_in: true,
+                            disabled: false,
+                            source: Some(String::from("oauth")),
+                            status: QuotaStatus::Error,
+                            message: Some(String::from("timeout")),
+                        },
+                        reportable: false,
+                        retry_after: None,
+                    }
+                } else {
+                    // 第 2 次失败（限流）：退避应升级到 15m+
+                    QuotaProbeOutcome {
+                        snapshot: None,
+                        diagnostic: QuotaDiagnostic {
+                            agent: String::from("claude"),
+                            installed: true,
+                            logged_in: true,
+                            disabled: false,
+                            source: Some(String::from("oauth")),
+                            status: QuotaStatus::RateLimited,
+                            message: Some(String::from("429")),
+                        },
+                        reportable: false,
+                        retry_after: None,
+                    }
+                }
+            }),
+        })];
+
+        let syncer = QuotaSyncer::new(cfg, probes);
+        let t0 = 1_796_565_600_000_i64;
+
+        // 1) 成功获取基线
+        let (s0, _) = syncer
+            .collect(
+                Some(QuotaFetchEnv {
+                    now_ms: t0,
+                    ..QuotaFetchEnv::default()
+                }),
+                "claude",
+                false,
+            )
+            .await;
+        assert_eq!(s0.len(), 1);
+        assert_eq!(s0[0].status, QuotaStatus::Ok);
+
+        // 2) 瞬时网络失败：应保留上次快照，并进入 5m..=5m45s 退避
+        let (s1, _) = syncer
+            .collect(
+                Some(QuotaFetchEnv {
+                    now_ms: t0 + 60_000,
+                    ..QuotaFetchEnv::default()
+                }),
+                "claude",
+                false,
+            )
+            .await;
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].status, QuotaStatus::Error);
+        assert_eq!(s1[0].buckets.len(), 1);
+        assert_eq!(s1[0].captured_at_ms, t0);
+        let c1 = load_disk_cache(&cache_file)?;
+        assert_eq!(c1.consecutive_failures.get("claude"), Some(&1));
+        let wait1 = c1.backoff_until_ms["claude"] - (t0 + 60_000);
+        assert!((300_000..=345_000).contains(&wait1), "wait1={wait1}");
+
+        // 3) 退避期内再次调用不应触发探针，且不应清空退避窗口
+        let (s_skip, d_skip) = syncer
+            .collect(
+                Some(QuotaFetchEnv {
+                    now_ms: t0 + 120_000,
+                    ..QuotaFetchEnv::default()
+                }),
+                "claude",
+                false,
+            )
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(s_skip.len(), 1);
+        assert!(d_skip[0]
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("限流退避期"));
+        let c_skip = load_disk_cache(&cache_file)?;
+        assert_eq!(c_skip.backoff_until_ms["claude"], c1.backoff_until_ms["claude"]);
+
+        // 4) 强制重试遇到 429：连续失败变为 2，退避升级至 15m..=17m15s
+        let t2 = t0 + 180_000;
+        let _ = syncer
+            .collect(
+                Some(QuotaFetchEnv {
+                    now_ms: t2,
+                    ..QuotaFetchEnv::default()
+                }),
+                "claude",
+                true,
+            )
+            .await;
+        let c2 = load_disk_cache(&cache_file)?;
+        assert_eq!(c2.consecutive_failures.get("claude"), Some(&2));
+        let wait2 = c2.backoff_until_ms["claude"] - t2;
+        assert!((900_000..=1_035_000).contains(&wait2), "wait2={wait2}");
+
+        // 5) 恢复成功后清零失败计数与退避窗口
+        let _ = syncer
+            .collect(
+                Some(QuotaFetchEnv {
+                    now_ms: t2 + 60_000,
+                    ..QuotaFetchEnv::default()
+                }),
+                "claude",
+                true,
+            )
+            .await;
+        let c3 = load_disk_cache(&cache_file)?;
+        assert!(!c3.consecutive_failures.contains_key("claude"));
+        assert!(!c3.backoff_until_ms.contains_key("claude"));
+        Ok(())
+    }
+
+    #[test]
+    fn backoff_duration_caps_and_respects_retry_after() {
+        use super::{compute_backoff_duration_ms, BACKOFF_MAX_MS};
+        let d_cap = compute_backoff_duration_ms("claude", 10, None, 1_000);
+        assert!(d_cap >= BACKOFF_MAX_MS);
+        assert!(d_cap <= (BACKOFF_MAX_MS * 115) / 100);
+
+        let d_ra = compute_backoff_duration_ms("claude", 1, Some(Duration::from_secs(1800)), 1_000);
+        assert!(d_ra >= 1_800_000);
+        assert!(d_ra <= (1_800_000 * 115) / 100);
     }
 }

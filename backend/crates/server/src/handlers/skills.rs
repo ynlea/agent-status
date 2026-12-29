@@ -622,6 +622,7 @@ fn handle_upload_skill_bundle(
             compressed_bytes: body.len() as i64,
             uncompressed_bytes: 0,
             file_count: 0,
+            estimated_tokens: None,
             files: Vec::new(),
             created_at_ms: Some(now_timestamp_ms()),
         },

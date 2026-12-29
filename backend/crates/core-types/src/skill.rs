@@ -156,6 +156,7 @@ pub enum SkillSyncState {
 pub enum SkillSnapshotKind {
     Apply,
     Overwrite,
+    #[serde(alias = "before_remove")]
     Remove,
     PreRestore,
 }
@@ -339,10 +340,30 @@ pub struct SkillBundleMeta {
     pub compressed_bytes: i64,
     pub uncompressed_bytes: i64,
     pub file_count: usize,
+    /// 按文本文件字节估算的上下文词元开销（仅计入非二进制文件，未采集时为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<SkillFileEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_ms: Option<TimestampMs>,
+}
+
+/// 根据文本文件字节大小粗估技能词元开销（优先计入非二进制文件）。
+pub fn estimate_skill_tokens(files: &[SkillFileEntry], uncompressed_bytes: i64) -> Option<i64> {
+    let text_bytes: i64 = if files.is_empty() {
+        uncompressed_bytes.max(0)
+    } else {
+        files
+            .iter()
+            .filter(|f| !f.is_binary)
+            .map(|f| f.size.max(0))
+            .sum()
+    };
+    if text_bytes <= 0 {
+        return None;
+    }
+    Some((text_bytes + 3) / 4)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -922,6 +943,8 @@ pub struct SkillCommandPayload {
     pub include_unmanaged: bool,
     #[serde(default)]
     pub skip_candidates: bool,
+    #[serde(default)]
+    pub force: bool,
     #[serde(default)]
     pub apply: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

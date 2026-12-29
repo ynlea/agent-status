@@ -259,7 +259,7 @@ fn detect_single_client(
     }
 }
 
-/// 扫描全部 16 个预设客户端配置及项目级配置，提取脱敏后的上游导入候选。
+/// 扫描全部预设客户端配置及项目级配置，单次读盘并行解析状态与脱敏导入候选。
 pub fn scan_detailed(env: &ClientEnv, opts: &ScanOptions) -> Result<ScanReport, McpGatewayError> {
     let server_key = effective_server_key(&opts.server_key);
     let gateway_url = if opts.gateway_url.trim().is_empty() {
@@ -267,8 +267,60 @@ pub fn scan_detailed(env: &ClientEnv, opts: &ScanOptions) -> Result<ScanReport, 
     } else {
         opts.gateway_url.trim().to_owned()
     };
+    let enabled_set = build_enabled_key_set(&opts.enabled_upstreams);
 
-    let clients = detect_clients(env, &gateway_url, &server_key, &opts.enabled_upstreams);
+    let mut project_filter: HashSet<String> = HashSet::with_capacity(opts.project_roots.len());
+    if opts.include_candidates {
+        for root in &opts.project_roots {
+            let norm = normalize_compare_path(root, env.is_windows);
+            if !norm.is_empty() {
+                project_filter.insert(norm);
+            }
+        }
+    }
+
+    // 并行扫描全部预设客户端，每个配置文件只读取一次同时产出状态与导入候选。
+    let specs = SUPPORTED_CLIENT_SPECS;
+    let worker_count = specs.len().clamp(1, 8);
+    let chunk_size = specs.len().div_ceil(worker_count).max(1);
+    let client_results: Vec<(McpClientSetupStatus, Vec<ScannedCandidate>, Vec<String>)> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = specs
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let gw_url = gateway_url.as_str();
+                    let sk = server_key.as_str();
+                    let en = &enabled_set;
+                    let pf = &project_filter;
+                    scope.spawn(move || {
+                        let mut batch = Vec::with_capacity(chunk.len());
+                        for spec in chunk {
+                            batch.push(scan_single_client_once(
+                                spec, env, opts, gw_url, sk, en, pf,
+                            ));
+                        }
+                        batch
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(specs.len());
+            for h in handles {
+                if let Ok(batch) = h.join() {
+                    out.extend(batch);
+                }
+            }
+            out
+        });
+
+    let mut clients = Vec::with_capacity(client_results.len());
+    let mut all_scanned: Vec<ScannedCandidate> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for (status, cands, warns) in client_results {
+        clients.push(status);
+        all_scanned.extend(cands);
+        warnings.extend(warns);
+    }
+
     let mut report = ScanReport {
         result: McpClientScanResult {
             machine_id: opts.machine_id.clone(),
@@ -278,314 +330,55 @@ pub fn scan_detailed(env: &ClientEnv, opts: &ScanOptions) -> Result<ScanReport, 
             scanned_at_ms: now_epoch_ms(),
         },
         raw_candidates: Vec::new(),
-        warnings: Vec::new(),
+        warnings,
     };
 
     if !opts.include_candidates {
         return Ok(report);
     }
 
-    let mut project_filter: HashSet<String> = HashSet::with_capacity(opts.project_roots.len());
-    for root in &opts.project_roots {
-        let norm = normalize_compare_path(root, env.is_windows);
-        if !norm.is_empty() {
-            project_filter.insert(norm);
-        }
-    }
-
-    let mut all_scanned: Vec<ScannedCandidate> = Vec::new();
-
-    if opts.include_user_files {
-        for spec in SUPPORTED_CLIENT_SPECS {
-            let Ok(targets) = candidate_targets(spec.id, env) else {
-                continue;
-            };
-            for t in targets {
-                let raw = match read_bounded_file(&t.path) {
-                    Ok(Some(data)) => data,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        report.warnings.push(format!("{}: {err}", t.path.display()));
-                        continue;
-                    }
-                };
-                let src_path = normalize_slash_path(&t.path);
-                if spec.format == core_types::mcp::McpClientFormat::Toml {
-                    match extract_toml_mcp_servers(&raw) {
-                        Ok(servers) => {
-                            for (k, entry_tbl) in servers {
-                                let entry_json = toml_table_to_json_map(&entry_tbl);
-                                if let Some(sc) = build_scanned_candidate(
-                                    spec.id,
-                                    &src_path,
-                                    "user",
-                                    "",
-                                    &k,
-                                    &entry_json,
-                                    &server_key,
-                                    &gateway_url,
-                                    opts,
-                                ) {
-                                    all_scanned.push(sc);
-                                }
-                            }
+    // 并行扫描项目级配置。
+    let proj_results: Vec<(Vec<ScannedCandidate>, Vec<String>)> = if opts.project_roots.len() >= 2 {
+        let p_workers = opts.project_roots.len().clamp(1, 8);
+        let p_chunk = opts.project_roots.len().div_ceil(p_workers).max(1);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = opts
+                .project_roots
+                .chunks(p_chunk)
+                .map(|chunk| {
+                    let gw_url = gateway_url.as_str();
+                    let sk = server_key.as_str();
+                    scope.spawn(move || {
+                        let mut cands = Vec::new();
+                        let mut warns = Vec::new();
+                        for root in chunk {
+                            scan_single_project_root(
+                                root, opts, sk, gw_url, &mut cands, &mut warns,
+                            );
                         }
-                        Err(err) => report.warnings.push(format!("{src_path}: {err}")),
-                    }
-                    continue;
-                }
-                if spec.format == core_types::mcp::McpClientFormat::Yaml {
-                    match extract_dsh_mcp_servers(&raw) {
-                        Ok(servers) => {
-                            for (k, entry_map) in servers {
-                                if let Some(sc) = build_scanned_candidate(
-                                    spec.id,
-                                    &src_path,
-                                    "user",
-                                    "",
-                                    &k,
-                                    &entry_map,
-                                    &server_key,
-                                    &gateway_url,
-                                    opts,
-                                ) {
-                                    all_scanned.push(sc);
-                                }
-                            }
-                        }
-                        Err(err) => report.warnings.push(format!("{src_path}: {err}")),
-                    }
-                    continue;
-                }
-
-                let val = match parse_ordered_jsonc(&raw) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        report.warnings.push(format!("{src_path}: {err}"));
-                        continue;
-                    }
-                };
-                let Some(root_obj) = val.as_object() else {
-                    continue;
-                };
-                if let Some(container) = lookup_ordered_container(root_obj, spec.container_path) {
-                    for (k, entry_val) in container.entries() {
-                        if let serde_json::Value::Object(map) = entry_val.to_serde_value() {
-                            if let Some(sc) = build_scanned_candidate(
-                                spec.id,
-                                &src_path,
-                                "user",
-                                "",
-                                k,
-                                &map,
-                                &server_key,
-                                &gateway_url,
-                                opts,
-                            ) {
-                                all_scanned.push(sc);
-                            }
-                        }
-                    }
-                }
-
-                // Claude Code 特有：`~/.claude.json` 内 `projects.<proj_path>.mcpServers`
-                if spec.id == "claude-code" {
-                    if let Some(projects_obj) = root_obj.get("projects").and_then(|v| v.as_object())
-                    {
-                        for (proj_path, proj_val) in projects_obj.entries() {
-                            let pp = proj_path.trim();
-                            if pp.is_empty() {
-                                continue;
-                            }
-                            if !project_filter.is_empty()
-                                && !project_filter.contains(&normalize_compare_path(pp, env.is_windows))
-                            {
-                                continue;
-                            }
-                            let Some(proj_obj) = proj_val.as_object() else {
-                                continue;
-                            };
-                            let Some(mcp_obj) = lookup_ordered_container(proj_obj, &["mcpServers"])
-                            else {
-                                continue;
-                            };
-                            let proj_id = suggest_slug(Path::new(pp).file_name().and_then(|s| s.to_str()).unwrap_or(pp));
-                            for (k, entry_val) in mcp_obj.entries() {
-                                if let serde_json::Value::Object(map) = entry_val.to_serde_value() {
-                                    if let Some(sc) = build_scanned_candidate(
-                                        "claude-code",
-                                        &src_path,
-                                        "project",
-                                        &proj_id,
-                                        k,
-                                        &map,
-                                        &server_key,
-                                        &gateway_url,
-                                        opts,
-                                    ) {
-                                        all_scanned.push(sc);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                        (cands, warns)
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                if let Ok(item) = h.join() {
+                    out.push(item);
                 }
             }
+            out
+        })
+    } else {
+        let mut cands = Vec::new();
+        let mut warns = Vec::new();
+        for root in &opts.project_roots {
+            scan_single_project_root(root, opts, &server_key, &gateway_url, &mut cands, &mut warns);
         }
-    }
-
-    // 扫描项目级配置
-    for root in &opts.project_roots {
-        let trimmed = root.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let root_path = Path::new(trimmed);
-        let proj_id = suggest_slug(
-            root_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(trimmed),
-        );
-
-        for src in PROJECT_JSON_SOURCES {
-            let file_path = join_rel(root_path, src.rel_path);
-            let raw = match read_bounded_file(&file_path) {
-                Ok(Some(data)) => data,
-                Ok(None) => continue,
-                Err(err) => {
-                    report
-                        .warnings
-                        .push(format!("{}: {err}", file_path.display()));
-                    continue;
-                }
-            };
-            let src_path = normalize_slash_path(&file_path);
-            let val = match parse_ordered_jsonc(&raw) {
-                Ok(v) => v,
-                Err(err) => {
-                    report.warnings.push(format!("{src_path}: {err}"));
-                    continue;
-                }
-            };
-            let Some(root_obj) = val.as_object() else {
-                continue;
-            };
-            let Some(container) = lookup_ordered_container(root_obj, src.container_path) else {
-                continue;
-            };
-            for (k, entry_val) in container.entries() {
-                if let serde_json::Value::Object(map) = entry_val.to_serde_value() {
-                    if let Some(sc) = build_scanned_candidate(
-                        src.client_id,
-                        &src_path,
-                        "project",
-                        &proj_id,
-                        k,
-                        &map,
-                        &server_key,
-                        &gateway_url,
-                        opts,
-                    ) {
-                        all_scanned.push(sc);
-                    }
-                }
-            }
-        }
-
-        let codex_proj = join_rel(root_path, &[".codex", "config.toml"]);
-        if let Ok(Some(raw)) = read_bounded_file(&codex_proj) {
-            let src_path = normalize_slash_path(&codex_proj);
-            if let Ok(servers) = extract_toml_mcp_servers(&raw) {
-                for (k, tbl) in servers {
-                    let map = toml_table_to_json_map(&tbl);
-                    if let Some(sc) = build_scanned_candidate(
-                        "codex",
-                        &src_path,
-                        "project",
-                        &proj_id,
-                        &k,
-                        &map,
-                        &server_key,
-                        &gateway_url,
-                        opts,
-                    ) {
-                        all_scanned.push(sc);
-                    }
-                }
-            }
-        }
-
-        let agents_dir = join_rel(root_path, &[".agents", "servers"]);
-        if let Ok(entries) = fs::read_dir(&agents_dir) {
-            for ent in entries.flatten() {
-                let path = ent.path();
-                if !path.is_file()
-                    || !path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                {
-                    continue;
-                }
-                if let Ok(Some(raw)) = read_bounded_file(&path) {
-                    let src_path = normalize_slash_path(&path);
-                    if let Ok(val) = parse_ordered_jsonc(&raw) {
-                        if let Some(root_obj) = val.as_object() {
-                            if let Some(container) =
-                                lookup_ordered_container(root_obj, &["mcpServers"])
-                            {
-                                for (k, entry_val) in container.entries() {
-                                    if let serde_json::Value::Object(map) =
-                                        entry_val.to_serde_value()
-                                    {
-                                        if let Some(sc) = build_scanned_candidate(
-                                            "agents",
-                                            &src_path,
-                                            "project",
-                                            &proj_id,
-                                            k,
-                                            &map,
-                                            &server_key,
-                                            &gateway_url,
-                                            opts,
-                                        ) {
-                                            all_scanned.push(sc);
-                                        }
-                                    }
-                                }
-                            } else if let serde_json::Value::Object(map) = val.to_serde_value() {
-                                let raw_name = map
-                                    .get("name")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| {
-                                        path.file_stem()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("mcp")
-                                            .to_owned()
-                                    });
-                                if let Some(sc) = build_scanned_candidate(
-                                    "agents",
-                                    &src_path,
-                                    "project",
-                                    &proj_id,
-                                    &raw_name,
-                                    &map,
-                                    &server_key,
-                                    &gateway_url,
-                                    opts,
-                                ) {
-                                    all_scanned.push(sc);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        vec![(cands, warns)]
+    };
+    for (cands, warns) in proj_results {
+        all_scanned.extend(cands);
+        report.warnings.extend(warns);
     }
 
     let mut dedup_seen: HashSet<String> = HashSet::with_capacity(all_scanned.len());
@@ -597,6 +390,396 @@ pub fn scan_detailed(env: &ClientEnv, opts: &ScanOptions) -> Result<ScanReport, 
     }
     report.raw_candidates = all_scanned;
     Ok(report)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "单次读盘同时提取状态与候选，显式传参避免额外分配"
+)]
+fn scan_single_client_once(
+    spec: &ClientSpec,
+    env: &ClientEnv,
+    opts: &ScanOptions,
+    gw_url: &str,
+    server_key: &str,
+    enabled_set: &HashSet<String>,
+    project_filter: &HashSet<String>,
+) -> (McpClientSetupStatus, Vec<ScannedCandidate>, Vec<String>) {
+    let mut cands = Vec::new();
+    let mut warns = Vec::new();
+    let Ok(targets) = candidate_targets(spec.id, env) else {
+        let status = McpClientSetupStatus {
+            client: spec.id.to_owned(),
+            display_name: Some(spec.display_name.to_owned()),
+            format: spec.format,
+            supported: spec.supported,
+            installed: false,
+            default_path: None,
+            candidate_paths: Vec::new(),
+            file_exists: false,
+            configured: false,
+            server_key: Some(server_key.to_owned()),
+            reusable_old_mcps: Vec::new(),
+            path_states: Vec::new(),
+        };
+        return (status, cands, warns);
+    };
+
+    let mut candidate_paths = Vec::with_capacity(targets.len());
+    let mut path_states = Vec::with_capacity(targets.len());
+    let mut any_exists = false;
+    let mut any_configured = false;
+    let mut default_path: Option<String> = None;
+    let mut all_reusable = Vec::new();
+    let mut reusable_seen: HashSet<String> = HashSet::new();
+    let extract_cands = opts.include_candidates && opts.include_user_files;
+
+    for t in &targets {
+        let norm_p = normalize_slash_path(&t.path);
+        candidate_paths.push(norm_p.clone());
+        let mut state = McpClientPathState {
+            path: norm_p.clone(),
+            file_exists: false,
+            configured: false,
+            reusable_old_mcps: Vec::new(),
+        };
+        let raw = match read_bounded_file(&t.path) {
+            Ok(Some(data)) => data,
+            Ok(None) => {
+                path_states.push(state);
+                continue;
+            }
+            Err(err) => {
+                if extract_cands {
+                    warns.push(format!("{}: {err}", t.path.display()));
+                }
+                path_states.push(state);
+                continue;
+            }
+        };
+
+        state.file_exists = true;
+        any_exists = true;
+        if default_path.is_none() {
+            default_path = Some(norm_p.clone());
+        }
+        let (cfg, reusable) = probe_config_entries(spec, &raw, server_key, gw_url, enabled_set);
+        state.configured = cfg;
+        if cfg {
+            any_configured = true;
+        }
+        for r in &reusable {
+            if reusable_seen.insert(r.clone()) {
+                all_reusable.push(r.clone());
+            }
+        }
+        state.reusable_old_mcps = reusable;
+        path_states.push(state);
+
+        if !extract_cands {
+            continue;
+        }
+        if spec.format == core_types::mcp::McpClientFormat::Toml {
+            match extract_toml_mcp_servers(&raw) {
+                Ok(servers) => {
+                    for (k, entry_tbl) in servers {
+                        let entry_json = toml_table_to_json_map(&entry_tbl);
+                        if let Some(sc) = build_scanned_candidate(
+                            spec.id,
+                            &norm_p,
+                            "user",
+                            "",
+                            &k,
+                            &entry_json,
+                            server_key,
+                            gw_url,
+                            opts,
+                        ) {
+                            cands.push(sc);
+                        }
+                    }
+                }
+                Err(err) => warns.push(format!("{norm_p}: {err}")),
+            }
+            continue;
+        }
+        if spec.format == core_types::mcp::McpClientFormat::Yaml {
+            match extract_dsh_mcp_servers(&raw) {
+                Ok(servers) => {
+                    for (k, entry_map) in servers {
+                        if let Some(sc) = build_scanned_candidate(
+                            spec.id,
+                            &norm_p,
+                            "user",
+                            "",
+                            &k,
+                            &entry_map,
+                            server_key,
+                            gw_url,
+                            opts,
+                        ) {
+                            cands.push(sc);
+                        }
+                    }
+                }
+                Err(err) => warns.push(format!("{norm_p}: {err}")),
+            }
+            continue;
+        }
+
+        let val = match parse_ordered_jsonc(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                warns.push(format!("{norm_p}: {err}"));
+                continue;
+            }
+        };
+        let Some(root_obj) = val.as_object() else {
+            continue;
+        };
+        if let Some(container) = lookup_ordered_container(root_obj, spec.container_path) {
+            for (k, entry_val) in container.entries() {
+                if let serde_json::Value::Object(map) = entry_val.to_serde_value() {
+                    if let Some(sc) = build_scanned_candidate(
+                        spec.id,
+                        &norm_p,
+                        "user",
+                        "",
+                        k,
+                        &map,
+                        server_key,
+                        gw_url,
+                        opts,
+                    ) {
+                        cands.push(sc);
+                    }
+                }
+            }
+        }
+
+        // Claude Code 特有：`~/.claude.json` 内 `projects.<proj_path>.mcpServers`
+        if spec.id == "claude-code" {
+            if let Some(projects_obj) = root_obj.get("projects").and_then(|v| v.as_object()) {
+                for (proj_path, proj_val) in projects_obj.entries() {
+                    let pp = proj_path.trim();
+                    if pp.is_empty() {
+                        continue;
+                    }
+                    if !project_filter.is_empty()
+                        && !project_filter.contains(&normalize_compare_path(pp, env.is_windows))
+                    {
+                        continue;
+                    }
+                    let Some(proj_obj) = proj_val.as_object() else {
+                        continue;
+                    };
+                    let Some(mcp_obj) = lookup_ordered_container(proj_obj, &["mcpServers"]) else {
+                        continue;
+                    };
+                    let proj_id = suggest_slug(
+                        Path::new(pp)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(pp),
+                    );
+                    for (k, entry_val) in mcp_obj.entries() {
+                        if let serde_json::Value::Object(map) = entry_val.to_serde_value() {
+                            if let Some(sc) = build_scanned_candidate(
+                                "claude-code",
+                                &norm_p,
+                                "project",
+                                &proj_id,
+                                k,
+                                &map,
+                                server_key,
+                                gw_url,
+                                opts,
+                            ) {
+                                cands.push(sc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if default_path.is_none() {
+        default_path = candidate_paths.first().cloned();
+    }
+
+    let status = McpClientSetupStatus {
+        client: spec.id.to_owned(),
+        display_name: Some(spec.display_name.to_owned()),
+        format: spec.format,
+        supported: spec.supported,
+        installed: is_client_installed(spec, env, &targets),
+        default_path,
+        candidate_paths,
+        file_exists: any_exists,
+        configured: any_configured,
+        server_key: Some(server_key.to_owned()),
+        reusable_old_mcps: all_reusable,
+        path_states,
+    };
+    (status, cands, warns)
+}
+
+fn scan_single_project_root(
+    root: &str,
+    opts: &ScanOptions,
+    server_key: &str,
+    gateway_url: &str,
+    all_scanned: &mut Vec<ScannedCandidate>,
+    warnings: &mut Vec<String>,
+) {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let root_path = Path::new(trimmed);
+    let proj_id = suggest_slug(
+        root_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed),
+    );
+
+    for src in PROJECT_JSON_SOURCES {
+        let file_path = join_rel(root_path, src.rel_path);
+        let raw = match read_bounded_file(&file_path) {
+            Ok(Some(data)) => data,
+            Ok(None) => continue,
+            Err(err) => {
+                warnings.push(format!("{}: {err}", file_path.display()));
+                continue;
+            }
+        };
+        let src_path = normalize_slash_path(&file_path);
+        let val = match parse_ordered_jsonc(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                warnings.push(format!("{src_path}: {err}"));
+                continue;
+            }
+        };
+        let Some(root_obj) = val.as_object() else {
+            continue;
+        };
+        let Some(container) = lookup_ordered_container(root_obj, src.container_path) else {
+            continue;
+        };
+        for (k, entry_val) in container.entries() {
+            if let serde_json::Value::Object(map) = entry_val.to_serde_value() {
+                if let Some(sc) = build_scanned_candidate(
+                    src.client_id,
+                    &src_path,
+                    "project",
+                    &proj_id,
+                    k,
+                    &map,
+                    server_key,
+                    gateway_url,
+                    opts,
+                ) {
+                    all_scanned.push(sc);
+                }
+            }
+        }
+    }
+
+    let codex_proj = join_rel(root_path, &[".codex", "config.toml"]);
+    if let Ok(Some(raw)) = read_bounded_file(&codex_proj) {
+        let src_path = normalize_slash_path(&codex_proj);
+        if let Ok(servers) = extract_toml_mcp_servers(&raw) {
+            for (k, tbl) in servers {
+                let map = toml_table_to_json_map(&tbl);
+                if let Some(sc) = build_scanned_candidate(
+                    "codex",
+                    &src_path,
+                    "project",
+                    &proj_id,
+                    &k,
+                    &map,
+                    server_key,
+                    gateway_url,
+                    opts,
+                ) {
+                    all_scanned.push(sc);
+                }
+            }
+        }
+    }
+
+    let agents_dir = join_rel(root_path, &[".agents", "servers"]);
+    if let Ok(entries) = fs::read_dir(&agents_dir) {
+        for ent in entries.flatten() {
+            let path = ent.path();
+            if !path.is_file()
+                || !path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            {
+                continue;
+            }
+            if let Ok(Some(raw)) = read_bounded_file(&path) {
+                let src_path = normalize_slash_path(&path);
+                if let Ok(val) = parse_ordered_jsonc(&raw) {
+                    if let Some(root_obj) = val.as_object() {
+                        if let Some(container) =
+                            lookup_ordered_container(root_obj, &["mcpServers"])
+                        {
+                            for (k, entry_val) in container.entries() {
+                                if let serde_json::Value::Object(map) = entry_val.to_serde_value()
+                                {
+                                    if let Some(sc) = build_scanned_candidate(
+                                        "agents",
+                                        &src_path,
+                                        "project",
+                                        &proj_id,
+                                        k,
+                                        &map,
+                                        server_key,
+                                        gateway_url,
+                                        opts,
+                                    ) {
+                                        all_scanned.push(sc);
+                                    }
+                                }
+                            }
+                        } else if let serde_json::Value::Object(map) = val.to_serde_value() {
+                            let raw_name = map
+                                .get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    path.file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("mcp")
+                                        .to_owned()
+                                });
+                            if let Some(sc) = build_scanned_candidate(
+                                "agents",
+                                &src_path,
+                                "project",
+                                &proj_id,
+                                &raw_name,
+                                &map,
+                                server_key,
+                                gateway_url,
+                                opts,
+                            ) {
+                                all_scanned.push(sc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn build_import_commit(

@@ -12,8 +12,68 @@ use sha2::{Digest, Sha256};
 const GITHUB_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const HTTP_MIRROR_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const RELEASE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-const RELEASE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const RELEASE_PER_SOURCE_TIMEOUT: Duration = Duration::from_secs(45);
+const DEFAULT_GH_PROXIES: [&str; 2] = ["https://ghfast.top/", "https://gh-proxy.com/"];
 pub const MAX_RELEASE_ASSET_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 为 GitHub 发布资产构建直连与加速源候选列表（支持 `QINGYA_GH_PROXY` 自定义或关闭）。
+pub fn build_github_download_candidates(target_url: &str) -> Vec<(String, String)> {
+    let is_github = target_url.starts_with("https://github.com/");
+    let first_label = if is_github {
+        String::from("GitHub 直连")
+    } else {
+        String::from("上游直连")
+    };
+    let mut out = vec![(first_label, target_url.to_owned())];
+    if !is_github {
+        return out;
+    }
+    let raw_list: Vec<String> = if let Ok(env_val) = std::env::var("QINGYA_GH_PROXY")
+        .or_else(|_| std::env::var("AGENT_STATUS_GH_PROXY"))
+    {
+        let trimmed = env_val.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "" | "off" | "none" | "direct" | "0" | "false"
+        ) {
+            return out;
+        }
+        trimmed.split(',').map(|s| s.trim().to_owned()).collect()
+    } else {
+        DEFAULT_GH_PROXIES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    };
+    let mut seen = std::collections::HashSet::new();
+    for item in raw_list {
+        let mut px = item.trim().to_owned();
+        if px.is_empty() {
+            continue;
+        }
+        let Ok(u) = url::Url::parse(&px) else {
+            continue;
+        };
+        if !u.scheme().eq_ignore_ascii_case("https")
+            || !u.username().is_empty()
+            || u.password().is_some()
+        {
+            continue;
+        }
+        if !px.ends_with('/') {
+            px.push('/');
+        }
+        if !seen.insert(px.clone()) {
+            continue;
+        }
+        let label = u
+            .host_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| String::from("加速源"));
+        out.push((label, format!("{px}{target_url}")));
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 struct CachedRelease {
@@ -365,43 +425,74 @@ impl ReleaseProxy {
         target_path: &Path,
         expected_sha256: Option<&str>,
     ) -> Result<String, String> {
-        let resp = self
-            .client
-            .get(url)
-            .timeout(RELEASE_DOWNLOAD_TIMEOUT)
-            .header("User-Agent", "qingya-server/2.0")
-            .send()
-            .await
-            .map_err(|e| format!("download release asset: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("download release asset HTTP {}", resp.status()));
-        }
-        if let Some(len) = resp.content_length() {
-            if len > MAX_RELEASE_ASSET_BYTES {
-                return Err(format!("release asset too large: {len} bytes"));
-            }
-        }
-
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("read release asset body: {e}"))?;
-        if bytes.len() as u64 > MAX_RELEASE_ASSET_BYTES {
-            return Err(String::from("release asset exceeds 256 MiB limit"));
-        }
-
-        let actual_sha = hex::encode(Sha256::digest(&bytes));
-        if let Some(expected) = expected_sha256.map(|s| s.trim().to_ascii_lowercase()) {
-            if !expected.is_empty() && actual_sha != expected {
-                return Err(format!(
-                    "release asset sha256 mismatch: expected {expected}, got {actual_sha}"
-                ));
-            }
-        }
-
+        let (bytes, actual_sha) = self.fetch_asset_with_mirrors(url, expected_sha256).await?;
         sys::fs_atomic::write_atomic_mode(target_path, &bytes, 0o644)
             .map_err(|e| format!("cache release asset atomically: {e}"))?;
         Ok(actual_sha)
+    }
+
+    /// 依次尝试直连与 GitHub 加速源下载资产并校验 SHA-256（供服务端缓存代理与服务端自更新复用）。
+    pub async fn fetch_asset_with_mirrors(
+        &self,
+        url: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<(Vec<u8>, String), String> {
+        let expected = expected_sha256
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let candidates = build_github_download_candidates(url);
+        let mut last_err = String::from("no download candidate available");
+
+        for (label, cand_url) in candidates {
+            let resp = match self
+                .client
+                .get(&cand_url)
+                .timeout(RELEASE_PER_SOURCE_TIMEOUT)
+                .header("User-Agent", "qingya-server/2.0")
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(source = %label, error = %e, "发布资产下载源请求失败，尝试切换下一源");
+                    last_err = format!("{label}: {e}");
+                    continue;
+                }
+            };
+            if !resp.status().is_success() {
+                tracing::warn!(source = %label, status = %resp.status(), "发布资产下载源返回异常状态");
+                last_err = format!("{label}: HTTP {}", resp.status());
+                continue;
+            }
+            if let Some(len) = resp.content_length() {
+                if len > MAX_RELEASE_ASSET_BYTES {
+                    return Err(format!("release asset too large: {len} bytes"));
+                }
+            }
+            let bytes = match resp.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(source = %label, error = %e, "发布资产读取响应体失败，尝试切换下一源");
+                    last_err = format!("{label}: {e}");
+                    continue;
+                }
+            };
+            if bytes.len() as u64 > MAX_RELEASE_ASSET_BYTES {
+                return Err(String::from("release asset exceeds 256 MiB limit"));
+            }
+            let actual_sha = hex::encode(Sha256::digest(&bytes));
+            if let Some(ref exp) = expected {
+                if actual_sha != *exp {
+                    tracing::warn!(source = %label, expected = %exp, got = %actual_sha, "发布资产 sha256 不匹配");
+                    last_err = format!("{label}: sha256 mismatch");
+                    continue;
+                }
+            }
+            tracing::info!(source = %label, bytes = bytes.len(), "发布资产下载校验成功");
+            return Ok((bytes.to_vec(), actual_sha));
+        }
+
+        Err(format!("download release asset failed: {last_err}"))
     }
 }
 

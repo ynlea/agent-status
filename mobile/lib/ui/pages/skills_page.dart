@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/models/skill_models.dart';
 import '../../data/prefs/active_connection.dart';
+import '../../data/repo/mcp_repository.dart';
 import '../../data/repo/skill_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../theme/qingya_motion.dart';
@@ -20,6 +21,7 @@ import '../widgets/skills/skill_common_widgets.dart';
 import '../widgets/skills/skill_import_wizard.dart';
 import '../widgets/skills/skills_discover_tab.dart';
 import '../widgets/skills/skills_library_tab.dart';
+import '../widgets/workspace/workspace_fleet_bar.dart';
 import '../widgets/workspace/workspace_navigation.dart';
 
 /// 轻芽多设备技能管理主页面（与 MCP 网关 1:1 视觉与版心规范对齐）：
@@ -236,7 +238,32 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
     final selectedMachine = _resolveSelectedMachine(machines, selectedId, conn);
     final busy = skillState.busyHint != null;
 
-    final deviceMenu = (!isLocalMode &&
+    final mcpState = ref.watch(mcpGatewayRepositoryProvider);
+    final scopeId = ref.watch(workspaceScopeMachineIdProvider);
+    final wsMachines = (wide && !isLocalMode)
+        ? collectWorkspaceMachines(
+            statusMachines: statusMachines,
+            mcpState: mcpState,
+            skillState: skillState,
+            restrictToStatusMachines:
+                !conn.demoMode && statusSnap.authoritativeMachineIds != null,
+            filterByStatusMachines: !conn.demoMode,
+          )
+        : const <WorkspaceMachineItem>[];
+    final isSingleFocus =
+        !isLocalMode && scopeId.isNotEmpty && scopeId != kWorkspaceScopeAll;
+    final fleetBar = (wide && !isLocalMode && wsMachines.isNotEmpty)
+        ? WorkspaceFleetScopeBar(
+            machines: wsMachines,
+            selectedScopeId: isSingleFocus ? scopeId : kWorkspaceScopeAll,
+            mcpState: mcpState,
+            skillState: skillState,
+            onSelectScope: (next) => syncWorkspaceMachineSelection(ref, next),
+          )
+        : null;
+
+    final deviceMenu = (!wide &&
+            !isLocalMode &&
             selectedMachine != null &&
             machines.isNotEmpty)
         ? QingyaHeaderDeviceMenu(
@@ -260,21 +287,18 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
         : null;
 
     final desktopEdit = isSkillDesktopEditMode(context);
-    final showSegmentBar = !wide || !widget.managedByShell;
-    final segmentBar = showSegmentBar
-        ? SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: SegmentedToggle<int>(
-              compact: !wide,
-              value: tabIndex,
-              options: const [
-                (kSkillTabLibrary, 'SKILL管理'),
-                (kSkillTabDiscover, 'SKILL市场'),
-              ],
-              onChanged: _switchTab,
-            ),
-          )
-        : null;
+    final segmentBar = SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: SegmentedToggle<int>(
+        compact: !wide,
+        value: tabIndex,
+        options: const [
+          (kSkillTabLibrary, '我的技能'),
+          (kSkillTabDiscover, '发现市场'),
+        ],
+        onChanged: _switchTab,
+      ),
+    );
 
     final tabBody = switch (tabIndex) {
       kSkillTabDiscover => SkillsDiscoverTab(
@@ -309,13 +333,10 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
         error: skillState.error,
         onRetry: () => unawaited(repo.refreshAll()),
       ),
-      if (!wide && segmentBar != null)
-        Padding(
-          padding: const EdgeInsets.only(bottom: 12),
-          child: segmentBar,
-        )
-      else
-        const SizedBox.shrink(),
+      Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: segmentBar,
+      ),
       if (skillState.busyHint != null)
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -389,12 +410,7 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
             child: listContent,
           );
 
-    final headerTitle = (wide && widget.managedByShell)
-        ? switch (tabIndex) {
-            kSkillTabDiscover => 'SKILL市场',
-            _ => 'SKILL管理',
-          }
-        : 'SKILL管理';
+    const headerTitle = 'SKILL 库';
 
     return Scaffold(
       backgroundColor: c.scaffold,
@@ -463,7 +479,7 @@ class _SkillsPageState extends ConsumerState<SkillsPage> {
                 onTap: () => navigateToSkillSettings(context),
               ),
             ],
-            bottom: (wide && !widget.managedByShell) ? segmentBar : null,
+            bottom: fleetBar,
           ),
           Expanded(child: scrollBody),
         ],

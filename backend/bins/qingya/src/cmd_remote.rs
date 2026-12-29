@@ -41,6 +41,10 @@ use sys::fs_atomic::write_atomic_mode;
 use tokio::sync::mpsc;
 use url::Url;
 
+use crate::scan_cache::{
+    mcp_scan_cache_key, skill_scan_cache_key, CacheLookup, ScanSnapshotCache,
+};
+
 const MAX_COMMAND_TEXT_BYTES: usize = 48 * 1024;
 const MAX_STRUCTURED_CONTENT_BYTES: usize = 32 * 1024;
 const MAX_SKILL_RESULT_BYTES: usize = 240 * 1024;
@@ -444,6 +448,7 @@ pub struct RemoteOpsHandler {
     mcp_wake_tx: mpsc::Sender<()>,
     skill_wake_tx: mpsc::Sender<()>,
     mcp_data_dir: PathBuf,
+    scan_cache: Arc<ScanSnapshotCache>,
 }
 
 impl RemoteOpsHandler {
@@ -460,6 +465,7 @@ impl RemoteOpsHandler {
             .timeout(Duration::from_secs(45))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let scan_cache = Arc::new(ScanSnapshotCache::load(&mcp_data_dir));
         Self {
             cfg,
             mcp_runtime,
@@ -469,6 +475,34 @@ impl RemoteOpsHandler {
             mcp_wake_tx,
             skill_wake_tx,
             mcp_data_dir,
+            scan_cache,
+        }
+    }
+
+    /// 后台预扫一次 MCP 客户端与技能目录并写入持久化缓存，不影响前台命令响应。
+    pub async fn prescan_once(&self) {
+        if let Some(ref rt) = self.mcp_runtime {
+            let mgr = self.build_dialect_manager(rt);
+            let cache = Arc::clone(&self.scan_cache);
+            let key = mcp_scan_cache_key(true);
+            if let Ok(Ok(res)) = tokio::task::spawn_blocking(move || mgr.scan_clients(true)).await {
+                if let Ok(json) = serde_json::to_string(&res) {
+                    cache.store_mcp(key, json, now_timestamp_ms());
+                }
+            }
+        }
+        if self.skills_enabled {
+            let eng = self.skill_engine();
+            let opts = SkillScanOptions::default();
+            let cache = Arc::clone(&self.scan_cache);
+            let key = skill_scan_cache_key(&opts);
+            if let Ok(Ok(res)) =
+                tokio::task::spawn_blocking(move || eng.scan_targets_with_options(&opts)).await
+            {
+                if let Some(json) = marshal_bounded_skill_scan(res) {
+                    cache.store_skill(key, json, now_timestamp_ms());
+                }
+            }
         }
     }
 
@@ -656,18 +690,46 @@ impl RemoteOpsHandler {
                 ok_cmd_result(machine_id, serde_json::to_string(&report).ok())
             }
             CommandType::McpScanClients => {
-                let include_candidates = cmd
+                let (include_candidates, force) = cmd
                     .payload
                     .mcp
                     .as_ref()
-                    .map_or(true, |p| p.include_candidates);
+                    .map_or((true, false), |p| (p.include_candidates, p.force));
+                let cache_key = mcp_scan_cache_key(include_candidates);
+                let now_ms = now_timestamp_ms();
+                if !force {
+                    match self.scan_cache.lookup_mcp(&cache_key, now_ms) {
+                        CacheLookup::Fresh(json) => {
+                            return ok_cmd_result(machine_id, Some(json));
+                        }
+                        CacheLookup::Stale(json) => {
+                            let mgr = self.build_dialect_manager(rt);
+                            let cache = Arc::clone(&self.scan_cache);
+                            let key_bg = cache_key.clone();
+                            tokio::task::spawn_blocking(move || {
+                                if let Ok(res) = mgr.scan_clients(include_candidates) {
+                                    if let Ok(fresh_json) = serde_json::to_string(&res) {
+                                        cache.store_mcp(key_bg, fresh_json, now_timestamp_ms());
+                                    }
+                                }
+                            });
+                            return ok_cmd_result(machine_id, Some(json));
+                        }
+                        CacheLookup::Miss => {}
+                    }
+                }
                 let mgr = self.build_dialect_manager(rt);
                 match tokio::task::spawn_blocking(move || mgr.scan_clients(include_candidates))
                     .await
                 {
                     Ok(Ok(res)) => {
+                        let json = serde_json::to_string(&res).ok();
+                        if let Some(ref payload) = json {
+                            self.scan_cache
+                                .store_mcp(cache_key, payload.clone(), now_timestamp_ms());
+                        }
                         if let Err(_full) = self.mcp_wake_tx.try_send(()) {}
-                        ok_cmd_result(machine_id, serde_json::to_string(&res).ok())
+                        ok_cmd_result(machine_id, json)
                     }
                     Ok(Err(err)) => {
                         err_cmd_result(machine_id, rt.redactor().redact_error_text(&err.to_string()))
@@ -701,6 +763,7 @@ impl RemoteOpsHandler {
                 let mgr = self.build_dialect_manager(rt);
                 match tokio::task::spawn_blocking(move || mgr.apply_with_request(&req)).await {
                     Ok(Ok(res)) => {
+                        self.scan_cache.invalidate_mcp();
                         if let Err(err) = report_mcp_once(&self.http_client, &cfg, rt).await {
     tracing::debug!(error = %err, "命令执行后上报 MCP 状态失败");
 }
@@ -1151,16 +1214,49 @@ impl RemoteOpsHandler {
                     client_id: sp.client_id.clone().filter(|s| !s.trim().is_empty()),
                     project_id: sp.project_id.clone().filter(|s| !s.trim().is_empty()),
                 };
+                let force = has_payload && sp.force;
+                let cache_key = skill_scan_cache_key(&opts);
+                let now_ms = now_timestamp_ms();
+                if !force {
+                    match self.scan_cache.lookup_skill(&cache_key, now_ms) {
+                        CacheLookup::Fresh(json) => {
+                            return ok_cmd_result(machine_id, Some(json));
+                        }
+                        CacheLookup::Stale(json) => {
+                            let eng = self.skill_engine();
+                            let cache = Arc::clone(&self.scan_cache);
+                            let key_bg = cache_key.clone();
+                            let opts_bg = opts.clone();
+                            tokio::task::spawn_blocking(move || {
+                                if let Ok(res) = eng.scan_targets_with_options(&opts_bg) {
+                                    if let Some(fresh_json) = marshal_bounded_skill_scan(res) {
+                                        cache.store_skill(key_bg, fresh_json, now_timestamp_ms());
+                                    }
+                                }
+                            });
+                            return ok_cmd_result(machine_id, Some(json));
+                        }
+                        CacheLookup::Miss => {}
+                    }
+                }
                 let eng = self.skill_engine();
                 match tokio::task::spawn_blocking(move || eng.scan_targets_with_options(&opts))
                     .await
                 {
-                    Ok(Ok(res)) => ok_cmd_result(machine_id, marshal_bounded_skill_scan(res)),
+                    Ok(Ok(res)) => {
+                        let json = marshal_bounded_skill_scan(res);
+                        if let Some(ref payload) = json {
+                            self.scan_cache
+                                .store_skill(cache_key, payload.clone(), now_timestamp_ms());
+                        }
+                        ok_cmd_result(machine_id, json)
+                    }
                     Ok(Err(err)) => err_cmd_result(machine_id, err.to_string()),
                     Err(err) => err_cmd_result(machine_id, err.to_string()),
                 }
             }
             CommandType::SkillImportCommit => {
+                self.scan_cache.invalidate_skill();
                 self.execute_skill_import_commit(*sp, cfg, machine_id).await
             }
             CommandType::SkillPreviewApply => {
@@ -1189,6 +1285,7 @@ impl RemoteOpsHandler {
                 match out {
                     Ok(Ok(res)) => {
                         if apply_flag {
+                            self.scan_cache.invalidate_skill();
                             report_skills_once(
                                 &self.http_client,
                                 &cfg,
@@ -1239,6 +1336,7 @@ impl RemoteOpsHandler {
                 }
             }
             CommandType::SkillResolveConflict => {
+                self.scan_cache.invalidate_skill();
                 self.execute_skill_resolve_conflict(*sp, cfg, machine_id).await
             }
             CommandType::SkillCheckUpdates => {
@@ -2006,13 +2104,27 @@ impl RemoteOpsHandler {
 
 impl ExternalCommandHandler for RemoteOpsHandler {
     fn handles(&self, cmd_type: CommandType) -> bool {
-        is_mcp_command(cmd_type) || is_skill_command(cmd_type)
+        is_mcp_command(cmd_type)
+            || is_skill_command(cmd_type)
+            || cmd_type == CommandType::FsListDirs
     }
 
     fn execute<'a>(&'a self, cmd: &'a MachineCommand) -> BoxFuture<'a, CommandResultRequest> {
         Box::pin(async move {
             let machine_id = self.read_cfg().machine_id;
-            if is_mcp_command(cmd.command_type) {
+            if cmd.command_type == CommandType::FsListDirs {
+                let raw_path = cmd.payload.fs_path.clone();
+                let show_hidden = cmd.payload.fs_show_hidden;
+                match tokio::task::spawn_blocking(move || {
+                    list_local_directories(raw_path.as_deref(), show_hidden)
+                })
+                .await
+                {
+                    Ok(Ok(val)) => ok_cmd_result(machine_id, serde_json::to_string(&val).ok()),
+                    Ok(Err(err)) => err_cmd_result(machine_id, err),
+                    Err(err) => err_cmd_result(machine_id, err.to_string()),
+                }
+            } else if is_mcp_command(cmd.command_type) {
                 self.execute_mcp_command(cmd, machine_id).await
             } else if is_skill_command(cmd.command_type) {
                 if !self.skills_enabled {
@@ -2059,6 +2171,105 @@ fn is_mcp_command(ct: CommandType) -> bool {
             | CommandType::McpDetectProxy
             | CommandType::McpTestProxy
     )
+}
+
+fn list_local_directories(
+    raw_path: Option<&str>,
+    show_hidden: bool,
+) -> Result<serde_json::Value, String> {
+    const MAX_ENTRIES: usize = 200;
+
+    let mut shortcuts = Vec::new();
+    let home = user_home_dir();
+    if let Some(ref h) = home {
+        shortcuts.push(serde_json::json!({
+            "label": "主目录",
+            "path": h.to_string_lossy(),
+        }));
+    }
+    #[cfg(windows)]
+    {
+        for letter in b'A'..=b'Z' {
+            let drive = format!("{}:\\", letter as char);
+            if Path::new(&drive).exists() {
+                shortcuts.push(serde_json::json!({
+                    "label": drive,
+                    "path": drive,
+                }));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        shortcuts.push(serde_json::json!({
+            "label": "/",
+            "path": "/",
+        }));
+    }
+
+    let trimmed = raw_path.unwrap_or("").trim();
+    let target: PathBuf = if trimmed.is_empty() {
+        home.clone().unwrap_or_else(|| {
+            if cfg!(windows) {
+                PathBuf::from("C:\\")
+            } else {
+                PathBuf::from("/")
+            }
+        })
+    } else {
+        expand_home_prefix(trimmed)
+    };
+
+    if !target.exists() {
+        return Err(format!("目录不存在: {}", target.to_string_lossy()));
+    }
+    if !target.is_dir() {
+        return Err(format!("目标不是目录: {}", target.to_string_lossy()));
+    }
+
+    let current_path = target.to_string_lossy().into_owned();
+    let parent_path = target
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty() && p != &current_path);
+
+    let rd = std::fs::read_dir(&target)
+        .map_err(|e| format!("无法读取目录 {}: {e}", target.to_string_lossy()))?;
+
+    let mut dirs: Vec<(String, String)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = ft.is_dir() || (ft.is_symlink() && entry.path().is_dir());
+        if !is_dir {
+            continue;
+        }
+        dirs.push((name, entry.path().to_string_lossy().into_owned()));
+    }
+
+    dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    let truncated = dirs.len() > MAX_ENTRIES;
+    if truncated {
+        dirs.truncate(MAX_ENTRIES);
+    }
+
+    let entries: Vec<serde_json::Value> = dirs
+        .into_iter()
+        .map(|(name, path)| serde_json::json!({ "name": name, "path": path }))
+        .collect();
+
+    Ok(serde_json::json!({
+        "current_path": current_path,
+        "parent_path": parent_path,
+        "shortcuts": shortcuts,
+        "entries": entries,
+        "truncated": truncated,
+    }))
 }
 
 fn is_skill_command(ct: CommandType) -> bool {
@@ -2295,8 +2506,9 @@ mod tests {
             CommandType::SkillCheckUpdates,
             CommandType::SkillListSnapshots,
             CommandType::SkillRestoreSnapshot,
+            CommandType::FsListDirs,
         ];
-        assert_eq!(handled.len(), 32);
+        assert_eq!(handled.len(), 33);
         for ct in handled {
             assert!(handler.handles(ct), "expected RemoteOpsHandler to handle {ct:?}");
         }

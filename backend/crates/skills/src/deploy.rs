@@ -338,6 +338,17 @@ pub fn inspect_target(
     ledger: &OwnershipLedger,
     ref_id: &str,
 ) -> Result<TargetInspection, SkillError> {
+    inspect_target_with_tree(target_path, central_skill_dir, ledger, ref_id, None)
+}
+
+/// 复用已计算的目录树哈希探测五态状态，避免扫描阶段重复遍历读盘。
+pub fn inspect_target_with_tree(
+    target_path: &Path,
+    central_skill_dir: &Path,
+    ledger: &OwnershipLedger,
+    ref_id: &str,
+    precomputed_tree_sha256: Option<&str>,
+) -> Result<TargetInspection, SkillError> {
     let parent_dir = target_path.parent().unwrap_or_else(|| Path::new("."));
     let slug = target_path
         .file_name()
@@ -366,6 +377,14 @@ pub fn inspect_target(
         Err(err) => return Err(SkillError::Io(err)),
     };
 
+    let resolve_tree = |path: &Path| -> Result<String, SkillError> {
+        if let Some(sha) = precomputed_tree_sha256.filter(|s| !s.is_empty()) {
+            Ok(sha.to_owned())
+        } else {
+            compute_tree_sha256(path).map(|h| h.tree_sha256)
+        }
+    };
+
     // 1. 符号链接判定
     if lmeta.file_type().is_symlink() {
         insp.is_symlink = true;
@@ -384,10 +403,10 @@ pub fn inspect_target(
         ) {
             insp.state = SkillTargetState::ManagedClean;
             insp.deploy_mode = Some(SkillDeployMode::Symlink);
-            match compute_tree_sha256(target_path) {
-                Ok(h) => {
-                    insp.current_tree_sha256 = Some(h.tree_sha256.clone());
-                    insp.deployed_tree_sha256 = Some(h.tree_sha256);
+            match resolve_tree(target_path) {
+                Ok(sha) => {
+                    insp.current_tree_sha256 = Some(sha.clone());
+                    insp.deployed_tree_sha256 = Some(sha);
                 }
                 Err(_) => {
                     insp.reason = Some("受管软链接指向的中央技能库目录已不存在".to_owned());
@@ -401,8 +420,8 @@ pub fn inspect_target(
         insp.reason = Some(format!(
             "目标位置存在指向中央库外部（{link_target}）的软链接，已暂停覆盖"
         ));
-        if let Ok(h) = compute_tree_sha256(target_path) {
-            insp.current_tree_sha256 = Some(h.tree_sha256);
+        if let Ok(sha) = resolve_tree(target_path) {
+            insp.current_tree_sha256 = Some(sha);
         }
         return Ok(insp);
     }
@@ -413,9 +432,9 @@ pub fn inspect_target(
             if same_canonical_path(&resolved, central_skill_dir) {
                 insp.state = SkillTargetState::ManagedClean;
                 insp.deploy_mode = Some(SkillDeployMode::Junction);
-                if let Ok(h) = compute_tree_sha256(&resolved) {
-                    insp.current_tree_sha256 = Some(h.tree_sha256.clone());
-                    insp.deployed_tree_sha256 = Some(h.tree_sha256);
+                if let Ok(sha) = resolve_tree(&resolved) {
+                    insp.current_tree_sha256 = Some(sha.clone());
+                    insp.deployed_tree_sha256 = Some(sha);
                 }
                 return Ok(insp);
             }
@@ -433,8 +452,8 @@ pub fn inspect_target(
                 insp.state = SkillTargetState::ManagedDirty;
                 insp.deploy_mode = Some(SkillDeployMode::Copy);
                 insp.reason = Some(format!("受管追踪清单损坏，无法校验本地改动: {err}"));
-                if let Ok(h) = compute_tree_sha256(target_path) {
-                    insp.current_tree_sha256 = Some(h.tree_sha256);
+                if let Ok(sha) = resolve_tree(target_path) {
+                    insp.current_tree_sha256 = Some(sha);
                 }
                 return Ok(insp);
             }
@@ -442,12 +461,12 @@ pub fn inspect_target(
                 insp.deploy_mode = Some(SkillDeployMode::Copy);
                 insp.deployed_tree_sha256 = Some(manifest.deployed_sha256.clone());
                 let slug_matches = manifest.skill_slug.is_empty() || manifest.skill_slug == slug;
-                match compute_tree_sha256(target_path) {
-                    Ok(h) => {
+                match resolve_tree(target_path) {
+                    Ok(sha) => {
                         let is_clean = !manifest.deployed_sha256.is_empty()
-                            && h.tree_sha256 == manifest.deployed_sha256
+                            && sha == manifest.deployed_sha256
                             && slug_matches;
-                        insp.current_tree_sha256 = Some(h.tree_sha256);
+                        insp.current_tree_sha256 = Some(sha);
                         insp.manifest = Some(manifest);
                         if is_clean {
                             insp.state = SkillTargetState::ManagedClean;
@@ -474,8 +493,8 @@ pub fn inspect_target(
                     "该目录原本已存在且不由轻芽纳管（缺少受管追踪清单），为防止误覆盖本地文件已暂停写入"
                         .to_owned(),
                 );
-                if let Ok(h) = compute_tree_sha256(target_path) {
-                    insp.current_tree_sha256 = Some(h.tree_sha256);
+                if let Ok(sha) = resolve_tree(target_path) {
+                    insp.current_tree_sha256 = Some(sha);
                 }
                 return Ok(insp);
             }

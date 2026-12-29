@@ -72,7 +72,7 @@ void main() {
 
     // 桌面主从双栏默认选中首个项目，切到「MCP管理」页签后点击「添加专属服务」
     expect(find.byType(WorkspaceMasterDetailShell), findsOneWidget);
-    await tester.tap(find.textContaining('MCP管理'));
+    await tester.tap(find.textContaining('关联 MCP'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('添加专属服务'));
     await tester.pumpAndSettle();
@@ -140,7 +140,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(WorkspaceMasterDetailShell), findsOneWidget);
-    await tester.tap(find.textContaining('MCP管理'));
+    await tester.tap(find.textContaining('关联 MCP'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('添加专属服务'));
     await tester.pumpAndSettle();

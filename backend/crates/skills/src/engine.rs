@@ -7,18 +7,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 use core_types::skill::{
-    is_valid_skill_slug, SkillApplyAction, SkillApplyActionKind, SkillAssignment, SkillClientEnv,
-    SkillClientStatus, SkillConfigSyncEnvelope, SkillConflict, SkillConflictAction,
-    SkillConflictKind, SkillDeployMode, SkillDeployedItem, SkillListSnapshotsResult,
-    SkillPreviewApplyResult, SkillReadFileResult, SkillRecord, SkillResolveConflictResult,
-    SkillRestoreSnapshotResult, SkillScanCandidate, SkillScanDuplicateGroup, SkillScanResult,
-    SkillScope, SkillSettings, SkillSnapshotKind, SkillSnapshotMeta, SkillTargetState,
-    SKILL_MAX_SNAPSHOTS_PER_MACHINE, SKILL_READ_FILE_MAX_BYTES,
+    is_valid_skill_slug, SkillApplyAction, SkillApplyActionKind, SkillAssignment,
+    SkillAuditSummary, SkillClientEnv, SkillClientStatus, SkillConfigSyncEnvelope, SkillConflict,
+    SkillConflictAction, SkillConflictKind, SkillDeployMode, SkillDeployedItem,
+    SkillListSnapshotsResult, SkillPreviewApplyResult, SkillReadFileResult, SkillRecord,
+    SkillResolveConflictResult, SkillRestoreSnapshotResult, SkillScanCandidate,
+    SkillScanDuplicateGroup, SkillScanResult, SkillScope, SkillSettings, SkillSnapshotKind,
+    SkillSnapshotMeta, SkillTargetState, SKILL_MAX_SNAPSHOTS_PER_MACHINE,
+    SKILL_READ_FILE_MAX_BYTES,
 };
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use sha2::{Digest, Sha256};
 
-use crate::audit::{audit_dir, enforce_high_risk_policy};
+use crate::audit::{audit_dir, audit_files, enforce_high_risk_policy, MAX_AUDIT_TEXT_BYTES};
 use crate::bundle::{pack_tar_gz_bytes, unpack_archive_bytes, BundleOptions};
 use crate::clients::discovery::{
     discover_targets, scan_skills_in_root, DiscoverOptions, SKILL_MARKDOWN_FILENAME,
@@ -41,12 +42,15 @@ use crate::clients::snapshots::{
     SnapshotRequest,
 };
 use crate::deploy::{
-    apply_deploy, apply_remove, canonical_target_key, inspect_target, plan_deploy, plan_remove,
-    replace_dir_atomically, resolve_conflict as execute_resolve_conflict, DeployRequest,
-    OwnershipLedger, RemoveRequest, ResolveConflictRequest,
+    apply_deploy, apply_remove, canonical_target_key, inspect_target_with_tree, plan_deploy,
+    plan_remove, replace_dir_atomically, resolve_conflict as execute_resolve_conflict,
+    DeployRequest, OwnershipLedger, RemoveRequest, ResolveConflictRequest,
 };
-use crate::frontmatter::{parse_skill_file, resolve_unpacked_skill_root};
-use crate::hash::{compute_tree_sha256, now_epoch_ms, sha256_hex, slugify_skill_name};
+use crate::frontmatter::{parse_skill_file, parse_skill_markdown, resolve_unpacked_skill_root};
+use crate::hash::{
+    compute_dir_stat_fingerprint, compute_tree_sha256, now_epoch_ms, scan_skill_dir_single_pass,
+    sha256_hex, slugify_skill_name,
+};
 use crate::market::bundle_options_from_settings;
 use crate::{SkillError, SkillProjectionEngine};
 
@@ -88,6 +92,19 @@ pub struct ConflictResolveHint {
     pub target_path: Option<String>,
 }
 
+/// 单技能目录的进程内增量分析缓存（按元数据指纹失效，避免未改动技能重复读盘/哈希/审计）。
+#[derive(Debug, Clone)]
+struct CachedSkillAnalysis {
+    stat_fp: String,
+    tree_sha256: String,
+    file_count: usize,
+    total_bytes: i64,
+    audit: SkillAuditSummary,
+    name: Option<String>,
+    description: Option<String>,
+    warnings: Vec<String>,
+}
+
 /// 本机 30 代理多环境技能投影引擎（实现 `SkillProjectionEngine` 契约）。
 pub struct LocalSkillProjectionEngine {
     machine_id: String,
@@ -99,6 +116,7 @@ pub struct LocalSkillProjectionEngine {
     envelope: RwLock<SkillConfigSyncEnvelope>,
     last_conflicts: RwLock<Vec<SkillConflict>>,
     project_write_allowlist: RwLock<HashSet<String>>,
+    scan_cache: Mutex<HashMap<PathBuf, CachedSkillAnalysis>>,
     op_mu: Mutex<()>,
 }
 
@@ -136,6 +154,7 @@ impl LocalSkillProjectionEngine {
             envelope: RwLock::new(default_env),
             last_conflicts: RwLock::new(Vec::new()),
             project_write_allowlist: RwLock::new(HashSet::new()),
+            scan_cache: Mutex::new(HashMap::new()),
             op_mu: Mutex::new(()),
         }
     }
@@ -412,115 +431,7 @@ impl LocalSkillProjectionEngine {
             }
         }
 
-        let mut clients_out = Vec::new();
-        let mut candidates = Vec::new();
-        let mut conflicts = Vec::new();
-        let mut seen_cand: HashSet<String> = HashSet::new();
         let store_dir_str = self.store_dir.to_string_lossy().into_owned();
-
-        let mut scan_target_cands = |tgt: &SkillTargetRoot,
-                                     cs: &mut SkillClientStatus,
-                                     client_id_override: Option<&str>| {
-            if opts.skip_candidates {
-                return;
-            }
-            let Ok(discovered) = scan_skills_in_root(tgt, &store_dir_str) else {
-                return;
-            };
-            let cid = client_id_override.unwrap_or(&tgt.client_id);
-            let tk = if client_id_override == Some("universal") {
-                "universal".to_owned()
-            } else {
-                skill_target_key(tgt)
-            };
-            let ref_id = if client_id_override == Some("universal") {
-                "universal".to_owned()
-            } else {
-                skill_target_ref_id(tgt)
-            };
-
-            for d in discovered {
-                let dedupe_key = format!("{cid}\0{tk}\0{}", d.path);
-                if !seen_cand.insert(dedupe_key) {
-                    continue;
-                }
-                let slug = skill_slug_from_discovered_name(&d.name);
-                let central_dir = self.store_dir.join(&slug);
-                let insp = inspect_target(Path::new(&d.path), &central_dir, &ledger, &ref_id).ok();
-                let state = insp.as_ref().map_or_else(
-                    || {
-                        if d.managed {
-                            SkillTargetState::ManagedClean
-                        } else {
-                            SkillTargetState::UnmanagedExternal
-                        }
-                    },
-                    |i| i.state,
-                );
-
-                let mut name = Some(slug.clone());
-                let mut description = None;
-                let mut warnings = Vec::new();
-                if let Ok(parsed) = parse_skill_file(Path::new(&d.skill_md_path)) {
-                    if !parsed.frontmatter.name.trim().is_empty() {
-                        name = Some(parsed.frontmatter.name.clone());
-                    }
-                    if !parsed.frontmatter.description.is_empty() {
-                        description = Some(parsed.frontmatter.description.clone());
-                    }
-                    warnings.extend(parsed.warnings);
-                }
-
-                let (tree_hash, file_count, total_bytes) =
-                    match compute_tree_sha256(Path::new(&d.path)) {
-                        Ok(h) => (Some(h.tree_sha256), h.file_count, h.total_bytes),
-                        Err(_) => (None, 0, 0),
-                    };
-                let audit_sum = audit_dir(Path::new(&d.path)).unwrap_or_default();
-
-                let cand_id = make_stable_candidate_id(cid, &tk, &d.path);
-                candidates.push(SkillScanCandidate {
-                    id: cand_id.clone(),
-                    slug: slug.clone(),
-                    name,
-                    description,
-                    client_id: cid.to_owned(),
-                    target_key: (!tk.is_empty()).then_some(tk.clone()),
-                    environment: tgt.origin,
-                    source_path: d.path.clone(),
-                    canonical_path: Some(d.canonical_path),
-                    state,
-                    tree_sha256: tree_hash.clone(),
-                    file_count,
-                    total_bytes,
-                    read_only: d.read_only,
-                    project_id: tgt.project_id.clone(),
-                    already_in_hub: hub_slugs.contains(&slug),
-                    audit: audit_sum,
-                    warnings,
-                });
-
-                if state == SkillTargetState::ManagedDirty {
-                    cs.conflict_count += 1;
-                    conflicts.push(SkillConflict {
-                        id: cand_id,
-                        skill_id: None,
-                        skill_slug: slug,
-                        machine_id: Some(self.machine_id.clone()),
-                        client_id: cid.to_owned(),
-                        target_key: (!tk.is_empty()).then_some(tk.clone()),
-                        target_path: d.path,
-                        kind: SkillConflictKind::ManagedDirty,
-                        state,
-                        expected_tree_sha256: None,
-                        deployed_tree_sha256: insp.and_then(|i| i.deployed_tree_sha256),
-                        local_tree_sha256: tree_hash,
-                        message: Some("检测到受管副本在本地被修改".to_owned()),
-                        detected_at_ms: now_epoch_ms(),
-                    });
-                }
-            }
-        };
 
         let universal_target = if filter_project.is_none() {
             report
@@ -536,9 +447,12 @@ impl LocalSkillProjectionEngine {
             None
         };
 
+        let mut target_jobs: Vec<(SkillTargetRoot, bool)> = Vec::new();
         for tgt in &report.all_targets {
             if let Some(ref want_pid) = filter_project {
-                if tgt.scope != TargetScope::Project || tgt.project_id.as_deref() != Some(want_pid.as_str()) {
+                if tgt.scope != TargetScope::Project
+                    || tgt.project_id.as_deref() != Some(want_pid.as_str())
+                {
                     continue;
                 }
             }
@@ -560,24 +474,109 @@ impl LocalSkillProjectionEngine {
             if !tgt.primary && !tgt.installed && !tgt.exists {
                 continue;
             }
-            let mut cs = self.inspect_client_target_status(&client_env, tgt, &envelope, &ledger, 0);
-            cs.managed = is_managed;
-            cs.universal = tgt.universal;
-            cs.shared_with_clients =
-                filter_peer_clients(&cs.shared_with_clients, &tgt.client_id, &relevant_peers);
-            scan_target_cands(tgt, &mut cs, None);
+            target_jobs.push((tgt.clone(), is_managed));
+        }
+
+        // 并行单次扫描所有目标目录：每个目录只枚举一次、每个技能只读盘分析一次。
+        let scanned_targets: Vec<(SkillClientStatus, Vec<SkillScanCandidate>, Vec<SkillConflict>)> =
+            if target_jobs.len() >= 2 {
+                let worker_count = target_jobs.len().clamp(1, 8);
+                let chunk_size = target_jobs.len().div_ceil(worker_count).max(1);
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = target_jobs
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            let client_env_ref = &client_env;
+                            let envelope_ref = &envelope;
+                            let ledger_ref = &ledger;
+                            let peers_ref = &relevant_peers;
+                            let hub_ref = &hub_slugs;
+                            let store_ref = store_dir_str.as_str();
+                            scope.spawn(move || {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for (tgt, is_managed) in chunk {
+                                    out.push(self.scan_single_target_once(
+                                        client_env_ref,
+                                        tgt,
+                                        *is_managed,
+                                        None,
+                                        envelope_ref,
+                                        ledger_ref,
+                                        peers_ref,
+                                        hub_ref,
+                                        store_ref,
+                                        opts.skip_candidates,
+                                    ));
+                                }
+                                out
+                            })
+                        })
+                        .collect();
+                    let mut all = Vec::with_capacity(target_jobs.len());
+                    for h in handles {
+                        if let Ok(batch) = h.join() {
+                            all.extend(batch);
+                        }
+                    }
+                    all
+                })
+            } else {
+                let mut all = Vec::with_capacity(target_jobs.len());
+                for (tgt, is_managed) in &target_jobs {
+                    all.push(self.scan_single_target_once(
+                        &client_env,
+                        tgt,
+                        *is_managed,
+                        None,
+                        &envelope,
+                        &ledger,
+                        &relevant_peers,
+                        &hub_slugs,
+                        &store_dir_str,
+                        opts.skip_candidates,
+                    ));
+                }
+                all
+            };
+
+        let mut clients_out = Vec::with_capacity(scanned_targets.len());
+        let mut candidates = Vec::new();
+        let mut conflicts = Vec::new();
+        let mut seen_cand: HashSet<String> = HashSet::new();
+        for (cs, target_cands, target_conflicts) in scanned_targets {
             clients_out.push(cs);
+            for cand in target_cands {
+                let dedupe_key = format!(
+                    "{}\0{}\0{}",
+                    cand.client_id,
+                    cand.target_key.as_deref().unwrap_or(""),
+                    cand.source_path
+                );
+                if seen_cand.insert(dedupe_key) {
+                    candidates.push(cand);
+                }
+            }
+            conflicts.extend(target_conflicts);
         }
 
         let universal_dir = universal_target.and_then(|ut| {
             if !(ut.exists || envelope.settings.sync_universal_global_dir) {
                 return None;
             }
-            let mut u_tgt = ut.clone();
-            u_tgt.client_id = "universal".to_owned();
-            u_tgt.display_name = "通用共享技能目录".to_owned();
-            let mut u_cs =
-                self.inspect_client_target_status(&client_env, &u_tgt, &envelope, &ledger, 0);
+            let skip_u_cands = opts.skip_candidates
+                || !(envelope.settings.sync_universal_global_dir && ut.exists);
+            let (mut u_cs, u_cands, u_conflicts) = self.scan_single_target_once(
+                &client_env,
+                &ut,
+                envelope.settings.sync_universal_global_dir,
+                Some("universal"),
+                &envelope,
+                &ledger,
+                &relevant_peers,
+                &hub_slugs,
+                &store_dir_str,
+                skip_u_cands,
+            );
             u_cs.client_id = "universal".to_owned();
             u_cs.display_name = Some("通用共享技能目录".to_owned());
             u_cs.target_key = Some("universal".to_owned());
@@ -589,9 +588,18 @@ impl LocalSkillProjectionEngine {
             all_peers.extend(ut.shared_with_clients.clone());
             u_cs.shared_with_clients =
                 filter_peer_clients(&all_peers, "universal", &relevant_peers);
-            if envelope.settings.sync_universal_global_dir && ut.exists {
-                scan_target_cands(&ut, &mut u_cs, Some("universal"));
+            for cand in u_cands {
+                let dedupe_key = format!(
+                    "{}\0{}\0{}",
+                    cand.client_id,
+                    cand.target_key.as_deref().unwrap_or(""),
+                    cand.source_path
+                );
+                if seen_cand.insert(dedupe_key) {
+                    candidates.push(cand);
+                }
             }
+            conflicts.extend(u_conflicts);
             Some(u_cs)
         });
 
@@ -1091,41 +1099,133 @@ impl LocalSkillProjectionEngine {
         Ok(res.applied)
     }
 
-    fn inspect_client_target_status(
+    /// 读取并复用按元数据指纹缓存的技能分析结果；未命中时单次遍历读盘完成哈希、解析与安全审计。
+    fn analyze_skill_cached(
+        &self,
+        skill_dir: &Path,
+        skill_md_path: &Path,
+        slug: &str,
+        need_audit_and_md: bool,
+    ) -> Option<CachedSkillAnalysis> {
+        let (real_root, stat_fp) = compute_dir_stat_fingerprint(skill_dir).ok()?;
+        if let Ok(guard) = self.scan_cache.lock() {
+            if let Some(hit) = guard.get(&real_root) {
+                if hit.stat_fp == stat_fp && (!need_audit_and_md || hit.name.is_some()) {
+                    return Some(hit.clone());
+                }
+            }
+        }
+
+        let pass = scan_skill_dir_single_pass(&real_root, MAX_AUDIT_TEXT_BYTES).ok()?;
+        let audit = if need_audit_and_md {
+            audit_files(&pass.audit_files)
+        } else {
+            SkillAuditSummary::default()
+        };
+
+        let mut name = None;
+        let mut description = None;
+        let mut warnings = Vec::new();
+        if need_audit_and_md {
+            let mut parsed_opt = None;
+            if let Ok(rel) = skill_md_path.strip_prefix(&real_root) {
+                let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                if let Some(bytes) = pass.audit_files.get(&rel_slash) {
+                    parsed_opt = parse_skill_markdown(bytes).ok();
+                }
+            }
+            if parsed_opt.is_none() {
+                if let Some(bytes) = pass.audit_files.get(SKILL_MARKDOWN_FILENAME) {
+                    parsed_opt = parse_skill_markdown(bytes).ok();
+                }
+            }
+            let parsed = parsed_opt.or_else(|| parse_skill_file(skill_md_path).ok());
+            let mut resolved_name = slug.to_owned();
+            if let Some(p) = parsed {
+                if !p.frontmatter.name.trim().is_empty() {
+                    resolved_name = p.frontmatter.name;
+                }
+                if !p.frontmatter.description.is_empty() {
+                    description = Some(p.frontmatter.description);
+                }
+                warnings.extend(p.warnings);
+            }
+            name = Some(resolved_name);
+        }
+
+        let entry = CachedSkillAnalysis {
+            stat_fp: pass.stat_fp,
+            tree_sha256: pass.tree.tree_sha256,
+            file_count: pass.tree.file_count,
+            total_bytes: pass.tree.total_bytes,
+            audit,
+            name,
+            description,
+            warnings,
+        };
+        if let Ok(mut guard) = self.scan_cache.lock() {
+            guard.insert(real_root, entry.clone());
+        }
+        Some(entry)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "单次遍历目标目录同时生成客户端状态、候选与冲突列表"
+    )]
+    fn scan_single_target_once(
         &self,
         client_env: &SkillEnv,
         tgt: &SkillTargetRoot,
+        is_managed: bool,
+        client_id_override: Option<&str>,
         envelope: &SkillConfigSyncEnvelope,
         ledger: &OwnershipLedger,
-        conflict_count: usize,
-    ) -> SkillClientStatus {
-        let spec = lookup_spec(client_env, &tgt.client_id);
-        let tk = skill_target_key(tgt);
-        let ref_id = skill_target_ref_id(tgt);
+        relevant_peers: &HashSet<String>,
+        hub_slugs: &HashSet<String>,
+        store_dir_str: &str,
+        skip_candidates: bool,
+    ) -> (SkillClientStatus, Vec<SkillScanCandidate>, Vec<SkillConflict>) {
+        let cid = client_id_override.unwrap_or(&tgt.client_id);
+        let tk = if client_id_override == Some("universal") {
+            "universal".to_owned()
+        } else {
+            skill_target_key(tgt)
+        };
+        let ref_id = if client_id_override == Some("universal") {
+            "universal".to_owned()
+        } else {
+            skill_target_ref_id(tgt)
+        };
+        let spec = lookup_spec(client_env, cid);
 
         let mut eff_mode = tgt.effective_mode;
-        if let (Some(ref sp), Some(&ov)) = (&spec, envelope.settings.agent_deploy_modes.get(&tgt.client_id)) {
+        if let (Some(ref sp), Some(&ov)) = (&spec, envelope.settings.agent_deploy_modes.get(cid)) {
             eff_mode = effective_deploy_mode(sp, tgt.scope, tgt.cross_boundary, Some(ov));
         }
 
         let mut cs = SkillClientStatus {
             client_id: tgt.client_id.clone(),
             display_name: Some(tgt.display_name.clone()),
-            target_key: (!tk.is_empty()).then_some(tk),
+            target_key: (!tk.is_empty()).then_some(tk.clone()),
             environment: tgt.origin,
             account_label: target_account_label(tgt),
             installed: tgt.installed,
-            managed: false,
+            managed: is_managed,
             universal: tgt.universal,
             cross_boundary: tgt.cross_boundary,
             skills_dir: tgt.path.clone(),
             canonical_dir: Some(tgt.canonical_path.clone()),
-            shared_with_clients: tgt.shared_with_clients.clone(),
+            shared_with_clients: filter_peer_clients(
+                &tgt.shared_with_clients,
+                &tgt.client_id,
+                relevant_peers,
+            ),
             default_deploy_mode: spec.as_ref().map(|s| s.default_deploy_mode),
             effective_deploy_mode: Some(eff_mode),
             managed_count: 0,
             unmanaged_count: 0,
-            conflict_count,
+            conflict_count: 0,
             reload_hint: spec
                 .as_ref()
                 .map(|s| s.reload_hint.clone())
@@ -1138,16 +1238,33 @@ impl LocalSkillProjectionEngine {
             deployed_skills: Vec::new(),
         };
 
-        let Ok(discovered) = scan_skills_in_root(tgt, &self.store_dir.to_string_lossy()) else {
-            return cs;
+        let mut cands = Vec::new();
+        let mut conflicts = Vec::new();
+
+        let Ok(discovered) = scan_skills_in_root(tgt, store_dir_str) else {
+            return (cs, cands, conflicts);
         };
 
         for d in discovered {
             let slug = skill_slug_from_discovered_name(&d.name);
             let central_dir = self.store_dir.join(&slug);
-            let insp = inspect_target(Path::new(&d.path), &central_dir, ledger, &ref_id).ok();
+            let analysis = self.analyze_skill_cached(
+                Path::new(&d.path),
+                Path::new(&d.skill_md_path),
+                &slug,
+                !skip_candidates,
+            );
+            let precomputed_tree = analysis.as_ref().map(|a| a.tree_sha256.as_str());
+            let insp = inspect_target_with_tree(
+                Path::new(&d.path),
+                &central_dir,
+                ledger,
+                &ref_id,
+                precomputed_tree,
+            )
+            .ok();
 
-            let (state, deploy_mode, tree_hash, skill_id) = match insp {
+            let (state, deploy_mode, tree_hash, skill_id) = match insp.as_ref() {
                 Some(i) => {
                     let sid = i
                         .manifest
@@ -1160,7 +1277,7 @@ impl LocalSkillProjectionEngine {
                                 .map(|m| m.skill_id.clone())
                                 .filter(|s| !s.is_empty())
                         });
-                    (i.state, i.deploy_mode, i.current_tree_sha256, sid)
+                    (i.state, i.deploy_mode, i.current_tree_sha256.clone(), sid)
                 }
                 None if d.managed => {
                     let dm = if d.is_symlink {
@@ -1173,14 +1290,14 @@ impl LocalSkillProjectionEngine {
                     (
                         SkillTargetState::ManagedClean,
                         Some(dm),
-                        None,
+                        precomputed_tree.map(str::to_owned),
                         d.manifest.as_ref().map(|m| m.skill_id.clone()),
                     )
                 }
                 None => (
                     SkillTargetState::UnmanagedExternal,
                     Some(SkillDeployMode::External),
-                    None,
+                    precomputed_tree.map(str::to_owned),
                     None,
                 ),
             };
@@ -1198,17 +1315,84 @@ impl LocalSkillProjectionEngine {
 
             cs.deployed_skills.push(SkillDeployedItem {
                 skill_id,
-                slug: d.name,
+                slug: d.name.clone(),
                 name: None,
-                path: d.path,
+                path: d.path.clone(),
                 state,
                 deploy_mode,
-                tree_sha256: tree_hash,
+                tree_sha256: tree_hash.clone(),
                 read_only: d.read_only,
                 updated_at_ms: None,
             });
+
+            if skip_candidates {
+                continue;
+            }
+
+            let cand_tree = tree_hash.or_else(|| precomputed_tree.map(str::to_owned));
+            let (name, description, warnings, file_count, total_bytes, audit_sum) =
+                match analysis {
+                    Some(a) => (
+                        a.name.or_else(|| Some(slug.clone())),
+                        a.description,
+                        a.warnings,
+                        a.file_count,
+                        a.total_bytes,
+                        a.audit,
+                    ),
+                    None => (
+                        Some(slug.clone()),
+                        None,
+                        Vec::new(),
+                        0,
+                        0,
+                        SkillAuditSummary::default(),
+                    ),
+                };
+
+            let cand_id = make_stable_candidate_id(cid, &tk, &d.path);
+            cands.push(SkillScanCandidate {
+                id: cand_id.clone(),
+                slug: slug.clone(),
+                name,
+                description,
+                client_id: cid.to_owned(),
+                target_key: (!tk.is_empty()).then_some(tk.clone()),
+                environment: tgt.origin,
+                source_path: d.path.clone(),
+                canonical_path: Some(d.canonical_path),
+                state,
+                tree_sha256: cand_tree.clone(),
+                file_count,
+                total_bytes,
+                read_only: d.read_only,
+                project_id: tgt.project_id.clone(),
+                already_in_hub: hub_slugs.contains(&slug),
+                audit: audit_sum,
+                warnings,
+            });
+
+            if state == SkillTargetState::ManagedDirty {
+                cs.conflict_count += 1;
+                conflicts.push(SkillConflict {
+                    id: cand_id,
+                    skill_id: None,
+                    skill_slug: slug,
+                    machine_id: Some(self.machine_id.clone()),
+                    client_id: cid.to_owned(),
+                    target_key: (!tk.is_empty()).then_some(tk.clone()),
+                    target_path: d.path,
+                    kind: SkillConflictKind::ManagedDirty,
+                    state,
+                    expected_tree_sha256: None,
+                    deployed_tree_sha256: insp.and_then(|i| i.deployed_tree_sha256),
+                    local_tree_sha256: cand_tree,
+                    message: Some("检测到受管副本在本地被修改".to_owned()),
+                    detected_at_ms: now_epoch_ms(),
+                });
+            }
         }
-        cs
+        (cs, cands, conflicts)
     }
 }
 

@@ -1337,7 +1337,7 @@ impl MonitorRunner {
             CommandStage::Downloading,
             Some(String::from("正在准备下载新版本")),
             0,
-            Some(120),
+            Some(180),
             None,
         )
         .await;
@@ -1372,6 +1372,7 @@ impl MonitorRunner {
 
                 let mut cur_url = resolved_url.clone();
                 let mut completed_from_server = false;
+                let mut tried_redirect_fallback = false;
 
                 for _hop in 0..5 {
                     let mut req = no_redir_client
@@ -1382,9 +1383,44 @@ impl MonitorRunner {
                             .header(AUTHORIZATION, format!("Bearer {api_key}"))
                             .header(HEADER_AUTH_KEY, api_key.as_str());
                     }
-                    let resp = match req.send().await {
+                    // 等待服务端拉取或转发安装包期间每 25s 续期一次租约，防止下载阶段误判超时。
+                    let mut send_fut = std::pin::pin!(req.send());
+                    let mut keepalive = tokio::time::interval(Duration::from_secs(25));
+                    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let _ = keepalive.tick().await;
+                    let resp_res = loop {
+                        tokio::select! {
+                            res = &mut send_fut => break res,
+                            _ = keepalive.tick() => {
+                                self.report_progress_best_effort(
+                                    &cmd.id,
+                                    CommandStage::Downloading,
+                                    Some(String::from("正在等待服务端准备安装包")),
+                                    2,
+                                    Some(180),
+                                    None,
+                                )
+                                .await;
+                            }
+                        }
+                    };
+                    let resp = match resp_res {
                         Ok(r) => r,
                         Err(err) => {
+                            if !tried_redirect_fallback && cur_url.contains("proxy=1") {
+                                tried_redirect_fallback = true;
+                                cur_url = cur_url.replace("proxy=1", "proxy=0");
+                                self.report_progress_best_effort(
+                                    &cmd.id,
+                                    CommandStage::Downloading,
+                                    Some(String::from("服务端代理下载超时，切换直连/加速源")),
+                                    3,
+                                    Some(180),
+                                    None,
+                                )
+                                .await;
+                                continue;
+                            }
                             return err_cmd_result(
                                 machine_id,
                                 format!("从服务端下载新版本失败: {err}"),
@@ -1467,6 +1503,23 @@ impl MonitorRunner {
                     }
 
                     if !status.is_success() {
+                        if !tried_redirect_fallback
+                            && cur_url.contains("proxy=1")
+                            && status.is_server_error()
+                        {
+                            tried_redirect_fallback = true;
+                            cur_url = cur_url.replace("proxy=1", "proxy=0");
+                            self.report_progress_best_effort(
+                                &cmd.id,
+                                CommandStage::Downloading,
+                                Some(String::from("服务端代理下载异常，切换直连/加速源")),
+                                3,
+                                Some(180),
+                                None,
+                            )
+                            .await;
+                            continue;
+                        }
                         let body = resp.text().await.unwrap_or_default();
                         return err_cmd_result(
                             machine_id,
@@ -1527,7 +1580,7 @@ impl MonitorRunner {
                     CommandStage::Downloading,
                     Some(format!("正在通过 {label} 下载新版本")),
                     5,
-                    Some(120),
+                    Some(180),
                     None,
                 )
                 .await;
@@ -1737,7 +1790,7 @@ impl MonitorRunner {
                     CommandStage::Downloading,
                     Some(msg),
                     pct,
-                    Some(120),
+                    Some(180),
                     None,
                 )
                 .await;

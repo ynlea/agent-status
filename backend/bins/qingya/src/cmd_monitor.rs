@@ -138,6 +138,7 @@ struct WiredDaemon {
     runner: Arc<MonitorRunner>,
     mcp_runtime: Option<Arc<McpGatewayRuntime>>,
     aux_handle: Option<tokio::task::JoinHandle<()>>,
+    prescan_handle: Option<tokio::task::JoinHandle<()>>,
     otel_handle: Option<tokio::task::JoinHandle<()>>,
     ws_handle: tokio::task::JoinHandle<()>,
 }
@@ -261,6 +262,38 @@ async fn build_and_start_wired_daemon(
         }) as PreRestartHook
     });
 
+    let prescan_handle = (mcp_runtime.is_some() || skills_enabled).then(|| {
+        let handler = Arc::clone(&remote_handler);
+        let mut rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            // 错峰 3 秒再预扫，确保启动基线与健康上报零争用；之后每 10 分钟增量刷新缓存。
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_secs(3)) => {}
+            }
+            handler.prescan_once().await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(600));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let _ = ticker.tick().await;
+            loop {
+                tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        handler.prescan_once().await;
+                    }
+                }
+            }
+        })
+    });
+
     let runner = Arc::new(MonitorRunner::new_with_hooks(
         Arc::clone(&shared_cfg),
         exe_path,
@@ -328,6 +361,7 @@ async fn build_and_start_wired_daemon(
         runner,
         mcp_runtime,
         aux_handle,
+        prescan_handle,
         otel_handle,
         ws_handle,
     })
@@ -529,6 +563,9 @@ pub async fn run_monitor(args: MonitorArgs) -> anyhow::Result<ExitCode> {
     if let Some(otel_handle) = wired.otel_handle {
         otel_handle.abort();
     }
+    if let Some(prescan_handle) = wired.prescan_handle {
+        prescan_handle.abort();
+    }
     if let Some(aux_handle) = wired.aux_handle {
         if let Err(err) = aux_handle.await {
             tracing::debug!(error = %err, "辅助同步协程回收异常");
@@ -645,6 +682,9 @@ pub async fn run_local(args: LocalArgs) -> anyhow::Result<ExitCode> {
     wired.ws_handle.abort();
     if let Some(otel_handle) = wired.otel_handle {
         otel_handle.abort();
+    }
+    if let Some(prescan_handle) = wired.prescan_handle {
+        prescan_handle.abort();
     }
     if let Some(aux_handle) = wired.aux_handle {
         if let Err(err) = aux_handle.await {

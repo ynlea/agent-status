@@ -50,6 +50,55 @@ class QuotaHeaderIconButton extends ConsumerWidget {
   }
 }
 
+/// 桌面端顶栏「订阅额度」胶囊入口（存在低额度或登录过期时亮起提示圆点）。
+class QuotaHeaderPillButton extends ConsumerWidget {
+  const QuotaHeaderPillButton({
+    super.key,
+    required this.onTap,
+  });
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.qingya;
+    final hiddenQuotaAgents = ref.watch(
+      settingsProvider.select((s) => s.quotaHiddenAgents),
+    );
+    final hasAlert = ref.watch(
+      quotaRepositoryProvider.select(
+        (q) => q.lowOrExpired(hiddenAgents: hiddenQuotaAgents).isNotEmpty,
+      ),
+    );
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        QingyaHeaderActionPill(
+          label: '订阅额度',
+          icon: Icons.donut_large_outlined,
+          onTap: onTap,
+        ),
+        if (hasAlert)
+          Positioned(
+            right: -1,
+            top: -1,
+            child: IgnorePointer(
+              child: Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  color: c.confirm,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: c.card, width: 1.2),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 /// 打开单个代理订阅额度的明细弹层（支持远程触发即时刷新）。
 Future<void> showQuotaDetailSheet({
   required BuildContext context,
@@ -511,6 +560,9 @@ class _AgentQuotaTileState extends State<AgentQuotaTile> {
                             _QuotaBucketBar(
                               bucket: shownBuckets[i],
                               now: widget.now,
+                              muted: snap.isRateLimited ||
+                                  snap.status == 'error' ||
+                                  snap.status == 'stale',
                             ),
                           ],
                         ],
@@ -562,16 +614,20 @@ class _QuotaBucketBar extends StatelessWidget {
   const _QuotaBucketBar({
     required this.bucket,
     required this.now,
+    this.muted = false,
   });
 
   final QuotaBucket bucket;
   final DateTime now;
+  final bool muted;
 
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
     final rem = bucket.effectiveRemainingPct;
-    final barColor = rem != null ? _quotaBarColor(c, rem) : c.textTertiary;
+    final barColor = rem != null
+        ? (muted ? c.textTertiary : _quotaBarColor(c, rem))
+        : c.textTertiary;
     final expectedFrac = bucket.expectedRemainingFraction(now);
     final countdown = formatQuotaCountdown(
       bucket.resetsAt,
@@ -583,7 +639,7 @@ class _QuotaBucketBar extends StatelessWidget {
         : bucket.windowTagZh;
 
     return Opacity(
-      opacity: bucket.idle ? 0.58 : 1.0,
+      opacity: bucket.idle ? 0.58 : (muted ? 0.78 : 1.0),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [

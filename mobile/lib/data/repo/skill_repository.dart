@@ -1540,6 +1540,66 @@ class SkillRepository extends StateNotifier<SkillState> {
     );
   }
 
+  /// 移除某台设备上的单机技能分配覆写，恢复继承全局通配规则。
+  Future<bool> clearMachineAssignmentOverride({
+    required String skillId,
+    required String machineId,
+    required String clientId,
+  }) async {
+    final mid = machineId.trim();
+    final cid = clientId.trim().toLowerCase();
+    if (mid.isEmpty || mid == '*' || cid.isEmpty) return false;
+    final cfg = state.config ?? const SkillConfigSnapshot();
+    SkillAssignment? target;
+    for (final a in cfg.assignments) {
+      if (a.skillId == skillId &&
+          normalizeSkillAssignmentScope(a.scope) == kSkillScopeGlobal &&
+          a.machineId.trim() == mid &&
+          a.clientId.trim().toLowerCase() == cid) {
+        target = a;
+        break;
+      }
+    }
+    if (target == null) return true;
+    final previous = target;
+    // 先乐观移除本地单机覆写
+    state = state.copyWith(
+      config: cfg.copyWith(
+        assignments: [
+          for (final a in cfg.assignments)
+            if (!_matchesSkillAssignment(a, previous)) a,
+        ],
+      ),
+      clearError: true,
+    );
+    if (_conn.demoMode) return true;
+    final client = _client();
+    if (client == null) return false;
+    try {
+      final resp = await client.deleteSkillAssignment(previous);
+      if (mounted) {
+        final cur = state.config ?? const SkillConfigSnapshot();
+        state = state.copyWith(
+          config: cur.copyWith(
+            version: resp.version > 0 ? resp.version : cur.version + 1,
+          ),
+        );
+      }
+      return true;
+    } catch (e) {
+      if (mounted) {
+        final cur = state.config ?? const SkillConfigSnapshot();
+        state = state.copyWith(
+          config: cur.copyWith(
+            assignments: [...cur.assignments, previous],
+          ),
+        );
+      }
+      _reportOptimisticError('恢复全局技能分配', e);
+      return false;
+    }
+  }
+
   /// 批量写入或更新多条技能分配规则（单帧乐观生效 + 终态合并，失败精确回滚本次批次）。
   Future<bool> batchUpsertAssignments(
     List<SkillAssignment> items, {
@@ -1877,7 +1937,10 @@ class SkillRepository extends StateNotifier<SkillState> {
   }
 
   /// 扫描设备上真实已安装的编码代理（供「添加代理」抽屉选择接管）。
-  Future<SkillScanResult?> probeInstalledAgents(String machineId) async {
+  Future<SkillScanResult?> probeInstalledAgents(
+    String machineId, {
+    bool force = false,
+  }) async {
     if (_conn.demoMode) {
       final probe = _buildDemoProbe(machineId, state.settings);
       final next = Map<String, SkillScanResult>.from(state.probedAgents)
@@ -1893,6 +1956,7 @@ class SkillRepository extends StateNotifier<SkillState> {
         machineId,
         includeUnmanaged: true,
         skipCandidates: true,
+        force: force,
       );
       if (!mounted) return null;
       final next = Map<String, SkillScanResult>.from(state.probedAgents)
@@ -1911,6 +1975,7 @@ class SkillRepository extends StateNotifier<SkillState> {
     String machineId, {
     bool includeUnmanaged = false,
     String projectId = '',
+    bool force = false,
   }) async {
     final pid = projectId.trim();
     if (_conn.demoMode) {
@@ -1946,6 +2011,7 @@ class SkillRepository extends StateNotifier<SkillState> {
         machineId,
         projectId: pid,
         includeUnmanaged: includeUnmanaged,
+        force: force,
       );
       if (!mounted) return null;
       if (pid.isEmpty) {

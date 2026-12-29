@@ -567,11 +567,15 @@ extension McpRestApi on RestClient {
   Future<MCPClientScanResult> mcpScanClients(
     String machineId, {
     bool includeCandidates = true,
+    bool force = false,
   }) async {
     final map = await _runMcpCommandJson(
       machineId: machineId,
       type: 'mcp_scan_clients',
-      payload: MCPCommandPayload(includeCandidates: includeCandidates),
+      payload: MCPCommandPayload(
+        includeCandidates: includeCandidates,
+        force: force,
+      ),
       timeout: const Duration(seconds: 60),
     );
     return MCPClientScanResult.fromJson(map);

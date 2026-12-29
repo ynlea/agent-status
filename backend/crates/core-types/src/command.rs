@@ -55,6 +55,7 @@ pub enum CommandType {
     SkillCheckUpdates,
     SkillListSnapshots,
     SkillRestoreSnapshot,
+    FsListDirs,
 }
 
 /// 远程命令执行状态枚举。
@@ -153,6 +154,10 @@ pub struct CommandPayload {
     pub mcp: Option<Box<McpCommandPayload>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<Box<SkillCommandPayload>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_path: Option<String>,
+    #[serde(default)]
+    pub fs_show_hidden: bool,
 }
 
 /// 单台设备的远程运维命令记录。

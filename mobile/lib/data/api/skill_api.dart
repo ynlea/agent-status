@@ -416,6 +416,7 @@ extension SkillRestApi on RestClient {
     bool includeOrca = true,
     bool includeUnmanaged = false,
     bool skipCandidates = false,
+    bool force = false,
   }) async {
     final map = await _runSkillCommandJson(
       machineId: machineId,
@@ -427,6 +428,7 @@ extension SkillRestApi on RestClient {
         includeOrca: includeOrca,
         includeUnmanaged: includeUnmanaged,
         skipCandidates: skipCandidates,
+        force: force,
       ),
       timeout: const Duration(seconds: 60),
     );

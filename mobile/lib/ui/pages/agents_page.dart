@@ -28,10 +28,12 @@ import '../widgets/mcp/mcp_client_dialogs.dart';
 import '../widgets/mcp/mcp_common_widgets.dart';
 import '../widgets/skills/skill_common_widgets.dart';
 import '../widgets/skills/skills_agents_tab.dart';
+import '../widgets/workspace/workspace_assembly_matrix.dart';
+import '../widgets/workspace/workspace_fleet_bar.dart';
 import '../widgets/workspace/workspace_master_detail.dart';
 import '../widgets/workspace/workspace_navigation.dart';
 
-/// 弹出统一的「添加编码代理」面板（一步勾选代理并内联选择是否启用网关与技能同步）。
+/// 弹出统一的「添加编码代理」面板（多设备时先选定目标机器再扫描，关闭扫描弹窗时取消等待并记录停止扫描）。
 Future<bool?> showAddWorkspaceAgentSheet(
   BuildContext context, {
   required String machineId,
@@ -40,6 +42,8 @@ Future<bool?> showAddWorkspaceAgentSheet(
   List<MCPEntryToken> tokens = const [],
   String defaultServerKey = kMCPDefaultServerKey,
   List<String> currentVisibleIds = const [],
+  List<WorkspaceMachineItem> availableMachines = const [],
+  bool startWithMachinePicker = false,
 }) {
   return showQingyaAdaptiveSheet<bool>(
     context: context,
@@ -53,6 +57,8 @@ Future<bool?> showAddWorkspaceAgentSheet(
       tokens: tokens,
       defaultServerKey: defaultServerKey,
       currentVisibleIds: currentVisibleIds,
+      availableMachines: availableMachines,
+      startWithMachinePicker: startWithMachinePicker,
     ),
   );
 }
@@ -364,7 +370,23 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
         entries.where((e) => e.skillManaged && e.totalSkillManaged > 0).toList(),
     };
 
-    final deviceMenu = (!isLocalMode && selected != null && machines.isNotEmpty)
+    final scopeId = ref.watch(workspaceScopeMachineIdProvider);
+    final isSingleFocus =
+        !isLocalMode && scopeId.isNotEmpty && scopeId != kWorkspaceScopeAll;
+    final focusedMachine = isSingleFocus
+        ? machines.where((m) => m.machineId == scopeId).firstOrNull
+        : null;
+    final fleetBar = (wide && !isLocalMode && machines.isNotEmpty)
+        ? WorkspaceFleetScopeBar(
+            machines: machines,
+            selectedScopeId: isSingleFocus ? scopeId : kWorkspaceScopeAll,
+            mcpState: mcpState,
+            skillState: skillState,
+            onSelectScope: (next) => syncWorkspaceMachineSelection(ref, next),
+          )
+        : null;
+
+    final deviceMenu = (!wide && !isLocalMode && selected != null && machines.isNotEmpty)
         ? QingyaHeaderDeviceMenu(
             items: [
               for (final m in machines)
@@ -670,7 +692,110 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
         final useMasterDetail =
             wide && availableContentW >= kQingyaMasterDetailMinWidth;
 
-        // 桌面宽屏：主从双栏（左侧精简列表 + 右侧常驻配置工作区）
+        // 桌面宽屏：固定视口高度展示「装配矩阵」（冻结表头与左列，内部双向滚动），点击表头代理打开右侧详情抽屉
+        if (wide) {
+          final targetMachine = focusedMachine ?? selected;
+          final matrixAgents = [
+            for (final e in entries)
+              WorkspaceMatrixAgentColumn(
+                clientId: e.clientId,
+                label: e.displayName,
+                supportsMcp: e.mcpClient != null,
+                gatewayConfigured: e.mcpClient?.configured == true,
+                skillManaged: e.skillManaged,
+              ),
+          ];
+          return Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(
+                maxWidth: kQingyaFluidMaxWidth,
+              ),
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(hPad, 14, hPad, 18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (busy && busyHint != null) ...[
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 10),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.primarySoft,
+                          borderRadius: BorderRadius.circular(QingyaRadius.md),
+                        ),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: c.primary,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                busyHint,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: c.primary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    Expanded(
+                      child: loading
+                          ? const Center(
+                              child: QingyaListSkeleton(
+                                itemCount: 5,
+                                showMetricsStrip: false,
+                              ),
+                            )
+                          : WorkspaceAssemblyMatrix(
+                              machines: machines,
+                              scopeId: isSingleFocus
+                                  ? scopeId
+                                  : kWorkspaceScopeAll,
+                              activeMachine: targetMachine,
+                              agents: matrixAgents,
+                              mcpState: mcpState,
+                              skillState: skillState,
+                              desktopEdit: desktopEdit,
+                              onTapAgent: (clientId) {
+                                if (targetMachine == null) return;
+                                final entry = entries
+                                    .where((e) => e.clientId == clientId)
+                                    .firstOrNull;
+                                if (entry == null) return;
+                                unawaited(
+                                  _openAgentDetailDrawer(
+                                    machine: targetMachine,
+                                    entry: entry,
+                                    tokens: tokens,
+                                    defaultServerKey: defaultServerKey,
+                                    currentVisibleIds: currentVisibleIds,
+                                  ),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
+        // 保留窄屏与手机端主从/卡片流兼容逻辑（useMasterDetail 在窄屏为 false）
         if (useMasterDetail) {
           final hasEntries =
               !loading && selected != null && filteredEntries.isNotEmpty;
@@ -874,8 +999,9 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
       body: Column(
         children: [
           QingyaGlassHeader(
-            title: 'Agent代理',
+            title: '代理装配',
             loading: wide && (loading || busy),
+            bottom: fleetBar,
             leading: (!wide && !widget.managedByShell)
                 ? QingyaHeaderIconButton(
                     icon: Icons.arrow_back_ios_new_rounded,
@@ -901,12 +1027,16 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
                         : () => unawaited(
                               showAddWorkspaceAgentSheet(
                                 context,
-                                machineId: selected.machineId,
-                                machineName: selected.displayName,
-                                machineOnline: selected.online,
+                                machineId: (focusedMachine ?? selected).machineId,
+                                machineName:
+                                    (focusedMachine ?? selected).displayName,
+                                machineOnline: (focusedMachine ?? selected).online,
                                 tokens: tokens,
                                 defaultServerKey: defaultServerKey,
                                 currentVisibleIds: currentVisibleIds,
+                                availableMachines: machines,
+                                startWithMachinePicker:
+                                    !isLocalMode && machines.length > 1,
                               ),
                             ),
                   ),
@@ -3473,14 +3603,14 @@ class _AgentDetailDrawerState extends ConsumerState<_AgentDetailDrawer> {
                       (
                         1,
                         mcp != null && mcpServices.isNotEmpty
-                            ? 'MCP管理 ($mcpEnabledCount/${mcpServices.length})'
-                            : 'MCP管理',
+                            ? '关联 MCP ($mcpEnabledCount/${mcpServices.length})'
+                            : '关联 MCP',
                       ),
                       (
                         2,
                         entry.supportsSkill && managedSkills.isNotEmpty
-                            ? 'SKILL管理 ($skillEnabledCount/${managedSkills.length})'
-                            : 'SKILL管理',
+                            ? '关联 SKILL ($skillEnabledCount/${managedSkills.length})'
+                            : '关联 SKILL',
                       ),
                     ],
                     onChanged: (v) {
@@ -3706,7 +3836,7 @@ class _PendingAgentChoice {
   }
 }
 
-/// 一步式「添加编码代理」弹窗：勾选代理行时内联展示 `[网关]` 与 `[技能]` 迷你开关，无弹中弹。
+/// 一步式「添加编码代理」弹窗：多设备场景先选定要扫描的目标机器再开始扫描；关闭扫描中弹窗会取消等待并记录停止扫描。
 class _AddWorkspaceAgentSheet extends ConsumerStatefulWidget {
   const _AddWorkspaceAgentSheet({
     required this.machineId,
@@ -3715,6 +3845,8 @@ class _AddWorkspaceAgentSheet extends ConsumerStatefulWidget {
     required this.tokens,
     required this.defaultServerKey,
     required this.currentVisibleIds,
+    this.availableMachines = const [],
+    this.startWithMachinePicker = false,
   });
 
   final String machineId;
@@ -3723,6 +3855,8 @@ class _AddWorkspaceAgentSheet extends ConsumerStatefulWidget {
   final List<MCPEntryToken> tokens;
   final String defaultServerKey;
   final List<String> currentVisibleIds;
+  final List<WorkspaceMachineItem> availableMachines;
+  final bool startWithMachinePicker;
 
   @override
   ConsumerState<_AddWorkspaceAgentSheet> createState() =>
@@ -3731,9 +3865,17 @@ class _AddWorkspaceAgentSheet extends ConsumerStatefulWidget {
 
 class _AddWorkspaceAgentSheetState
     extends ConsumerState<_AddWorkspaceAgentSheet> {
-  bool _scanning = true;
+  late final McpGatewayRepository _mcpRepo;
+  bool _pickingMachine = false;
+  late String _targetMachineId;
+  late String _targetMachineName;
+  late bool _targetMachineOnline;
+
+  bool _scanning = false;
   bool _saving = false;
   bool _otherExpanded = false;
+  int _scanGeneration = 0;
+  bool _stopScanLogged = false;
   String? _error;
   SkillScanResult? _skillProbe;
   MCPClientScanResult? _mcpScan;
@@ -3742,12 +3884,78 @@ class _AddWorkspaceAgentSheetState
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_runScan());
+    _mcpRepo = ref.read(mcpGatewayRepositoryProvider.notifier);
+    _targetMachineId = widget.machineId;
+    _targetMachineName = widget.machineName;
+    _targetMachineOnline = widget.machineOnline;
+    _pickingMachine =
+        widget.startWithMachinePicker && widget.availableMachines.isNotEmpty;
+    if (!_pickingMachine) {
+      _scanning = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_runScan());
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_scanning && !_stopScanLogged) {
+      _stopScanLogged = true;
+      _scanGeneration++;
+      _mcpRepo.cancelClientScan();
+      debugPrint(
+        '[qingya] stop_scan recorded machineId=$_targetMachineId gen=$_scanGeneration reason=dialog_closed',
+      );
+    }
+    super.dispose();
+  }
+
+  void _selectTargetMachine(WorkspaceMachineItem m) {
+    setState(() {
+      _targetMachineId = m.machineId;
+      _targetMachineName = m.displayName;
+      _targetMachineOnline = m.online;
+      _error = null;
+    });
+  }
+
+  void _startScanForSelectedMachine() {
+    if (!_targetMachineOnline) {
+      setState(() => _error = '请选择在线设备后再开始扫描');
+      return;
+    }
+    setState(() {
+      _pickingMachine = false;
+      _selections.clear();
+      _skillProbe = null;
+      _mcpScan = null;
+      _error = null;
+    });
+    unawaited(_runScan());
+  }
+
+  void _backToMachinePicker() {
+    if (_scanning && !_stopScanLogged) {
+      _stopScanLogged = true;
+      _mcpRepo.cancelClientScan();
+      debugPrint(
+        '[qingya] stop_scan recorded machineId=$_targetMachineId gen=$_scanGeneration reason=switch_machine',
+      );
+    }
+    setState(() {
+      _scanGeneration++;
+      _scanning = false;
+      _pickingMachine = true;
+      _error = null;
+      _selections.clear();
     });
   }
 
   Future<void> _runScan() async {
+    final gen = ++_scanGeneration;
+    _stopScanLogged = false;
+    final scanMachineId = _targetMachineId;
     setState(() {
       _scanning = true;
       _error = null;
@@ -3755,10 +3963,10 @@ class _AddWorkspaceAgentSheetState
     final skillRepo = ref.read(skillRepositoryProvider.notifier);
     final mcpRepo = ref.read(mcpGatewayRepositoryProvider.notifier);
     final results = await Future.wait<dynamic>([
-      skillRepo.probeInstalledAgents(widget.machineId),
-      mcpRepo.scanClients(widget.machineId),
+      skillRepo.probeInstalledAgents(scanMachineId),
+      mcpRepo.scanClients(scanMachineId),
     ]);
-    if (!mounted) return;
+    if (!mounted || gen != _scanGeneration) return;
     final sRes = results[0] as SkillScanResult?;
     final mRes = results[1] as MCPClientScanResult?;
     setState(() {
@@ -3793,7 +4001,7 @@ class _AddWorkspaceAgentSheetState
         _selections.remove(clientId);
       } else {
         _selections[clientId] = _PendingAgentChoice(
-          enableMcp: mcp != null && widget.machineOnline,
+          enableMcp: mcp != null && _targetMachineOnline,
           enableSkill: supportsSkill,
         );
       }
@@ -3820,7 +4028,7 @@ class _AddWorkspaceAgentSheetState
     final ok = await ref
         .read(skillRepositoryProvider.notifier)
         .addWorkspaceAgents(
-          widget.machineId,
+          _targetMachineId,
           allSelectedIds,
           enableSkillClientIds: skillIds,
           seedVisibleIds: widget.currentVisibleIds,
@@ -3841,7 +4049,7 @@ class _AddWorkspaceAgentSheetState
       if (st == null || st.configured) continue;
       try {
         await mcpRepo.applyClient(
-          machineId: widget.machineId,
+          machineId: _targetMachineId,
           clientId: st.client,
           targetPath: st.defaultPath,
           serverKey: widget.defaultServerKey,
@@ -3876,25 +4084,107 @@ class _AddWorkspaceAgentSheetState
   @override
   Widget build(BuildContext context) {
     final c = context.qingya;
+    if (_pickingMachine) {
+      return QingyaModalScaffold(
+        title: '选择要扫描的设备',
+        subtitle: '先选定目标设备再扫描已安装的编码代理（关闭扫描窗口会停止本次等待）',
+        scrollable: false,
+        bodyPadding: EdgeInsets.zero,
+        errorText: _error,
+        confirmLabel: '开始扫描',
+        confirmIcon: Icons.radar_rounded,
+        onConfirm: _targetMachineOnline ? _startScanForSelectedMachine : null,
+        child: ListView.separated(
+          padding: const EdgeInsets.fromLTRB(22, 14, 22, 18),
+          itemCount: widget.availableMachines.length,
+          separatorBuilder: (_, __) => const SizedBox(height: 8),
+          itemBuilder: (context, idx) {
+            final m = widget.availableMachines[idx];
+            final selected = m.machineId == _targetMachineId;
+            return InkWell(
+              borderRadius: BorderRadius.circular(QingyaRadius.sm),
+              onTap: m.online ? () => _selectTargetMachine(m) : null,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 12,
+                ),
+                decoration: BoxDecoration(
+                  color: selected ? c.primarySoft : c.surfaceSubtle.withValues(alpha: c.isDark ? 0.45 : 0.6),
+                  borderRadius: BorderRadius.circular(QingyaRadius.sm),
+                  border: Border.all(
+                    color: selected
+                        ? c.primary.withValues(alpha: 0.55)
+                        : c.hairline,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: m.online ? c.done : c.offline,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            m.displayName,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: m.online ? c.textPrimary : c.textTertiary,
+                            ),
+                          ),
+                          Text(
+                            m.online ? '在线 · 可扫描本机代理' : '设备离线',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: m.online ? c.textSecondary : c.textTertiary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (selected)
+                      Icon(
+                        Icons.check_circle_rounded,
+                        size: 18,
+                        color: c.primary,
+                      ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      );
+    }
+
     final skillSettings = ref.watch(
       skillRepositoryProvider.select((s) => s.settings),
     );
     final mcpState = ref.watch(mcpGatewayRepositoryProvider);
 
     final alreadyInWorkspace = skillSettings.hasWorkspaceAgentsRecord(
-      widget.machineId,
+      _targetMachineId,
     )
         ? skillSettings
-            .workspaceAgentsFor(widget.machineId)
+            .workspaceAgentsFor(_targetMachineId)
             .map(normalizeWorkspaceClientId)
             .toSet()
         : widget.currentVisibleIds.map(normalizeWorkspaceClientId).toSet();
 
     final mcpClients = _mergeMcpClientStatuses(
       detailStatuses:
-          mcpState.detailFor(widget.machineId)?.clientStatuses ?? const [],
+          mcpState.detailFor(_targetMachineId)?.clientStatuses ?? const [],
       scanStatuses: _mcpScan?.clients ??
-          mcpState.scanResults[widget.machineId]?.clients ??
+          mcpState.scanResults[_targetMachineId]?.clients ??
           const [],
     );
     final mcpById = <String, MCPClientSetupStatus>{
@@ -3947,16 +4237,26 @@ class _AddWorkspaceAgentSheetState
       );
 
     return QingyaModalScaffold(
-      title: '添加编码代理 · ${widget.machineName}',
+      title: '添加编码代理 · $_targetMachineName',
       subtitle: '勾选要纳入工作区的代理，并按需开启网关接入或技能同步',
       scrollable: false,
       bodyPadding: EdgeInsets.zero,
       errorText: _error,
-      headerTrailing: IconButton(
-        tooltip: '重新扫描',
-        visualDensity: VisualDensity.compact,
-        onPressed: _scanning ? null : () => unawaited(_runScan()),
-        icon: Icon(Icons.refresh_rounded, size: 18, color: c.textSecondary),
+      headerTrailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (widget.availableMachines.length > 1)
+            TextButton(
+              onPressed: _backToMachinePicker,
+              child: const Text('换设备'),
+            ),
+          IconButton(
+            tooltip: '重新扫描',
+            visualDensity: VisualDensity.compact,
+            onPressed: _scanning ? null : () => unawaited(_runScan()),
+            icon: Icon(Icons.refresh_rounded, size: 18, color: c.textSecondary),
+          ),
+        ],
       ),
       footerLeading: Align(
         alignment: Alignment.centerLeft,
@@ -3969,7 +4269,7 @@ class _AddWorkspaceAgentSheetState
               : () async {
                   final added = await showCustomSkillClientDialog(
                     context,
-                    machineId: widget.machineId,
+                    machineId: _targetMachineId,
                     seedVisibleIds: widget.currentVisibleIds,
                   );
                   if (added == true && context.mounted) {

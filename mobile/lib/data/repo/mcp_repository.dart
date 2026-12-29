@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../domain/mcp_models.dart';
 import '../../domain/models.dart';
 import '../../ui/widgets/common/global_notice.dart';
+import '../../ui/widgets/common/remote_dir_picker.dart';
 import '../api/mcp_api.dart';
 import '../api/rest_client.dart';
 import '../desktop/desktop_monitor.dart';
@@ -1553,13 +1554,15 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   Future<void> setGlobalUpstreamAgentVisibility(
     MCPUpstreamTemplate upstream,
     String clientId,
-    bool enabled,
-  ) async {
+    bool enabled, {
+    bool clearDeviceOverrides = false,
+  }) async {
     final base = _resolveLatestGlobalUpstream(upstream);
     final item = MCPAgentVisibilityBatchItem(
       scope: kMCPScopeGlobal,
       upstreamId: base.id,
       enabled: enabled,
+      clearDeviceOverride: clearDeviceOverrides,
     );
     final normClient = normalizeMcpVisibilityAgentId(clientId);
     await _submitAgentVisibilityMutation(
@@ -1567,6 +1570,38 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
       items: [item],
       queueKey: 'agent_vis:$normClient:${item.targetKey}',
       actionLabel: '更新 ${base.displayTitle} 可见性',
+    );
+  }
+
+  /// 快捷更新或清除单台设备对某个全局 MCP 服务的代理可见性覆写（不影响全局基线）。
+  Future<void> setDeviceUpstreamAgentVisibilityOverride(
+    String machineId,
+    MCPUpstreamTemplate upstream,
+    String clientId,
+    bool enabled, {
+    bool clear = false,
+  }) async {
+    final mid = machineId.trim();
+    if (mid.isEmpty || mid == '*') {
+      await setGlobalUpstreamAgentVisibility(upstream, clientId, enabled);
+      return;
+    }
+    final base = _resolveLatestGlobalUpstream(upstream);
+    final item = MCPAgentVisibilityBatchItem(
+      scope: base.scope.trim().isEmpty ? kMCPScopeGlobal : base.scope.trim(),
+      machineId: mid,
+      upstreamId: base.id,
+      enabled: enabled,
+      clearDeviceOverride: clear,
+    );
+    final normClient = normalizeMcpVisibilityAgentId(clientId);
+    await _submitAgentVisibilityMutation(
+      clientId: clientId,
+      items: [item],
+      queueKey: 'agent_vis:$normClient:${item.targetKey}',
+      actionLabel: clear
+          ? '恢复 ${base.displayTitle} 全局可见性'
+          : '覆写 ${base.displayTitle} 本机可见性',
     );
   }
 
@@ -1665,16 +1700,20 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
   }) async {
     if (items.isEmpty) return;
     final cfg = state.config;
+    final normClient = normalizeMcpVisibilityAgentId(clientId);
     final touchedMachineIds = <String>{
       for (final item in items)
-        if (item.scope == 'device_local' && item.machineId.trim().isNotEmpty)
+        if ((item.scope == 'device_local' || item.isDeviceScopedOverride) &&
+            item.machineId.trim().isNotEmpty)
           item.machineId.trim(),
     };
 
     void applyTargets(
       Map<String, bool> targets, {
+      Map<String, bool?> deviceOverrideOps = const {},
       Map<String, MCPAgentVisibilityRules>? restoreGlobalRules,
       Map<String, MCPAgentVisibilityRules>? restoreLocalRules,
+      Map<String, Map<String, bool>>? restoreDeviceAgentOverrides,
     }) {
       if (!mounted || state.config == null) return;
       final cur = state.config!;
@@ -1723,9 +1762,61 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
               return u;
             }(),
         ];
+
+        final nextUpstreamOvs =
+            Map<String, MCPUpstreamOverride>.from(baseOv.upstreamOverrides);
+        if (restoreDeviceAgentOverrides != null) {
+          for (final entry in restoreDeviceAgentOverrides.entries) {
+            if (!entry.key.startsWith('$mid|')) continue;
+            final sid = entry.key.substring(mid.length + 1);
+            final existingUpOv = nextUpstreamOvs[sid];
+            if (entry.value.isEmpty) {
+              if (existingUpOv != null) {
+                final updated = existingUpOv.copyWith(agentOverrides: const {});
+                if (updated.isEmpty) {
+                  nextUpstreamOvs.remove(sid);
+                } else {
+                  nextUpstreamOvs[sid] = updated;
+                }
+                changed = true;
+              }
+            } else {
+              nextUpstreamOvs[sid] = (existingUpOv ?? const MCPUpstreamOverride())
+                  .copyWith(agentOverrides: Map<String, bool>.from(entry.value));
+              changed = true;
+            }
+          }
+        } else {
+          for (final item in items) {
+            if (!item.isDeviceScopedOverride || item.machineId.trim() != mid) {
+              continue;
+            }
+            final sid = item.serviceId;
+            final opVal = deviceOverrideOps[item.targetKey];
+            final existingUpOv =
+                nextUpstreamOvs[sid] ?? const MCPUpstreamOverride();
+            final nextAgentMap =
+                Map<String, bool>.from(existingUpOv.agentOverrides);
+            if (opVal == null) {
+              nextAgentMap.remove(normClient);
+            } else {
+              nextAgentMap[normClient] = opVal;
+            }
+            final updatedUpOv =
+                existingUpOv.copyWith(agentOverrides: nextAgentMap);
+            if (updatedUpOv.isEmpty) {
+              nextUpstreamOvs.remove(sid);
+            } else {
+              nextUpstreamOvs[sid] = updatedUpOv;
+            }
+            changed = true;
+          }
+        }
+
         if (!changed) continue;
         final updatedOv = baseOv.copyWith(
           localUpstreams: nextLocals,
+          upstreamOverrides: nextUpstreamOvs,
           updatedAt: DateTime.now(),
         );
         final idx = nextOverrides.indexWhere((o) => o.machineId == mid);
@@ -1751,20 +1842,28 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     }
 
     final targetMap = <String, bool>{
-      for (final item in items) item.targetKey: item.enabled,
+      for (final item in items)
+        if (!item.isDeviceScopedOverride) item.targetKey: item.enabled,
+    };
+    final deviceOverrideOps = <String, bool?>{
+      for (final item in items)
+        if (item.isDeviceScopedOverride)
+          item.targetKey: item.clearDeviceOverride ? null : item.enabled,
     };
 
     if (_conn.demoMode) {
-      applyTargets(targetMap);
+      applyTargets(targetMap, deviceOverrideOps: deviceOverrideOps);
       return;
     }
     final client = _client();
     if (client == null || cfg == null) return;
 
-    // 捕获本次涉及条目的原始可见性规则，用于失败时精确回滚而不干扰其他并发开关。
+    // 捕获本次涉及条目的原始可见性规则与单机覆写映射，用于失败时精确回滚。
     final baselineGlobalRules = <String, MCPAgentVisibilityRules>{};
     final baselineLocalRules = <String, MCPAgentVisibilityRules>{};
+    final baselineDeviceAgentOverrides = <String, Map<String, bool>>{};
     final currentMap = <String, bool>{};
+    final currentOverrideOps = <String, bool?>{};
     for (final item in items) {
       final k = item.targetKey;
       if (item.scope == 'device_local') {
@@ -1778,6 +1877,14 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
             break;
           }
         }
+      } else if (item.isDeviceScopedOverride) {
+        final mid = item.machineId.trim();
+        final ov = state.detailFor(mid)?.override ?? cfg.overrideFor(mid);
+        final existingMap =
+            ov?.upstreamOverrides[item.serviceId]?.agentOverrides ?? const {};
+        baselineDeviceAgentOverrides['$mid|${item.serviceId}'] =
+            Map<String, bool>.from(existingMap);
+        currentOverrideOps[k] = existingMap[normClient];
       } else {
         for (final u in cfg.upstreams) {
           if (u.id.trim().toLowerCase() ==
@@ -1797,40 +1904,55 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
             scope: item.scope,
             machineId: item.machineId,
             upstreamId: item.upstreamId,
-            enabled: currentMap[item.targetKey] ?? !item.enabled,
+            enabled: currentMap[item.targetKey] ??
+                currentOverrideOps[item.targetKey] ??
+                !item.enabled,
+            clearDeviceOverride: item.isDeviceScopedOverride &&
+                currentOverrideOps[item.targetKey] == null,
           ),
       ],
       targets: currentMap,
+      deviceOverrideOps: currentOverrideOps,
       isRollbackBaseline: true,
       baselineGlobalRules: baselineGlobalRules,
       baselineLocalRules: baselineLocalRules,
+      baselineDeviceAgentOverrides: baselineDeviceAgentOverrides,
     );
     final desiredIntent = _BatchAgentVisibilityIntent(
       items: items,
       targets: targetMap,
+      deviceOverrideOps: deviceOverrideOps,
       isRollbackBaseline: false,
       baselineGlobalRules: baselineGlobalRules,
       baselineLocalRules: baselineLocalRules,
+      baselineDeviceAgentOverrides: baselineDeviceAgentOverrides,
     );
 
     await _optimisticQueue.submit(
       key: queueKey,
       currentConfirmed: confirmedIntent,
       desired: desiredIntent,
-      equals: (a, b) => mapEquals(
-        (a as _BatchAgentVisibilityIntent).targets,
-        (b as _BatchAgentVisibilityIntent).targets,
-      ),
+      equals: (a, b) {
+        final ia = a as _BatchAgentVisibilityIntent;
+        final ib = b as _BatchAgentVisibilityIntent;
+        return mapEquals(ia.targets, ib.targets) &&
+            mapEquals(ia.deviceOverrideOps, ib.deviceOverrideOps);
+      },
       applyLocal: (raw) {
         final intent = raw as _BatchAgentVisibilityIntent;
         if (intent.isRollbackBaseline) {
           applyTargets(
             intent.targets,
+            deviceOverrideOps: intent.deviceOverrideOps,
             restoreGlobalRules: intent.baselineGlobalRules,
             restoreLocalRules: intent.baselineLocalRules,
+            restoreDeviceAgentOverrides: intent.baselineDeviceAgentOverrides,
           );
         } else {
-          applyTargets(intent.targets);
+          applyTargets(
+            intent.targets,
+            deviceOverrideOps: intent.deviceOverrideOps,
+          );
         }
       },
       execute: (raw) async {
@@ -3133,7 +3255,55 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
 
   // ---- 客户端扫描、导入、差异预览、一键接入与快照回滚 ----
 
-  Future<MCPClientScanResult?> scanClients(String machineId) async {
+  int _scanClientsSeq = 0;
+
+  /// 关闭扫描弹窗时立即清除扫描中提示，并丢弃尚未返回的过期扫描结果。
+  void cancelClientScan() {
+    _scanClientsSeq++;
+    final hint = state.busyHint ?? '';
+    if (hint.startsWith('正在扫描本机')) {
+      state = state.copyWith(clearBusyHint: true);
+    }
+  }
+
+  /// 远程列举目标机器目录下的子文件夹（演示模式返回示例目录树）。
+  Future<RemoteDirListing> listMachineDirectories({
+    required String machineId,
+    String path = '',
+    bool showHidden = false,
+  }) async {
+    if (_conn.demoMode) {
+      final root = path.trim().isEmpty ? '/home/demo/projects' : path.trim();
+      return RemoteDirListing(
+        currentPath: root,
+        parentPath: root == '/' ? null : '/home/demo',
+        shortcuts: const [
+          RemoteDirShortcut(label: '主目录', path: '/home/demo'),
+          RemoteDirShortcut(label: '/', path: '/'),
+        ],
+        entries: const [
+          RemoteDirEntry(name: 'qingya', path: '/home/demo/projects/qingya'),
+          RemoteDirEntry(name: 'demo-app', path: '/home/demo/projects/demo-app'),
+          RemoteDirEntry(name: 'tools', path: '/home/demo/projects/tools'),
+        ],
+      );
+    }
+    final client = _client();
+    if (client == null) {
+      throw RestException(400, '尚未连接到服务端', message: '尚未连接到服务端');
+    }
+    final map = await client.listRemoteDirectories(
+      machineId: machineId,
+      path: path,
+      showHidden: showHidden,
+    );
+    return RemoteDirListing.fromJson(map);
+  }
+
+  Future<MCPClientScanResult?> scanClients(
+    String machineId, {
+    bool force = false,
+  }) async {
     if (_conn.demoMode) {
       final res = _demoScanResult(machineId);
       final nextScans = Map<String, MCPClientScanResult>.from(state.scanResults)
@@ -3143,17 +3313,19 @@ class McpGatewayRepository extends StateNotifier<McpGatewayState> {
     }
     final client = _client();
     if (client == null) return null;
+    final seq = ++_scanClientsSeq;
     MCPClientScanResult? result;
     await _runBusy('正在扫描本机 16 类客户端配置…', () async {
-      result = await client.mcpScanClients(machineId);
-      if (result != null && mounted) {
-        final nextScans =
-            Map<String, MCPClientScanResult>.from(state.scanResults)
-              ..[machineId] = result!;
-        state = state.copyWith(scanResults: nextScans);
-      }
+      final fetched = await client.mcpScanClients(machineId, force: force);
+      if (seq != _scanClientsSeq || !mounted) return;
+      result = fetched;
+      final nextScans =
+          Map<String, MCPClientScanResult>.from(state.scanResults)
+            ..[machineId] = fetched;
+      state = state.copyWith(scanResults: nextScans);
       await loadMachineDetail(machineId, silent: true);
     });
+    if (seq != _scanClientsSeq) return null;
     return result;
   }
 
@@ -5242,14 +5414,18 @@ class _BatchAgentVisibilityIntent {
   const _BatchAgentVisibilityIntent({
     required this.items,
     required this.targets,
+    this.deviceOverrideOps = const {},
     required this.isRollbackBaseline,
     required this.baselineGlobalRules,
     required this.baselineLocalRules,
+    this.baselineDeviceAgentOverrides = const {},
   });
 
   final List<MCPAgentVisibilityBatchItem> items;
   final Map<String, bool> targets;
+  final Map<String, bool?> deviceOverrideOps;
   final bool isRollbackBaseline;
   final Map<String, MCPAgentVisibilityRules> baselineGlobalRules;
   final Map<String, MCPAgentVisibilityRules> baselineLocalRules;
+  final Map<String, Map<String, bool>> baselineDeviceAgentOverrides;
 }

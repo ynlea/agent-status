@@ -542,7 +542,7 @@ class QingyaGlassHeader extends StatelessWidget {
                       ),
                       if (titleTrailing != null) ...[
                         const SizedBox(width: 8),
-                        titleTrailing!,
+                        Flexible(child: titleTrailing!),
                       ],
                     ],
                   ),

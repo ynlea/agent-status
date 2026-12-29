@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/prefs/active_connection.dart';
 import '../../data/repo/mcp_repository.dart';
+import '../../data/repo/skill_repository.dart';
 import '../../data/repo/status_repository.dart';
 import '../../domain/formatters.dart';
 import '../../domain/mcp_models.dart';
@@ -24,6 +25,7 @@ import '../widgets/mcp/mcp_import_wizard.dart';
 import '../widgets/mcp/mcp_live_routing_panel.dart';
 import '../widgets/mcp/mcp_services_tab.dart';
 import '../widgets/mcp/mcp_settings_sheet.dart';
+import '../widgets/workspace/workspace_fleet_bar.dart';
 import '../widgets/workspace/workspace_navigation.dart';
 
 /// 轻芽多设备 MCP 网关主页面（与总览 / 会话 / 设备 / 调用记录完全同源视觉与版心规范）：
@@ -528,14 +530,43 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
       ),
     );
 
-    final deviceMenu = (!isLocalMode && selectedMachine != null)
-        ? McpHeaderDeviceMenu(
-            machines: machines,
-            selectedMachine: selectedMachine,
-            compact: !wide,
-            onSelect: _selectMachine,
+    final skillState = ref.watch(skillRepositoryProvider);
+    final scopeId = ref.watch(workspaceScopeMachineIdProvider);
+    final isServicesTab = tabIndex == kMcpTabServices;
+    final wsMachines = (wide && isServicesTab && !isLocalMode)
+        ? collectWorkspaceMachines(
+            statusMachines: ref.read(statusRepositoryProvider).machines,
+            mcpState: mcpState,
+            skillState: skillState,
+            restrictToStatusMachines: !conn.demoMode &&
+                ref.read(statusRepositoryProvider).authoritativeMachineIds != null,
+            filterByStatusMachines: !conn.demoMode,
           )
-        : null;
+        : const <WorkspaceMachineItem>[];
+    final isSingleFocus = !isLocalMode &&
+        scopeId.isNotEmpty &&
+        scopeId != kWorkspaceScopeAll;
+    final servicesFleetBar =
+        (wide && isServicesTab && !isLocalMode && wsMachines.isNotEmpty)
+            ? WorkspaceFleetScopeBar(
+                machines: wsMachines,
+                selectedScopeId: isSingleFocus ? scopeId : kWorkspaceScopeAll,
+                mcpState: mcpState,
+                skillState: skillState,
+                onSelectScope: (next) =>
+                    syncWorkspaceMachineSelection(ref, next),
+              )
+            : null;
+
+    final deviceMenu =
+        (!(wide && isServicesTab) && !isLocalMode && selectedMachine != null)
+            ? McpHeaderDeviceMenu(
+                machines: machines,
+                selectedMachine: selectedMachine,
+                compact: !wide,
+                onSelect: _selectMachine,
+              )
+            : null;
 
     Widget buildBusyBanner() => Container(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -682,7 +713,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
 
     final headerTitle = (wide && widget.managedByShell)
         ? switch (tabIndex) {
-            kMcpTabServices => 'MCP管理',
+            kMcpTabServices => 'MCP 服务',
             kMcpTabCalls => '调用日志',
             _ => '实时路由',
           }
@@ -693,7 +724,21 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
     // 顶栏底部副栏：调用日志中等宽屏放时间范围条（对齐调用记录页），独立路由页放页签分段条
     Widget? headerBottom;
     if (wide && !widget.managedByShell) {
-      headerBottom = segmentBar;
+      headerBottom = servicesFleetBar != null
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (segmentBar != null) ...[
+                  segmentBar,
+                  const SizedBox(height: 8),
+                ],
+                servicesFleetBar,
+              ],
+            )
+          : segmentBar;
+    } else if (servicesFleetBar != null) {
+      headerBottom = servicesFleetBar;
     } else if (wide && !expanded && isCallsTab) {
       headerBottom = SingleChildScrollView(
         scrollDirection: Axis.horizontal,
@@ -724,7 +769,7 @@ class _McpGatewayPageState extends ConsumerState<McpGatewayPage> {
                     },
                   )
                 : null,
-            // 调用日志页顶栏紧跟总数微标与实时绿点（1:1 对齐分析「调用记录」页）；设备切换统一放顶栏右侧
+            // 调用日志页顶栏紧跟总数微标与实时绿点
             titleTrailing: (wide && isCallsTab && mcpState.callsPage != null)
                 ? Row(
                     mainAxisSize: MainAxisSize.min,

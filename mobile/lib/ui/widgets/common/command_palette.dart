@@ -17,6 +17,7 @@ import '../../../domain/formatters.dart';
 import '../../../domain/models.dart';
 import '../../../theme/qingya_theme.dart';
 import '../../pages/devices_page.dart';
+import '../../pages/quotas_page.dart';
 import '../../pages/session_detail_page.dart';
 import '../../shell/responsive_layout.dart';
 import '../mcp/mcp_common_widgets.dart';
@@ -293,7 +294,7 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
         icon: Icons.donut_large_outlined,
         onSelect: () => closeAnd(() {
           if (wide) {
-            navCtx.go('/quotas');
+            unawaited(showQuotasModal(navCtx));
           } else {
             navCtx.push('/mobile-quotas');
           }
@@ -313,8 +314,8 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '打开 Agent代理',
-        icon: Icons.cable_outlined,
+        title: '打开 代理装配',
+        icon: Icons.grid_view_outlined,
         onSelect: () => closeAnd(() {
           navigateToAgents(navCtx, ref);
         }),
@@ -337,7 +338,7 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '打开 MCP管理',
+        title: '打开 MCP 服务',
         icon: Icons.extension_outlined,
         onSelect: () => closeAnd(() {
           navigateToMcpGateway(navCtx, ref, tabIndex: kMcpTabServices);
@@ -353,7 +354,7 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '打开 SKILL管理',
+        title: '打开 SKILL 库',
         icon: Icons.auto_awesome_outlined,
         onSelect: () => closeAnd(() {
           navigateToSkills(navCtx, ref, tabIndex: kSkillTabLibrary);
@@ -361,7 +362,7 @@ class _CommandPaletteBodyState extends State<_CommandPaletteBody> {
       ),
       _PaletteItem(
         kind: _PaletteItemKind.action,
-        title: '打开 SKILL市场',
+        title: '打开 发现市场',
         icon: Icons.explore_outlined,
         onSelect: () => closeAnd(() {
           navigateToSkills(navCtx, ref, tabIndex: kSkillTabDiscover);
