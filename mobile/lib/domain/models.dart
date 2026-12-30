@@ -405,6 +405,8 @@ class AppSettings {
     this.reducedMotion = false,
     this.desktopNotifyChannel = DesktopNotifyChannel.island,
     this.desktopMonitorEnabled = true,
+    this.autoCheckUpdates = true,
+    this.ignoredUpdateTag = '',
   });
 
   /// 已保存的在线/远端服务端地址与密钥（切到本地模式时绝不覆盖）。
@@ -460,6 +462,12 @@ class AppSettings {
 
   /// 桌面端（Windows / Linux）内置监测端进程托管开关。
   final bool desktopMonitorEnabled;
+
+  /// 是否在启动后及定时在后台静默检查新版本。
+  final bool autoCheckUpdates;
+
+  /// 用户选择「忽略此版本」的发布标签（仅抑制右下角主动弹出提示）。
+  final String ignoredUpdateTag;
 
   bool get notifyConfirm => notifyConfirmLevel.isEnabled;
   bool get notifyWorking => notifyWorkingLevel.isEnabled;
@@ -556,6 +564,8 @@ class AppSettings {
     bool? reducedMotion,
     DesktopNotifyChannel? desktopNotifyChannel,
     bool? desktopMonitorEnabled,
+    bool? autoCheckUpdates,
+    String? ignoredUpdateTag,
   }) {
     NotificationLevel resolveLevel(
       NotificationLevel? explicit,
@@ -613,6 +623,8 @@ class AppSettings {
       desktopNotifyChannel: desktopNotifyChannel ?? this.desktopNotifyChannel,
       desktopMonitorEnabled:
           desktopMonitorEnabled ?? this.desktopMonitorEnabled,
+      autoCheckUpdates: autoCheckUpdates ?? this.autoCheckUpdates,
+      ignoredUpdateTag: ignoredUpdateTag ?? this.ignoredUpdateTag,
     );
   }
 }

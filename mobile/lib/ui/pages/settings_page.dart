@@ -25,6 +25,7 @@ import '../../domain/models.dart';
 import '../../theme/qingya_motion.dart';
 import '../../theme/qingya_theme.dart';
 import '../shell/responsive_layout.dart';
+import '../widgets/common/changelog_sheet.dart';
 import '../widgets/common/dashboard_card.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/smooth_scroll.dart';
@@ -1755,6 +1756,28 @@ class _SettingsPageState extends ConsumerState<SettingsPage>
           onTap: (update.isChecking || update.isDownloading || update.isInstalling)
               ? null
               : _checkForUpdate,
+        ),
+        Divider(height: 1, indent: 46, endIndent: 16, color: c.divider),
+        _SettingsValueRow(
+          icon: Icons.history_rounded,
+          label: '更新日志',
+          value: '查看历史版本',
+          onTap: () => unawaited(
+            showChangelogSheet(
+              context,
+              highlightVersion: update.checkResult?.hasUpdate == true
+                  ? update.tag
+                  : null,
+            ),
+          ),
+        ),
+        const QingyaDashedDivider(horizontalIndent: 16),
+        _SettingsSwitchRow(
+          label: '自动检查更新',
+          subtitle: '启动后延迟静默检查一次，之后每 6 小时自动检查',
+          value: settings.autoCheckUpdates,
+          onChanged: (value) =>
+              saveLocal(settings.copyWith(autoCheckUpdates: value)),
         ),
         if (update.isDownloading)
           Padding(

@@ -3,17 +3,21 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../data/prefs/settings_store.dart';
 import '../../../data/update/app_update_controller.dart';
+import '../../../domain/changelog_parser.dart';
 import '../../../theme/qingya_theme.dart';
 
-/// 全局后台更新悬浮条：离开设置页后持续展示下载进度、实时速率或就绪一键安装入口。
+/// 全局后台更新悬浮条：发现新版本、下载进度、实时速率或就绪一键安装入口。
 class AppUpdateFloatingBanner extends ConsumerWidget {
   const AppUpdateFloatingBanner({
     super.key,
     required this.onOpenSettings,
+    this.onOpenChangelog,
   });
 
   final VoidCallback onOpenSettings;
+  final void Function(String? highlightVersion)? onOpenChangelog;
 
   Future<void> _handleInstall(BuildContext context, WidgetRef ref) async {
     final err = await ref.read(appUpdateControllerProvider.notifier).installReady();
@@ -36,31 +40,39 @@ class AppUpdateFloatingBanner extends ConsumerWidget {
 
     final isDownloading = update.isDownloading;
     final isReady = update.isReady;
-    final accent = isDownloading
+    final isAvailable = update.phase == AppUpdatePhase.available && !isReady;
+    final accent = isDownloading || isAvailable
         ? c.primary
         : (isReady ? c.done : c.confirm);
-    final accentSoft = isDownloading
+    final accentSoft = isDownloading || isAvailable
         ? c.primarySoft
         : (isReady ? c.doneSoft : c.confirmSoft);
     final icon = isDownloading
         ? Icons.downloading_rounded
         : (isReady
             ? Icons.system_update_alt_rounded
-            : Icons.error_outline_rounded);
+            : (isAvailable
+                ? Icons.new_releases_rounded
+                : Icons.error_outline_rounded));
 
+    final summary = changelogFirstSummary(update.checkResult?.releaseNotes ?? '');
     final title = isDownloading
         ? (update.isProbing
             ? '正在优选下载源'
             : '后台下载 ${update.tag}')
         : (isReady
             ? '${update.tag} 已下载就绪'
-            : '更新下载失败');
+            : (isAvailable
+                ? '发现新版本 ${update.tag}'
+                : '更新下载失败'));
 
     final subtitle = isDownloading
         ? update.downloadDetailLabel
         : (isReady
             ? (update.isInstalling ? (update.hint ?? '正在打开安装…') : '安装包已缓存，随时可安装')
-            : (update.errorMessage ?? '网络异常，请重试'));
+            : (isAvailable
+                ? (summary.isNotEmpty ? summary : '有新的可用版本，可随时查看日志并更新')
+                : (update.errorMessage ?? '网络异常，请重试')));
 
     return Material(
       color: c.cardElevated.withValues(alpha: c.isDark ? 0.96 : 0.98),
@@ -160,7 +172,34 @@ class AppUpdateFloatingBanner extends ConsumerWidget {
                           style: const TextStyle(fontSize: 12),
                         ),
                       )
-                    else if (!isDownloading && update.checkResult != null)
+                    else if (isAvailable && update.checkResult != null) ...[
+                      if (onOpenChangelog != null)
+                        TextButton(
+                          onPressed: () => onOpenChangelog!(update.tag),
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 7),
+                            minimumSize: const Size(0, 30),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          child: const Text('日志', style: TextStyle(fontSize: 12)),
+                        ),
+                      const SizedBox(width: 2),
+                      if (update.checkResult!.hasDownloadSource)
+                        FilledButton(
+                          onPressed: () => unawaited(
+                            ctrl.startDownload(
+                              update.checkResult!,
+                              backgroundOnly: true,
+                            ),
+                          ),
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            minimumSize: const Size(0, 30),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          child: const Text('更新', style: TextStyle(fontSize: 12)),
+                        ),
+                    ] else if (!isDownloading && update.checkResult != null)
                       TextButton(
                         onPressed: () => unawaited(
                           ctrl.startDownload(
@@ -176,8 +215,21 @@ class AppUpdateFloatingBanner extends ConsumerWidget {
                         child: const Text('重试', style: TextStyle(fontSize: 12)),
                       ),
                     IconButton(
-                      onPressed: ctrl.dismissBanner,
-                      tooltip: isDownloading ? '收起提示，继续后台下载' : '关闭提示',
+                      onPressed: isAvailable
+                          ? () => unawaited(
+                                ctrl.ignoreCurrentVersion((tag) {
+                                  final store =
+                                      ref.read(settingsProvider.notifier);
+                                  final cur = ref.read(settingsProvider);
+                                  return store.save(
+                                    cur.copyWith(ignoredUpdateTag: tag),
+                                  );
+                                }),
+                              )
+                          : ctrl.dismissBanner,
+                      tooltip: isDownloading
+                          ? '收起提示，继续后台下载'
+                          : (isAvailable ? '忽略此版本提醒' : '关闭提示'),
                       icon: Icon(
                         Icons.close_rounded,
                         size: 16,

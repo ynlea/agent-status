@@ -7,6 +7,8 @@ use core_types::command::{
     CommandsPullResponse, DoctorReport, EnqueueCommandRequest, EnqueueCommandResponse,
     MachineCommand, MonitorQuotaConfigSnapshot, MonitorStatusAgentInfo,
     MonitorStatusConfigSnapshot, MonitorStatusOpResult, MonitorUsageConfigSnapshot, ReleaseAsset,
+    ReleaseHistoryItem,
+    ReleaseHistoryResponse,
     ReleaseInfoResponse,
 };
 use core_types::common::{HealthResponse, HEADER_AUTH_KEY};
@@ -482,6 +484,15 @@ pub mod paths {
         responses((status = 200, description = "Batch self_update commands created", body = BatchUpgradeResponse))
     )]
     pub fn batch_upgrade() {}
+
+    #[utoipa::path(
+        get,
+        path = "/api/v2/releases",
+        tag = "releases",
+        security(("bearer_auth" = []), ("qingya_key" = [])),
+        responses((status = 200, description = "Historical release changelog list", body = ReleaseHistoryResponse))
+    )]
+    pub fn release_history() {}
 
     #[utoipa::path(
         get,
@@ -1226,6 +1237,7 @@ pub mod paths {
         paths::update_command_progress,
         paths::complete_command,
         paths::batch_upgrade,
+        paths::release_history,
         paths::release_latest,
         paths::release_download,
         paths::get_skill_config,
@@ -1409,6 +1421,8 @@ pub mod paths {
             BatchUpgradeRequest,
             BatchUpgradeResponse,
             ReleaseAsset,
+            ReleaseHistoryItem,
+            ReleaseHistoryResponse,
             ReleaseInfoResponse,
             AgentParadigm,
             AgentStatusMode,

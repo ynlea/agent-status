@@ -45,6 +45,7 @@ class AppUpdateState {
     this.errorMessage,
     this.bannerDismissed = false,
     this.backgroundOnly = false,
+    this.ignoredTag = '',
   });
 
   final AppUpdatePhase phase;
@@ -59,6 +60,7 @@ class AppUpdateState {
   final String? errorMessage;
   final bool bannerDismissed;
   final bool backgroundOnly;
+  final String ignoredTag;
 
   bool get isChecking => phase == AppUpdatePhase.checking;
   bool get isProbing => phase == AppUpdatePhase.probing;
@@ -141,12 +143,21 @@ class AppUpdateState {
     return parts.isEmpty ? '正在下载安装包…' : parts.join(' · ');
   }
 
-  /// 是否应在非设置页展示全局悬浮提示条。
+  /// 是否应在非设置页展示右下角全局更新提示条（发现新版本、下载中、就绪或非静默失败）。
   bool get shouldShowFloatingBanner {
     if (bannerDismissed) return false;
     if (isDownloading) return true;
     if (isReady) return true;
-    if (phase == AppUpdatePhase.error && checkResult != null) return true;
+    if (phase == AppUpdatePhase.available &&
+        tag.isNotEmpty &&
+        tag != ignoredTag) {
+      return true;
+    }
+    if (phase == AppUpdatePhase.error &&
+        checkResult != null &&
+        !backgroundOnly) {
+      return true;
+    }
     return false;
   }
 
@@ -165,6 +176,7 @@ class AppUpdateState {
     Object? errorMessage = _unset,
     bool? bannerDismissed,
     bool? backgroundOnly,
+    String? ignoredTag,
   }) {
     return AppUpdateState(
       phase: phase ?? this.phase,
@@ -191,6 +203,7 @@ class AppUpdateState {
           : errorMessage as String?,
       bannerDismissed: bannerDismissed ?? this.bannerDismissed,
       backgroundOnly: backgroundOnly ?? this.backgroundOnly,
+      ignoredTag: ignoredTag ?? this.ignoredTag,
     );
   }
 }
@@ -220,6 +233,73 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
   int _cancelledSeq = -1;
   bool _settingsPageVisible = false;
   bool _leftSettingsDuringDownload = false;
+  Timer? _initialAutoCheckTimer;
+  Timer? _periodicAutoCheckTimer;
+  bool _autoCheckEnabled = false;
+
+  @override
+  void dispose() {
+    stopAutoCheck();
+    super.dispose();
+  }
+
+  /// 同步用户已忽略的版本标签，避免对同一版本重复弹出右下角提示。
+  void syncIgnoredTag(String tag) {
+    final clean = tag.trim();
+    if (!mounted || state.ignoredTag == clean) return;
+    state = state.copyWith(ignoredTag: clean);
+  }
+
+  /// 配置启动延迟检查与后台定时检查（默认开启时启动 12s 检查一次，之后每 6 小时检查一次）。
+  void configureAutoCheck({
+    required bool enabled,
+    required Future<
+            ({
+              String currentVersion,
+              String? serverBaseUrl,
+              String? apiKey,
+            })?> Function()
+        contextLoader,
+    Duration initialDelay = const Duration(seconds: 12),
+    Duration interval = const Duration(hours: 6),
+  }) {
+    if (!enabled) {
+      stopAutoCheck();
+      return;
+    }
+    if (_autoCheckEnabled && _periodicAutoCheckTimer != null) {
+      return;
+    }
+    stopAutoCheck();
+    _autoCheckEnabled = true;
+
+    Future<void> runSilent() async {
+      if (!mounted || !_autoCheckEnabled) return;
+      final ctx = await contextLoader();
+      if (!mounted || ctx == null || ctx.currentVersion.trim().isEmpty) return;
+      await checkForUpdate(
+        currentVersion: ctx.currentVersion,
+        serverBaseUrl: ctx.serverBaseUrl,
+        apiKey: ctx.apiKey,
+        silent: true,
+      );
+    }
+
+    _initialAutoCheckTimer = Timer(initialDelay, () => unawaited(runSilent()));
+    _periodicAutoCheckTimer = Timer.periodic(
+      interval,
+      (_) => unawaited(runSilent()),
+    );
+  }
+
+  /// 停止所有自动检查更新定时器。
+  void stopAutoCheck() {
+    _autoCheckEnabled = false;
+    _initialAutoCheckTimer?.cancel();
+    _initialAutoCheckTimer = null;
+    _periodicAutoCheckTimer?.cancel();
+    _periodicAutoCheckTimer = null;
+  }
 
   /// 记录用户当前是否停留在设置页，用于在后台下载完成时决定静默提示还是直接拉起安装。
   /// 不写入 Riverpod 状态，避免页面 dispose 期间触发多余重绘。
@@ -230,20 +310,24 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     _settingsPageVisible = visible;
   }
 
-  /// 检查最新版本并探测本地是否已有同版本完整缓存包。
+  /// 检查最新版本并探测本地是否已有同版本完整缓存包；[silent] 为 true 时后台静默执行不打扰界面。
   Future<AppUpdateCheckOutcome?> checkForUpdate({
     required String currentVersion,
     String? serverBaseUrl,
     String? apiKey,
+    bool silent = false,
   }) async {
     if (state.isChecking || state.isDownloading || state.isInstalling) {
       return null;
     }
-    state = state.copyWith(
-      phase: AppUpdatePhase.checking,
-      hint: '正在检查…',
-      errorMessage: null,
-    );
+    if (!silent) {
+      state = state.copyWith(
+        phase: AppUpdatePhase.checking,
+        hint: '正在检查…',
+        errorMessage: null,
+        backgroundOnly: false,
+      );
+    }
     try {
       final result = await _service.checkLatest(
         currentVersion,
@@ -252,26 +336,32 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       );
       if (!mounted) return null;
       if (!result.ok) {
+        if (silent) return null;
         final msg = result.message ?? '检查失败';
         state = state.copyWith(
           phase: AppUpdatePhase.error,
           hint: msg,
           errorMessage: msg,
+          backgroundOnly: false,
         );
         return AppUpdateCheckOutcome(result: result);
       }
       if (!result.hasUpdate) {
-        state = state.copyWith(
-          phase: AppUpdatePhase.upToDate,
-          checkResult: result,
-          tag: result.tag,
-          hint: '已是最新（${result.tag}）',
-          readyInstallerPath: null,
-          errorMessage: null,
-          bannerDismissed: true,
-        );
+        if (!silent) {
+          state = state.copyWith(
+            phase: AppUpdatePhase.upToDate,
+            checkResult: result,
+            tag: result.tag,
+            hint: '已是最新（${result.tag}）',
+            readyInstallerPath: null,
+            errorMessage: null,
+            bannerDismissed: true,
+            backgroundOnly: false,
+          );
+        }
         return AppUpdateCheckOutcome(result: result);
       }
+      final ignored = silent && result.tag == state.ignoredTag;
       if (!result.hasDownloadSource) {
         state = state.copyWith(
           phase: AppUpdatePhase.available,
@@ -279,6 +369,8 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
           tag: result.tag,
           hint: '发现 ${result.tag}，但未找到安装包',
           errorMessage: null,
+          bannerDismissed: ignored,
+          backgroundOnly: silent,
         );
         return AppUpdateCheckOutcome(result: result);
       }
@@ -301,19 +393,21 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
             ? '已下载 ${result.tag}（可直接安装）'
             : '发现 ${result.tag}',
         errorMessage: null,
-        bannerDismissed: false,
+        bannerDismissed: ignored,
+        backgroundOnly: silent,
       );
       return AppUpdateCheckOutcome(
         result: result,
         cachedInstallerPath: cachedPath,
       );
     } catch (e) {
-      if (!mounted) return null;
+      if (!mounted || silent) return null;
       final msg = '检查失败：$e';
       state = state.copyWith(
         phase: AppUpdatePhase.error,
         hint: msg,
         errorMessage: msg,
+        backgroundOnly: false,
       );
       return AppUpdateCheckOutcome(
         result: AppUpdateCheckResult.failure(msg),
@@ -589,6 +683,16 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
   void dismissBanner() {
     if (!mounted || state.bannerDismissed) return;
     state = state.copyWith(bannerDismissed: true);
+  }
+
+  /// 忽略当前发现的版本，避免后续定时检查重复弹出右下角提醒。
+  Future<void> ignoreCurrentVersion(
+    Future<void> Function(String tag) persistIgnoredTag,
+  ) async {
+    final target = state.tag.trim();
+    if (!mounted || target.isEmpty) return;
+    state = state.copyWith(ignoredTag: target, bannerDismissed: true);
+    await persistIgnoredTag(target);
   }
 }
 

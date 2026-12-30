@@ -11,7 +11,7 @@ use core_types::command::{
     BatchUpgradeRequest, BatchUpgradeResponse, CommandListQuery, CommandListResponse,
     CommandPayload, CommandProgressRequest, CommandResultRequest, CommandType, CommandsPullRequest,
     CommandsPullResponse, EnqueueCommandRequest, EnqueueCommandResponse, MachineCommand,
-    ReleaseInfoResponse, COMMAND_APP_MONITOR,
+    ReleaseHistoryResponse, ReleaseInfoResponse, COMMAND_APP_MONITOR,
 };
 use serde::Deserialize;
 use store::StoreError;
@@ -197,6 +197,29 @@ pub async fn batch_upgrade(
 pub struct ReleaseLatestQuery {
     #[serde(default)]
     pub refresh: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ReleaseHistoryQuery {
+    #[serde(default)]
+    pub refresh: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/v2/releases` 获取历史发布版本及更新日志列表。
+pub async fn release_history(
+    State(state): State<Arc<AppState>>,
+    ApiQuery(query): ApiQuery<ReleaseHistoryQuery>,
+) -> Result<Json<ReleaseHistoryResponse>, ApiError> {
+    let force = parse_bool_flag(query.refresh.as_deref());
+    let limit = query.limit.unwrap_or(20);
+    let resp = state
+        .releases
+        .history(force, limit)
+        .await
+        .map_err(ApiError::upstream)?;
+    Ok(Json(resp))
 }
 
 /// `GET /api/v2/releases/latest` 获取软件源最新版本与各平台二进制资产清单。

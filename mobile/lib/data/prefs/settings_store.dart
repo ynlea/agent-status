@@ -56,6 +56,8 @@ class SettingsStore extends StateNotifier<AppSettings> {
   static const _kReducedMotion = 'reduced_motion';
   static const _kDesktopNotifyChannel = 'desktop_notify_channel';
   static const _kDesktopMonitor = 'desktop_monitor_enabled';
+  static const _kAutoCheckUpdates = 'auto_check_updates';
+  static const _kIgnoredUpdateTag = 'ignored_update_tag';
 
   NotificationLevel _readLevel(
     String levelKey,
@@ -161,6 +163,8 @@ class SettingsStore extends StateNotifier<AppSettings> {
       reducedMotion: _prefs.getBool(_kReducedMotion) ?? false,
       desktopNotifyChannel: desktopNotifyChannel,
       desktopMonitorEnabled: _prefs.getBool(_kDesktopMonitor) ?? true,
+      autoCheckUpdates: _prefs.getBool(_kAutoCheckUpdates) ?? true,
+      ignoredUpdateTag: (_prefs.getString(_kIgnoredUpdateTag) ?? '').trim(),
     );
     unawaited(_applyMobileMonitor(state));
     unawaited(_applyDesktopMonitor(state));
@@ -301,6 +305,14 @@ class SettingsStore extends StateNotifier<AppSettings> {
     if (prev.desktopMonitorEnabled != sanitized.desktopMonitorEnabled) {
       writes.add(
         _prefs.setBool(_kDesktopMonitor, sanitized.desktopMonitorEnabled),
+      );
+    }
+    if (prev.autoCheckUpdates != sanitized.autoCheckUpdates) {
+      writes.add(_prefs.setBool(_kAutoCheckUpdates, sanitized.autoCheckUpdates));
+    }
+    if (prev.ignoredUpdateTag != sanitized.ignoredUpdateTag) {
+      writes.add(
+        _prefs.setString(_kIgnoredUpdateTag, sanitized.ignoredUpdateTag),
       );
     }
     if (writes.isNotEmpty) {

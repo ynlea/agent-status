@@ -327,6 +327,23 @@ pub struct ReleaseInfoResponse {
     pub app_assets: Vec<ReleaseAsset>,
 }
 
+/// 历史发布单条更新日志摘要（`GET /api/v2/releases`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ReleaseHistoryItem {
+    pub version: String,
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at_ms: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+/// 历史发布版本与更新日志列表响应（`GET /api/v2/releases`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ReleaseHistoryResponse {
+    pub items: Vec<ReleaseHistoryItem>,
+}
+
 /// 代理状态探测范式枚举。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]

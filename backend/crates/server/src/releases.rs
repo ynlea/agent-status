@@ -4,7 +4,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::DateTime;
-use core_types::command::{ReleaseAsset, ReleaseInfoResponse};
+use core_types::command::{
+    ReleaseAsset, ReleaseHistoryItem, ReleaseHistoryResponse, ReleaseInfoResponse,
+};
 use foldhash::HashMap;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -82,6 +84,12 @@ struct CachedRelease {
 }
 
 #[derive(Debug, Clone)]
+struct CachedReleaseList {
+    items: Vec<ReleaseHistoryItem>,
+    fetched_at: Instant,
+}
+
+#[derive(Debug, Clone)]
 pub enum ReleaseDownloadResolution {
     LocalFile {
         path: PathBuf,
@@ -103,6 +111,7 @@ pub struct ReleaseProxy {
     base_url: Option<String>,
     client: reqwest::Client,
     latest_cache: Mutex<Option<CachedRelease>>,
+    history_cache: Mutex<Option<CachedReleaseList>>,
 }
 
 impl ReleaseProxy {
@@ -121,6 +130,7 @@ impl ReleaseProxy {
             base_url: cleaned_base,
             client,
             latest_cache: Mutex::new(None),
+            history_cache: Mutex::new(None),
         }
     }
 
@@ -158,6 +168,106 @@ impl ReleaseProxy {
             });
         }
         Ok(fresh)
+    }
+
+    /// 获取最近发布版本及其更新日志（GitHub 源拉取历史列表，本地/镜像源回退为最新版本单条）。
+    pub async fn history(
+        &self,
+        force_refresh: bool,
+        limit: usize,
+    ) -> Result<ReleaseHistoryResponse, String> {
+        let capped = limit.clamp(1, 30);
+        if self.local_mirror_dir().is_some() || self.http_mirror_base().is_some() {
+            let latest = self.latest(force_refresh).await?;
+            return Ok(ReleaseHistoryResponse {
+                items: vec![ReleaseHistoryItem {
+                    version: latest.version,
+                    tag: latest.tag,
+                    published_at_ms: latest.published_at_ms,
+                    notes: latest.notes,
+                }],
+            });
+        }
+
+        if !force_refresh {
+            if let Ok(guard) = self.history_cache.lock() {
+                if let Some(cached) = guard.as_ref() {
+                    if cached.fetched_at.elapsed() < GITHUB_CACHE_TTL {
+                        return Ok(ReleaseHistoryResponse {
+                            items: cached.items.iter().take(capped).cloned().collect(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let items = self.fetch_github_history(capped.max(20)).await?;
+        if let Ok(mut guard) = self.history_cache.lock() {
+            *guard = Some(CachedReleaseList {
+                items: items.clone(),
+                fetched_at: Instant::now(),
+            });
+        }
+        Ok(ReleaseHistoryResponse {
+            items: items.into_iter().take(capped).collect(),
+        })
+    }
+
+    async fn fetch_github_history(&self, per_page: usize) -> Result<Vec<ReleaseHistoryItem>, String> {
+        if self.repo.is_empty() {
+            return Err(String::from("release repository not configured"));
+        }
+        let url = format!(
+            "https://api.github.com/repos/{}/releases?per_page={}",
+            self.repo,
+            per_page.clamp(1, 30)
+        );
+        let mut req = self
+            .client
+            .get(&url)
+            .timeout(RELEASE_HTTP_TIMEOUT)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "qingya-server/2.0");
+        if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                req = req.header("Authorization", format!("Bearer {trimmed}"));
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("github releases list fetch: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("github releases list HTTP {}", resp.status()));
+        }
+        let list: Vec<GithubRelease> = resp
+            .json()
+            .await
+            .map_err(|e| format!("decode github releases list: {e}"))?;
+
+        let mut out = Vec::with_capacity(list.len());
+        for gh in list {
+            if gh.draft {
+                continue;
+            }
+            let version = gh.tag_name.trim().trim_start_matches('v').to_owned();
+            if version.is_empty() {
+                continue;
+            }
+            let published_at_ms = gh
+                .published_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp_millis());
+            out.push(ReleaseHistoryItem {
+                version,
+                tag: gh.tag_name,
+                published_at_ms,
+                notes: gh.body.filter(|s| !s.trim().is_empty()),
+            });
+        }
+        Ok(out)
     }
 
     /// 解析指定目标平台或文件名的下载目标（本地零拷贝路径、代理校验缓存或上游 302 重定向）。
@@ -499,6 +609,8 @@ impl ReleaseProxy {
 #[derive(Debug, Deserialize)]
 struct GithubRelease {
     tag_name: String,
+    #[serde(default)]
+    draft: bool,
     #[serde(default)]
     published_at: Option<String>,
     #[serde(default)]

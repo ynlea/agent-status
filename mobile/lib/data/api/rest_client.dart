@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+import '../../domain/changelog_parser.dart';
 import '../../domain/models.dart';
 import '../repo/server_info_provider.dart';
 
@@ -774,6 +775,29 @@ class RestClient {
     return ReleaseInfo.fromJson(
       await _decodeJsonObject(res.body),
     );
+  }
+
+  /// 查询服务端缓存的历史发布版本与更新日志列表。
+  Future<List<ReleaseHistoryItem>> fetchReleaseHistory({
+    bool refresh = false,
+    int limit = 20,
+  }) async {
+    final qp = <String, String>{
+      'limit': '${limit.clamp(1, 30)}',
+      if (refresh) 'refresh': '1',
+    };
+    final uri = _u('/api/v2/releases').replace(queryParameters: qp);
+    final res = await _client
+        .get(uri, headers: _headers)
+        .timeout(const Duration(seconds: 20));
+    _ensureOk(res);
+    final obj = await _decodeJsonObject(res.body);
+    final rawItems = obj['items'];
+    if (rawItems is! List) return const [];
+    return rawItems
+        .whereType<Map>()
+        .map((e) => ReleaseHistoryItem.fromJson(Map<String, dynamic>.from(e)))
+        .toList();
   }
 
   /// 查询当前中心服务端版本、校验摘要与自更新状态。

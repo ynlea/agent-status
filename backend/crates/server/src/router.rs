@@ -122,6 +122,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(commands_releases::batch_upgrade),
         )
         .route(
+            "/api/v2/releases",
+            get(commands_releases::release_history),
+        )
+        .route(
             "/api/v2/releases/latest",
             get(commands_releases::release_latest),
         )

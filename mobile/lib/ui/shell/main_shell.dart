@@ -12,6 +12,8 @@ import '../../data/desktop/desktop_monitor.dart';
 import '../../data/desktop/desktop_platform.dart';
 import '../../data/desktop/window_controller.dart';
 import '../../data/prefs/active_connection.dart';
+import '../../data/prefs/package_info_provider.dart';
+import '../../data/prefs/settings_store.dart';
 import '../../data/repo/mcp_repository.dart';
 import '../../data/repo/quota_repository.dart';
 import '../../data/repo/release_provider.dart';
@@ -26,6 +28,7 @@ import '../../theme/qingya_theme.dart';
 import '../pages/settings_page.dart';
 import '../widgets/common/app_update_banner.dart';
 import '../widgets/common/brand_mark.dart';
+import '../widgets/common/changelog_sheet.dart';
 import '../widgets/common/command_palette.dart';
 import '../widgets/common/glass_surface.dart';
 import '../widgets/common/liquid_nav_bar.dart';
@@ -303,7 +306,35 @@ class _MainShellState extends ConsumerState<MainShell>
         },
       );
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncTabVisibility());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncTabVisibility();
+      _syncAutoUpdateCheck();
+    });
+  }
+
+  void _syncAutoUpdateCheck([AppSettings? override]) {
+    if (!mounted) return;
+    final AppSettings settings = override ?? ref.read(settingsProvider);
+    final ctrl = ref.read(appUpdateControllerProvider.notifier);
+    _updateCtrl = ctrl;
+    ctrl.syncIgnoredTag(settings.ignoredUpdateTag);
+    ctrl.configureAutoCheck(
+      enabled: settings.autoCheckUpdates && !settings.demoMode,
+      contextLoader: () async {
+        if (!mounted) return null;
+        final cur = ref.read(settingsProvider);
+        if (!cur.autoCheckUpdates || cur.demoMode) return null;
+        final info = await ref.read(packageInfoProvider.future);
+        if (!mounted) return null;
+        final conn = ref.read(activeConnectionProvider);
+        final useOnline = conn.isOnlineMode && conn.canRequestApi;
+        return (
+          currentVersion: info.version,
+          serverBaseUrl: useOnline ? conn.baseUrl : null,
+          apiKey: useOnline ? conn.apiKey : null,
+        );
+      },
+    );
   }
 
   @override
@@ -592,6 +623,13 @@ class _MainShellState extends ConsumerState<MainShell>
       ),
     );
     final appUpdate = ref.watch(appUpdateControllerProvider);
+    ref.listen<AppSettings>(settingsProvider, (prev, next) {
+      if (prev?.autoCheckUpdates != next.autoCheckUpdates ||
+          prev?.demoMode != next.demoMode ||
+          prev?.ignoredUpdateTag != next.ignoredUpdateTag) {
+        _syncAutoUpdateCheck(next);
+      }
+    });
 
     final confirmCount = shellStats.confirmCount;
     final activeCount = shellStats.activeCount;
@@ -671,6 +709,9 @@ class _MainShellState extends ConsumerState<MainShell>
                         constraints: const BoxConstraints(maxWidth: 360),
                         child: AppUpdateFloatingBanner(
                           onOpenSettings: () => _onTap(6),
+                          onOpenChangelog: (ver) => unawaited(
+                            showChangelogSheet(context, highlightVersion: ver),
+                          ),
                         ),
                       ),
                     ),
@@ -731,6 +772,9 @@ class _MainShellState extends ConsumerState<MainShell>
                 child: AppUpdateFloatingBanner(
                   onOpenSettings: () =>
                       context.push('/mobile-settings?section=about'),
+                  onOpenChangelog: (ver) => unawaited(
+                    showChangelogSheet(context, highlightVersion: ver),
+                  ),
                 ),
               ),
             Positioned(

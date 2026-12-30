@@ -1160,6 +1160,21 @@ paths:
           description: Streamed or locally cached release binary
         '302':
           description: Redirect to upstream GitHub release asset
+  /api/v2/releases:
+    get:
+      tags:
+      - releases
+      operationId: release_history
+      responses:
+        '200':
+          description: Historical release changelog list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReleaseHistoryResponse'
+      security:
+      - bearer_auth: []
+      - qingya_key: []
   /api/v2/releases/latest:
     get:
       tags:
@@ -6032,6 +6047,35 @@ components:
         size:
           type: integer
           format: int64
+    ReleaseHistoryItem:
+      type: object
+      description: 历史发布单条更新日志摘要（`GET /api/v2/releases`）。
+      required:
+      - version
+      - tag
+      properties:
+        notes:
+          type:
+          - string
+          - 'null'
+        published_at_ms:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/i64'
+        tag:
+          type: string
+        version:
+          type: string
+    ReleaseHistoryResponse:
+      type: object
+      description: 历史发布版本与更新日志列表响应（`GET /api/v2/releases`）。
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReleaseHistoryItem'
     ReleaseInfoResponse:
       type: object
       description: 本地软件源缓存元数据响应（`GET /api/v2/releases/latest`）。

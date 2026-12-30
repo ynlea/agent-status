@@ -508,34 +508,17 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           notes_file="${RUNNER_TEMP}/release-notes.md"
 
-          # 上一个 tag（按版本排序，排除当前）
-          prev="$(git tag --list 'v*' --sort=-v:refname | grep -vxF "$tag" | head -n1 || true)"
+          # 校验标签、Cargo.toml、pubspec.yaml、CHANGELOG.md 与客户端内置日志完全一致
+          if [ -f backend/xtask/Cargo.toml ]; then
+            cargo run --manifest-path backend/Cargo.toml -p xtask -- verify-tag "$tag"
+          fi
 
           {
-            echo "## ${tag}"
-            echo
-            if [ -n "${prev}" ]; then
-              echo "相对上一版本：**${prev} → ${tag}**"
+            if [ -f CHANGELOG.md ] && [ -f backend/xtask/Cargo.toml ]; then
+              cargo run --quiet --manifest-path backend/Cargo.toml -p xtask -- notes "$tag"
               echo
-              echo "### 提交变更"
-              echo
-              if git merge-base "${prev}" "${tag}" >/dev/null 2>&1; then
-                git log --reverse --pretty=format:'- %s (%h)' "${prev}..${tag}"
-                echo
-              elif git rev-parse "${prev}" >/dev/null 2>&1; then
-                git log --reverse --pretty=format:'- %s (%h)' -n 10 "${tag}"
-                echo
-              else
-                echo "- （无法解析上一标签，改为列出本 tag 指向提交）"
-                git log -1 --pretty=format:'- %s (%h)'
-                echo
-              fi
             else
-              echo "首个发布版本。"
-              echo
-              echo "### 提交变更"
-              echo
-              git log --reverse --pretty=format:'- %s (%h)' "${tag}"
+              echo "## ${tag}"
               echo
             fi
             echo
