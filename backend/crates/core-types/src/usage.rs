@@ -131,6 +131,8 @@ pub struct UsageEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
@@ -185,6 +187,61 @@ pub struct UsageTimingPatch {
 }
 
 /// 单会话上下文窗口词元构成快照（仅存词元计数，不存任何对话原文）。
+/// 规范化思考等级或推理强度标识（统一小写、限长 24 字符、仅保留 `[a-z0-9_-]`，过滤占位值）。
+pub fn sanitize_thinking_level(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 24
+        || matches!(
+            trimmed.as_str(),
+            "null" | "undefined" | "unknown" | "default" | "<synthetic>"
+        )
+    {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// 从模型名后缀或括号等级提取思考等级（供将等级编入模型名的渠道兜底使用）。
+pub fn extract_thinking_level_from_model(model: &str) -> Option<String> {
+    let trimmed = model.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(inner) = trimmed
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once('('))
+        .filter(|(prefix, _)| !prefix.trim().is_empty())
+        .map(|(_, level)| level.trim())
+    {
+        if matches!(
+            inner,
+            "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        ) {
+            return Some(inner.to_owned());
+        }
+    }
+    for sep in ['-', '_'] {
+        if let Some((prefix, tail)) = trimmed.rsplit_once(sep) {
+            if !prefix.is_empty()
+                && matches!(
+                    tail,
+                    "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                )
+            {
+                return Some(tail.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// 计时补丁与事件的会话标识兼容判断：允许 rollout 文件名（含会话 UUID 后缀）与 OTel 会话 UUID 相互匹配。
 pub fn timing_session_ids_compatible(patch_sid: &str, event_sid: &str) -> bool {
     let patch = patch_sid.trim().to_ascii_lowercase();
@@ -675,6 +732,8 @@ pub struct UsageEventItem {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

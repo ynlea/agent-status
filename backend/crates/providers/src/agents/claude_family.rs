@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use core_types::common::now_timestamp_ms;
-use core_types::usage::{ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
+use core_types::usage::{sanitize_thinking_level, ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use serde_json::{Map, Value};
 
@@ -59,6 +59,7 @@ pub fn parse_claude_family_usage_file(
     let mut seen_keys = HashSet::with_capacity(64);
     let mut expect_turn_start = false;
     let mut session_title = String::new();
+    let mut last_effort = String::new();
     let capture_title = from_offset == 0;
 
     let (new_offset, file_size) =
@@ -73,6 +74,20 @@ pub fn parse_claude_family_usage_file(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
+
+            if typ == "api-request" {
+                if let Some(eff) = rec
+                    .get("params")
+                    .and_then(Value::as_object)
+                    .and_then(|p| p.get("output_config"))
+                    .and_then(Value::as_object)
+                    .and_then(|oc| first_str(oc, &["effort"]))
+                    .and_then(|s| sanitize_thinking_level(&s))
+                {
+                    last_effort = eff;
+                }
+                return;
+            }
 
             if typ == "user" || msg_role == "user" {
                 expect_turn_start = true;
@@ -170,6 +185,22 @@ pub fn parse_claude_family_usage_file(
             let duration_ms = first_i64(&rec, &["durationMs", "duration_ms"])
                 .unwrap_or(0)
                 .max(0);
+            let thinking_level = first_str(&rec, &["effort", "reasoning_effort", "thinking_level"])
+                .or_else(|| {
+                    msg.and_then(|m| m.get("output_config"))
+                        .and_then(Value::as_object)
+                        .and_then(|oc| first_str(oc, &["effort"]))
+                })
+                .or_else(|| {
+                    rec.get("params")
+                        .and_then(Value::as_object)
+                        .and_then(|p| p.get("output_config"))
+                        .and_then(Value::as_object)
+                        .and_then(|oc| first_str(oc, &["effort"]))
+                })
+                .and_then(|s| sanitize_thinking_level(&s))
+                .or_else(|| sanitize_thinking_level(&last_effort));
+
             let is_turn_start = std::mem::take(&mut expect_turn_start);
 
             events.push(UsageEvent {
@@ -179,6 +210,7 @@ pub fn parse_claude_family_usage_file(
                 account_key: None,
                 model: Some(model),
                 response_model,
+                thinking_level,
                 session_id: Some(sid),
                 parent_session_id: (!parent_sid.is_empty()).then_some(parent_sid),
                 session_title: (!session_title.is_empty()).then(|| session_title.clone()),
@@ -505,7 +537,7 @@ mod tests {
         let lines = concat!(
             "{\"type\":\"user\",\"sessionId\":\"parent-123\",\"timestamp\":\"2026-12-14T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"检查构建状态\"}}\n",
             "{\"type\":\"assistant\",\"sessionId\":\"parent-123\",\"timestamp\":\"2026-12-14T10:00:01Z\",\"message\":{\"id\":\"msg_same\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":\"chunk1\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n",
-            "{\"type\":\"assistant\",\"sessionId\":\"parent-123\",\"timestamp\":\"2026-12-14T10:00:02Z\",\"message\":{\"id\":\"msg_same\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":\"chunk2\",\"usage\":{\"input_tokens\":600,\"output_tokens\":100,\"cache_read_input_tokens\":4400,\"cache_creation\":{\"ephemeral_5m_input_tokens\":700,\"ephemeral_1h_input_tokens\":300}}}}\n",
+            "{\"type\":\"assistant\",\"sessionId\":\"parent-123\",\"timestamp\":\"2026-12-14T10:00:02Z\",\"effort\":\"xhigh\",\"message\":{\"id\":\"msg_same\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":\"chunk2\",\"usage\":{\"input_tokens\":600,\"output_tokens\":100,\"cache_read_input_tokens\":4400,\"cache_creation\":{\"ephemeral_5m_input_tokens\":700,\"ephemeral_1h_input_tokens\":300}}}}\n",
             "{\"type\":\"assistant\",\"sessionId\":\"parent-123\",\"timestamp\":\"2026-12-14T10:00:03Z\",\"message\":{\"id\":\"msg_same\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":\"dup\",\"usage\":{\"input_tokens\":600,\"output_tokens\":100}}}\n"
         );
         fs::write(&path, lines)?;
@@ -522,6 +554,7 @@ mod tests {
         assert_eq!(ev.cache_write_tokens, 1000);
         assert_eq!(ev.cache_write_1h_tokens, 300);
         assert_eq!(ev.response_model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(ev.thinking_level.as_deref(), Some("xhigh"));
 
         let ctx = parse_claude_family_context_breakdown(&path, "claude", &mut buf)?
             .ok_or("missing context")?;

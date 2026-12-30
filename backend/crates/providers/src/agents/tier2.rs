@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use core_types::common::now_timestamp_ms;
-use core_types::usage::{ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
+use core_types::usage::{sanitize_thinking_level, ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value};
@@ -266,6 +266,7 @@ pub fn parse_amp_thread_file(path: &Path) -> Result<Vec<UsageEvent>, ProviderErr
             account_key: None,
             model: Some(r.model),
             response_model: None,
+            thinking_level: None,
             session_id: Some(thread_id.clone()),
             parent_session_id: None,
             session_title: (!title.is_empty()).then(|| title.clone()),
@@ -434,6 +435,7 @@ pub fn parse_droid_settings_file(
         account_key: None,
         model: Some(model),
         response_model: None,
+        thinking_level: None,
         session_id: Some(sid.to_owned()),
         parent_session_id: None,
         session_title: None,
@@ -592,6 +594,7 @@ pub fn parse_goose_sqlite(
                         account_key: None,
                         model: Some(model.to_owned()),
                         response_model: None,
+                        thinking_level: None,
                         session_id: Some(sid),
                         parent_session_id: None,
                         session_title: None,
@@ -706,6 +709,7 @@ pub fn parse_goose_sqlite(
                         account_key: None,
                         model: Some(model),
                         response_model: None,
+                        thinking_level: None,
                         session_id: Some(sid),
                         parent_session_id: None,
                         session_title: (!clean_title.is_empty()).then_some(clean_title),
@@ -1114,6 +1118,8 @@ pub fn parse_zed_sqlite(
             .map(|t| clean_session_title_candidate(&t, 48))
             .unwrap_or_default();
         let cwd = zed_primary_folder(&folders, &order);
+        let thinking_level = first_str(&thread, &["thinking_effort", "thinkingEffort"])
+            .and_then(|s| sanitize_thinking_level(&s));
 
         events.push(UsageEvent {
             dedupe_key: format!("zed:{id}:{in_tok}+{out_tok}+{cw}+{cr}"),
@@ -1122,6 +1128,7 @@ pub fn parse_zed_sqlite(
             account_key: None,
             model: Some(model),
             response_model: None,
+            thinking_level,
             session_id: Some(id),
             parent_session_id,
             session_title: (!title.is_empty()).then_some(title),
@@ -1450,6 +1457,7 @@ pub fn parse_kiro_cli_session_json(path: &Path) -> Result<Vec<UsageEvent>, Provi
             account_key: None,
             model: Some(model.clone()),
             response_model: None,
+            thinking_level: None,
             session_id: Some(sid.clone()),
             parent_session_id: None,
             session_title: None,
@@ -1594,6 +1602,7 @@ pub fn parse_kiro_sqlite(db_path: &Path) -> Result<Vec<UsageEvent>, ProviderErro
                 account_key: None,
                 model: Some(model),
                 response_model: None,
+                thinking_level: None,
                 session_id: Some(sid.clone()),
                 parent_session_id: None,
                 session_title: None,
@@ -1817,6 +1826,7 @@ pub fn parse_grok_updates_file(
                             account_key: None,
                             model: Some(current_model.clone()),
                             response_model: None,
+                            thinking_level: None,
                             session_id: Some(sid.clone()),
                             parent_session_id: None,
                             session_title: None,
@@ -1854,6 +1864,7 @@ pub fn parse_grok_updates_file(
                     account_key: None,
                     model: Some(current_model.clone()),
                     response_model: None,
+                    thinking_level: None,
                     session_id: Some(sid.clone()),
                     parent_session_id: None,
                     session_title: None,
@@ -1883,6 +1894,7 @@ pub fn parse_grok_updates_file(
                     account_key: None,
                     model: Some(current_model.clone()),
                     response_model: None,
+                    thinking_level: None,
                     session_id: Some(sid.clone()),
                     parent_session_id: None,
                     session_title: None,
@@ -2001,6 +2013,7 @@ pub fn parse_grok_unified_log_file(
                 account_key: None,
                 model: Some(model),
                 response_model: None,
+                thinking_level: None,
                 session_id: Some(sid),
                 parent_session_id: None,
                 session_title: None,

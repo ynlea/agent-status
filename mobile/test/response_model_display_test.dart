@@ -95,6 +95,17 @@ void main() {
     });
     expect(empty.hasResponseModel, isFalse);
     expect(empty.hasDistinctResponseModel, isFalse);
+    expect(empty.hasThinkingLevel, isFalse);
+
+    final withThinking = UsageEventItem.fromJson(const {
+      'dedupe_key': 'pi:1',
+      'machine_id': 'm1',
+      'agent': 'pi',
+      'model': 'gpt-5.4',
+      'thinking_level': 'xhigh',
+    });
+    expect(withThinking.thinkingLevel, 'xhigh');
+    expect(withThinking.hasThinkingLevel, isTrue);
   });
 
   testWidgets(
@@ -120,6 +131,7 @@ void main() {
           agent: 'antigravity',
           model: 'gemini-4-neon-high',
           responseModel: 'neon-s',
+          thinkingLevel: 'high',
           sessionId: 's1',
           sessionTitle: '灰测验证',
           occurredAt: DateTime(2026, 12, 8, 13, 30),
@@ -168,6 +180,9 @@ void main() {
       expect(find.text('gemini-4-neon-high'), findsOneWidget);
       expect(find.text('neon-s'), findsOneWidget);
       expect(find.text('上游'), findsOneWidget);
+      expect(find.text('思考等级'), findsOneWidget);
+      expect(find.text('high'), findsOneWidget);
+      expect(find.text('-'), findsOneWidget);
       expect(find.text('gpt-5.4'), findsOneWidget);
 
       // 调用记录列表默认不展示会话列与会话标题，仅在打开的详情中展示

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use core_types::common::now_timestamp_ms;
-use core_types::usage::{ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
+use core_types::usage::{sanitize_thinking_level, ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use serde_json::{Map, Value};
 
@@ -138,6 +138,13 @@ pub fn parse_opencode_message_json(
     let response_model = first_str(rec, &["responseModelID", "response_model", "responseModel"])
         .as_deref()
         .and_then(sanitize_response_model);
+    let thinking_level = first_str(rec, &["variant", "thinkingLevel", "reasoning_effort"])
+        .or_else(|| {
+            rec.get("model")
+                .and_then(Value::as_object)
+                .and_then(|m| first_str(m, &["variant", "thinkingLevel", "reasoning_effort"]))
+        })
+        .and_then(|s| sanitize_thinking_level(&s));
 
     let sid = first_str(rec, &["sessionID", "session_id"])
         .or_else(|| (!row_session_id.trim().is_empty()).then(|| row_session_id.trim().to_owned()))
@@ -190,6 +197,7 @@ pub fn parse_opencode_message_json(
         account_key: None,
         model: Some(model),
         response_model,
+        thinking_level,
         session_id: Some(sid),
         parent_session_id: clean_parent,
         session_title: (!clean_title.is_empty()).then_some(clean_title),
@@ -625,7 +633,7 @@ mod tests {
             "INSERT INTO session VALUES ('grand', 'child', '/proj', '孙任务', ?1)",
             [now_sec],
         )?;
-        let msg_json = r#"{"id":"msg-1","role":"assistant","parentID":"user-1","modelID":"claude-sonnet-4-6","tokens":{"input":400,"output":120,"reasoning":50,"cache":{"read":1600,"write":200}},"cost":0.02}"#;
+        let msg_json = r#"{"id":"msg-1","role":"assistant","parentID":"user-1","modelID":"claude-sonnet-4-6","variant":"high","tokens":{"input":400,"output":120,"reasoning":50,"cache":{"read":1600,"write":200}},"cost":0.02}"#;
         conn.execute(
             "INSERT INTO message VALUES ('msg-1', 'grand', ?1, ?1, ?2)",
             rusqlite::params![now_sec, msg_json],
@@ -644,6 +652,7 @@ mod tests {
         assert!(ev.is_turn_start);
         assert_eq!(ev.input_tokens, 400);
         assert_eq!(ev.cache_read_tokens, 1600);
+        assert_eq!(ev.thinking_level.as_deref(), Some("high"));
 
         // 秒级 time_updated 必须能被上下文提取器识别，不被毫秒级截断过滤。
         let snaps = parse_opencode_schema_context_breakdowns(

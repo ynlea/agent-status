@@ -1056,6 +1056,7 @@ mod tests {
             account_key: None,
             model: Some(String::from("claude-sonnet-4-6")),
             response_model: None,
+            thinking_level: None,
             session_id: Some(String::from("s1")),
             parent_session_id: None,
             session_title: None,

@@ -949,6 +949,11 @@ class _RequestRecordsPageState extends ConsumerState<RequestRecordsPage> {
                             ),
                             const SizedBox(width: 10),
                             SizedBox(
+                              width: ultraWide ? 96 : 74,
+                              child: const _TableHeadCell(label: '思考等级'),
+                            ),
+                            const SizedBox(width: 10),
+                            SizedBox(
                               width: ultraWide ? 164 : 118,
                               child: const _TableHeadCell(
                                 label: '输入 / 上下文',
@@ -1379,6 +1384,14 @@ class _RecordTableRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               SizedBox(
+                width: ultraWide ? 96 : 74,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: _ThinkingLevelPill(level: item.thinkingLevel),
+                ),
+              ),
+              const SizedBox(width: 10),
+              SizedBox(
                 width: ultraWide ? 164 : 118,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
@@ -1787,7 +1800,9 @@ class _CompactRecordCard extends StatelessWidget {
                       ),
                     ],
                   ),
-                  if (subTitle.isNotEmpty || item.promptTier > 0) ...[
+                  if (subTitle.isNotEmpty ||
+                      item.hasThinkingLevel ||
+                      item.promptTier > 0) ...[
                     const SizedBox(height: 6),
                     Row(
                       children: [
@@ -1804,6 +1819,13 @@ class _CompactRecordCard extends StatelessWidget {
                                 )
                               : const SizedBox.shrink(),
                         ),
+                        if (item.hasThinkingLevel) ...[
+                          const SizedBox(width: 8),
+                          _ThinkingLevelPill(
+                            level: item.thinkingLevel,
+                            compact: true,
+                          ),
+                        ],
                         if (item.promptTier > 0) ...[
                           const SizedBox(width: 8),
                           _PromptTierPill(tier: item.promptTier),
@@ -2220,6 +2242,11 @@ class _RequestRecordDetailView extends StatelessWidget {
                         label: '推理',
                         value: formatCompactInt(item.reasoningTokens),
                       ),
+                    if (item.hasThinkingLevel)
+                      _DetailKVRow(
+                        label: '思考等级',
+                        value: item.thinkingLevel,
+                      ),
                     _DetailKVRow(
                       label: '缓存读取',
                       value: formatCompactInt(item.cacheHitTokens),
@@ -2338,6 +2365,65 @@ class _UpstreamModelTag extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _ThinkingLevelPill extends StatelessWidget {
+  const _ThinkingLevelPill({
+    required this.level,
+    this.compact = false,
+  });
+
+  final String level;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.qingya;
+    final clean = level.trim().toLowerCase();
+    if (clean.isEmpty) {
+      if (compact) return const SizedBox.shrink();
+      return Text(
+        '-',
+        style: qingyaMonoStyle(
+          size: 12,
+          weight: FontWeight.w400,
+          color: c.textTertiary,
+          tabular: false,
+        ),
+      );
+    }
+
+    final (Color bg, Color fg) = switch (clean) {
+      'xhigh' || 'max' || 'highest' => (c.confirmSoft, c.confirm),
+      'high' || 'adaptive' || 'dynamic' => (c.workingSoft, c.working),
+      _ => (c.surfaceSubtle.withValues(alpha: 0.9), c.textSecondary),
+    };
+
+    return Tooltip(
+      message: '思考等级：$clean',
+      child: Container(
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 6 : 7,
+          vertical: compact ? 1.5 : 2,
+        ),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(QingyaRadius.pill),
+        ),
+        child: Text(
+          clean,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: qingyaMonoStyle(
+            size: compact ? 10 : 10.5,
+            weight: FontWeight.w600,
+            color: fg,
+            tabular: false,
+          ),
+        ),
       ),
     );
   }

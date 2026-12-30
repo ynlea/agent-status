@@ -31,6 +31,7 @@ fn base_event(key: &str, occurred_at_ms: i64) -> UsageEvent {
         account_key: None,
         model: Some(String::from("claude-sonnet-4-6")),
         response_model: None,
+        thinking_level: None,
         session_id: Some(String::from("sess-main")),
         parent_session_id: None,
         session_title: Some(String::from("核心存储性能优化方案")),
@@ -907,5 +908,102 @@ fn usage_rebuild_rollups_idempotency_and_summary_previous_period() -> TestResult
     })?;
     assert_eq!(before.total, after.total);
     assert_eq!(before.items, after.items);
+    Ok(())
+}
+
+#[test]
+fn thinking_level_persists_backfills_and_derives_for_antigravity(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = SqliteStore::open(&dir.path().join("thinking.db"))?;
+    let t0 = 1_765_700_000_000_i64;
+
+    let mut codex_empty = base_event("tl-cx-1", t0);
+    codex_empty.agent = String::from("codex");
+    codex_empty.model = Some(String::from("gpt-6.3-astra"));
+    codex_empty.thinking_level = None;
+
+    let mut ag_suffix = base_event("tl-ag-1", t0 + 1_000);
+    ag_suffix.agent = String::from("antigravity");
+    ag_suffix.model = Some(String::from("gemini-helium-xhigh"));
+    ag_suffix.thinking_level = None;
+
+    store.apply_usage_report(&UsageReportRequest {
+        machine_id: String::from("m-tl"),
+        machine_name: String::from("TL Host"),
+        platform: String::from("linux"),
+        reported_at_ms: t0 + 2_000,
+        events: vec![codex_empty.clone(), ag_suffix],
+        timing_patches: Vec::new(),
+        context_snapshots: Vec::new(),
+    })?;
+
+    // 重复 dedupe_key 仅回填空的 thinking_level，不修改词元。
+    codex_empty.thinking_level = Some(String::from("XHigh"));
+    store.apply_usage_report(&UsageReportRequest {
+        machine_id: String::from("m-tl"),
+        machine_name: String::from("TL Host"),
+        platform: String::from("linux"),
+        reported_at_ms: t0 + 3_000,
+        events: vec![codex_empty],
+        timing_patches: Vec::new(),
+        context_snapshots: Vec::new(),
+    })?;
+
+    let resp = store.list_usage_events(&UsageEventsQuery {
+        machine_id: Some(String::from("m-tl")),
+        ..UsageEventsQuery::default()
+    })?;
+    assert_eq!(resp.items.len(), 2);
+    let ag = resp
+        .items
+        .iter()
+        .find(|i| i.agent == "antigravity")
+        .ok_or("missing ag")?;
+    let cx = resp
+        .items
+        .iter()
+        .find(|i| i.agent == "codex")
+        .ok_or("missing cx")?;
+    assert_eq!(ag.thinking_level.as_deref(), Some("xhigh"));
+    assert_eq!(cx.thinking_level.as_deref(), Some("xhigh"));
+
+    // 校验旧库升级：缺少 thinking_level 列时 init_schema 会幂等补列。
+    let legacy_conn = rusqlite::Connection::open_in_memory()?;
+    legacy_conn.execute_batch(
+        "CREATE TABLE usage_events (
+           dedupe_key TEXT PRIMARY KEY,
+           machine_id TEXT NOT NULL,
+           agent TEXT NOT NULL,
+           account_key TEXT NOT NULL DEFAULT '',
+           model TEXT NOT NULL DEFAULT 'unknown',
+           response_model TEXT NOT NULL DEFAULT '',
+           session_id TEXT NOT NULL DEFAULT '',
+           parent_session_id TEXT NOT NULL DEFAULT '',
+           cwd TEXT NOT NULL DEFAULT '',
+           occurred_at_ms INTEGER NOT NULL,
+           input_tokens INTEGER NOT NULL DEFAULT 0,
+           output_tokens INTEGER NOT NULL DEFAULT 0,
+           reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+           cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+           cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,
+           cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+           reported_cost_usd REAL,
+           prompt_tier INTEGER NOT NULL DEFAULT 0,
+           duration_ms INTEGER NOT NULL DEFAULT 0,
+           ttft_ms INTEGER NOT NULL DEFAULT 0,
+           streaming_ms INTEGER NOT NULL DEFAULT 0,
+           is_turn_start INTEGER NOT NULL DEFAULT 0
+         );",
+    )?;
+    store::schema::init_schema(&legacy_conn)?;
+    store::schema::init_schema(&legacy_conn)?;
+    let has_col: bool = legacy_conn
+        .prepare("PRAGMA table_info('usage_events')")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|c| c == "thinking_level");
+    assert!(has_col);
     Ok(())
 }

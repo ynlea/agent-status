@@ -397,6 +397,7 @@ fn load_insight_event_rows(
             account_key: None,
             model: Some(model),
             response_model: None,
+            thinking_level: None,
             session_id: (!sid.is_empty()).then_some(sid),
             parent_session_id: (!psid.is_empty()).then_some(psid),
             session_title: (!title.is_empty()).then_some(title.clone()),

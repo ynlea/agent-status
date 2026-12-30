@@ -194,6 +194,7 @@ impl UsageScanner for CatalogUsageScanner {
                 .unwrap_or(cursor.last_row_id),
             kind: kind.clone(),
             last_model: cursor.last_model.clone().unwrap_or_default(),
+            last_thinking_level: String::new(),
             last_cwd: cursor.last_cwd.clone().unwrap_or_default(),
             last_parent: cursor.last_parent.clone().unwrap_or_default(),
             last_total: None,
@@ -355,6 +356,7 @@ impl UsageSyncer {
                 timing_backfill_version: 1,
                 context_backfill_version: 1,
                 response_model_backfill_version: 1,
+                thinking_level_backfill_version: 1,
                 dsh_multiframe_backfill_done: true,
                 files: BTreeMap::new(),
                 hermes_totals: BTreeMap::new(),
@@ -1343,12 +1345,13 @@ fn scan_single_file_kind(
                 }
                 "pi" | "omp" | "omo" | "openclaw-jsonl" => {
                     let agent = usage_kind_agent(kind);
-                    let (evs, off, sz, lm, lc) = parse_pi_family_usage_file(
+                    let (evs, off, sz, lm, lc, ltl) = parse_pi_family_usage_file(
                         path,
                         &agent,
                         cur.offset,
                         &cur.last_model,
                         &cur.last_cwd,
+                        &cur.last_thinking_level,
                         line_buf,
                     )?;
                     out.events.extend(evs);
@@ -1356,6 +1359,7 @@ fn scan_single_file_kind(
                     cur.size = sz;
                     cur.last_model = lm;
                     cur.last_cwd = lc;
+                    cur.last_thinking_level = ltl;
                 }
                 "kimi" => {
                     let (evs, off, sz, lm, lc) = parse_kimi_usage_file(
@@ -1643,6 +1647,7 @@ fn rebind_server_if_needed(state: &mut UsageCursorState, server_url: &str) -> bo
             timing_backfill_version: 1,
             context_backfill_version: 1,
             response_model_backfill_version: 1,
+            thinking_level_backfill_version: 1,
             dsh_multiframe_backfill_done: true,
             files: BTreeMap::new(),
             hermes_totals: BTreeMap::new(),
@@ -1733,6 +1738,31 @@ fn apply_upgrade_backfill_healers(state: &mut UsageCursorState) -> bool {
             }
         }
         state.dsh_multiframe_backfill_done = true;
+        changed = true;
+    }
+    if state.thinking_level_backfill_version < 1 {
+        for cur in state.files.values_mut() {
+            if matches!(
+                cur.kind.as_str(),
+                "codex"
+                    | "claude"
+                    | "opencode-db"
+                    | "opencode-json"
+                    | "pi"
+                    | "omp"
+                    | "copilot-db"
+                    | "copilot-state"
+                    | "zed-db"
+                    | "antigravity"
+            ) {
+                let kind = cur.kind.clone();
+                *cur = FileCursor {
+                    kind,
+                    ..FileCursor::default()
+                };
+            }
+        }
+        state.thinking_level_backfill_version = 1;
         changed = true;
     }
     changed
@@ -1891,6 +1921,7 @@ mod tests {
             timing_backfill_version: 1,
             context_backfill_version: 1,
             response_model_backfill_version: 1,
+            thinking_level_backfill_version: 1,
             dsh_multiframe_backfill_done: false,
             files,
             ..UsageCursorState::default()

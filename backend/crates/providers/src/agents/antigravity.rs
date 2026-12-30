@@ -5,7 +5,10 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use core_types::common::{now_timestamp_ms, TimestampMs};
-use core_types::usage::{ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
+use core_types::usage::{
+    extract_thinking_level_from_model, sanitize_thinking_level, ContextBreakdownSource,
+    SessionContextBreakdown, UsageEvent,
+};
 use foldhash::{HashMap, HashMapExt};
 use serde_json::Value;
 use url::Url;
@@ -515,6 +518,9 @@ pub fn parse_antigravity_usage_file_with_meta(
             let model = first_str(&rec, &["model"])
                 .or_else(|| resp_model.clone())
                 .unwrap_or_else(|| String::from("unknown"));
+            let thinking_level = first_str(&rec, &["thinking_level", "reasoning_effort"])
+                .and_then(|s| sanitize_thinking_level(&s))
+                .or_else(|| extract_thinking_level_from_model(&model));
             let occurred_at_ms = parse_time_field_ms(&rec, "created_at")
                 .or_else(|| parse_time_field_ms(&rec, "timestamp"))
                 .unwrap_or_else(now_timestamp_ms);
@@ -528,6 +534,7 @@ pub fn parse_antigravity_usage_file_with_meta(
                 account_key: None,
                 model: Some(model),
                 response_model: resp_model,
+                thinking_level,
                 session_id: Some(conv_id.clone()),
                 parent_session_id: (!cur_parent.is_empty()).then(|| cur_parent.clone()),
                 session_title: (!session_title.is_empty()).then(|| session_title.clone()),
@@ -757,6 +764,19 @@ mod tests {
         assert_eq!(
             ev_orca.first().and_then(|e| e.session_title.as_deref()),
             Some("优化用量扫描性能")
+        );
+        // Antigravity 从模型名后缀兜底解析思考等级（无后缀时保持 None）。
+        assert_eq!(
+            ev_orca.first().and_then(|e| e.thinking_level.as_deref()),
+            None
+        );
+        assert_eq!(
+            core_types::usage::extract_thinking_level_from_model("gemini-helium-high").as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            core_types::usage::extract_thinking_level_from_model("Gemini 4 Neon (XHigh)").as_deref(),
+            Some("xhigh")
         );
         Ok(())
     }

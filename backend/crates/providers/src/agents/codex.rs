@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use core_types::common::now_timestamp_ms;
-use core_types::usage::{ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
+use core_types::usage::{sanitize_thinking_level, ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
 use foldhash::{HashMap, HashMapExt};
 use serde_json::{Map, Value};
 
@@ -101,6 +101,42 @@ pub fn codex_model_from_payload(payload: &Map<String, Value>) -> Option<String> 
                 .and_then(Value::as_object)
                 .and_then(|st| first_str(st, &["model"]))
         })
+}
+
+/// 从 Codex `turn_context` 或 `thread_settings_applied` 载荷提取推理强度。
+fn codex_effort_from_payload(payload: &Map<String, Value>) -> Option<String> {
+    first_str(payload, &["effort", "reasoning_effort"])
+        .or_else(|| {
+            payload
+                .get("thread_settings")
+                .and_then(Value::as_object)
+                .and_then(|ts| first_str(ts, &["reasoning_effort", "effort"]))
+        })
+        .or_else(|| {
+            payload
+                .get("thread_settings")
+                .and_then(Value::as_object)
+                .and_then(|ts| ts.get("collaboration_mode"))
+                .and_then(Value::as_object)
+                .and_then(|cm| cm.get("settings"))
+                .and_then(Value::as_object)
+                .and_then(|st| first_str(st, &["reasoning_effort", "effort"]))
+        })
+        .or_else(|| {
+            payload
+                .get("collaboration_mode")
+                .and_then(Value::as_object)
+                .and_then(|cm| cm.get("settings"))
+                .and_then(Value::as_object)
+                .and_then(|st| first_str(st, &["reasoning_effort", "effort"]))
+        })
+        .or_else(|| {
+            payload
+                .get("item")
+                .and_then(Value::as_object)
+                .and_then(|item| first_str(item, &["reasoning_effort", "effort"]))
+        })
+        .and_then(|s| sanitize_thinking_level(&s))
 }
 
 /// Codex rollout 元数据（用于构建父子线程索引与复放前缀去重）。
@@ -415,6 +451,7 @@ pub fn parse_codex_usage_file_with_state(
             &mut cur_model,
             &mut cur_cwd,
             &mut cur_parent,
+            &mut turn_state.thinking_level,
             &mut last_total,
             line_buf,
         )?;
@@ -452,13 +489,16 @@ pub fn parse_codex_usage_file_with_state(
                     }
                 }
                 "turn_context" => {
-                    // 回合计时锚点由 task_started / 上一步工具输出维护，复位状态时保留。
+                    // 回合计时锚点由 task_started / 上一步工具输出维护，复位状态时保留思考等级。
                     let turn_start_ns = turn_state.turn_start_ns;
                     let last_tool_output_ns = turn_state.last_tool_output_ns;
+                    let saved_thinking = turn_state.thinking_level.clone();
                     turn_state = CodexTurnState {
                         expect_turn_start: true,
                         turn_start_ns,
                         last_tool_output_ns,
+                        thinking_level: codex_effort_from_payload(payload)
+                            .unwrap_or(saved_thinking),
                         ..CodexTurnState::default()
                     };
                     first_in_batch_idx = None;
@@ -515,11 +555,18 @@ pub fn parse_codex_usage_file_with_state(
                             turn_state.step_last_item_ns = 0;
                             turn_state.last_tool_output_ns = 0;
                         }
+                        "thread_settings_applied" => {
+                            if let Some(eff) = codex_effort_from_payload(payload) {
+                                turn_state.thinking_level = eff;
+                            }
+                        }
                         "user_message" => {
                             let turn_start_ns = parse_rfc3339_ns(&rec, "timestamp").unwrap_or(0);
+                            let saved_thinking = turn_state.thinking_level.clone();
                             turn_state = CodexTurnState {
                                 expect_turn_start: true,
                                 turn_start_ns,
+                                thinking_level: saved_thinking,
                                 ..CodexTurnState::default()
                             };
                             first_in_batch_idx = None;
@@ -651,6 +698,7 @@ pub fn parse_codex_usage_file_with_state(
                                 account_key: None,
                                 model: Some(model.clone()),
                                 response_model,
+                                thinking_level: sanitize_thinking_level(&turn_state.thinking_level),
                                 session_id: Some(sid.clone()),
                                 parent_session_id: clean_parent.clone(),
                                 session_title: (!session_title.is_empty())
@@ -736,6 +784,9 @@ pub fn parse_codex_usage_file_with_state(
                                     model: (!turn_state.model.is_empty())
                                         .then(|| turn_state.model.clone()),
                                     response_model: None,
+                                    thinking_level: sanitize_thinking_level(
+                                        &turn_state.thinking_level,
+                                    ),
                                     session_id: (!turn_state.session_id.is_empty())
                                         .then(|| turn_state.session_id.clone()),
                                     parent_session_id: (!turn_state.parent_session_id.is_empty())
@@ -786,6 +837,7 @@ fn recover_codex_prefix(
     cur_model: &mut String,
     cur_cwd: &mut String,
     cur_parent: &mut String,
+    cur_thinking_level: &mut String,
     last_total: &mut CodexTotalBaseline,
     line_buf: &mut String,
 ) -> Result<(), ProviderError> {
@@ -829,8 +881,19 @@ fn recover_codex_prefix(
                 if let Some(m) = codex_model_from_payload(payload) {
                     *cur_model = m;
                 }
+                if let Some(eff) = codex_effort_from_payload(payload) {
+                    *cur_thinking_level = eff;
+                }
                 if let Some(c) = first_str(payload, &["cwd"]) {
                     *cur_cwd = c;
+                }
+            }
+            "event_msg"
+                if payload.get("type").and_then(Value::as_str)
+                    == Some("thread_settings_applied") =>
+            {
+                if let Some(eff) = codex_effort_from_payload(payload) {
+                    *cur_thinking_level = eff;
                 }
             }
             "event_msg"
@@ -1211,7 +1274,7 @@ mod tests {
         let path = dir.path().join("rollout-2026-12-14-single.jsonl");
         let body = concat!(
             "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-14T10:00:00Z\",\"payload\":{\"type\":\"task_started\"}}\n",
-            "{\"type\":\"turn_context\",\"timestamp\":\"2026-12-14T10:00:00.100Z\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n",
+            "{\"type\":\"turn_context\",\"timestamp\":\"2026-12-14T10:00:00.100Z\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"effort\":\"xhigh\"}}\n",
             "{\"type\":\"response_item\",\"timestamp\":\"2026-12-14T10:00:02.000Z\",\"payload\":{\"type\":\"reasoning\"}}\n",
             "{\"type\":\"response_item\",\"timestamp\":\"2026-12-14T10:00:03.000Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\"}}\n",
             "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-14T10:00:03.001Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":0,\"output_tokens\":100},\"last_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":0,\"output_tokens\":100}}}}\n",
@@ -1226,6 +1289,7 @@ mod tests {
         assert_eq!(ev.ttft_ms, 2100);
         assert_eq!(ev.duration_ms, 3300);
         assert_eq!(ev.streaming_ms, 1200);
+        assert_eq!(ev.thinking_level.as_deref(), Some("xhigh"));
         Ok(())
     }
 }

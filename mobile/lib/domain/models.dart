@@ -2089,6 +2089,7 @@ class UsageEventItem {
     required this.agent,
     required this.model,
     this.responseModel = '',
+    this.thinkingLevel = '',
     this.sessionId = '',
     this.parentSessionId = '',
     this.sessionTitle = '',
@@ -2124,6 +2125,7 @@ class UsageEventItem {
   final String agent;
   final String model;
   final String responseModel;
+  final String thinkingLevel;
   final String sessionId;
   final String parentSessionId;
   final String sessionTitle;
@@ -2155,6 +2157,8 @@ class UsageEventItem {
   int get outputTotal => effectiveOutput > 0 ? effectiveOutput : (outputTokens + reasoningTokens);
 
   bool get hasResponseModel => responseModel.trim().isNotEmpty;
+
+  bool get hasThinkingLevel => thinkingLevel.trim().isNotEmpty;
 
   bool get hasDistinctResponseModel =>
       hasResponseModel &&
@@ -2214,6 +2218,7 @@ class UsageEventItem {
       agent: '${json['agent'] ?? ''}',
       model: '${json['model'] ?? ''}',
       responseModel: '${json['response_model'] ?? ''}'.trim(),
+      thinkingLevel: '${json['thinking_level'] ?? ''}'.trim(),
       sessionId: '${json['session_id'] ?? ''}',
       parentSessionId: '${json['parent_session_id'] ?? ''}',
       sessionTitle: '${json['session_title'] ?? ''}',

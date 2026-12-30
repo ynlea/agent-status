@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
   account_key           TEXT NOT NULL DEFAULT '',
   model                 TEXT NOT NULL DEFAULT 'unknown',
   response_model        TEXT NOT NULL DEFAULT '',
+  thinking_level        TEXT NOT NULL DEFAULT '',
   session_id            TEXT NOT NULL DEFAULT '',
   parent_session_id     TEXT NOT NULL DEFAULT '',
   cwd                   TEXT NOT NULL DEFAULT '',
@@ -519,9 +520,30 @@ CREATE VIRTUAL TABLE IF NOT EXISTS session_rollups_fts USING fts5(
 );
 "#;
 
+/// 兼容旧库升级：若 `usage_events` 缺少 `thinking_level` 列则幂等补齐。
+fn ensure_usage_events_thinking_level(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info('usage_events')")?;
+    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut has_col = false;
+    for col in cols {
+        if col?.eq_ignore_ascii_case("thinking_level") {
+            has_col = true;
+            break;
+        }
+    }
+    if !has_col {
+        conn.execute(
+            "ALTER TABLE usage_events ADD COLUMN thinking_level TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 /// 初始化全部 v2 表结构、默认配置行与可选的 `FTS5 trigram` 虚拟表。
 pub fn init_schema(conn: &Connection) -> Result<bool, StoreError> {
     conn.execute_batch(SCHEMA_DDL)?;
+    ensure_usage_events_thinking_level(conn)?;
 
     // FTS5 trigram 在极少数裁剪版 SQLite 中可能缺失，仅在模块/分词器不存在时降级为 LIKE。
     let fts_enabled = match conn.execute_batch(FTS5_DDL) {

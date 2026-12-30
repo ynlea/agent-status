@@ -86,6 +86,8 @@ pub struct CodexTurnState {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking_level: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub parent_session_id: String,
@@ -165,6 +167,8 @@ pub struct FileCursor {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_thinking_level: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_cwd: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_parent: String,
@@ -195,6 +199,8 @@ pub struct UsageCursorState {
     pub context_backfill_version: i32,
     #[serde(default)]
     pub response_model_backfill_version: i32,
+    #[serde(default)]
+    pub thinking_level_backfill_version: i32,
     #[serde(default)]
     pub dsh_multiframe_backfill_done: bool,
     #[serde(default)]

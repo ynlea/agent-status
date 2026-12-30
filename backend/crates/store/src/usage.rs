@@ -246,6 +246,15 @@ pub(crate) fn sanitize_usage_event(machine_id: &str, raw: &UsageEvent) -> Option
         model_raw.to_owned()
     };
     let response_model = sanitize_response_model(raw.response_model.as_deref());
+    let thinking_level = raw
+        .thinking_level
+        .as_deref()
+        .and_then(core_types::usage::sanitize_thinking_level)
+        .or_else(|| {
+            (agent == "antigravity")
+                .then(|| core_types::usage::extract_thinking_level_from_model(&model))
+                .flatten()
+        });
     let account_key = sanitize_usage_account_key(raw.account_key.as_deref());
 
     Some(UsageEvent {
@@ -255,6 +264,7 @@ pub(crate) fn sanitize_usage_event(machine_id: &str, raw: &UsageEvent) -> Option
         account_key: (!account_key.is_empty()).then_some(account_key),
         model: Some(model),
         response_model: (!response_model.is_empty()).then_some(response_model),
+        thinking_level,
         session_id: (!sid.is_empty()).then_some(sid),
         parent_session_id: (!parent_sid.is_empty()).then_some(parent_sid),
         session_title: (!title.is_empty()).then_some(title),
@@ -3331,20 +3341,21 @@ impl UsageStore for SqliteStore {
                 ));
                 let model = e.model.as_deref().unwrap_or("unknown");
                 let resp_model = e.response_model.as_deref().unwrap_or("");
+                let thinking_level = e.thinking_level.as_deref().unwrap_or("");
                 let acc_key = e.account_key.as_deref().unwrap_or("");
                 let n = tx.execute(
                     "INSERT OR IGNORE INTO usage_events(
-                       dedupe_key, machine_id, agent, account_key, model, response_model,
+                       dedupe_key, machine_id, agent, account_key, model, response_model, thinking_level,
                        session_id, parent_session_id, cwd, occurred_at_ms,
                        input_tokens, output_tokens, reasoning_tokens,
                        cache_write_tokens, cache_write_1h_tokens, cache_read_tokens,
                        reported_cost_usd, prompt_tier, duration_ms, ttft_ms, streaming_ms, is_turn_start
                      ) VALUES(
-                       ?1, ?2, ?3, ?4, ?5, ?6,
-                       ?7, ?8, ?9, ?10,
-                       ?11, ?12, ?13,
-                       ?14, ?15, ?16,
-                       ?17, ?18, ?19, ?20, ?21, ?22
+                       ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                       ?8, ?9, ?10, ?11,
+                       ?12, ?13, ?14,
+                       ?15, ?16, ?17,
+                       ?18, ?19, ?20, ?21, ?22, ?23
                      )",
                     params![
                         e.dedupe_key,
@@ -3353,6 +3364,7 @@ impl UsageStore for SqliteStore {
                         acc_key,
                         model,
                         resp_model,
+                        thinking_level,
                         sid,
                         psid,
                         cwd,
@@ -3378,6 +3390,7 @@ impl UsageStore for SqliteStore {
                     struct ExistingUsageEventRow {
                         old_model: String,
                         old_resp: String,
+                        old_thinking: String,
                         old_parent: String,
                         old_acc: String,
                         old_cwd: String,
@@ -3389,7 +3402,7 @@ impl UsageStore for SqliteStore {
                     }
                     let existing: Option<ExistingUsageEventRow> = tx
                         .query_row(
-                            "SELECT model, response_model, parent_session_id, account_key, cwd,
+                            "SELECT model, response_model, thinking_level, parent_session_id, account_key, cwd,
                                     reported_cost_usd, duration_ms, ttft_ms, streaming_ms, occurred_at_ms
                              FROM usage_events WHERE dedupe_key = ?1",
                             params![e.dedupe_key],
@@ -3397,14 +3410,15 @@ impl UsageStore for SqliteStore {
                                 Ok(ExistingUsageEventRow {
                                     old_model: row.get(0)?,
                                     old_resp: row.get(1)?,
-                                    old_parent: row.get(2)?,
-                                    old_acc: row.get(3)?,
-                                    old_cwd: row.get(4)?,
-                                    old_rep: row.get(5)?,
-                                    old_dur: row.get(6)?,
-                                    old_ttft: row.get(7)?,
-                                    old_stream: row.get(8)?,
-                                    old_occ_ms: row.get(9)?,
+                                    old_thinking: row.get(2)?,
+                                    old_parent: row.get(3)?,
+                                    old_acc: row.get(4)?,
+                                    old_cwd: row.get(5)?,
+                                    old_rep: row.get(6)?,
+                                    old_dur: row.get(7)?,
+                                    old_ttft: row.get(8)?,
+                                    old_stream: row.get(9)?,
+                                    old_occ_ms: row.get(10)?,
                                 })
                             },
                         )
@@ -3413,6 +3427,7 @@ impl UsageStore for SqliteStore {
                     if let Some(ExistingUsageEventRow {
                         old_model,
                         old_resp,
+                        old_thinking,
                         old_parent,
                         old_acc,
                         old_cwd,
@@ -3434,6 +3449,12 @@ impl UsageStore for SqliteStore {
                             resp_model
                         } else {
                             &old_resp
+                        };
+                        let next_thinking = if old_thinking.is_empty() && !thinking_level.is_empty()
+                        {
+                            thinking_level
+                        } else {
+                            &old_thinking
                         };
                         let next_parent = if old_parent.is_empty() && !psid.is_empty() {
                             psid
@@ -3468,6 +3489,7 @@ impl UsageStore for SqliteStore {
                             );
                         let meta_changed = next_model != old_model
                             || next_resp != old_resp
+                            || next_thinking != old_thinking
                             || next_parent != old_parent
                             || next_acc != old_acc
                             || next_cwd != old_cwd
@@ -3476,13 +3498,14 @@ impl UsageStore for SqliteStore {
                         if meta_changed || timing_changed {
                             let updated = tx.execute(
                                 "UPDATE usage_events
-                                 SET model = ?1, response_model = ?2, parent_session_id = ?3,
-                                     account_key = ?4, cwd = ?5, reported_cost_usd = ?6,
-                                     duration_ms = ?7, ttft_ms = ?8, streaming_ms = ?9
-                                 WHERE dedupe_key = ?10",
+                                 SET model = ?1, response_model = ?2, thinking_level = ?3, parent_session_id = ?4,
+                                     account_key = ?5, cwd = ?6, reported_cost_usd = ?7,
+                                     duration_ms = ?8, ttft_ms = ?9, streaming_ms = ?10
+                                 WHERE dedupe_key = ?11",
                                 params![
                                     next_model,
                                     next_resp,
+                                    next_thinking,
                                     next_parent,
                                     next_acc,
                                     next_cwd,
@@ -4256,7 +4279,7 @@ impl UsageStore for SqliteStore {
 
         let mut events = Vec::new();
         let sql = if ag_filter.is_some() {
-            "SELECT dedupe_key, machine_id, agent, account_key, model, response_model,
+            "SELECT dedupe_key, machine_id, agent, account_key, model, response_model, thinking_level,
                     session_id, parent_session_id, cwd, occurred_at_ms,
                     input_tokens, output_tokens, reasoning_tokens,
                     cache_write_tokens, cache_write_1h_tokens, cache_read_tokens,
@@ -4264,7 +4287,7 @@ impl UsageStore for SqliteStore {
              FROM usage_events
              WHERE machine_id = ?1 AND agent = ?2 AND session_id = ?3
              UNION ALL
-             SELECT dedupe_key, machine_id, agent, account_key, model, response_model,
+             SELECT dedupe_key, machine_id, agent, account_key, model, response_model, thinking_level,
                     session_id, parent_session_id, cwd, occurred_at_ms,
                     input_tokens, output_tokens, reasoning_tokens,
                     cache_write_tokens, cache_write_1h_tokens, cache_read_tokens,
@@ -4273,7 +4296,7 @@ impl UsageStore for SqliteStore {
              WHERE machine_id = ?1 AND agent = ?2 AND parent_session_id = ?3 AND session_id != ?3
              ORDER BY occurred_at_ms ASC, dedupe_key ASC"
         } else {
-            "SELECT dedupe_key, machine_id, agent, account_key, model, response_model,
+            "SELECT dedupe_key, machine_id, agent, account_key, model, response_model, thinking_level,
                     session_id, parent_session_id, cwd, occurred_at_ms,
                     input_tokens, output_tokens, reasoning_tokens,
                     cache_write_tokens, cache_write_1h_tokens, cache_read_tokens,
@@ -4281,7 +4304,7 @@ impl UsageStore for SqliteStore {
              FROM usage_events
              WHERE machine_id = ?1 AND session_id = ?2
              UNION ALL
-             SELECT dedupe_key, machine_id, agent, account_key, model, response_model,
+             SELECT dedupe_key, machine_id, agent, account_key, model, response_model, thinking_level,
                     session_id, parent_session_id, cwd, occurred_at_ms,
                     input_tokens, output_tokens, reasoning_tokens,
                     cache_write_tokens, cache_write_1h_tokens, cache_read_tokens,
@@ -4295,11 +4318,12 @@ impl UsageStore for SqliteStore {
             let acc: String = row.get(3)?;
             let model: String = row.get(4)?;
             let resp_m: String = row.get(5)?;
-            let s_id: String = row.get(6)?;
-            let p_sid: String = row.get(7)?;
-            let cwd: String = row.get(8)?;
-            let rep: Option<f64> = row.get(16)?;
-            let is_turn: i64 = row.get(20)?;
+            let thinking_level: String = row.get(6)?;
+            let s_id: String = row.get(7)?;
+            let p_sid: String = row.get(8)?;
+            let cwd: String = row.get(9)?;
+            let rep: Option<f64> = row.get(17)?;
+            let is_turn: i64 = row.get(21)?;
             Ok(UsageEvent {
                 dedupe_key: row.get(0)?,
                 machine_id: Some(row.get(1)?),
@@ -4307,21 +4331,22 @@ impl UsageStore for SqliteStore {
                 account_key: (!acc.is_empty()).then_some(acc),
                 model: Some(model),
                 response_model: (!resp_m.is_empty()).then_some(resp_m),
+                thinking_level: (!thinking_level.is_empty()).then_some(thinking_level),
                 session_id: (!s_id.is_empty()).then_some(s_id),
                 parent_session_id: (!p_sid.is_empty()).then_some(p_sid),
                 session_title: None,
                 cwd: (!cwd.is_empty()).then_some(cwd),
-                occurred_at_ms: row.get(9)?,
-                input_tokens: row.get(10)?,
-                output_tokens: row.get(11)?,
-                reasoning_tokens: row.get(12)?,
-                cache_write_tokens: row.get(13)?,
-                cache_write_1h_tokens: row.get(14)?,
-                cache_read_tokens: row.get(15)?,
+                occurred_at_ms: row.get(10)?,
+                input_tokens: row.get(11)?,
+                output_tokens: row.get(12)?,
+                reasoning_tokens: row.get(13)?,
+                cache_write_tokens: row.get(14)?,
+                cache_write_1h_tokens: row.get(15)?,
+                cache_read_tokens: row.get(16)?,
                 reported_cost_usd: rep.filter(|&v| v > 0.0),
-                duration_ms: row.get(17)?,
-                ttft_ms: row.get(18)?,
-                streaming_ms: row.get(19)?,
+                duration_ms: row.get(18)?,
+                ttft_ms: row.get(19)?,
+                streaming_ms: row.get(20)?,
                 is_turn_start: is_turn != 0,
             })
         };
@@ -4923,7 +4948,7 @@ impl UsageStore for SqliteStore {
             format!(
                 "SELECT e.dedupe_key, e.machine_id,
                         COALESCE(NULLIF(m.machine_name, ''), NULLIF(sp.machine_name, ''), e.machine_id),
-                        e.agent, e.model, e.response_model, e.session_id, e.parent_session_id,
+                        e.agent, e.model, e.response_model, e.thinking_level, e.session_id, e.parent_session_id,
                         COALESCE(NULLIF(sp.title, ''), NULLIF(ss.display_name, ''), ''),
                         COALESCE(NULLIF(e.cwd, ''), NULLIF(sp.cwd, ''), NULLIF(ss.cwd, ''), ''),
                         e.occurred_at_ms, e.input_tokens, e.output_tokens, e.reasoning_tokens,
@@ -4937,14 +4962,14 @@ impl UsageStore for SqliteStore {
             format!(
                 "SELECT e.dedupe_key, e.machine_id,
                         COALESCE(NULLIF(m.machine_name, ''), NULLIF(sp.machine_name, ''), e.machine_id),
-                        e.agent, e.model, e.response_model, e.session_id, e.parent_session_id,
+                        e.agent, e.model, e.response_model, e.thinking_level, e.session_id, e.parent_session_id,
                         COALESCE(NULLIF(sp.title, ''), NULLIF(ss.display_name, ''), ''),
                         COALESCE(NULLIF(e.cwd, ''), NULLIF(sp.cwd, ''), NULLIF(ss.cwd, ''), ''),
                         e.occurred_at_ms, e.input_tokens, e.output_tokens, e.reasoning_tokens,
                         e.cache_write_tokens, e.cache_write_1h_tokens, e.cache_read_tokens,
                         e.reported_cost_usd, e.prompt_tier, e.duration_ms, e.ttft_ms, e.streaming_ms, e.is_turn_start
                  FROM (
-                   SELECT dedupe_key, machine_id, agent, model, response_model, session_id, parent_session_id,
+                   SELECT dedupe_key, machine_id, agent, model, response_model, thinking_level, session_id, parent_session_id,
                           cwd, occurred_at_ms, input_tokens, output_tokens, reasoning_tokens,
                           cache_write_tokens, cache_write_1h_tokens, cache_read_tokens,
                           reported_cost_usd, prompt_tier, duration_ms, ttft_ms, streaming_ms, is_turn_start
@@ -4964,23 +4989,24 @@ impl UsageStore for SqliteStore {
             let agent: String = row.get(3)?;
             let model: String = row.get(4)?;
             let resp_model: String = row.get(5)?;
-            let session_id: String = row.get(6)?;
-            let parent_sid: String = row.get(7)?;
-            let raw_title: String = row.get(8)?;
-            let cwd: String = row.get(9)?;
-            let occurred_at_ms: i64 = row.get(10)?;
-            let in_t: i64 = row.get(11)?;
-            let out_t: i64 = row.get(12)?;
-            let reas_t: i64 = row.get(13)?;
-            let cw_t: i64 = row.get(14)?;
-            let cw1h_t: i64 = row.get(15)?;
-            let cr_t: i64 = row.get(16)?;
-            let rep_opt: Option<f64> = row.get(17)?;
-            let tier_i64: i64 = row.get(18)?;
-            let dur_ms: i64 = row.get(19)?;
-            let ttft_ms: i64 = row.get(20)?;
-            let stream_ms: i64 = row.get(21)?;
-            let is_turn: i64 = row.get(22)?;
+            let thinking_level: String = row.get(6)?;
+            let session_id: String = row.get(7)?;
+            let parent_sid: String = row.get(8)?;
+            let raw_title: String = row.get(9)?;
+            let cwd: String = row.get(10)?;
+            let occurred_at_ms: i64 = row.get(11)?;
+            let in_t: i64 = row.get(12)?;
+            let out_t: i64 = row.get(13)?;
+            let reas_t: i64 = row.get(14)?;
+            let cw_t: i64 = row.get(15)?;
+            let cw1h_t: i64 = row.get(16)?;
+            let cr_t: i64 = row.get(17)?;
+            let rep_opt: Option<f64> = row.get(18)?;
+            let tier_i64: i64 = row.get(19)?;
+            let dur_ms: i64 = row.get(20)?;
+            let ttft_ms: i64 = row.get(21)?;
+            let stream_ms: i64 = row.get(22)?;
+            let is_turn: i64 = row.get(23)?;
 
             let mut m = UsageMetrics {
                 input_tokens: in_t,
@@ -5031,6 +5057,7 @@ impl UsageStore for SqliteStore {
                 agent,
                 model,
                 response_model: (!resp_model.is_empty()).then_some(resp_model),
+                thinking_level: (!thinking_level.is_empty()).then_some(thinking_level),
                 session_id: (!session_id.is_empty()).then_some(session_id),
                 parent_session_id: (!parent_sid.is_empty()).then_some(parent_sid),
                 session_title: title_fallback,

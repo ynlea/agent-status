@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use core_types::common::now_timestamp_ms;
-use core_types::usage::{ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
+use core_types::usage::{sanitize_thinking_level, ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
 use foldhash::{HashMap, HashMapExt};
 use serde_json::{Map, Value};
 
@@ -53,6 +53,7 @@ pub fn pi_session_id_from_path(path: &Path) -> String {
 pub struct PiLineState {
     pub session_id: String,
     pub last_model: String,
+    pub last_thinking_level: String,
     pub last_cwd: String,
     pub session_title: String,
     pub expect_turn_start: bool,
@@ -87,6 +88,14 @@ pub fn parse_pi_family_line_with_turn(
                 if let Some(name) = first_str(rec, &["name"]) {
                     state.session_title = clean_session_title_candidate(&name, 48);
                 }
+            }
+            None
+        }
+        "thinking_level_change" => {
+            if let Some(tl) = first_str(rec, &["thinkingLevel", "thinking_level"])
+                .and_then(|s| sanitize_thinking_level(&s))
+            {
+                state.last_thinking_level = tl;
             }
             None
         }
@@ -228,6 +237,12 @@ fn build_pi_usage_event(
         false
     };
 
+    let thinking_level = msg
+        .and_then(|m| first_str(m, &["thinkingLevel", "thinking_level"]))
+        .or_else(|| first_str(rec, &["thinkingLevel", "thinking_level"]))
+        .and_then(|s| sanitize_thinking_level(&s))
+        .or_else(|| sanitize_thinking_level(&state.last_thinking_level));
+
     Some(UsageEvent {
         dedupe_key,
         machine_id: None,
@@ -235,6 +250,7 @@ fn build_pi_usage_event(
         account_key: None,
         model: Some(model),
         response_model,
+        thinking_level,
         session_id: (!state.session_id.is_empty()).then(|| state.session_id.clone()),
         parent_session_id: None,
         session_title: (!state.session_title.is_empty()).then(|| state.session_title.clone()),
@@ -261,8 +277,9 @@ pub fn parse_pi_family_usage_file(
     from_offset: u64,
     last_model: &str,
     last_cwd: &str,
+    last_thinking_level: &str,
     line_buf: &mut String,
-) -> Result<(Vec<UsageEvent>, u64, u64, String, String), ProviderError> {
+) -> Result<(Vec<UsageEvent>, u64, u64, String, String, String), ProviderError> {
     let path_base = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -271,6 +288,7 @@ pub fn parse_pi_family_usage_file(
     let mut state = PiLineState {
         session_id: pi_session_id_from_path(path),
         last_model: last_model.to_owned(),
+        last_thinking_level: last_thinking_level.to_owned(),
         last_cwd: last_cwd.to_owned(),
         session_title: String::new(),
         expect_turn_start: false,
@@ -284,7 +302,14 @@ pub fn parse_pi_family_usage_file(
             }
         })?;
 
-    Ok((events, new_offset, file_size, state.last_model, state.last_cwd))
+    Ok((
+        events,
+        new_offset,
+        file_size,
+        state.last_model,
+        state.last_cwd,
+        state.last_thinking_level,
+    ))
 }
 
 /// `pi` 家族及 `openclaw` 共享的上下文窗口累加状态。
@@ -552,23 +577,27 @@ mod tests {
         let path = dir.path().join("1765000000_sess-file-id.jsonl");
         let content = concat!(
             "{\"type\":\"session\",\"id\":\"sess-inner-id\",\"cwd\":\"/work/app\"}\n",
+            "{\"type\":\"thinking_level_change\",\"thinkingLevel\":\"high\"}\n",
             "{\"type\":\"message\",\"timestamp\":1765000001000,\"message\":{\"role\":\"user\",\"content\":\"修复状态栏\" }}\n",
-            "{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":1765000002000,\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"timestamp\":1765000002000,\"content\":\"done\",\"usage\":{\"input\":1000,\"output\":500,\"reasoning\":200,\"cacheRead\":3000,\"cacheWrite\":100},\"duration\":1200,\"ttft\":300,\"contextSnapshot\":{\"nonMessageTokens\":400}}}\n"
+            "{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":1765000002000,\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"thinkingLevel\":\"max\",\"timestamp\":1765000002000,\"content\":\"done\",\"usage\":{\"input\":1000,\"output\":500,\"reasoning\":200,\"cacheRead\":3000,\"cacheWrite\":100},\"duration\":1200,\"ttft\":300,\"contextSnapshot\":{\"nonMessageTokens\":400}}}\n"
         );
         fs::write(&path, content)?;
 
         let mut buf = String::new();
-        let (pi_events, _, _, _, _) = parse_pi_family_usage_file(&path, "pi", 0, "", "", &mut buf)?;
+        let (pi_events, _, _, _, _, pi_tl) =
+            parse_pi_family_usage_file(&path, "pi", 0, "", "", "", &mut buf)?;
         assert_eq!(pi_events.len(), 1);
         let pi_ev = pi_events.first().ok_or("missing pi event")?;
         // pi 保留文件名会话 ID，推理词元不从 output 中扣除。
         assert_eq!(pi_ev.session_id.as_deref(), Some("sess-file-id"));
         assert_eq!(pi_ev.output_tokens, 500);
         assert_eq!(pi_ev.reasoning_tokens, 200);
+        assert_eq!(pi_ev.thinking_level.as_deref(), Some("max"));
+        assert_eq!(pi_tl, "high");
         assert_eq!(pi_ev.dedupe_key, "pi:1765000000_sess-file-id.jsonl:1765000002000");
 
-        let (omp_events, _, _, _, _) =
-            parse_pi_family_usage_file(&path, "omp", 0, "", "", &mut buf)?;
+        let (omp_events, _, _, _, _, _) =
+            parse_pi_family_usage_file(&path, "omp", 0, "", "", "", &mut buf)?;
         let omp_ev = omp_events.first().ok_or("missing omp event")?;
         // omp 使用记录内 session.id，并从 output 中扣除推理子集。
         assert_eq!(omp_ev.session_id.as_deref(), Some("sess-inner-id"));

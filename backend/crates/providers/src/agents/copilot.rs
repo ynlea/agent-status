@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use core_types::common::now_timestamp_ms;
-use core_types::usage::{ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
+use core_types::usage::{sanitize_thinking_level, ContextBreakdownSource, SessionContextBreakdown, UsageEvent};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use serde_json::{Map, Value};
 
@@ -185,6 +185,7 @@ pub fn parse_copilot_session_state_file(
         .to_owned();
     let mut cwd = String::new();
     let mut current_model = String::new();
+    let mut current_thinking_level = String::new();
     let mut expect_turn_start = true;
 
     let mut usage_events = Vec::new();
@@ -227,9 +228,17 @@ pub fn parse_copilot_session_state_file(
                     expect_turn_start = true;
                 }
                 "session.model_change" => {
-                    if let Some(m) = data.and_then(|d| first_str(d, &["newModel"])) {
-                        if m != "auto" {
-                            current_model = m;
+                    if let Some(d) = data {
+                        if let Some(m) = first_str(d, &["newModel"]) {
+                            if m != "auto" {
+                                current_model = m;
+                            }
+                        }
+                        if d.contains_key("reasoningEffort") || d.contains_key("reasoning_effort") {
+                            current_thinking_level =
+                                first_str(d, &["reasoningEffort", "reasoning_effort"])
+                                    .and_then(|s| sanitize_thinking_level(&s))
+                                    .unwrap_or_default();
                         }
                     }
                 }
@@ -239,6 +248,7 @@ pub fn parse_copilot_session_state_file(
                         data,
                         &sid,
                         &current_model,
+                        &current_thinking_level,
                         &cwd,
                         fallback_at_ms,
                         line_idx,
@@ -328,6 +338,7 @@ pub fn parse_copilot_session_state_file(
                 account_key: None,
                 model: Some(model_key),
                 response_model: None,
+                thinking_level: sanitize_thinking_level(&current_thinking_level),
                 session_id: (!sid.is_empty()).then(|| sid.clone()),
                 parent_session_id: None,
                 session_title: None,
@@ -365,6 +376,7 @@ fn parse_copilot_usage_record(
     data: Option<&Map<String, Value>>,
     sid: &str,
     current_model: &str,
+    current_thinking_level: &str,
     cwd: &str,
     fallback_at_ms: i64,
     line_idx: usize,
@@ -420,6 +432,11 @@ fn parse_copilot_usage_record(
     let dur_ms = first_i64(u, &["duration", "duration_ms", "durationMs"])
         .unwrap_or(0)
         .max(0);
+    let thinking_level = first_str(u, &["reasoningEffort", "reasoning_effort"])
+        .or_else(|| data.and_then(|d| first_str(d, &["reasoningEffort", "reasoning_effort"])))
+        .or_else(|| first_str(rec, &["reasoningEffort", "reasoning_effort"]))
+        .and_then(|s| sanitize_thinking_level(&s))
+        .or_else(|| sanitize_thinking_level(current_thinking_level));
 
     Some(UsageEvent {
         dedupe_key: format!("copilot:state:{sid}:{id}"),
@@ -428,6 +445,7 @@ fn parse_copilot_usage_record(
         account_key: None,
         model: Some(model),
         response_model: resp_model,
+        thinking_level,
         session_id: (!sid.is_empty()).then(|| sid.to_owned()),
         parent_session_id: None,
         session_title: None,
@@ -498,11 +516,16 @@ pub fn parse_copilot_session_store_db(
         ("''", "''", "''", "")
     };
 
+    let effort_expr = if sqlite_column_exists(&conn, "assistant_usage_events", "reasoning_effort") {
+        "COALESCE(e.reasoning_effort, '')"
+    } else {
+        "''"
+    };
     let sql = format!(
         "SELECT e.id, COALESCE(e.session_id,''), COALESCE(e.model,''), COALESCE(e.copilot_usage_model,''), \
          COALESCE(e.input_tokens,0), COALESCE(e.output_tokens,0), COALESCE(e.cache_read_tokens,0), \
          COALESCE(e.cache_write_tokens,0), COALESCE(e.reasoning_tokens,0), {nano_expr}, {dur_expr}, \
-         COALESCE(e.created_at,''), {cwd_expr}, {sess_created_expr}, {title_expr} \
+         COALESCE(e.created_at,''), {cwd_expr}, {sess_created_expr}, {title_expr}, {effort_expr} \
          FROM assistant_usage_events e{join_clause} \
          WHERE e.id > ?1 ORDER BY e.id ASC"
     );
@@ -525,6 +548,7 @@ pub fn parse_copilot_session_store_db(
             row.get::<_, String>(12)?,
             row.get::<_, String>(13)?,
             row.get::<_, String>(14)?,
+            row.get::<_, String>(15)?,
         ))
     })?;
 
@@ -548,6 +572,7 @@ pub fn parse_copilot_session_store_db(
             cwd,
             sess_created_at,
             title,
+            reasoning_effort,
         ) = row_res?;
         if id > max_wm {
             max_wm = id;
@@ -588,6 +613,7 @@ pub fn parse_copilot_session_store_db(
             account_key: None,
             model: Some(display_model),
             response_model,
+            thinking_level: sanitize_thinking_level(&reasoning_effort),
             session_id: Some(sid.to_owned()),
             parent_session_id: None,
             session_title: (!clean_title.is_empty()).then_some(clean_title),
@@ -719,6 +745,8 @@ fn parse_copilot_otel_line(
         account_key: None,
         model: Some(model),
         response_model,
+        thinking_level: first_str(attrs, &["gen_ai.request.reasoning_effort", "reasoning_effort", "reasoningEffort"])
+            .and_then(|s| sanitize_thinking_level(&s)),
         session_id: (!sid.is_empty()).then_some(sid),
         parent_session_id: None,
         session_title: None,
@@ -1274,6 +1302,7 @@ mod tests {
         let ctx_path = state_dir.join("events.jsonl");
         let ctx_body = concat!(
             "{\"type\":\"session.start\",\"timestamp\":\"2026-12-07T10:00:00Z\",\"data\":{\"sessionId\":\"cp-ctx\"}}\n",
+            "{\"type\":\"session.model_change\",\"timestamp\":\"2026-12-07T10:00:00.500Z\",\"data\":{\"newModel\":\"claude-sonnet-4-6\",\"reasoningEffort\":\"medium\"}}\n",
             "{\"type\":\"system.message\",\"timestamp\":\"2026-12-07T10:00:01Z\",\"data\":{\"role\":\"system\",\"content\":\"Copilot system prompt\"}}\n",
             "{\"type\":\"skill.invoked\",\"timestamp\":\"2026-12-07T10:00:02Z\",\"data\":{\"skillName\":\"git-helper\",\"content\":\"skill text\"}}\n",
             "{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-12-07T10:00:03Z\",\"data\":{\"toolCallId\":\"tc1\",\"toolName\":\"search\",\"mcpServerName\":\"github\",\"arguments\":{\"q\":\"x\"}}}\n",
@@ -1281,6 +1310,11 @@ mod tests {
             "{\"type\":\"session.usage_record\",\"timestamp\":\"2026-12-07T10:00:05Z\",\"data\":{\"usage\":{\"model\":\"claude-sonnet-4-6\",\"inputTokens\":6000,\"outputTokens\":200}}}\n"
         );
         fs::write(&ctx_path, ctx_body)?;
+        let cp_evs = parse_copilot_session_state_file(&ctx_path, &mut buf, None)?;
+        assert_eq!(
+            cp_evs.first().and_then(|e| e.thinking_level.as_deref()),
+            Some("medium")
+        );
         let ctx = parse_copilot_context_breakdown(&ctx_path, &mut buf)?
             .ok_or("missing copilot context")?;
         assert_eq!(ctx.context_used, 6000);

@@ -8769,6 +8769,10 @@ components:
         streaming_ms:
           type: integer
           format: int64
+        thinking_level:
+          type:
+          - string
+          - 'null'
         ttft_ms:
           type: integer
           format: int64
@@ -8885,6 +8889,10 @@ components:
         streaming_ms:
           type: integer
           format: int64
+        thinking_level:
+          type:
+          - string
+          - 'null'
         tps:
           type:
           - number

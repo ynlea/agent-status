@@ -54,7 +54,7 @@ pub mod usage;
 
 pub use sqlite::SqliteStore;
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Error)]
 pub enum StoreError {

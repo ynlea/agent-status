@@ -779,6 +779,7 @@ impl QuotaStore for SqliteStore {
                     account_key: (!acc.is_empty()).then_some(acc),
                     model: Some(model),
                     response_model: (!resp_model.is_empty()).then_some(resp_model),
+                    thinking_level: None,
                     session_id: None,
                     parent_session_id: None,
                     session_title: None,

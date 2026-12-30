@@ -33,6 +33,7 @@ fn make_usage_ev(
         account_key: account_key.map(str::to_owned),
         model: Some(model.to_owned()),
         response_model: None,
+        thinking_level: None,
         session_id: Some(format!("s-{key}")),
         parent_session_id: None,
         session_title: None,

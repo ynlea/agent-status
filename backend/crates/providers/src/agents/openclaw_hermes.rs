@@ -952,6 +952,7 @@ pub fn parse_hermes_sqlite(
             account_key: None,
             model: Some(r.model),
             response_model: None,
+            thinking_level: None,
             session_id: Some(r.session_id),
             parent_session_id: None,
             session_title: (!clean_title.is_empty()).then_some(clean_title),
@@ -1307,8 +1308,8 @@ mod tests {
         assert_eq!(db_ev.response_model.as_deref(), Some("claude-sonnet-4-6"));
 
         let mut buf = String::new();
-        let (jl_evs, _, _, _, _) =
-            parse_pi_family_usage_file(&jl_path, "openclaw", 0, "", "", &mut buf)?;
+        let (jl_evs, _, _, _, _, _) =
+            parse_pi_family_usage_file(&jl_path, "openclaw", 0, "", "", "", &mut buf)?;
         assert_eq!(jl_evs.len(), 1);
         assert_eq!(
             jl_evs.first().map(|e| e.dedupe_key.as_str()),
